@@ -2,7 +2,7 @@
 
 # Psycho Engine
 
-An agent-first real-time simulation and game engine. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). PsychoEngine builds, simulates, and renders the rest.
+An agent-first real-time simulation and game engine. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Psycho Engine builds, simulates, and renders the rest.
 
 No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and deterministic 60 Hz simulation — real-time in a standalone browser player, faster-than-real-time headlessly for testing and experiments, or rendered to offline film.
 
@@ -10,7 +10,7 @@ Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
 [Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)) and [verification records](docs/evidence/).
 
-PsychoEngine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
+Psycho Engine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
 ## Install
 
@@ -37,7 +37,7 @@ See [install and version management](docs/install.md) for version pinning (`pe p
 Paste this to your agent:
 
 ```text
-Set up PsychoEngine, an agent-first Rust and WebGPU simulation and game engine
+Set up Psycho Engine, an agent-first Rust and WebGPU simulation and game engine
 (https://github.com/JackShort/PsychoEngine):
 1. Install it:
    Linux/macOS:
