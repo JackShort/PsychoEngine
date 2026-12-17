@@ -1,0 +1,121 @@
+// Project-side flight director. Inputs never reposition the aircraft.
+function bound(v,a=-1,b=1){return Math.max(a,Math.min(b,v))}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+function plus(a,b){return a.map((v,i)=>v+b[i])}
+function minus(a,b){return a.map((v,i)=>v-b[i])}
+function mul(a,b){
+ const [x,y,z,w]=a,[u,v,h,k]=b
+ return [w*u+x*k+y*h-z*v,w*v-x*h+y*k+z*u,w*h+x*v-y*u+z*k,w*k-x*u-y*v-z*h]
+}
+function rotate(q,v){return mul(mul(q,[...v,0]),[-q[0],-q[1],-q[2],q[3]]).slice(0,3)}
+function vertical(a){return [0,Math.sin(a/2),0,Math.cos(a/2)]}
+function axial(a){return [Math.sin(a/2),0,0,Math.cos(a/2)]}
+function spin(a){return [0,0,Math.sin(a/2),Math.cos(a/2)]}
+function smooth(x){const a=bound(x,0,1);return a*a*(3-2*a)}
+function step(f){
+ const s=f.state,k=f.input,t=f.tick,seconds=t/60
+ const vehicles=f.extension("vehicles")
+ const airframe=f.actors.airframe
+ const p=airframe.translation, q=airframe.rotation, v=airframe.velocity
+ const w=airframe.angularVelocity
+ const wheels=vehicles.read("airframe","Vehicle"), parts=vehicles.read("airframe","Parts")
+ if(f.pressed.manual){
+   s.manual=!s.manual
+   s.throttle=s.channels?s.channels.throttle:1
+ }
+ if(f.pressed.view)s.view=(s.view+1)%4
+ const right=rotate(q,[1,0,0]),front=rotate(q,[0,0,-1]),up=rotate(q,[0,1,0])
+ const pitch=Math.asin(bound(front[1])), bank=Math.asin(bound(right[1]))
+ const heading=Math.atan2(front[0],-front[2])
+ const wind=[5*smooth((seconds-14)/3)-4*smooth((seconds-36)/5),0,0]
+ const flow=minus(v,wind), forward=dot(flow,front), speed=Math.hypot(...flow)
+ const pitchRate=dot(w,right),bankRate=-dot(w,front),yawRate=dot(w,up)
+ const h=p[1]-.778,on=wheels.contacts>0
+ if(!on && speed>20 && !s.liftOff)s.liftOff=t
+ if(!on && h>1.5 && !s.airborne)s.airborne=t
+ if(s.airborne && on && !s.touchdown){s.touchdown=t;s.sink=s.velocity[1];s.landingSpeed=speed}
+ const rotation=speed>31 && !s.touchdown
+ const climb=bound((33-h)*.35,-3.2,2.75)
+ const descent=-bound(1.43+h*.38,1.43,2.95)
+ const verticalTarget=s.manual?bound(k.moveY||0)*4:seconds<32?climb:descent
+ const phase=bound((seconds-16)/20,0,1)*Math.PI
+ const turn=seconds>16 && seconds<36
+ const x=42*Math.sin(phase)**2
+ const vx=turn?42*Math.PI/20*Math.sin(2*phase):0
+ const ax=turn?84*(Math.PI/20)**2*Math.cos(2*phase):0
+ const lateral=ax+.84*(vx-v[0])+.23*(x-p[0])
+ const turnTarget=rotation&&h>2?(s.manual?-.43*(k.moveX||0):-bound(Math.atan2(lateral,9.81),-.38,.38)):0
+ const trim=bound(790*9.81/(.6125*16.6*4.23*Math.max(930,speed*speed)*Math.cos(bank))-.085,-.07,.13)
+ const pitchTarget=rotation?trim+Math.atan2(verticalTarget,Math.max(speed,20)):0
+ const beta=Math.atan2(dot(flow,right),Math.max(10,forward))
+ const pitchTrim=(trim-.021)*3.05
+ const angles={
+   roll:rotation?bound(2.8*(bank-turnTarget)+.5*bankRate):0,
+   pitch:rotation?bound(2.2*(pitchTarget-pitch)+pitchTrim-.48*pitchRate):0,
+   steer:rotation?bound(beta*1.4+.4*yawRate):0,
+   throttle:s.touchdown?0:seconds<16?1:bound(.65+.10*((seconds<32?40:34)-speed)+.12*verticalTarget,0,1)
+ }
+ if(s.manual){
+   s.throttle=bound(s.throttle+((k.increase||0)-(k.decrease||0))*.016,0,1)
+   angles.throttle=k.brake?0:s.throttle
+   if(on&&!s.touchdown&&speed>31)angles.pitch=bound(angles.pitch+.16*(k.moveY||0))
+ }
+ const values=Array.from({length:12},()=>[0,0])
+ let mask=0
+ for(const name of Object.keys(s.wires)){
+   const b=s.wires[name]
+   if(b.wheel)continue
+   values[b.index]=[angles[b.input]*b.gain,0];mask|=1<<b.index
+ }
+ const target="airframe"
+ const brake=s.manual?(k.brake||0):s.touchdown?bound((t-s.touchdown)/45,0,.80):0
+ vehicles.methods.setChannels("stick",{target,mask,values,owner:1})
+ vehicles.methods.setMedium("wind",{target,id:0,provider:1,stamp:t,velocity:wind,water:false})
+ vehicles.methods.drive("gear",{target,throttle:0,steer:on?(s.manual?(k.moveX||0):bound(-.12*p[0]-.5*heading,-.18,.18)):0,brake,park:0})
+ for(const id of ["stick","wind","gear"]){
+   if(f.results[id]&&!f.results[id].accepted)s.rejected=[id,t,f.results[id].code]
+ }
+ const actors={}
+ const local=offset=>plus(p,rotate(q,offset))
+ actors.shell={translation:p,rotation:q}
+ const slot=name=>s.wires[name].index
+ const angle=name=>parts.motion[slot(name)][0]
+ const deflections=[angle("elevator"),angle("fin"),angle("wingLeft"),angle("wingRight")]
+ const hinge=(id,at,rotation)=>{actors[id]={translation:local(at),rotation:mul(q,rotation)}}
+ hinge("tailplane",[0,.19,3.10],axial(deflections[0]))
+ hinge("rudder",[0,.26,3.12],vertical(-deflections[1]))
+ hinge("propeller",[0,0,-1.91],spin(parts.motion[slot("prop")][3]))
+ for(const sign of [-1,1]){
+   const id=sign<0?"aileronL":"aileronR"
+   const angle=sign<0?deflections[2]:deflections[3]
+   hinge(id,[sign*3.69,.247,.535],mul(spin(sign*.069),axial(angle+.055)))
+ }
+ const extensions=[]
+ for(let i=0;i<4;i++){
+   const [x,y,z]=wheels.mounts[i]
+   const [length,steer,omega,phase]=wheels.ready?wheels.wheels[i]:[.40,0,0,0]
+   extensions.push(length)
+   hinge("wheel"+i,[x,y-length,z],mul(vertical(-steer),axial(-phase)))
+ }
+ const point=(a,b,c)=>plus(p,rotate(vertical(-heading),[a,b,c]))
+ const view=s.view
+ const camera=view===0?{eye:point(3.85,3.1,12.35),target:point(0,.28,-1),fov:46}:
+    view===1?{eye:point(-6.8,2.6,-8.15),target:point(0,.23,.35),fov:47}:
+    view===2?{eye:local([-2.15,1.85,5.7]),target:local([-.42,.31,1.63]),fov:41}:
+             {eye:point(-5.5,1.36,3.8),target:point(-.72,-.07,-.25),fov:39}
+ camera.cut=!!f.pressed.view||t===1
+ s.h=h;s.speed=speed;s.pitch=pitch;s.bank=bank;s.heading=heading
+ s.groundSpeed=Math.hypot(v[0],v[2])
+ s.velocity=v;s.position=p;s.orientation=q;s.channels=angles;s.wind=wind;s.contacts=wheels.contacts
+ s.deflections=deflections;s.extensions=extensions;s.angles=parts.applied.slice(0,5)
+ s.attack=parts.state[slot("wingLeft")][0]
+ s.thrust=parts.state[slot("prop")][2]
+ s.resultTick=parts.tick
+ s.windTick=parts.sourceTick[slot("wingLeft")]
+ s.windAtWing=parts.velocity[slot("wingLeft")]
+ s.landingImpulse=wheels.landing[1]
+ s.phase=s.touchdown?(s.groundSpeed<.2?"Parked":"Rollout"):on?(rotation?"Rotate":"Takeoff"):
+    seconds<16?"Climb":seconds<36?"Crosswind":h<4?"Flare":"Approach"
+ return {state:s,camera,actors}
+}
+return {step}

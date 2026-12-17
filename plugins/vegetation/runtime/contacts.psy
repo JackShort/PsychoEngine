@@ -1,0 +1,47 @@
+// Plant contacts are presentation responses to committed body samples.
+// Supply the project actor's actual foot position or public wheel contacts.
+// Slot continuity is per source ID. No sweep connects separate landings.
+const plantTracks=(()=>{
+ function foot(id,p,options={}){
+   const heading=options.heading
+   if(heading!=null&&(!Array.isArray(heading)||heading.length!==2||!heading.every(Number.isFinite)))
+     throw Error("vegetation.contact_heading")
+   return {id,point:[p[0],p[2]],heading:heading??null,contact:options.grounded!==false,
+     radius:options.radius??.5,strength:options.strength??.78}
+ }
+ function wheels(methods,target,count,options={}){
+   if(!(Number.isInteger(count)&&count>=1&&count<=12))throw Error("vegetation.wheel count")
+   const inputs=[]
+   for(let index=0;index<count;index++){
+     const w=methods.wheel({target,index})
+     if(!w.found)continue
+     inputs.push({...foot(target+"-"+index,w.point,{grounded:w.active&&w.loaded,heading:options.heading,
+       radius:options.radius??.37,strength:options.strength??1}),tick:w.tick,slot:index})
+   }
+   return inputs
+ }
+ function link(previous,readings,limit=2.5){
+   const last={},sources=[]
+   for(const item of readings){
+     if(!item.contact)continue
+     const to=item.point,old=previous?.[item.id]
+     const continuous=old&&Math.hypot(to[0]-old[0],to[1]-old[1])<=limit
+     sources.push({from:continuous?old:to,to,radius:item.radius,strength:item.strength,heading:item.heading??null})
+     last[item.id]=to
+   }
+   return {last,sources}
+ }
+ function bend(positions,sources,earlier,tick,recoverTicks=36,maxSources=8){
+   const memory=[],rows=[]
+   let clipped=false,peak=0
+   for(let i=0;i<positions.length;i++){
+     const r=plantFields.sweep(positions[i],sources,earlier?.[i],tick,recoverTicks,maxSources)
+     rows.push({rotation:r.rotation,bend:r.bend})
+     memory.push(r.last)
+     clipped=clipped||r.clipped
+     peak=Math.max(peak,Math.hypot(...r.bend))
+   }
+   return {memory,rows,clipped,peak}
+ }
+ return {foot,wheels,link,bend}
+})()

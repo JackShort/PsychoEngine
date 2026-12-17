@@ -1,0 +1,75 @@
+// Shared project library. Use in a script.run authoring program or link the
+// same functions into a gameplay module. Units are metres, seconds and ticks.
+const plantFields=(()=>{
+ const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(x,b)),lerp=(a,b,t)=>a+t*(b-a)
+ function traits(r,slot,id,guild){
+   if(!r.growth||r.growth.ageSize.length!==5)throw Error("vegetation.growth_curve "+r.id)
+   const g=r.growth
+   const autumn=[1,3,5].map(i=>parseInt(g.autumn.slice(i,i+2),16)/255)
+   return {slot,species:id,guild,matureDays:g.matureDays,heightM:r.trunk.heightM,
+      radiusM:r.canopy.radiusM,winterCover:g.winterCover,leafOn:g.leafOn,leafOff:g.leafOff,
+      flower:r.flowers.density?r.flowers.open:[0,0],sizeAtQuarters:g.ageSize.slice(1),
+      summerColor:[1,1,1],fallColor:[autumn[0]*3.4,autumn[1]*.87,autumn[2]*.6]}
+ }
+ // Convert once from world-space wind to model-space gust layers. Existing
+ // wind clips remain phase coherent between woody and leafy components.
+ function air(flow,baseline=[1.7,0,.6]){
+   return flow?.active?{velocity:flow.wind,sourceTick:flow.sourceTick,source:"field"}:
+     {velocity:baseline,sourceTick:flow?.tick||0,source:"project"}
+ }
+ function wind(airflow,yaw,seconds,water=null){
+   let [x,,z]=airflow.velocity
+   if(water){
+     const wet=clamp(water.depth/Math.max(.05,water.height))
+     x=lerp(x,water.current[0],wet);z=lerp(z,water.current[1],wet)
+   }
+   const ax=Math.cos(yaw),az=Math.sin(yaw),a=(x*ax-z*az)/14,b=(x*az+z*ax)/14
+   const weight=clamp(Math.sqrt(a*a+b*b))
+   return {layers:[
+     {clip:"breeze",seconds,weight:weight*.32,additive:true},
+     {clip:"gust-x",seconds:.5+.5*clamp(a,-1,1),looping:false,weight:1,additive:true},
+     {clip:"gust-z",seconds:.5+.5*clamp(b,-1,1),looping:false,weight:1,additive:true}
+   ]}
+ }
+ function coating(rgb,wet,snow){
+   const ice=[1.75,1.84,2],k=clamp(wet)*.45
+   return rgb.map((v,i)=>lerp(v*(1-k),ice[i],clamp(snow)))
+ }
+ // Swept disks for bounded character/vehicle interaction. Contact contributes
+ // transient displacement only. Project code separately decides persistence.
+ function sweep(point,sources,prev,tick,recoverTicks=42,maxSources=8){
+   if(!Number.isInteger(maxSources)||maxSources<1||maxSources>16)throw Error("vegetation.source_limit")
+   const [x,z]=point,limit=Math.min(maxSources,sources.length)
+   let dx=0,dz=0,best=0
+   for(let i=0;i<limit;i++){
+     const c=sources[i],vx=c.to[0]-c.from[0],vz=c.to[1]-c.from[1]
+     const px=x-c.from[0],pz=z-c.from[1],l2=vx*vx+vz*vz
+     const q=clamp((px*vx+pz*vz)/Math.max(1e-6,l2)),a=px-q*vx,b=pz-q*vz
+     const hit=clamp(1-Math.sqrt(a*a+b*b)/Math.max(.01,c.radius))*clamp(c.strength)
+     if(hit<=best)continue
+     let rx=vx+.6*a,rz=vz+.6*b,n=Math.hypot(rx,rz)
+     // A stationary contact on the stem has no radial tangent. Keep
+     // the previous lean while loaded. A new landing may supply a heading.
+     if(n<1e-5){
+       const hold=prev&&tick>=prev.tick&&tick-prev.tick<Math.max(1,recoverTicks)
+       rx=hold?prev.dx:(c.heading?.[0]??0)
+       rz=hold?prev.dz:(c.heading?.[1]??1)
+       n=Math.hypot(rx,rz)
+       if(n<1e-5){rx=0;rz=1;n=1}
+     }
+     best=hit;dx=rx/n*hit;dz=rz/n*hit
+   }
+   const last=best>0?{dx,dz,tick}:prev||{dx:0,dz:0,tick:0}
+   const t=clamp((tick-last.tick)/Math.max(1,recoverTicks)),fade=1-t*t*(3-2*t)
+   const angle=.58*fade*Math.sqrt(last.dx*last.dx+last.dz*last.dz)
+   const n=Math.max(1e-6,Math.hypot(last.dx,last.dz)),k=Math.sin(.5*angle)/n
+   return {last,bend:[last.dx*fade,last.dz*fade],rotation:[last.dz*k,0,-last.dx*k,Math.cos(.5*angle)],
+      clipped:sources.length>limit}
+ }
+ function handoff(record,tick,event){
+   if(!record.id||!record.parts||!record.transform)throw Error("vegetation.incomplete_handoff")
+   return {id:record.id,stable:record.stable,tick,event,transform:record.transform,
+      parts:record.parts,collider:record.collider||null}
+ }
+ return {traits,air,wind,coating,sweep,handoff}
+})()

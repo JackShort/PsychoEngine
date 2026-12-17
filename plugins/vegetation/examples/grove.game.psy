@@ -1,0 +1,117 @@
+// The host app selects authored models and owns all gameplay policy.
+// The guest publishes plot state. UI, input, animations and harvest are here.
+function step(f){
+ const s=f.state,actors={}
+ const cameras=[
+    [[6.1,4.2,16.4],[0,2.73,-3.4],49],
+    [[1,1.5,8.6],[-2.4,2.15,-3.5],59],
+    [[-14.6,5.3,7.2],[-4.8,2.1,1.4],56],
+    [[8.3,23,11],[0,.8,-4],58],
+    [[-7.8,1.74,8.1],[-7,1.31,3.6],53]
+ ]
+ if(f.pressed.camera)s.view=(s.view+1)%cameras.length
+ const [eye,target,fov]=cameras[s.view]
+ const camera={eye,target,fov,cut:!!f.pressed.camera}
+ if(!s.online)return {actors,camera,state:s,ui:{title:"Alder Bend"}}
+ const veg=f.extension("vegetation"),m=veg.methods,obs=m.status({})
+ if(f.tick===1){
+   for(const row of plantProfiles)m.species("profile"+row.slot,row)
+   m.climate("sky",{mean:13,amplitude:14,rain:3.6,waterTable:0,solar:1,weather:.22})
+ }
+ if(f.pressed.season){s.season=(s.season+1)%4;s.growing=false}
+ if(f.tick===1||f.pressed.season)m.calendar("season",{day:[259,13,106,165][s.season],interval:8,days:0})
+ if(f.pressed.gap)m.disturb("gap",{center:[9,-2],radius:8,amount:1})
+ if(f.pressed.grow){
+   s.growing=!s.growing
+   m.sow("seed",{center:[9,-2],radius:8,guild:1,amount:1})
+   m.calendar("rate",{day:s.growing?102:obs.day,interval:4,days:s.growing?7:0})
+ }
+ if(f.pressed.wind){
+   s.wind=!s.wind
+   m.airflow("windAck",{enabled:s.wind,mean:[6,0,-.8],gust:[7,0,-1.2],sourceTick:f.tick-1,responseTicks:0})
+ }
+ if(f.pressed.coating)s.coating=(s.coating+1)%3
+ if(f.tick>1&&f.pressed.harvest&&!s.retired){
+   const event=9101
+   const landmark=f.scene({type:"terrain",point:[-6.8,-4.1]})
+   const size=m.plant({plot:"bud-leaf--0"}).size
+   const packet=plantFields.handoff({id:"leaf--0",stable:12000,
+     transform:{translation:[-6.8,landmark.height,-4.1],scale:[size,size,size]},
+     collider:"standing",parts:["stem--0","leaf--0","felled"]},f.tick,event)
+   m.remove("retire",{plot:"bud-leaf--0",event})
+   s.retired=true
+   s.transfer=packet
+   f.change(packet.collider,{enabled:false})
+   f.change("felled",{enabled:true,visible:true})
+   actors["stem--0"]={visible:false}
+   actors["leaf--0"]={visible:false}
+ }
+ if(obs.steps!==s.steps||f.pressed.coating){
+   s.steps=obs.steps
+   s.living=obs.living;s.losses=obs.losses;s.recruits=obs.recruits
+   s.day=obs.day;s.year=obs.year;s.plots=obs.plots
+   s.clock=m.progress({})
+   s.landmark=m.phenotype({plot:"bud-leaf--0"})
+   s.sample=m.phenotype({plot:"bud-poppy--0"})
+   for(let offset=0;offset<obs.plots;offset+=32){
+     const p=m.page({offset})
+     for(let i=0;i<p.count;i++){
+     const id=p.plots[i].slice(4)
+     const size=Math.max(.01,p.size[i]),scale=[size,size,size],alive=p.species[i]!==0&&!p.removed[i]
+     const tint=plantFields.coating(p.tint[i],s.coating===1?1:0,s.coating===2?.9:0)
+     actors[id]={scale,tint,visible:alive&&p.leaves[i]>.045}
+     if(id.indexOf("leaf--")===0)actors["stem--"+id.slice(6)]={scale,visible:alive}
+     if(id.indexOf("fir--")===0)actors["pine--"+id.slice(5)]={scale,visible:alive}
+     if(id.indexOf("poppy--")===0)actors["flowers--"+id.slice(7)]={scale,visible:alive&&p.flowering[i]>.04}
+     }
+   }
+ }
+ const flow=m.flow({}),wind=plantFields.air(flow,[0,0,0])
+ // A short travel delay models an advecting gust along a single transect.
+ // All components at a station consume the same committed field sample.
+ if(!s.front)s.front=[]
+ s.front.unshift(wind)
+ if(s.front.length>13)s.front.pop()
+ const line=[]
+ for(let i=0;i<3;i++){
+   const sample=s.front[Math.min(i*6,s.front.length-1)]
+   const a=plantFields.wind(sample,0,f.tick/60)
+   line.push({tick:sample.sourceTick,weight:a.layers[0].weight})
+   for(const id of ["stem--"+i,"leaf--"+i])
+      actors[id]={...(actors[id]||{}),clip:"",animation:a}
+ }
+ const animation=plantFields.wind(wind,0,f.tick/60)
+ actors["wind-pennant"]={clip:"",animation}
+ if(s.retired){
+   actors["stem--0"].visible=false;actors["leaf--0"].visible=false
+   s.oldCollider=!!f.actors.standing.enabled
+   s.replacement=!!f.actors.felled.enabled
+ }
+ s.windSample={source:wind.source,tick:wind.sourceTick,velocity:wind.velocity,
+     line,flagWeight:animation.layers[0].weight,treeWeight:line[0].weight}
+ if(f.pressed.foot||f.pressed.wheel){
+   if(s.shape)f.change(s.shape,{enabled:false,visible:false})
+   s.shape=f.pressed.foot?"walker":"cart";s.begin=f.tick;s.contacts={}
+ }
+ if(s.shape){
+   const age=f.tick-s.begin,cart=s.shape==="cart"
+   const move=k=>[-11.6+Math.min(28,Math.max(0,k))*.295,4.2]
+   const point=move(age)
+   const sources=age<28?[{from:move(age-1),to:point,radius:cart?1.18:.61,strength:cart?1:.69}]:[]
+   if(age<=28)f.change(s.shape,{enabled:age<28,visible:age<28,translation:[point[0],cart?1.24:1.74,4.2]})
+   let maximum=0
+   for(let i=0;i<12;i++){
+     const hit=plantFields.sweep([-11.5+i*.67,4.2],sources,s.contacts[i],f.tick,35)
+     s.contacts[i]=hit.last
+     const id="grass--"+i
+     actors[id]={...(actors[id]||{}),rotation:hit.rotation}
+     maximum=Math.max(maximum,Math.hypot(...hit.bend))
+   }
+   s.maxBend=maximum
+   s.distant=plantFields.sweep([15,4],sources,null,f.tick).bend
+   if(age>=64)s.shape=""
+ }
+ const label=["Winter","Spring","Summer","Autumn"][obs.season]
+ return {actors,camera,state:s,ui:{title:label+" · "+s.living+" living plots"}}
+}
+return {step}

@@ -1,0 +1,117 @@
+// Gameplay relays observations only from the committed frame. Each independent
+// guest receives a typed control, never another guest's private memory.
+function greet(f){
+ const s=f.state
+ const hand=f.extension("character-animation")
+ if(f.tick===1)hand.methods.reach("greet",{actor:"guide",id:1,slot:2,space:1,
+   relativeTo:null,point:[.39,1.235,.46],orientation:[0,0,0,1],weight:1,
+   priority:55,tolerance:.015,fadeTicks:18,releaseTicks:8})
+ if(f.tick===82)hand.methods.release("rest",{actor:"guide",id:1,fadeTicks:16})
+ s.written=hand.read("guide","PoseInput").written
+ s.holds=hand.read("guide","Posture").active
+}
+function flock(f){
+ const m=f.extension("crowds").methods
+ if(f.tick===1){
+   m.configure("gulls",{group:1,volume:true,style:3,limits:[3.8,8,6,.15],
+     bounds:[7,9.4],weights:[.95,.54,.36,1.3],radii:[.28,2.9,1.2,1]})
+   m.formation("wing",{group:1,columns:4,spacing:[1.02,1.08]})
+   m.move("flight",{group:1,destination:[-.88,8.7,9]})
+ }
+ const q=m.inspect({group:1})
+ f.state.birds=q.members
+ f.state.center=q.center
+}
+function tide(f) {
+ const t=f.tick,b=f.actors.launch,s=f.state
+ if(installed.ocean){
+   const ocean=f.extension("ocean")
+   if(t===1)ocean.methods.configure("sea",{level:0,wind:[2,-2],weather:0,
+     current:[.05,.18],fetch:1100,swellA:[1,0,.046,12],swellB:[0,1,.018,8],
+     seed:12,sources:511,foamLife:1})
+   s.lift=ocean.read("launch","Hull").buoyancy
+ }
+ s.ship=b.translation
+ if(installed.vehicles){
+    const x=f.extension("vehicles"),v=x.methods
+    const point=splitPoint(b.translation,b.rotation,[0,-.4,2.15])
+    const w=f.scene({type:"water",point})
+    s.medium=w.id
+    if(t===1)v.setInputs("power",{target:"launch",id:1,value:[.35,0],owner:1})
+    v.setMedium("seaDrive",{target:"launch",id:1,provider:w.id==="ocean"?4:3,
+      stamp:t-1,height:w.height,velocity:w.velocity,water:true,wetness:1})
+    s.thrust=x.read("launch","Parts").state[0][2]
+ }
+}
+function step(f){
+ const s=f.state,t=f.tick,actors={}
+ if(installed["character-animation"])greet(f)
+ if(installed.crowds)flock(f)
+ if(installed.ocean||installed.vehicles)tide(f)
+ if(installed.fluids){
+    const x=f.extension("destruction")
+    destructionStep(f,gateConfig,actors,x)
+    if(t===18)x.methods.detach("lower",{target:"gate",revision:gateConfig.revision,
+        request:1,group:1,cause:218})
+    const panel=f.actors["gate.piece1"]
+    s.clearance=panel.translation[1]-1
+    s.gateActive=panel.enabled
+    if(t<=18||(panel.enabled && panel.translation[1]< -1.01))releaseGate(f)
+ }
+ if(installed.vegetation){
+    const veg=f.extension("vegetation").methods
+    if(t===1)veg.calendar("season",{day:102,interval:4,days:1})
+    const plant=veg.status({})
+    s.plots=plant.plots
+    if(plant.steps!==s.days && t>1){
+      const page=veg.page({offset:0})
+      s.herb=veg.plant({plot:"herbs"})
+      const z=Math.max(.01,page.size[0])
+      actors.herbs={visible:page.species[0]!==0,tint:page.tint[0],scale:[z,z,z]}
+    }
+    s.days=plant.steps
+ }
+ if(installed.cloth){
+    const fabric=f.extension("cloth").methods.inspect({target:"pennant"})
+    s.sailTick=fabric.tick
+    s.sailLoad=fabric.reaction
+ }
+ if(installed.atmosphere){
+   const air=f.extension("atmosphere").methods
+   if(t===1){
+      air.configure("coast",{seed:73,center:[0,40,0],span:[800,240,600]})
+      air.setRegion("wind",{id:0,mask:4,wind:[4,0,-3]})
+   }
+   if(t===55)air.setRegion("gust",{id:0,mask:512,gust:[1.5,.4,-1.2]})
+   if(f.pressed.gust){
+      s.backwind=!s.backwind
+      s.change=t
+      s.requests=(s.requests||0)+1
+      air.setRegion("pilot",{id:0,mask:4,wind:s.backwind?[-7,0,2]:[4,0,-3]})
+   }
+   const sample=air.sample({point:[0,2,0]})
+   s.weatherTick=sample.tick
+   s.wind=sample.wind
+   if(t>=2)for(const id of ["ocean","cloth","vegetation"]){
+      if(!installed[id])continue
+      const extra=id==="cloth"?{target:"pennant"}:{}
+      const m=f.extension(id).methods
+      const flow=m.flow(extra)
+      s[id+"Stamp"]=flow.sourceTick
+      m.airflow(id+"Link",{...extra,enabled:sample.active&&sample.windAvailable,
+          sourceTick:sample.tick,mean:sample.mean,gust:sample.gust,responseTicks:id==="ocean"?3:0})
+   }
+ }
+ for(const [id,ack] of Object.entries(f.results)){
+   if(ack?.accepted===false) {
+      s.issues++
+      s.error={id,code:ack.code||0,tick:t}
+   }
+ }
+ s.tick=t
+ const camera=t<48?{eye:[9.4,5.8,12.5],target:[1.5,2.1,.9],fov:55}:
+  t<86?{eye:[4.8,3.25,7.9],target:[.72,2.2,2.02],fov:41,cut:t===48}:
+       {eye:[9,1.45,7],target:[4.8,1,1],fov:49,cut:t===86}
+ return {actors,camera}
+}
+return {step}

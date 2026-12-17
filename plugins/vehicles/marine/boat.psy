@@ -1,0 +1,145 @@
+// @use scene
+// One hull, multiple independent providers. The script forwards metered water
+// and steering inputs. Each package retains ownership of its own loads.
+const {spec}=ctx.input.data
+const active=ctx.input.packages
+const controls={move:false,look:false,actions:[
+  {id:"ahead",key:"KeyW",label:"Ahead",button:0},
+  {id:"astern",key:"KeyS",label:"Astern",button:1},
+  {id:"port",key:"KeyA",label:"Port",button:2},
+  {id:"starboard",key:"KeyD",label:"Starboard",button:3},
+  {id:"view",key:"Space",label:"Switch view",button:4}]}
+if(active.cloth)controls.actions=controls.actions.filter(a=>a.id!=="ahead"&&a.id!=="astern")
+const ramp=spec.ramp
+const floor={form:"flat",water:"sea",elevation:-2,waterColor:"#234e5a",
+  hydrology:{bodies:[{id:"bay",kind:"ocean",height:0,flow:spec.current,drag:1.82}]},
+  turf:"#878771",beach:"#b8a382"}
+if(ramp){
+  const cm=[]
+  for(let j=0;j<=32;j++)for(let i=0;i<=32;i++){
+    const z=-64+4*j
+    cm.push(Math.round(100*Math.max(-2,Math.min(2,(-z-9)*.13))))
+  }
+  floor.field={origin:[-64,-64],spacing:4,columns:33,rows:33,cm}
+  floor.elevation=0
+}
+begin("The Slipway",active.cloth?"Steer under sail with the motor off.":ramp?"Take an amphibious launch onto land.":"Pilot a launch across the current.",
+ {sun:[-.52,.35,-.76],sunStrength:2.75,wind:1.38,rain:0,clouds:.4,vegetation:0,waterY:0,
+  exposure:.83,fog:.8},
+ {sdk:{version:1},controls,state:{view:0,issues:0},
+  ui:{title:"The slipway",style:"precision",eyebrow:"OuterEngine    /    Vehicles",
+      accent:"#efb655",start:"Cast off",tips:(active.cloth?"":"W and S set thrust. ")+"A and D turn. Space switches views."}},
+ [7,3.8,13],[0,1,6],45,floor)
+const body=spec.body
+shape("launch",[0,2.15,6],{kind:"box",size:[.06,.06,.06],color:"#172337"},
+      {Body:body,Driver:{}})
+// A chined displacement hull with a tapered bow and a shallow transom.
+const port="#112c40",cream="#eee0ba",safety="#cc5423",brass="#ae8851",timber="#836042"
+const rows=[[-2.61,.04,.21],[-2.25,.42,.1],[-1.75,.78,.03],[-.85,.98,.0],
+            [0,1.,0],[1.32,.98,0],[2.16,.87,.04],[2.45,.76,.09]]
+const pieces=[]
+function strip(id,at,size,color,emission=0){
+ pieces.push({kind:"box",translation:at,size,color,emission})
+}
+function pole(a,b,r,c){pieces.push(segmentPart(a,b,r,undefined,{color:c,segments:8}))}
+function band(lo,hi,c,a,b){
+ const positions=[],indices=[]
+ for(let j=0;j<rows.length;j++){
+   const [z,w,raised]=rows[j]
+   for(const side of [-1,1]){
+     positions.push([side*w*lo,a+raised,z],[side*w*hi,b+raised,z])
+   }
+   if(j>0){
+     const i=4*j
+     indices.push(i-4,i,i+1,i-4,i+1,i-3,i-2,i-1,i+3,i-2,i+3,i+2)
+   }
+ }
+ for(const i of [0,28])indices.push(i,i+1,i+2,i+1,i+3,i+2)
+ pieces.push({kind:"mesh",positions,indices,color:c,roughness:.43})
+}
+band(.50,.88,"#832f22",-.64,-.09)
+band(.88,.97,port,-.09,.38)
+band(.97,.997,cream,.38,.44)
+band(.997,1,port,.44,.53)
+band(1,.996,brass,.53,.6)
+// Close the keel and follow the sheer of the hull at every deck station.
+// The narrow dark bands are caulk between the boards.
+function strake(lo,hi,y,c){
+ const positions=[],indices=[]
+ for(const [z,w,rise] of rows){
+   const k=positions.length
+   positions.push([w*lo,y+rise,z],[w*hi,y+rise,z])
+   if(k)indices.push(k-2,k,k-1,k-1,k,k+1)
+ }
+ pieces.push({kind:"mesh",positions,indices,color:c,roughness:.58})
+}
+strake(-.50,.50,-.64,"#611d16")
+strake(-1,1,.571,"#38231a")
+for(let i=-6;i<6;i++)strake(i/6+.003,(i+1)/6-.003,.577,
+  ["#855033","#7e4628","#935538","#88472c"][Math.abs(i)%4])
+pole([-.76,.748,2.45],[.76,.748,2.45],.052,cream)
+for(const z of [1.12,1.8]){
+ strip("locker",[0,.72,z],[1.46,.23,.32],port)
+ strip("cover",[0,.86,z],[1.52,.067,.36],timber)
+}
+for(const side of [-1,1]){
+ strip("cleat",[.53*side,.724,2.23],[.205,.074,.064],cream)
+ pole([side*.53,.61,2.23],[side*.53,.724,2.23],.06,brass)
+}
+for(const side of [-1,1]){
+ for(let j=1;j<rows.length;j++){
+   const [z,w,h]=rows[j]
+   const [z0,w0,h0]=rows[j-1]
+   pole([side*w,h+.66,z],[side*w0,h0+.66,z0],.052,cream)
+ }
+ for(const z of [-.94,-.34,.26,.86,1.46]){
+   pole([.98*side,.51,z],[.985*side,.78,z],.027,brass)
+ }
+ pole([side*.985,.78,1.46],[side*.985,.78,-.94],.034,brass)
+}
+if(active.cloth){
+ pole([0,.52,-.46],[0,4.05,-.46],.07,timber)
+ for(const y of [1.42,3.82])pole([-1.6,y,-.46],[1.6,y,-.46],.056,timber)
+ for(const side of [-1,1])pole([0,4,-.46],[.97*side,.58,1.8],.015,"#44403c")
+}else{
+ strip("cabin",[0,.83,.21],[1.38,.52,1.53],cream)
+ strip("glass",[0,1.385,.21],[1.29,.66,1.38],"#243d4d")
+ strip("roof",[0,1.74,.21],[1.58,.102,1.63],cream)
+ for(const side of [-1,1]){
+   for(const z of [-.47,.21,.89])strip("frame",[.64*side,1.39,z],[.081,.64,.067],cream)
+   strip("lamp",[.69*side,1.83,.42],[.12,.12,.14],side>0?"#2fc369":"#ed4628",1.3)
+ }
+ strip("frame",[0,1.39,-.483],[.05,.64,.052],cream)
+ pole([0,1.8,.67],[0,2.8,.67],.043,cream)
+ pole([0,1.8,.67],[0,2.22,.67],.28,safety)
+ pole([0,2.18,.67],[0,2.25,.67],.29,"#241b16")
+}
+for(let start=0;start<pieces.length;start+=52)parts("outfit"+start,[0,0,0],pieces.slice(start,start+52),{},"launch")
+if(ramp){
+  for(let i=0;i<4;i++){
+    const [x,y,z,r]=spec.components.vehicles.Vehicle.mounts[i],s=Math.sign(x),items=[]
+    for(const [offset,radius,width,color] of [[0,r,.28,"#161c20"],[.13,.253,.045,cream],
+          [.15,.208,.026,port],[.18,.105,.056,brass],[.21,.046,.036,safety]]){
+      items.push({kind:"cylinder",size:[radius*2,width,radius*2],translation:[s*offset,0,0],
+          bevel:.008,rotation:bank(Math.PI/2),color,segments:32})
+    }
+    for(let j=0;j<24;j++){
+      const a=j*Math.PI/12
+      items.push({kind:"box",translation:[0,.355*Math.cos(a),.355*Math.sin(a)],
+       rotation:tilt(a),color:"#212124",size:[.26,.021,.062]})
+      if(j%4===0)items.push({kind:"box",translation:[s*.16,.132*Math.cos(a),.132*Math.sin(a)],
+          rotation:tilt(a),size:[.023,.18,.044],color:cream})
+    }
+    parts("wheel"+i,[x,.2,z+6],items,{Driver:{}})
+  }
+}
+route("cross",210,[[1,{}],[20,{ahead:1}],[90,{ahead:1,starboard:1}],
+  [152,{ahead:1,view:1}],[155,{ahead:1}],[190,{}]],
+  {"state/view":1,"state/issues":0})
+let result=await assemble()
+for(const item of ctx.input.releases){
+ result=await call("plugin.package.install",{...item,base:result.revision,requestKey:ctx.task+"/"+item.id})
+}
+const done=await call("scene.patch",{base:result.revision,ops:[{op:"component.set",
+   entity:"launch",component:"Extensions",value:spec.components}],requestKey:ctx.task+"/mount"})
+return {revision:done.revision}

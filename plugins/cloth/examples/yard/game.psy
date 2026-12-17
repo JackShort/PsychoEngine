@@ -1,0 +1,50 @@
+function step(f) {
+  const s=f.state, p=f.pressed, e=f.extension("cloth")
+  if(p.wind)s.weather=(s.weather+1)%3
+  if(p.gust)s.surge=65
+  if(p.turn)s.direction=-s.direction
+  if(p.view)s.view=(s.view+1)%3
+  if(f.results.opened&&!f.results.opened.accepted || f.results.repaired&&!f.results.repaired.accepted ||
+     f.results.clasp&&!f.results.clasp.accepted)s.failed=true
+  if(f.results.clasp&&f.results.clasp.accepted)s.released=!s.released
+  if(p.mend){
+    s.failed=false
+    e.methods.reset("repaired",{target:"sail"})
+  }else if(p.tear||p.stitch){
+    const partial=p.stitch&&s.indexed
+    e.methods.cut("opened",{target:"sail",seam:s.seam,first:partial?3:1,last:partial?5:(s.indexed?8:6)})
+  }
+  if(p.overlay&&s.indexed){
+    s.overlay=(s.overlay+1)%6
+    e.write("sail","Surface",{overlay:s.overlay})
+    e.write("mantle","Surface",{overlay:s.overlay})
+  }
+  if(p.clasp&&s.indexed){
+    if(!s.released)e.methods.release("clasp",{target:"mantle",attachment:s.clasp})
+    else e.methods.attach("clasp",{target:"mantle",attachment:s.clasp,mode:0,space:0,
+                                  point:[0,0,0],entity:"mantle"})
+  }
+  const t=f.tick*f.dt
+  const peak=Math.sin(Math.PI*s.surge/65)
+  s.surge=Math.max(0,s.surge-1)
+  const mean=[0,3.9,7.3][s.weather]+peak*5.3
+  const gust=mean*(1+.17*Math.sin(3.7*t)+.08*Math.sin(9.37*t))
+  const x=gust*(.36+.14*Math.sin(1.8*t))
+  const z=gust*s.direction
+  const weather=s.weather===0?0:.8*s.direction
+  e.write("sail","Fabric",{wind:[x,0,z]})
+  e.write("mantle","Fabric",{wind:[x*1.32,.14*Math.sin(2*t),z*.44]})
+  const rig=e.methods.inspect({target:"sail"})
+  const cloak=e.read("mantle","Fabric")
+  s.load=Math.round(Math.abs(rig.reaction[2]))
+  s.speed=Math.round(10*Math.sqrt(rig.wind[0]*rig.wind[0]+rig.wind[2]*rig.wind[2]))*.1
+  s.cut=rig.torn!==0
+  s.opening=Math.round(rig.opening*100)
+  s.contacts=cloak.contacts
+  const camera=[
+    {eye:[2.12,2.47,7.75],target:[0,1.85,0],fov:36},
+    {eye:[3.86,2.02,4.45],target:[1.99,1.49,.62],fov:37},
+    {eye:[-3.32,1.84,4.82],target:[-1.05,2.07,.14],fov:38}][s.view]
+  return {camera,weather:{wind:weather},ui:{speed:s.speed,load:s.load,open:s.opening,torn:s.cut,view:s.view,contacts:s.contacts,direction:s.direction,gust:s.surge,wind:s.weather,overlay:s.overlay,failed:s.failed,released:s.released}}
+}
+return {step}

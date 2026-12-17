@@ -1,0 +1,67 @@
+// An optional woodland task. Growth and competition belong to the guest.
+// This project chooses when to sow and when recovery is sufficient.
+function tend(f,s,plots,m){
+ s.seasonName=["Winter","Spring","Summer","Autumn"][plots.season]
+ if(f.pressed.gap){
+   if(f.tick>1&&!f.pressed.season)m.calendar("hold",{day:plots.day,interval:4,days:0})
+   s.care={start:f.tick,before:plots.living,low:plots.living,recruits:plots.recruits,
+           sampled:false,seeded:false,complete:false}
+ }
+ const c=s.care
+ if(!c||c.complete||f.tick===c.start)return
+ c.low=Math.min(c.low,plots.living)
+ c.sampled=true
+ c.target=Math.min(plots.plots-(s.retired?1:0),c.low+Math.max(1,Math.ceil((c.before-c.low)*.8)))
+ if(f.pressed.grow)c.seeded=true
+ if(c.seeded&&plots.living>=c.target&&plots.recruits>c.recruits){
+    c.complete=true
+    c.end=f.tick
+    if(s.growing&&!f.pressed.season&&!f.pressed.grow){
+      s.growing=false
+      m.calendar("rest",{day:plots.day,interval:4,days:0})
+    }
+ }
+}
+function crossMeadow(f,s,actors,camera){
+ if(f.pressed.foot||f.pressed.wheel){
+   if(s.shape&&s.shape!==(f.pressed.foot?"walker":"cart"))f.change(s.shape,{enabled:false,visible:false})
+   s.shape=f.pressed.foot?"walker":"cart";s.begin=f.tick;s.contacts={}
+ }
+ if(s.view===4&&s.tracking)Object.assign(camera,s.tracking)
+ if(!s.shape)return
+ const age=f.tick-s.begin,cart=s.shape==="cart",duration=cart?118:205
+ const move=k=>[-11.6+Math.min(duration,Math.max(0,k))*8.26/duration,4.2]
+ const point=move(age)
+ const sources=age<duration?[{from:move(age-1),to:point,radius:cart?1.18:.61,strength:cart?1:.69}]:[]
+ if(age<=duration){
+   const [x,z]=point,h=f.scene({type:"terrain",point:[x,z]}).height
+   const gaze=x+(cart?.07:.19)
+   s.tracking={eye:[gaze+.94,h+2.26,7.84],target:[gaze,h+(cart?.47:.82),4.2],fov:46}
+   if(s.view===4)Object.assign(camera,s.tracking)
+   const walk=age<duration&&!cart,drive=age<duration&&cart,d=x+11.6
+   const step=Math.sin(d*4.84),rise=.043*step*step
+   const place=(show,lift,side,turn=0)=>({visible:show,translation:[x,h+lift,z+side],
+       rotation:[0,0,Math.sin(turn*.5),Math.cos(turn*.5)]})
+   // The original kinematic colliders keep their identities. These
+   // decorative pieces have no collision shapes or gameplay state.
+   f.change(s.shape,{enabled:age<duration,visible:false,translation:[x,h+(cart?.445:.84),z]})
+   actors.tender=place(walk,.82+rise,0)
+   actors.handL=place(walk,1.32+rise,.232,-.43*step)
+   actors.handR=place(walk,1.32+rise,-.232,.43*step)
+   actors.bootL=place(walk,.82+rise,.1,.52*step)
+   actors.bootR=place(walk,.82+rise,-.1,-.52*step)
+   actors.barrow=place(drive,.34,0)
+   actors.tyreL=place(drive,.315,.46,-d/.315)
+   actors.tyreR=place(drive,.315,-.46,-d/.315)
+ }
+ let maximum=0
+ for(let i=0;i<12;i++){
+   const hit=plantFields.sweep([-11.5+i*.67,4.2],sources,s.contacts[i],f.tick,35)
+   s.contacts[i]=hit.last
+   actors["grass--"+i]={...(actors["grass--"+i]||{}),rotation:hit.rotation}
+   maximum=Math.max(maximum,Math.hypot(...hit.bend))
+ }
+ s.maxBend=maximum
+ s.distant=plantFields.sweep([15,4],sources,null,f.tick).bend
+ if(age>=duration+36)s.shape=""
+}

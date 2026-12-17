@@ -1,0 +1,81 @@
+// One owner per collection. Keep memory in f.state, including save and replay.
+// Caller decides how a refusal affects gameplay. Each queued command has a
+// separate caller key and a serial that survives ordinary release retries.
+function destructionControl(f,cfg,memory,actors,extension){
+ const {target,revision}=cfg
+ const reject=(code,detail)=>({queued:false,code,detail})
+ const codes=["committed","unavailable","stale","serial","range","empty","pool",
+              "budget","occupied","conflict","busy","missing","permission"]
+ const reason=code=>codes[code]||"failed"
+ const fail=(code,detail)=>({available:false,code,detail,receipts:{},changing:false,
+        send:()=>reject(code,detail),repeat:()=>reject(code,detail)})
+ if(!extension)return fail(1,"Destruction is unavailable")
+ // Static mounts and free assemblies can request owner IDs only when
+ // transferring bodies. Never skip the initial or moving-support map.
+ const sparse=cfg.ownerReads==="changes" && !cfg.support &&
+     memory.target===target && memory.revision===revision
+ const pulse=sparse&&extension.methods.signal({target})
+ const maps=!sparse||pulse.effective===f.tick
+ const settings=maps?extension.methods.handoff({target}):pulse
+ if(!settings.available)return fail(1,"Missing binding for "+target)
+ if(settings.revision!==revision||memory.revision!==undefined&&memory.revision!==revision)
+    return fail(2,"Rebind the collection and start a fresh command ledger")
+ if(memory.target!==undefined&&memory.target!==target)
+    return fail(2,"Use a separate ledger for "+target)
+ const handoff=maps?destructionStep(f,cfg,actors,extension,settings):
+    {available:true,code:settings.status,changing:false,activated:[],retired:[]}
+ if(!handoff.available)return fail(1,"Missing handoff for "+target)
+ const receipts={}
+ for(const item of memory.waiting||[]){
+   const r=f.results[item.key]
+   if(!r)throw Error("Missing receipt "+item.key+" for "+target)
+   if(memory.latest?.serial===item.serial)memory.latest.accepted=r.accepted
+   receipts[item.label]={...r,reason:reason(r.code),request:item.serial,retry:item.retry,
+      operation:item.operation}
+ }
+ memory.target=target
+ memory.revision=revision
+ memory.waiting=[]
+ if(!memory.next){
+    memory.next=Math.max(settings.lastRequest,settings.lastCue)+1
+ }
+ const permitted=["detach","connect","anchor","restore","impulse","apply","cancel","cue","retire"]
+ const operations={}
+ function queue(label,operation,input,serial,retry){
+    if(typeof label!=="string"||label.length<1||label.length>31||label.startsWith("_")
+       ||Object.keys(operations).includes(label))return reject(3,"Use a unique word for each receipt")
+    if(!permitted.includes(operation))return reject(4,"Unsupported collection operation")
+    if(serial>4294967295)return reject(3,"Request counter exhausted")
+    const key="dc"+target+"_"+label
+    extension.methods[operation](key,{...input,target,revision,request:serial})
+    operations[label]=true
+    memory.waiting.push({key,label,operation,serial,retry})
+    return {queued:true,request:serial}
+ }
+ function send(label,operation,args={}){
+    const input={}
+    for(const [key,value] of Object.entries(args))input[key]=Array.isArray(value)?value.slice():value
+    for(const k of ["target","revision","request"])
+       if(k in input)return reject(3,"Envelope fields belong to the collection controller")
+    for(const [field,map] of [["group",cfg.groups],["bond",cfg.bonds]]){
+       const v=input[field]
+       if(typeof v!=="string")continue
+       if(!Object.keys(map).includes(v))return reject(5,"Unknown "+field+" "+v)
+       input[field]=map[v]
+    }
+    const serial=memory.next
+    const result=queue(label,operation,input,serial,false)
+    if(result.queued){
+       memory.next++
+       memory.latest={operation,input,serial}
+    }
+    return result
+ }
+ function repeat(label){
+    const m=memory.latest
+    if(!m?.accepted)return reject(3,"Wait for a successful receipt before retrying")
+    return queue(label,m.operation,m.input,m.serial,true)
+ }
+ return {...handoff,receipts,send,repeat,reason:reason(handoff.code),
+         supported:settings.supported,sequence:settings.sequence}
+}

@@ -1,0 +1,102 @@
+// Vehicle presentation helpers. Units are metres and radians. Wheel-local +X
+// is the spin axis. The helper never mutates physical components or controls.
+function vehicleTireProfile(spec){
+ const valid=x=>Number.isFinite(x)&&x>=0
+ const {radius,halfWidth,hub,tread}=spec
+ if(!valid(radius)||radius===0||!valid(halfWidth))throw new Error("wheel.radius or halfWidth")
+ let cast=Math.hypot(radius,halfWidth)
+ let tooth=null
+ if(tread){
+   const {count,reach,halfDepth}=tread
+   if(!Number.isInteger(count)||count<3||!valid(reach)||reach===0||!valid(halfDepth)||!valid(tread.halfWidth))
+     throw new Error("wheel.tread dimensions or count")
+   cast=Math.max(cast,Math.hypot(reach,halfDepth,tread.halfWidth))
+   tooth={step:2*Math.PI/count,angle:Math.atan2(halfDepth,reach),
+          corner:Math.hypot(reach,halfDepth),side:tread.halfWidth}
+ }
+ if(hub){
+   if(!valid(hub.radius)||hub.radius===0||!valid(hub.halfWidth))throw new Error("wheel.hub dimensions")
+   cast=Math.max(cast,Math.hypot(hub.radius,hub.halfWidth))
+ }
+ return {radius,halfWidth,hub:hub||null,tooth,cast}
+}
+
+// Project a unit surface normal, already transformed into wheel-local axes.
+// Nearest angular corner gives the same support as testing all tread blocks.
+function vehicleTireReach(profile,normal){
+ const a=Math.min(1,Math.abs(normal[0]))
+ const radial=Math.sqrt(1-a*a)
+ const {radius,halfWidth,hub,tooth}=profile
+ let hit=radial*radius+a*halfWidth
+ if(hub)hit=Math.max(hit,radial*hub.radius+a*hub.halfWidth)
+ if(tooth){
+   const phi=Math.atan2(-normal[2],-normal[1])
+   const near=x=>Math.abs(x-Math.round(x/tooth.step)*tooth.step)
+   const angle=Math.min(near(phi+tooth.angle),near(phi-tooth.angle))
+   hit=Math.max(hit,radial*tooth.corner*Math.cos(angle)+a*tooth.side)
+ }
+ return hit
+}
+
+function vehicleWheelSupports(f,car,p,q,owner,options){
+ function product(a,b){
+   const [x,y,z,w]=a,[i,j,k,r]=b
+   return [w*i+x*r+y*k-z*j,w*j-x*k+y*r+z*i,w*k+x*j-y*i+z*r,w*r-x*i-y*j-z*k]
+ }
+ function rotate(q,v){
+   const [x,y,z,w]=q,[a,b,c]=v
+   const u=2*(y*c-z*b),h=2*(z*a-x*c),k=2*(x*b-y*a)
+   return [a+w*u+y*k-z*h,b+w*h+z*u-x*k,c+w*k+x*h-y*u]
+ }
+ const dot3=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+ const along=(a,b,d)=>[a[0]+b[0]*d,a[1]+b[1]*d,a[2]+b[2]*d]
+ function unit(axis,index){
+   const n=Math.hypot(...axis)
+   if(!(n>.0001))throw new Error("wheel direction "+index)
+   return axis.map(v=>v/n)
+ }
+ const filter={ignore:owner,sensors:false,terrain:options.terrain??true,
+               layer:options.layer??1,mask:options.mask??car.mask??4294967295,limit:8}
+ const queries=[],probes=[],poses=[]
+ const selected=options.selected??-1
+ const active=options.ground?.active??-1
+ for(let i=0;i<car.count;i++){
+   poses.push(null)
+   if(!filter.mask||!(selected&active&(1<<i)))continue
+   const [x,y,z,physical]=car.mounts[i]
+   const steer=-car.wheels[i][1]/2,spin=-car.wheels[i][3]/2
+   const axis=options.ground?.axes?.[i]||[0,-1,0]
+   const down=rotate(q,unit(axis,i))
+   const point=along(p,rotate(q,[x,y,z]),1)
+   const roller=options.profiles?.[i]||options.profile
+   if(!roller||!(roller.cast>0))throw new Error("missing tire profile "+i)
+   const local=options.orientations?.[i]
+   const rotation=product(q,local?unit(local,i):product(
+      [0,Math.sin(steer),0,Math.cos(steer)],[Math.sin(spin),0,0,Math.cos(spin)]))
+   const axle=unit(rotate(rotation,[1,0,0]),i)
+   const upper=unit(rotate(rotation,[0,1,0]),i)
+   const forward=unit(rotate(rotation,[0,0,1]),i)
+   const margin=Math.max(.05,.36*physical)+Math.max(0,roller.cast-physical)
+   const reach=car.struts[i][0]+margin+.001
+   probes.push({i,point,down,rotation,axle,upper,forward,roller,margin})
+   queries.push({type:"sweep",shape:{type:"sphere",radius:roller.cast},
+        translation:along(point,down,-margin),displacement:down.map(n=>n*reach),filter})
+ }
+ if(!queries.length)return poses
+ for(const [j,hits]of f.scene(queries).entries()){
+   const {i,point,down,rotation,axle,upper,forward,roller,margin}=probes[j]
+   const [rest,travel]=car.struts[i]
+   let free=rest,support=""
+   for(const hit of hits){
+     const n=hit.normal,incidence=-dot3(n,down)
+     if(incidence<.35)continue
+     const projection=vehicleTireReach(roller,[dot3(n,axle),dot3(n,upper),dot3(n,forward)])
+     const distance=hit.distance-margin+(roller.cast-projection-hit.penetration)/incidence
+     if(distance<free){support=hit.id;free=distance}
+   }
+   const extension=Math.max(rest-travel,free)
+   poses[i]={translation:along(point,down,extension),rotation,support,extension,
+             stop:extension-free,atHitLimit:hits.length===filter.limit}
+ }
+ return poses
+}

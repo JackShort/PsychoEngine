@@ -1,0 +1,144 @@
+// Read one committed collection from an authorized, existing development run.
+// Use script.run, or use this exact source through script_run over MCP.
+// No writes, new session, clock advancement, replay or browser privileges.
+const q=ctx.input||{}
+const reject=(code,detail,extra={})=>({ok:false,code,detail,...extra})
+const op=q.op??"profile"
+const actions=["profile","events","members","connections","pending"]
+if(op==="describe")return {ok:true,actions,
+  required:["run","target"],optional:["op","expectedTick","expectedDigest","revision","after","limit","cursor"],
+  pages:"Use cursor for more of the same snapshot. Start after the last sequence to tail events on later ticks."}
+if(!actions.includes(op))return reject("operation","Choose a supported operation",{actions})
+const {run,target}=q
+if(!run||!target)return reject("missing","Supply run and target")
+const page=q.cursor||null
+const start=q.after??page?.after??0,limit=q.limit??32
+if(!Number.isInteger(start)||start<0||!Number.isInteger(limit)||limit<1||limit>96)
+    return reject("range","after is nonnegative and limit is 1–96")
+const stamp=await call("play.inspect",{run})
+const {tick,digest}=stamp
+const same=(a,b)=>a===undefined||a===b
+if(!same(q.expectedTick,tick)||!same(q.expectedDigest,digest))
+    return reject("stale","The run advanced or was rewound",{run,tick,digest})
+if(page&&(page.run!==run||page.target!==target||page.op!==op||
+        page.tick!==tick||page.digest!==digest||page.after!==start))
+    return reject("cursor","Cursor belongs to a different operation or snapshot",{tick,digest})
+const record=await call("play.actors",{run,id:target,fields:["extensions"]})
+const row=record.rows.find(a=>a.id===target)?.extensions?.destruction
+if(!row||!row.History)return reject("binding","No active collection or emitter on "+target)
+const {Collection:c,Dispatch:d,Links:l,History:h,Debris:e}=row
+const revision=c?.revision??e?.revision
+if(page&&page.revision!==revision)return reject("cursor","Cursor collection changed",{revision})
+if(!same(q.revision,revision))return reject("revision","Collection revision changed",{revision})
+const close=await call("play.inspect",{run})
+if(record.tick!==tick||close.tick!==tick||close.digest!==digest)
+   return reject("advanced","The run changed while reading. Retry the complete observation.")
+const pin={run,target,op,tick,digest,revision}
+const meta={ok:true,...pin,source:record.source,project:ctx.revision}
+const bit=(words,i)=>(words[i>>>5]&(1<<(i&31)))!==0
+const aggregate=(list,select=true)=>{
+   const masks=Object.create(null)
+   if(!select)return masks
+   for(let i=0;i<c.count;i++){const id=list[i];masks[id]=((masks[id]||0)|(1<<i))>>>0}
+   return masks
+}
+function snapshot(rows,through,missed=0) {
+ const after=rows.length?rows[rows.length-1].sequence:start
+ const more=after<through
+ if(start>through)return reject("future","Offset is ahead of this snapshot",{through})
+ return {...meta,rows,after,through,missed,more,cursor:more?{...pin,after}:null}
+}
+if(op==="events"){
+ const r=destructionJournal(target,h,start,limit,row.ContactTail)
+ return {...snapshot(r.rows,r.through,r.missed),oldest:r.oldest}
+}
+if(op==="profile"){
+ const stages=stamp.extensions?.destruction
+ const {simulation,emitters:sources}=destructionCounters(row)
+ return {...meta,journal:{through:h.sequence,capacity:h.tick.length,contactCapacity:row.ContactTail?.part.length??0},simulation,
+         emitters:sources,plugin:stages,scope:"Committed counters. Plugin channel sizes include every emitter."}
+}
+if(!c||!d||!l)return reject("cosmetic","This emitter has no physical assembly")
+if(op==="members"){
+ const owners=aggregate(d.now),planned=aggregate(d.next,!!d.effective),rows=[]
+ for(let i=start;i<c.count&&rows.length<limit;i++){
+    const mask=(1<<i)>>>0,owner=d.now[i],next=d.effective?d.next[i]:owner
+    rows.push({sequence:i+1,mask,part:c.part[i],material:c.material[i],owner,members:owners[owner],
+       pinned:!!(d.pins&mask),supported:!!(d.supported&mask),asleep:!!(d.sleep&mask),
+       next,moving:owner!==next,projected:d.effective?planned[next]:owners[owner]})
+ }
+ return {...snapshot(rows,c.count),effective:d.effective}
+}
+const links=[]
+for(let k=0;k<c.bonds;k++){
+ const failed=bit(l.failed,k),goal=bit(l.goal,k)
+ const staged=!!d.effective&&bit(d.plan,k)!==failed
+ if(op==="pending"&&!staged&&failed===goal)continue
+ links.push({sequence:links.length+1,bond:l.id[k],members:l.edge[k],local:l.centre[k],
+     failed,goal,staged,effective:staged?d.effective:null,material:l.material[k],
+     threshold:l.threshold[k],input:l.input[k],weight:l.weight[k],retained:l.retained[k],
+     cause:l.cause[k],at:l.at[k]})
+}
+return {...snapshot(links.slice(start,start+limit),links.length),pins:d.pins,goalPins:d.goalPins,
+        nextPins:d.effective?d.planPins:d.pins,effective:d.effective,restoring:d.restoring}
+
+// Shared committed reads. Keep these functions independent of ctx and call.
+function destructionCounters({Collection:c,Dispatch:d,Debris:e}){
+ const sources=e?{capacity:e.capacity,allocated:e.allocated,requested:e.allocated+e.dropped,
+         dropped:e.dropped,expired:e.expired,evicted:e.evicted,cleaned:e.cleaned,
+         sources:e.sources,through:e.through,airTick:e.airTick}:null
+ const groups=Object.create(null)
+ if(d)for(let i=0;i<c.count;i++){
+   const id=d.now[i]
+   groups[id]=((groups[id]||0)|(1<<i))>>>0
+ }
+ const active=Object.keys(groups).filter(id=>(groups[id]&d.supported)===0)
+ const sleeping=active.filter(id=>(groups[id]&d.sleep)!==0).length
+ const simulation=d?{asOf:d.stateTick,status:d.status,actors:Object.keys(groups).length,
+         active:active.length,sleeping,awake:active.length-sleeping,physicalPool:d.poolSize,
+         members:c.count,joins:c.bonds,pending:d.pending,effective:d.effective,topology:d.topology,
+         contacts:d.contactCount,impacts:d.impactCount,affected:d.loadedBonds,
+         dropped:d.truncated,extraContacts:d.extraContacts,overflowBodies:d.overflowBodies}:null
+ return {simulation,emitters:sources}
+}
+function destructionJournal(target,h,start=0,limit=Number.MAX_SAFE_INTEGER,extra=null){
+// Match the public key() algorithm including non-ASCII UTF-8 identifiers.
+function entityKey(value){
+ let hash=2166136261
+ const put=b=>{hash=Math.imul(hash^b,16777619)>>>0}
+ for(const letter of value){
+    const n=letter.codePointAt(0)
+    if(n<128){put(n);continue}
+    if(n<2048)put(192|(n>>6))
+    else{
+       if(n<65536)put(224|(n>>12))
+       else {put(240|(n>>18));put(128|((n>>12)&63))}
+       put(128|((n>>6)&63))
+    }
+    put(128|(n&63))
+ }
+ return hash
+}
+ const labels=["none","break","detach","restore","landing","contact","sleep","wake","repair",
+               "anchor","impact","water","burst"]
+ const first=h.sequence?h.lost+1:0
+ const salt=Math.imul(entityKey(target),0x45d9f3b)>>>0
+ const rows=[]
+ for(let sequence=Math.max(first,start+1);sequence<=h.sequence&&rows.length<limit;sequence++){
+    if(sequence>h.extraFrom&&sequence<=h.extraTo){
+       if(!extra)throw Error("No contact appendix on "+target)
+       const i=sequence-h.extraFrom-1
+       rows.push({sequence,id:(salt+sequence)%4294967295+1,event:"contact",cosmetic:false,
+          tick:extra.tick,kind:5,point:[extra.x[i],extra.y[i],extra.z[i]],bond:0,
+          part:extra.part[i],cause:extra.cause[i],material:extra.material[i],input:extra.input[i],applied:0})
+       continue
+    }
+    const physical=h.regular-(h.sequence-sequence)+(sequence<=h.extraFrom?h.extraTo-h.extraFrom:0)
+    const index=(physical-1)%h.tick.length,kind=h.kind[index]
+    const item={sequence,id:(salt+sequence)%4294967295+1,event:labels[kind],cosmetic:kind===11||kind===12}
+    for(const name of ["tick","kind","point","bond","part","cause","material","input","applied"])
+       item[name]=h[name][index]
+    rows.push(item)
+ }
+ return {rows,through:h.sequence,missed:Math.max(0,first-start-1),oldest:first}
+}

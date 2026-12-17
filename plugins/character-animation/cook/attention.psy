@@ -1,0 +1,200 @@
+// Attach a weighted joint layer to a set of unclaimed authored or controller actors.
+// The assets must already be pinned through plugin.animation.bind.
+// Optional, offline only. Use with a fixed trajectory whose full committed
+// roots are known at every ranking. Leave ordinary gameplay unbounded.
+function selectRoute(route,plan,roster) {
+  if(!route||typeof route!=="object"||Array.isArray(route)||
+      Object.keys(route).some(k=>!["through","padding","samples"].includes(k)))
+    throw Error("Expected route.through, route.padding and route.samples")
+  const {through,padding=0,samples}=route
+  const {owner,keep=[],anchor,pairs=[],point=[0,0,0],
+    radius,margin=1.25,interval=12,fade=8}=plan
+  if(!Number.isInteger(interval)||interval<1||interval>240||
+     !Number.isInteger(fade)||fade<1||fade>120)
+    throw Error("Invalid route ranking interval or fade")
+  if(!Number.isFinite(radius)||radius<=0||radius>100000||
+     !Number.isFinite(margin)||margin<0||margin>100||
+     !Number.isFinite(padding)||padding<0||padding>100000)
+    throw Error("Use a bounded radius, retention margin and nonnegative padding")
+  const period=Math.max(interval,fade)
+  if(!Number.isInteger(through)||through<1||through>4294967295||
+     !Array.isArray(samples)||samples.length!==Math.ceil(through/period))
+    throw Error("Route must cover every ranking through the declared tick")
+  const all=new Set(roster)
+  if(all.size!==roster.length||!all.has(owner)||keep.some(id=>!all.has(id)))
+    throw Error("Invalid route membership")
+  const selected=new Set([owner,...keep])
+  if(all.has(anchor))selected.add(anchor)
+  const limit=radius+margin+padding
+  function vector(v) {
+    if(!Array.isArray(v)||v.length!==3||
+       !v.every(q=>Number.isFinite(q)&&Math.abs(q)<=1000000))
+      throw Error("Route needs complete finite world-space coordinates")
+    return v
+  }
+  vector(point)
+  for(let k=0;k<samples.length;k++){
+    const frame=samples[k]
+    if(!frame||frame.tick!==1+k*period)
+      throw Error("Route ranking tick is missing or out of order")
+    const focus=vector(frame.focus)
+    const positions=frame.positions
+    if(!positions||typeof positions!=="object"||Array.isArray(positions)||
+       Object.keys(positions).length!==roster.length)
+      throw Error("Route needs the complete selected roster at every sample")
+    const fixed=!anchor?point:all.has(anchor)&&point.every(q=>q===0)?vector(positions[anchor]):null
+    if(fixed&&focus.some((q,i)=>Math.abs(q-fixed[i])>0.000001*(1+Math.abs(q))))
+      throw Error("Route focus differs from the plan")
+    for(const id of roster){
+      const pos=vector(positions[id])
+      const x=pos[0]-focus[0],y=pos[1]-focus[1],z=pos[2]-focus[2]
+      // Conservative guard for rounding large coordinates to host floats.
+      // Project-specific recording or path error belongs in padding.
+      const guard=.0001+.000001*(limit+
+        Math.max(Math.abs(pos[0]),Math.abs(pos[1]),Math.abs(pos[2]),
+          Math.abs(focus[0]),Math.abs(focus[1]),Math.abs(focus[2])))
+      if(x*x+y*y+z*z<=(limit+guard)*(limit+guard))selected.add(id)
+    }
+  }
+  for(const [a,b] of pairs){
+    if(selected.has(a)||selected.has(b)){selected.add(a);selected.add(b)}
+  }
+  const actors=roster.filter(id=>selected.has(id))
+  return {actors,through,period,ranks:samples.length,padding,limit,roster:roster.length}
+}
+
+
+const request=ctx.input
+const resultDetail={}
+if(request?.shared!==undefined&&typeof request.shared!=="boolean")
+  throw Error("shared must be a boolean")
+if(request?.shared===true&&!request.plan)throw Error("Shared styles require a plan")
+if(request?.route!==undefined&&!request.plan)throw Error("Route requires an attention plan")
+const id="character-animation"
+if(!request?.profiles)throw Error("Supply profiles indexed by asset")
+const bindings={}
+const names={}
+const occupied=new Set()
+async function visit(op,params,callback){
+  let cursor
+  do {
+    const page=await call(op,{revision:ctx.revision,...params,limit:96,cursor})
+    for(const row of page.rows)callback(row)
+    cursor=page.cursor
+  } while(cursor)
+}
+for(const type of ["authored","controller"]){
+  await visit("plugin.subjects",{type,plugin:id},r=>occupied.add(r.entity))
+}
+// Controller bindings carry pose keys. Ordinary authored Visuals use the
+// pinned public nodes and joints tables, which may span multiple pages.
+async function collect(binding,table){
+  const rows=[]
+  let cursor
+  do {
+    const page=await call("models.mesh",{revision:ctx.revision,id:binding.asset,table,limit:192,cursor})
+    if(page.meshId!==binding.meshId||page.rigId!==binding.rigId)
+      throw Error("Mesh changed during preview "+binding.asset)
+    rows.push(...page.rows)
+    cursor=page.cursor
+  }while(cursor)
+  return rows
+}
+for(const [asset,profile] of Object.entries(request.profiles)){
+  const {binding}=await call("plugin.animation.inspect",{revision:ctx.revision,asset,limit:1})
+  if(!binding?.bound||binding.stale)throw Error("Missing current mesh pin for "+asset)
+  let keys=binding.poseKeys
+  if(!Array.isArray(keys)){
+    const writable=new Set((await collect(binding,"joints")).map(row=>row.poseKey))
+    keys=(await collect(binding,"nodes")).map(row=>({
+      name:row.name,poseKey:row.poseKey,joint:writable.has(row.poseKey)
+    }))
+  }
+  const lookup=name=>{
+    const rows=keys.filter(row=>row.name===name)
+    if(rows.length!==1)throw Error("Missing or ambiguous node "+asset+"/"+name)
+    return rows[0]
+  }
+  const joint=lookup(profile.joint)
+  const tip=lookup(profile.tip||profile.joint)
+  if(!joint.joint||joint.socket)throw Error("Choose a writable joint for "+asset)
+  names[asset]={node:joint.poseKey,tip:tip.poseKey,mesh:binding.meshId}
+}
+let count=0
+const rates=request.cadences||[1]
+if(!rates.length||rates.some(x=>!Number.isInteger(x)||x<1||x>12))throw Error("Invalid cadence")
+await visit("plugin.animation.inspect",{part:request.part||"Cast"},row=>{
+  const profile=request.profiles[row.asset]
+  if(!profile||request.actors&&!request.actors.includes(row.entity))return
+  if(occupied.has(row.entity)||bindings[row.entity])throw Error("Existing binding on "+row.entity)
+  const spec=names[row.asset]
+  if(!row.bound||row.stale||spec.mesh!==row.meshId)throw Error("Placement changed "+row.entity)
+  const layer={...(profile.options||{}),cadence:rates[count%rates.length],
+    placement:[row.partKey,row.assetKey,spec.node,spec.tip],mesh:row.meshWords}
+  bindings[row.entity]={Attention:layer}
+  count++
+})
+if(!count||count>256)throw Error("Choose between 1 and 256 placements")
+if(request.actors&&count!==request.actors.length)throw Error("An actor could not be resolved")
+if(request.plan){
+  const {owner,keep=[],pairs=[],...fields}=request.plan
+  const slots=fields.slots??12,changes=fields.changes??3
+  if(!bindings[owner])throw Error("Plan owner must be in this selection")
+  if(keep.length>Math.min(slots,8)||new Set(keep).size!==keep.length||keep.some(k=>!bindings[k]))
+    throw Error("Choose unique reserved actors within the schedule budget")
+  if(!Array.isArray(pairs)||pairs.length>128||pairs.length&&(slots<2||changes<2))
+    throw Error("Pairs need two slots and two changes per window")
+  if(fields.radius!==undefined&&(!Number.isFinite(fields.radius)||fields.radius<0||fields.radius>100000))
+    throw Error("Choose an attention radius in metres from 0 through 100000")
+  if(fields.headingHistory!==undefined&&typeof fields.headingHistory!=="boolean")
+    throw Error("Use a boolean for headingHistory")
+  const linked=new Set(),reserved=new Set(keep),flat=[]
+  for(const pair of pairs){
+    if(!Array.isArray(pair)||pair.length!==2)throw Error("Each pair contains exactly two actors")
+    for(const name of pair){
+      if(!bindings[name]||linked.has(name))throw Error("Missing or duplicate pair member "+name)
+      linked.add(name)
+      flat.push(name)
+    }
+    if(keep.includes(pair[0])||keep.includes(pair[1]))pair.forEach(k=>reserved.add(k))
+  }
+  if(reserved.size>slots)throw Error("Reserve enough slots for both members of each retained pair")
+  if(request.route!==undefined){
+    // Cadences above were assigned in original placement order. Filtering
+    // must preserve those rates and the partner relation for every survivor.
+    const cut=selectRoute(request.route,request.plan,Object.keys(bindings))
+    const retained=new Set(cut.actors)
+    for(const member of Object.keys(bindings))if(!retained.has(member))delete bindings[member]
+    count=cut.actors.length
+    cut.cadences=cut.actors.map(k=>bindings[k].Attention.cadence)
+    flat.length=0
+    for(const pair of pairs)if(retained.has(pair[0]))flat.push(...pair)
+    cut.pairs=flat.length/2
+    resultDetail.route=cut
+  }
+  bindings[owner].AttentionPlan={...fields,keep:[...keep,...Array(8-keep.length).fill(null)],
+    pairs:[...flat,...Array(256-flat.length).fill(null)]}
+}
+// Keep actor identity, update rate and observation independent. A static
+// style belongs to a surviving member with the same verified placement.
+if(request.shared){
+  const styles=new Map(), refs={}
+  for(const [actor,data]of Object.entries(bindings)){
+    const {cadence,capture=false,...style}=data.Attention
+    if(Object.keys(style).some(k=>!["placement","mesh","basis","point","target","limits","response","noise","weight"].includes(k)))
+      throw Error("Move per-actor runtime state out of the shared profile")
+    const signature=JSON.stringify(style)
+    if(!styles.has(signature)){
+      styles.set(signature,actor)
+      data.AttentionStyle=style
+    }
+    const holder=styles.get(signature)
+    data.AttentionMember={style:holder,cadence,capture}
+    refs[actor]=holder
+    delete data.Attention
+  }
+  resultDetail.shared={styles:styles.size,members:count,refs}
+}
+if(request.apply!==true)return {...resultDetail,mode:"preview",count,names,revision:ctx.revision}
+const result=await call("plugin.bind",{base:ctx.revision,id,bindings,requestKey:ctx.task+"/attention"})
+return {...resultDetail,mode:"attached",count,names,revision:result.revision}

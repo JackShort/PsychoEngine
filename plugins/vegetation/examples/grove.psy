@@ -1,0 +1,140 @@
+// @use scene
+// A complete procedural valley. All rendering, water, scatter and instancing
+// use the public core APIs. The optional ecology guest only drives plot state.
+const controls={move:false,look:false,actions:[
+ {id:"season",key:"Space",label:"Season",button:0},
+ {id:"camera",key:"KeyC",label:"Camera",button:1},
+ {id:"gap",key:"KeyD",label:"Disturb",button:2},
+ {id:"grow",key:"KeyG",label:"Regrow",button:3},
+ {id:"wind",key:"KeyW",label:"Gust",button:4},
+ {id:"harvest",key:"KeyR",label:"Retire",button:5},
+ {id:"foot",key:"KeyF",label:"Character",button:6},
+ {id:"wheel",key:"KeyV",label:"Vehicle",button:7},
+ {id:"coating",key:"KeyT",label:"Wetness",button:8}
+]}
+const state={online:false,view:0,season:0,growing:false,day:0,year:0,steps:0,plots:0,living:0,losses:0,recruits:0,retired:false,wind:false,coating:0,surfaceChanged:false}
+const play={state,controls,sdk:{version:1},ui:{
+ title:"Alder Bend",eyebrow:"Field notes  /  Vegetation",start:"Enter the grove",
+ accent:"#efb55a",style:"precision",tips:"Space · season    C · view    D · gap    G · regrow    W · gust    R · fell    T · weather    F / V · sweep"}}
+const environment={sun:[-.43,.53,-.68],sunStrength:4.3,wind:.8,clouds:.31,
+ exposure:1.12,fog:.94,waterY:0,vegetation:.05,sky:{brightness:.76,ambient:1.78},
+ atmosphere:{volumes:[
+   {id:"bank",kind:"mist",center:[2,3,-23],radii:[45,7,18],density:.027,
+    scale:5.2,seed:617,velocity:[.15,0,0],albedo:[.85,.92,1]},
+   {id:"rill",kind:"mist",center:[-2,.5,-4],radii:[4,1.7,10],density:.012,
+    scale:2.5,seed:812,velocity:[0,0,.17],albedo:[.89,.93,1]}
+ ]}}
+const stream=z=>1.45*Math.sin(.18*z)+.047*z
+function ground(x,z){
+ const d=Math.abs(x-stream(z)),slope=Math.max(0,d-4.5)
+ const cut=Math.min(1,Math.max(0,(d-1.7)/2.75))
+ return -.96+1.53*cut+.23*Math.sin(.29*x+.24*z)*Math.cos(.5*z)*cut+
+   (.11+.05*Math.sin(z*.24))*slope+.029*Math.max(0,-z-7)+.07*Math.max(0,Math.abs(z)-23)
+}
+const cm=[]
+for(let z=-48;z<=48;z++)for(let x=-48;x<=48;x++)cm.push(Math.round(100*ground(x,z)))
+const terrain={form:"flat",water:"dry",turf:"#687348",beach:"#ad996e",trail:"#ad8961",
+ waterColor:"#225563",field:{origin:[-48,-48],rows:97,columns:97,spacing:1,cm},
+ paths:[{width:1.72,points:[[-29,-4],[-17,1],[-11,1.2],[-6,0],[0,0],[6,0],[13,3],[24,9]]}],
+ hydrology:{bodies:[{id:"brook",kind:"ocean",height:0,flow:[0,.9],
+ waves:[{direction:[.18,1],amplitude:.022,wavelength:2.2,speed:1.4},
+        {direction:[-.37,1],amplitude:.011,wavelength:.81,speed:1.08}]}]}}
+begin("Alder Bend","Tend a river woodland through four seasons.",environment,play,
+ [7.1,4.7,16.6],[0,2.4,-3.4],46,terrain)
+route("view",28,[[2,{camera:1}],[4,{}]],{"state/view":1})
+// A small field bridge provides a fixed scale reference.
+const crossing=[]
+for(let i=-12;i<=12;i++){
+ const h=1.7-.54*(i/12)**2
+ crossing.push({kind:"box",size:[.367,.16,2.2],translation:[i*.38,h,0],color:i%2?"#926c41":"#745638"})
+ if(i%3===0)for(const z of [-.94,.94]){
+    crossing.push({kind:"cylinder",segments:8,size:[.152,1.52,.152],translation:[i*.38,h+.32,z],color:"#692c19"})
+    crossing.push({kind:"box",size:[.22,.093,.22],translation:[i*.38,h+1.11,z],color:"#c89c48"})
+    if(i>-12)crossing.push(segmentPart([(i-3)*.38,1.7-.54*((i-3)/12)**2+.94,z],
+         [i*.38,h+.94,z],.094,undefined,{color:"#a3361d"}))
+ }
+}
+parts("bridge",[0,-ground(0,0),0],crossing)
+light("path",[-5,4,1],"#ffdf9d",1240,11)
+light("gate",[6,3,1],"#ffe1ae",950,12)
+let base=(await assemble()).revision
+const planted=[],attach=[],generated=ctx.input.generated
+async function scatter(name,count,spacing,area,sizes){
+ const r=await call("geometry.scatter",{revision:base,items:[{
+   state:{seed:67,stream:name},count,spacing,bounds:area,scale:sizes,
+   maxWaterDepth:0,clearPaths:true,alignNormal:false}],slice:{offset:0,limit:count}})
+ return r.rows[0].placements.map(p=>p.transform)
+}
+async function place(id,visual,transforms,driver){
+ const installed=await call("geometry.instance",{base,id,recipe:{visual,transforms},
+     requestKey:ctx.task+"/plant/"+id})
+ base=installed.revision
+ if(driver)for(let i=0;i<transforms.length;i++){
+   const entity=id+"--"+i
+   attach.push({op:"component.set",entity,component:"Driver",value:{}})
+ }
+}
+const sizes=[16,20,16,20,24,32]
+const names=["leaf","fir","poppy","reed","fern","grass"]
+let total=0
+const wind=[]
+for(let slot=0;slot<6;slot++){
+ const id=names[slot],n=sizes[slot],range=slot<2?[.61,.94]:[.66,1]
+ const area=slot===1?[-28,-33,28,-16]:slot===3?[-5,-18,5,8]:slot===0?[-23,-13,17,8]:[-19,-12,19,14]
+ let transforms=await scatter(id,n+32,slot===0?3.6:slot===1?3.2:.83,area,range)
+ transforms=transforms.filter(q=>{
+   const [x,y,z]=q.translation
+   return slot!==0||Math.abs(x)>6.7&&!(z>0&&x>0)
+ }).slice(0,n)
+ const snap=async(x,z,s)=>{
+    const site=(await call("geometry.sample",{revision:base,items:[{points:[[x,z]]}]})).rows[0].samples[0]
+    return {translation:[x,site.height,z],scale:[s,s,s],rotation:[0,0,0,1]}
+ }
+ if(slot===0){
+   // One project-controlled transect across the west bank.
+   transforms[0]=await snap(-6.8,-4.1,.82)
+   transforms[1]=await snap(-11.5,-8.3,.76)
+   transforms[2]=await snap(-16.6,-11.2,.87)
+ }
+ if(slot===5){
+   const points=Array.from({length:12},(_,i)=>[-11.5+i*.67,4.2])
+   const samples=(await call("geometry.sample",{revision:base,items:[{points}]})).rows[0].samples
+   for(let i=0;i<points.length;i++){
+     const [x,z]=points[i]
+     transforms[i]={translation:[x,samples[i].height,z],scale:[1,1,1],rotation:[0,0,0,1]}
+   }
+ }
+ if(transforms.length!==n)throw Error("Need "+n+" sites for "+id+", found "+transforms.length)
+ const plant=generated[id]
+ await place(id,plant.crown,transforms,true)
+ if(plant.wood)await place(id==="leaf"?"stem":"pine",plant.wood,transforms,true)
+ if(plant.bloom)await place("flowers",plant.bloom,transforms,true)
+ for(let i=0;i<n;i++){
+    const key=id+"--"+i,[x,y,z]=transforms[i].translation
+    planted.push({op:"create",id:"bud-"+key,at:[x,0,z],components:{
+      Extensions:{vegetation:{Plot:{profile:slot+1,stable:12000+total,patch:slot>=2,initial:transforms[i].scale[0]}}}}})
+    total++
+ }
+}
+const parked=await scatter("bed",705,.76,[-23,-17,23,16],[.37,.85])
+await place("bed",generated.grass.crown,parked,false)
+const nonliving=await scatter("floor",120,.91,[-22,-19,20,15],[.81,1.35])
+await place("floor",generated.fern.crown,nonliving,false)
+const old=[-6.8,2,-4.1]
+attach.push({op:"create",id:"standing",at:old,components:{Body:{kind:"kinematic",terrain:false,
+     shape:{type:"capsule",radius:.72,halfHeight:1.3}}}})
+attach.push({op:"create",id:"felled",at:[-8.35,.28,-4.1],components:{
+     Body:{kind:"kinematic",enabled:false,terrain:false,shape:{type:"box",halfExtents:[1.83,.24,.37]}},
+     Visual:{kind:"group",visible:false,parts:[{...generated.stump.wood,translation:[1.55,-.3,0]},
+       {...generated.log.wood,translation:[-1.7,-.2,.87]}]}}})
+attach.push({op:"create",id:"wind-pennant",at:[-4.71,3.14,-.88],
+     components:{Driver:{},Visual:{kind:"model",asset:"field-flag",color:"#ab2f18",shading:{family:"fabric"}}}})
+attach.push({op:"create",id:"flagstaff",at:[-4.71,1.87,-.88],
+     components:{Visual:{kind:"cylinder",size:[.081,3.3,.081],color:"#7c4929"}}})
+for(const [id,size,kind] of [["walker",[.48,1.68,.48],"capsule"],["cart",[1.2,.87,1.25],"box"]]){
+  attach.push({op:"create",id,at:[-11.5,.61,4.2],components:{
+    Body:{kind:"kinematic",enabled:false,terrain:false,shape:{type:"box",halfExtents:size.map(x=>x*.5)}},
+    Visual:{kind,size,visible:false,color:id==="walker"?"#994821":"#505d72"}}})
+}
+const final=await call("scene.patch",{base,ops:attach,requestKey:ctx.task+"/drivers"})
+return {revision:final.revision,planted,state,decorative:parked.length+nonliving.length}

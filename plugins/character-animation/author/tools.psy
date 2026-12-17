@@ -1,0 +1,211 @@
+// script.run entry point over the public SDK. Offline preparation and curve
+// analysis use author/animation.py and yield ordinary data for these calls.
+const query=ctx.input
+if (!query || !query.operation) throw Error("Supply an animation operation")
+const op=query.operation.replace("animation.","")
+const id=query.id
+const base=ctx.revision
+const key=ctx.task+"/animation/"+op
+const revision=ctx.revision
+const clip=query.clip
+const seconds=query.seconds||0
+const params={id,revision,clip,seconds}
+// Offline diagnostics on world-space samples from the caller. The engine
+// remains authoritative for the sampled pose and presentation clocks.
+function observed(frames) {
+  const norm=(a,b)=>Math.hypot(...a.map((x,i)=>x-b[i]))
+  function point(v,path) {
+    if (!Array.isArray(v)||v.length!==3||!v.every(Number.isFinite))
+      throw Error(path+" must be a finite [x,y,z]")
+    return v
+  }
+  function toLocal(pose,p,path) {
+    if (!pose) throw Error("Missing frame for "+path)
+    const base=point(pose.translation,path+".translation")
+    const q=pose.rotation||[0,0,0,1]
+    if (!Array.isArray(q)||q.length!==4||!q.every(Number.isFinite)||Math.abs(Math.hypot(...q)-1)>.001)
+      throw Error(path+".rotation must be a unit quaternion in XYZW order")
+    const [x,y,z,w]=[-q[0],-q[1],-q[2],q[3]]
+    const [a,b,c]=p.map((v,i)=>v-base[i])
+    const u=2*(y*c-z*b),v=2*(z*a-x*c),k=2*(x*b-y*a)
+    return [a+w*u+y*k-z*v,b+w*v+z*u-x*k,c+w*k+x*v-y*u]
+  }
+  if (!Array.isArray(frames)||!frames.length||frames.length>256)
+    throw Error("Supply 1 to 256 observations per request")
+  const stage=query.stage??null
+  const step=query.tickStride??1
+  if (!Number.isSafeInteger(step)||step<1) throw Error("tickStride must be a positive integer")
+  const intervals=[],samples=[],paths=[],missing=[]
+  let prior=null,active=[]
+  for (const f of frames) {
+    const tick=f.tick,source=f.sourceTick??null,at=f.stage??stage
+    if (!Number.isSafeInteger(tick)||tick<0||(prior!==null&&tick<=prior))
+      throw Error("Observation ticks must increase")
+    if (source!==null&&(!Number.isSafeInteger(source)||source<0||source>tick))
+      throw Error("sourceTick must refer to an available tick")
+    if (at!==null&&(typeof at!=="string"||!at.length))
+      throw Error("Declare a pose stage or omit it")
+    const clock={observationTick:tick,sourceTick:source,stage:at,
+                 ageTicks:source===null?null:tick-source}
+    samples.push(clock)
+    if (prior!==null&&tick-prior!==step) active=[]
+    const next=[]
+    for(const [name,p] of Object.entries(f.points||{}))point(p,"points."+name)
+    for(const [joint,support] of Object.entries(f.contacts||{})) {
+      const p=f.points&&f.points[joint]
+      if (!p) {missing.push({...clock,joint,support,reason:"missing point"});continue}
+      const local=toLocal((f.supports||{})[support],p,"supports."+support)
+      let record=active.find(v=>v.joint===joint&&v.support===support&&v.stage===at)
+      if (!record) {
+        record={joint,support,stage:at,first:tick,local,space:"support",
+                maxDriftM:0,clearanceM:local[1],samples:[]}
+        intervals.push(record)
+      }
+      const drift=Math.hypot(local[0]-record.local[0],local[2]-record.local[2])
+      record.last=tick
+      record.maxDriftM=Math.max(drift,record.maxDriftM)
+      record.clearanceM=Math.min(local[1],record.clearanceM)
+      record.samples.push({tick,sourceTick:source,driftM:drift,clearanceM:local[1]})
+      next.push(record)
+    }
+    if (f.desired) {
+      const requested=point(f.desired,"desired"),accepted=point(f.root,"root")
+      paths.push({...clock,tick,space:"world",requested,accepted,driftM:norm(requested,accepted)})
+    }
+    active=next
+    prior=tick
+  }
+  const metadata={actor:query.actor??null,clip:query.clip??null,revision,step}
+  if (op==="trajectory") return {...metadata,space:"world",paths}
+  if (op==="contacts") return {...metadata,space:"support",intervals,samples,missing}
+  if (op==="pose") return {...metadata,space:"world",poses:frames.map((f,i)=>({
+    ...samples[i],points:f.points||{},root:f.root??null,rotation:f.rotation??null}))}
+  if (frames.length<2) throw Error("Validation requires at least two observations")
+  const limits={slip:.010,penetration:.002,seam:.015,spike:.15,drift:.012,...query.limits}
+  for (const [name,value] of Object.entries(limits)) if (!Number.isFinite(value)||value<0)
+    throw Error("Invalid limit "+name)
+  const defects=[]
+  function fail(check,first,last,channel,space,measured,threshold) {
+    const {actor,clip}=metadata
+    const clock=samples.find(v=>v.observationTick===first)
+    defects.push({actor,clip,check,ticks:[first,last],channel,space,measured,threshold,
+       reproduce:{actor,clip,tick:first,sourceTick:clock?.sourceTick??null,stage:clock?.stage??null}})
+  }
+  function over(check,channel,space,data,threshold) {
+    const bad=data.filter(row=>row[1]>threshold)
+    if (bad.length) fail(check,bad[0][0],bad[bad.length-1][0],channel,space,
+                         Math.max(...bad.map(row=>row[1])),threshold)
+  }
+  const required=query.required||[]
+  const names=[...new Set([...required,...frames.flatMap(f=>Object.keys(f.points||{}))])].sort()
+  const rootSpace=f=>f.root?"root":"world"
+  function local(f,node) {
+    const p=(f.points||{})[node]
+    return f.root?toLocal({translation:f.root,rotation:f.rotation},p,"root"):p
+  }
+  for (const name of names) {
+    const absent=frames.filter(f=>!(f.points||{})[name]).map(f=>f.tick)
+    if (absent.length&&required.includes(name))
+      fail("incomplete-coverage",absent[0],absent[absent.length-1],name,"joint",absent.length,0)
+    if (query.loop&&!absent.length) {
+      const a=frames[0],b=frames[frames.length-1]
+      const seam=norm(local(a,name),local(b,name))
+      if (seam>limits.seam) fail("loop-seam",a.tick,b.tick,name,rootSpace(a),seam,limits.seam)
+    }
+    for(let i=1;i<frames.length-1;i++) {
+      const group=frames.slice(i-1,i+2)
+      if (group[1].tick-group[0].tick!==step||group[2].tick-group[1].tick!==step||
+          group.some(f=>!(f.points||{})[name])) continue
+      const [a,b,c]=group.map(f=>local(f,name))
+      if (norm(a,c)>limits.spike) continue
+      const delta=norm(b,a.map((x,j)=>(x+c[j])*.5))
+      if (delta>limits.spike) fail("joint-spike",group[1].tick,group[1].tick,name,
+                                    rootSpace(group[1]),delta,limits.spike)
+    }
+  }
+  for (const row of intervals) {
+    over("planted-slide",row.joint,row.support,row.samples.map(s=>[s.tick,s.driftM]),limits.slip)
+    over("penetration",row.joint,row.support,row.samples.map(s=>[s.tick,-s.clearanceM]),limits.penetration)
+  }
+  over("root-drift","root","world",paths.map(p=>[p.tick,p.driftM]),limits.drift)
+  for (const [name,tick] of Object.entries(query.expected||{})) {
+    const actual=(query.markers||{})[name]??null
+    const difference=actual===null?null:Math.abs(actual-tick)
+    if (difference===null||difference>1)
+      fail("marker",Math.min(tick,actual??tick),Math.max(tick,actual??tick),name,
+           "simulation",difference,1)
+  }
+  return {...metadata,passed:!defects.length&&!missing.length,defects,missing,samples:frames.length}
+}
+if (query.frames&&["contacts","pose","trajectory","validate"].includes(op)) return observed(query.frames)
+if (op==="profile"&&(query.run||query.snapshot)) {
+  const stats=query.run?await call("run.profile",{run:query.run,center:query.center,radius:query.radius})
+                       :query.snapshot
+  const metrics={},wanted={tick:"cpu.tick",resolve:"cpu.resolveAndTrail",
+      subjects:"extension.@engine.subjects",jointSolve:"extension.@engine.jointSolve"}
+  for (const hook of ["prePhysics","animation","postPhysics"]) {
+    const prefix="extension.character-animation."+hook
+    wanted[hook]=prefix
+    for(const name of ["guestMs","exchangeMs","poseReadMs","poseWriteMs","otherHostMs","finishMs","bindMs","prepareMs"])
+      wanted[hook+"."+name]=prefix+"."+name
+  }
+  for(const [name,metric] of Object.entries(wanted)) {
+    const row=stats.metrics?.[metric]
+    metrics[name]=row?{available:true,metric,unit:row.unit,count:row.count,
+            p50:row.p50,p95:row.p95,p99:row.p99}
+         :{available:false,reason:"No "+metric+" measurement in this receipt"}
+  }
+  return {source:stats.source??"instrumented aggregate",build:stats.build??null,digest:stats.digest??null,
+     plugin:"character-animation",host:stats.host??null,tick:stats.tick??null,selection:stats.selection??null,
+     metrics,overlap:true,gpu:{available:false,reason:"Use profile.measure on the sealed browser build"}}
+}
+if (op==="inspect") {
+  const summary={}
+  for (const table of ["nodes","clips","morphs"]) {
+    const view=await call("models.inspect",{revision,id,table,limit:128})
+    summary[table]={total:view.total,rows:view.rows,cursor:view.cursor}
+  }
+  const placement=await call("plugin.animation.inspect",{revision,asset:id})
+  return {revision,summary,placement}
+}
+if (op==="pose" || op==="contacts") {
+  const pose=await call("models.pose",{...params,table:query.table||"nodes",
+    animation:query.animation||{},limit:query.limit||128})
+  return {revision,space:"fitted",stage:"sampled",seconds,rows:pose.rows,summary:pose.summary}
+}
+if (op==="trajectory") {
+  const page=await call("models.inspect",{revision,id,table:"motion",clip,limit:query.limit||128})
+  return {revision,digest:page.digest,clip,space:"fitted",rows:page.rows,cursor:page.cursor}
+}
+if (op==="match") {
+  const core=await call("models.match",{...params,query:query.motion,iterations:query.iterations||64})
+  if (!query.probe) return core
+  const expert=await call("plugin.run",{id:"character-animation",case:query.probe})
+  return {graph:core.graph,match:core.match,advanced:expert.report.methods,
+          hooks:expert.report.hooks}
+}
+if (op==="profile") {
+  const run=await call("plugin.run",{id:"character-animation",case:query.probe})
+  return {hooks:run.report.hooks,stateBytes:run.report.stateBytes,digest:run.report.stateDigest}
+}
+if (op==="retarget" || op==="bake") {
+  const settings=op==="retarget"?{retarget:query.retarget}:query.settings
+  return await call("models.prepare",{id,source:query.source,settings,
+    base,requestKey:key,dryRun:!query.commit})
+}
+if (op==="preview") return await call("film.preview",{...query.options,requestKey:key})
+if (op==="compare") return await call("film.compare",query.options)
+if (op==="validate") return await call("sequence.validate",query.options)
+if (op==="speech" || op==="database") {
+  const data=query.entities
+  if (!data || !data.length) throw Error("Supply output entities from the offline authoring helpers")
+  const group=op==="speech"?"Utterance":"Library"
+  if (!data[0].components[group]) throw Error("Wrong compiled asset type")
+  const ops=[]
+  for (const row of data) {
+    ops.push({op:"create",id:row.id,at:[0,0,0],components:{
+      Extensions:{"character-animation":row.components}}})
+  }
+  return await call("scene.patch",{base,ops,requestKey:key,dryRun:!query.commit})
+}
+throw Error("Unknown animation operation "+op)

@@ -1,0 +1,191 @@
+// Editable data resolves into stable, one-based group and member handles.
+// This authoring helper is pure until apply() or a project-specific patch.
+function crowdPlan(data) {
+ const groups={},names={},actors=[],commands=[],slots=[],issues=[]
+ const tickCalls={},limits={members:256,groups:16,fields:8,points:32,obstacles:32,perTick:64,logical:5000,ambient:10000,streams:8}
+ const issue=(path,code,value)=>issues.push({path,code,value})
+ function command(tick,method,args){
+  tickCalls[tick]=(tickCalls[tick]||0)+1
+  commands.push({tick,method,args})
+ }
+ let logical=0,ambient=0
+ const bindings={},streams={}
+ const extra=[...(data.prepare||[]),...(data.events||[])]
+ for(const row of extra){
+  tickCalls[row.tick]=(tickCalls[row.tick]||0)+1
+  const a=row.args
+  if(row.method==="audience")ambient=Math.max(ambient,a.count)
+  if(row.method==="stream"){
+   logical+=a.count
+   const index=a.stream||1
+   if(streams[index])issue("stream","duplicate",index)
+   if(index>limits.streams)issue("stream","capacity",index)
+   streams[index]={count:a.count,stride:a.stride||1}
+   if(a.columns>a.count)issue("stream","columns",index)
+   const gap=2*(a.radius||.28)+.04
+   if(a.spacing?.some(x=>x<gap))issue("stream","overlap",index)
+  }
+ }
+ if(logical>limits.logical)issue("logical","capacity",logical)
+ if(ambient>limits.ambient)issue("ambient","capacity",ambient)
+ const definitions=data.groups||[]
+ if(definitions.length>limits.groups)issue("groups","capacity",definitions.length)
+ let serial=0
+ for(const [j,p] of definitions.entries()){
+  const group=j+1,path="groups["+j+"]"
+  if(!p.name||groups[p.name])issue(path+".name","duplicate",p.name)
+  groups[p.name]=group
+  const profile=p.profile||{}
+  const formation=p.formation||{}
+  const c=formation.columns||1
+  const [dx,dz]=formation.spacing||[1.2,1.5]
+  const [a,b]=formation.facing||[0,1]
+  const h=Math.hypot(a,b)
+  if(h<1e-4)issue(path+".formation.facing","zero",h)
+  const forward=h>=1e-4?[a/h,b/h]:[0,1]
+  command(1,"configure",{...profile,group})
+  if(p.gate)command(1,"gate",{...p.gate,group})
+  const count=p.count??p.members?.length??0
+  if(!Number.isInteger(count)||count<0||serial+count>limits.members){
+    issue("members","capacity",serial+count)
+    continue
+  }
+  if(p.members&&p.members.length>count)issue(path+".members","excess",p.members.length)
+  const offsets=p.offsets||[]
+  if(offsets.length>limits.members){
+    issue(path+".offsets","capacity",offsets.length)
+    continue
+  }
+  if(!Number.isInteger(c)||c<1||c>limits.members||dx<=0||dz<=0){
+    issue(path+".formation","layout",c)
+    continue
+  }
+  if(offsets.length){
+   for(let i=0;i<offsets.length;i+=16){
+    const rows=offsets.slice(i,i+16),size=rows.length
+    while(rows.length<16)rows.push([0,0,0])
+    command(1,"offsets",{group,first:1+i,count:size,points:rows})
+   }
+   if(count>offsets.length)issue(path+".offsets","vacant",count-offsets.length)
+  }
+  if(p.formation)command(1,"formation",{...formation,group})
+  if(p.steering)command(1,"steering",{...p.steering,group})
+  if(p.to)command(p.start||1,"move",{group,destination:p.to,field:p.field||0})
+  for(let k=0;k<count;k++){
+   const actor=p.members?.[k]||{}
+   const id=++serial
+   const label=actor.name||"walker"+String(id).padStart(3,"0")
+   if(names[label])issue(path+".members["+k+"]","duplicate",label)
+   names[label]=id
+   const x=(k%c-(c-1)/2)*dx,z=-Math.floor(k/c)*dz
+   const at=actor.at||[p.from[0]+forward[1]*x+forward[0]*z,p.from[1],p.from[2]-forward[0]*x+forward[1]*z]
+   const radius=actor.radius||p.radius||.27
+   const halfHeight=actor.halfHeight||p.halfHeight||0
+   const shape=halfHeight?{type:"capsule",radius,halfHeight}:{type:"sphere",radius}
+   const Body={kind:p.controller?"kinematic":"dynamic",shape,gravityScale:0,friction:0,mass:p.mass||70,terrain:!!p.controller}
+   const Member={owner:p.controller==="project"?1:0,...actor.binding,group,id,slot:k+1}
+   if(actor.existing)bindings[label]={Member}
+   const components={Body,Extensions:{crowds:{Member}}}
+   for(const other of actors){
+    const distance=Math.hypot(...other.at.map((v,i)=>v-at[i]))
+    if(distance<other.radius+radius-.0001)issue(label,"overlap",other.label)
+   }
+   actors.push({label,id,at,radius,components,existing:!!actor.existing})
+   if(actor.to)command(2,"goal",{id,destination:actor.to})
+   const offset=offsets[k]||[x,0,z]
+   if(p.to){
+    const point=[p.to[0]+forward[1]*offset[0]+forward[0]*offset[2],p.to[1]+offset[1],p.to[2]-forward[0]*offset[0]+forward[1]*offset[2]]
+    if(offsets.length)for(const other of slots){
+     if(group===other.group&&Math.hypot(...point.map((v,i)=>v-other.point[i]))<radius+other.radius-.0001)
+      issue(path+".offsets["+k+"]","overlap",other.slot)
+    }
+    slots.push({group,slot:k+1,radius,point})
+   }
+  }
+ }
+ if(actors.length>limits.members)issue("members","capacity",actors.length)
+ for(const key of Object.keys(tickCalls))if(tickCalls[key]>limits.perTick)
+   issue("commands."+key,"capacity",tickCalls[key])
+ const budget={controllers:actors.filter(x=>x.components.Body.kind==="kinematic").length,
+  groups:definitions.length,records:actors.length,commands:commands.length+extra.length,tickCalls,logical,ambient,streams,
+  samples:actors.length*30,neighbours:actors.length*8}
+ // Preliminary strip windows in metres. The runtime also checks current
+ // traveller positions, individual destination variation and active barriers.
+ function junctions(){
+  const lanes={},coverage={},zones=[]
+  let first=257
+  const det=(a,b)=>a[0]*b[2]-a[2]*b[0]
+  for(const event of extra.slice().sort((a,b)=>a.tick-b.tick)){
+   const a=event.args,k=a.stream??1,path="streams["+k+"]"
+   if(event.method==="stream"){
+    const radius=a.radius??.28,s=a.spacing??[1.4,1.55],v=a.direction??[0,0,1]
+    const m=Math.hypot(v[0],v[2])
+    if(!(m>1e-7)){issue(path,"heading",k);continue}
+    const forward=[v[0]/m,0,v[2]/m],width=.5*(a.columns-1)*s[0],travel=a.distance??30
+    const back=travel-Math.floor((a.count-1)/a.columns)*s[1]
+    const jitter=Math.max(0,s[1]-2*radius-.04)*.62
+    lanes[k]={id:k,origin:a.origin,forward,radius,width,travel,back,jitter,stride:a.stride??1,
+      first,count:a.count,stop:null,closest:null}
+    first+=a.count
+   }
+   if(event.method==="junction"){
+    const ids=[k,a.other].sort((x,y)=>x-y),[u,v]=ids.map(id=>lanes[id])
+    if(!u?.origin||!v?.origin){issue(path,"missingStream",ids);continue}
+    if(k===a.other||ids.some(id=>coverage[id])){issue(path,"duplicateArm",ids);continue}
+    const delta=v.origin.map((n,i)=>n-u.origin[i])
+    const sine=det(u.forward,v.forward)
+    const cosine=Math.abs(u.forward[0]*v.forward[0]+u.forward[2]*v.forward[2])
+    if(u.stride!==1||v.stride!==1||Math.abs(delta[1])>.02||Math.abs(sine)<.1){
+       issue(path,"incompatible",ids);continue
+    }
+    const margin=u.radius+v.radius+(a.clearance??.12)+.05
+    const section=(l,o)=>{
+     const center=det(delta,o.forward)/sine
+     const half=(o.width+cosine*l.width+margin)/Math.abs(sine)
+     const entry=center-half,exit=center+half
+     if(l.stop!==null&&l.stop>=entry||l.closest!==null&&l.closest<=exit+.02)
+       issue("streams["+l.id+"]","blockedExit",l.id)
+     if(entry<=.01||exit>=l.travel||exit+.02>=l.back+l.jitter)
+       issue("streams["+l.id+"]","clearance",{entry,exit,back:l.back})
+     return {stream:l.id,entry,exit,checkIndividualDestinations:exit+.02>=l.back}
+    }
+    const strips=[section(u,v),section(v,u)]
+    coverage[ids[0]]=strips[0];coverage[ids[1]]=strips[1]
+    zones.push({streams:ids,strips,quantum:a.quantum??180})
+   }
+   if(event.method==="admission"&&!coverage[k])issue(path,"missingJunction",k)
+   if(event.method==="barrier"||event.method==="redirect"){
+     const l=lanes[k]
+     if(!l){issue(path,"missingStream",k);continue}
+     if(event.method==="barrier"){
+       l.stop=(a.closed??true)?a.distance:null
+       if(a.distance<l.radius||a.distance>l.travel)issue(path,"outsideStrip",a.distance)
+       if(coverage[k]&&l.stop!==null&&l.stop>=coverage[k].entry)issue(path,"blockedExit",k)
+     }else{
+       if(a.id<l.first||a.id>=l.first+l.count)issue(path,"missingTraveller",a.id)
+       l.closest=Math.min(l.closest??Infinity,a.distance)
+       if(coverage[k]&&a.distance<=coverage[k].exit+.02)issue(path,"blockedExit",a.id)
+     }
+   }
+  }
+  return zones
+ }
+ const zones=junctions()
+ if(zones.length)budget.junctions=zones
+ if(data.counter){
+  const x=data.counter
+  if(data.scene!=="junction"||x.point!==1||!extra.some(v=>v.method==="interactionPoint"&&v.args.point===x.point))issue("counter.point","missingPoint",x.point)
+  if(!Number.isInteger(x.dwell)||x.dwell<6||x.dwell>36000||x.dwell%6)issue("counter.dwell","invalidDuration",x.dwell)
+  if(!Array.isArray(x.exit)||x.exit.length!==actors.length||!x.exit.every(p=>Array.isArray(p)&&p.length===3&&p.every(v=>Number.isFinite(v)&&Math.abs(v)<=1e5)))
+    issue("counter.exit","missingGoal",0)
+ }
+ const preview={accepted:!issues.length,groups,names,limits,issues,slots,budget}
+ return {preview,commands,actors,bindings,apply(merge){
+  if(issues.length)throw Error("Invalid population "+JSON.stringify(issues.slice(0,5)))
+  for(const a of actors){
+   if(!a.existing)entity(a.label,a.at,a.components)
+   else if(merge)merge(a.label,bindings[a.label])
+   else throw Error("Merge the Member binding into the existing Extensions row for "+a.label)
+  }
+ }}
+}

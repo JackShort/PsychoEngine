@@ -1,0 +1,125 @@
+// Extract one verified model revision. Every subsequent table read reuses
+// its pin. lod selects the requested stream, even if fine falls back to coarse.
+async function fittedSolid({id, pieces=null, lod="fine", distribute=false, pageSize=512}) {
+  const revision=ctx.revision
+  const ensure=(ok,why)=>{ if(!ok)throw Error(why) }
+  ensure(id&&["fine","coarse"].includes(lod)&&typeof distribute==="boolean","Set a source model, detail level and distribution preference")
+  ensure(Number.isInteger(pageSize)&&pageSize>=1&&pageSize<=2048,"Use 1..2048 rows per mesh page")
+  const asset=(await call("asset.inspect",{id,revision,verify:true})).asset
+  ensure(["model","glb","gltf"].includes(asset.format)&&asset.author&&asset.license,"Use a credited model source")
+  ensure(!distribute||asset.distribute===true,"Source model has no distribution grant")
+  let head,reads=0
+  async function read(table, maximum, piece=0){
+    const rows=[]
+    let cursor=null,total,stream
+    do {
+      ensure(++reads<=96,"Use fewer pages or simplify the input model")
+      const request={id,revision,piece,lod,table,limit:pageSize}
+      if(head)request.pin=head.pin
+      if(cursor)request.cursor=cursor
+      const page=await call("models.mesh",request)
+      if(!head)head=page
+      if(total===undefined){ total=page.total; stream=page.stream }
+      ensure(page.version===1&&page.asset===id&&page.revision===revision&&page.pin===head.pin&&
+        page.digest===asset.digest&&page.meshId===head.meshId&&page.rigId===head.rigId,
+        "The registered mesh changed during preparation")
+      ensure(page.total===total&&page.stream===stream&&page.start===rows.length&&page.table===table&&
+        page.lod===lod&&page.piece===piece&&total<=maximum,"Unexpected or oversized "+table+" table")
+      for(const row of page.rows){
+        ensure(row.index===rows.length,"Unexpected "+table+" order")
+        rows.push(row)
+      }
+      cursor=page.cursor
+      ensure(!!cursor===page.truncated&&(!cursor||page.rows.length),"Incomplete "+table+" page")
+    } while(cursor)
+    ensure(rows.length===total,"Truncated "+table+" table")
+    return rows
+  }
+  const catalog=await read("pieces",256)
+  const selected=pieces==null?catalog.map(row=>row.index):pieces
+  ensure(Array.isArray(selected)&&selected.length>0&&selected.length<=32&&
+    new Set(selected).size===selected.length&&selected.every(k=>Number.isInteger(k)&&k>=0&&k<catalog.length),
+    "Select 1..32 unique pieces")
+  const order=selected.slice().sort((a,b)=>a-b)
+  const nodes=order.some(k=>catalog[k].node!=null)?await read("nodes",1024):[]
+  const joints=new Map()
+  if(order.some(k=>catalog[k].skin!=null)){
+    for(const j of await read("joints",1024))joints.set(j.skin+"/"+j.joint,j.palette)
+  }
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+  const length=a=>Math.sqrt(dot(a,a))
+  function normalFrame(m){
+    const a=m.slice(0,3), b=m.slice(4,7), c=m.slice(8,11)
+    const u=cross(b,c),v=cross(c,a),w=cross(a,b)
+    const det=dot(a,u)
+    ensure(Math.abs(det)>Math.max(1e-20,1e-10*length(a)*length(b)*length(c)),"Singular skin or node transform")
+    return {negative:det<0,map(n){
+      const r=u.map((x,i)=>(x*n[0]+v[i]*n[1]+w[i]*n[2])/det)
+      const size=length(r)
+      ensure(size>0&&Number.isFinite(size),"Invalid fitted normal")
+      return r.map(x=>x/size)
+    }}
+  }
+  function skinFrame(index,row){
+    const weighted=Array(16).fill(0)
+    let total=0
+    for(let i=0;i<4;i++){
+      const w=row.weights[i]
+      if(!w)continue
+      const m=joints.get(index+"/"+row.joints[i])
+      ensure(m&&m.length===16,"Unbound joint in rest geometry")
+      for(let c=0;c<16;c++)weighted[c]+=w*m[c]/255
+      total+=w
+    }
+    ensure(total===255,"Unnormalized joint weights")
+    return normalFrame(weighted)
+  }
+  const positions=[],normals=[],uv=[],indices=[],materials=[]
+  const slots={},warnings=[]
+  for(const k of order){
+    const p=catalog[k],offset=positions.length
+    const vertices=await read("vertices",1536-offset,k)
+    const faces=await read("triangles",512-indices.length/3,k)
+    ensure(vertices.length===p.vertices&&faces.length===p.triangles,"Mesh stream disagrees with piece summary")
+    const frame=p.skin==null?normalFrame(p.node==null?head.summary.correction:nodes[p.node].matrix):null
+    const negative=[],slot=order.length===1?"outside":"outside"+k
+    slots[slot]={piece:k,materialIndex:p.materialIndex,finish:p.material,offset}
+    if(p.materialIndex!=null||p.material.texture!=null)
+      warnings.push({slot,reason:"Bind a matching registered surface for the exterior texture"})
+    if(vertices.some(v=>v.color.some(c=>c!==255)))
+      warnings.push({slot,reason:"Bake vertex colours into the exterior surface"})
+    for(const v of vertices){
+      const f=frame||skinFrame(p.skin,v)
+      positions.push(v.restPosition)
+      normals.push(f.map(v.morphedNormal))
+      uv.push(v.uv)
+      negative.push(f.negative)
+    }
+    for(const tri of faces){
+      const ids=tri.indices.slice()
+      ensure(ids.length===3&&ids.every((i,j)=>vertices[i]?.streamIndex===tri.streamIndices[j]),"Triangle stream remapping disagrees")
+      ensure(ids.every(i=>negative[i]===negative[ids[0]]),"Bake faces that cross a mirrored deformation")
+      if(negative[ids[0]])ids.reverse()
+      for(const i of ids)indices.push(offset+i)
+      materials.push(slot)
+    }
+  }
+  return {
+    sourceAsset:{id,digest:head.digest,pin:head.pin,meshId:head.meshId,pieces:order,lod,
+                 author:asset.author,license:asset.license,distribute},
+    mesh:{positions,normals,uv,indices,materials},slots,warnings,reads
+  }
+}
+
+// Accept numeric differences no larger than serialization round-off.
+// Structure, piece order, original credits and labels are exact.
+function sameSolidInput(x,y){
+  if(x===y)return true
+  if(typeof x==="number"&&typeof y==="number")
+    return Math.abs(x-y)<=8*Number.EPSILON*Math.max(1,Math.abs(x),Math.abs(y))
+  if(!x||!y||typeof x!=="object"||typeof y!=="object"||Array.isArray(x)!==Array.isArray(y))return false
+  const keys=Object.keys(x)
+  return keys.length===Object.keys(y).length&&keys.every(k=>
+    Object.prototype.hasOwnProperty.call(y,k)&&sameSolidInput(x[k],y[k]))
+}

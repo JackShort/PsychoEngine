@@ -1,0 +1,339 @@
+// Append after plants.psy. One deterministic competition pass across all
+// communities, cells and species. Y values come exclusively from the core.
+Object.assign(vegetation,((V)=>{
+ const rad=a=>a*Math.PI/180,clip=x=>Math.max(0,Math.min(1,x)),sq=x=>x*x,round=x=>Math.round(x*1000)/1000
+ const fail=(s,v)=>{throw Error("vegetation."+s+" "+v)}
+ const inside=(x,z,a)=>x>=a[0]&&x<a[2]&&z>=a[1]&&z<a[3]
+ function polygon(x,z,ring){
+   let found=false
+   for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+     const [xa,za]=ring[i],[xb,zb]=ring[j]
+     if((za>z)!==(zb>z)&&x<(xb-xa)*(z-za)/(zb-za)+xa)found=!found
+   }
+   return found
+ }
+ function edge(x,z,paths){
+   let best=1e6
+   for(const path of paths){
+     let d2=1e12
+     for(let i=1;i<path.points.length;i++){
+       const a=path.points[i-1],b=path.points[i]
+       const dx=b[0]-a[0],dz=b[1]-a[1],px=x-a[0],pz=z-a[1]
+       const t=clip((px*dx+pz*dz)/Math.max(1e-8,dx*dx+dz*dz))
+       d2=Math.min(d2,sq(px-t*dx)+sq(pz-t*dz))
+     }
+     best=Math.min(best,Math.sqrt(d2)-path.width*.5)
+   }
+   return best
+ }
+ function biome(book,id){
+   const raw=typeof id==="string"?book.biomes[id]:id
+   if(!raw)fail("missing_biome",id)
+   return raw.map(x=>{
+     const layer={...book.layers[x.layer],...x}
+     if(!layer.species||Object.values(layer.species).some(w=>w<=0))fail("species_weights",layer.layer)
+     if(layer.densityHa<0||layer.densityHa>1e6||layer.spacingM<0||layer.cluster<1)fail("layer_range",layer.layer)
+     return layer
+   })
+ }
+ function choose(weights,u){
+   let sum=0,last
+   for(const id in weights)sum+=weights[id]
+   let t=sum*u
+   for(const id in weights){last=id;t-=weights[id];if(t<=0)return id}
+   return last
+ }
+ // No storage-order-dependent random streams. Offset draws and phenology
+ // can change independently from the core's scatter cursor.
+ async function populate(cfg,prior=null){
+   const {base,id,seed,bounds,templates,book,cellM=40,blend,assets,overrides={},rules={},density=1}=cfg
+   const [x0,z0,x1,z1]=bounds
+   const nx=Math.ceil((x1-x0)/cellM),nz=Math.ceil((z1-z0)/cellM),cells=[]
+   if(nx<1||nz<1||nx*nz>256||cellM<=0||!Number.isFinite(cellM))fail("region",id)
+   const owner=(x,z)=>Math.floor((x-x0)/cellM)+"."+Math.floor((z-z0)/cellM)
+   for(let i=0;i<nx;i++)for(let j=0;j<nz;j++){
+     const x=x0+i*cellM,z=z0+j*cellM
+     cells.push({i,j,cell:i+"."+j,bounds:[x,z,Math.min(x+cellM,x1),Math.min(z+cellM,z1)]})
+   }
+   if(cfg.reverseCells)cells.reverse()
+   const layers=[]
+   const communities=blend?[cfg.biome,blend.neighbour]:[cfg.biome]
+   for(let j=0;j<communities.length;j++)for(const layer of biome(book,communities[j])){
+     for(const name in layer.species)if(!assets[name])fail("missing_asset",name)
+     layers.push({...layer,community:j})
+   }
+   const work=[],samples=[],edits={...overrides}
+   for(const cell of cells)for(let li=0;li<layers.length;li++){
+     const layer=layers[li],[a,b,c,d]=cell.bounds
+     const key=id+"/"+cell.cell+"/"+layer.community+"/"+layer.layer
+     const expected=(c-a)*(d-b)*layer.densityHa*density/10000
+     const wanted=Math.floor(expected+V.stream(key+"/count")())
+     const n=Math.ceil(wanted/layer.cluster)
+     if(wanted>8192)fail("budget.placements",key+" "+wanted+" > 8192")
+     if(n)work.push({layer,li,key,wanted,scatter:{state:{seed,stream:"v"+V.hash(key).toString(16)},bounds:cell.bounds,count:n,attempts:1}})
+   }
+   const candidates=work.reduce((n,w)=>n+w.wanted,0)
+   if(candidates>(cfg.candidateLimit||4200))fail("budget.candidates",candidates)
+   // Independent core requests generate cluster centres. Split only the read
+   // batches. The final scene budget applies across every write.
+   for(let i=0;i<work.length;){
+     let n=0,chunk=[]
+     while(i<work.length&&chunk.length<64&&n+work[i].scatter.count<=2048){
+        n+=work[i].scatter.count;chunk.push(work[i++])
+     }
+     if(!chunk.length)fail("budget.cluster_centres",work[i].key)
+     const r=await call("geometry.scatter",{revision:base,items:chunk.map(x=>x.scatter),slice:{offset:0,limit:n}})
+     if(r.rows.length!==chunk.length)fail("incomplete_scatter",i)
+     for(let h=0;h<chunk.length;h++){
+       const {layer:L,li,key,wanted}=chunk[h]
+       for(const q of r.rows[h].placements)for(let k=0;k<L.cluster;k++){
+         const slot=q.slot*L.cluster+k
+         if(slot>=wanted)break
+         const uid=key+"/"+slot,moved=edits[uid],rng=V.stream(q.variation+"/"+k)
+         if(moved)delete edits[uid]
+         const theta=rng(0,Math.PI*2),offset=k?Math.sqrt(rng())*L.spreadM:0
+         const raw=q.transform.translation
+         const x=round(moved?.at?.[0]??(raw[0]+Math.cos(theta)*offset))
+         const z=round(moved?.at?.[1]??(raw[2]+Math.sin(theta)*offset))
+         const roll=rng()
+         const species=choose(L.species,L.cluster>1?(q.variation%100003)/100003:rng())
+         const c={uid,x,z,li,species,roll,cell:owner(x,z),priority:L.priority,
+           age:round(rng(...L.age)),scale:round(rng(...L.scale)),yaw:round(rng(...L.yawDeg)),lean:round(rng(...L.leanDeg))}
+         if(moved?.remove)c.reason="removed"
+         else if(moved?.at||moved?.protect){c.priority+=1000;c.protected=true}
+         samples.push(c)
+       }
+     }
+   }
+   for(const item of cfg.landmarks||[]){
+     const li=layers.findIndex(x=>x.layer===item.layer)
+     if(li<0||!assets[item.species])fail("landmark",item.key)
+     const [x,z]=item.at
+     samples.push({uid:id+"/landmark/"+item.key,x,z,li,roll:0,age:item.age??1,scale:item.scale??1,yaw:item.yaw??0,
+       lean:0,cell:owner(x,z),priority:2000,protected:true,species:item.species})
+   }
+   if(samples.length>(cfg.candidateLimit||4200))fail("budget.landmarks",samples.length)
+   const propagation=cfg.propagation||{steps:0}
+   if(!Number.isInteger(propagation.steps)||propagation.steps<0||propagation.steps>3)fail("propagation",propagation.steps)
+   let parents=samples.filter(p=>layers[p.li].layer==="canopy"&&!p.reason).sort((a,b)=>a.uid<b.uid?-1:1)
+   for(let i=0;i<propagation.steps;i++){
+     const next=[]
+     for(const p of parents){
+       const rng=V.stream(p.uid+"/propagate/"+seed)
+       if(rng()>(propagation.chance??.5))continue
+       const a=rng()*Math.PI*2,d=rng(.4,1)*propagation.radiusM
+       const x=round(p.x+Math.cos(a)*d),z=round(p.z+Math.sin(a)*d)
+       const li=layers.findIndex(x=>x.layer==="understory"&&x.community===layers[p.li].community)
+       if(li<0)continue
+       const child={...p,uid:p.uid+"s",li,protected:false,x,z,priority:layers[li].priority,
+          age:round(rng(.12,.4)),scale:round(rng(.37,.64)),roll:rng(),cell:owner(x,z),parent:p.uid}
+       samples.push(child);next.push(child)
+       if(samples.length>(cfg.candidateLimit||4200))fail("budget.propagation",samples.length)
+     }
+     parents=next
+   }
+   // A moved tree keeps its candidate ID. Replay the deterministic scatter
+   // and parent list for overrides, but ask the terrain only about new sites.
+   const old=prior?indexSites(prior):null,pending=[]
+   for(const p of samples){
+     const prev=old?.get(p.uid)
+     if(prev)link(p,prev)
+     if(!prev||p.moved)pending.push(p)
+   }
+   for(let i=0;i<pending.length;i+=960){
+     const batch=pending.slice(i,i+960)
+     const req=await call("geometry.sample",{revision:base,items:[{points:batch.map(x=>[x.x,x.z])}]})
+     const found=req.rows[0].samples
+     if(batch.length!==found.length)fail("incomplete_terrain",i)
+     for(let k=0;k<batch.length;k++){
+       const p=batch[k],s=found[k]
+       p.y=round(s.height);p.slope=round(s.slopeDegrees);p.normal=s.normal.map(round)
+       p.depth=round(s.waterDepth);p.voidSite=s.height===null
+     }
+   }
+   for(const p of samples)evaluateSite(p,layers[p.li],cfg)
+   return resolve(samples,layers,assets,cfg,Object.keys(edits),prior?
+     {prior,mode:"overrides",terrainSamples:pending.length,scatter:candidates}:null)
+ }
+ function evaluateSite(p,L,cfg){
+   const {x,z}=p,{bounds,rules={},blend,region:plots={}}=cfg
+   p.road=round(edge(x,z,cfg.roads||[]));p.shore=round(edge(x,z,cfg.streams||[]))
+   p.soil=cfg.soil??.85;p.light=cfg.sunlight??1
+   if(!p.reason){
+     if(!inside(x,z,bounds)||plots.outer&&!polygon(x,z,plots.outer)||(plots.holes||[]).some(h=>polygon(x,z,h)))p.reason="region"
+     else if(p.voidSite)p.reason="void"
+     else if((cfg.exclusions||[]).some(e=>e.center?sq(e.center[0]-x)+sq(e.center[1]-z)<sq(e.radiusM):
+        e.ring?polygon(x,z,e.ring):inside(x,z,e.bounds)))p.reason="exclusion"
+     else if(p.shore<(L.streamClearanceM??rules.streamClearanceM??0)||p.shore>(L.maxShoreM??rules.maxShoreM??1e6))p.reason="shore"
+     else if(p.depth>(L.maxWaterM??rules.maxWaterM??0))p.reason="water"
+     else if(p.slope>(L.maxSlopeDeg??rules.maxSlopeDeg??34))p.reason="slope"
+     else if(rules.elevationM&&(p.y<rules.elevationM[0]||p.y>rules.elevationM[1]))p.reason="height"
+     for(const m of cfg.masks||[])if(inside(x,z,m.bounds)){
+       const [a,b,c,d]=m.bounds
+       const v=m.grid?m.grid[Math.floor((z-b)/(d-b)*m.grid.length)][Math.floor((x-a)/(c-a)*m.grid[0].length)]:m.value
+       if(m.kind==="soil")p.soil=v
+       if(m.kind==="sunlight")p.light=v
+       if(m.kind==="density"&&p.roll>=v&&!p.reason)p.reason="mask"
+     }
+     if(p.soil<(L.minSoil??rules.minSoil??.2)&&!p.reason)p.reason="soil"
+     if(blend&&!p.reason){
+       const t=clip(.5+((blend.axis==="z"?z:x)-blend.atM)/Math.max(.01,blend.widthM))
+       if(L.community===0?p.roll<t:p.roll>=t)p.reason="blend"
+     }
+   }
+   p.offRoad=p.reason||null
+   p.reason=site(p.offRoad,p.road,L,rules)
+ }
+ function site(reason,road,L,rules){
+   if(["removed","region","void","exclusion"].includes(reason))return reason
+   if(road<(L.roadClearanceM??rules.roadClearanceM??0))return "road"
+   if(road>(L.maxRoadM??rules.maxRoadM??1e6))return "verge"
+   return reason
+ }
+ function indexSites(prior){
+   if(!prior.cache||prior.cache.length!==prior.rows.length||prior.cache.some(v=>v.length!==7))
+      fail("stale_sites",prior.rows.length)
+   return new Map(prior.rows.map((row,i)=>[row[0],{row,site:prior.cache[i]}]))
+ }
+ function link(p,{row,site}){
+   p.prior=row;p.site=site
+   p.moved=p.x!==row[3]||p.z!==row[5]
+   if(!p.moved){
+     p.y=row[4];p.slope=row[11];p.depth=row[12];p.normal=row[19];p.voidSite=site[4]
+   }
+ }
+ function refresh(cfg,prior,mode="sites"){
+   const {layers,unmatched}=prior
+   const samples=[]
+   for(const prev of indexSites(prior).values()){
+     const [uid,li,species,x,y,z,age,scale,yaw,lean,cell]=prev.row
+     const [offRoad,light,parent,draw]=prev.site
+     const p={uid,li,species,x,y,z,age,scale,yaw,lean,cell,parent,protected:prev.row[20],roll:draw/4294967296}
+     link(p,prev)
+     if(mode==="road"){
+       p.road=round(edge(x,z,cfg.roads||[]))
+       p.shore=prev.row[13];p.soil=prev.row[16];p.light=light;p.offRoad=offRoad
+       p.reason=site(offRoad,p.road,layers[li],cfg.rules||{})
+     }else{
+       if(offRoad==="removed")p.reason=offRoad
+       evaluateSite(p,layers[li],cfg)
+     }
+     samples.push(p)
+   }
+   return resolve(samples,layers,cfg.assets,cfg,unmatched,{prior,mode,terrainSamples:0,scatter:0})
+ }
+ function reroute(cfg,prior){return refresh(cfg,prior,"road")}
+ function resolve(rows,layers,assets,cfg,unmatched=[],resume=null){
+   const sorted=resume&&resume.mode!=="overrides"
+   // Higher layers reserve crown space first. Grid traversal never decides ties.
+   const accepted=new Set(),grid={},counts={},reasons={},conflicts=[],columns=[],answer=[]
+   let maxRadius=1
+   for(const p of rows){
+     const L=layers[p.li],a=assets[p.species]
+     if(!sorted)p.scale=round(p.scale*(.55+.45*p.age))
+     p.crown=L.layer==="canopy"?a.width*p.scale:0
+     p.clearance=L.spacingM
+     p.base=a.trunk*p.scale
+     maxRadius=Math.max(maxRadius,p.crown,p.clearance,p.base)
+     p.order=p.protected?0:p.roll
+     if(!(L.layer in counts))counts[L.layer]=0
+   }
+   if(!sorted)rows.sort((a,b)=>b.priority-a.priority||a.order-b.order||(a.uid<b.uid?-1:1))
+   const cell=maxRadius*.54,cache=[],changed=new Set(),bins=new Set(),owners=new Set()
+   let examined=0,halo=0
+   if(resume?.mode==="overrides"){
+     // A moved proposal may now precede its former neighbours or change
+     // owner cells. Invalidate both ends before walking the sorted set.
+     const same=new Set()
+     for(const p of rows)if(p.prior&&!p.moved&&Boolean(p.protected)===p.prior[20])same.add(p.uid)
+     for(const r of resume.prior.rows)if(!same.has(r[0])){
+       changed.add(r[0]);owners.add(r[10])
+       if(!r[17])bins.add(Math.floor(r[3]/cell)*65536+Math.floor(r[5]/cell))
+     }
+     for(const p of rows)if(!same.has(p.uid)){
+       p.dirty=true
+       bins.add(Math.floor(p.x/cell)*65536+Math.floor(p.z/cell))
+     }
+   }
+   for(const p of rows){
+     const L=layers[p.li],bx=Math.floor(p.x/cell),bz=Math.floor(p.z/cell)
+     const minLight=Math.max(L.minLight??0,cfg.rules?.minLight??0)
+     cache.push([p.offRoad||null,p.light,p.parent||null,Math.round(p.roll*4294967296),
+                 Boolean(p.voidSite),p.reason||null,minLight])
+     // A change can propagate beyond the original road halo. Walk the
+     // exact priority order and invalidate later recipients whenever a
+     // neighbour changes occupancy, or a propagule's parent changes.
+     let dirty=!resume||p.dirty||!p.prior||resume.prior.binM!==cell||
+               p.site[5]!==p.reason||p.site[1]!==p.light||p.site[6]!==minLight
+     if(!dirty&&!p.reason){
+        if(p.parent&&changed.has(p.parent))dirty=true
+        for(let k=bx-2;k<=bx+2&&!dirty;k++)
+           for(let j=bz-2;j<=bz+2&&!dirty;j++)dirty=bins.has(k*65536+j)
+        if(dirty)halo++
+     }
+     if(!dirty){
+        p.reason=p.prior[17];p.source=p.prior[18];p.light=p.prior[15]
+     }else{
+       owners.add(p.cell)
+       examined++
+     }
+     if(dirty&&!p.reason&&p.parent&&!accepted.has(p.parent))p.reason="parent"
+     if(dirty&&!p.reason)for(let k=bx-2;k<=bx+2&&!p.reason;k++)for(let j=bz-2;j<=bz+2&&!p.reason;j++){
+       const entries=grid[k*65536+j]
+       if(!entries)continue
+       for(const q of entries){
+         const d2=sq(q.x-p.x)+sq(q.z-p.z)
+         const same=L.layer===layers[q.li].layer
+         const clearance=same?Math.max(p.clearance,q.clearance):Math.max(.09,q.base*.9,p.base*.9)
+         if(d2<sq(clearance)){p.reason="spacing";p.source=q.uid;break}
+         if(p.crown&&q.crown&&d2<sq((p.crown+q.crown)*(L.crownGap??.46))){p.reason="canopy";p.source=q.uid;break}
+         if(q.crown&&d2<q.crown*q.crown){
+           p.light*=.23+.66*Math.sqrt(d2)/q.crown
+           if(!p.source)p.source=q.uid
+         }
+       }
+     }
+     if(dirty&&!p.reason&&p.light<minLight)p.reason="light"
+     if(resume&&Boolean(p.reason)!==Boolean(p.prior?.[17])){
+        changed.add(p.uid);bins.add(bx*65536+bz)
+     }
+     if(p.reason){
+       reasons[p.reason]=(reasons[p.reason]||0)+1
+       if(p.protected)conflicts.push({id:p.uid,reason:p.reason})
+     }else{
+       const key=bx*65536+bz
+       if(!grid[key])grid[key]=[]
+       grid[key].push(p)
+       accepted.add(p.uid)
+       counts[L.layer]++
+     }
+     answer.push([p.uid,p.li,p.species,p.x,p.y,p.z,p.age,p.scale,p.yaw,p.lean,p.cell,p.slope,
+       p.depth,p.shore,p.road,round(p.light),p.soil,p.reason||null,p.source||null,p.normal,p.protected||false])
+   }
+   return {base:cfg.base,id:cfg.id,seed:cfg.seed,layers,unmatched,conflicts,counts,reasons,accepted:accepted.size,
+     cache,binM:cell,work:{mode:resume?.mode||"full",terrainSamples:resume?resume.terrainSamples:rows.length,
+       scatter:resume?resume.scatter:rows.filter(p=>!p.parent&&!p.uid.includes("/landmark/")).length,
+       examined,halo,retained:rows.length-examined,cells:[...owners].sort()},
+     columns:["id","layerIndex","species","x","y","z","age","scale","yawDeg","leanDeg","cell","slopeDeg",
+       "waterDepthM","shoreM","roadM","light","soil","rejection","neighbour","normal","protected"],
+     haloM:round(maxRadius+(cfg.propagation?.steps||0)*(cfg.propagation?.radiusM||0)),rows:answer}
+ }
+ function explain(plan,key){
+   let p,d=Infinity
+   for(const row of plan.rows){
+     if(typeof key==="string"){if(key===row[0]){p=row;break}}
+     else{
+       const d2=sq(row[3]-key[0])+sq(row[5]-key[1])
+       if(d2<d){d=d2;p=row}
+     }
+   }
+   return p?{...Object.fromEntries(plan.columns.map((k,i)=>[k,p[i]])),layer:plan.layers[p[1]]}:null
+ }
+ async function commit({base,plan,requestKey,dryRun=false}){
+   if(!requestKey)fail("request_key",plan.id)
+   if(base!==plan.base)fail("stale_preview",plan.base+" != "+base)
+   if(plan.conflicts?.length||plan.unmatched?.length)fail("override_conflict",plan.id)
+   return await call("scene.patch",{base,ops:plan.ops,requestKey,dryRun})
+ }
+ return {biome,populate,reroute,refresh,resolve,explain,commit}
+})(vegetation))

@@ -1,0 +1,209 @@
+// Orders are submitted once. Queries always read committed state.
+function step(f){
+ const groups=f.extension("crowds")
+ const methods=groups.methods,s=f.state,actors={}
+ function send(method,args){
+   const id="order"+s.issued++
+   groups.request(id,method,args)
+ }
+ for(const key of Object.keys(f.results)){
+   const r=f.results[key]
+   if(r.accepted)s.confirmed++
+   else{
+    s.rejected++
+    if(!s.firstFailure)s.firstFailure=[key,r.code,r.detail,f.tick]
+   }
+ }
+ // Release first, then direct the shopper off the shared floor position.
+ if(demo.counter&&s.depart.length){
+   for(const id of s.depart)send("goal",{id,destination:demo.counter.exit[id-1]})
+   s.depart=[]
+ }
+ for(const r of demo.commands)if(r.tick===f.tick)send(r.method,r.args)
+ // Scripted closures and manual controls share a single source of truth.
+ // Once the player takes over this passage the schedule relinquishes it.
+ for(const r of demo.events)if(r.tick===f.tick){
+   const wall=demo.scene==="arena"&&r.method==="link"&&r.args.id===1
+   const line=demo.scene==="district"&&r.method==="barrier"&&r.args.stream===1
+   const admission=s.junction&&r.method==="admission"&&r.args.stream===1
+   if(wall||line||admission){
+    if(s.gateManual||f.pressed.gate)continue
+    s.closed=(wall||admission)?!r.args.open:r.args.closed
+    if(wall)actors.barrier={enabled:s.closed,visible:s.closed}
+   }
+   send(r.method,r.args)
+ }
+ if(demo.controllers.length){
+  if(f.tick>1)s.controller=methods.controller({id:1})
+  s.stepped??=0;s.moving??=0;s.supported=0
+  for(const name of demo.controllers){
+   const b=f.actors[name]
+   const m=groups.read(name,"Member"),v=m.motion
+   // Project-owned motion uses the previous committed request. Never mix owners.
+   if(m.owner===1)actors[name]={actions:[{type:"moveAndSlide",value:{displacement:[v[0]/60,-.002,v[2]/60],snapDistance:.26}}]}
+   if(b.movement?.stepped)s.stepped++
+   if(b.movement?.grounded)s.supported++
+   if(b.movement?.displacement?.[2]>.005)s.moving++
+  }
+ }
+ // Start a manual cycle at the next distinct camera, even in a scheduled shot.
+ if(f.pressed.view){
+   let active=s.camera
+   if(!s.manualView&&!demo.angles.length){
+    const t=f.tick
+    if(demo.scene==="district")active=t<90?0:t<180?1:t<240?2:0
+    if((demo.scene==="arena"&&t>=380)||(demo.scene==="market"&&t>=382))active=1
+   }
+   s.camera=(active+1)%(demo.angles.length?demo.angles.length+1:3)
+   s.manualView=true
+ }
+ if(f.pressed.hold&&s.canHold){
+   s.hold=!s.hold
+   if(demo.logical>0)send("pause",{group:0,paused:s.hold})
+   for(let j=0;j<demo.groups.length;j++)send("pause",{group:j+1,paused:s.hold})
+ }
+ if(f.pressed.gate&&demo.groups[0]?.gate){
+   s.closed=!s.closed
+   send("gate",{...demo.groups[0].gate,group:1,open:!s.closed})
+ }
+ if(f.tick===2||f.tick%12===0){
+  s.arrived=0;s.active=0;s.waiting=0;s.stuck=0;s.blocked=0
+  for(let i=0;i<demo.groups.length;i++){
+   const g=methods.inspect({group:i+1})
+   s.arrived+=g.arrived;s.active+=g.members;s.waiting+=g.waiting
+   s.stuck+=g.states[11];s.blocked+=g.unreachable
+   s.overlap=Math.max(s.overlap,g.overlapTicks)
+   if(i===0){
+    s.columns=g.columns;s.crossings=g.crossings;s.order=g.order;s.g=g
+    s.t=methods.trace({id:s.chosen})
+   }
+  }
+  s.peakWait=Math.max(s.peakWait,s.waiting)
+  if(!s.first&&s.arrived+s.blocked===s.active&&s.active>0)s.first=f.tick
+  s.queried=f.tick-1
+ }
+ if(demo.scene==="arena"||demo.scene==="market"||s.junction){
+  const arena=demo.scene==="arena"
+  if(arena&&f.pressed.gate){
+   s.gateManual=true
+   s.closed=!s.closed
+   send("link",{id:1,open:!s.closed})
+   actors.barrier={enabled:s.closed,visible:s.closed}
+  }
+  if(f.tick%6===0){
+   s.booked=0;s.occupied=0;s.queues=[]
+   for(let index=1;index<=(arena?3:1);index++){
+    const q=methods.queue({point:index})
+    const ids=q.owners.filter(x=>x!==0)
+    s.booked+=ids.length
+    s.oldest=Math.max(s.oldest,q.oldest)
+    for(let k=0;k<q.capacity;k++)if(q.occupied&(1<<k))s.occupied++
+    s.queues.push(q)
+    if(demo.counter&&index===demo.counter.point){
+     for(let k=0;k<q.capacity;k++){
+      const token=q.tokens[k],id=q.owners[k],slot=String(k)
+      const occupied=id>0&&!!(q.occupied&(1<<k))
+      const old=s.service[slot]
+      const elapsed=occupied&&old&&old.occupied&&old.token===token?old.elapsed+(s.hold?0:6):0
+      s.service[slot]={token,elapsed,occupied}
+      if(!occupied||s.hold||elapsed<demo.counter.dwell)continue
+      send("release",{id,token})
+      s.served.push({id,token,slot:k+1,elapsed,tick:f.tick})
+      s.depart.push(id)
+     }
+    }
+   }
+   if(arena){
+    s.planner=methods.planner({field:1});s.replans=s.planner.invalidations
+   }
+  }
+  if(arena){
+    const p=f.actors.walker001.translation
+    if(s.closed&&Math.abs(p[2])<.4&&Math.abs(p[0]+4)<1.09)s.wall++
+    s.clearance=Math.max(s.clearance,p[0]+4)
+  }
+ }
+ if(s.junction&&f.tick>1){
+  if(f.pressed.gate){
+   s.gateManual=true
+   s.closed=!s.closed
+   send("admission",{stream:1,open:!s.closed})
+  }
+  const a=methods.crossing({stream:1}),b=methods.crossing({stream:2})
+  if(a.inside&&b.inside||a.grant&&b.grant||a.token!==b.token||a.owner!==b.owner)s.conflicts=(s.conflicts||0)+1
+  if(a.token!==(s.token||0))s.lastGrant=f.tick-1
+  s.token=a.token
+  s.occupancy=a.inside+b.inside
+  s.oldestCrossing=Math.max(a.peak,b.peak)
+  s.admission=[a,b]
+  s.envelopeChecks=(s.envelopeChecks||0)+a.checks+b.checks
+ }
+ if(demo.scene==="district"||s.junction){
+  if(f.tick%12===0){
+   const a=methods.population({stream:1}),b=methods.population({stream:2})
+   s.active=a.logical;s.ambient=a.ambient;s.waiting=a.waiting+b.waiting;s.peakWait=Math.max(s.waiting,s.peakWait)
+   s.arrived=a.arrived+b.arrived;s.front=a;s.rear=b;s.replans=a.replans+b.replans
+   s.checks=(s.checks||0)+a.checks+b.checks
+  }
+  if(!s.junction&&f.pressed.gate&&demo.logical>0){
+   s.gateManual=true
+   s.closed=!s.closed
+   send("barrier",{stream:1,distance:10,closed:s.closed})
+  }
+ }
+ if(demo.scene==="procession"){
+  for(const a in f.actors){
+   if(!a.startsWith("walker"))continue
+   const p=f.actors[a].translation
+   const x=Math.abs(p[0]),z=Math.abs(p[2])
+   if(z<.3)s.maxWall=Math.max(s.maxWall,x)
+   if(z<.3&&x>.456)s.wall++
+  }
+ }
+ let eye=demo.anchor,target=demo.look,fov=demo.fov
+ if(demo.scene==="district"){
+  const near=s.camera===1||!s.manualView&&f.tick>=90&&f.tick<180
+  const detail=s.camera===2||!s.manualView&&f.tick>=180&&f.tick<240
+  if(demo.ambient){
+   if(near){eye=[5,23,53];target=[0,4,14];fov=51}
+   if(detail){eye=[12,11,51];target=[8,6.1,40];fov=49}
+  }else{
+   if(near){eye=[5,6.6,10];target=[0,1,-3];fov=51}
+   if(detail){eye=[13,3.1,6];target=[8,1,-2];fov=49}
+  }
+ }
+ if(demo.scene==="aviary"||demo.scene==="shoal"){
+  const bird=demo.scene==="aviary"
+  const p=f.actors.walker001.translation
+  const q=bird?f.actors.walker004.translation:f.actors.walker006.translation
+  const z=(p[2]+q[2])*.5
+  target=[(p[0]+q[0])*.5,bird?8.35:-4,z]
+  eye=bird?[1,9.5,z+5.7]:[.25,-2.1,z+6.3]
+  if(!bird&&z<.3)eye=[1.2,-.26,z+3.7]
+  if(s.camera===1)eye=[4,target[1]+2,z-4]
+  if(s.camera===2)eye=[.25,target[1]+6.6,z+1]
+  fov=56
+ }
+ if(demo.scene==="market"){
+  if((!s.manualView&&f.tick>=382)||s.camera===1){eye=[8.5,2.6,-10];target=[5.6,1,-4.4];fov=47}
+  if(s.camera===2){eye=[.5,19,-2];target=[0,0,-1];fov=60}
+ }
+ if(demo.scene==="arena"){
+  if((!s.manualView&&f.tick>=380)||s.camera===1){eye=[4.5,3.5,12];target=[.1,.81,5];fov=57}
+  if(s.camera===2){eye=[-3,13,-1];target=[-3,0,1];fov=62}
+ }
+ if(demo.scene==="procession"){
+  const t=f.tick
+  if(s.camera===1){eye=[9.3,10.3,-14];target=[0,.9,-4];fov=49}
+  else if(s.camera===2){eye=[-2.4,2.6,6.5];target=[0,1.15,0];fov=39}
+  else if(t>=144&&t<618){eye=[2.78,2.37,7];target=[0,1,1.19];fov=39}
+  else if(t>=618&&t<1104){eye=[9,8.2,17.1];target=[0,1,6.7];fov=52}
+  else if(t>=1104){eye=[4.3,3.6,28.8];target=[0,.85,21.6];fov=51}
+ }
+ if(s.camera&&demo.angles.length){
+  const a=demo.angles[s.camera-1]
+  eye=a.eye;target=a.target;fov=a.fov
+ }
+ return {actors,camera:{eye,target,fov,cut:f.tick===1||!!f.pressed.view||[90,144,180,240,380,382,618,1104].includes(f.tick)}}
+}
+return {step}

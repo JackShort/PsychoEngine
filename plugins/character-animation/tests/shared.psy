@@ -1,0 +1,52 @@
+function step(f) {
+  const e=f.extension("character-animation")
+  const cue=animationAgent(f,"rider",rider)
+  const n=f.tick
+  if (n===1) cue.synchronize("enter","duet",1,false)
+  if (n===2) cue.checked("enter")
+  if (stop&&n===stop) cue.synchronize("stop","duet",1,true)
+  if (stop&&n===stop+1) cue.checked("stop")
+  if (!stop&&n===33) cue.retime("pace","duet",1,-1,1.22)
+  if (!stop&&n===34) cue.checked("pace")
+  const stride=n<33 ? .7:1.46
+  const x=n<33?n*.7/60:(33*.7+(n-33)*1.46)/60
+  const bank=.08*Math.sin(.060*n)
+  const turn=.63*Math.sin(.031*n)
+  const rotation=quatMul([0,Math.sin(turn/2),0,Math.cos(turn/2)],[Math.sin(bank/2),0,0,Math.cos(bank/2)])
+  const horse={translation:[x,.22+.08*Math.sin(n*.057),-.2-.42*Math.sin(.031*n)],rotation,
+               clip:n<33?"amble":"trot"}
+  const riderPose=animate(f,"rider",rider,
+      {translation:[x-.81,.18,-.21],rotation,clip:"pause"},{horse})
+  const socket=e.methods.sampleBone(saddle)
+  const hip=e.methods.sampleBone(pelvis)
+  if (!hip.found || !socket.found || hip.tick!==socket.tick || hip.tick!==n-1)
+    throw Error("Binding tick mismatch")
+  const error=Math.sqrt([12,13,14].reduce((a,i)=>a+(socket.current[i]-hip.current[i])**2,0))
+  const role=e.read("rider","Role")
+  const ensemble=e.read("duet","Ensemble")
+  // The sampled hip on n−1 has n−2's committed lock, since its pose was
+  // submitted in the prior world step. Carry the applied weight explicitly.
+  const held=(f.state.lock||0)>=.999
+  const count=(f.state.count||0)+(held?1:0)
+  const worst=Math.max(f.state.worst||0,held?error:0)
+  // Inspect the actual committed ankle and stirrup, without reading the IK request.
+  let worstBoot=f.state.worstBoot||0
+  let worstAt=f.state.worstAt||0
+  const bootErrors=[]
+  for (let i=0;i<2;i++) {
+    const joint=e.methods.sampleBone(boots[i])
+    const target=e.methods.sampleBone(stirrups[i])
+    if (!joint.found||!target.found||joint.tick!==n-1||target.tick!==joint.tick)
+      throw Error("Binding tick mismatch on ankle "+i)
+    const gap=Math.hypot(...[12,13,14].map(k=>target.current[k]-joint.current[k]))
+    if (held&&gap>worstBoot) {worstAt=n-1;worstBoot=gap}
+    bootErrors.push(gap)
+  }
+  return {actors:{horse,rider:riderPose},state:{tick:n,worstBoot,worstAt,bootErrors,
+    contactWeights:role.reached.map(r=>r[3]),active:role.active,raised:role.raised,owner:role.owner,
+    source:hip.tick,applied:f.state.lock||0,worst,count,
+    mode:ensemble.status,events:ensemble.events,lock:role.lock,driver:role.driver,
+    error,phase:ensemble.phase,stride,goal:role.goal,
+    seat:socket.current.slice(12,15),hip:hip.current.slice(12,15)}}
+}
+return {step}

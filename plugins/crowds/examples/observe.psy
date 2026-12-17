@@ -1,0 +1,26 @@
+// Bind an existing controller without writing movement, input, or project logic.
+// Map source IDs to one-based group IDs and optionally offset a secondary category.
+let cursor=null
+const rows=[]
+do {
+ const q=await call("plugin.subjects",{revision:ctx.revision,type:"controller",limit:128,...(cursor?{cursor}:{})})
+ rows.push(...q.rows)
+ cursor=q.cursor
+}while(cursor)
+if(!rows.length||rows.length>256)throw Error("Controller population must fit 1 to 256 handles")
+rows.sort((a,b)=>a.tag-b.tag||a.entityKey-b.entityKey)
+const index={},bindings={},slots={},summary=[]
+for(const [i,row] of rows.entries())index[row.entity]=i+1
+for(const row of rows){
+ const options=ctx.input.categories?.[row.kind]||{}
+ const group=(ctx.input.groups?.[row.source]||1)+(options.offset||0)
+ const id=index[row.entity]
+ const partner=row.partner?index[row.partner]:0
+ if(group<1||group>16||partner===undefined||partner===id)throw Error("Invalid mapping for "+row.entity)
+ const slot=slots[group]=(slots[group]||0)+1
+ bindings[row.entity]={Member:{owner:2,id,group,slot,partner,monitor:ctx.input.stride||1,role:options.role||0,footprint:options.footprint||[.27,.9]}}
+ summary.push({id,group,slot,partner,entity:row.entity,tag:row.tag,kind:row.kind})
+}
+if(ctx.input.preview)return {summary,slots}
+const result=await call("plugin.bind",{base:ctx.revision,id:"crowds",bindings,requestKey:ctx.task+"/roster"})
+return {revision:result.revision,summary,slots}

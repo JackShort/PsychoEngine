@@ -1,0 +1,118 @@
+// Include these functions in the project's world script. Use the returned
+// owners to route controls. The world gives one writer each actor handoff.
+function splitPlus(a,b){return [a[0]+b[0],a[1]+b[1],a[2]+b[2]]}
+function splitDiff(a,b){return [a[0]-b[0],a[1]-b[1],a[2]-b[2]]}
+function splitCross(a,b){return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
+function splitRotate(q,p){
+ const [x,y,z]=splitCross(q,p),t=[2*x,2*y,2*z]
+ return splitPlus(p,splitPlus(t.map(v=>v*q[3]),splitCross(q,t)))
+}
+function splitCompose(a,b){
+ const u=splitCross(a,b)
+ return [a[3]*b[0]+b[3]*a[0]+u[0],a[3]*b[1]+b[3]*a[1]+u[1],
+         a[3]*b[2]+b[3]*a[2]+u[2],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]
+}
+function splitPoint(p,q,d){return splitPlus(p,splitRotate(q,d))}
+function splitChange(actions,id,change){
+ if(actions[id]!==undefined)throw Error("Conflicting ownership of "+id)
+ actions[id]=change
+}
+function splitHome(cfg,actor){
+ if(!actor)return {translation:cfg.rest,rotation:cfg.rotation}
+ return {translation:splitPoint(actor.translation,actor.rotation,cfg.rest),
+         rotation:splitCompose(actor.rotation,cfg.rotation)}
+}
+function destructionStep(f,cfg,actions,extension,view) {
+ if(!extension || !cfg)return {available:false,code:1}
+ const {target,revision,bodies}=cfg
+ const state=view||extension.read(target,"Dispatch")
+ if(!state)return {available:false,code:1}
+ let changing=state.effective===f.tick
+ let blocked=0
+ if(changing && state.restoring){
+   const check=extension.methods.clearance({target,group:state.restoring,shift:cfg.shift||[0,0,0]})
+   if(!check.clear){
+     extension.methods.abortRestore("handoff"+target,{target,revision,effective:f.tick})
+     changing=false
+     blocked=check.code
+   }
+ }
+ // Scopes a query to one collection, one tick and one source. Several
+ // children can share the parent, with no per-slot snapshot on idle ticks.
+ const scoped=cfg.motion==="query"
+ const sampled={}
+ function sourceMotion(id){
+   if(!scoped)return f.actors[id]
+   const key="owner/"+id
+   if(!sampled[key]){
+      const pose=extension.methods.ownerMotion({target,source:id})
+      if(!pose.available)throw Error("Unbound release source "+id+" for "+target)
+      sampled[key]=pose
+   }
+   return sampled[key]
+ }
+ const now=state.now,next=changing?state.next:now
+ // A fully free assembly need not sample its former support.
+ let required=false
+ if(cfg.support)for(let i=0;i<cfg.n;i++){
+   if(!bodies[now[i]]?.dynamic || !bodies[next[i]]?.dynamic){required=true;break}
+ }
+ const support=required&&sourceMotion(cfg.support)
+ const home=splitHome(cfg,support)
+ const activated=[],retired=[]
+ if(changing){
+   // Validate the entire set before sending anything. An invalid call is a
+   // failed timeline step and cannot leave half a physical assembly in play.
+   for(let i=0;i<cfg.n;i++)for(const name of [now[i],next[i]]){
+     if((!scoped&&!f.actors[name]) || !bodies[name])throw Error("Missing pooled body "+name)
+   }
+   for(let i=0;i<cfg.n;i++) {
+     const old=now[i]
+     if(!next.includes(old)&&!retired.includes(old)){
+       splitChange(actions,old,{enabled:false,visible:false})
+       retired.push(old)
+     }
+   }
+ }
+ for(let i=0;i<cfg.n;i++){
+   const old=now[i],id=next[i],spec=bodies[id]
+   if(!spec)throw Error("Collection binding changed at "+target)
+   if(old===id) {
+     if(support?.enabled && !spec.dynamic){
+       splitChange(actions,id,{translation:splitPoint(home.translation,home.rotation,spec.pivot),
+                     rotation:splitCompose(home.rotation,spec.rotation)})
+     }
+     continue
+   }
+   if(activated.includes(id))continue
+   activated.push(id)
+   let p=home.translation,q=home.rotation
+   const change={enabled:true,visible:true,snap:true}
+   if(spec.dynamic) {
+     const prev=bodies[old]
+     const driver=(!prev.dynamic && support)||sourceMotion(old)
+     const [x,y,z,w]=prev.rotation
+     // A moving support's committed body owns the current pose. The
+     // kinematic follower can be one integration behind it on release.
+     if(prev.dynamic || !cfg.support){
+       q=splitCompose(driver.rotation,[-x,-y,-z,w])
+       p=splitDiff(driver.translation,splitRotate(q,prev.pivot))
+     }
+     const centre=splitPoint(p,q,spec.centre)
+     const com=driver.worldCenterOfMass||splitPoint(driver.translation,driver.rotation,driver.centerOfMass||[0,0,0])
+     const r=splitDiff(centre,com)
+     const spin=driver.angularVelocity
+     change.velocity=splitPlus(driver.velocity,splitCross(spin,r))
+     change.angularVelocity=spin
+   }
+   change.translation=splitPoint(p,q,spec.pivot)
+   change.rotation=splitCompose(q,spec.rotation)
+   splitChange(actions,id,change)
+ }
+ if(changing){
+   // The simulation guest independently verifies every Body and Node after
+   // the host stages this map. No event becomes visible on rollback.
+   extension.methods.commit("handoff"+target,{target,revision,effective:f.tick})
+ }
+ return {available:true,code:blocked||state.status,changing,activated,retired,next,now}
+}

@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import shutil
 import subprocess
 
 from schema import validate
@@ -159,11 +160,27 @@ def build(args, tmp):
     supports_examples = "examples" in public["inputSchema"]["properties"]
     if args.require_examples and not supports_examples:
         raise ValueError("CI requires plugin.package.publish with isolated examples support")
-    call(engine, state, "registry", "add", id="source", source=str(ROOT),
-         layout="sources", requestKey="source")
+    # A monorepo may also hold source-only packages. Older SDKs require every
+    # directory in a local source registry to be an installable package.
+    package_root = ROOT / "plugins"
+    if package_root.is_symlink():
+        raise ValueError("the plugins directory must not be a symbolic link")
+    manifests = []
+    for folder in sorted(package_root.iterdir()):
+        if folder.is_symlink():
+            raise ValueError(f"symbolic link in the package root: {folder}")
+        path = folder / "plugin.json"
+        if folder.is_dir() and (path.is_symlink() or path.exists()):
+            manifests.append(path)
+    if not manifests:
+        raise ValueError("no package manifests found")
+    source = tmp / "sources"
+    (source / "plugins").mkdir(parents=True)
     grants = json.loads((ROOT / "permissions.json").read_text())
     entries, info = {}, {}
-    for path in sorted((ROOT / "plugins").glob("*/plugin.json")):
+    for path in manifests:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"expected an ordinary package manifest at {path}")
         plugin = path.parent.name
         record = call(engine, state, "plugin", "inspect", path=str(path.parent))
         release = record["release"]
@@ -173,9 +190,21 @@ def build(args, tmp):
             validate("tests", json.loads((path.parent / file).read_text()))
         if release["id"] != plugin or sorted(grants.get(plugin, [])) != release["permissions"]:
             raise ValueError(f"{plugin} requires independent permission review")
+        # Copy the validated manifest and its allowlist only. Leave build
+        # output, unused inputs and private scratch files out of the snapshot.
+        for relative in ["plugin.json", *manifest["files"]]:
+            original = path.parent / relative
+            if (Path(relative).is_absolute() or path.parent not in original.parents
+                    or original.resolve() != original or not original.is_file()):
+                raise ValueError(f"invalid package path {relative}")
+            target = source / "plugins" / plugin / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, target)
         entries[plugin], info[plugin] = release, record
     if set(grants) != set(entries):
-        raise ValueError("permissions.json must cover exactly the plugin directories")
+        raise ValueError("permissions.json must cover exactly the package manifests")
+    call(engine, state, "registry", "add", id="source", source=str(source),
+         layout="sources", requestKey="source")
     index_path = ROOT / "index.json"
     previous = json.loads(index_path.read_text()) if index_path.exists() else {"schema":1, "packages":[]}
     if previous["packages"]:

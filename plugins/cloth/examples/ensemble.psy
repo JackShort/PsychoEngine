@@ -1,0 +1,269 @@
+// Wardrobe planning for passive Cast controllers. Read one immutable revision,
+// inspect owned records, validate every rig, then make at most one atomic edit.
+// Existing behaviour is the default. Use group:true to share a common fit.
+const base=ctx.revision, input=ctx.input||{}
+const dict=()=>Object.create(null)
+const keys=Object.keys
+const isMap=v=>v!==null && typeof v==="object" && !Array.isArray(v)
+const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k)
+const zero3=()=>[0,0,0]
+const zero8=()=>[0,0,0,0,0,0,0,0]
+const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+function refuse(code,message,entity){
+  throw {wardrobe:true,code,message,entity:entity||null}
+}
+function requireFields(value,allowed,entity){
+  if(!isMap(value))refuse("input","Expected an object",entity)
+  for(const k of keys(value))if(!allowed.includes(k))refuse("field","Unexpected field "+k,entity)
+}
+async function pages(name,more,visit){
+  let cursor
+  do{
+    const args={revision:base,limit:100,...more}
+    if(cursor)args.cursor=cursor
+    const page=await call(name,args)
+    for(const row of page.rows)visit(row)
+    cursor=page.cursor
+  }while(cursor)
+}
+function scalar(v,lo,hi,field,id,integer){
+  if(!Number.isFinite(v)||v<lo||v>hi||(integer&&!Number.isInteger(v)))
+    refuse("range","Invalid "+field,id)
+  return v
+}
+function vector(v,n,lo,hi,field,id){
+  if(!Array.isArray(v)||v.length!==n)refuse("shape","Invalid "+field,id)
+  for(const x of v)scalar(x,lo,hi,field,id)
+  return v
+}
+const fields=["offset","orientation","dimensions","trim","wind","distance","tint","motif","damage"]
+const patchFields=fields.concat(["root","jointName","meshId","group","joint","mesh"])
+function recipe(v,id){
+  const item={offset:vector(v.offset??zero3(),3,-20,20,"offset",id),
+              orientation:vector(v.orientation??[0,0,0,1],4,-1,1,"orientation",id),
+              dimensions:vector(v.dimensions,4,-10,10,"dimensions",id),
+              trim:vector(v.trim??zero3(),3,0,4,"trim",id),
+              wind:vector(v.wind??zero3(),3,-48,48,"wind",id),
+              distance:vector(v.distance,2,.1,500,"distance",id),
+              tint:vector(v.tint??zero3(),3,0,4,"tint",id),
+              motif:scalar(v.motif??0,0,3,"motif",id,true),
+              damage:scalar(v.damage??0,0,127,"damage",id,true)}
+  const d=item.dimensions
+  if(Math.fround(d[0])<=0||Math.fround(d[1])<=0||Math.fround(d[3])<=0)
+    refuse("dimensions","Width, height and hem must be positive",id)
+  if(Math.fround(item.distance[1])<=Math.fround(item.distance[0]))
+    refuse("distance","Far distance must exceed near distance",id)
+  if(Math.abs(item.orientation.reduce((s,x)=>s+x*x,0)-1)>.001)
+    refuse("orientation","Provide a unit quaternion",id)
+  return item
+}
+try{
+  requireFields(input,["garments","apply","expectedRevision","inspect","offset","limit",
+    "group","roots","patch","remove"])
+  for(const k of ["inspect","apply","group","roots","patch"])
+    if(own(input,k)&&typeof input[k]!=="boolean")refuse("input","Expected a boolean "+k)
+  if(own(input,"expectedRevision")&&input.expectedRevision!==base)
+    refuse("revision","Preview again at the current revision")
+  const inspect=input.inspect===true
+  if(inspect&&["apply","garments","group","roots","patch","remove"].some(k=>own(input,k)))
+    refuse("input","Inspect separately from edits")
+  const requested=input.garments??{},remove=input.remove??[]
+  if(!isMap(requested)||!Array.isArray(remove))refuse("input","Expected garments keyed by ID and an array of IDs to remove")
+  const count=keys(requested).length
+  if(!inspect&&!count&&!remove.length)refuse("empty","Select garments or request inspection")
+  if(count>240||remove.length>240)refuse("capacity","At most 240 garments are supported")
+  const offset=scalar(input.offset??0,0,240,"offset",null,true)
+  const limit=scalar(input.limit??(inspect?32:0),0,64,"limit",null,true)
+
+  const host=await call("plugin.inspect",{revision:base,id:"cloth"})
+  if(host.mode!=="passive")refuse("host","Install Cloth on a passive controller")
+  const schema=host.plugins.find(p=>p.id==="cloth")?.manifest?.simulation?.components
+  if(!schema?.Garment)refuse("host","Cloth garment bindings are unavailable")
+  const project=await call("project.inspect",{revision:base})
+  const prior=project.game.passive.bindings||{}
+  const placements=dict(),profiles=dict(),owners=dict(),current=dict(),slots=dict()
+  await pages("plugin.subjects",{type:"controller",plugin:"cloth"},row=>{
+    if(!prior[row.entity]?.cloth)refuse("bindings","Cannot read all Cloth bindings",row.entity)
+    owners[row.entity]=prior[row.entity].cloth
+  })
+  for(const id of keys(prior))if(prior[id].cloth&&!owners[id])
+    refuse("subject","Missing controller subject for an existing binding",id)
+  await pages("scene.query",{component:"Extensions",fields:["id","components"],limit:4},row=>{
+    const c=row.components.Extensions?.cloth
+    if(c&&(c.Wardrobe||c.Garment||c.GarmentSet))
+      refuse("authored","Authored garments share these slots. Manage the scene records separately",row.id)
+  })
+  await pages("plugin.animation.inspect",{part:"Cast"},row=>{
+    if(placements[row.entity])refuse("actor","Ambiguous Cast placement",row.entity)
+    placements[row.entity]=row
+  })
+  function actor(id){
+    if(typeof id!=="string"||!placements[id])refuse("actor","Unknown Cast actor",id)
+    return placements[id]
+  }
+  async function profile(id){
+    const a=actor(id)
+    if(!a.bound||a.stale)refuse("stale","Bind the current rig before making joint attachments",id)
+    if(!profiles[a.asset]){
+      const detail=await call("plugin.animation.inspect",{revision:base,asset:a.asset,limit:1})
+      profiles[a.asset]=detail.binding
+    }
+    const p=profiles[a.asset]
+    if(!p||p.meshId!==a.meshId)refuse("stale","Actor asset changed",id)
+    return p
+  }
+  async function read(id,v,owner,slot){
+    const a=actor(id)
+    if(current[id])refuse("duplicate","Actor has more than one garment",id)
+    const joint=v.joint??zero3(),mesh=v.mesh??zero8()
+    let name=null
+    const root=equal(joint,zero3())
+    if(!root){
+      const p=await profile(id)
+      if(joint[0]!==a.partKey||joint[1]!==a.assetKey||!equal(mesh,a.meshWords))
+        refuse("stale","Existing garment refers to a different mesh or placement",id)
+      const match=p.poseKeys.find(k=>k.poseKey===joint[2])
+      if(!match)refuse("joint","Existing joint is no longer retained",id)
+      name=match.name
+    }else if(!equal(mesh,zero8())){
+      refuse("stale","A root attachment still has an asset pin",id)
+    }
+    const group=slot!==undefined
+    if(group){
+      if(own(slots,slot))refuse("slot","Duplicate garment slot",id)
+      slots[slot]=id
+    }
+    current[id]={owner,slot,group,root,jointName:name,gear:{...recipe(v,id),joint,mesh}}
+  }
+  for(const owner of keys(owners).sort()){
+    const c=owners[owner]
+    if(c.Wardrobe)refuse("legacy","Wardrobe owns the full garment channel",owner)
+    if(c.Garment)await read(owner,c.Garment,owner)
+    const set=c.GarmentSet
+    if(!set)continue
+    scalar(set.count,1,240,"count",owner,true)
+    const arrays=["actors","slots","tint","motif","damage"]
+    if(arrays.some(k=>!Array.isArray(set[k])||set[k].length!==240))
+      refuse("set","Expected complete arrays in GarmentSet",owner)
+    for(let i=0;i<set.count;i++){
+      const id=set.actors[i]
+      const slot=scalar(set.slots[i],0,239,"slot",id,true)
+      if(i&&set.slots[i-1]>=slot)refuse("slot","Members must follow stable slot order",owner)
+      await read(id,{...set,tint:set.tint[i],motif:set.motif[i],damage:set.damage[i]},owner,slot)
+    }
+    if(owner!==set.actors[0]||set.actors.slice(set.count).some(v=>v!==null))
+      refuse("set","Expected the first wearer as owner and null actor padding",owner)
+    for(let k=set.count;k<240;k++){
+      if(set.slots[k]||set.damage[k]||set.motif[k]||!equal(set.tint[k],zero3()))
+        refuse("set","Nonzero padding would be lost during editing",owner)
+    }
+  }
+  const oldIds=keys(current).sort()
+  if(oldIds.length>240)refuse("capacity","Too many existing garments")
+  for(let i=0;i<oldIds.length;i++){
+    const id=oldIds[i],entry=current[id]
+    if(entry.group&&entry.slot!==i)refuse("slot","Existing slots differ from stable actor order",id)
+  }
+
+  const desired=dict()
+  Object.assign(desired,current)
+  for(const id of remove){
+    if(typeof id!=="string"||!desired[id]||own(requested,id))
+      refuse("remove","Expected a distinct, existing garment outside this edit",id)
+    delete desired[id]
+  }
+  for(const id of keys(requested).sort()){
+    const a=actor(id),v=requested[id],old=current[id]
+    requireFields(v,patchFields,id)
+    for(const k of keys(v))if(v[k]===null)refuse("field","Null field "+k,id)
+    if(input.patch&&!old)refuse("missing","Cannot patch a missing garment",id)
+    const group=v.group??input.group??old?.group??false
+    const root=v.root??input.roots??(input.patch&&!own(v,"jointName")?old.root:false)
+    if(typeof group!=="boolean"||typeof root!=="boolean")refuse("input","Expected boolean group and root",id)
+    if(own(v,"meshId")&&v.meshId!==a.meshId)refuse("stale","Expected asset is no longer current",id)
+    const item=recipe(input.patch?{...old.gear,...v}:v,id)
+    let jointName=null,joint=zero3(),mesh=zero8()
+    if(!root){
+      jointName=v.jointName??(input.patch?old.jointName:null)
+      const p=await profile(id)
+      const found=p.poseKeys.filter(k=>k.name===jointName)
+      if(found.length!==1)refuse("joint","Choose one retained joint by name",id)
+      joint=[a.partKey,a.assetKey,found[0].poseKey]
+      mesh=a.meshWords
+    }
+    // Callers may supply a previously inspected raw record alongside its
+    // jointName. Treat those keys as pins so an old fit cannot drift rigs.
+    if((own(v,"joint")&&!equal(v.joint,joint))||(own(v,"mesh")&&!equal(v.mesh,mesh)))
+      refuse("stale","Supplied joint or mesh pin differs from the current binding",id)
+    desired[id]={group,root,jointName,gear:{...item,joint,mesh}}
+  }
+  const ids=keys(desired).sort()
+  if(ids.length>240)refuse("capacity","At most 240 garments are supported in total")
+  const next=dict(),groups=dict(),rows=[]
+  let individuals=0
+  for(let slot=0;slot<ids.length;slot++){
+    const id=ids[slot],entry=desired[id],gear=entry.gear
+    let owner=id
+    if(!entry.group){
+      // Keep omitted defaults and authored field order on untouched records.
+      const unchanged=current[id]&&!current[id].group&&equal(gear,current[id].gear)
+      next[id]={Garment:unchanged?owners[id].Garment:gear}
+      individuals++
+    }else if(inspect){
+      owner=entry.owner
+      groups[owner]=true
+    }else{
+      if(!schema.GarmentSet)refuse("version","This installation has no GarmentSet component",id)
+      const {tint,motif,damage,...common}=gear
+      const signature=JSON.stringify(common)
+      if(!groups[signature]){
+        if(keys(groups).length>=16)refuse("sets","More than 16 distinct fits. Keep some garments individual",id)
+        const set={...common,count:0,actors:Array(240).fill(null),slots:Array(240).fill(0),
+                   tint:Array(240).fill(zero3()),motif:Array(240).fill(0),damage:Array(240).fill(0)}
+        groups[signature]={owner:id,set}
+        next[id]={GarmentSet:set}
+      }
+      const cluster=groups[signature],set=cluster.set,k=set.count++
+      owner=cluster.owner
+      set.actors[k]=id
+      set.slots[k]=slot
+      set.tint[k]=tint
+      set.motif[k]=motif
+      set.damage[k]=damage
+    }
+    if(slot>=offset&&slot<offset+limit)rows.push({id,slot,owner,group:entry.group,root:entry.root,
+      jointName:entry.jointName,asset:placements[id].asset,meshId:placements[id].meshId,gear})
+  }
+  if(keys(groups).length>16)refuse("sets","More than 16 existing garment sets")
+  const report={ready:true,base,revision:base,count,total:ids.length,individuals,
+    groups:keys(groups).length,profiles:keys(profiles).sort(),offset,rows,applied:false,changed:0}
+  if(inspect)return report
+
+  // plugin.bind replaces a subject's complete Cloth map. Carry every other
+  // component forward, including on old owners that lose their last member.
+  const bindings=dict()
+  function sameRecord(a,b){
+    if(!a||!b)return a===b
+    const list=keys(a)
+    return list.length===keys(b).length&&list.every(k=>equal(a[k],b[k]))
+  }
+  for(const id of keys({...owners,...next}).sort()){
+    const previous=owners[id]||{},planned=next[id]||{}
+    if(sameRecord(previous.Garment,planned.Garment)&&sameRecord(previous.GarmentSet,planned.GarmentSet))continue
+    const keep={...previous}
+    delete keep.Garment
+    delete keep.GarmentSet
+    Object.assign(keep,planned)
+    bindings[id]=keys(keep).length?keep:null
+  }
+  report.changed=keys(bindings).length
+  if(input.apply===true&&report.changed){
+    const change=await call("plugin.bind",{base,id:"cloth",bindings,requestKey:ctx.task+"/garments"})
+    report.revision=change.revision
+    report.applied=true
+  }
+  return report
+}catch(e){
+  if(!e?.wardrobe)throw e
+  return {ready:false,applied:false,base,revision:base,code:e.code,entity:e.entity,message:e.message}
+}

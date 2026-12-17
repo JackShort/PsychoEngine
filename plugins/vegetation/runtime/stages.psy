@@ -1,0 +1,68 @@
+// One stable record, several fully prepared stages. The same adapter accepts
+// a saved project age or a committed vegetation.phenotype observation.
+const plantStages=(()=>{
+ const fail=s=>{throw Error("vegetation.stages "+s)}
+ const paints=[
+   {name:"Winter",wood:[.8,.82,.87],leaf:[.78,.85,.92],cover:false,bloom:false},
+   {name:"Spring",wood:[1,.94,.85],leaf:[1.72,1.26,.59],cover:true,bloom:true},
+   {name:"Summer",wood:[1,1,1],leaf:[.55,.79,.64],cover:true,bloom:false},
+   {name:"Autumn",wood:[1.14,.96,.68],leaf:[3.25,.66,.19],cover:true,bloom:false}
+ ]
+ function season(index,site){
+   const paint=paints[index]
+   if(!paint)fail("season must be an index in 0..3")
+   if(!site)return paint
+   if(!(site.cover>=0&&site.cover<=1&&site.flowering>=0&&site.flowering<=1))fail("coverage")
+   return {...paint,cover:site.cover>.01,bloom:site.flowering>.01}
+ }
+ function select(plan,sample){
+   if(sample.stable!==plan.stable)fail("identity mismatch")
+   if(sample.removed)return -1
+   const age=sample.normalizedAge
+   if(!(age>=0&&age<=1))fail("age must be normalized")
+   let i=0
+   // A normalized f32 guest age and an exact project fraction can straddle
+   // the same threshold by one ULP. Resolve ties toward the older stage.
+   while(i+1<plan.rows.length&&age+1e-7>=plan.rows[i+1].min)i++
+   return i
+ }
+ // 'previous' is game state. Return the new record for save, seek and reload.
+ // A project can defer a growth step when another body occupies the new volume.
+ function sync(f,actors,plan,previous,sample){
+   const old=previous?.slot??plan.initial
+   if(previous&&previous.stable!==plan.stable)fail("state belongs to a different plant")
+   const target=select(plan,sample)
+   const wanted=old===-1?-1:target
+   const deferred=wanted>old&&!!sample.occupied
+   const slot=deferred?old:wanted
+   const paint=sample.appearance||paints[sample.season]
+   if(!paint)fail("appearance missing")
+   if(slot!==old){
+     for(const body of plan.rows[old]?.bodies||[])f.change(body.actor,{enabled:false})
+     for(const body of plan.rows[slot]?.bodies||[])f.change(body.actor,{enabled:true})
+   }
+   const parts=[]
+   for(let i=0;i<plan.rows.length;i++){
+     // A part outside the active stage stays asleep between transitions.
+     if(previous&&i!==slot&&i!==old)continue
+     for(const p of plan.rows[i].parts){
+       const woody=p.kind==="wood",leafy=p.kind==="crown"
+       const visible=i===slot&&(woody||(leafy?paint.cover:paint.bloom))
+       const update={visible}
+       if(visible){
+         parts.push(p.actor)
+         update.tint=woody?paint.wood:leafy?paint.leaf:(paint.flower||[1,1,1])
+         if(p.motion&&sample.wind){update.clip="";update.animation=sample.wind}
+       }
+       actors[p.actor]={...(actors[p.actor]||{}),...update}
+     }
+   }
+   const changed=slot!==old
+   return {slot,stable:plan.stable,specimen:plan.specimen,parts,deferred,
+      bodies:(plan.rows[slot]?.bodies||[]).map(v=>v.actor),
+      age:sample.normalizedAge,appearance:paint.name,sourceTick:sample.tick,
+      count:(previous?.count||0)+Number(changed),
+      changed:changed?f.tick:(previous?.changed||0)}
+ }
+ return {paints,season,select,sync}
+})()

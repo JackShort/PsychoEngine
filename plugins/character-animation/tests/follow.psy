@@ -1,0 +1,44 @@
+function step(f) {
+  const tick=f.tick
+  const ext=f.extension("character-animation")
+  const previous=f.state||{}
+  const incoming=actions[tick]
+  if(incoming)ext.write(names[0],"Mover",{input:incoming})
+  const batch=ext.methods.clocks({actors:buffer})
+  if(batch.tick!==tick-1)throw Error("Stale clock at "+tick)
+  const actors={}
+  const next=[]
+  const stats=previous.stats||names.map(id=>({id,count:0,errors:0,peak:0,terminal:0,first:-1}))
+  for(let i=0;i<names.length;i++){
+    const id=names[i]
+    const old=previous.next&&previous.next[i]
+    const [label,j,t,span]=batch.clock[i]
+    const [mask,candidates,rate,age]=batch.meta[i]
+    const current=f.actors[id]
+    if(tick>2&&old){
+      const row=stats[i]
+      const actual=current.seconds
+      const clip=clips[old[0]]
+      if(current.clip!==clip)throw Error("Wrong clip at "+tick+" for "+id)
+      const limited=clip==="start"||clip==="stop"
+      const seek=limited?actual:actual%old[2]
+      const gap=Math.abs(seek-old[1])
+      const error=limited?gap:Math.min(gap,old[2]-gap)
+      if(error>.00001){
+        row.errors++
+        if(row.first<0)row.first=tick-1
+      }
+      if(error>row.peak){
+        row.peak=error
+        row.worst={tick:tick-1,clip,actual,wanted:old[1],rate:old[3],span:old[2]}
+      }
+      row.count++
+      if(limited&&old[1]>=old[2])row.terminal++
+    }
+    next.push([label,t,span,rate])
+    const profile={components:i===0?["Mover"]:["Follower"],clips}
+    actors[id]=animate(f,id,profile,{})
+  }
+  return {actors,state:{tick,stats,next}}
+}
+return {step}

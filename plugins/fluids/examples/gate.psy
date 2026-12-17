@@ -1,0 +1,38 @@
+// Shared project function. Call once per gameplay tick from step(f).
+// Set state.live=true when the Destruction package and gate are bound.
+// The project may write state.openAt or provide the gate input itself.
+// Optional gateFill is the initial receiver volume in m³. gateSpill lets
+// the source discard any volume beyond the remaining receiver capacity.
+function releaseGate(f){
+ const s=f.state,t=f.tick,x=f.extension("fluids").methods
+ if(t===1){
+    x.create("store",{region:1,solver:3,center:[-1.1,1,0],size:[2,2,2],resolution:[6,1,6],initialVolume:2})
+    x.create("receiver",{region:2,solver:3,center:[1.1,1,0],size:[2,2,2],resolution:[6,1,6],initialVolume:s.gateFill??0})
+    x.collider("barrier",{region:1,id:7,center:[-.25,1,0],half:[.18,1,1]})
+ }
+ for(const id of ["store","receiver","barrier","breach"]){
+   const ack=f.results[id]
+   if(!ack)continue
+   if(!ack.accepted)s.fluidFailure={id,...ack}
+   if(id==="breach"&&ack.accepted)s.approved=true
+ }
+ if(t>1&&!s.transferId){
+   // Poll only the next retained sequence until a detached part is observed.
+   const sequence=s.sequence||1
+   const event=s.live?f.extension("destruction").methods.event({target:"gate",sequence}):
+        {available:t>=(s.openAt||20),id:967,tick:(s.openAt||20)-1,kind:2,part:1}
+   if(event.available){
+      s.sequence=sequence+1
+      if(event.kind===2&&(!s.gatePart||event.part===s.gatePart)){
+         x.release("breach",{source:1,destination:2,gate:7,event:event.id,stamp:event.tick,volume:0,spill:s.gateSpill??false})
+         s.transferId=event.id
+         s.gateEvent=event
+      }
+   }
+ }
+ s.source=x.volume({region:1})
+ s.receiver=x.volume({region:2})
+ if(s.transferId)s.receipt=x.transfer({event:s.transferId})
+ s.open=!!(s.approved&&s.receipt?.found)
+ return s
+}

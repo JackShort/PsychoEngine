@@ -1,0 +1,45 @@
+// A collection, support and every preallocated body must share one owner.
+// Merge these IDs into both level.configure.shared and level.carry.entities.
+// Include "destruction" in carry.extensions and the cursor in carry.state.
+function destructionRoster(cfg) {
+ const list=[cfg.target,...Object.keys(cfg.bodies||{})]
+ if(cfg.support&&!list.includes(cfg.support))list.push(cfg.support)
+ if(list.length>128)throw Error("Split the carried roster across smaller regions")
+ return list
+}
+function destructionShift(point,from,to,grid) {
+ const before=grid.origins[from],after=grid.origins[to]
+ if(!before||!after)throw Error("Missing cell origin for "+from+" or "+to)
+ return point.map((x,k)=>x+(before[k]-after[k])*grid.size)
+}
+
+// The host rebases actor state. Rebase the plugin's spatial fields once.
+// Pass the returned configuration to destructionStep.
+function destructionRebase(f,cfg,x,grid,cursor,feedback) {
+ const target=cfg.target
+ const cell=f.level.id
+ const origin=grid.home
+ const prior=cursor.cell||origin
+ const move=p=>destructionShift(p,prior,cell,grid)
+ const rest=cfg.support?cfg.rest:destructionShift(cfg.rest,origin,cell,grid)
+ if(cursor.revision!==undefined&&cursor.revision!==cfg.revision)
+    throw Error("Carried collection revision changed at "+target)
+ if(prior!==cell){
+    const active=x.read(target,"Collection")
+    if(active){
+       if(active.revision!==cfg.revision)throw Error("Incompatible cell binding "+target)
+       if(!cfg.support)x.write(target,"Collection",{rest})
+       const busy=x.read(target,"Dispatch")
+       if(busy.impulsePart)x.write(target,"Dispatch",{impulsePoint:move(busy.impulsePoint)})
+    }
+    const log=x.read(target,"History")
+    if(log&&log.sequence)x.write(target,"History",{
+       point:log.point.map((p,i)=>i<log.sequence?move(p):p)})
+    const e=x.read(target,"Debris")
+    if(e)x.write(target,"Debris",{floor:move([0,e.floor,0])[1]})
+    for(const cue of feedback?.pending||[])cue.point=move(cue.point)
+ }
+ cursor.cell=cell
+ cursor.revision=cfg.revision
+ return {...cfg,rest,shift:cfg.support?[0,0,0]:move([0,0,0])}
+}

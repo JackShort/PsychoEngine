@@ -1,0 +1,94 @@
+// Meter controls and committed water samples at each actual attachment point.
+// The guest owns the resulting forces. No motion or scripted buoyancy here.
+function mount(p,q,v){
+ const [a,b,c,d]=q
+ const x=2*(b*v[2]-c*v[1]),y=2*(c*v[0]-a*v[2]),z=2*(a*v[1]-b*v[0])
+ return [p[0]+v[0]+d*x+b*z-c*y,p[1]+v[1]+d*y+c*x-a*z,p[2]+v[2]+d*z+a*y-b*x]
+}
+function compose([a,b,c,d],[i,j,k,w]){
+ return [d*i+a*w+b*k-c*j,d*j+b*w+c*i-a*k,d*k+c*w+a*j-b*i,d*w-a*i-b*j-c*k]
+}
+function step(f){
+ const s=f.state,t=f.tick,k=f.input,b=f.actors.launch,target="launch"
+ const p=b.translation,q=b.rotation,v=f.extension("vehicles").methods
+ if(t===1&&installed.ocean)f.extension("ocean").methods.configure("sea",marine.sea)
+ const water=f.scene(marine.mounts.map(m=>({type:"water",point:mount(p,q,m)})))
+ for(let i=0;i<water.length;i++){
+   const w=water[i],wet=w&&typeof w.height==="number"
+   v.setMedium("medium"+i,{target,id:i+1,provider:wet?(w.id==="ocean"?4:3):0,
+     stamp:t-1,height:wet?w.height:0,velocity:wet?w.velocity:[0,0,0],water:true,wetness:wet?1:0})
+ }
+ const helm=(k.starboard||0)-(k.port||0)
+ const throttle=installed.cloth?0:(k.ahead||0)-(k.astern||0)
+ if(t===1||s.throttle!==throttle)
+   v.setInputs("shaft",{target,id:1,value:[throttle,0],owner:1})
+ if(t===1||s.helm!==helm)
+   v.setInputs("tiller",{target,id:2,value:[-helm,0],owner:1})
+ if(marine.ramp&&(t===1||s.helm!==helm||s.throttle!==throttle))
+   v.drive("wheel",{target,throttle,steer:helm,brake:0,park:0})
+ s.helm=helm
+ s.throttle=throttle
+ const ext=f.extension("vehicles")
+ const parts=ext.read(target,"Parts"),rig=ext.read(target,"Vehicle")
+ s.medium=parts.source[0]
+ s.stamp=parts.sourceTick[0]
+ s.tick=parts.tick
+ s.wet=parts.motion[0][2]
+ s.thrust=parts.state[0][2]
+ s.water=parts.velocity[0]
+ s.rudder=parts.force[1]
+ s.relative=parts.relative[0]
+ const actors={}
+ if(marine.ramp){
+   s.wheels=rig.forces.slice(0,4)
+   s.spins=[]
+   for(let i=0;i<4;i++){
+     const [x,y,z]=rig.mounts[i]
+     const [length,yaw,rate,roll]=rig.ready?rig.wheels[i]:[.45,0,0,0]
+     const steering=[0,-Math.sin(yaw/2),0,Math.cos(yaw/2)]
+     const hub=[-Math.sin(roll/2),0,0,Math.cos(roll/2)]
+     actors["wheel"+i]={translation:mount(p,q,[x,y-length,z]),
+                       rotation:compose(q,compose(steering,hub)),snap:t===1}
+     s.spins.push(rate)
+   }
+ }
+ s.range=p
+ s.velocity=b.velocity
+ s.contacts=rig.contacts
+ s.yaw=rig.yawRate
+ if(installed.ocean){
+   const hull=f.extension("ocean").read("launch","Hull")
+   s.lift=hull.buoyancy
+   s.volume=hull.displacement
+ }
+ if(installed.cloth){
+   const cloth=f.extension("cloth").methods
+   const attachment=marine.yard
+   const sheet=cloth.attachment({target,attachment})
+   s.sail=sheet.reaction
+   s.transfer=sheet.submitted
+   s.automatic=sheet.automatic
+   s.sailTorque=sheet.torque
+   s.mount=sheet.point
+   s.lineTick=sheet.tick
+   if(sheet.attached&&marine.transfer==="script"){
+     cloth.submit("sheet",{target,attachment,tick:sheet.tick,scale:1})
+   }
+ }
+ for(const key of Object.keys(f.results)){
+   if(f.results[key]&&f.results[key].accepted===false)s.issues++
+ }
+ if(f.pressed.view)s.view=(s.view+1)%4
+ const axis=mount([0,0,0],q,[0,0,1])
+ const h=Math.atan2(axis[0],axis[2])
+ s.heading=h
+ function local(x,y,z){
+   return [p[0]+x*Math.cos(h)+z*Math.sin(h),p[1]+y,p[2]+z*Math.cos(h)-x*Math.sin(h)]
+ }
+ const [x,y,z,dy,fov]=[[4,3,8,.91,46],[-6.1,1.21,-5.44,.94,46],[-4.9,.74,5.83,.68,45],[0,14,8,0,41]][s.view]
+ const zoom=installed.cloth?1.15:1
+ const eye=local(x*zoom,y+(installed.cloth?.55:0),z*zoom)
+ eye[1]=Math.max(eye[1],.69)
+ return {actors,state:s,camera:{eye,target:local(0,dy+(installed.cloth?.68:0),0),fov,cut:!!f.pressed.view}}
+}
+return {step}

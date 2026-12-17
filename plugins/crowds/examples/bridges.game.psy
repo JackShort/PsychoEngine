@@ -1,0 +1,39 @@
+// tests/bridges.py supplies plan from navigation.inspect. Cells are one-based. Supports use engine entity keys.
+return {step(f){
+ const s=f.state,e=f.extension("crowds"),m=e.methods
+ const {profile,goals,surfaces}=plan
+ if(f.tick===1){
+   s.checks=0
+   s.maxVertical=0
+   s.minSeparation=99
+   e.request("map","surface",{index:0,baked:true})
+   for(const a of goals) {
+     e.request("config"+a.id,"configure",{group:a.id,profile,limits:[1.75,6,6,.08]})
+     e.request("tree"+a.id,"flowField",{field:a.id,goal:a.cell,profile,radius:.2,budget:24})
+     e.request("trip"+a.id,"move",{group:a.id,field:a.id,destination:a.to})
+   }
+ } else {
+   for(const key of Object.keys(f.results)){
+     if(!f.results[key].accepted&&!s.failure)s.failure={...f.results[key],key}
+   }
+   s.map=m.surfaceInfo({})
+   s.walk=[]
+   for(const a of goals){
+     const member=m.trace({id:a.id}),move=m.controller({id:a.id})
+     const [x,y,z]=member.position
+     const cell=member.cell,next=member.next
+     const seen=move.tick===f.tick-1&&member.tick===f.tick-1
+     const correct=(cell===0||surfaces[cell]===a.support)&&(next===0||surfaces[next]===a.support)
+     const accepted=move.accepted.every((v,i)=>Math.abs(v-member.accepted[i])<.00003)
+     const grounded=(move.flags&3)===3&&move.support===a.support
+     const clear=!member.neighbours.some(n=>n!==0)
+     if((!seen||!correct||!accepted||!grounded||!clear)&&!s.failure)
+       s.failure={tick:f.tick,id:a.id,seen,correct,accepted,grounded,clear,move,member}
+     s.maxVertical=Math.max(s.maxVertical,Math.abs(y-a.standing))
+     s.walk.push({x,y,z,status:member.status,cell,next,token:move.support,tick:move.tick})
+     s.checks++
+   }
+   s.minSeparation=Math.min(s.minSeparation,Math.abs(s.walk[0].x-s.walk[1].x))
+ }
+ return {state:s}
+}}

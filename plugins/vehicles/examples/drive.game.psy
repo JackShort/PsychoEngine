@@ -1,0 +1,76 @@
+// @use vehicle-support
+// The engine integrates the chassis. All four wheel visuals and the chosen
+// camera use the same committed chassis pose, including roll and pitch.
+function mul(a,b){
+ const [x,y,z,w]=a,[u,v,h,k]=b
+ return [w*u+x*k+y*h-z*v,w*v-x*h+y*k+z*u,w*h+x*v-y*u+z*k,w*k-x*u-y*v-z*h]
+}
+function rotate(q,v){
+ const [x,y,z,w]=q,[a,b,c]=v
+ const u=2*(y*c-z*b),h=2*(z*a-x*c),k=2*(x*b-y*a)
+ return [a+w*u+y*k-z*h,b+w*h+z*u-x*k,c+w*k+x*h-y*u]
+}
+function plus(a,b){return [a[0]+b[0],a[1]+b[1],a[2]+b[2]]}
+function vertical(a){return [0,Math.sin(a/2),0,Math.cos(a/2)]}
+function spin(a){return [Math.sin(a/2),0,0,Math.cos(a/2)]}
+function step(f){
+ const v=f.extension("vehicles"),car=v.read("chassis","Vehicle")
+ const k=f.input,s=f.state,b=f.actors.chassis,actors={}
+ const reset=!!f.pressed.reset
+ let p=b.translation,q=b.rotation
+ if(reset){
+    p=[0,.68257,24];q=[0,0,0,1]
+    actors.chassis={translation:p,rotation:q,velocity:[0,0,0],angularVelocity:[0,0,0],snap:true}
+    v.methods.reset("home",{target:"chassis"})
+    s.resets++;s.view=0;s.steer=0;s.check=0
+ }else{
+    s.steer+=(Math.max(-1,Math.min(1,k.moveX||0))-s.steer)*.24
+    const throttle=k.reverse?-.52:Math.max(0,k.moveY||0)
+    v.methods.drive("drive",{target:"chassis",throttle,steer:s.steer,
+        brake:Math.max(0,-(k.moveY||0)),park:k.park||0})
+    if(f.pressed.view)s.view=(s.view+1)%3
+ }
+ actors.shell={translation:p,rotation:q,snap:reset}
+ const tune=s.presentation
+ let poses=[]
+ if(tune){
+   tune.limit=0
+   tune.residual=0
+   if(car.ready&&!reset){
+     poses=vehicleWheelSupports(f,car,p,q,"chassis",{
+       ground:v.read("chassis","Ground"),profile:tune.profile,
+       layer:tune.layer,mask:(tune.mask&car.mask)>>>0,terrain:false})
+   }
+ }
+ for(let i=0;i<4;i++){
+    const [x,y,z]=car.mounts[i]
+    const [length,steer,omega,angle]=car.ready&&!reset?car.wheels[i]:[.38257,0,0,0]
+    const near=poses[i]
+    if(tune){
+      tune.extensions[i]=near?near.extension:length
+      if(near?.atHitLimit)tune.limit++
+      tune.residual=Math.max(tune.residual,near?.stop||0)
+    }
+    actors["wheel"+i]={translation:near?near.translation:plus(p,rotate(q,[x,y-length,z])),
+                       rotation:near?near.rotation:mul(q,mul(vertical(-steer),spin(-angle))),snap:reset}
+    s.load[i]=Math.round(car.forces[i][2])
+    s.use[i]=Math.round(car.torques[i][3]*100)
+ }
+ const forward=rotate(q,[0,0,-1]),yaw=Math.atan2(-forward[0],-forward[2])
+ const point=(x,y,z)=>plus(p,rotate(vertical(yaw),[x,y,z]))
+ const speed=Math.abs(car.speed)
+ const camera=s.view===0?
+   {eye:point(0,2.52,6.65+speed*.025),target:point(0,-.12,-3.7),fov:54+Math.min(7,speed*.2)}:
+   s.view===1?{eye:point(3.55,1.03,-4.8),target:point(0,.06,0),fov:36}:
+   {eye:point(-3.58,.35,1.25),target:point(0,-.05,0),fov:50}
+ camera.cut=reset||!!f.pressed.view||f.tick===1
+ s.speed=Math.round(speed*3.6);s.power=Math.round(car.driveKW)
+ s.ground=car.material[0];s.contacts=car.contacts
+ s.roll=Math.round(100*Math.asin(rotate(q,[1,0,0])[1])*180/Math.PI)/100
+ const gates=[[0,-34],[60,-34],[60,34],[0,34]],gate=gates[s.check]
+ if(Math.hypot(p[0]-gate[0],p[2]-gate[1])<9){
+    s.check++;if(s.check===4){s.check=0;s.laps++}
+ }
+ return {actors,state:s,camera}
+}
+return {step}

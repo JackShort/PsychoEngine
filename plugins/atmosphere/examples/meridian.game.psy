@@ -1,0 +1,41 @@
+// Four independently rotating plumes. The project supplies the axial shape.
+// One read per radius from the committed flow steers azimuthal motion.
+function step(f){
+  const s=f.state,t=f.tick,actors={}
+  const air=f.extension("atmosphere").methods
+  if(f.pressed.reverse)s.sign=-s.sign
+  if(f.pressed.calm)s.calm=!s.calm
+  if(f.pressed.veil)s.visible=!s.visible
+  if(f.pressed.view)s.view=(s.view+1)%deck.seats.length
+  if(t===1){
+    air.configure("set",deck.configure)
+    air.setRegion("sanctum",deck.region)
+    air.setCloud("mist",deck.cloud)
+  }
+  if(t===1||f.pressed.reverse||f.pressed.calm){
+    air.setFlow("vortex",{...deck.flow,swirl:s.calm?0:s.sign*deck.flow.swirl})
+  }
+  for(const id of ["set","sanctum","mist","vortex"]){
+    const ack=f.results[id]
+    if(ack&&!ack.accepted){s.fault={id,ack};s.faults++}
+  }
+  const wind=air.sampleBatch({points:deck.probes,size:4})
+  s.sourceTick=wind.tick
+  s.flow=wind.flow
+  s.active=wind.active
+  s.speed=[]
+  for(let i=0;i<4;i++){
+    const omega=wind.active?-wind.flow[i][2]/deck.probes[i][0]:0
+    s.speed.push(omega)
+    s.phase[i]+=omega*f.dt
+    const half=s.phase[i]*.5
+    actors["ribbon"+i]={rotation:[0,Math.sin(half),0,Math.cos(half)],visible:s.visible}
+  }
+  const [eye,target,fov]=deck.seats[s.view]
+  return {state:s,camera:{eye,target,fov,cut:!!f.pressed.view},actors,ui:{stats:[
+    {label:"Vortex",value:!s.active?"Waiting":s.calm?"Still":s.sign>0?"Sunward":"Moonward"},
+    {label:"Motes",value:s.visible?"Lit":"Hidden",slot:"center"},
+    {label:"Inner wind",value:Math.round(Math.abs(s.flow[0][2])*10)/10,suffix:" m/s",slot:"right"}
+  ]}}
+}
+return {step}

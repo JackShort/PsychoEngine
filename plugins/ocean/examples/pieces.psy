@@ -1,0 +1,122 @@
+// Run through script.run to prepare floating solids from public collision
+// geometry. Attach each returned Body and Extensions to one root actor.
+// A compound keeps all offsets in its body coordinates, including gaps.
+const parts=ctx.input.pieces
+if(!Array.isArray(parts)||!parts.length||parts.length>40){
+  throw Error("Prepare between 1 and 40 detached bodies")
+}
+const names=[]
+const requests=parts.map(part=>{
+  if(typeof part.id!=="string"||!part.id.length||names.includes(part.id)){
+    throw Error("Each body needs a unique nonempty id")
+  }
+  names.push(part.id)
+  if(part.model!==undefined&&part.model!==0&&part.model!==1){
+    throw Error("Choose exact clipping (0) or equivalent prisms (1)")
+  }
+  if(!(part.mass>0)||!Number.isFinite(part.mass)||
+     !["convex","compound"].includes(part.shape?.type)){
+    throw Error("Each body needs positive mass and closed convex parts")
+  }
+  const row={shape:part.shape,mass:part.mass}
+  if(part.centerOfMass!==undefined)row.centerOfMass=part.centerOfMass
+  return row
+})
+const solids=[]
+for(const kind of ["convex","compound"]){
+  const indices=parts.map((r,i)=>r.shape.type===kind?i:-1).filter(i=>i>=0)
+  for(let start=0;start<indices.length;start+=8){
+    const group=indices.slice(start,start+8)
+    const items=group.map(i=>requests[i])
+    const result=kind==="compound"?await call("geometry.compound",{items}):await call("geometry.convex",{items})
+    for(let j=0;j<group.length;j++)solids[group[j]]=result.rows[j]
+  }
+}
+function proxy(shape,facts){
+  const halfExtents=[0,1,2].map(axis=>{
+    const values=shape.vertices.map(p=>p[axis])
+    return .5*(Math.max(...values)-Math.min(...values))
+  })
+  return {column:[...facts.centroid,facts.volume],halfExtents}
+}
+// Parts of an assembly can have rotations baked into their vertices.
+// Compare the body-aligned box with frames from a bounded set of triangle
+// edges. A cuboid has an exact candidate in every one of its triangles.
+// Keep body axes for near ties and for ordinary single convex fragments.
+function oriented(shape,facts) {
+  const base=proxy(shape,facts)
+  const side=base.halfExtents
+  const identity=[0,0,0,1]
+  let best={...base,basis:identity}
+  let budget=side[0]*side[1]*side[2]
+  if(8*budget<facts.volume*1.00001)return best
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+  const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]]
+  const scale=(a,s)=>[a[0]*s,a[1]*s,a[2]*s]
+  const unit=a=>scale(a,1/Math.sqrt(dot(a,a)))
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+  const vertices=shape.vertices
+  for(const face of shape.triangles.slice(0,4)){
+    const normal=unit(cross(sub(vertices[face[1]],vertices[face[0]]),
+                            sub(vertices[face[2]],vertices[face[0]])))
+    for(let j=0;j<3;j++){
+      const edge=unit(sub(vertices[face[(j+1)%3]],vertices[face[j]]))
+      const basis=[edge,normal,cross(edge,normal)]
+      let u=0
+      for(let k=1;k<3;k++)if(Math.abs(basis[k][1])>Math.abs(basis[u][1]))u=k
+      let y=basis[u]
+      if(y[1]<0)y=scale(y,-1)
+      const a=basis[(u+1)%3],b=basis[(u+2)%3]
+      let x=Math.abs(a[0])>=Math.abs(b[0])?a:b
+      if(x[0]<0)x=scale(x,-1)
+      const z=cross(x,y)
+      const e=[x,y,z].map(axis=>{
+        let lo=Infinity,hi=-Infinity
+        for(const p of vertices){
+          const v=dot(axis,p)
+          if(v<lo)lo=v
+          if(v>hi)hi=v
+        }
+        return .5*(hi-lo)
+      })
+      const volume=e[0]*e[1]*e[2]
+      if(volume>=budget*.99999)continue
+      const w=.5*Math.sqrt(1+x[0]+y[1]+z[2])
+      const q=[(y[2]-z[1])/(4*w),(z[0]-x[2])/(4*w),(x[1]-y[0])/(4*w),w]
+      budget=volume
+      best={column:base.column,halfExtents:e,basis:q}
+      if(8*budget<facts.volume*1.00001)return best
+    }
+  }
+  return best
+}
+
+const pieces=parts.map((part,i)=>{
+  const solid=solids[i]
+  const {shape,mass}=part
+  const centerOfMass=part.centerOfMass??solid.centered.centerOfMass
+  const Body={kind:"dynamic",shape,mass,centerOfMass,gravityScale:1,buoyancy:0,
+              canSleep:false,enabled:part.enabled??true}
+  const Piece={model:part.model??0}
+  const ocean={Piece}
+  let triangles=0
+  if(shape.type==="convex"){
+    triangles=shape.triangles.length
+    if(Piece.model===1)Object.assign(Piece,proxy(shape,solid))
+  }else{
+    for(const item of shape.parts)triangles+=item.triangles.length
+    if(Piece.model===1){
+      const count=shape.parts.length,columns=[],halfExtents=[],orientations=[]
+      for(let j=0;j<16;j++){
+        const q=j<count?oriented(shape.parts[j],solid.parts[j]):{column:[0,0,0,0],halfExtents:[0,0,0]}
+        orientations.push(q.basis??[0,0,0,1])
+        columns.push(q.column)
+        halfExtents.push(q.halfExtents)
+      }
+      ocean.PieceParts={count,columns,halfExtents,orientations}
+    }
+  }
+  return {id:part.id,Body,Extensions:{ocean},volume:solid.volume,centroid:solid.centroid,triangles}
+})
+return {pieces,modeCounts:[0,1].map(m=>pieces.filter(p=>p.Extensions.ocean.Piece.model===m).length),
+        advisory:"Recompute after geometry edits. Confirm the full project fits its simulation limits."}

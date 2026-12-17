@@ -1,0 +1,113 @@
+// Two unmodified assemblies. The guidance program writes only signed part
+// controls. No pose or velocity corrections are applied to either vehicle.
+function clamp(x){return Math.max(-1,Math.min(1,x))}
+function add(a,b){return a.map((x,i)=>x+b[i])}
+function qmul([x,y,z,w],[u,v,h,k]){
+  return [w*u+x*k+y*h-z*v,w*v-x*h+y*k+z*u,w*h+x*v-y*u+z*k,w*k-x*u-y*v-z*h]
+}
+function rotate(q,v){return qmul(qmul(q,[...v,0]),[-q[0],-q[1],-q[2],q[3]]).slice(0,3)}
+function turn(a){return [0,Math.sin(a*.5),0,Math.cos(a*.5)]}
+function spin(a){return [0,0,Math.sin(a*.5),Math.cos(a*.5)]}
+function rendezvous(t){
+ // A rectangular differential burn rotates the hull through pi radians
+ // with zero yaw rate at the end. Repeat it after braking to cancel the
+ // first turn's lateral impulse. I_y follows the authored box dimensions.
+ const n=201
+ const inertia=1000*(1.15*1.15+2*2)/3
+ const power=Math.PI*inertia/(500*(n/60)**2)
+ if(t<=120)return [1,1,"Departure"]
+ if(t<=240)return [0,0,"Coast"]
+ if(t<=240+n)return [0,power,"Turn"]
+ if(t<=240+2*n)return [power,0,"Counterturn"]
+ if(t<=360+2*n)return [1,1,"Braking"]
+ if(t<=360+3*n)return [0,power,"Align"]
+ if(t<=360+4*n)return [power,0,"Capture"]
+ return [0,0,"Drift"]
+}
+function step(f){
+ const s=f.state,t=f.tick,k=f.input,space=s.space,v=f.extension("vehicles")
+ const root=f.actors.craft,p=root.translation,q=root.rotation
+ const vel=root.velocity,ang=root.angularVelocity,m=v.read("craft","Parts")
+ const front=rotate(q,[0,0,-1]),heading=Math.atan2(-front[0],-front[2])
+ const slot=name=>s.bindings[name].index
+ const local=offset=>add(p,rotate(q,offset))
+ const world=offset=>add(p,offset)
+ const actors={shell:{translation:p,rotation:q}}
+ if(f.pressed.manual)s.manual=!s.manual
+ if(f.pressed.view)s.view=(s.view+1)%3
+ const values=Array.from({length:12},()=>[0,0])
+ let mask=0
+ function set(name,primary,aux=0){
+   const i=slot(name)
+   values[i]=[clamp(primary),clamp(aux)]
+   mask|=1<<i
+ }
+ const dx=k.moveX||0,dy=k.moveY||0
+ s.position=p
+ s.velocity=vel
+ s.speed=Math.hypot(...vel)
+ s.heading=heading
+ s.yawRate=ang[1]
+ s.sourceTick=m.tick
+ if(space){
+   let [left,right,phase]=rendezvous(t)
+   if(s.manual){
+     left=Math.max(0,dy+dx)
+     right=Math.max(0,dy-dx)
+     phase="Hand control"
+   }
+   set("left",k.cut?0:left)
+   set("right",k.cut?0:right)
+   const target=s.target
+   s.range=Math.hypot(...p.map((x,i)=>x-target[i]))
+   s.acquired=s.range<.10&&s.speed<.005&&Math.abs(heading)<.002&&Math.abs(ang[1])<.001
+   s.phase=s.acquired?"Station keeping":phase
+   s.left=m.state[slot("left")][2]
+   s.right=m.state[slot("right")][2]
+   s.moment=m.moment[slot("left")][1]+m.moment[slot("right")][1]
+   for(const id of ["left","right"]){
+     const at=m.mounts[slot(id)]
+     actors[id+"Jet"]={translation:local(at),rotation:q,visible:s[id]>1}
+   }
+ }else{
+   const names=["frontLeft","frontRight","rearLeft","rearRight"]
+   const ok=names.map(name=>m.available[slot(name)])
+   const gap=names.map(name=>m.state[slot(name)][3])
+   const thrust=names.map(name=>m.force[slot(name)][1])
+   const moving=names.map(name=>m.velocity[slot(name)][1])
+   const count=ok.filter(Boolean).length
+   const throttle=s.manual?dy:t<120?0:t<525?.85:clamp(vel[2]*1.28)
+   set("fan",k.cut?0:throttle,s.manual?-dx:0)
+   // Reduce rear support immediately after the leading probes leave the
+   // lip. This avoids pitching down while the stern crosses the edge.
+   for(const [j,name] of names.entries()){
+      const power=!k.cut&&(j<2||ok[j-2]||!ok[j])?1:0
+      set(name,power)
+      actors[name+"Pad"]={translation:local(m.mounts[slot(name)]),rotation:q,visible:thrust[j]>60}
+   }
+   s.probes=count
+   s.gap=count?gap.reduce((a,x,i)=>a+(ok[i]?x:0),0)/count:0
+   s.platform=moving.reduce((a,x)=>Math.max(a,x),0)
+   s.lift=thrust.reduce((a,x)=>a+x,0)
+   s.fan=m.state[slot("fan")][2]
+   s.phase=!m.tick?"Ready":count===0?"Free fall":count<4?"Edge":s.platform>.05?"Moving deck":
+           p[2]<-75?(s.speed<.04?"Holding":"Lower deck"):"Launch"
+   s.platformY=f.actors.elevator.translation[1]+.2
+   const fan=slot("fan")
+   actors.blades={translation:local(m.mounts[fan]),rotation:qmul(q,qmul(turn(-m.motion[fan][0]),spin(m.motion[fan][3])))}
+ }
+ s.commands=values.slice(0,m.count)
+ v.methods.setChannels("pilot",{target:"craft",owner:1,mask,values})
+ if(f.results.pilot&&!f.results.pilot.accepted)s.rejected=[t,f.results.pilot.code]
+ const view=s.view
+ const camera=space?(
+    view===0?{eye:local([2.71,2.76,7.45]),target:local([0,.05,-.47]),fov:44}:
+    view===1?{eye:world([5.8,7.6,3.65]),target:p,fov:38}:
+             {eye:world([-4.2,1.42,-5.12]),target:p,fov:46}):(
+    view===0?{eye:local([2.2,2.15,6.79]),target:local([0,.08,-.48]),fov:45}:
+    view===1?{eye:world([-7.1,.21,2.25]),target:p,fov:43}:
+             {eye:world([3.85,1.2,-5.7]),target:p,fov:46})
+ camera.cut=t===1||!!f.pressed.view
+ return {state:s,camera,actors}
+}
+return {step}

@@ -1,0 +1,138 @@
+// Recompile the same reviewed inputs. Each page is fully preflighted
+// before writing. The binding stays unavailable until the last page. Use a fresh key and replan on revision conflicts.
+async function publishSolid({release,args={},files=[],commit=null,continuation=null,limit=null}){
+ const name="destruction"
+ const batch=ctx.profile==="background"
+ let calls=3
+ const installed=(await call("plugin.package.list",{})).lock[name]
+ if(!release||release!==installed?.sha256)throw Error("Review the installed Destruction release")
+ const base=ctx.revision
+ if(commit&&commit.base!==base)throw Error("Replan from the current revision")
+ const api=(await studio().plugin(name)).methods
+ const build=await api.compileSolid(args,files)
+ const read=async key=>{
+   const file=build.files[key]
+   if(file.kind!=="application/json"||file.metadata.product!==key||
+      file.metadata.release!==release||file.metadata.invocation!==build.files.source.metadata.invocation)
+      throw Error("Expected a matching JSON product for "+key)
+   calls++
+   let row=await call("artifact.read",{id:file.id})
+   let bytes,offset=0
+   for(;;){
+      if(row.id!==file.id||row.digest!==file.digest||row.bytes!==file.bytes||row.revision!==file.revision)
+        throw Error("Changed "+key+" artifact")
+      if(!offset&&row.encoding==="json")return row.data
+      if(row.encoding!=="base64"||row.offset!==offset||!row.data||file.bytes>4194304)
+        throw Error("Unexpected "+key+" page")
+      if(!bytes)bytes=new Uint8Array(file.bytes)
+      const part=Uint8Array.fromBase64(row.data)
+      bytes.set(part,offset)
+      offset+=part.length
+      if(offset===bytes.length)return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes))
+      if(row.next!==offset)throw Error("Incomplete "+key+" page")
+      calls++
+      row=await call("artifact.read",{id:file.id,offset,bytes:262144})
+   }
+ }
+ const data=await read("surfaces")
+ const binding=await read("binding")
+ if(binding.source!==build.report.hash||data.source!==binding.source||
+      binding.modelHash!==build.report.modelHash||data.version!==1)throw Error("Mixed solid products")
+ if(commit&&(commit.release!==release||commit.source!==binding.source||
+    commit.surfaces!==build.files.surfaces.metadata.sha256||
+    commit.binding!==build.files.binding.metadata.sha256))throw Error("Replan changed geometry")
+ const rights=data.rights
+ if(commit&&!sameSolidInput(commit.rights,rights))throw Error("Review the original source rights")
+ let author=rights.author,license=rights.license,distribute=rights.distribute
+ if(rights.kind==="model"){
+    const m=rights.asset
+    const original=await fittedSolid(m)
+    calls+=1+original.reads
+    const source=await read("source")
+    if(!sameSolidInput(original.sourceAsset,m)||!sameSolidInput(source.sourceAsset,m))
+        throw Error("Preserve the registered model identity and attribution")
+    if(!sameSolidInput(source.mesh,original.mesh))
+        throw Error("Cooked shape differs from the registered fitted source")
+    author=m.author;license=m.license;distribute=m.distribute
+ }else if(rights.kind!=="generated"&&distribute)throw Error("Unverified triangle data is private")
+ const catalog=new Map()
+ let cursor
+ do{
+    calls++
+    const page=await call("asset.list",{revision:base,limit:125,...(cursor?{cursor}:{})})
+    for(const row of page.rows)catalog.set(row.id,row)
+    cursor=page.cursor
+ }while(cursor)
+ const manifests={},all=Object.keys(data.models).sort()
+ if(!all.length||all.length>96)throw Error("Use between 1 and 96 cooked surfaces")
+ const identity={release,source:binding.source,rights,surfaces:build.files.surfaces.metadata.sha256,
+                 binding:build.files.binding.metadata.sha256}
+ const first=continuation?.next??0
+ const priorModels=continuation?.registered??{}
+ if(continuation){
+    if(!Number.isInteger(first)||first<=0||first>=all.length||continuation.base!==base||
+       !sameSolidInput(continuation.identity,identity)||Object.keys(priorModels).length!==first)
+       throw Error("Resume from a verified surface page at the current revision")
+    if(first+calls>116)throw Error("Earlier page would exhaust model validation budget")
+    for(const id of all.slice(0,first)){
+       const listed=catalog.get(id)
+       if(!listed||listed.format!=="model"||priorModels[id]!==listed.digest)
+           throw Error("Earlier surface changed. Replan from the first page")
+       calls++
+       const prior=(await call("asset.inspect",{id,revision:base,verify:true})).asset
+       const inputs=prior.settings?.inputs
+       if(prior.digest!==listed.digest||prior.author!==author||prior.license!==license||
+          prior.distribute!==distribute||!Array.isArray(inputs)||!inputs.some(x=>x.kind==="inline")||
+          (rights.kind==="model"&&!inputs.some(x=>x.id===rights.asset.id&&x.digest===rights.asset.digest)))
+          throw Error("Earlier surface provenance changed. Replan from the first page")
+    }
+ }
+ // One prepare and at most one verify or write per model.
+ // Both execution profiles have a per-program host work limit. Reserve calls
+ // for the source and verification of earlier page receipts in either mode.
+ const allowance=Math.min(40,Math.floor((118-calls)/2))
+ const page=limit??allowance
+ if(!Number.isInteger(page)||page<1||page>allowance)
+    throw Error("Decrease the surface page or use fewer source pieces")
+ const end=Math.min(all.length,first+page)
+ const models=all.slice(first,end)
+ if(commit&&(commit.first!==first||commit.end!==end||commit.total!==all.length))
+    throw Error("Review the same surface range before writing")
+ const proposal={base,...identity,first,end,total:all.length,models:{}}
+ for(const id of models){
+    const request={...data.models[id].request,author,license,distribute}
+    if(rights.kind==="model")request.derivedFrom=[{id:rights.asset.id,digest:rights.asset.digest}]
+    const prior=catalog.has(id)?(await call("asset.inspect",{id,revision:base,verify:true})).asset:null
+    let key=id
+    for(let i=0;catalog.has(key);i++)key="probe-"+id+"-"+i
+    const checked=await call("models.prepare",{...request,base,id:key,dryRun:true})
+    const d=checked.details
+    if(prior&&(prior.format!=="model"||prior.digest!==d.digest||prior.distribute!==d.distribute||
+            prior.license!==d.license||prior.author!==d.author||!sameSolidInput(prior.settings?.inputs,d.inputs)))throw Error("Model content changed for "+id)
+    if(commit&&commit.models?.[id]!==d.digest)throw Error("Unapproved cooked model "+id)
+    manifests[id]={request,reuse:!!prior,details:{digest:d.digest,inputs:d.inputs,author:d.author,license:d.license,
+                    distribute:d.distribute,bytes:d.bytes,slot:data.models[id].slot,triangles:data.models[id].triangles}}
+    proposal.models[id]=d.digest
+ }
+ if(commit&&!sameSolidInput(proposal,commit))throw Error("Review the complete proposal before writing")
+ if(batch)await checkpoint(50,{stage:"validated",count:models.length})
+ let current=base
+ const summary={}
+ for(const id of models){
+    const m=manifests[id]
+    summary[id]={...m.details,reuse:m.reuse}
+    if(!commit||m.reuse)continue
+    const result=await call("models.prepare",{...m.request,base:current,id,requestKey:ctx.task+"/model/"+id})
+    if(result.details.digest!==m.details.digest)throw Error("Cook differed from the reviewed model "+id)
+    current=result.revision
+    const done=Object.keys(summary).length
+    if(batch&&done%8===0)await checkpoint(50+Math.floor(49*done/models.length),
+                         {stage:"published",done,count:models.length,revision:current})
+ }
+ const available=!!commit||models.every(id=>summary[id].reuse)
+ const ready=available&&end===all.length
+ const next=available&&!ready?{base:current,identity,next:end,
+         registered:{...priorModels,...proposal.models}}:null
+ return {proposal,revision:current,report:build.report,ready,continuation:next,
+         binding:ready?build.files.binding.id:null,models:summary}
+}

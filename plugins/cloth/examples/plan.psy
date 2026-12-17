@@ -1,0 +1,220 @@
+// Prefix an authoring program with this file. This performs no scene edits.
+// Inputs are named entities and their cooked records. The calculation mirrors
+// the interactive solver's admission test, including inactive allocated slots.
+function clothPlan(items) {
+  const labels=Object.keys(items).sort(), errors=[], instances=[]
+  const limits={panels:4,generated:2,vertices:196,work:3850000,shapeCasts:128,
+                contactsPerPanel:256,contactCapacity:1024,persistent:65536}
+  const totals={panels:labels.length,generated:0,vertices:0,work:0,shapeCasts:0,
+                constraints:0,contactCapacity:0,channelBytes:0,uploadBytes:0}
+  const slots=[]
+  let printBuffer=false, curveBuffer=false, active=0
+  function cap(resource,requested,capacity,affected) {
+    if(requested>capacity)errors.push({resource,requested,capacity,affected})
+  }
+  function contactBudget(id,value){
+    if(!Number.isInteger(value)||value<1||value>limits.contactsPerPanel)
+      errors.push({resource:"contact budget",requested:value,minimum:1,
+                   capacity:limits.contactsPerPanel,affected:[id]})
+  }
+  for(const id of labels) {
+    const source=items[id], small=!!source.MiniSurface
+    const item=small?{...source,Surface:source.MiniSurface,Textile:source.MiniTextile,
+        Render:source.MiniRender,Stitches:source.MiniStitches,Anchors:source.MiniAnchors}:source
+    const f=item.Fabric,s=item.Surface
+    if(!f||(s&&(!item.Render||!item.Textile))) {
+      errors.push({resource:"components",requested:s?4:1,
+                   capacity:[f,s,item.Render,item.Textile].filter(Boolean).length,affected:[id]})
+      continue
+    }
+    if(!s) {
+      totals.generated++
+      totals.vertices+=56
+      totals.work+=750000
+      totals.channelBytes+=1856
+      totals.uploadBytes+=1856
+      instances.push({id,recipe:true,vertices:56,work:750000})
+      continue
+    }
+    const vertices=s.vertices, triangles=s.triangles, edges=s.edges||0, bends=s.bends||0
+    const seams=item.Stitches?.count||0
+    for(const [resource,requested,capacity] of [
+      ["vertices",vertices,96],["triangles",triangles,160],["edges",edges,256],["bends",bends,224],
+      ["stitches",seams,64],["attachments",item.Anchors?.count||0,16],
+      ["render vertices",item.Render.vertices,512],["render triangles",item.Render.triangles,768]
+    ])cap(resource,requested,capacity,[id])
+    contactBudget(id,s.contactBudget??64)
+    if(item.QualityRange){
+      totals.channelBytes+=112
+      const lower=item.LowerSurface
+      if(lower)contactBudget(id,lower.contactBudget??64)
+      if(!lower||!item.LowerTextile||!item.LowerRender||small||
+          s.authority!==false||lower.authority!==false||lower.vertices>=s.vertices||
+          item.Render.vertices!==item.LowerRender.vertices||
+          item.Render.triangles!==item.LowerRender.triangles){
+        errors.push({resource:"quality variants",requested:2,capacity:1,affected:[id]})
+        continue
+      }
+    }
+    if(s.active===false){instances.push({id,active:false});continue}
+    const obstacles=Number(!!f.collideOwner)+(f.supports||[]).filter(Boolean).length
+    function cost(data,stitches,anchors,cheap=false) {
+      const nodes=data.vertices, faces=data.triangles
+      const substeps=cheap?1:(data.substeps??2), iterations=cheap?1:(data.iterations??2)
+      const e=data.edges||0, b=data.bends||0, m=stitches?.count||0
+      return {substeps,iterations,vertices:nodes,triangles:faces,
+          constraints:e+b+m+(anchors?.slots||[]).slice(0,nodes).filter(Boolean).length,
+          contacts:data.contactBudget??64,shapeCasts:data.sceneContact?nodes*substeps:0,
+          work:68000+Math.max(0,(data.contactBudget??64)-128)*3200+nodes*4800+faces*1950+
+            substeps*iterations*(e*520+b*770+m*500)+substeps*(
+              nodes*(1300+obstacles*(640+(data.continuous?1400:0))+(data.sceneContact?850:0))+
+              (data.continuous?obstacles*(nodes*170+faces*1380):0)+
+              (data.selfContact?nodes*faces*780:0))}
+    }
+    const full=cost(s,item.Stitches,item.Anchors,s.authority===false&&(s.quality||0)>0)
+    const variants=[full]
+    if(item.QualityRange){
+      variants.push(cost(item.LowerSurface,item.LowerStitches,item.LowerAnchors))
+      if(item.QualityRange.distant?.[1])variants.push(cost(item.LowerSurface,item.LowerStitches,item.LowerAnchors,true))
+      if(item.QualityRange.capture)totals.channelBytes+=1568
+    }
+    const highest=k=>Math.max(...variants.map(entry=>entry[k]))
+    const map=item.Scatter
+    if(map){
+      const slot=map.slot??0
+      cap("scatter slot",slot+1,4,[id])
+      cap("scatter vertices",map.count,512,[id])
+      if(slots[slot])cap("occupied scatter slot",2,1,[slots[slot],id])
+      slots[slot]=id
+    }
+    // Each draw instance selects up to 32 faces of one display surface.
+    // A bound model already supplies the ordinary beauty pass.
+    function groups(record,render){
+      const mode=record.overlay||0
+      if(map?.count&&!mode)return 0
+      const faces=mode===2||mode===5?record.triangles:render.triangles
+      return Math.ceil(faces/32)
+    }
+    const blocks=Math.max(groups(s,item.Render),
+        item.QualityRange?groups(item.LowerSurface,item.LowerRender):0)
+    totals.channelBytes+=blocks*4
+    totals.uploadBytes+=blocks*4
+    instances.push({id,active:true,authority:s.authority!==false,...full,variants,drawGroups:blocks})
+    totals.work+=highest("work")
+    totals.shapeCasts+=highest("shapeCasts")
+    totals.constraints+=highest("constraints")
+    totals.vertices+=highest("vertices")
+    totals.contactCapacity+=highest("contacts")
+    if(item.EdgeCurves)curveBuffer=true
+    if(item.Emblem)printBuffer=true
+    active++
+    totals.channelBytes+=23136+208*(item.Anchors?.spaces||[]).filter(v=>v>1).length
+    totals.uploadBytes+=22016
+  }
+  // Runtime owners may resolve in a different order from the authoring IDs.
+  // Cover every possible packet preceding the highest occupied print slot.
+  if(curveBuffer){
+    totals.channelBytes+=2080*active
+    totals.uploadBytes+=2080*active
+  }
+  if(printBuffer){
+    totals.channelBytes+=144*active
+    totals.uploadBytes+=144*active
+  }
+  totals.channelBytes+=2064*slots.length
+  totals.uploadBytes+=2064*slots.length
+  for(const resource of ["panels","generated","vertices","work","shapeCasts","contactCapacity"])
+    cap(resource,totals[resource],limits[resource],labels)
+  return {ok:errors.length===0,limits,totals,instances,errors}
+}
+
+// Isolated, read-only probe. A tick N method sees N-1, so reserve one
+// trailing hook to observe the entire requested committed interval.
+async function clothPreview(entities, options={}) {
+  const records={}
+  for(const actor of entities)if(actor.components?.Fabric){
+    if(records[actor.id])return {ok:false,errors:[{resource:"duplicate",affected:[actor.id]}]}
+    records[actor.id]=actor.components
+  }
+  const plan=clothPlan(records)
+  if(!plan.ok)return plan
+  const horizon=options.observeTicks??2
+  const owners=Object.keys(records).sort()
+  if(options.rejectInitialOverlap!=null&&typeof options.rejectInitialOverlap!=="boolean")
+    return {...plan,ok:false,errors:[{resource:"rejectInitialOverlap",affected:owners}]}
+  const tolerance=options.residualToleranceM
+  if(tolerance!=null&&(!Number.isFinite(tolerance)||tolerance<0))
+    return {...plan,ok:false,errors:[{resource:"residualToleranceM",affected:owners}]}
+  if(!Number.isInteger(horizon)||horizon<1||horizon>12)
+    return {...plan,ok:false,errors:[{resource:"observeTicks",requested:horizon,
+                                     minimum:1,capacity:12,affected:owners}]}
+  try {
+    const levels=owners.filter(id=>records[id].QualityRange)
+    const watch=owners.filter(id=>{
+      const s=records[id].Surface??records[id].MiniSurface
+      return s&&s.active!==false&&s.authority!==false
+    })
+    const calls=[],checks=[]
+    const ticks=Math.max(levels.length?3:2,horizon+1)
+    for(let tick=1;tick<=ticks;tick++){
+      if(tick<=3)for(const target of levels)
+        calls.push({method:"setDistance",tick,args:{target,distance:tick===2?50000:0}})
+      if(tick>=2&&tick<=horizon+1)for(const target of watch){
+        checks.push({target,tick:tick-1,index:calls.length})
+        calls.push({method:"contacts",tick,args:{target}})
+      }
+    }
+    const scene={entities,ticks,calls}
+    for(const k of ["gravity","seed","terrain","environment"])if(options[k]!=null)scene[k]=options[k]
+    const {report}=await call("plugin.run",{id:"cloth",case:scene})
+    const contacts=[]
+    for(const {target,tick,index} of checks){
+      const c=report.methods[index].result
+      if(!c.ready||c.tick!==tick){
+        plan.errors.push({resource:"contact sample",affected:[target],tick})
+        continue
+      }
+      const row={target,tick,hits:c.hits,capacity:c.contactLimit,remaining:c.remaining,
+                 requested:c.requested,rejections:c.rejections,residual:c.residual,
+                 firstRejected:c.exhausted?c.firstRejected:null,
+                 initialTests:c.initialTests,initialOverlaps:c.initialOverlaps,initialDepth:c.initialDepth,coupledHits:c.coupledHits}
+      contacts.push(row)
+      if(options.rejectInitialOverlap&&c.initialOverlaps>0)
+        plan.errors.push({...row,resource:"initial overlap",affected:[target]})
+      if(c.exhausted)plan.errors.push({...row,resource:"contacts",affected:[target]})
+      else if(tolerance!=null&&c.residual>tolerance)
+        plan.errors.push({...row,resource:"projection residual",tolerance,affected:[target]})
+    }
+    return {...plan,ok:plan.errors.length===0,contacts,observeTicks:horizon,
+            peakFuel:Math.max(...report.hooks.map(x=>x.postPhysics.fuel)),digest:report.stateDigest}
+  } catch (error) {
+    plan.errors.push({resource:"probe",affected:owners,reason:String(error)})
+    plan.ok=false
+    return plan
+  }
+}
+
+// Try exactly one caller-authorized higher allowance for each exhausted
+// panel, from the original inputs. This does not write to the project.
+async function clothReserve(entities, ceilings, options={}) {
+  const before=await clothPreview(entities,options), changes=[]
+  if(before.ok||before.errors.some(x=>x.resource!=="contacts"))
+    return {ok:before.ok,before,changes}
+  const failed=before.errors.map(x=>x.affected[0])
+  for(const target of [...new Set(failed)].sort()){
+    const capacity=ceilings?.[target], hit=before.errors.find(x=>x.target===target)
+    if(!Number.isInteger(capacity)||capacity<hit.requested||
+       capacity>before.limits.contactsPerPanel)
+      return {ok:false,before,changes:[],refused:target}
+    changes.push({target,previous:hit.capacity,contactBudget:capacity})
+  }
+  const trial=entities.map(row=>{
+    const update=changes.find(x=>x.target===row.id)
+    if(!update)return row
+    const k=row.components.MiniSurface?"MiniSurface":"Surface"
+    const replacement={...row.components[k],contactBudget:update.contactBudget}
+    return {...row,components:{...row.components,[k]:replacement}}
+  })
+  const after=await clothPreview(trial,options)
+  return {ok:after.ok,before,after,changes:after.ok?changes:[]}
+}

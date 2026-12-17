@@ -2,10 +2,10 @@
 
 Independently versioned, portable plugins for PsychoEngine. Each package has its own documentation, guest module, examples, tests, permissions and release ZIP. Read the [catalog](CATALOG.md) for discoverable metadata, versions and checksums.
 
-Start with the [PsychoEngine SDK guide](../OuterEngineSDK/README.md). Set `ENGINE` to its reviewed launcher. Run commands below from the PsychoEngine repository root. The core, guest SDK and independent packages share one checkout. The generated `index.json` and `CATALOG.md` list only reviewed packages. External GitHub and local registries use the same package API. The repository tools use public CLI calls in disposable service state. There is no dependency on engine source and no install-time compilation.
+Start with the [package guide](docs/plugin-packages.md). Set `ENGINE` to a reviewed launcher. The examples here use a local build from [the checkout](README.md). Run commands below from the PsychoEngine repository root. The core, guest SDK and independent packages share one checkout. The generated `index.json` and `CATALOG.md` list only reviewed packages. External GitHub and local registries use the same package API. The repository tools use public CLI calls in disposable service state. There is no dependency on engine source and no install-time compilation.
 
 ```sh
-export ENGINE="$PWD/../OuterEngineSDK/core-176/engine"
+export ENGINE="$PWD/pe"
 "$ENGINE" guide packages
 "$ENGINE" describe plugin.package.publish
 python3 -B tools/quickstart.py --engine "$ENGINE"
@@ -13,14 +13,36 @@ python3 -B tools/quickstart.py --engine "$ENGINE"
 
 The [end-to-end walkthrough](tools/quickstart.py) uses a temporary directory and two private service states. It creates a guest, changes its arithmetic and tests, stages one ZIP, makes that release available globally, detaches the registry, and installs the pin with separate project approval. A four-tick Psychoscript game evaluates 39 + 3. The script exports and verifies a portable game and checks its score and replay digest in Node. Expect `authoringResult: 42`, `gameplayState.score: 42` and both WebAssembly restore checks to pass. This exercise leaves the SDK and the plugin checkout unchanged.
 
+## First-party packages
+
+The nine packages below run through the public extension interfaces. Follow each package's guide for source inputs, sizing, permission review and examples. Versioned files retain the SDK names used at qualification. Each package contains an executable simulation guest and a separate offline authoring guest. No marketplace media is required for the bundled synthetic checks.
+
+| Package | Start here |
+| --- | --- |
+| [Ocean](plugins/ocean/README.md) | Wave spectra, buoyancy, shoreline, wakes and spray |
+| [Atmosphere](plugins/atmosphere/README.md) | Local conditions, clouds, precipitation, lightning and surface deposits |
+| [Character animation](plugins/character-animation/README.md) | Pose control, motion selection and face animation |
+| [Cloth](plugins/cloth/README.md) | Fabric, garments, sails and deformation bindings |
+| [Vegetation](plugins/vegetation/README.md) | Plot simulation, growth, seasons and removal |
+| [Crowds](plugins/crowds/README.md) | Formation, steering, grouped movement and route selection |
+| [Vehicles](plugins/vehicles/README.md) | Power, control, contacts and detachable modules |
+| [Destruction](plugins/destruction/README.md) | Fracture, support paths, physical separation and debris |
+| [Fluids](plugins/fluids/README.md) | Fluid volumes, transfers, gas transport and effects |
+
+[Harbour](tests/harbour/README.md) installs all nine in one project with [explicit budgets](tests/harbour/project.json). Its headless and browser checks cover a moving sail, changing weather, a blocked pier and a water transfer. The separate `harbour` group in [compositions.json](compositions.json) exercises installation, export, seek and restore against the generated archives in a blank project.
+
 ## Try the local registry
 
 ```sh
-"$ENGINE" registry add samples --source "$PWD" --layout sources --key samples-1
+packages="$(mktemp -d)"
+python3 -B tools/catalog.py --engine "$ENGINE" --check --require-examples --output "$packages"
+"$ENGINE" registry add samples --source "$packages" --layout index --key samples-1
 "$ENGINE" plugin search timing
 "$ENGINE" plugin inspect rhythm --file examples/use.psy
 "$ENGINE" plugin install rhythm --global --dry-run
 ```
+
+Keep the local archive directory while using this registry. The catalog stages packages with a `plugin.json` manifest and ignores source-only workspaces. The index records the expected release paths and digests. Generating it does not upload archives or create tags.
 
 Review the archive hashes, documentation and every requested permission in the plan. The two timing packages require the following exact permissions.
 

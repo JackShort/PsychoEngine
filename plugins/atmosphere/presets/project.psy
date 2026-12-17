@@ -1,0 +1,27 @@
+// Authoring entry. Prepend library.psy, then run with script.run.
+// Saves go into the checked-out project's initial play state in one edit.
+const task=ctx.input
+const play=(await call("project.inspect")).game.play
+const state=play.state||{},book={...(state.weatherBook||{})}
+const action=task.action
+const current=task.name||state.weatherChoice
+if(action==="list")return {selected:state.weatherChoice||null,
+  presets:Object.keys(book).sort().map(name=>({name,version:book[name].version}))}
+let data=action==="save"?task.data:book[current]
+if(!data)throw Error("Unknown preset "+current)
+if(action==="inspect"){
+  weatherCheck(data)
+  return task.tick===undefined?data:weatherFrame(data,task.tick)
+}
+if(action==="copy")data=weatherCopy(data,task.to)
+else if(action==="patch")data=weatherPatch(data,task.section,task.fields)
+else if(action!=="save"&&action!=="select")throw Error("Unknown weather operation "+action)
+weatherCheck(data)
+if((action==="copy"||action==="save")&&book[data.name]&&!task.replace)
+ throw Error("Choose a new preset name or set replace to replace "+data.name)
+book[data.name]=data
+const selected=action==="select"||task.select||!state.weatherChoice?data.name:state.weatherChoice
+const value={...play,state:{...state,weatherBook:book,weatherChoice:selected}}
+const edit=await call("scene.patch",{base:ctx.revision,requestKey:ctx.task+"/weather",
+                                    ops:[{op:"game.set",field:"play",value}]})
+return {name:data.name,version:data.version,selected,revision:edit.revision}

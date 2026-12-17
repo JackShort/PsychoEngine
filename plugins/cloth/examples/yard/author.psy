@@ -1,0 +1,156 @@
+// Load the public scene.psy helpers and plan.psy first. Prepare the two
+// baked models once with prepare.psy. No privileged gameplay code is used.
+field("name","Windward")
+field("description","A sailmaker’s yard where canvas and wool respond to the same wind.")
+field("rules","game")
+field("environment",{sun:[-.66,.59,.46],sunStrength:3.5,vegetation:0,clouds:.28,wind:.8,
+  exposure:.98,fog:.3})
+field("play.sdk",{version:1})
+const available=(await call("plugin.inspect",{})).plugins.some(x=>x.id==="cloth")
+const cooked=ctx.input.patterns
+const fit=x=>!!(x&&x.Fabric&&x.Render&&x.Surface&&x.Textile&&x.Anchors)
+const complete=!!(cooked&&fit(cooked.sail)&&fit(cooked.mantle)&&cooked.seam&&cooked.clasp)
+const baked=!!ctx.input.baked||!available||(!complete&&!ctx.input.generated)
+const indexed=complete&&!baked
+if(indexed){
+  const plan=clothPlan({sail:cooked.sail,mantle:cooked.mantle})
+  if(!plan.ok)return {status:"overBudget",...plan}
+}
+if(baked){
+  if(!ctx.input.fallback)return {status:"missingProgram",path:"examples/yard/fallback.psy"}
+  for(const id of ["canvas","wool"]){
+    try{ await call("models.inspect",{id,table:"pieces",limit:1}) }
+    catch(_){return {status:"missingBakedAsset",id,prepare:"examples/yard/prepare.psy"}}
+  }
+}
+field("play.state",{indexed,baked,seam:indexed?cooked.seam:0,clasp:indexed?cooked.clasp:0,
+  overlay:0,released:false,failed:false,weather:1,direction:1,view:0,surge:0,cut:false,load:0,speed:0,opening:0,contacts:0})
+field("play.controls",{move:false,look:false,actions:[
+ {id:"wind",key:"KeyW",label:"Wind"},
+ {id:"gust",key:"Space",label:"Gust"},
+ {id:"turn",key:"KeyD",label:"Reverse"},
+ {id:"tear",key:"KeyT",label:"Tear seam"},
+ {id:"mend",key:"KeyR",label:"Mend"},
+ {id:"view",key:"KeyC",label:"Camera"},
+ {id:"overlay",key:"KeyG",label:"Inspector"},
+ {id:"clasp",key:"KeyL",label:"Clasp"},
+ {id:"stitch",key:"KeyX",label:"Open middle stitches"}]})
+field("play.ui",{title:"Windward",start:"Enter yard",tips:"Change the wind and test the stitching."})
+setting("Transform","translation",[2.2,2.89,3.15])
+setting("Camera","target",[4.6,1.6,-4.8])
+setting("Camera","fov",36)
+ops.push({op:"terrain.configure",value:{form:"void",water:"dry",waterColor:"#245564",
+  hydrology:{bodies:[{id:"harbour",kind:"lake",center:[0,-28],radius:[90,80],height:-.56,
+   waves:[{direction:[1,.27],amplitude:.095,wavelength:4.7,speed:1.3},
+    {direction:[-.35,1],amplitude:.055,wavelength:2.42,speed:1.02}]}]}}},
+ {op:"script.set",id:"game",source:baked?ctx.input.fallback:ctx.input.gameplay})
+
+let sequence=0
+const id=()=> "prop"+(++sequence)
+const oak="#855331", teak="#513322", iron="#27393d", brass="#d1a45f", rope="#d6bd89"
+function box(p,size,color,bevel=.015) {
+  shape(id(),p,{kind:"box",size,color,bevel,roughness:.69})
+}
+function post(p,r,h,color,rotation=null) {
+  const metal=color===brass
+  shape(id(),p,{kind:"cylinder",size:[r*2,h,r*2],color,segments:20,
+    roughness:metal?.32:.69,metallic:metal?.72:.02},rotation?{Transform:{rotation}}:{})
+}
+function ball(p,size,color) {
+  shape(id(),p,{kind:"sphere",segments:24,size,color,roughness:.38,metallic:color===brass?.64:0})
+}
+function line(a,b,width,color) {
+  const d=b.map((v,i)=>v-a[i]), l=Math.sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2])
+  const f=Math.sqrt(2*l*(l+d[1]))
+  const q=f<.000001?[1,0,0,0]:[d[2]/f,0,-d[0]/f,(l+d[1])/f]
+  post(a.map((v,i)=>(v+b[i])*.5),width*.5,l,color,q)
+}
+// Deck, rail, pilings and distant harbour.
+const boards=["#9a7756","#a27b55","#937154","#866245","#997759"]
+for(let j=0;j<18;j++)box([0,-.080,-3.6+j*.42],[12,.146,.412],boards[(j*3)%5],.009)
+box([0,-.84,-3.77],[12,.86,.28],teak)
+box([0,-4,-12],[160,.3,110],"#336266",.01)
+for(let i=-3;i<=3;i++){
+  const x=i*1.83
+  post([x,-.21,-3.41],.092,2.1,teak)
+  post([x,.731,-3.41],.095,.077,brass)
+  if(i<3) {
+    line([x,.62,-3.41],[x+.915,.473,-3.41],.032,rope)
+    line([x+.915,.473,-3.41],[x+1.83,.62,-3.41],.032,rope)
+  }
+}
+for(let band=0;band<2;band++) {
+  const positions=[], indices=[]
+  for(let k=0;k<=80;k++){
+    const x=(k-40)*1.5
+    const y=1.65+1.72*Math.sin(k*.24+band*4)+.6*Math.sin(k*.61)+.29*Math.cos(k*2.48)
+    positions.push([x,-2,0],[x,y+2*band,0])
+    const j=k*2
+    if(k<80)indices.push(j,j+2,j+1, j+1,j+2,j+3)
+  }
+  shape(id(),[0,0,-44-band*13],{kind:"mesh",positions,indices,color:band?"#67818a":"#415b64",roughness:.97})
+}
+for(let i=0;i<4;i++){
+  const x=-14.4+8.9*i, z=-29.-2.2*(i%2)
+  const vertices=[[-1.15,-.55,-.46],[1.18,-.55,-.46],[1.65,.05,-.46],[-1.5,.05,-.46],
+   [-1.15,-.55,.46],[1.18,-.55,.46],[1.65,.05,.46],[-1.5,.05,.46]]
+  shape(id(),[x,-.22,z],{kind:"mesh",positions:vertices,
+    indices:[4,5,6,4,6,7,0,3,2,0,2,1,0,4,7,0,7,3,1,2,6,1,6,5,2,3,7,2,7,6],color:"#594136"})
+  box([x-.18,-.07,z],[1.27,.20,.68],"#a69376",.04)
+  post([x,1.58,z],.025,3.55,"#7f603f")
+  line([x-1.18,-.1,z],[x,3.23,z],.012,rope)
+  line([x+1.18,-.1,z],[x,3.23,z],.012,rope)
+}
+// Crossbeam, feet and lashing points deliberately match the simulated pin positions.
+const sx=-1.05, span=3.15, top=3.37, bottom=.87
+for(const side of [-1,1]){
+  const x=sx+side*1.81
+  post([x,1.76,-.05],.079,3.52,teak)
+  post([x,.135,-.05],.113,.265,iron)
+  for(const y of [.28,bottom,3.33,3.49])post([x,y,-.05],.087,.052,brass)
+  ball([x,3.57,-.05],[.153,.17,.153],brass)
+  line([x,2.84,-.05],[x+side*.5,.12,-1.34],.022,rope)
+  box([x+side*.5,.074,-1.34],[.245,.135,.32],teak)
+  line([x,.62,-.05],[x-side*.235,bottom,0],.032,rope)
+  line([x,1.05,-.05],[x-side*.235,bottom,0],.028,rope)
+}
+post([sx,3.43,-.046],.057,3.99,oak,bank(1.57079633))
+for(let j=0;j<=6;j++){
+  const x=sx+span*(j/6-.5)
+  line([x,3.445,-.045],[x,top-.04,.14*(1-(j/3-1)*(j/3-1))],.024,brass)
+}
+if(baked)model("sail",[sx,top,0],"canvas",0,1,{},{clip:"flutter"})
+else entity("sail",[sx,top,0],{...(ctx.input.models?{Visual:ctx.input.models.sail}:{}),Extensions:{cloth:indexed?cooked.sail:{Fabric:{
+  kind:2,motif:2,pins:49,width:span,height:2.5,camber:.14,density:.66,damping:2.4,breakLoad:48,
+  tint:[.85,.72,.49],trim:[.032,.12,.16],climate:[0,0,1.5],terrain:false
+}}}})
+// Varnished dress form. The collision capsule rotates with the fitting.
+const dx=1.96, dz=.21
+post([dx,.062,dz],.62,.121,iron)
+post([dx,.129,dz],.574,.038,brass)
+post([dx,.161,dz],.54,.036,teak)
+post([dx,.64,dz],.055,.95,brass)
+post([dx,.41,dz],.094,.39,oak)
+ball([dx,.62,dz],[.204,.24,.204],teak)
+post([dx,1.97,dz],.185,.76,teak)
+ball([dx,1.85,dz],[.61,1.24,.556],iron)
+ball([dx,2.34,dz],[.92,.38,.435],iron)
+post([dx,2.515,dz],.119,.245,oak)
+post([dx,2.654,dz],.145,.059,brass)
+ball([dx,2.733,dz],[.117,.125,.117],brass)
+for(const side of [-1,1]) {
+  ball([dx+side*.343,2.388,dz+.310],[.09,.09,.069],brass)
+  line([dx+side*.343,2.388,dz+.310],[dx+side*.124,2.55,dz+.054],.028,brass)
+}
+entity("foot",[dx,.695,dz],{Body:{kind:"static",shape:{type:"capsule",radius:.105,halfHeight:.473}}})
+if(baked)model("mantle",[dx,2.388,dz+.38],"wool",0,1,{},{clip:"flutter"})
+else entity("mantle",[dx,1.79,dz],{...(ctx.input.models?{Visual:ctx.input.models.mantle}:{}),
+ Body:{kind:"static",shape:{type:"capsule",radius:.282,halfHeight:.365}},
+ Extensions:{cloth:indexed?cooked.mantle:{Fabric:{
+   kind:1,motif:1,pins:1,width:.78,hem:1.49,height:1.82,offset:[0,.598,.38],pleat:.055,wrap:.07,ease:.105,
+   trail:.32,collideOwner:true,supports:["foot",null],density:.34,bend:4.8,clearance:.06,
+   tint:[.48,.022,.036],trim:[.94,.58,.16],climate:[0,0,1.5],terrain:false
+ }}}})
+light("amber",[3.1,2.81,1.43],"#ffc07b",54,4)
+route("tear-and-mend",160,[[40,{tear:1}],[41,{}],[130,{mend:1}],[131,{}]],{"state/cut":false})
+return await assemble()

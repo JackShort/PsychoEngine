@@ -1,0 +1,48 @@
+// Two local clients. Predict a different steer input before the landing, then
+// replay across that contact. The authoritative ring must hold one touchdown.
+// A short host invocation can stop at the ramp and pass its handles to
+// the correction phase. The network stays live in this project session.
+const root=ctx.input.ramp?.root||ctx.task+"/"
+let network=ctx.input.ramp?.network
+if(!network){
+const room=await call("network.open",{build:ctx.input.build,seed:1,snapshotTicks:3,
+  maxPrediction:12,lagTicks:36,seats:[{axes:["moveX","moveY"],entities:["v7"]},{axes:["view"]}],
+  requestKey:root+"open"})
+network=room.network
+for(const [seat,client] of ["driver","spotter"].entries()){
+ await call("network.join",{network,client,seat,handshake:room.handshake,
+      interest:{ids:["v7","v10","v11","v12"]},requestKey:root+"join"+seat})
+}
+await call("network.input",{network,client:"driver",tick:1,sequence:1,input:{moveY:1},
+  requestKey:root+"go"})
+await call("network.advance",{network,ticks:101,requestKey:root+"ramp"})
+if(ctx.input.pauseAtRamp)return {network,root}
+}
+await call("network.input",{network,client:"driver",tick:102,sequence:2,delayTicks:11,
+  input:{moveX:.81,moveY:1},requestKey:root+"late"})
+await call("network.input",{network,client:"spotter",tick:102,sequence:1,
+  input:{view:1},requestKey:root+"camera"})
+await call("network.advance",{network,ticks:2,requestKey:root+"prediction"})
+const control="/play/extensions/vehicles/components/v7/Vehicle/controls"
+const fields=[control]
+const local=await call("network.inspect",{network,client:"driver",view:"predicted",fields})
+const actual=await call("network.inspect",{network,fields})
+if(local.world.digest===actual.world.digest||local.fields[control].value[1]===actual.fields[control].value[1])
+  throw Error("Input was not speculative")
+const settled=await call("network.advance",{network,ticks:23,settle:true,requestKey:root+"correction"})
+const fixes=await call("network.history",{network,client:"driver",kind:"rollback"})
+const compared=await call("network.compare",{network})
+const authority=await call("network.recording",{network})
+const client=await call("network.recording",{network,client:"driver"})
+const log="/play/extensions/vehicles/components/v12/Vehicle/events"
+const readLog=async args=>(await call("network.inspect",{network,...args,fields:[log]})).fields[log].value
+const rows=await readLog({})
+const replay=await readLog({client:"driver",view:"predicted"})
+await call("network.close",{network,requestKey:root+"end"})
+if(!settled.converged||!fixes.total||compared.mismatches||
+  client.recording.integrity!==authority.recording.integrity||client.eventHash!==authority.eventHash||
+  JSON.stringify(rows)!==JSON.stringify(replay)||rows.filter(row=>row[1]===1).length!==1)
+  throw Error("Duplicate touchdown or divergent correction")
+return {tick:settled.confirmedTick,converged:settled.converged,events:rows.filter(row=>row[0]>0),
+  corrections:fixes.total,eventHash:authority.eventHash,recording:authority.recording.integrity,
+  predicted:local.fields[control].value,committed:actual.fields[control].value,digest:settled.server.digest}

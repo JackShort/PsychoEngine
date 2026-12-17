@@ -1,0 +1,354 @@
+// Project-level weather direction. Concatenate with the world script.
+// The fixed clock and committed game state are the only sources of time.
+function weatherCopy(data,name){
+ const copy=JSON.parse(JSON.stringify(data))
+ if(name!==undefined)copy.name=name
+ return copy
+}
+function weatherPatch(data,section,values){
+ const copy=weatherCopy(data)
+ if(!copy[section])throw Error("Unknown weather section "+section)
+ for(const field of Object.keys(values)){
+   const layer=["open","shed","covered"].includes(section)&&weatherCoatings.includes(field)
+   if(copy[section][field]===undefined&&!layer)throw Error("Unknown weather field "+section+"."+field)
+   copy[section][field]=weatherCopy(values[field])
+ }
+ copy.version++
+ return copy
+}
+function weatherValue(curve,t){
+ const {a,b,start,ticks,ease,switchTick,discrete}=curve
+ if(discrete)return t<switchTick?a:b
+ if(ease==="cut"||t>=start+ticks)return b
+ if(t<=start)return a
+ const x=(t-start)/ticks
+ const u=ease==="smoothstep"?x*x*(3-2*x):x
+ if(Array.isArray(b))return b.map((value,i)=>a[i]+(value-a[i])*u)
+ return a+(b-a)*u
+}
+// An interruption replaces only the named fields. The new origin for each
+// one is the old curve at this command's tick, even across overlapping fades.
+function weatherFrame(data,t){
+ const out={...data},curves={}
+ for(const track of data.tracks){
+   if(track.start>t)break
+   const {section,start,ticks,ease,switchTick}=track
+   if(!curves[section]){
+     curves[section]={}
+     out[section]={...data[section]}
+   }
+   for(const key of Object.keys(track.fields)){
+     const previous=curves[section][key]
+     const a=previous?weatherValue(previous,start):data[section][key]
+     const b=track.fields[key]
+     const discrete=data.discrete.includes(key)||key==="rotation"
+     const next={a,b,start,ticks,ease,switchTick,discrete}
+     curves[section][key]=next
+     out[section][key]=weatherValue(next,t)
+   }
+ }
+ out.strikes=data.strikes.filter(e=>e.issue===t)
+ return out
+}
+function weatherAudioState(){
+ return {pending:[],seen:[],issued:0,played:0,late:0,lastId:0,lastTick:0,lastOffset:0}
+}
+// A guest event includes the actual branch, flash and sound IDs. Schedule
+// from a confirmed strike only. A request submitted twice remains one cue.
+function weatherSound(f,state,event,listener,options){
+ const key="thunder-"+event.soundId+"-"+event.tick
+ if(state.seen.includes(key))return false
+ if(state.pending.length>=16)throw Error("16 thunder voices pending")
+ const [x,y,z]=event.point
+ const distance=Math.hypot(x-listener[0],y-listener[1],z-listener[2])
+ const samples=Math.round(48000*distance/options.speed)
+ const precise=options.timing==="sample"||event.thunderTick===undefined
+ const due=precise?event.tick+Math.floor(samples/800):event.thunderTick
+ const offset=precise?samples%800:0
+ state.pending.push({key,id:event.soundId,due,offset,point:event.point,
+                     cue:options.cue,range:options.range,gain:options.gain})
+ state.seen.push(key)
+ if(state.seen.length>32)state.seen.shift()
+ state.issued++
+ return true
+}
+function weatherFlush(f,state){
+ const keep=[]
+ for(const a of state.pending){
+   if(a.due>f.tick){keep.push(a);continue}
+   const offset=f.tick===a.due?a.offset:0
+   if(a.due<f.tick)state.late++
+   f.sound(a.cue,{id:a.key,at:a.point,offsetSamples:offset,range:a.range,gain:a.gain})
+   state.played++
+   state.lastId=a.id
+   state.lastTick=f.tick
+   state.lastOffset=offset
+ }
+ state.pending=keep
+}
+// Wire selections are computed from the fields actually sent. A moving
+// region edits its centre in place and keeps its stable feature seed.
+const weatherRegions={density:1,extinction:2,wind:4,coverage:8,rain:16,snow:32,direct:64,
+ ambient:128,hail:256,gust:512,turbulence:1024,scale:2048,period:4096,center:8192,
+ radii:16384,shape:32768,rotation:65536,priority:131072,fade:262144}
+const weatherClouds={center:1,extent:2,shape:4,seed:8,coverage:16,density:32,
+ anvil:64,erosion:128,softness:256,deformation:512,drift:1024,shadow:2048,
+ procedural:4096,layer:8192}
+const weatherSurfaces={center:1,radii:2,rotation:4,wetness:8,standing:16,snowCover:32,shelter:64}
+function weatherDelta(section,bits,last){
+ const args={id:section.id,mask:0}
+ for(const key of Object.keys(section)){
+   if(key==="id"||key==="active")continue
+   if(!bits[key])throw Error("Unsupported weather field "+key)
+   const value=section[key]
+   if(last&&last.id===args.id&&last.active===section.active){
+     if(value===last[key])continue
+     if(Array.isArray(value)&&last[key]&&value.every((x,i)=>x===last[key][i]))continue
+   }
+   args.mask+=bits[key]
+   args[key]=value
+ }
+ return args
+}
+function weatherBound(x){return Math.max(0,Math.min(1,x))}
+const weatherCoatings=["wetness","standing","snowCover"]
+const weatherRates=["rain","drying","ponding","runoff","snow","melt"]
+function weatherSurfaceState(surface){
+ const state={}
+ for(const k of weatherCoatings){
+   const value=surface[k]===undefined?0:surface[k]
+   if(!Number.isFinite(value)||value<0||value>1)throw Error("Surface "+k+" must be a fraction")
+   state[k]=value
+ }
+ return state
+}
+// The roof stops incoming particles. Scripted runoff, drying and melt are
+// independent sinks. A project can set any sink to zero to retain its layer.
+function weatherDeposit(state,sample,dt,rates){
+ if(!Number.isFinite(dt)||dt<0)throw Error("Weather deposit needs elapsed seconds")
+ for(const k of weatherRates)if(!Number.isFinite(rates[k])||rates[k]<0||rates[k]>10000)
+   throw Error("Weather rate "+k+" must be 0 to 10000 per second")
+ const rain=sample.sheltered?0:sample.rain,snow=sample.sheltered?0:sample.snow
+ if(!Number.isFinite(rain)||!Number.isFinite(snow)||rain<0||rain>1||snow<0||snow>1)
+   throw Error("Weather deposit needs rain and snow fractions")
+ const before=weatherSurfaceState(state)
+ state.wetness=weatherBound(before.wetness+dt*(rain*rates.rain-rates.drying))
+ state.standing=weatherBound(before.standing+dt*(rain*rates.ponding-rates.runoff))
+ state.snowCover=weatherBound(before.snowCover+dt*(snow*rates.snow-rates.melt))
+}
+// Call once per fixed tick and surface. The returned command only touches
+// channels that changed. A paused or absent provider owns no new writes.
+function weatherSurfaceStep(id,state,sample,dt,rates){
+ if(!sample?.active)return null
+ if(!Number.isInteger(id)||id<1||id>16777215)throw Error("Weather surface ID out of range")
+ const before=weatherSurfaceState(state)
+ weatherDeposit(state,sample,dt,rates)
+ const patch={id,mask:0}
+ for(const k of weatherCoatings)if(before[k]!==state[k]){
+   patch[k]=state[k]
+   patch.mask+=weatherSurfaces[k]
+ }
+ return patch.mask?patch:null
+}
+function weatherCommands(f,data,state,listener,options){
+ const t=f.tick,now=weatherFrame(data,t),old=t>1?weatherFrame(data,t-1):null
+ const region=now.region,cloud=now.cloud,commands=[]
+ const send=(name,args)=>commands.push({name,args})
+ const edit=(name,section,bits,prior)=>{
+   if(prior&&prior.active!==false&&prior.id!==section.id)send("remove"+name,{id:prior.id})
+   if(section.active===false){
+     if(prior&&prior.active!==false&&prior.id===section.id)send("remove"+name,{id:section.id})
+     return
+   }
+   const args=weatherDelta(section,bits,prior)
+   if(args.mask)send("set"+name,args)
+ }
+ const cfg={...now.configure,...options}
+ if(!old)send("configure",cfg)
+ else if(cfg.layers!==state.layers||cfg.flashGain!==state.flashGain||cfg.effects!==state.effects)
+   send("effects",{layers:cfg.layers,flashGain:cfg.flashGain,effects:cfg.effects})
+ edit("Region",region,weatherRegions,old&&old.region)
+ if(region.active&&(!old||!old.region.active||old.region.id!==region.id||
+         JSON.stringify(now.precip)!==JSON.stringify(old.precip)))
+   send("setPrecip",{...now.precip,id:region.id})
+ if(region.active&&now.flow&&(!old||!old.region.active||old.region.id!==region.id||
+        JSON.stringify(now.flow)!==JSON.stringify(old.flow)))
+   send("setFlow",{...now.flow,id:region.id})
+ edit("Cloud",cloud,weatherClouds,old&&old.cloud)
+ if(cfg.layers===2)edit("Cloud",now.upper,weatherClouds,state.layers===2?old.upper:null)
+ else if(state.layers===2)send("removeCloud",{id:old.upper.id})
+ state.layers=cfg.layers
+ state.flashGain=cfg.flashGain
+ state.effects=cfg.effects
+ if(!old){
+   edit("Surface",now.open,weatherSurfaces,null)
+   edit("Surface",now.shed,weatherSurfaces,null)
+   edit("Surface",now.covered,weatherSurfaces,null)
+ }
+ for(const event of now.strikes){
+   const {issue,...args}=event
+   const audio=now.audio
+   send("strike",{...args,listener,speed:audio.speed,cue:audio.code})
+   state.expected.push({id:args.id,issue:t,tick:args.startTick||t,listener,audio})
+ }
+ return {frame:now,commands}
+}
+function weatherDirect(f,data,state,listener,installed=true,options={}){
+ if(!state.initialized){
+   state.initialized=true
+   state.requests=[]
+   state.expected=[]
+   state.rejected=0
+   state.thunder=weatherAudioState()
+   const initial=weatherSurfaceState(data.open)
+   for(const key of weatherCoatings)state[key]=initial[key]
+ }
+ if(!installed){
+   const sky=f.scene([{type:"atmosphere",point:data.point}])[0]
+   return {sample:{...sky.sample,active:false,windAvailable:false},frame:weatherFrame(data,f.tick),
+           active:false,strike:null}
+ }
+ const plugin=f.extension("atmosphere")
+ for(const req of state.requests){
+   const r=f.results[req.key]
+   if(!r||!r.accepted){
+     state.lastError={tick:f.tick-1,method:req.name,code:r?r.code:-1,field:r?r.field:0,limit:r?r.limit:0}
+     state.rejected++
+   }
+ }
+ state.requests=[]
+ const sample=plugin.methods.sample({point:data.point})
+ if(state.rejected){
+   // Stop sending changes and withdraw the override. The project can
+   // report lastError while the scripted baseline continues.
+   if(!state.withdrawn){
+     plugin.methods.enabled("weatherOff",{active:false})
+     state.withdrawn=true
+     state.requests.push({key:"weatherOff",name:"enabled"})
+   }
+   weatherFlush(f,state.thunder)
+   return {sample,frame:weatherFrame(data,f.tick),active:false,strike:null}
+ }
+ const {frame,commands}=weatherCommands(f,data,state,listener,options)
+ const strikeQueue=[]
+ let strike=null
+ for(const req of state.expected){
+   if(f.tick<=req.issue||f.tick<req.tick){strikeQueue.push(req);continue}
+   let cursor=0
+   for(let i=0;i<8;i++){
+     const result=plugin.methods.events({from:req.tick,to:req.tick,cursor})
+     if(result.found&&result.id===req.id){
+       strike=result
+       weatherSound(f,state.thunder,result,req.listener,req.audio)
+       break
+     }
+     if(!result.more)break
+     cursor=result.next
+   }
+   if(!strike||strike.id!==req.id){
+     if(f.tick===req.tick){strikeQueue.push(req);continue}
+     state.rejected++
+     state.lastError={tick:req.tick,method:"events",code:-2,field:req.id,limit:8}
+   }
+ }
+ state.expected=strikeQueue
+ weatherFlush(f,state.thunder)
+ if(sample.active){
+   const point=frame.open.center
+   const local=point.every((x,i)=>x===data.point[i])?sample:plugin.methods.sample({point})
+   const patch=weatherSurfaceStep(frame.open.id,state,local,f.dt,frame.rates)
+   if(patch)commands.push({name:"setSurface",args:patch})
+ }
+ for(let i=0;i<commands.length;i++){
+   const {name,args}=commands[i],key="weatherCmd"+i
+   plugin.request(key,name,args)
+   state.requests.push({key,name})
+ }
+ return {sample,frame,active:sample.active,strike}
+}
+// Run once on authoring, rather than once per frame. Wire-specific limits are
+// checked again by the installed guest and the engine schema.
+function weatherCheck(data){
+ const assertWeather=(ok,label)=>{if(!ok)throw Error("Weather preset "+label)}
+ const tick=x=>Number.isInteger(x)&&x>=0&&x<=16777215
+ const id=x=>Number.isInteger(x)&&x>=1&&x<=16777215
+ const vector=(p,n)=>Array.isArray(p)&&p.length===n&&p.every(Number.isFinite)
+ assertWeather(data.schema===1&&id(data.version),"requires schema 1 and a positive version")
+ assertWeather(typeof data.name==="string"&&/^[a-zA-Z][a-zA-Z0-9_-]{0,39}$/.test(data.name),"needs a short name")
+ assertWeather(vector(data.point,3),"sample point must be XYZ")
+ assertWeather(data.tracks.length<=64&&data.strikes.length<=8,"supports 64 tracks and 8 strikes")
+ assertWeather(data.audio.speed>=1&&data.audio.speed<=10000&&typeof data.audio.cue==="string","needs a cue and positive sound speed")
+ assertWeather(["tick","sample"].includes(data.audio.timing),"audio timing must be tick or sample")
+ assertWeather(data.audio.range>=.1&&data.audio.range<=10000,"audio range must be 0.1 to 10000 m")
+ for(const section of ["region","cloud","upper","open","shed","covered"]){
+   const s=data[section]
+   assertWeather(id(s.id),section+" ID must be 1 to 16777215")
+   const size=s.radii||s.extent
+   assertWeather(vector(size,3)&&size.every(x=>x>0),section+" requires positive dimensions")
+ }
+ assertWeather(vector(data.configure.resolution,3)&&
+          data.configure.resolution.every(n=>Number.isInteger(n)&&n>=1&&n<=8)&&
+          data.configure.resolution.reduce((a,b)=>a*b,1)<=256,"resolution exceeds 256 cells or 8 per axis")
+ if((data.configure.lanes&4)!==0)
+   assertWeather(vector(data.configure.windAxis,3)&&Math.hypot(...data.configure.windAxis)>1e-5,
+                 "select a wind axis before publishing the scalar wind lane")
+ assertWeather(data.configure.layers===1||data.configure.layers===2,"layer count must be 1 or 2")
+ assertWeather(data.cloud.id!==data.upper.id,"needs distinct cloud IDs")
+ assertWeather(data.open.id!==data.shed.id&&data.shed.id!==data.covered.id&&data.open.id!==data.covered.id,
+         "needs distinct surface IDs")
+ if(data.flow){
+   assertWeather(data.flow.radius>0,"flow radius must be positive")
+   assertWeather(vector(data.flow.axis,3)&&Math.hypot(...data.flow.axis)>1e-5,"flow needs a nonzero axis")
+ }
+ for(const name of ["open","shed","covered"]){
+   assertWeather(vector(data[name].center,3),name+" requires a centre in metres")
+   weatherSurfaceState(data[name])
+ }
+ for(const k of weatherRates)assertWeather(Number.isFinite(data.rates[k])&&data.rates[k]>=0&&data.rates[k]<=10000,
+    "rate "+k+" must be 0 to 10000 per second")
+ const seen=[]
+ for(const s of data.strikes){
+   assertWeather(id(s.id)&&!seen.includes(s.id),"duplicate or invalid strike ID")
+   assertWeather(tick(s.issue)&&s.issue>0&&(!s.startTick||(tick(s.startTick)&&s.startTick>=s.issue)),
+           "invalid issue or start tick for strike "+s.id)
+   assertWeather(vector(s.point,3),"strike point must be XYZ")
+   seen.push(s.id)
+ }
+ let previous=0
+ for(const track of data.tracks){
+   const {section,start,ticks,ease,switchTick}=track
+   assertWeather(["cloud","upper","region","precip","flow","rates","audio"].includes(section),"invalid track "+section)
+   assertWeather(tick(start)&&start>=previous&&tick(ticks)&&tick(start+ticks),"tracks must be in tick order")
+   assertWeather((ease==="cut"&&ticks===0)||(["linear","smoothstep"].includes(ease)&&ticks>0),
+           "expected linear, smoothstep or a zero-duration cut")
+   previous=start
+   for(const key of Object.keys(track.fields)){
+     const a=data[section][key],b=track.fields[key]
+     assertWeather(a!==undefined&&typeof a===typeof b,"unknown or mistyped field "+section+"."+key)
+     if(section==="rates")assertWeather(Number.isFinite(b)&&b>=0&&b<=10000,"rate "+key+" must be 0 to 10000 per second")
+     if(data.discrete.includes(key)||key==="rotation"){
+       assertWeather(tick(switchTick)&&switchTick>=start&&switchTick<=start+ticks,key+" needs switchTick inside its track")
+     }else{
+       assertWeather(Array.isArray(a)?vector(b,a.length):Number.isFinite(b),key+" requires a numeric target")
+     }
+   }
+ }
+ return data
+}
+// Translate a named curve into the installed guest's per-field commands.
+// A script may use these instead of streaming a region or cloud property.
+function weatherTransitions(section,id,fields,duration,ease,switchTick=0){
+ const cloud=section==="cloud"||section==="upper"
+ if(!cloud&&section!=="region")throw Error("Transitions target a region or a cloud")
+ if((ease==="cut"&&duration!==0)||!["linear","smoothstep","cut"].includes(ease))
+   throw Error("Unknown weather easing or nonzero-duration cut")
+ const bits=cloud?weatherClouds:weatherRegions
+ const out=[]
+ for(const key of Object.keys(fields)){
+   const target=fields[key],field=bits[key]
+   if(!field||key==="rotation")throw Error("Unsupported weather transition "+key)
+   const value=Array.isArray(target)?target:[Number(target),0,0]
+   out.push({name:"transition",args:{id,field,cloud,value,duration,easing:ease==="smoothstep"?1:0,switchTick}})
+ }
+ return out
+}
