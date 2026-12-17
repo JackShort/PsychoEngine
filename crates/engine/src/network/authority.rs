@@ -131,6 +131,13 @@ impl Proposal {
                 "scripted scene expects a control record"
             );
             sim(world::controls(&p.input))?;
+            if let Some(events) = p.input.get("uiEvents") {
+                let list = events.as_array().context("uiEvents must be a list")?;
+                ensure!(
+                    list.len() <= 32 && events.to_string().len() <= 8192,
+                    "seat {owner} UI event list exceeds per-seat budget"
+                );
+            }
             for key in p.input.as_object().unwrap().keys() {
                 ensure!(
                     seat.axes.contains(key) || (seat.ui && key == "uiEvents"),
@@ -364,24 +371,55 @@ pub(super) fn compose(
     }
     if let Some(play) = &state.play {
         // A client can release its own held controls without clearing another
-        // player's controls. The authored script sees one canonical axis map.
+        // player's controls. The authored script sees one canonical axis map,
+        // with interface events from all ui-enabled seats merged in seat order
+        // and tagged with the originating seat index.
         let mut input = serde_json::Map::new();
         for (axis, value) in &play.controls {
             input.insert(axis.clone(), json!(*value as f64 / 1000.));
         }
+        let mut ui_events = Vec::new();
+        let mut ui_bytes = 2usize; // "[]"
         for proposal in proposals {
             let seat = &cfg.seats[proposal.seat];
             for name in &seat.axes {
                 input.remove(name);
             }
-            input.extend(
-                proposal
-                    .command
-                    .input
-                    .as_object()
-                    .context("expected an input record")?
-                    .clone(),
-            );
+            let fields = proposal
+                .command
+                .input
+                .as_object()
+                .context("expected an input record")?;
+            for (key, value) in fields {
+                if key == "uiEvents" {
+                    let events = value.as_array().context("uiEvents must be a list")?;
+                    for event in events {
+                        if ui_events.len() >= world::MAX_UI_EVENTS {
+                            break;
+                        }
+                        let mut tagged = event
+                            .as_object()
+                            .context("UI event must be an object")?
+                            .clone();
+                        tagged.insert("seat".into(), json!(proposal.seat));
+                        let mut tagged = Value::Object(tagged);
+                        if cfg.portable_inputs {
+                            portable_numbers(&mut tagged);
+                        }
+                        let cost = tagged.to_string().len() + usize::from(!ui_events.is_empty());
+                        if ui_bytes + cost > world::MAX_UI_EVENTS_BYTES {
+                            break;
+                        }
+                        ui_bytes += cost;
+                        ui_events.push(tagged);
+                    }
+                } else {
+                    input.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if !ui_events.is_empty() {
+            input.insert("uiEvents".into(), Value::Array(ui_events));
         }
         let mut input = Value::Object(input);
         if cfg.portable_inputs {
@@ -419,5 +457,142 @@ pub(super) fn controllers(tick: u32, seats: &[u8]) -> Command {
             Vec::new()
         },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scripted_source(src: &str) -> Source {
+        let mut project = project::template("blank").unwrap();
+        project.game.play.as_mut().unwrap().sdk = None;
+        project.scripts.insert(project.game.rules.clone(), src.into());
+        let code = world::cook_rules(src).unwrap();
+        Source {
+            project,
+            code,
+            seal: "test-seal".into(),
+        }
+    }
+
+    #[test]
+    fn multi_seat_ui_events_merge_in_seat_order_and_tag_seat() {
+        let source = scripted_source(
+            r#"return {step(f){
+                const log = (f.state.log || []).slice();
+                for (const e of f.uiEvents || []) {
+                    log.push({tick: f.tick, seat: e.seat, kind: e.kind, label: e.label});
+                }
+                return {state: {log, p1: f.input.p1 || 0, p2: f.input.p2 || 0}};
+            }}"#,
+        );
+        let run = source.run(7).unwrap();
+        let seats = vec![
+            Seat {
+                axes: vec!["p1".into()],
+                entities: vec![],
+                ui: true,
+            },
+            Seat {
+                axes: vec!["p2".into()],
+                entities: vec![],
+                ui: true,
+            },
+            Seat {
+                axes: vec!["p3".into()],
+                entities: vec![],
+                ui: false,
+            },
+        ];
+        validate_seats(&seats, &run.state).unwrap();
+
+        let cfg = Config {
+            build: "test-build".into(),
+            revision: "rev1".into(),
+            seal: source.seal.clone(),
+            simulation: run.simulation.clone(),
+            seed: 7,
+            seats,
+            portable_inputs: true,
+            snapshot_ticks: 1,
+            max_prediction: 8,
+            grace_ticks: 60,
+            lag_ticks: 12,
+            link: Impairment::default(),
+        };
+        let mut room = Room::new(cfg, &source).unwrap();
+        let hs = room.config.handshake();
+        room.apply(
+            &source,
+            "network.join",
+            &json!({"client":"alice","seat":0,"handshake":hs}),
+        )
+        .unwrap();
+        room.apply(
+            &source,
+            "network.join",
+            &json!({"client":"bob","seat":1,"handshake":hs}),
+        )
+        .unwrap();
+        room.apply(
+            &source,
+            "network.join",
+            &json!({"client":"charlie","seat":2,"handshake":hs}),
+        )
+        .unwrap();
+
+        // Seat 2 has ui: false, so uiEvents must be rejected.
+        assert!(
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client":"charlie","sequence":1,"tick":1,"input":{"uiEvents":[{"kind":"nope"}]}}),
+            )
+            .is_err()
+        );
+
+        // Both seat 0 and seat 1 send uiEvents + axes for tick 1.
+        // Seat 1 attempts to spoof seat: 99, which authority must overwrite to 1.
+        room.apply(
+            &source,
+            "network.input",
+            &json!({
+                "client":"bob","sequence":1,"tick":1,
+                "input":{"p2":0.5,"uiEvents":[{"kind":"cast","label":"frost","seat":99}]}
+            }),
+        )
+        .unwrap();
+        room.apply(
+            &source,
+            "network.input",
+            &json!({
+                "client":"alice","sequence":1,"tick":1,
+                "input":{"p1":1,"uiEvents":[{"kind":"move","label":"north"}]}
+            }),
+        )
+        .unwrap();
+
+        let step = room
+            .apply(&source, "network.advance", &json!({"ticks":3,"settle":true}))
+            .unwrap();
+        assert_eq!(step["converged"], true);
+
+        let play = room.server.run.state.play.as_ref().unwrap();
+        assert_eq!(play.state["p1"], 1);
+        assert_eq!(play.state["p2"], 0.5);
+        assert_eq!(
+            play.state["log"],
+            json!([
+                {"tick": 1, "seat": 0, "kind": "move", "label": "north"},
+                {"tick": 1, "seat": 1, "kind": "cast", "label": "frost"}
+            ])
+        );
+        let auth_digest = room.server.run.state.digest();
+        for peer in room.peers.values() {
+            assert_eq!(peer.confirmed.state.digest(), auth_digest);
+            assert_eq!(peer.predicted.state.digest(), auth_digest);
+            assert_eq!(json!(&peer.errors)["repairs"], 0);
+        }
     }
 }

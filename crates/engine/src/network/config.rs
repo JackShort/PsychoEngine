@@ -120,43 +120,7 @@ impl Config {
         if run.state.walker.is_some() {
             ensure!(seats.len() == 1, "the authored walker has one seat");
         }
-        let mut axes = BTreeSet::new();
-        let mut owners = BTreeSet::new();
-        let mut ui = false;
-        for seat in &seats {
-            ensure!(
-                seat.entities.len() <= 512,
-                "at most 512 interest anchors per seat"
-            );
-            ensure!(
-                run.state.play.is_some() || seat.axes.is_empty() && !seat.ui,
-                "axes and UI belong to scripted scenes"
-            );
-            if seat.ui {
-                ensure!(!ui, "only one seat may submit interface events");
-                ui = true;
-            }
-            for axis in &seat.axes {
-                ensure!(
-                    world::valid_id(axis) && axis != "uiEvents" && axes.insert(axis),
-                    "invalid or multiply assigned axis {axis}"
-                );
-            }
-            for id in &seat.entities {
-                ensure!(
-                    world::valid_id(id) && owners.insert(id),
-                    "invalid or multiply owned entity {id}"
-                );
-                ensure!(
-                    pose(&run.state, id).is_some(),
-                    "unknown network entity {id}"
-                );
-            }
-        }
-        ensure!(
-            axes.len() + usize::from(ui) <= 48,
-            "at most 48 control fields across all seats"
-        );
+        validate_seats(&seats, &run.state)?;
         let bounded = |name: &str, default, lo, hi| -> Result<u32> {
             let n = a.int(name, default)?;
             ensure!((lo..=hi).contains(&n), "{name} must be {lo}–{hi} ticks");
@@ -300,6 +264,42 @@ impl From<&world::Presentation> for Actor {
             rotation: p.rotation,
         }
     }
+}
+pub(super) fn validate_seats(seats: &[Seat], state: &State) -> Result<()> {
+    let mut axes = BTreeSet::new();
+    let mut owners = BTreeSet::new();
+    let mut ui = false;
+    for seat in seats {
+        ensure!(
+            seat.entities.len() <= 512,
+            "at most 512 interest anchors per seat"
+        );
+        ensure!(
+            state.play.is_some() || seat.axes.is_empty() && !seat.ui,
+            "axes and UI belong to scripted scenes"
+        );
+        if seat.ui {
+            ui = true;
+        }
+        for axis in &seat.axes {
+            ensure!(
+                world::valid_id(axis) && axis != "uiEvents" && axes.insert(axis),
+                "invalid or multiply assigned axis {axis}"
+            );
+        }
+        for id in &seat.entities {
+            ensure!(
+                world::valid_id(id) && owners.insert(id),
+                "invalid or multiply owned entity {id}"
+            );
+            ensure!(pose(state, id).is_some(), "unknown network entity {id}");
+        }
+    }
+    ensure!(
+        axes.len() + usize::from(ui) <= 48,
+        "at most 48 control fields across all seats"
+    );
+    Ok(())
 }
 pub(super) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     glam::Vec3::from_array(a).distance(b.into())

@@ -92,7 +92,7 @@ interface ActorChange {
   light?:LightEdit, emitter?:EmitterEdit,
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean,
-  visible?:boolean, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3, emission?:number, opacity?:number,
+  visible?:boolean, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
 }
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }

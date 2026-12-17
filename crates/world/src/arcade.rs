@@ -197,6 +197,39 @@ struct Finish{win:bool,reason:String}
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Signal{kind:String,#[serde(default)]detail:Value}
+fn parse_hex_tint(s:&str)->Result<[f32;3]>{
+    if !valid_color(s){return Err(format!("tint color {s:?} must be #RRGGBB or [r, g, b]"))}
+    let hex=u32::from_str_radix(&s[1..],16).map_err(|_|format!("invalid tint color {s:?}"))?;
+    let linear=|shift:u32|{let c=((hex>>shift)&0xff) as f32/255.;c*c};
+    Ok([linear(16),linear(8),linear(0)])
+}
+fn deserialize_tint<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<[f32;3]>,D::Error>{
+    struct TintVisitor;
+    impl<'de> serde::de::Visitor<'de> for TintVisitor{
+        type Value=Option<[f32;3]>;
+        fn expecting(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{
+            f.write_str("a #RRGGBB color string or [r, g, b] linear RGB array")
+        }
+        fn visit_unit<E:serde::de::Error>(self)->std::result::Result<Self::Value,E>{Ok(None)}
+        fn visit_none<E:serde::de::Error>(self)->std::result::Result<Self::Value,E>{Ok(None)}
+        fn visit_some<D:serde::Deserializer<'de>>(self,d:D)->std::result::Result<Self::Value,D::Error>{
+            deserialize_tint(d)
+        }
+        fn visit_str<E:serde::de::Error>(self,v:&str)->std::result::Result<Self::Value,E>{
+            parse_hex_tint(v).map(Some).map_err(E::custom)
+        }
+        fn visit_seq<A:serde::de::SeqAccess<'de>>(self,mut seq:A)->std::result::Result<Self::Value,A::Error>{
+            let Some(r)=seq.next_element::<f32>()? else{return Err(serde::de::Error::invalid_length(0,&self))};
+            let Some(g)=seq.next_element::<f32>()? else{return Err(serde::de::Error::invalid_length(1,&self))};
+            let Some(b)=seq.next_element::<f32>()? else{return Err(serde::de::Error::invalid_length(2,&self))};
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some(){
+                return Err(serde::de::Error::invalid_length(4,&self));
+            }
+            Ok(Some([r,g,b]))
+        }
+    }
+    d.deserialize_any(TintVisitor)
+}
 #[derive(Debug,Deserialize,Default)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Change{
@@ -204,7 +237,7 @@ struct Change{
     light:Option<illumination::LightEdit>,emitter:Option<illumination::EmitterEdit>,
     animation:Option<crate::visual::AnimationChange>,
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
-    visible:Option<bool>,tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
+    visible:Option<bool>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
     emission:Option<f32>,opacity:Option<f32>,enabled:Option<bool>,snap:bool,
     velocity:Option<[f32;3]>,angular_velocity:Option<[f32;3]>,
     impulse:Option<[f32;3]>,force:Option<[f32;3]>,torque:Option<[f32;3]>,
@@ -429,6 +462,8 @@ impl Arcade{
         Ok(())
     }
 }
+pub const MAX_UI_EVENTS:usize=128;
+pub const MAX_UI_EVENTS_BYTES:usize=64*1024;
 pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
     let fields=input.as_object().ok_or("input needs a record of normalized axes")?;
     if fields.len()>48{return Err("at most 48 axes in an input record".into())}
@@ -436,7 +471,7 @@ pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
     for (name,v) in fields{
         if name=="uiEvents"{
             let events=v.as_array().ok_or("uiEvents must be a list")?;
-            if events.len()>32||events.iter().any(|v|!v.is_object())||v.to_string().len()>8192{return Err("invalid UI event list".into())}
+            if events.len()>MAX_UI_EVENTS||events.iter().any(|v|!v.is_object())||v.to_string().len()>MAX_UI_EVENTS_BYTES{return Err("invalid UI event list".into())}
             continue
         }
         let value=v.as_f64().ok_or("input action must be a number")?;
@@ -473,7 +508,7 @@ impl State{
         let messages=commands.iter().filter(|c|c.action==Action::Input&&c.seat==self.player)
           .filter_map(|c|c.input["uiEvents"].as_array()).flatten().collect::<Vec<_>>();
         if !messages.is_empty(){
-            if messages.len()>32{return Err("UI event budget exceeded".into())}
+            if messages.len()>MAX_UI_EVENTS{return Err("UI event budget exceeded".into())}
             view["uiEvents"]=json!(messages);
         }
         temp.measure(1);
@@ -686,10 +721,42 @@ mod tests{
     assert_eq!(last,r.state.digest());
  }
  #[test]fn runtime_atomic_errors(){
-    for err in ["{actors:{unknown:{}}}","{camera:{eye:[0,0,0],target:[0,0,0],fov:60}}","{state:{x:0/0}}","{events:[{kind:'a'}],actors:{mover:{tint:[-1,2,1]}}}","{state:{x:undefined}}"]{
+    for err in ["{actors:{unknown:{}}}","{camera:{eye:[0,0,0],target:[0,0,0],fov:60}}","{state:{x:0/0}}","{events:[{kind:'a'}],actors:{mover:{tint:[-1,2,1]}}}","{state:{x:undefined}}","{actors:{mover:{tint:'red'}}}","{actors:{mover:{tint:'#fff'}}}"]{
         let src=format!("return {{step(f){{return f.tick===1?{{state:{{done:1}}}}:{err} }} }}");
         let mut r=start(&src);r.step().unwrap();let d=r.state.digest();let e=r.events.len();
         assert!(r.step().is_err(),"accepted {src}");assert_eq!(d,r.state.digest());assert_eq!(r.events.len(),e);
     }
+ }
+ #[test]fn output_errors_include_json_paths(){
+    for (body,want) in [
+        ("{state:{wsub:undefined}}","gameplay output contains undefined at state.wsub"),
+        ("{state:{items:[1,2,undefined]}}","gameplay output contains undefined at state.items[2]"),
+        ("{actors:{mover:{tint:[1,0/0,0]}}}","invalid gameplay number at actors.mover.tint[1]"),
+    ]{
+        let mut r=start(&format!("return {{step(){{return {body}}}}}"));
+        let err=r.step().unwrap_err();
+        assert!(err.contains(want),"got: {err}");
+    }
+ }
+ #[test]fn runtime_hex_and_linear_tint(){
+    let mut r=start(r##"return {step(f){
+        if(f.tick===1)return {actors:{mover:{tint:"#ff8000"}}}
+        if(f.tick===2)return {actors:{mover:{tint:null}}}
+        if(f.tick===3)return {actors:{mover:{tint:"#00FF40"}}}
+        return {actors:{mover:{tint:[0.5,0.25,0.125]}}}
+    }}"##);
+    r.step().unwrap();
+    let t1=r.state.presentation("mover",1.).unwrap().tint;
+    let g128=(128./255.)*(128./255.);
+    assert!((t1[0]-1.).abs()<1e-6 && (t1[1]-g128).abs()<1e-6 && t1[2].abs()<1e-6,"{t1:?}");
+    r.step().unwrap();
+    // tint: null leaves existing tint untouched
+    assert_eq!(r.state.presentation("mover",1.).unwrap().tint,t1);
+    r.step().unwrap();
+    let t3=r.state.presentation("mover",1.).unwrap().tint;
+    let b64=(64./255.)*(64./255.);
+    assert!(t3[0].abs()<1e-6 && (t3[1]-1.).abs()<1e-6 && (t3[2]-b64).abs()<1e-6,"{t3:?}");
+    r.step().unwrap();
+    assert_eq!(r.state.presentation("mover",1.).unwrap().tint,[0.5,0.25,0.125]);
  }
 }

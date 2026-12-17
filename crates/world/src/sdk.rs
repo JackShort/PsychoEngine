@@ -262,10 +262,54 @@ pub fn library_factories(project:&Project)->Result<String>{
 /// The runtime wrapper compiles once and ships as portable bytecode.
 #[cfg(any(feature="compiler",test))]
 pub fn link(project:&Project,game:&str)->Result<String>{
-    let Some(sdk)=project.game.play.as_ref().and_then(|p|p.sdk.as_ref())else{return Ok(game.into())};
+    let Some(sdk)=project.game.play.as_ref().and_then(|p|p.sdk.as_ref())else{
+        if game.len()>crate::MAX_USER_GAMEPLAY_BYTES{
+            return Err(format!(
+                "gameplay script exceeds {} KiB ({} / {} bytes)",
+                crate::MAX_USER_GAMEPLAY_BYTES/1024,
+                game.len(),
+                crate::MAX_USER_GAMEPLAY_BYTES,
+            ));
+        }
+        return Ok(game.into());
+    };
     sdk.validate_project(project)?;
     let mut text=String::from(include_str!("sdk/api.psy"));
     crate::plugins::simulation::script::link(&mut text,project.game.play.as_ref().unwrap())?;
+    let prelude_bytes=text.len();
+    let mut lib_parts=Vec::new();
+    let mut libs_bytes=0usize;
+    for (id,key) in &sdk.libraries{
+        let script=project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
+        libs_bytes+=script.len();
+        lib_parts.push((id.as_str(),script.len()));
+    }
+    let mut behavior_parts=Vec::new();
+    let mut behaviors_bytes=0usize;
+    for (name,module) in &sdk.behaviors{
+        let len=project.scripts[&module.script].len();
+        behaviors_bytes+=len;
+        behavior_parts.push((name.as_str(),len));
+    }
+    let game_bytes=game.len();
+    let user_bytes=game_bytes+libs_bytes+behaviors_bytes;
+    if user_bytes>crate::MAX_USER_GAMEPLAY_BYTES{
+        let mut parts=vec![format!("game {game_bytes}B")];
+        if !lib_parts.is_empty(){
+            let detail=lib_parts.iter().map(|(id,n)|format!("{id}={n}B")).collect::<Vec<_>>().join(", ");
+            parts.push(format!("libraries {libs_bytes}B ({detail})"));
+        }
+        if !behavior_parts.is_empty(){
+            let detail=behavior_parts.iter().map(|(name,n)|format!("{name}={n}B")).collect::<Vec<_>>().join(", ");
+            parts.push(format!("behaviors {behaviors_bytes}B ({detail})"));
+        }
+        return Err(format!(
+            "gameplay scripts exceed {} KiB user limit ({user_bytes} / {} bytes: {}; engine prelude {prelude_bytes}B excluded)",
+            crate::MAX_USER_GAMEPLAY_BYTES/1024,
+            crate::MAX_USER_GAMEPLAY_BYTES,
+            parts.join(", "),
+        ));
+    }
     text.push_str(&library_factories(project)?);
     text.push_str("\nfunction loadBehavior(id){\n");
     for(name,module)in &sdk.behaviors{

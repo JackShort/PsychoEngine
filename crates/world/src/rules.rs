@@ -25,12 +25,14 @@ fn error(d:psychoscript::Diagnostic)->String{
     let at=d.location.map_or_else(String::new,|(line,column)|format!(" at {line}:{column}"));
     format!("{}{at}: {}",d.kind,d.message_lossy())
 }
-fn limits()->Limits {Limits{max_output_bytes:Some(4096),max_result_bytes:Some(256*1024),max_heap_bytes:Some(8*1024*1024),max_steps:Some(100_000),max_source_bytes:Some(65536),max_value_depth:Some(64),..Default::default()}}
+pub const MAX_USER_GAMEPLAY_BYTES:usize=256*1024;
+pub const MAX_COOKED_GAMEPLAY_BYTES:usize=288*1024;
+fn limits()->Limits {Limits{max_output_bytes:Some(4096),max_result_bytes:Some(256*1024),max_heap_bytes:Some(8*1024*1024),max_steps:Some(100_000),max_source_bytes:Some(MAX_COOKED_GAMEPLAY_BYTES+16*1024),max_value_depth:Some(64),..Default::default()}}
 fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
 
 #[cfg(any(feature="compiler",test))]
 pub fn cook_rules(text:&str)->Result<Vec<u8>>{
-    if text.len()>60*1024{return Err("gameplay script exceeds 60 KiB".into())}
+    if text.len()>MAX_COOKED_GAMEPLAY_BYTES{return Err(format!("gameplay script exceeds {} KiB ({} / {} bytes)",MAX_COOKED_GAMEPLAY_BYTES/1024,text.len(),MAX_COOKED_GAMEPLAY_BYTES))}
     // One new lexical scope per call. No persistent private closure state across ticks.
     let forbidden=["Date","crypto","random","globalThis","eval","Function","constructor","prototype","__proto__","import","export","console","Promise","async","await","RegExp","Atomics","WebAssembly","SharedArrayBuffer","setTimeout"];
     for word in text.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_'){
@@ -212,7 +214,52 @@ mod tests{
 /// Bound both the result size and nesting depth. Quantization strips the
 /// last platform-dependent digits of script trigonometric functions.
 pub(crate) fn detached<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str)->Result<serde_json::Value>{
-    detached_value(c,v,allowance,depth,limit,crate::sdk::scene::preserve_f32())
+    detached_value(c,v,allowance,depth,limit,crate::sdk::scene::preserve_f32(),None)
+}
+
+enum PathSeg<'a>{
+    Key(&'a str),
+    Index(usize),
+}
+struct PathNode<'a>{
+    parent:Option<&'a PathNode<'a>>,
+    seg:PathSeg<'a>,
+}
+impl PathNode<'_>{
+    fn format_path(&self)->String{
+        use std::fmt::Write;
+        let mut segs=Vec::new();
+        let mut cur=Some(self);
+        while let Some(node)=cur{
+            segs.push(&node.seg);
+            cur=node.parent;
+        }
+        segs.reverse();
+        let mut out=String::new();
+        for seg in segs{
+            match seg{
+                PathSeg::Key(k)=>{
+                    let simple=!k.is_empty()&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-');
+                    if simple{
+                        if !out.is_empty(){out.push('.')}
+                        out.push_str(k);
+                    }else{
+                        let _=write!(out,"[{k:?}]");
+                    }
+                }
+                PathSeg::Index(i)=>{
+                    let _=write!(out,"[{i}]");
+                }
+            }
+        }
+        out
+    }
+}
+fn at_path(msg:impl std::fmt::Display,path:Option<&PathNode<'_>>)->String{
+    match path{
+        Some(node)=>format!("{msg} at {}",node.format_path()),
+        None=>msg.to_string(),
+    }
 }
 
 // Retain the existing decimal normalization for ordinary arithmetic. When
@@ -228,15 +275,15 @@ fn canonical_number(x:f64,preserve_f32:bool)->f64{
     decimal
 }
 
-fn detached_value<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str,preserve_f32:bool)->Result<serde_json::Value>{
+fn detached_value<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str,preserve_f32:bool,path:Option<&PathNode<'_>>)->Result<serde_json::Value>{
     use serde_json::Value;
     let charge=|remaining:&mut usize,size:usize|->Result<()>{
-        *remaining=remaining.checked_sub(size).ok_or(limit)?;Ok(())
+        *remaining=remaining.checked_sub(size).ok_or_else(||at_path(limit,path))?;Ok(())
     };
     charge(allowance,8)?;
-    if depth>32{return Err("cyclic or excessively nested gameplay result".into())}
+    if depth>32{return Err(at_path("cyclic or excessively nested gameplay result",path))}
     if let Some(x)=v.as_f64(){
-        if !x.is_finite()||x.abs()>9.007199254740991e15{return Err("invalid gameplay number".into())}
+        if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
         let y=canonical_number(x,preserve_f32);
         return Ok(if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)})
     }
@@ -244,24 +291,27 @@ fn detached_value<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:us
     if v.is_null(){return Ok(Value::Null)}
     if let Some(s)=c.text(v){charge(allowance,s.len())?;return Ok(Value::String(s.into_owned()))}
     if let Some(n)=c.array_len(v){
-        if n>8192{return Err("oversized gameplay list".into())}
+        if n>8192{return Err(at_path("oversized gameplay list",path))}
         let mut out=Vec::with_capacity(n);
         for i in 0..n{
             let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
-            out.push(detached_value(c,field,allowance,depth+1,limit,preserve_f32)?)
+            let next=PathNode{parent:path,seg:PathSeg::Index(i)};
+            out.push(detached_value(c,field,allowance,depth+1,limit,preserve_f32,Some(&next))?)
         }
         return Ok(Value::Array(out))
     }
-    if c.type_of(v)!="object"{return Err(format!("gameplay output contains {}",c.type_of(v)))}
+    if c.type_of(v)!="object"{return Err(at_path(format!("gameplay output contains {}",c.type_of(v)),path))}
     let keys=c.keys(v);
-    if keys.len()>4096{return Err("oversized gameplay record".into())}
+    if keys.len()>4096{return Err(at_path("oversized gameplay record",path))}
     let mut out=serde_json::Map::new();
     for k in keys{
-        let key=c.text(k).ok_or("invalid gameplay key")?.into_owned();
-        if key=="__proto__"||key.len()>128{return Err("invalid result field name".into())}
+        let key=c.text(k).ok_or_else(||at_path("invalid gameplay key",path))?.into_owned();
+        if key=="__proto__"||key.len()>128{return Err(at_path("invalid result field name",path))}
         charge(allowance,key.len())?;
         let field=c.get(v,&key).map_err(|e|c.format_val(e))?;
-        out.insert(key,detached_value(c,field,allowance,depth+1,limit,preserve_f32)?);
+        let next=PathNode{parent:path,seg:PathSeg::Key(&key)};
+        let value=detached_value(c,field,allowance,depth+1,limit,preserve_f32,Some(&next))?;
+        out.insert(key,value);
     }
     Ok(Value::Object(out))
 }

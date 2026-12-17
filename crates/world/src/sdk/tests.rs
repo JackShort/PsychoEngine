@@ -334,3 +334,47 @@ fn local_shadow_policy_does_not_change_driven_state() {
     assert_eq!(a.state.presentation("a",1.).unwrap().light.unwrap().lumens,24.);
     assert_eq!(a.state.digest(), b.state.digest());
 }
+#[test]
+fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
+    let mut p = build("return {step(f){return {}}}", "return {onTick(c){}}", false);
+    p.game
+        .play
+        .as_mut()
+        .unwrap()
+        .sdk
+        .as_mut()
+        .unwrap()
+        .libraries
+        .insert("helpers".into(), "lib_helpers".into());
+    // Fill game + library + behavior to exactly MAX_USER_GAMEPLAY_BYTES (256 KiB).
+    // Even with the ~14 KiB engine prelude added on top, linking and cooking succeed.
+    let game_base = "return {step(f){return {state:{ok:useLibrary('helpers').ok()}}}}";
+    let lib_base = "return {ok(){return 1}}";
+    let beh_base = "return {onTick(c){}}";
+    let pad = crate::MAX_USER_GAMEPLAY_BYTES - game_base.len() - lib_base.len() - beh_base.len();
+    let game_full = format!("{game_base}{}", " ".repeat(pad));
+    p.scripts.insert(p.game.rules.clone(), game_full.clone());
+    p.scripts.insert("lib_helpers".into(), lib_base.into());
+    p.scripts.insert("beh".into(), beh_base.into());
+    let linked = sdk::link(&p, &game_full).unwrap();
+    assert!(linked.len() > crate::MAX_USER_GAMEPLAY_BYTES);
+    let code = cook_rules(&linked).unwrap();
+    let mut r = Run::new(&p, &code, 41, 0).unwrap();
+    r.step().unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["ok"], 1);
+    // Exceeding the user budget by 1 byte reports exact bytes and module breakdown.
+    let overflow_game = format!("{game_full} ");
+    let err = sdk::link(&p, &overflow_game).unwrap_err();
+    assert!(
+        err.contains("256 KiB")
+            && err.contains(&format!("{} / {} bytes", crate::MAX_USER_GAMEPLAY_BYTES + 1, crate::MAX_USER_GAMEPLAY_BYTES))
+            && err.contains("game ")
+            && err.contains("libraries ")
+            && err.contains("helpers=")
+            && err.contains("behaviors ")
+            && err.contains("motion=")
+            && err.contains("engine prelude ")
+            && err.contains("excluded"),
+        "{err}"
+    );
+}

@@ -395,7 +395,13 @@ export class NetworkPeer{
           const controls=JSON.parse(this.game.ledger()).play.controls
           const input=Object.fromEntries(Object.entries(controls)
             .filter(([name])=>!this.slot.axes.includes(name)).map(([k,v])=>[k,v/1000]))
-          Object.assign(input,proposal.input)
+          for(const [k,v] of Object.entries(proposal.input)){
+            if(k==='uiEvents'){
+              if(Array.isArray(v)&&v.length){
+                input.uiEvents=v.map(e=>e&&typeof e==='object'?{...e,seat:this.seat}:e)
+              }
+            }else input[k]=v
+          }
           this.game.command(JSON.stringify({tick,id:'net-'+tick,action:'input',seat:0,input}))
         }else{
           this.game.command(JSON.stringify({...proposal.command,tick,id,seat:this.seat}))
