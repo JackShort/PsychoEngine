@@ -1,50 +1,109 @@
 # PsychoEngine
 
-[Install and connect an agent](docs/install.md) · [Local release procedure](docs/distribution.md) · [Plugin registry](PLUGINS.md)
+Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). PsychoEngine builds, simulates, and renders the rest.
 
-Build a game with Psychoscript, run it headlessly, play the same fixed-tick world in a WebGPU browser, or direct an offline film. A Rust host validates project edits, compiles rules and cooks assets. A WebAssembly player runs simulation, UI, animation and rendering. Authoring uses the CLI, MCP and Psychoscript. No visual editor, cloud service or language model is needed to run an exported single-player game.
+No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and deterministic 60 Hz gameplay that exports to a standalone browser player — or renders to offline film.
 
-See the [verification records](docs/evidence/) for measured results and the checks completed on each build.
+Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
-This is the development repository. Start with `./scripts/build.sh` and `./pe doctor`. A new `blank` project works without marketplace downloads. The five example projects include their Psychoscript, scenes, UI and asset metadata. Licensed source files, cooked derivatives, sessions and standalone game builds are kept separately. See [Fab acquisition](docs/fab.md) before downloading assets.
+[Live runtime inspection](docs/live.md): discover running development games, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)) and [verification records](docs/evidence/).
 
-The [plugin registry](PLUGINS.md) lives in the same repository. [Browse the generated catalog](CATALOG.md), then use the [public package commands](docs/plugin-packages.md) from a development project. Each plugin has its own version, release archive and explicit permissions.
+## Install
 
-## Play locally
-
-If you have the separately built reference collection, use a terminal for the local game server. Open [the collection](http://127.0.0.1:4179/) in a WebGPU-capable browser. Use Ctrl+C to stop the server.
+Linux / macOS:
 
 ```sh
-./pe verify ../outputs/play193
-./pe serve ../outputs/play193 --port 4179
+curl -fsSL https://github.com/JackShort/PsychoEngine/releases/latest/download/install.sh -o install.sh
+sh install.sh
 ```
 
-| Game | Play | Project program |
-|---|---|---|
-| [Four Banners](http://127.0.0.1:4179/games/four-banners/) | Select a side, then a company and a point on the ground. F follows and V returns to the valley. | [Battle](examples/programs/four-banners.psy) |
-| [Periastron](http://127.0.0.1:4179/games/periastron/) | Fly with WASD, track with F, fire with Space and boost with Shift. | [Flight](examples/programs/periastron.psy) |
-| [After Hours](http://127.0.0.1:4179/games/after-hours/) | Move with WASD. Hold Space or the mouse button and release in the green zone. | [Court](examples/programs/after-hours.psy) |
-| [Witchlight](http://127.0.0.1:4179/games/witchlight/) | Walk with WASD, drag to look, run with Shift and hold Space at shrines. | [Adventure](examples/programs/witchlight.psy) |
-| [Low Signal](http://127.0.0.1:4179/games/low-signal/) | Move with WASD, drag to look, use E at switches, Space for a brighter beam and Shift for quieter steps. | [Pursuit](examples/programs/low-signal.psy) |
+Windows x64 (PowerShell):
 
-`./pe serve` also accepts an individual player directory. It verifies the package and listens on loopback. A player can run on an ordinary static server with WebAssembly and JavaScript MIME types and a secure context. Preserve paths and precompressed file encodings. Long-lived HTTP caching applies only to build-specific files. Keep projects, source assets, receipts and development services private.
-
-## Build from source
-
-The local checkout has a launcher, `./pe`. `scripts/with-env` adapts paths to the checkout and any existing toolchain cache without installing global software. To rebuild you need Cargo and Rust with the `wasm32-unknown-unknown` target, the matching `wasm-bindgen-cli`, and a C/C++ compiler. The local build uses Rust 1.99.1 and wasm-bindgen 0.2.130. The lockfile pins Psychoscript 0.10.0. Node and Playwright drive browser work. Python 3 runs the build environment helper and example clients. The delivered player uses none of these developer tools. Film encoding additionally uses FFmpeg.
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo install --locked wasm-bindgen-cli --version 0.2.130
-./scripts/build.sh
-./pe --version
+```powershell
+Invoke-WebRequest -UseBasicParsing https://github.com/JackShort/PsychoEngine/releases/latest/download/install.ps1 -OutFile install.ps1
+.\install.ps1
 ```
 
-Use an existing Playwright package via `NODE_LIB` set to its containing `node_modules` directory, or install the pinned development package in `package.json`. Set `CHROMIUM` to an installed Chromium executable if needed. The local probes use Node 24.24, Playwright 1.62.1 and Python 3.9.6. The launcher selects the available local browser with normal GPU settings. Hardware WebGPU requires a compatible browser, operating system and adapter. CPU checks alone cannot verify the image or frame time.
+In a sandbox where the default state directory isn't writable, run `pe` with `ENGINE_STATE=/tmp/psychoengine`.
 
-## Make a game
+See [install and version management](docs/install.md) for version pinning (`pe pin`), rollbacks (`pe rollback`), and offline installs, or [build from source](#build-from-source) when running from a checkout (`./pe`).
 
-Run this in a fresh output directory. [Echo](tests/fixtures/echo.psy) creates a blank project, adds a reverse-time copy mechanic with two pressure plates, assembles its interface and plays its test routes on native and browser targets. Hold Space, walk right with D, stop on the far switch and release Space.
+## Set up your agent
+
+Paste this to your agent:
+
+```text
+Set up PsychoEngine, an agent-first Rust and WebGPU game engine
+(https://github.com/JackShort/PsychoEngine):
+1. Install it:
+   Linux/macOS:
+     curl -fsSL https://github.com/JackShort/PsychoEngine/releases/latest/download/install.sh -o install.sh && sh install.sh
+   Windows (PowerShell):
+     Invoke-WebRequest -UseBasicParsing https://github.com/JackShort/PsychoEngine/releases/latest/download/install.ps1 -OutFile install.ps1; .\install.ps1
+   From a source checkout, run `./scripts/build.sh` and use `./pe` instead of `pe`.
+2. Add the skill: run `pe skill` and copy the returned `path` directory into
+   your skills folder as `psychoengine`. Check that "psychoengine" is listed.
+   If it's missing, refresh the skill list or ask the user to do so.
+3. Connect it: use the `pe` CLI, or add the stdio MCP server "psychoengine":
+   {"mcpServers":{"psychoengine":{"command":"pe","args":["mcp"]}}}
+   Point `command` to the full path to `pe` if the host does not inherit PATH.
+   For OpenCode, use this global mcp.servers.psychoengine entry to share one
+   process across folders with independent sessions:
+   {"type":"local","command":["pe","mcp"],"cwd":"~","pool":true}
+   Pass `--session <id>` to bind one session, or leave it unbound and pass
+   `session` on every project call.
+   Default MCP exposes core discovery (`guide`, `search`, `describe`), session
+   tools (`session_open`, `session_list`, `session_attach`), `script_run`, and
+   the generic `call` tool (`{"name":"...","session":"...","args":{...}}`).
+   Create a project with `call({name:"project.create", args:{path, template:"blank", requestKey}})`
+   using an absolute path, then open a private branch with
+   `session_open({project, requestKey})`.
+   Reconnect across restarts with `session_list({})` and
+   `session_attach({session})` — never by reopening. Set a unique `requestKey`
+   on every write and reuse it only for an identical retry.
+   Load domain schemas on demand with `toolset.list` and `toolset.load`, or
+   start MCP with `--tools geometry,ui` or `--direct`. For direct tools,
+   `--no-output-schema` reduces catalog size; keep output schemas for code mode.
+   Merge private branches (`branch.merge`) and write to disk (`workspace.sync`)
+   before exporting, or build and export a session directly (`build.create`,
+   `job.wait`, `export.web`). Close only your own session with `session.close`.
+4. Check it: run `pe doctor`, `pe version`, and `pe browser status`
+   (WebGPU previews and film provision a private browser runtime on demand, or
+   explicitly via `pe browser install`).
+5. Learn it from the tool: `pe guide psychoengine`, `pe guide`, `pe --help`,
+   `pe search "<query>"`, `pe describe <command>`. Over MCP, call `guide` with
+   a topic (e.g. `{"topic":"preview"}`, `{"topic":"gameplay"}`,
+   `{"topic":"directing"}`), `search`, or `describe`.
+```
+
+## Authoring and rendering
+
+A Rust host validates project edits, tracks transactional revisions on private session branches, compiles rules, and cooks assets. A WebAssembly player runs deterministic 60 Hz simulation, portable JSX UI, animation, audio, and WebGPU rendering. The same Wasm binary runs headless test routes, warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to play an exported game.
+
+Every mutation checks its base revision and requires a fresh `requestKey` (reuse a key only for an identical retry). Private branches isolate concurrent writers; `branch.merge` promotes changes to `main` and `workspace.sync` writes checked files to disk.
+
+### Review an edit in one script
+
+Put scene edits, camera captures, visual diffs, and rollbacks in a single `.psy` Psychoscript body and run it with `pe --session "$SID" script.run light.psy --key light-1`:
+
+```js
+const {scene, render} = studio()
+const shot = {camera: "camera", tick: 160, resolution: [960, 540]}
+const before = await render.capture(shot)
+await scene.update([{op: "game.set", field: "environment.sunStrength", value: 4.7}])
+const after = await render.capture(shot)
+const diff = await render.compare(before, after)
+await scene.undo()
+return {diff, revision: scene.snapshot()}
+```
+
+The first capture seals a build and starts a private session renderer; subsequent captures reuse the warm browser worker and reload compatible script and environment changes in place. Idle preview workers expire after three minutes, or release early with `render.close`. CLI results list PNG paths in `previews`; MCP attaches up to four inline JPEG thumbnails.
+
+Interactive `script.run` defaults to 10M steps and 64 MiB heap (up to 20M / 128 MiB). Use `script.submit` with `await checkpoint(pct, cursor)` for long generators (up to 500M steps / 512 MiB), then track or stop work with `job.status`, `job.wait`, and `job.cancel`. See [preview and authoring jobs](.agents/skills/psychoengine/references/preview.md).
+
+### Make and export a game
+
+Run [Echo](tests/fixtures/echo.psy) in a fresh directory to exercise the full pipeline — creating a blank project, adding a reverse-time copy mechanic with two pressure plates, assembling portable UI, playing native and browser test routes, and exporting a verified web player (hold Space, walk right with D, stop on the far switch, release Space):
 
 ```sh
 ./scripts/with-env python3 scripts/author.py tests/fixtures/echo.psy --out target/my-echo --browser
@@ -52,49 +111,98 @@ Run this in a fresh output directory. [Echo](tests/fixtures/echo.psy) creates a 
 ./pe serve target/my-echo/echo/dist/web --port 4180
 ```
 
-The project lives in `target/my-echo/echo`. Its `author.json` receipt in the parent folder identifies the session, revision, build, export path, input hashes, computed checks and evidence. Use `ENGINE_STATE="$PWD/target/my-echo/state"` when continuing that temporary session. Omit `--browser` for native routes alone. Use `--preview` to keep the result in the project build store. For an on-disk project run `./pe dev.route PROJECT --route NAME`, `./pe cook PROJECT --output dist/core` or `./pe export PROJECT --output dist/web`.
+`target/my-echo/author.json` records the session, revision, build, export path, input hashes, checks, and evidence. Pass `ENGINE_STATE="$PWD/target/my-echo/state"` to continue that session, omit `--browser` for native routes alone, or pass `--preview` to keep builds in the project store.
 
-To start at the lower-level protocol, discover a recipe and create a session.
+For direct CLI authoring:
 
 ```sh
-./pe guide
-./pe search "trigger a door"
-./pe describe scene.patch
-./pe project.create --path "$PWD/target/passage" --id passage --template blank --key create-passage
-./pe session.open --project "$PWD/target/passage" --key open-passage
-./pe session.list
+pe guide
+pe search "trigger a door"
+pe describe scene.patch
+pe project.create --path "$PWD/passage" --id passage --template blank --key create-passage
+pe session.open --project "$PWD/passage" --key open-passage
+# Set SID from the returned session field.
+pe --session "$SID" session.attach
+pe --session "$SID" script.run build.psy --key first-pass
+pe --session "$SID" build.create --key build-passage
+# Set JOB from the returned id field.
+pe --session "$SID" job.wait "$JOB"
+pe --session "$SID" export.web dist/web --key export-passage
+pe verify "$PWD/passage/dist/web"
+pe serve "$PWD/passage/dist/web" --port 4180
 ```
 
-Pass the returned ID as `--session ID`. Read `session.attach` for the current revision. Use that revision as the base for a change. Give each mutation a fresh request key and reuse it only for an identical retry. An authored `script.run` function body receives `ctx.revision`, `ctx.input` and `ctx.task`. Use `await call(name, args)` for public operations. Each successful mutation has its own receipt and transaction. Save through `workspace.sync` to update project files.
+Inside any `script.run` body, `ctx.revision`, `ctx.input`, and `ctx.task` are available alongside `await call(name, args)` for public operations:
 
 ```js
-const r = await call("scene.query", {component:"Light", limit:4})
-return {revision:ctx.revision, lights:r}
+const r = await call("scene.query", {component: "Light", limit: 4})
+return {revision: ctx.revision, lights: r}
 ```
 
-## Connect an agent
+For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private.
 
-Use `/absolute/path/to/engine/engine` as the stdio server command and `["mcp"]` as its arguments. The default catalog supplies basic discovery and a generic call operation. Select domains with `--tools geometry,ui` or change a session's selection through `toolset.list`, `toolset.load`, `toolset.unload` and `toolset.refresh`. `sdk.types` generates declarations. Use `--direct` for the full operation catalog. Keep schemas for code mode. `--no-output-schema` reduces the direct tool catalog. An optional `--session ID` binds a session. Reconnect to existing sessions with `session.list` and `session.attach`.
+### Direct offline film
 
-The local operating-system account is the service boundary. Limit access with `--root` and `--grants`. Read, stage, commit, execute and acquire are separate. For a local daemon, give `./pe daemon --socket ABSOLUTE_PATH` an unused private socket path and add `--socket ABSOLUTE_PATH` to the client. Apply root and grant limits at the daemon. Acquisition is opt-in per session. A toolset selection never grants access.
+Use `studio().film` in Psychoscript (or `film.direct` over CLI/MCP) for deterministic stills, multi-shot sequences, and encoded movies:
 
-For a live development browser use `runtime.open`, then discover it with `runtime.list`, attach read-only, inspect committed frames, subscribe, detach and reconnect. Read [live inspection](docs/live.md) before requesting controls. Privileged development attachment is separate from static delivery.
+```js
+const {film} = studio()
+const shot = film.shot({camera: "camera", tick: 160, duration: 3, aperture: 2.8, focus: 8})
+const proof = await shot.preview()
+const still = await shot.still({quality: "master", resolution: "1080p"})
+return {plan: proof.plan, still}
+```
 
-## Interfaces and evidence
+`estimate` benchmarks cost before rendering, `preview` generates a proof sheet, and `promote` pins the approved revision, build, replay, and clock for final delivery in WebM, MP4 (AVFoundation on macOS or FFmpeg), PNG, or OpenEXR with stereo WAV audio. Interrupted jobs resume with `film.resume`, and `film.replay` independently verifies deterministic state digests against the film ledger. See [cinematic direction](.agents/skills/psychoengine/references/directing.md) and [film reference](docs/cinema.md).
 
-| Topic | Guides |
-|---|---|
-| Gameplay | [SDK](docs/sdk.md) · [Shared rules](docs/libraries.md) · [NPC perception](docs/npc.md) · [Physics](docs/physics.md) · [Navigation](docs/navigation.md) · [Gameplay queries](docs/scene-queries.md) |
-| Presentation | [Portable JSX UI](docs/portable-ui.md) · [Audio](docs/audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) |
-| Extensions | [Pinned development SDK](../OuterEngineSDK/README.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated engine forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
-| Worlds | [Geometry and splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Streaming](docs/cells.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
-| Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Characters](docs/characters.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
-| Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Color and focus](docs/grading.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
-| Production | [Film](docs/cinema.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) |
+### Live inspection, browser runtime, and local daemon
 
-The [Fab inventory](../outputs/fab-provenance.md) records the licensed sources used in these local projects. An acquisition receipt applies to the named project. It does not travel with a copy of the source tree. No raw Fab catalog or downloadable source packs belong in an export. The five games also use engine-generated geometry, effects, layout, motion and behavior.
+`runtime.open` launches a sealed build in a local development browser with an in-memory observer (no inspection hooks enter static exports). Discover instances with `runtime.list`, attach read-only with `runtime.attach` (control input requires explicit `controls: true` and an `execute` grant), stream committed frames, events, and inputs with `runtime.subscribe` and `runtime.poll`, and sample scene-linear HDR buffers before tonemapping. See [live inspection](docs/live.md).
 
-## Run checks
+Browser tooling (Node, Playwright Core, and Chrome for Testing) is provisioned on demand on the first preview, live session, or film render — project creation, headless routes, and static exports need no downloads. Inspect or pre-stage the runtime with `pe browser status`, `pe browser install`, and `pe browser verify`, or configure `PSYCHOENGINE_BROWSER_CACHE`, `PSYCHOENGINE_BROWSER_OFFLINE=1`, and `PSYCHOENGINE_BROWSER_ARCHIVES` for managed or offline hosts. See [browser runtime](docs/browser-runtime.md).
+
+The OS user account is the local service boundary. Narrow access with `--root DIR` and `--grants read,stage,commit,execute` (`acquire` and `native` are opt-in). To share one daemon over a private socket, start `pe daemon --socket /absolute/path.sock` with root and grant limits applied at the daemon, and pass `--socket /absolute/path.sock` (or `ENGINE_SOCKET`) to CLI or MCP clients. Toolset selection never grants access.
+
+### Plugins and asset provenance
+
+The [plugin registry](PLUGINS.md) and [generated catalog](CATALOG.md) live in this repository alongside nine first-party Wasm simulation and rendering packages (ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, and fluids). Each package ships with its own version, tests, deterministic replay checks, and explicit permission manifest — with no install-time compilation. See [plugin packages](docs/plugin-packages.md).
+
+A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
+
+## Example games
+
+The five example programs in `examples/programs/` include their Psychoscript, scenes, UI, and asset metadata.
+
+| Game | Controls | Program |
+|---|---|---|
+| Four Banners | Select a side, then a company and a point on the ground. F follows; V returns to the valley. | [four-banners.psy](examples/programs/four-banners.psy) |
+| Periastron | Fly with WASD, track with F, fire with Space, boost with Shift. | [periastron.psy](examples/programs/periastron.psy) |
+| After Hours | Move with WASD. Hold Space or mouse button and release in the green zone. | [after-hours.psy](examples/programs/after-hours.psy) |
+| Witchlight | Walk with WASD, drag to look, run with Shift, hold Space at shrines. | [witchlight.psy](examples/programs/witchlight.psy) |
+| Low Signal | Move with WASD, drag to look, E at switches, Space for a brighter beam, Shift for quieter steps. | [low-signal.psy](examples/programs/low-signal.psy) |
+
+Verify and serve any exported player or packaged collection locally with:
+
+```sh
+./pe verify <export-or-collection-dir>
+./pe serve <export-or-collection-dir> --port 4179
+```
+
+## Build from source
+
+Requires Cargo and Rust (`wasm32-unknown-unknown` target), matching `wasm-bindgen-cli`, and a C/C++ compiler. The checkout is pinned to Rust 1.99.1, `wasm-bindgen-cli` 0.2.130, and Psychoscript 0.10.0. Local browser checks use Node 24.24, Playwright 1.62.1, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+./scripts/build.sh
+./pe doctor
+./pe --version
+```
+
+`./pe` wraps `scripts/with-env` to adapt paths to the checkout and existing toolchain caches without global installs. Point `NODE_LIB` at an existing `node_modules` containing Playwright (or install `package.json` devDependencies) and set `CHROMIUM` if overriding the browser binary. Hardware WebGPU requires a compatible browser, OS, and GPU adapter; CPU checks alone cannot verify image output or frame times. See [local distribution](docs/distribution.md) and [cross-builds](docs/cross-build.md) for release packaging.
+
+### Run checks
 
 ```sh
 ./scripts/with-env cargo test --locked --workspace --no-fail-fast
@@ -102,7 +210,20 @@ node --test tests/cadence.mjs tests/resolution.mjs tests/gi-cost.test.mjs tests/
 python3 tests/reference.py
 ./scripts/with-env python3 tests/agent.py --socket --browser
 ./scripts/with-env python3 tests/sdk.py --folder target/sdk-validation
-./scripts/with-env node tests/delivery.mjs ../outputs/play target/delivery-proof
+./scripts/with-env node tests/delivery.mjs <collection-dir> target/delivery-proof
 ```
 
-Use new output directories for independent runs. The default Rust suite excludes a slow, optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) separately with a quiet machine and record the browser and adapter. Development measurements and offline film timings describe different workloads.
+Use fresh output directories for independent runs. The default Rust suite excludes a slow optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
+
+## Guides and reference
+
+| Topic | Docs |
+|---|---|
+| Setup | [Install & versions](docs/install.md) · [Browser runtime](docs/browser-runtime.md) · [Live inspection](docs/live.md) · [Distribution](docs/distribution.md) · [Cross-builds](docs/cross-build.md) |
+| Gameplay | [SDK](docs/sdk.md) · [Shared rules](docs/libraries.md) · [NPC perception](docs/npc.md) · [Physics](docs/physics.md) · [Navigation](docs/navigation.md) · [Gameplay queries](docs/scene-queries.md) |
+| Presentation | [Portable JSX UI](docs/portable-ui.md) · [Audio](docs/audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) |
+| Extensions | [Plugin registry](PLUGINS.md) · [Catalog](CATALOG.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
+| Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Streaming](docs/cells.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
+| Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Characters](docs/characters.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
+| Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Color & focus](docs/grading.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
+| Production | [Film](docs/cinema.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) · [Evidence](docs/evidence/) |
