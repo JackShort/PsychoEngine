@@ -1,5 +1,6 @@
 // Private WebGPU player for one authoring session. Only sealed files can be
 // served to the page. The worker never accepts a JavaScript program.
+import {installCoverageProbe} from './live/coverage.mjs'
 import net from 'node:net'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -81,6 +82,7 @@ async function loadScene(q){
       }catch{await route.abort().catch(()=>{})}
     })
     await page.goto(origin)
+    await page.evaluate(installCoverageProbe)
     const app='app-'+build
     await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact})
     await page.evaluate(async()=>{
@@ -177,81 +179,19 @@ async function inspectTile({ranges,queries,measureDraw}){
       checks.push({...range,frame,tick,words:Array.from({length:bytes/4},(_,i)=>view.getUint32(i*4,true))})
     }catch(error){checks.push({...range,unavailable:String(error).slice(0,140)})}
   }
-  let coverage
-  if(measureDraw){
-    const meter=extensions?.coverage
-    const {plugin,pass}=measureDraw
-    if(!meter||meter.plugin!==plugin||meter.pass!==pass||meter.frame!==frame||
-       meter.format!=='rg16float'||meter.saturation!==2048||
-       !extensions.packages?.some(p=>p.id===plugin&&p.passes.some(s=>s.order===meter.order&&s.executed)))
-      throw Error('The selected draw has no measurement on this frame')
-    const [width,height]=meter.size
-    if(width!==report.internal[0]||height!==report.internal[1]||width*height>8388608)
-      throw Error('Mismatched draw measurement size')
-    // Diagnostic target accumulates unit weights after discard and depth.
-    // The two binary16 channels are exact through 2048. Label saturated
-    // cells as lower bounds and retain the image with this frame.
-    const stride=Math.ceil(width*4/256)*256
-    const band=Math.max(1,Math.floor(2097152/stride))
-    const canvas=document.createElement('canvas')
-    canvas.width=width;canvas.height=height
-    const ctx=canvas.getContext('2d',{alpha:false})
-    const img=ctx.createImageData(width,height),rgba=img.data
-    const histogram=()=>({pixels:0,fragments:0,overlap:0,peak:0,saturated:0,bins:[0,0,0,0,0,0,0,0],bounds:[width,height,0,0]})
-    const all=histogram(),contributing=histogram()
-    function add(stats,n,i){
-      const bin=n<4?n:n<8?4:n<16?5:n<32?6:7
-      stats.bins[bin]++
-      if(n===0)return
-      stats.pixels++
-      stats.fragments+=n
-      if(n>1)stats.overlap++
-      stats.peak=Math.max(stats.peak,n)
-      if(n===2048)stats.saturated++
-      const x=i%width,y=Math.floor(i/width),box=stats.bounds
-      box[0]=Math.min(box[0],x);box[1]=Math.min(box[1],y)
-      box[2]=Math.max(box[2],x+1);box[3]=Math.max(box[3],y+1)
-    }
-    for(let top=0;top<height;top+=band){
-      const rows=Math.min(band,height-top)
-      const raw=await r.extensionData(plugin,'@coverage',0,top,width,rows)
-      if(raw.byteLength!==rows*width*4)throw Error('Coverage readback length')
-      const v=new DataView(raw.buffer,raw.byteOffset,raw.byteLength)
-      function read(offset){
-        const bits=v.getUint16(offset,true)
-        if(!bits)return 0
-        if(bits>0x6800)throw Error('Coverage count outside binary16 range')
-        const n=(1024+(bits&1023))*2**((bits>>>10)-25)
-        if(!Number.isInteger(n))throw Error('Non-integer coverage')
-        return n
-      }
-      for(let j=0;j<width*rows;j++){
-        const i=top*width+j,a=read(4*j),b=read(4*j+2)
-        if(b>a)throw Error('Coverage mismatch')
-        add(all,a,i);add(contributing,b,i)
-        const offset=i*4
-        // Black is empty, blue is one hit, gold to red indicates overlap,
-        // purple identifies fragments with zero blend weight.
-        rgba[offset]=b>1?Math.min(255,125+b*26):b?19:a?110:0
-        rgba[offset+1]=b>1?Math.max(15,224-b*13):b?156:a?32:0
-        rgba[offset+2]=b>1?32:b?211:a?169:0
-        rgba[offset+3]=255
-      }
-    }
-    for(const stats of [all,contributing]){
-      stats.mean=stats.pixels?stats.fragments/stats.pixels:null
-      stats.fraction=stats.pixels/(width*height)
-      stats.lowerBound=stats.saturated>0
-      if(!stats.pixels)stats.bounds=null
-    }
-    ctx.putImageData(img,0,0)
-    coverage={...meter,tick,kind:'post-depth-discard',depthPassed:all,positiveWeight:contributing,
-      histogramStarts:[0,1,2,3,4,8,16,32],png:canvas.toDataURL().split(',')[1]}
-  }
+  const coverage=measureDraw?await globalThis.__drawCoverage(r,report,frame,tick,measureDraw,40*1024*1024):undefined
   if(g.tick()!==tick||r.frame_number()!==frame)throw Error('Counter readback crossed a presentation')
   const selected=new Set(ranges.map(r=>r.plugin))
-  const passes=(extensions?.packages??[]).filter(p=>!selected.size||selected.has(p.id)).slice(0,4).map(p=>({
-    id:p.id,bytes:p.bytes,truncated:p.passes.length>16,passes:p.passes.slice(0,16).map(x=>({
+  // Keep the measured pass even beyond the summary limit. Preserve
+  // original execution order and the existing four by sixteen bound.
+  function retain(rows,max,wanted){
+    if(rows.length<=max)return rows
+    const requested=rows.findIndex(wanted)
+    return requested<max?rows.slice(0,max):[...rows.slice(0,max-1),rows[requested]]
+  }
+  const owners=(extensions?.packages??[]).filter(p=>!selected.size||selected.has(p.id)||p.id===coverage?.plugin)
+  const passes=retain(owners,4,p=>p.id===coverage?.plugin).map(p=>({
+    id:p.id,bytes:p.bytes,truncated:p.passes.length>16,passes:retain(p.passes,16,x=>p.id===coverage?.plugin&&x.order===coverage?.order).map(x=>({
       name:x.name,executed:x.executed,gpuMs:x.timing?.gpu??null,sampleFrame:x.timing?.frame??null,
       ...(x.stage==="draw"?{vertices:x.vertices,instances:x.instances,instanceRows:x.instanceRows,
         vertexRows:x.vertexRows,verticesPerInstance:x.verticesPerInstance,submittedVertices:x.submittedVertices,submittedInstances:x.submittedInstances,ignoredTailBytes:x.ignoredTailBytes}:{})

@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 
 const columns={
- frames:['frame','stamp','tick','interval','simulation','encode','streaming','pose','instances','lightingCpu','worker','receipt','hud','wasm','scale','speed','interpolation','sequence'],
+ frames:['frame','stamp','tick','interval','simulation','encode','streaming','pose','instances','lightingCpu','worker','receipt','hud','wasm','scale','speed','interpolation','sequence','targetHz','displayMs','busyCallbacks','heldCallbacks','submitDelay','resumeDelay'],
  cpu:['tick','simulationTick','vm','orders','steering','crowd','resolution'],
  gpu:['frame','gpu','culling','shadowNear','shadowFar','giUpdate','forward','pyramid','atmosphere','reconstruct','bloom','transfer']
 }
@@ -13,7 +13,100 @@ function dist(values){
   const q=p=>s.length?s[Math.max(0,Math.ceil(p*s.length)-1)]:null
   return {n:s.length,min:q(0),p50:q(.5),p95:q(.95),p99:q(.99),max:q(1),over50:s.filter(v=>v>50).length,over100:s.filter(v=>v>100).length}
 }
+// Timing rows are joined by frame identity, never by arrival order. Device
+// replacement can restart the counter and older exports lack callback counts.
+// Distinguish animation timestamps, the instant controls are sampled, and
+// receipt of a worker reply. All three use the browser main thread clock.
+// Only join consecutive submissions within one target and device epoch.
+function deliveryGaps(rows){
+  const inputs=[],replies=[],resumed=[]
+  let previous
+  for(const row of rows){
+    const [frame,time]=row,sequence=row[17],delay=row[22],resume=row[23]??0,latency=row[11]
+    if(![time,delay,resume,latency].every(Number.isFinite)||resume<0||delay<resume||latency<0||
+       !Number.isSafeInteger(frame)||!Number.isSafeInteger(sequence)){
+      previous=null
+      continue
+    }
+    const input=time+delay-resume,reply=input+latency
+    if(resume>0)resumed.push(resume)
+    if(previous&&frame===previous.frame+1&&sequence===previous.sequence+1&&
+       input>=previous.reply&&reply>=input){
+      inputs.push(input-previous.input)
+      replies.push(reply-previous.reply)
+    }
+    previous={frame,sequence,input,reply}
+  }
+  return {inputGap:dist(inputs),replyGap:dist(replies),resumed:dist(resumed)}
+}
+
+export function pacingSummary(frames,gpu){
+  if(!frames.length||!frames.every(row=>row.length>=23&&Number.isFinite(row[18])&&row[18]>0&&Number.isFinite(row[19])&&row[19]>0))
+    return {available:false,reason:'Player did not record per-frame pacing'}
+  const byId=new Map(), seen=new Set(),groups=new Map()
+  for(const [id,cost] of gpu){
+    if(byId.has(id))byId.set(id,null)
+    else if(Number.isFinite(cost)&&cost>0)byId.set(id,cost)
+  }
+  for(const frame of frames){
+    const id=frame[0],hz=frame[18]
+    if(seen.has(id))byId.set(id,null)
+    seen.add(id)
+    if(!groups.has(hz))groups.set(hz,[])
+    groups.get(hz).push(frame)
+  }
+  const results=[]
+  for(const [targetHz,rows] of groups){
+    const column=i=>dist(rows.map(row=>row[i]))
+    const sum=i=>rows.reduce((t,r)=>t+r[i],0)
+    const costs=dist(rows.map(row=>byId.get(row[0])))
+    const durationMs=sum(3)
+    results.push({targetHz,frames:rows.length,durationMs,
+      meanRate:durationMs>0?1000*rows.length/durationMs:null,
+      busyCallbacks:sum(20),heldCallbacks:sum(21),
+      displayMs:column(19),submitDelay:column(22),interval:column(3),worker:column(10),
+      receipt:column(11),gpu:costs,unmatchedGpu:rows.length-costs.n,...deliveryGaps(rows)})
+  }
+  return {available:true,groups:results}
+}
+
 const timed=async(page)=>await page.evaluate(()=>performance.now())
+// Count one cold startup, including on a warm run with a priming navigation.
+// Charge the actual representation for each request. Keep an allowance for
+// every startup item even when the browser has not requested it by the menu.
+export function startupTransfer(manifest,files,firstBytes){
+  const discovery='/app-'+manifest.build+'/manifest.json'
+  const entries=new Map([['/'+manifest.entry.path,manifest.entry]])
+  for(const item of Object.values(manifest.files)){
+    if(item.startup)entries.set('/'+item.path,item)
+  }
+  const encodings=new Set()
+  const seen=new Set(),direct=[]
+  let received=0,repeats=0
+  for(const {name,size,encoding} of files){
+    const key=name.endsWith('.br')?name.slice(0,-3):name
+    if(key!==discovery&&!entries.has(key))continue
+    if(!Number.isSafeInteger(size)||size<0)throw Error('Invalid transfer length')
+    if(key!==name)direct.push(name)
+    else encodings.add(encoding)
+    if(seen.has(key))repeats+=size
+    seen.add(key)
+    received+=size
+  }
+  const brotli=encodings.has('br')
+  const gzip=brotli||encodings.has('gzip')
+  const estimates=[]
+  for(const [name,item] of entries){
+    if(seen.has(name))continue
+    const br=brotli&&item.brotli
+    estimates.push({name,encoding:br?'br':gzip?'gzip':'identity',bytes:br?br.bytes:gzip?item.transfer:item.bytes})
+  }
+  const estimated=estimates.reduce((n,r)=>n+r.bytes,0)
+  const encoding=(brotli?'br+gzip':gzip?'gzip':'identity')+(direct.length?'+sidecars':'')
+  const valid=seen.has(discovery)&&seen.has('/'+manifest.entry.path)&&Number.isSafeInteger(firstBytes)
+  const wire=valid?Math.max(received+estimated,firstBytes):null
+  return {wire,encoding,received,estimated,firstBytes,repeats,direct,estimates,records:files.length}
+}
 export async function profileRelease({page,report,url,manifest,args,transfer}){
   const compact=report.profile==='compact', warm=!!args.warm
   const duration=Math.max(3,args.seconds??15)
@@ -33,9 +126,12 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
   }
   report.profileHarness=createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex')
   const scale=args.scale??'auto'
-  report.settings={warm,duration,link,scale,route:args.actions?'custom':workload.name||'play',
+  const frameLimit=args.frameLimit??'auto'
+  if(frameLimit!=='auto'&&(!portable||![30,40,60,90,120].includes(frameLimit)))throw Error('Fixed frameLimit requires a supported cap and portable UI')
+  report.settings={warm,duration,link,scale,frameLimit,route:args.actions?'custom':workload.name||'play',
     project:manifest.project,startNode,schedule,motion:true,portable,protocol:3}
-  await page.addInitScript(({profile,scale})=>{
+  await page.addInitScript(({profile,scale,frameLimit})=>{
+     if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
      localStorage.setItem('game.renderer.profile',profile)
      localStorage.setItem('game.renderer.resolution',String(scale))
      localStorage.setItem('banner-preferences',JSON.stringify({profile,scale,sound:true,volume:0}))
@@ -55,7 +151,8 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
             }
          }
      }).observe({type:'mark',buffered:true})
-  },{profile:report.profile,scale})
+  },{profile:report.profile,scale,frameLimit})
+  let cold
   const load=async()=>{
     const bytes=transfer.bytes
     await page.goto(url,{waitUntil:'domcontentloaded'})
@@ -63,7 +160,9 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
     const message=await page.evaluate(()=>document.body.dataset.phase==='failure'?document.querySelector('#failure-message,#startup')?.textContent||'Player failed':null)
     if(message)throw Error(message)
     const time=await page.evaluate(()=>performance.getEntriesByName('first-playable')[0].startTime)
-    return {time,bytes:transfer.bytes-bytes}
+    const sent=transfer.bytes-bytes
+    cold??=startupTransfer(manifest,transfer.files,sent)
+    return {time,bytes:sent}
   }
   if(warm){
     report.prime=await load()
@@ -132,17 +231,14 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
   const peaks=raw.buffers.filter(s=>s.frame>=frames[0][0]&&s.frame<=frames.at(-1)[0]+31)
   const gpuBytes=peaks.length?Math.max(...peaks.map(s=>s.bytes)):null
   const indirectBytes=peaks.length?Math.max(...peaks.map(s=>s.gi)):null
-  const startupItems=Object.values(manifest.files).filter(v=>v.startup)
-  const brotli=transfer.files.some(f=>f.encoding==='br')
-  const startup=startupItems.reduce((n,v)=>n+(brotli&&v.brotli?v.brotli.bytes:v.transfer),manifest.entry.transfer)
-  const manifestBytes=transfer.files.find(f=>f.name.endsWith('manifest.json'))?.size
-  report.settings.encoding=brotli?'br+gzip':'gzip'
+  report.coldTransfer=cold
+  report.settings.encoding=cold.encoding
   const limits=compact?{p95:35,p99:50,simulation:5,vm:1.25,gpu:24,gi:5,probeBytes:20*1048576,gpuBytes:192*1048576,wasm:128*1048576,firstMs:7000,wire:6000000}:
     {p95:18,p99:25,simulation:3,vm:.75,gpu:12,gi:3,probeBytes:40*1048576,gpuBytes:384*1048576,wasm:192*1048576,firstMs:5000,wire:8000000}
   const metrics={
      p50:interval.p50,p95:interval.p95,p99:interval.p99,frames:interval.n,over50:interval.over50,over100:interval.over100,
      simulation:simulationTick.p95,vm:vmActive.p95,gpu:quantiles.gpu.p95,gi:quantiles.giUpdate.p95,
-     gpuBytes,probeBytes:indirectBytes,wasm:quantiles.wasm.max,wire:manifestBytes?startup+manifestBytes:null,
+     gpuBytes,probeBytes:indirectBytes,wasm:quantiles.wasm.max,wire:cold.wire,
      observedBytes:first.bytes,firstMs:accepted,firstPlayableMs:first.time,inputMs:accepted-beginInput,
      minScale:quantiles.scale.min,maxScale:quantiles.scale.max,ticks:frames.at(-1)[2],
      seconds:(end-accepted)/1000,rate:interval.n*1000/(end-accepted)
@@ -165,13 +261,20 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
      report.cadence=state.metrics.cadence??null
      report.finish={tick:state.tick,phase:state.phase,frame:state.metrics.presented}
   }
+  report.pacing=pacingSummary(frames,gpu)
+  if(frameLimit!=='auto'){
+    const caps=report.pacing.groups?.map(group=>group.targetHz)??[]
+    checks.push({assert:'frameLimit',expected:frameLimit,observed:{mode:report.cadence?.mode??null,caps},
+      pass:report.cadence?.mode===frameLimit&&caps.every(hz=>hz===frameLimit)})
+  }
   if(typeof scale==='number')checks.push({assert:'scale',expected:scale,observed:[metrics.minScale,metrics.maxScale],
       pass:Math.abs(metrics.minScale-scale)<.002&&Math.abs(metrics.maxScale-scale)<.002})
   checks.push({assert:'simulation.progress',observed:metrics.ticks,pass:metrics.ticks>duration*55})
   const verdict=checks.some(c=>c.pass===false)?'fail':checks.some(c=>c.pass==null)?'unavailable':'pass'
   Object.assign(report,{verdict,checks,metrics,adapter,settings:{...report.settings,seed:raw.load.seed??null},
      startup:raw.load,adjustments:raw.adjustments,columns,quantiles,actions,samples:{frames,cpu,gpu},allocations:peaks,transfers:transfer.files,
-     notes:['Frame intervals are measured between animation callbacks submitted to the game worker. They do not establish display scanout.',
+     notes:['Frame intervals use the player clock. inputGap and replyGap track consecutive input samples and worker replies. None establish display scanout.',
+       'Pacing groups use the target selected at submission. Busy and held counts refer to callbacks, not missed scanouts. Submit delay runs from the animation timestamp to input collection. A resumed frame uses its later player time, recorded as resumeDelay after the animation timestamp.',
        'GPU passes may overlap. The gi metric is the probe update only. Run gi.cost to measure the combined budget in matched forward passes.',
        'GPU and CPU samples use their own frame and tick counters. A null metric means no samples were available.',
        'GPU bytes estimate the engine allocations. Browser and driver-private memory are excluded.']})

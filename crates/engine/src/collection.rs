@@ -41,6 +41,14 @@ fn mount(entries: &mut Entries, root: &Path, prefix: &str) -> Result<Value> {
     let verified = pack::verify(root)?;
     for file in pack::release_files(root)? {
         let filename = file["path"].as_str().context("missing delivery path")?;
+        // An explicitly listed fallback copy is ordinary binary data. Never
+        // content-encode it again or expose arbitrary archive sidecars.
+        if file["brotli"]["direct"] == 1 {
+            ensure!(
+                entries.insert(format!("{prefix}{filename}.br"), Encoding::Plain).is_none(),
+                "duplicate delivery path"
+            );
+        }
         let encoding = if file.get("brotli").is_some() {
             Encoding::Brotli
         } else {

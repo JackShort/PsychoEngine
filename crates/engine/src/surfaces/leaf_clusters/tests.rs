@@ -301,9 +301,16 @@ fn standalone_preserves_credits_bindings_and_grants() -> Result<()> {
             "runtime.mjs",
             "player.js",
             "player_bg.wasm",
+            pack::NOTICES,
         ]
         .into_iter()
-        .map(|n| (n.to_owned(), n.as_bytes().to_vec()))
+        .map(|n| {
+            let data = match n {
+                "arcade.html" => include_str!("../../../../../web/arcade.html"),
+                _ => n,
+            };
+            (n.to_owned(), data.as_bytes().to_vec())
+        })
         .collect()
     };
     for id in ["maple", "tree"] {
@@ -326,6 +333,39 @@ fn standalone_preserves_credits_bindings_and_grants() -> Result<()> {
     assert_eq!(variant.id, "maple/leaf-clusters");
     assert_eq!(variant.slot, 25);
     assert!(variant.digest.is_some() && variant.digest != scene.materials[0].digest);
+    let inspect = |id, variants| {
+        assets::inspect(
+            &root, &p, "pinned", "asset.inspect",
+            &json!({"id":id,"variants":variants}),
+        )
+    };
+    let basic = inspect("maple", false)?;
+    assert!(basic.get("variants").is_none() && basic.get("sha256").is_none());
+    assert_eq!(inspect("tree", true)?["variants"], json!([]));
+    let proof = inspect("maple", true)?;
+    assert_eq!(proof["sha256"], pack::sha(&assets::bytes(&root, src)?));
+    let recipe = &proof["variants"][0];
+    assert_eq!(recipe["sourceDigest"], src.digest);
+    assert_eq!(recipe["id"], variant.id);
+    assert_eq!(recipe["sourceSlot"], 24);
+    assert_eq!(recipe["digest"], variant.digest.as_ref().unwrap().as_str());
+    let tiers = recipe["tiers"].as_array().unwrap();
+    assert_eq!(tiers.len(), 3);
+    for tier in tiers {
+        let edge = tier["edge"].as_u64().unwrap() as u32;
+        let file = if edge == 64 {
+            "coarse.mat".to_string()
+        } else {
+            format!("25-{edge}.mat")
+        };
+        let raw = fs::read(app.join("materials").join(file))?;
+        let tiles = material::parse(&raw).map_err(anyhow::Error::msg)?;
+        let tile = tiles.iter().find(|t| t.slot == 25 && t.edge == edge).unwrap();
+        let mut neutral = tile.bytes.to_vec();
+        neutral[4..8].fill(0);
+        assert_eq!(tier["bytes"], neutral.len());
+        assert_eq!(tier["sha256"], pack::sha(&neutral));
+    }
     let base = fs::read(app.join("materials/coarse.mat"))?;
     material::check_initial(&scene.materials, &base).map_err(anyhow::Error::msg)?;
     for edge in [256, 512] {

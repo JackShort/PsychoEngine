@@ -12,7 +12,25 @@ mod reuse;
 pub(crate) use reuse::Previous;
 #[path="pack_wire.rs"]
 mod wire;
-pub use wire::WIRE_FORMAT;
+pub use wire::{WIRE_FORMAT,warm_player};
+pub(crate) const NOTICES:&str="THIRD-PARTY-NOTICES.txt";
+fn check_notices(data:&[u8])->Result<()>{
+    ensure!(std::str::from_utf8(data).is_ok_and(|s|!s.trim().is_empty()),"empty or invalid UTF-8 in {NOTICES}");
+    Ok(())
+}
+pub(crate) fn require_notices(manifest:&Value)->Result<()>{
+    ensure!(manifest["files"][NOTICES]["startup"]==false,
+        "missing deferred {NOTICES}, rebuild with build.create before exporting");
+    Ok(())
+}
+pub(crate) fn check_notice_link(html:&str,folder:&str,present:bool)->Result<()>{
+    // Old sealed builds without a link or sidecar remain verifiable.
+    if present||html.contains(r#"<link rel="license""#){
+        ensure!(present&&html.contains(&format!(r#"<link rel="license" href="{folder}/{NOTICES}">"#)),
+            "missing or inconsistent {NOTICES} link and manifest entry");
+    }
+    Ok(())
+}
 // A release is relocatable. Do not bake the builder's home directory into it.
 fn install_root(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
@@ -78,6 +96,7 @@ fn emit(dir:&Path,name:&str,data:&[u8],startup:bool)->Result<Value>{
        let stream=wire::stream(name,data)?;
        if stream.len()<compressed.len(){
            item["brotli"]=json!({"bytes":stream.len(),"sha256":sha(&stream)});
+           if wire::direct(name,data.len(),compressed.len(),stream.len()){item["brotli"]["direct"]=json!(1);}
            atomic(local(dir,&format!("{name}.br"))?,&stream)?;
        }
    }
@@ -101,6 +120,7 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
       files.insert(name,fs::read(e.path())?);
    }
    for name in ["index.html","journey.html","arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
+   ensure!(files.contains_key(NOTICES),"missing web/{NOTICES}");
    Ok(files)
 }
 pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
@@ -120,6 +140,8 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
    let portable=!p.ui.is_null();
    let planar=p.ui["plane"].is_object();
    let template=String::from_utf8(files.remove(if portable{"platform.html"}else if scripted{"arcade.html"}else if journey{"journey.html"}else{"index.html"}).context("missing HTML template")?)?;
+   check_notices(files.get(NOTICES).with_context(||format!("missing web/{NOTICES}"))?)?;
+   check_notice_link(&template,"{{APP}}",true)?;
    for file in ["journey.html","arcade.html","platform.html","index.html"]{files.remove(file);}
    if scripted&&!portable{
        for file in ["panels.mjs","controls.mjs","marks.mjs","overlay.mjs","sound.mjs","journey.css","journey.mjs"]{files.remove(file);}
@@ -131,7 +153,7 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
        for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
    }
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
    }else{files.remove("platform.mjs");files.remove("resolution.mjs");}
@@ -156,7 +178,9 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
    let scene=cook_for(p,project_dir,&temp)?;
    crate::levels::collect(p,&temp,&mut files)?;
    for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(&temp,name)?)?);}
-   if temp.join("world.sky").is_file(){files.insert("world.sky".into(),fs::read(temp.join("world.sky"))?);}
+   for name in ["world.sky","background.sky"]{
+      if temp.join(name).is_file(){files.insert(name.into(),fs::read(temp.join(name))?);}
+   }
    let index:art::scene::Manifest=super::project::json_file(temp.join("scenery.json"))?;
    for kind in &index.actors{
       let name=format!("actors/{kind}.act");
@@ -202,15 +226,18 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
        ensure!(old["kind"]=="local-webgpu"&&old["project"]==p.game.id,"unrelated output directory");
        if entry.is_file(){ensure!(sha(&fs::read(&entry)?)==old["entry"]["sha256"],"index.html changed outside the build, export to a fresh path")}
    }
-   let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;
+   let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;
    for (name,data) in &files{
       let relative=format!("{folder}/{name}");
-      let startup=!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("actors/")||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/");
+      let startup=name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("actors/")||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/");
       let item=reuse.emit(dest,name,&relative,data,startup)?;
       let bytes=item["transfer"].as_u64().unwrap_or(0);
       if startup{
          initial_bytes+=bytes;
-         if let Some(br)=item["brotli"]["bytes"].as_u64(){savings+=bytes-br;}
+         if let Some(br)=item["brotli"]["bytes"].as_u64(){
+             savings+=bytes-br;
+             if item["brotli"]["direct"]==1{direct_savings+=bytes-br;}
+         }
       }else{deferred_bytes+=bytes}
       catalog.insert(name,item);
    }
@@ -231,7 +258,7 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
    emit(dest,"index.html",initial,true)?;
    verify(dest)?;
    Ok(json!({"build":id,"reuse":reuse.summary(),"initialGzipBytes":initial_bytes,"deferredGzipBytes":deferred_bytes,"files":files.len()+3,
-       "initialTransferBytes":preferred,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"counts":scene["counts"],"scene":scene["world"],"entry":"index.html"}))
+       "initialTransferBytes":preferred,"initialDirectBytes":initial_bytes-direct_savings,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"counts":scene["counts"],"scene":scene["world"],"entry":"index.html"}))
 }
 pub fn verify(dest:&Path)->Result<Value>{
    let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
@@ -253,11 +280,18 @@ pub fn verify(dest:&Path)->Result<Value>{
       ensure!(entries.contains_key(required),"build is missing {required}")
    }
    crate::levels::verify(&local(dest,&folder)?,entries)?;
+   let notice_path=format!("{folder}/{NOTICES}");
    for item in entries.values().chain([&manifest["entry"]]){
        let name=item["path"].as_str().context("manifest path")?;
        let path=local(dest,name)?;
-       let original=fs::read(&path)?;
+       let original=fs::read(&path).with_context(||format!("cannot read build file {name}"))?;
        ensure!(item["sha256"]==sha(&original)&&item["bytes"]==original.len() as u64,"digest mismatch: {name}");
+       if name==notice_path{
+           require_notices(&manifest)?;
+           check_notices(&original)?;
+       }else if name=="index.html"{
+           check_notice_link(std::str::from_utf8(&original)?,&folder,entries.contains_key(NOTICES))?;
+       }
        let gzip=item["gzipSha256"].as_str();
        ensure!(!wire::needs_gzip_digest(&manifest["wire"])||gzip.is_some(),"missing gzip digest: {name}");
        ensure!(item["transfer"]==check_copy(dest,name,&original,gzip)?,"transfer size mismatch: {name}");
@@ -267,6 +301,9 @@ pub fn verify(dest:&Path)->Result<Value>{
            let mut decoded=Vec::new();
            brotli::Decompressor::new(data.as_slice(),16384).take(original.len()as u64+1).read_to_end(&mut decoded)?;
            ensure!(decoded==original,"Brotli source mismatch: {name}");
+           let direct=item["startup"]==true&&wire::direct_for(&manifest["wire"],name,
+               original.len(),item["transfer"].as_u64().unwrap()as usize,data.len());
+           ensure!(if direct{br["direct"]==1}else{br.get("direct").is_none()},"invalid direct transfer: {name}");
        }
    }
    Ok(json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes),"counts":manifest["counts"]}))
@@ -340,6 +377,31 @@ pub fn serve(dir:&Path,port:u16)->Result<()>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notice_links_match_the_sealed_manifest()->Result<()>{
+        for html in [
+            include_str!("../../../web/index.html"),
+            include_str!("../../../web/platform.html"),
+            include_str!("../../../web/arcade.html"),
+            include_str!("../../../web/journey.html"),
+        ]{
+            check_notice_link(html,"{{APP}}",true)?;
+            assert!(check_notice_link(html,"{{APP}}",false).is_err());
+            assert!(check_notice_link(html,"app-stale",true).is_err());
+        }
+        check_notice_link(include_str!("../../../web/network/index.html"),".",true)?;
+        check_notice_link("<title>Legacy build</title>",".",false)?;
+        assert!(check_notice_link("<title>Legacy build</title>",".",true).is_err());
+        let mut manifest=json!({"files":{}});
+        assert!(require_notices(&manifest).is_err());
+        manifest["files"][NOTICES]=json!({"startup":true});
+        assert!(require_notices(&manifest).is_err());
+        manifest["files"][NOTICES]["startup"]=json!(false);
+        require_notices(&manifest)?;
+        assert!(check_notices(b" \n").is_err());
+        assert!(check_notices(&[255]).is_err());
+        Ok(())
+    }
     #[test]
     fn delivery_negotiates_only_supported_encodings(){
         assert_eq!(encoding("gzip, deflate, br, zstd",true),"br");

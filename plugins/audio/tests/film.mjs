@@ -112,7 +112,8 @@ try {
   assert(proof.filmError<1e-5)
   assert.equal(proof.film.maxDriftSamples,0)
   if(input.hold) {
-    assert.deepEqual([proof.film.starts,proof.film.edits,proof.film.stops,proof.film.drops],[1,2,1,0])
+    assert.deepEqual([proof.film.starts,proof.film.edits,proof.film.stops,proof.film.drops],
+      input.counts??[1,2,1,0])
   } else {
     assert.equal(proof.film.starts,3)
     assert.equal(proof.film.edits,17)

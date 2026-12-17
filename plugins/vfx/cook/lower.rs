@@ -1,16 +1,19 @@
 use super::*;
 
 pub fn compile(doc:&Value)->Check<System>{
-    if doc.get("members").is_some(){library::compile(doc)}else if doc.get("resources").is_some()||doc.get("dependencies").is_some(){
+    if doc.get("members").is_some(){library::compile(doc)}else if resolve::needed(doc){
         Ok(resolve::validated(doc)?.1)
     }else{single(doc)}
 }
 pub fn single(doc:&Value)->Check<System>{
+    with_variants(doc,resolve::Variants::new())
+}
+pub fn with_variants(doc:&Value,variants:resolve::Variants)->Check<System>{
     fields(doc,"schema id seed seedPolicy params emitters modules duration loop period quality bounds graphics description parent overrides units")?;
     uint(doc,"schema",1,1,1)?;
     let id=name(string(doc,"id")?)?;
-    let mut s=System{plan:Box::default(),usage:BTreeMap::new(),resources:vec![],members:vec![],definitions:doc["params"].clone(),params:BTreeMap::new(),names:Vec::new(),programs:BTreeMap::new(),
-        modules:vec![],info:vec![],curves:vec![],warnings:vec![],slots:0};
+    let mut s=System{plan:Box::default(),variants,usage:BTreeMap::new(),resources:vec![],members:vec![],definitions:doc["params"].clone(),params:BTreeMap::new(),names:Vec::new(),programs:BTreeMap::new(),grids:BTreeMap::new(),
+        display:BTreeMap::new(),surfaces:BTreeMap::new(),modules:vec![],info:vec![],curves:vec![],warnings:vec![],slots:0};
     s.plan.magic=MAGIC;
     s.plan.key=key(id);
     s.plan.seed=uint(doc,"seed",1,0,u32::MAX)?;
@@ -35,6 +38,21 @@ pub fn single(doc:&Value)->Check<System>{
             let p=parameter(label,d).map_err(|e|format!("params.{label}.{e}"))?;
             if s.plan.params[..i].iter().any(|v|v.key==p.key){return Err(format!("parameter key conflict on {label}"))}
             s.plan.params[i]=p;
+            if named(p.kind){
+                let book=&mut s.plan.choices;
+                let values=arr(d,"values",1,256)?;
+                book.ranges[i]=[book.used,values.len() as u32];
+                let mut keys=BTreeSet::new();
+                for v in values{
+                    let bytes=Sha256::digest(v.as_str().unwrap().as_bytes());
+                    let tag:[u32;3]=std::array::from_fn(|j|u32::from_le_bytes(bytes[4*j..4*j+4].try_into().unwrap()));
+                    if tag[0]==0||!keys.insert(tag[0]){
+                        return Err(format!("params.{label}.values: choice key collision on {v}, rename the option"))
+                    }
+                    book.labels[book.used as usize]=tag;
+                    book.used+=1;
+                }
+            }
             s.params.insert(label.clone(),i as u32);
         }
         s.plan.param_count=map.len() as u32;
@@ -59,12 +77,18 @@ pub fn single(doc:&Value)->Check<System>{
     for (i,r) in emitters.iter().enumerate(){
         let label=s.names[i].clone();
         let mut e=emitter(&mut s,i,r,doc).map_err(|e|format!("emitters.{label}.{e}"))?;
+        if let Some(def)=r.get("presentation"){
+            presentation::compile(&mut s,i,&e,def)
+                .map_err(|e|format!("emitters.{label}.presentation: {e}"))?;
+        }
         e.flags|=seed_flag|quality_flag;
         s.slots+=e.capacity;
         if s.slots>SLOTS as u32 {return Err(format!("emitters.{label}.capacity: aggregate {} exceeds {SLOTS} slots",s.slots))}
         s.plan.emitters[i]=e;
     }
     signals::link(&mut s,doc,emitters)?;
+    response::link(&mut s)?;
+    if s.plan.choices.used!=0{s.plan.magic=CHOICE_MAGIC}
     usage(&mut s,doc)?;
     let mut reach=[0u32;EMITTERS];
     let mut rates=[0f32;EMITTERS];
@@ -89,7 +113,11 @@ pub fn single(doc:&Value)->Check<System>{
         s.info[i]["estimatedRate"]=json!(rates[i]);
         s.info[i]["lifetimeCapacityEstimate"]=json!(estimate);
         indegree[i]=u32::MAX;
-        if estimate>e.capacity as f32{
+        if s.info[i]["spawnPrograms"]["writesLifetime"]==true{
+            s.info[i]["lifetimeCapacityEstimate"]=Value::Null;
+            s.warnings.push(json!({"rule":"capacity.dynamicLife","path":format!("emitters.{}.spawn.modules",s.names[i]),
+                "basis":"A birth module writes life. Use a fixed-seed report to measure peak occupancy."}));
+        }else if estimate>e.capacity as f32{
             s.warnings.push(json!({"rule":"capacity.risk","path":format!("emitters.{}.capacity",s.names[i]),
                 "slots":e.capacity,"estimated":estimate,"basis":"rate × lifetime, one event per edge, excludes bursts, repeated crossings and early death"}))
         }
@@ -103,24 +131,28 @@ pub fn single(doc:&Value)->Check<System>{
     Ok(s)
 }
 fn parameter(label:&str,d:&Value)->Check<Param>{
-    fields(d,"type unit min max default smooth binding values affects")?;
+    fields(d,if d["type"]=="asset"{"type kind unit default values affects binding smooth"}
+        else{"type unit min max default smooth binding values affects"})?;
     if let Some(unit)=d.get("unit"){
         if unit.as_str().is_none_or(|s|s.is_empty()||s.len()>48||s.chars().any(char::is_control)){return Err("expected unit label".into())}
     }
-    let mut p=Param{key:key(label),kind:selector(d,"type","number integer boolean enum vector color","number")?,
+    let kind=if d["type"]=="asset"{SPLINE+selector(d,"kind","spline mask mesh vectorField distanceField","")?}
+        else{selector(d,"type","number integer boolean enum vector color curve gradient","number")?};
+    let mut p=Param{key:key(label),kind,
         binding:selector(d,"binding","manual age speed distance wind windSpeed","manual")?,
         smooth:num(d,"smooth",0.,0.,3600.)?,..Default::default()};
-    if (1..=3).contains(&p.kind)&&(p.smooth>0.||p.binding>0){return Err("discrete parameters need manual, unsmoothed values".into())}
+    if (matches!(p.kind,1|2)||named(p.kind))&&(p.smooth>0.||p.binding>0){return Err("discrete parameters need manual, unsmoothed values".into())}
     if p.binding!=0 && p.kind!=if p.binding==4{4}else{0}{
         return Err("wind requires vector. Age, speed, distance and windSpeed require number".into())
     }
     match p.kind{
         2=>{p.max[0]=1.;p.default[0]=u32::from(flag(d,"default")?) as f32}
-        3=>{
-            let values=arr(d,"values",1,256)?;
+        3|CURVE..=DISTANCE_FIELD=>{
+            if p.kind>=CURVE&&(d.get("min").is_some()||d.get("max").is_some()){return Err("resource choices use values, not numeric bounds".into())}
+            let values=arr(d,"values",1,if p.kind==3{256}else{32})?;
             let mut seen=BTreeSet::new();
-            for v in values{if !seen.insert(v.as_str().ok_or("enum labels must be strings")?){return Err("duplicate enum value".into())}}
-            p.default[0]=values.iter().position(|a|a==&d["default"]).ok_or("unknown enum default")? as f32;
+            for v in values{if !seen.insert(v.as_str().ok_or("choice labels must be strings")?){return Err("duplicate choice label".into())}}
+            p.default[0]=values.iter().position(|a|a==&d["default"]).ok_or("default must name a declared choice")? as f32;
             p.max[0]=values.len() as f32-1.;
         }
         4|5=>{
@@ -150,14 +182,14 @@ fn multiplier(s:&System,v:&Value,k:&str,default:f32)->Check<(f32,u32)>{
     Ok((num(x,"scale",1.,0.,100000.)?,index))
 }
 fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
-    fields(r,"id space init spawn start duration period capacity overflow shape render update events fallback description")?;
+    fields(r,"id space init spawn start duration period capacity overflow shape render update events fallback presentation description")?;
     let mut e=Emitter{key:key(&s.names[i]),first:s.slots,capacity:uint(r,"capacity",0,1,SLOTS as u32)?,
         flags:selector(r,"space","world local","world")? | selector(r,"overflow","drop replaceOldest","drop")?<<1,
         start:seconds(r,"start")?,duration:seconds(r,"duration")?,period:seconds(r,"period")?,..Default::default()};
     if r.get("duration").is_none(){e.duration=seconds(doc,"duration")?}
     if r.get("period").is_none(){e.period=seconds(doc,"period")?}
     let spawn=&r["spawn"];
-    fields(spawn,"rate perMetre bursts eventOnly inherit teleport bridge")?;
+    fields(spawn,"rate perMetre bursts eventOnly inherit teleport bridge modules")?;
     (e.rate,e.rate_param)=multiplier(s,spawn,"rate",0.)?;
     e.per_metre=num(spawn,"perMetre",0.,0.,1024.)?;
     e.teleport=num(spawn,"teleport",10.,0.,1e5)?;
@@ -179,6 +211,19 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
         }
     }
     if let Some(x)=r.get("shape"){shape(&mut e,x,&mut s.plan.points[i]).map_err(|e|format!("shape.{e}"))?}
+    if let Some((name,variants))=s.variants.get(&(s.names[i].clone(),String::new())){
+        let slot=s.lookup(name)?;
+        s.plan.choices.shapes[i]=slot;
+        let count=e.point_count as usize;
+        if count*variants.len()>32{return Err(format!("shape.asset.{name}: all variants must fit 32 points"))}
+        for (ordinal,x) in variants.iter().enumerate().skip(1){
+            let mut next=Emitter::default();
+            let mut points=[[0.;4];32];
+            shape(&mut next,x,&mut points).map_err(|e|format!("shape.asset.{name}[{ordinal}]: {e}"))?;
+            if next.shape!=e.shape||next.point_count!=e.point_count{return Err(format!("shape.asset.{name}[{ordinal}]: expected the same shape and {count} points"))}
+            s.plan.points[i][ordinal*count..(ordinal+1)*count].copy_from_slice(&points[..count]);
+        }
+    }
     let init=&r["init"];
     fields(init,"life velocity spread width tint stretch scalePosition")?;
     if let Some(x)=init.get("scalePosition"){
@@ -216,7 +261,7 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
             inherit:num(event,"inherit",0.,-16.,16.)?,flags:flag(event,"tint")? as u32 | (flag(event,"follow")? as u32)<<1};
         e.event_count+=1;
     }
-    let (main,passes,light)=render(r)?;
+    let (main,passes,light,filter)=render(r)?;
     e.render=main;
     if let Some(spec)=light{
         s.plan.magic=LIGHT_MAGIC;
@@ -226,7 +271,7 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
     let mut fallback=Value::Null;
     if let Some(lod)=r.get("fallback"){
         fields(lod,"through render minimumRatePercent trailPercent")?;
-        let (draw,choices,_)=render(lod).map_err(|x|format!("fallback.{x}"))?;
+        let (draw,choices,_,_)=render(lod).map_err(|x|format!("fallback.{x}"))?;
         if draw&63!=1&&draw&63!=4{return Err("fallback.render: expected a single sprite or ribbon".into())}
         let through=uint(lod,"through",1,0,2)?;
         let floor=uint(lod,"minimumRatePercent",0,0,100)?;
@@ -240,7 +285,24 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
     let writers=behavior::lower(s,i,&mut e,r)?;
     s.info.push(json!({"id":s.names[i],"key":e.key,"first":e.first,"capacity":e.capacity,
         "order":i,"startTick":e.start,"durationTicks":e.duration,"periodTicks":e.period,"renderers":passes,"events":r["events"],
-        "mode":text(r,"space","world")?,"drawScale":init["scalePosition"],"lastWriter":writers,"modules":e.module_count,"flags":main,"fallback":fallback}));
+        "mode":text(r,"space","world")?,"drawScale":init["scalePosition"],"lastWriter":writers,"appearanceSources":appearance::describe(s,&e,r),
+        "modules":e.module_count,"flags":main,"fallback":fallback}));
+    let forces:Vec<Value>=r["update"].as_array().into_iter().flatten().enumerate().filter_map(|(step,item)| {
+        let module=&e.modules[step];
+        let frame=match module.op {
+            op::GRAVITY|op::ATTRACT|op::VORTEX|op::ORBIT=>"world",
+            op::INSTANCE_GRAVITY..=op::INSTANCE_ORBIT=>"instance",
+            _=>return None
+        };
+        Some(json!({"id":item["id"],"type":item["type"],"step":step,
+            "frame":frame,"explicit":item.get("frame").is_some()}))
+    }).collect();
+    if !forces.is_empty(){s.info[i]["forceFrames"]=json!(forces)}
+    birth::describe(s,i,&e,spawn)?;
+    if let Some(spec)=filter{
+        s.info[i]["materialFilter"]=spec.describe(i);
+        s.surfaces.insert(i,spec);
+    }
     if let Some(spec)=light{
         s.info[i]["flags"]=json!((main&!16)|NATIVE_DRAW);
         s.info[i]["nativeLight"]=json!({"channel":"lamps","lumens":spec.lumens,"radius":spec.radius,
@@ -248,10 +310,11 @@ fn emitter(s:&mut System,i:usize,r:&Value,doc:&Value)->Check<Emitter>{
     }
     Ok(e)
 }
-fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>)>{
+fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>,Option<surfaces::Filter>)>{
     let mut flags=0;
     let mut passes=vec![];
     let mut light=None;
+    let mut filter=None;
     for renderer in arr(r,"render",1,6)?{
         let which=selector(renderer,"type","sprite mesh ribbon decal light distortion","sprite")?;
         if which==4 && selector(renderer,"transport","screen native","screen")?==1 {
@@ -264,6 +327,11 @@ fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>)>{
             });
         }else if which==4{
             fields(renderer,"type appearance soft align blend emissive transport")?;
+        }else if which==3{
+            fields(renderer,"type appearance soft align blend emissive materialFilter")?;
+            if let Some(row)=renderer.get("materialFilter"){
+                filter=Some(surfaces::parse(row).map_err(|e|format!("render.decal.materialFilter.{e}"))?);
+            }
         }else{
             fields(renderer,"type appearance soft align blend emissive")?;
         }
@@ -278,7 +346,7 @@ fn render(r:&Value)->Check<(u32,Vec<Value>,Option<NativeLight>)>{
         flags|=appearance<<12;
         passes.push(renderer["type"].clone())
     }
-    Ok((flags,passes,light))
+    Ok((flags,passes,light,filter))
 }
 fn length(a:Vec3,b:Vec3)->f32{(0..3).map(|i|(a[i]-b[i]).powi(2)).sum::<f32>().sqrt()}
 fn shape(e:&mut Emitter,x:&Value,points:&mut [Vec4;32])->Check<()>{
@@ -330,15 +398,33 @@ fn usage(s:&mut System,doc:&Value)->Check<()>{
         let mut live=vec![];
         for (i,e) in s.plan.emitters[..s.names.len()].iter().enumerate(){
             let id=&s.names[i];
+            if doc["emitters"][i]["presentation"]["inputs"].as_object()
+                .is_some_and(|map|map.values().any(|x|x["param"]==*label)){
+                live.push(format!("emitters.{id}.presentation"))
+            }
+            if doc["emitters"][i]["presentation"]["grid"]["inputs"].as_object()
+                .is_some_and(|map|map.values().any(|x|x["param"]==*label)){
+                live.push(format!("emitters.{id}.presentation.grid"))
+            }
             if e.rate_param==slot{spawn.push(format!("emitters.{id}.spawn.rate"))}
+            if s.plan.choices.shapes[i]==slot{spawn.push(format!("emitters.{id}.shape"))}
             for (path,bound) in [("width",e.width_param),("tint",e.tint_param),("scalePosition",(e.flags>>8)&255)]{
                 if bound==slot{live.push(format!("emitters.{id}.init.{path}"))}
             }
             for (j,m) in e.modules[..e.module_count as usize].iter().enumerate(){
-                let module=&doc["emitters"][i]["update"][j];
-                let bound=m.op==op::CUSTOM && doc["modules"][m.mode as usize]["inputs"].as_object()
+                let bound=(m.op==op::CUSTOM||op::initializer(m.op)) && doc["modules"][m.mode as usize]["inputs"].as_object()
                     .is_some_and(|map|map.values().any(|x|x["param"]==*label));
-                if m.param==slot || bound{
+                if op::initializer(m.op){
+                    if bound{
+                        let updates=doc["emitters"][i]["update"].as_array().map_or(0,Vec::len);
+                        let step=&doc["emitters"][i]["spawn"]["modules"][j-updates];
+                        spawn.push(format!("emitters.{id}.spawn.modules.{}",string(step,"id")?));
+                    }
+                    continue
+                }
+                let module=&doc["emitters"][i]["update"][j];
+                let selected=s.variants.get(&(id.clone(),string(module,"id")?.into())).is_some_and(|(k,_)|k==label);
+                if m.param==slot || bound||selected || (m.op==op::FOLLOW&&s.plan.choices.shapes[i]==slot){
                     live.push(format!("emitters.{id}.update.{}",string(module,"id")?))
                 }
             }
@@ -346,6 +432,7 @@ fn usage(s:&mut System,doc:&Value)->Check<()>{
         let scope=match (spawn.is_empty(),live.is_empty()){
             (true,true)=>"unused",(false,true)=>"new",(true,false)=>"live",(false,false)=>"both"
         };
+        if scope=="unused"&&s.plan.params[*index as usize].kind>=CURVE{return Err(format!("params.{label}: bind this resource parameter with asset.param"))}
         if let Some(declared)=doc["params"][label].get("affects"){
             if declared!=scope{return Err(format!("params.{label}.affects: declared {declared}, actual {scope}"))}
         }

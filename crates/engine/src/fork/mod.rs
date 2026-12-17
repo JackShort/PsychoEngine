@@ -18,8 +18,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 mod build;
-mod remap;
 mod qualify;
+mod remap;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -34,6 +34,11 @@ fn now() -> u128 {
 }
 fn path(root: &Path, s: &str) -> Result<PathBuf> {
     project::local(root, s)
+}
+fn check_cache(root: &Path) -> Result<()> {
+    let dir = path(root, "cache")?;
+    ensure!(!dir.try_exists()? || dir.is_dir(), "invalid fork cache");
+    Ok(())
 }
 fn read(root: &Path, s: &str) -> Result<Value> {
     json_file(path(root, s)?)
@@ -107,7 +112,9 @@ impl Workspace {
         source::copy(&dir.join("upstream"), &dir.join("edit"), &code)?;
         source::copy(&project, &dir.join("project"), &inputs)?;
         save_json(dir.join("baseline.json"), &base)?;
-        for field in ["revisions", "cache", "comparisons", "sessions", "logs"] {
+        // Leave the build cache to Cargo, which marks directories it creates
+        // with CACHEDIR.TAG and can safely reclaim them after verification.
+        for field in ["revisions", "comparisons", "sessions", "logs"] {
             fs::create_dir(dir.join(field))?;
         }
         let work = Self { dir, base };
@@ -123,13 +130,13 @@ impl Workspace {
             "edit",
             "project",
             "revisions",
-            "cache",
             "logs",
             "comparisons",
             "sessions",
         ] {
             ensure!(path(&dir, k)?.is_dir(), "missing fork directory {k}");
         }
+        check_cache(&dir)?;
         Ok(Self { dir, base })
     }
     fn verify_base(&self) -> Result<()> {

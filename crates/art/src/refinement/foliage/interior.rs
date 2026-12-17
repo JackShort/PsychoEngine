@@ -1,7 +1,7 @@
 //! Estimate the remaining masked silhouette error from the source package itself.
 //! This selector runs once when cooking dense vegetation. The render path sees
 //! only ordinary triangles copied from the detail page.
-use super::Patch;
+use super::{Branches, Patch, branches::Survey, reuse::{Savings, Shared}};
 use crate::Mesh;
 mod alpha;
 mod projection;
@@ -15,6 +15,7 @@ const SIDE: usize = 288;
 const WIDTH: usize = 64;
 const VIEWS: usize = 384;
 const UPPER: usize = 64;
+const OVERHEAD: usize = VIEWS + UPPER;
 const BANDS: usize = 32;
 const RECORDS: usize = 1_500_000;
 const WORK: usize = 256 * 1024 * 1024;
@@ -56,14 +57,21 @@ struct Ray {
 struct Pass {
     work: usize,
     records: usize,
-    upper: bool,
+    // Optional overhead views share the existing upper pass work limits.
+    first: usize,
+    upper_boxes: usize,
+    near: Option<Vec<u64>>,
+    branches: Option<Survey>,
 }
 impl Default for Pass {
     fn default() -> Self {
         Self {
             work: WORK,
             records: RECORDS,
-            upper: false,
+            first: 0,
+            upper_boxes: WORK,
+            near: None,
+            branches: None,
         }
     }
 }
@@ -94,8 +102,14 @@ fn weights<const COUNT: usize>(
             map[f] = id
         }
     }
+    let overhead = pass.first >= OVERHEAD;
+    let mut solid = vec![false; if overhead { map.len() } else { 0 }];
     for &f in initial {
-        *keep.get_mut(map[f])? = true
+        if overhead && map[f] == usize::MAX {
+            solid[f] = true;
+        } else {
+            *keep.get_mut(map[f])? = true
+        }
     }
 
     let samples = SIDE * SIDE;
@@ -107,7 +121,7 @@ fn weights<const COUNT: usize>(
     let mut points = Vec::new();
     let mut hits = Vec::<(usize, usize)>::new();
     let mut budget = projection::Meter {
-        boxes: WORK,
+        boxes: if overhead { pass.upper_boxes } else { WORK },
         samples: pass.work,
     };
     let mut entries = pass.records;
@@ -120,7 +134,7 @@ fn weights<const COUNT: usize>(
         covered.fill(false);
         links.fill(u32::MAX);
         hits.clear();
-        let v = view(k + if pass.upper { VIEWS } else { 0 }, bounds);
+        let v = view(k + pass.first, bounds);
         project(a.vertices, &v, kind, &mut points);
         a.raster(kind, texture, &points, &mut budget, |_, q, commit| {
             if commit {
@@ -143,6 +157,12 @@ fn weights<const COUNT: usize>(
                 layer[q] = layer[q].saturating_add(1);
                 covered[q] |= keep[id];
                 hits.push((q, id));
+            } else if overhead && solid[face] {
+                covered[q] = true;
+            } else if !lo[q] {
+                if let Some(survey) = &mut pass.branches {
+                    survey.hit(q, face);
+                }
             }
             true
         })?;
@@ -160,15 +180,27 @@ fn weights<const COUNT: usize>(
                 // Attenuate horizontal distance from the stem with a half-power radius of 1/16.
                 let axis = ((2 * x + 1).abs_diff(SIDE) * 255 / SIDE) as f64 / 255.;
                 // Share each cell across the islands that can cover it.
-                let attenuation = if pass.upper {
+                let attenuation = if pass.first > 0 {
                     1.
                 } else {
                     1. + 256. * axis * axis
                 };
-                let weight = d.powi(4) / attenuation / f64::from(layer[q]);
+                let weight = if overhead {
+                    // Deep overhead holes can be masked by several crossed
+                    // cards. Choosing any one whole island can close a ray.
+                    d.powi(5)
+                } else {
+                    d.powi(4) / attenuation / f64::from(layer[q])
+                };
                 bands[band] += weight;
                 links[q] = rays.len() as u32;
                 if !covered[q] {
+                    // Keep a second priority for optional cards, after
+                    // the ordinary stem and high-angle passes are fixed.
+                    // Value a deep hole equally across the entire crown.
+                    if let Some(near) = &mut pass.near {
+                        near.push((d.powi(5) * 128.).min(100_000_000_000.) as u64)
+                    }
                     rays.push(Ray { weight, band })
                 }
             }
@@ -176,6 +208,12 @@ fn weights<const COUNT: usize>(
                 patches[id].cells.push(links[q])
             }
         }
+        if let Some(survey) = &mut pass.branches {
+            survey.close(&depth, &links, &covered);
+        }
+    }
+    if pass.first >= VIEWS {
+        pass.upper_boxes = budget.boxes;
     }
     pass.work = budget.samples;
     pass.records = entries;
@@ -185,7 +223,7 @@ fn weights<const COUNT: usize>(
     let weight = rays
         .into_iter()
         .map(|r| {
-            let gain = if pass.upper {
+            let gain = if pass.first > 0 {
                 1.
             } else {
                 (bands[r.band] / top).max(1. / 64.).sqrt()
@@ -248,6 +286,17 @@ fn choose(patches: &[Patch], weights: Vec<u64>, bytes: usize, faces: usize) -> V
     choose_with_slack(patches, weights, bytes, faces).0
 }
 
+/// Disjoint source triangles. The upper pass uses original rounding
+/// slack. Both optional lists are committed only if shared capacity permits.
+pub(super) struct Supplement {
+    pub(super) more: Vec<usize>,
+    pub(super) higher: Vec<usize>,
+    pub(super) close: Vec<usize>,
+    pub(super) canopy: Vec<usize>,
+    pub(super) shared: Option<Shared>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn supplement(
     low: &Mesh,
     start: usize,
@@ -257,31 +306,110 @@ pub(super) fn supplement(
     patches: &mut [Patch],
     original: &[usize],
     slack: usize,
-) -> Option<(Vec<usize>, Vec<usize>)> {
+    near_bytes: usize,
+    branches: Branches,
+) -> Option<Supplement> {
     let free = high
         .indices
         .len()
         .checked_sub(low.indices.len().checked_sub(start)?)?
         / 3;
     let room = free.checked_sub(original.len())?;
-    let mut pass = Pass::default();
+    let mut pass = Pass {
+        near: (near_bytes != 0).then(Vec::new),
+        branches: Survey::new(branches.half(), low, start, high),
+        ..Pass::default()
+    };
     let demand = weights::<VIEWS>(low, start, high, kind, alpha, patches, original, &mut pass)?;
+    let cells = demand.len();
     let (selected, left) = choose_with_slack(patches, demand, RESERVE, room);
     let mut higher = Vec::new();
+    let mut shared = None;
     let spare = (left + slack).min(1024);
+    let mut near = Vec::new();
+    let waiting = (low.indices.len() - start) / 3 + original.len() + selected.len();
+    let faces = (room - selected.len()).saturating_sub(spare / 12);
+    if let Some(mut direct) = pass.near.take() {
+        // Original patches were excluded by the projection itself. Remove
+        // rays covered by this pass before considering further islands.
+        let placed = selected.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        for patch in patches.iter() {
+            if patch.triangles.iter().any(|i| placed.contains(i)) {
+                for &cell in &patch.cells {
+                    direct[cell as usize] = 0;
+                }
+            }
+        }
+        // Allow the full upper reserve even if the later upper pass
+        // does not consume it. A triangle costs at least three indices.
+        near = choose_with_slack(patches, direct, near_bytes, faces.min(waiting / 6)).0;
+    }
+    let mut canopy = pass.branches.take().map_or_else(Vec::new, |survey| {
+        survey.choose(high, patches, &selected, &near, cells, waiting, faces)
+    });
     // Spend only the rounding remainder on the upper canopy. A high-angle
     // view no longer has a near-vertical trunk, so do not favor the stem.
     if slack > 0 && room > selected.len() && patches.iter().any(|p| p.bytes <= spare) {
         let mut active = original.to_vec();
         active.extend_from_slice(&selected);
-        pass.upper = true;
+        pass.first = VIEWS;
         if let Some(cost) =
             weights::<UPPER>(low, start, high, kind, alpha, patches, &active, &mut pass)
         {
             higher = choose_with_slack(patches, cost, spare, room - selected.len()).0;
+        } else {
+            // No further work on a failed or exhausted upper pass.
+            return Some(Supplement { more: selected, higher, close: near, canopy, shared });
         }
     }
-    Some((selected, higher))
+    if !near.is_empty() && !higher.is_empty() {
+        // Both passes exclusively select whole islands of this same set.
+        let reserved = higher.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        near.retain(|f| !reserved.contains(f));
+    }
+    // First reserve up to half for exact opaque wood. Spend any remaining
+    // bytes on entire opacity-tested islands viewed from above. The previous
+    // passes are frozen and cannot lose a face or a byte to this option.
+    if branches.bytes > 0 {
+        let used = super::cost(&super::extract(high, &canopy));
+        let bytes = branches.bytes.saturating_sub(used);
+        let available = faces.min(waiting / 5).saturating_sub(near.len() + canopy.len());
+        if available != 0 && patches.iter().any(|p| p.bytes <= bytes) {
+            let mut active = original.to_vec();
+            active.extend_from_slice(&selected);
+            active.extend_from_slice(&higher);
+            active.extend_from_slice(&near);
+            active.extend_from_slice(&canopy);
+            pass.first = OVERHEAD;
+            if let Some(cost) =
+                weights::<UPPER>(low, start, high, kind, alpha, patches, &active, &mut pass)
+            {
+                let upper = choose_with_slack(patches, cost, bytes, available).0;
+                let extra = available.saturating_sub(upper.len()).min(16);
+                active.extend_from_slice(&upper);
+                canopy.extend(upper);
+                canopy.sort_unstable();
+                // Only reuse credit won within the same prototype and
+                // packet. Never remove a prior face. A second cap survey
+                // shares the original raster, record and box allowances.
+                if !near.is_empty() && used > 0 && extra != 0
+                    && let Some(savings) =
+                        Savings::find(low, start, super::extract(high, &canopy))
+                    && patches.iter().any(|p| p.bytes <= savings.bytes)
+                {
+                    pass.first += UPPER;
+                    if let Some(cost) = weights::<{ 2 * UPPER }>(
+                        low, start, high, kind, alpha, patches, &active, &mut pass,
+                    ) {
+                        let mut chosen = choose_with_slack(patches, cost, savings.bytes, extra).0;
+                        chosen.sort_unstable();
+                        shared = savings.add(&super::extract(high, &chosen));
+                    }
+                }
+            }
+        }
+    }
+    Some(Supplement { more: selected, higher, close: near, canopy, shared })
 }
 
 pub(super) fn eligible(low: &Mesh, start: usize, high: &Mesh, kind: u8, patches: &[Patch]) -> bool {

@@ -6,6 +6,10 @@ mod characters;
 mod replacement_sources;
 #[path = "lod/tests.rs"]
 mod lod_planning;
+#[path = "refinement_tests.rs"]
+mod refinement_policy;
+#[path = "weight_copy_tests.rs"]
+mod weight_copies;
 
 struct Workspace(PathBuf);
 impl Workspace {

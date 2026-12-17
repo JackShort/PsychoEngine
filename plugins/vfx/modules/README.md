@@ -22,12 +22,18 @@ Declare the effect parameter `rate` as a number, for example with default 0.5 an
 
 ## Language and state
 
+Use `stage:"particleEvent"` on a [response emitter](../README.md#program-a-response-to-a-particle-event) to read the queued event alongside birth inputs. The generated `bound_` function takes the same fifth argument as `particleSpawn`, plus a sixth `array<vec4f,6>` from `birthSample.eventData`. The first three rows contain xyz position, normal and velocity padded with zero. The fourth is tint. The fifth contains kind, sibling index, requested count and parent ID. The last holds low-24 emission tick and group ordinal followed by two zeroes. For replay use the bound form. The two-argument wrapper supplies zeroes for all six rows.
+
+Use `stage:"particleSpawn"` and a call in `spawn.modules` for a [once-per-birth initializer](../README.md#author-and-inspect-a-birth-program). Its VIR1 program can also read a `vec4` named `p.birthRandom`. For these modules the generated standalone `bound_` function takes a fifth argument, the exact four values in the CPU trace for the same seed, local step and ordinal. The two-argument shader wrapper supplies zeroes. The installed simulation evaluates birth programs on the CPU and the renderer consumes their committed rows.
+
 One function takes `(p,inputs,dt)` and returns an object of typed writes. Local constants reference only earlier definitions. Unsupported calls, cycles, unknown attributes, top-level fields and type errors reject the plan. Error locations use one-based source lines and columns. There are no loops, arbitrary JavaScript calls or imported host functions.
 
 * `dt` and age are seconds. Read `p.id` (birth ordinal in the low 24 bits), `p.age`, `p.normalizedAge`, `p.previous` and writable attributes. Built-in writes support position, velocity, size, rotation, life and linear RGBA tint. Return exactly the declared `writes`.
 * Attributes have type `number`, `bool`, `vec2`, `vec3`, `vec4` or `color`. Give each custom attribute an initial value. A vector occupies adjacent scalar slots in a four-lane particle record. Use explicit slots to share layout across modules. Minima and maxima constrain stored values. Read-only declarations use `writable:false`.
 * Expressions support scalar and vector arithmetic, swizzles, comparisons, Boolean operators, conditionals, constructors and bounded intrinsic calls. The math set includes min, max, abs, sign, sqrt, saturate, step, smoothstep, mix, clamp, sin, cos, floor, ceil, fract, normalize, length, distance, dot and cross.
 * `sampleCurve` and `sampleGradient` use 2–16 sorted keys, linear or step interpolation and clamp, repeat or mirror extrapolation. `sampleTexture` reads RGBA and `sampleField` reads vec3 samples from declared tables. Supply normalized coordinates and x-fastest input values. Filters are linear or nearest. Tables have 1–64 samples per axis and at most 128 cells total.
+
+For a visual function on the live particle pass, use [emitter presentation](../README.md#program-a-visual-change-on-the-gpu). This bounded stage accepts a subset of the same language. Its verified register program is consumed directly as GPU data. The following limits and standalone WGSL export apply to simulation modules.
 
 ## Execution and limits
 

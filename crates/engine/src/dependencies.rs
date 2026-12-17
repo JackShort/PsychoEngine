@@ -256,7 +256,11 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
     fn attach_scene(&mut self,dir:&std::path::Path,p:&Project,id:&str,prefix:&str,files:&serde_json::Map<String,Value>)->Result<()>{
         let c=|name:&str|format!("chunk:{id}/{prefix}{name}");
         if let Some(k)=p.game.environment.sky.as_ref().and_then(|v|v.asset.as_ref()){
-            self.edge(&c("world.sky"),&asset(k),"sky radiance")
+            self.edge(&c("world.sky"),&asset(k),"sky radiance");
+            if files.contains_key(&format!("{prefix}background.sky")){
+                self.edge(&c("background.sky"),&asset(k),"sky background");
+                self.edge(&c("background.sky"),&c("world.sky"),"requires matching radiance packet");
+            }
         }
         let scene_meta=files.get(&format!("{prefix}scenery.json")).context("missing scenery")?;
         let bytes=std::fs::read(project::local(&dir,scene_meta.text("path")?)?)?;
@@ -440,7 +444,7 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         _=>anyhow::bail!("unrecognized dependency operation")
     };
     rows.retain(|row|role(a,row));
-    let mut args=a.clone();args.as_object_mut().unwrap().remove("cursor");
+    let args=crate::error::page_query(a,&[]);
     let graph_id=fingerprint(&(&rev,&builds,op,&args));
     let mut result=page(rows,&graph_id,a)?;
     result.as_object_mut().unwrap().extend(details.as_object().unwrap().clone());

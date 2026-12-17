@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, ops::Range};
 use wgpu::{Buffer, BufferUsages as B, Device, Queue};
 use world::{Project, Visual, visual::placement};
+#[path = "visual_planes.rs"]
+mod planes;
 #[path = "visual_demand.rs"]
 mod demand;
 #[path = "visual_samples.rs"]
@@ -25,7 +27,7 @@ use morph::{MorphRows, Shapes};
 #[path = "diagnostics/visual.rs"]
 mod diagnostics;
 #[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) use diagnostics::{MeasuredBatch, PosedJoint};
+pub(crate) use diagnostics::{MeasuredBatch, PosedJoint, VertexPayload};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -473,6 +475,7 @@ struct Planner {
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
+    planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
     requests: BTreeSet<u32>,
 }
@@ -584,6 +587,7 @@ impl Planner {
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
+            planes: planes::Rigid::default(),
             shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
@@ -609,6 +613,7 @@ impl Planner {
         for model in &mut self.models{model.samples.reset();}
         self.morphs.rows.clear();
         self.proxies.clear();
+        self.planes.0.clear();
         if let Some(keys)=&mut self.shadow_keys{keys.clear()}
         self.marks.clear();
         self.requests.clear();
@@ -838,7 +843,9 @@ impl Planner {
                         let split = proxies > 1
                             && volume.rest.transform(matrix).radius() > 0.4
                             && self.proxies.len() + proxies <= proxy_limit;
-                        let mut push = |b: Bounds, fill: f32| {
+                        let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
+                            && offset.is_none() && binding.is_none();
+                        let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
                                 return;
@@ -855,6 +862,9 @@ impl Planner {
                             // Negative values flag fractional coverage before
                             // flattening. max.w retains the original radiance.
                             proxy.albedo[3] = if coverage < 1. { -coverage } else { power };
+                            if rigid && coverage>=1. && let Some(local)=local {
+                                self.planes.consider(self.proxies.len(),local,matrix,&mut proxy);
+                            }
                             self.proxies.push(proxy);
                         };
                         if let Some(skin) = piece.skin.filter(|_| split) {
@@ -864,23 +874,16 @@ impl Planner {
                                     bounds
                                         .displaced(offset)
                                         .transform(matrix * part.pose.joints[start + bone]),
-                                    fill,
+                                    fill, None,
                                 );
                             }
                         } else if split {
                             for &[lo, hi] in &piece.boxes {
-                                push(
-                                    Bounds {
-                                        lo: Vec3::from_array(lo),
-                                        hi: Vec3::from_array(hi),
-                                    }
-                                    .displaced(offset)
-                                    .transform(matrix),
-                                    1.,
-                                );
+                                let local=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
+                                push(local.displaced(offset).transform(matrix),1.,Some(local));
                             }
                         } else {
-                            push(b, volume.coverage)
+                            push(b, volume.coverage,Some(volume.rest))
                         }
                     }
                     if !visible && !shadow {
@@ -1039,6 +1042,7 @@ impl Planner {
                 b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
             });
             kept.sort_unstable_by_key(|v| v.0);
+            self.planes.retain(kept);
             for (dst, &(src, _)) in kept.iter().enumerate() {
                 self.proxies[dst] = self.proxies[src];
             }
@@ -1313,6 +1317,7 @@ impl Visuals {
         self.index_count as u32
     }
     pub fn shadow_keys(&self)->&[crate::shadows::Caster]{self.planner.shadow_keys.as_deref().unwrap_or_default()}
+    pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
     }
@@ -1355,7 +1360,7 @@ impl Visuals {
             "draws":p.opaque.draws.len()+p.transparent.draws.len()+p.jobs.rows.iter().filter(|v|v.instance.is_some()).count(),"shadowDraws":p.shadow.draws.len(),
             "refinement":self.cuts.as_ref().map(Cuts::report),
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
-            "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"omittedProxies":s.omitted_proxies,
+            "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);

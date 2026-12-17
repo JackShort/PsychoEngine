@@ -1,0 +1,71 @@
+// One workgroup per (grid slot, instance). No cross-workgroup reads,
+// feedback or dependence on rendering order within a tick.
+var<workgroup> ready:u32;
+var<workgroup> cells:array<vec4f,64>;
+var<workgroup> failure:atomic<u32>;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
+    let head = group.x*66u;
+    let base = 3200u + (group.x/16u)*208u;
+    let instance = 17u*(group.x%16u);
+    let control = controls[instance];
+    let count = code[base];
+    let result = code[base+6u];
+    let plane = code[base+203u];
+    let iterations = code[base+206u];
+    if (lane == 0u) {
+        if (count>0u && count<=24u && result>0u && result<=count && plane<=2u &&
+            iterations<=4u && control.x==0. && control.y!=0. &&
+            u32(control.w)==code[base+207u]) {
+            ready = 1u;
+        } else {
+            // No program, inactive, different library member or reduced
+            // flash. The marker invalidates any payload from an older tick.
+            fieldTiles[head+1u] = vec4f(0.);
+        }
+    }
+    if (workgroupUniformLoad(&ready) == 0u) { return; }
+    let origin = bitcast<vec3f>(vec3u(code[base+200u],code[base+201u],code[base+202u]));
+    let span = bitcast<vec2f>(vec2u(code[base+204u],code[base+205u]));
+    let x = lane%8u;
+    let y = lane/8u;
+    let d = span*(vec2f(vec2u(x,y))/7.);
+    let delta = select(select(vec3f(d,0.),vec3f(d.x,0.,d.y),plane==1u),vec3f(0.,d),plane==2u);
+    let p = OEParticle(vec4f(origin+delta,control.z),vec4f(0.,0.,0.,1.),
+                       vec4f(0.),vec4f(0.,0.,0.,bitcast<f32>(lane)));
+    var reg:array<vec4f,24>;
+    // oe:repeat 24 j
+    if (j < count) {
+        let offset = base + 8u + 8u*j;
+        let ids = code[offset+2u];
+        let v = runOp(offset, p, vec4f(0.), instance, vec4f(0.),
+                      reg[ids & 31u], reg[(ids >> 8u) & 31u],
+                      reg[(ids >> 16u) & 31u], reg[(ids >> 24u) & 31u]);
+        let value = select(vec4f(0.), v, vec4u(0u,1u,2u,3u) < vec4u(code[offset+3u]));
+        if (!all(abs(value) <= vec4f(1e30))) { atomicStore(&failure,1u); }
+        reg[j] = value;
+    }
+    // oe:end
+    cells[lane] = clamp(reg[result-1u], vec4f(-10000.), vec4f(10000.));
+    workgroupBarrier();
+    // oe:repeat 4 k
+    {
+        var next = cells[lane];
+        if (k < iterations) {
+            let a = cells[y*8u+max(x,1u)-1u] + cells[y*8u+min(x+1u,7u)];
+            let b = cells[x+8u*(max(y,1u)-1u)] + cells[x+8u*min(y+1u,7u)];
+            next = next*.5+(a+b)*.125;
+        }
+        workgroupBarrier();
+        cells[lane] = next;
+        workgroupBarrier();
+    }
+    // oe:end
+    if (lane == 0u) {
+        fieldTiles[head] = vec4f(origin,f32(plane));
+        let steps = select(f32(count*64u),-1.,atomicLoad(&failure)!=0u);
+        fieldTiles[head+1u] = vec4f(span,control.z,steps);
+    }
+    fieldTiles[head+2u+lane] = cells[lane];
+}

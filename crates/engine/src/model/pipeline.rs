@@ -50,6 +50,9 @@ struct RawPiece {
 #[derive(Default)]
 struct Source {
     basis: Option<Mat4>,
+    // Only populated for requested weight copies on unchanged inline meshes.
+    // Cooked streams and imported sections have no authored index guarantee.
+    inline_indices: Option<BTreeMap<usize, usize>>,
     atlas_coarse: Vec<Option<RawPiece>>,
     pieces: Vec<RawPiece>,
     rig: Rig,

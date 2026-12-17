@@ -1,5 +1,6 @@
 // One local player per worker. No socket or authoring transport.
 let Renderer, PlanarRenderer
+let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, quality, scale
@@ -7,13 +8,51 @@ let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
+let CameraController
+let armController=null, armFoundation=null, armActive=false
+
+function discardArm(){
+  armController?.free()
+  armController=null
+  armFoundation=null
+  armActive=false
+}
+function resolveArm(lens,opts,menu){
+  if(!lens?.arm||menu){armActive=false;return}
+  delete opts.arm
+  const requested={...lens,fov:normal(lens.fov,5,155)}
+  if(manifest.renderer==='planar'){
+    armActive=false
+    return {status:'unsupported',requested,reason:'A spring arm requires a spatial camera'}
+  }
+  try{
+    const begin=now()
+    if(armController&&armFoundation!==base)discardArm()
+    const cold=!armController
+    // The verified foundation is already resident. Never request detail
+    // pages, extra modules, a physics tick or a renderer readback here.
+    armController??=new CameraController(g,renderer,
+        base.byteLength<=CameraController.foundationLimit()?base:new Uint8Array())
+    armFoundation=base
+    const report=JSON.parse(armController.solve(g,renderer,JSON.stringify(requested),
+        opts.seconds,opts.cut||!armActive))
+    armActive=true
+    opts.eye=report.resolved.eye
+    opts.fov=report.resolved.fov
+    return {...report,requested,cold,cpuMs:now()-begin}
+  }catch(e){
+    armActive=false
+    return {status:'unavailable',requested,reason:message(e)}
+  }
+}
+
 const loading=new Map()
 function stopDecoder(){
    decoder?.terminate()
    decoder=null
    decoderBytes=0
 }
-function prepare(bytes){
+function prepare(bytes,background=false){
    if(!decoder){
       try{
          decoder=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
@@ -30,16 +69,16 @@ function prepare(bytes){
            event.preventDefault()
          }
          decoder.postMessage({module:program})
-      }catch{stopDecoder();return bytes}
+      }catch(e){stopDecoder();if(background)throw e;return bytes}
    }
    return new Promise((resolve,reject)=>{
       const id=++nextTile
       loading.set(id,{resolve,reject})
-      decoder.postMessage({id,bytes},[bytes.buffer])
+      decoder.postMessage({id,bytes,background},[bytes.buffer])
    })
 }
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
-let recoveryCount = 0, activeLoads = 0, loadGeneration = 0
+let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
 const held = new Set(), failed = new Set(), complete = []
 const now = () => performance.now()
 const text = data => new TextDecoder().decode(data)
@@ -47,26 +86,80 @@ const message = e => String(e?.message || e)
 const progress = (amount, caption) => send('load', {amount, caption})
 const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
 
-async function asset(name, module = false, signal, pending) {
+let explicitTransfer
+async function checked(name, bytes, pin) {
+  if (bytes.byteLength !== pin.bytes) throw Error('Incomplete file • '+name)
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
+  if ([...hash].map(n=>n.toString(16).padStart(2,'0')).join('') !== pin.sha256) throw Error('Content has changed • '+name)
+}
+// Prefer native streaming. Probe only files that already have a Brotli copy.
+// Missing timing information leaves the original loader in charge.
+function transferFor(world) {
+  if (!manifest.files['transfer.mjs'] || !Object.values(manifest.files).some(f=>f.startup && f.brotli?.direct === 1)) return
+  const glue = manifest.files['player.js']
+  const url = new URL('./player.js',import.meta.url)
+  const timing = performance.getEntriesByName?.(url.href)?.at(-1)
+  const encoding = world?.headers.get('Content-Encoding')
+  if (encoding === 'br' || timing?.contentEncoding === 'br') return
+  if (!(world && manifest.files['world.json']?.brotli) &&
+      !(glue?.brotli && timing && [glue.bytes,glue.transfer].includes(timing.encodedBodySize))) return
+  return import('./transfer.mjs').then(m=>m.unpack,()=>null)
+}
+async function packedBytes(name, response, size, nearingEnd) {
+  if (!Number.isSafeInteger(size) || size<=0 || size>64*1024*1024 || !response.body) throw Error('Invalid transfer • '+name)
+  const bytes = new Uint8Array(size)
+  const reader = response.body.getReader()
+  let written = 0
+  try {
+    for (;;) {
+      const {value,done} = await reader.read()
+      if (done) break
+      if (value.byteLength > size-written) {
+        await reader.cancel().catch(()=>{})
+        throw Error('Oversized file • '+name)
+      }
+      bytes.set(value,written)
+      written += value.byteLength
+      if (size-written <= 65536) nearingEnd?.()
+    }
+  } finally { reader.releaseLock() }
+  if (written !== size) throw Error('Incomplete file • '+name)
+  return bytes.buffer
+}
+async function asset(name, module = false, signal, pending, nearingEnd) {
   const file = manifest.files[name]
   if (!file) throw Error('Missing file in this build • '+name)
   const url = new URL(name, import.meta.url)
   if (url.origin !== self.location.origin) throw Error('Invalid content reference')
+  let direct = !!explicitTransfer && file.brotli?.direct === 1
   let error
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const early = !attempt && pending ? await pending : null
       if (early?.error) throw early.error
-      const res = early?.response ?? await fetch(url, {cache:attempt ? 'reload':'default',signal})
-      if (!res.ok) throw Error('Could not load '+name+' ('+res.status+')')
-      const compiled = module && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(res.clone()).catch(()=>null) : null
-      const bytes = await res.arrayBuffer()
-      if (bytes.byteLength !== file.bytes) throw Error('Incomplete file • '+name)
-      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
-      if ([...hash].map(n=>n.toString(16).padStart(2,'0')).join('') !== file.sha256) throw Error('Content has changed • '+name)
+      const res = early?.response ?? await fetch(direct ? url.href+'.br' : url, {cache:attempt ? 'reload':'default',signal})
+      if (!res.ok) {
+        // Some CDNs hide sidecars. Keep ordinary raw / gzip hosting usable.
+        if ([403,404,406].includes(res.status)) direct = false
+        throw Error('Could not load '+name+' ('+res.status+')')
+      }
+      const packed = direct && res.headers.get('Content-Encoding') !== 'br'
+      if (!packed) nearingEnd?.()
+      const compiled = module && !packed && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(res.clone()).catch(()=>null) : null
+      let bytes = packed ? await packedBytes(name,res,file.brotli.bytes,nearingEnd) : await res.arrayBuffer()
+      if (packed) {
+        await checked(name+'.br',bytes,file.brotli)
+        // A validly pinned but unsupported stream can still be read through
+        // the canonical URL. Never bypass the original length or digest.
+        try {
+          const unpack = await explicitTransfer
+          bytes = unpack(new Uint8Array(bytes),file.bytes).buffer
+        } catch(e) { direct = false; throw e }
+      }
+      await checked(name,bytes,file)
       if (module) return (await compiled) || WebAssembly.compile(bytes)
       return new Uint8Array(bytes)
-    } catch(e) { if(signal?.aborted)throw e; error = e }
+    } catch(e) { nearingEnd?.(); if(signal?.aborted)throw e; error = e }
   }
   throw error
 }
@@ -74,6 +167,10 @@ async function asset(name, module = false, signal, pending) {
 function nextGeneration(){
   streamAbort.abort()
   streamAbort=new AbortController()
+  // Discard partial detail alongside completed jobs. Its GPU upload state
+  // belongs to the previous material set and is never inherited.
+  complete.length=0
+  backgroundRequest=false
   return ++loadGeneration
 }
 function selectLevel(game){
@@ -83,9 +180,10 @@ function selectLevel(game){
   source.game={...source.game,scene:header.scene,terrain,environment:header.environment}
 }
 function publishLevel(bundle,game){
+  discardArm()
   if(bundle){
     nextGeneration()
-    held.clear();held.add(0);failed.clear();complete.length=0
+    held.clear();held.add(0);failed.clear()
     selectLevel(game)
     // Keep the interface's named lens list in step with resident scenery.
     send('levelCameras',{cameras:source.scene.entities.filter(e=>e.components.Camera).map(e=>({
@@ -113,16 +211,17 @@ async function connect() {
   const generation = nextGeneration()
   held.clear()
   failed.clear()
-  complete.length = 0
   const restoreUI=interfacePack&&renderer?.interface_snapshot()
+  discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale)
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts)
   if (generation !== loadGeneration) { next.free(); return }
   if(interfacePack){next.interface_load(interfacePack);if(restoreUI)next.interface_restore(restoreUI)}
   if(skyMap)next.sky(skyMap)
   if(coarseMaterials)next.materials(coarseMaterials)
-  queueMaterials()
+  // The coarse packet can already contain full Compact layers.
+  queueMaterials(next.residentMaterials?.())
   renderer = next
   held.add(0)
   mustRefresh = true
@@ -131,6 +230,7 @@ function queueMaterials(resident){
   const edge=quality==='compact'?256:512
   const layers=scenery.materials||[]
   materialRequests=[]
+  backgroundRequest=!!(skyMap?.length && quality!=='compact' && scenery.backgroundWidth)
   for(const layer of layers){
     if(!(resident?.[layer.slot]>=edge))
       materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags})
@@ -171,10 +271,9 @@ async function start(data) {
   height = data.height
   quality = data.quality
   scale = data.scale
-  // The fixed player URL resolves in this build's own directory. Start its
-  // download in parallel with the JS bindings and manifest. Only asset()
-  // accepts the module after checking the manifest pin, length and digest.
-  const pending = fetch(new URL('./player_bg.wasm',import.meta.url))
+  // The required world response also detects gzip-only static hosting.
+  // Verify its bytes against this build just like every other asset.
+  const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
   const [res, bindings, {LevelStream}] = await Promise.all([
     fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs')
@@ -182,15 +281,24 @@ async function start(data) {
   const {initSync,Game}=bindings
   Renderer=bindings.Renderer
   PlanarRenderer=bindings.PlanarRenderer
+  CameraController=bindings.CameraController
   if (!res.ok) throw Error('The game manifest is missing.')
   manifest = await res.json()
   if (manifest.schema !== 1 || manifest.build !== data.build) throw Error('Build mismatch. Reload this tab.')
   progress(.12,'Loading game files')
   const planar=manifest.renderer==='planar'
+  explicitTransfer = transferFor((await pending).response)
+  // Overlap the non-streaming decoder and compilation with the final coarse
+  // material bytes. The entire base set remains required for the first frame.
+  const coarse = !planar && manifest.files['materials/coarse.mat']
+  const overlap = explicitTransfer && manifest.files['player_bg.wasm']?.brotli?.direct === 1 &&
+    coarse?.transfer >= 262144
+  let nearingEnd
+  const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
   const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex] = await Promise.all([
-    asset('player_bg.wasm',true,undefined,pending), asset('world.json'),asset('orders.psbc'),
+    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.psbc'),
     planar?null:asset('scenery.json'),planar?null:asset('scenery/foundation.mesh'),
-    !planar&&manifest.files['materials/coarse.mat']?asset('materials/coarse.mat'):null,
+    !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
     !planar&&manifest.files['actors/human.act']?asset('actors/human.act'):new Uint8Array(),
     !planar&&manifest.files['actors/horse.act']?asset('actors/horse.act'):new Uint8Array(),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
@@ -237,12 +345,30 @@ async function start(data) {
   send('ready',{device:report.device,profile:quality,roster:manifest.counts,
        metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength}})
 }
+function backgroundError(e){
+  send('notice',{text:'Extra sky detail unavailable. Keeping the base sky.',reason:message(e)})
+}
 function stream() {
   if (complete.length) {
-    const {id,bytes} = complete.shift()
-    try { if(id<0)renderer.materials(bytes);else renderer.page(id,bytes) } catch (e) {
-       failed.add(id)
-       send('notice',{text:'Detail unavailable. Keeping distant scenery.',reason:message(e)})
+    const item = complete.shift()
+    const {id,bytes,edge} = item
+    try {
+       if(item.background){
+          item.offset=renderer.backgroundSlice(bytes,item.offset??0)
+          if(item.offset)complete.push(item)
+       }else if(id>=0)renderer.page(id,bytes)
+       else if(edge>512 && renderer.materialSlice && bytes[0]===77 && bytes[1]===76 && bytes[2]===86 && bytes[3]===49){
+          // MLV1 from the decoder. Keep a single transferred packet and
+          // yield to ready mesh pages between bounded whole-row uploads.
+          item.offset=renderer.materialSlice(-1-id,edge,bytes,item.offset??0)
+          if(item.offset)complete.push(item)
+       }else renderer.materials(bytes) // Conventional maps or MAT1 fallback.
+    } catch (e) {
+       if(item.background)backgroundError(e)
+       else{
+         failed.add(id)
+         send('notice',{text:'Detail unavailable. Keeping distant scenery.',reason:message(e)})
+       }
     }
   }
   // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
@@ -253,14 +379,25 @@ function stream() {
     const job=loadGeneration
     activeLoads++
     asset(levelPrefix+'materials/'+slot+'-'+edge+'.mat',false,streamAbort.signal).then(prepare)
-      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,bytes})})
+      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,bytes})})
       .catch(e=>{if(job===loadGeneration)send('notice',{text:extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.',reason:message(e)})})
+      .finally(()=>activeLoads--)
+  }
+  if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
+    const job=loadGeneration
+    backgroundRequest=false
+    activeLoads++
+    asset(levelPrefix+'background.sky',false,streamAbort.signal)
+      .then(data=>job===loadGeneration?prepare(data,true):null)
+      .then(bytes=>{if(job===loadGeneration)complete.push({background:true,bytes})})
+      .catch(e=>{if(job===loadGeneration)backgroundError(e)})
       .finally(()=>activeLoads--)
   }
   if(decoder&&!materialRequests.length&&!activeLoads&&!loading.size)stopDecoder()
   if (activeLoads >= 2) return
   for (const id of renderer.requests()) {
-    if (activeLoads >= 2) break
+    // At most one staged packet and two additional page jobs.
+    if (activeLoads >= 2 || activeLoads+complete.length >= 3) break
     if (held.has(id) || failed.has(id)) continue
     const file = scenery.pages.find(p=>p.id===id)
     if (!file) continue
@@ -276,14 +413,14 @@ function stream() {
      }).finally(()=>activeLoads--)
   }
 }
-function state(all=false) {
+function state(all=false,listener) {
   lastHud = g.tick()
   const hud = JSON.parse(g.hud())
   const positions = g.positions()
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
   eventsIndex = all ? events.length : eventsIndex + events.length
   const receipts = hud.journey||hud.play?(hud.receipt?[hud.receipt]:[]):JSON.parse(g.receipts())
-  send('state',{hud,positions,events,all,receipts:receipts.slice(-16)},[positions.buffer])
+  send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener})},[positions.buffer])
 }
 async function stepLevels(data,steps){
   for(let i=0;i<steps&&!g.ended();i++){
@@ -342,14 +479,16 @@ async function render(data) {
   const opts = {...lens, scale, alpha,
      seconds:data.menu?data.time:g.tick()/60+(rate?carry/60:0),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
+  const cameraArm=resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
+  if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
   const submitted=now()
   // The complete coarse scene is already present. Wait for the opening
   // controls to be usable before fetching or decoding close-up detail.
   if(!data.deferDetail)stream()
   const streamed=now()
-  if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state()
+  if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state(false,cameraArm?.resolved)
   mustRefresh = false
   const matrix = renderer.matrix()
   const breakdown=renderer.cpu()
@@ -365,6 +504,7 @@ async function render(data) {
   }
   const feedback=interfacePack?renderer.interface_feedback():null
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
+      ...(cameraArm&&{cameraArm}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
       complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},[matrix.buffer])
 }
@@ -373,6 +513,7 @@ function checkpoint(id) {
   send('snapshot',{id,tick:g.tick(),record:g.save(),hud:JSON.parse(g.hud()),interface:interfacePack?renderer.interface_snapshot():null})
 }
 function changed() {
+  armActive=false
   carry=0;mustRefresh=true;controlKey=null;cutTick=-1
   state(true)
 }

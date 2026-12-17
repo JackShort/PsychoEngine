@@ -103,7 +103,19 @@ impl Field {
     /// Decode the ABI-2 window in declared elements. Check before looking
     /// up a binding so malformed calls also fail on an absent component.
     pub(super) fn range(&self, packed: u32) -> Result<std::ops::Range<usize>> {
-        let n = self.count.ok_or("get_range requires an array field")?;
+        self.selection(packed, "get_range")
+    }
+
+    pub(super) fn prefix_words(&self, packed: u32) -> Result<usize> {
+        let span = self.selection(packed, "set_prefix")?;
+        if span.start != 0 {
+            return Err("set_prefix requires a zero start".into());
+        }
+        Ok(span.len() * self.kind.width())
+    }
+
+    fn selection(&self, packed: u32, op: &str) -> Result<std::ops::Range<usize>> {
+        let n = self.count.ok_or_else(|| format!("{op} requires an array field"))?;
         let tag = match self.kind {
             Kind::F32 => wire::RANGE_F32,
             Kind::I32 => wire::RANGE_I32,
@@ -116,12 +128,12 @@ impl Field {
             Kind::Entity => wire::RANGE_ENTITY,
         };
         if packed >> 24 != tag {
-            return Err("get_range element type differs from the declared field".into());
+            return Err(format!("{op} element type differs from the declared field"));
         }
         let start = (packed >> 12) & 4095;
         let end = start + (packed & 4095);
         if end > u32::from(n) {
-            return Err(format!("get_range {start}..{end} outside {n} elements"));
+            return Err(format!("{op} {start}..{end} outside {n} elements"));
         }
         Ok(start as usize..end as usize)
     }
@@ -282,6 +294,18 @@ impl Field {
         if x.len() != self.words() {
             return Err(format!("expected {} field words", self.words()));
         }
+        self.decode_prefix(x, entities)
+    }
+
+    /// Full-field decode uses this same path with no tail. A partial array
+    /// must permit all-zero words independently of the authored default.
+    pub(super) fn decode_prefix(&self, x: &[u32], entities: &Symbols) -> Result<Value> {
+        let width = self.kind.width();
+        if x.len() > self.words() || !x.len().is_multiple_of(width)
+            || (x.len() < self.words() && self.count.is_none())
+        {
+            return Err("set_prefix expects whole elements of an array".into());
+        }
         let one = |xs: &[u32]| -> Result<Value> {
             let k = xs[0];
             match self.kind {
@@ -321,12 +345,18 @@ impl Field {
                 }
             }
         };
-        if self.count.is_some() {
-            Ok(Value::Array(
-                x.chunks_exact(self.kind.width())
-                    .map(one)
-                    .collect::<Result<Vec<_>>>()?,
-            ))
+        if let Some(n) = self.count {
+            let n = usize::from(n);
+            let mut values = Vec::with_capacity(n);
+            for item in x.chunks_exact(width) {
+                values.push(one(item)?);
+            }
+            if values.len() < n {
+                let zero = one(&[0; 4][..width])
+                    .map_err(|e| format!("set_prefix cannot zero the tail: {e}"))?;
+                values.resize(n, zero);
+            }
+            Ok(Value::Array(values))
         } else {
             one(x)
         }

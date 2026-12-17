@@ -168,6 +168,24 @@ class CrossBuild(unittest.TestCase):
         self.assertTrue(cross.has_std(self.lab,t))
         self.assertTrue((self.lab / "lib/rustlib" / t / "lib/self-contained/crt2.o").is_file())
 
+    def test_component_cache_publishes_verified_bytes_only(self):
+        content = b"verified component"
+        pin = dict(stem="rust-std-sample", url="https://static.rust-lang.org/example",
+                   sha256=hashlib.sha256(content).hexdigest())
+        with mock.patch.object(cross.urllib.request, "urlopen",
+                               side_effect=[io.BytesIO(b"incomplete"), io.BytesIO(content)]) as fetch, \
+             mock.patch.object(cross.sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                cross.component_archive(pin, self.lab)
+            self.assertEqual(list(self.lab.iterdir()), [])
+            path = cross.component_archive(pin, self.lab)
+            self.assertEqual(path.read_bytes(), content)
+            self.assertEqual(cross.component_archive(pin, self.lab), path)
+            path.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                cross.component_archive(pin, self.lab)
+            self.assertEqual(fetch.call_count, 2)
+
     def test_registry_seed_prefers_locked_content_and_preserves_home(self):
         registry = self.root / "existing"
         index = registry / "index" / cross.REGISTRY / ".cache" / cross.index_name("cc")
@@ -197,6 +215,28 @@ class CrossBuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"bootstrap"):
                 cross.build(self.options(INTEL))
             fetch.assert_not_called()
+
+    def test_target_wrappers_and_private_build_environment(self):
+        triple, arch = cross.TARGETS[WIN]
+        p = dict(target=WIN, triple=triple, tools=dict(zigTarget=arch), jobs=1,
+                 std=dict(component=True, root=str(self.root / "std")))
+        unsafe = dict(RUSTC="other", RUSTFLAGS="--other", CARGO_ENCODED_RUSTFLAGS="--other",
+                      CARGO_TARGET_DIR="other", RUSTC_WRAPPER="wrapper", CARGO_NET_OFFLINE="false")
+        with mock.patch.dict(cross.os.environ, unsafe), \
+             mock.patch.object(cross.shutil, "which", return_value="/test/tools/zig"), \
+             mock.patch.object(cross.release_env, "tool_environment", side_effect=dict):
+            env = cross.environment(p)
+        for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR",
+                    "CC_x86_64_pc_windows_gnu", "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"):
+            self.assertIn(self.lab, Path(env[key]).parents)
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertEqual(env["CARGO_BUILD_JOBS"], "1")
+        self.assertNotIn("RUSTC", env)
+        self.assertNotIn("RUSTC_WRAPPER", env)
+        flags = env["CARGO_ENCODED_RUSTFLAGS"].split(cross.release_env.SEP)
+        self.assertNotIn("--other", flags)
+        self.assertIn("--sysroot=" + str(self.root / "std"), flags)
+        self.assertTrue(any(s.startswith("-Cdlltool=") for s in flags))
 
     def test_zig_adapts_runtime_aliases_without_dropping_linker_protections(self):
         arch = cross.TARGETS[WIN][1]

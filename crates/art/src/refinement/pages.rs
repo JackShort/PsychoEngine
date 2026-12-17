@@ -38,9 +38,9 @@ impl<V: Copy> Packed<V> {
         let [first, count] = self.append(vertices, indices);
         node.geometry = [page, base + first, count];
     }
-    fn preserve(&mut self, vertices:&[V], indices:&[Vec<u32>], group:&mut Group, base:u32, budget:&mut Support)
+    fn preserve(&mut self, vertices:&[V], indices:&[Vec<u32>], group:&mut Group, base:u32, budget:&mut Support, contour:bool)
     where V:Point {
-        if let Some(spans)=budget.forest(vertices,indices,group,&self.map){
+        if let Some(spans)=budget.forest(vertices,indices,group,&self.map,contour){
             group.support=spans.iter().map(|ids|{
                 if ids.is_empty(){return [0,0]}
                 let [at,n]=self.append(vertices,ids);
@@ -84,6 +84,11 @@ pub(crate) struct Budget {
     support: Support,
 }
 impl Budget {
+    /// Optional late additions for alpha cards may borrow only unused
+    /// hierarchy support, after all opaque prototypes have been packed.
+    pub(crate) fn spare(&self) -> usize {
+        self.support.spare()
+    }
     fn reserve(&mut self, g: &Group, count: usize) -> bool {
         self.placed_nodes += g.nodes.len() * count;
         self.indirect += count;
@@ -193,6 +198,7 @@ impl Models {
         let mut staged = Vec::<Packed<ModelVertex>>::new();
         let mut built = vec![];
         let mut budget = self.budget;
+        budget.support.start_asset(settings_value.near_support_kib * 1024);
         let vertices = &source.vertices;
         for (i, piece) in model.pieces.iter().enumerate() {
             let [first, count] = model
@@ -229,7 +235,7 @@ impl Models {
             }
             ranges.push([start, foundation.indices.len() as u32 - start]);
             if piece.material.cutoff==0. {
-                foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support);
+                foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support,settings_value.contour_support);
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();
@@ -341,6 +347,7 @@ pub(crate) fn prototype(
         .into_iter()
         .collect();
     let mut next = *budget;
+    next.support.start_asset(options.near_support_kib * 1024);
     if !next.reserve(&group, placements) {
         return Ok(None);
     }
@@ -357,7 +364,7 @@ pub(crate) fn prototype(
         return Ok(None);
     }
     if !settings["parts"].as_array().is_some_and(|parts|parts.iter().any(|p|p["leaves"].as_bool()==Some(true))) {
-        root.preserve(&high.verts,&indices,&mut group,base,&mut next.support);
+        root.preserve(&high.verts,&indices,&mut group,base,&mut next.support,options.contour_support);
     }
     next.vertices += root.vertices.len() + rest.vertices.len();
     next.indices += root.indices.len() + rest.indices.len();

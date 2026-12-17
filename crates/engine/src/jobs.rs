@@ -6,6 +6,16 @@ use serde_json::{Value,json};
 use std::{fs,path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration},thread,sync::mpsc,collections::BTreeMap};
 
 const LEASE:i64=9;
+
+// Only the CLI knows how to handle __worker. Library embedders and Rust test
+// binaries use an in-process thread. A CLI can exit immediately after submit,
+// so decide at entry, independent of the executable name or installation path.
+static CLI_WORKERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opt in from the executable that implements the private worker entry point.
+pub fn enable_cli_workers() {
+    CLI_WORKERS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 fn frontend(files:&BTreeMap<String,Vec<u8>>)->BTreeMap<&String,String>{
     files.iter().map(|(k,v)|(k,world::digest(v))).collect()
 }
@@ -247,10 +257,11 @@ fn launch(db:&Db,s:&Session,id:&str)->Result<()>{
     if rows==0{return Ok(())}
     store::event(&tx,"job.started",&s.actor,&json!({"job":id}))?;
     tx.commit()?;
-    let binary=std::env::current_exe()?;
-    if binary.file_stem().is_some_and(|name|name=="engine"){
-        let result=Command::new(binary).arg("__worker").arg(&db.root).args([&s.actor,&s.id,id,&lease])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if CLI_WORKERS.load(std::sync::atomic::Ordering::Relaxed){
+        let result=std::env::current_exe().and_then(|binary| {
+            Command::new(binary).arg("__worker").arg(&db.root).args([&s.actor,&s.id,id,&lease])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        });
         match result{
             Ok(mut process)=>{thread::spawn(move||{let _=process.wait();});},
             Err(e)=>fail(db,s,id,&lease,&e.into())?
@@ -305,6 +316,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     };
     let dir=locate(db,&build)?;
     let proof=pack::verify(&dir)?;
+    pack::require_notices(&project::json_file(dir.join("manifest.json"))?)?;
     let input=Path::new(a.text("path")?);
     let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
     let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
@@ -370,9 +382,10 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let build=a.text("build")?;
             let path=locate(db,build)?;
             let verified=pack::verify(&path)?;
+            pack::require_notices(&project::json_file(path.join("manifest.json"))?)?;
             let files=pack::release_files(&path)?;
             Ok(json!({"build":build,"files":files,"verified":verified["verified"],"published":false,"entry":"index.html",
-                "compression":"Negotiate br (.br where listed) and gzip (.gz) with Accept-Encoding. Keep the original MIME type. Set Content-Encoding and Vary. Use plain files otherwise.",
+                "compression":"Negotiate br (.br where listed) and gzip (.gz) with Accept-Encoding. Keep the original MIME type. Set Content-Encoding and Vary. Use plain files otherwise. Where brotli.direct is 1, also serve the exact .br path as application/octet-stream without Content-Encoding.",
                 "rollback":"Keep the prior hashed folder and restore its manifest and index together."}))
         }
         _=>anyhow::bail!("unknown build operation")

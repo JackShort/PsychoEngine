@@ -28,29 +28,64 @@ fn oe_shadow_face(d:vec3f)->u32{
     if a.y>=a.z{return select(3u,2u,d.y>=0.);}
     return select(5u,4u,d.z>=0.);
 }
-// Do not count a proxy surrounding either endpoint. The escape index skips
-// whole subtrees. An exhausted traversal returns an upper bound on visibility.
-fn oe_proxy_visibility(a:vec3f,b:vec3f)->OEVisibility{
+// A leaf with hi.w >= 2 has an exact second test for its transformed
+// local box. Three unit plane normals and half widths fit in one spare
+// row after the traversal range. These rows have no children or material.
+struct OEInterval { near:f32, far:f32, normal:vec3f }
+fn oe_leaf_basis(row:OESceneNode)->mat3x3f{
+    return mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
+}
+fn oe_leaf_extent(row:OESceneNode)->vec3f{
+    return vec3f(row.lo.w,row.hi.w,row.reflectance.w);
+}
+fn oe_rigid_clip(node:OESceneNode,o:vec3f,d:vec3f)->OEInterval{
+    let row=oe_occluder(oe_occluder_count()+u32(node.hi.w)-2u);
+    let basis=oe_leaf_basis(row);
+    let radius=oe_leaf_extent(row);
+    let origin=(o-.5*(node.lo.xyz+node.hi.xyz))*basis;
+    let ray=d*basis;
+    let inv=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
+    let a=(-radius-origin)*inv;let b=(radius-origin)*inv;
+    let c=min(a,b);let e=max(a,b);
+    let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
+    let axis=select(select(2u,1u,c.y>=c.z),0u,c.x>=max(c.y,c.z));
+    return OEInterval(entry,exit,-sign(ray[axis])*basis[axis]);
+}
+
+// The broad test skips whole subtrees, including rigid leaves that
+// miss the segment. Skip a proxy surrounding either endpoint.
+fn oe_proxy_visibility(a:vec3f,delta:vec3f,inv:vec3f)->OEVisibility{
     var transmission=1.;
-    let delta=b-a;
-    let inv=1./select(vec3f(.00001),delta,abs(delta)>vec3f(.00001));
     var i=0u;
     let count=oe_occluder_count();
     for(var step=0u;step<oe_visit_limit;step++){
         if i>=count{break;}
         let node=oe_occluder(i);
-        let t0=(node.lo.xyz-a)*inv;
-        let t1=(node.hi.xyz-a)*inv;
-        let l=min(t0,t1);let u=max(t0,t1);
-        let lo=max(l.x,max(l.y,l.z));let hi=min(u.x,min(u.y,u.z));
-        if lo>.997||hi<max(.005,lo){i=u32(node.lo.w);continue;}
-        if node.hi.w>0.&&lo>.002&&hi<.998{
+        let x=(node.lo.xyz-a)*inv;
+        let y=(node.hi.xyz-a)*inv;
+        let l=min(x,y);let u=max(x,y);
+        let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
+        if (entry>.997)|(exit<max(.005,entry)){i=u32(node.lo.w);continue;}
+        i++;
+        if node.hi.w>=2.{
+            let row=oe_occluder(count+u32(node.hi.w)-2u);
+            let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
+            let ray=delta*basis;
+            let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
+            let q=((.5*(node.lo.xyz+node.hi.xyz)-a)*basis)*inverse;
+            let w=vec3f(row.lo.w,row.hi.w,row.reflectance.w)*abs(inverse);
+            let lo=q-w;let hi=q+w;
+            let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));
+            if (near>.002)&(near<=.997)&(far<.998)&(far>=max(.005,near)){return OEVisibility(0.,true);}
+        }else if (entry>.002)&(exit<.998){
             transmission*=1.-node.hi.w;
             if transmission<=.001{return OEVisibility(0.,true);}
         }
-        i++;
     }
     return OEVisibility(transmission,i>=count);
+}
+fn oe_inverse_ray(d:vec3f)->vec3f{
+    return 1./select(vec3f(1e-12),d,abs(d)>vec3f(1e-12));
 }
 // Modes 0,1,2 are the native proxy, mapped and unshadowed conventions.
 // Missing cubemap faces and points outside a mapped frustum fall back to proxies.
@@ -78,5 +113,7 @@ fn oe_lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->OEVisibility
             }
         }
     }
-    return oe_proxy_visibility(p+n*.025,origin);
+    let start=p+n*.025;
+    let delta=origin-start;
+    return oe_proxy_visibility(start,delta,oe_inverse_ray(delta));
 }

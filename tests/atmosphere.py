@@ -72,7 +72,9 @@ def packet(density=2.5):
     return "".join(f"\\{v:02x}" for v in payload)
 
 
-def install(p,base,density=2.5,**kw):
+def install(p,base,density=2.5,raw=None,**kw):
+    data = packet(density) if raw is None else ''.join(f'\\{v:02x}' for v in raw)
+    count = len(data)//3
     key=2166136261
     for c in b"field":
         key=((key^c)*16777619)&0xffffffff
@@ -82,7 +84,7 @@ def install(p,base,density=2.5,**kw):
     wat=f'''(module
       (import "psy_v2" "publish" (func $publish (param i32 i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 1)
-      (data (i32.const 256) "{packet(density)}")
+      (data (i32.const 256) "{data}")
       (func (export "state_ptr") (result i32) i32.const 128)
       (func (export "step") (param i32) (result i32) (local $n i32)
         i32.const 128 i32.load i32.const 1 i32.add local.set $n
@@ -90,7 +92,7 @@ def install(p,base,density=2.5,**kw):
         local.get $n i32.const 1 i32.eq local.get $n i32.const 5 i32.eq i32.or
         if
           i32.const {key} i32.const 256
-          i32.const 112 i32.const 0 local.get $n i32.const 1 i32.eq select
+          i32.const {count} i32.const 0 local.get $n i32.const 1 i32.eq select
           i32.const 0 i32.const 0 call $publish drop
         end i32.const 0))'''
     kw.setdefault("grants",manifest["capabilities"])

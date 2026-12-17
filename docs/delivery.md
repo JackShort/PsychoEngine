@@ -11,6 +11,16 @@ Choose an unused location beneath the project's `dist/`. In an agent session cal
 
 Use an HTTP server on loopback, or HTTPS when hosting elsewhere. Ordinary file URLs cannot supply the worker and module environment. Put the root at a URL ending in a slash. A plain static host can deliver the uncompressed paths. To use precompressed copies on a host with content negotiation, preserve the original content types, serve `.gz` with `Content-Encoding: gzip` and `.br` with `Content-Encoding: br`, and vary responses by `Accept-Encoding`. Use `application/wasm` for Wasm and `text/javascript` for modules. Allow caching for versioned application paths. Revalidate the top-level index and manifest.
 
+## Background jobs
+
+The CLI and MCP server start workers for `script.submit`, `build.create` and film rendering. The submitting command may exit once it returns a job ID. Use `job.status` to observe progress without starting work. Use `job.wait` to wait for completion or resume an interrupted job in its original session. After a timeout, keep the same ID. Retrying the original request with its key is safe. A lease prevents a late worker from publishing over its replacement.
+
+The [detached job test](../tests/cli_jobs.py) starts a new CLI for each call. It requires completion before the first wait or retry. Library embedders use in-process threads by default and must keep their own host alive.
+
+## Prepared player
+
+A packaged installation supplies a verified compressed copy of the WebAssembly player. `pe cache warm` reports the current transfer policy, module and stream digests, sizes and origin. An installation hit avoids writing another copy to account state. A source build or an installation missing the matching record can prepare it in the controller cache. Both paths validate the decoded bytes against the current module. No project assets go into that record. The [first-export test](../tests/installation-cache.py) compares every file in two independent blank exports with and without the record.
+
 ## Incremental packaging
 
 A queued `build.create` can reuse unchanged encoded payloads from the most recent sealed build of that project. The engine still checks asset permissions, cooks the current project, hashes its current data and verifies the final export. It checks the earlier manifest against its stored seal and requires the same wire format, logical path, source digest, size, media type and startup policy. It compares copied files to the sealed digests before installing them. Missing or corrupt copies fall back to normal encoding. Older exports remain readable and cannot supply unverified compressed content to this path.

@@ -46,6 +46,7 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe version                            Report SDK and API versions
   pe versions                           List installed versions
   pe skill                              Locate the bundled agent skill
+  pe cache warm                         Verify or prepare the shared WebAssembly transfer
   pe browser [status|install|verify]     Inspect or prepare browser automation
   pe install VERSION                    Install and select a signed release
   pe update                             Select the latest stable release
@@ -117,15 +118,31 @@ fn typed(op:&str,key:&str,text:&str)->Result<Value>{
     }
     Ok(json!(text))
 }
-fn execute(raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<Value>>{
-    installation::launch(&raw)?;
+fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<Value>>{
+    #[cfg(unix)]
+    if raw.as_slice()==["__pe_activation_guard"]{
+        installation::activation_guard()?;
+        return Ok(None)
+    }
+    if let Some(value)=installation::launch(&mut raw)?{
+        *op="rollback".into();
+        *pretty=raw.iter().any(|s|s=="--pretty");
+        return Ok(Some(value))
+    }
     if raw.first().is_some_and(|x|x=="api"){
         *op="api".to_owned();
         ensure!(raw[1..].iter().all(|s|matches!(s.as_str(),"--pretty"|"--json")),"use pe api [--pretty]");
         *pretty=raw.iter().any(|s|s=="--pretty");
         return Ok(Some(json!({"schema":&*registry::DIGEST,"engine":env!("CARGO_PKG_VERSION"),
             "commands":registry::COMMANDS.iter().map(registry::Command::describe).collect::<Vec<_>>(),
-            "declarations":registry::types(),"topics":registry::guide("start")?["sections"]})))
+            "declarations":registry::types(),"topics":registry::guide("start")?["sections"],"playerCache":pack::WIRE_FORMAT})))
+    }
+    if raw.first().is_some_and(|x|x=="cache"){
+        *op="cache".to_owned();
+        let args=raw[1..].iter().map(String::as_str).filter(|s|!matches!(*s,"--pretty"|"--json")).collect::<Vec<_>>();
+        ensure!(args==["warm"],"use pe cache warm");
+        *pretty=raw.iter().any(|s|s=="--pretty");
+        return Ok(Some(pack::warm_player()?))
     }
     if raw.first().is_some_and(|x|x=="browser"){
         *op="browser".to_owned();
@@ -246,6 +263,7 @@ fn execute(raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<Value
     }
 }
 fn main(){
+    jobs::enable_cli_workers();
     let mut op=String::new();let mut pretty=false;
     let result=execute(env::args().skip(1).collect(),&mut op,&mut pretty);
     let failed=result.is_err();

@@ -7,7 +7,7 @@ import guestbuild
 import records
 import declarations
 
-VERSION = "0.6.10"
+VERSION = "0.6.11"
 PERMISSIONS = {
     "animation.read","body.actuate","body.read","channel.write","components.read","components.write",
     "method.read","method.write","terrain.sample","time.tick","transform.read","weather.sample",
@@ -196,7 +196,7 @@ def build(p, *, write_files=True, headless=False):
             isolated.call("plugin.install",base=isolated.base,requestKey="stock-types",**module)
             (ROOT/"lib/extensions.d.ts").write_bytes(sdk_types(isolated))
     grants = {v for v in PERMISSIONS if not headless or not v.startswith("gpu.")}
-    return guestbuild.package(p, ROOT, name="cloth",title="Cloth",version=VERSION,
+    return guestbuild.package(p, ROOT, license_id="MIT",  name="cloth",title="Cloth",version=VERSION,
         description="Live directional fabric, tearable seams, fitted garments and pressure-driven sails.",
         features=["cloth.xpbd","cloth.tear","cloth.garment","cloth.sail"],
         simulation=simulation(),grants=grants,limits=LIMITS,gpu=None if headless else gpu(),

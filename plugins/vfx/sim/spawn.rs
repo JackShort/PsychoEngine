@@ -29,16 +29,16 @@ pub(super) fn salt(plan: &Plan, ei: usize, seed: u32) -> u32 {
     hash(seed ^ if plan.members[ei] == 0 {plan.emitters[ei].key} else {plan.emitter_salts[ei]})
 }
 #[inline(always)]
-pub(super) fn shape(plan: &Plan, ei: usize, e: &Emitter, seed: u32) -> Vec3 {
+pub(super) fn shape(plan: &Plan, ei: usize, e: &Emitter, seed: u32, instance:&Instance) -> Vec3 {
     match e.shape {
         0 => e.a,
         1 => mix(e.a, e.b, random(seed, 0)),
         2 => core::array::from_fn(|j| e.a[j] + (e.b[j] - e.a[j]) * random(seed, j as u32)),
-        _ => complex(plan, ei, e, seed),
+        _ => complex(plan, ei, e, seed,instance),
     }
 }
 #[inline(never)]
-fn complex(plan: &Plan, ei: usize, e: &Emitter, seed: u32) -> Vec3 {
+fn complex(plan: &Plan, ei: usize, e: &Emitter, seed: u32, instance:&Instance) -> Vec3 {
     let u = random(seed, 0);
     let v = random(seed, 1);
     let w = random(seed, 2);
@@ -70,7 +70,7 @@ fn complex(plan: &Plan, ei: usize, e: &Emitter, seed: u32) -> Vec3 {
             )
         }
         _ => {
-            let pts = &plan.points[ei][..e.point_count as usize];
+            let pts = instance.shape_points(plan,ei,e);
             let last = pts.len() - 1;
             if e.shape == 6 {
                 return path(pts, u * pts[last][3]);
@@ -128,7 +128,7 @@ impl State {
             })
         }
     }
-    pub(super) fn deliver(&mut self, p: &Plan, event: Pending) {
+    pub(super) fn deliver(&mut self, p: &Plan, event: Pending, credits:&mut u32) {
         let ei = event.target as usize;
         let stat = &mut self.emitters[ei];
         inc(&mut stat.delivered, event.count);
@@ -141,12 +141,13 @@ impl State {
             1.,
             0.,
             Some(&event),
+            credits,
         );
     }
     // An explicit priority affects birth admission only. Within each tier retain
     // prior event order, then authored emitter order and ascending instance slot.
     // Partition the bounded queue once. Do not rescan every event for every tier.
-    pub(super) fn admit_by_priority(&mut self, p: &Plan, old:usize, prior:usize){
+    pub(super) fn admit_by_priority(&mut self, p: &Plan, old:usize, prior:usize, credits:&mut u32){
         let mut order=[0usize;INSTANCES];
         let mut len=0usize;
         for (ix,v) in self.instances.iter().enumerate(){
@@ -176,30 +177,30 @@ impl State {
             while end<len&&self.instances[order[end]].quality.priority()==rank{end+=1}
             let mut j=first[rank as usize];
             while j<prior{
-                self.deliver(p,self.pending[old][j]);
+                self.deliver(p,self.pending[old][j],credits);
                 j=next[j];
             }
             for (ei,e) in emitters(p).iter().enumerate(){
                 for &ix in &order[start..end]{
                     let v=&self.instances[ix];
                     if v.phase==PLAYING && v.attachment_status==0 && p.members[ei]==v.effect{
-                        self.schedule(p,ei,e,ix)
+                        self.schedule(p,ei,e,ix,credits)
                     }
                 }
             }
             start=end;
         }
     }
-    pub(super) fn emit(&mut self, p: &Plan, ei: usize, e: &Emitter) {
+    pub(super) fn emit(&mut self, p: &Plan, ei: usize, e: &Emitter, credits:&mut u32) {
         for ix in 0..INSTANCES {
             let v = &self.instances[ix];
             if v.phase == PLAYING && v.paused == 0 && v.attachment_status == 0 && p.members[ei] == v.effect {
-                self.schedule(p, ei, e, ix)
+                self.schedule(p, ei, e, ix, credits)
             }
         }
     }
     #[inline(never)]
-    fn schedule(&mut self, p: &Plan, ei: usize, e: &Emitter, ix: usize) {
+    fn schedule(&mut self, p: &Plan, ei: usize, e: &Emitter, ix: usize, credits:&mut u32) {
         let v = &mut self.instances[ix];
         {
             let distance = length(v.movement());
@@ -252,19 +253,19 @@ impl State {
             if manual > 0 {
                 let handle = v.handle;
                 let before = self.emitters[ei].admitted;
-                self.births(p, ei, ix, manual, 1., 0., None);
+                self.births(p, ei, ix, manual, 1., 0., None, credits);
                 self.resolve_bursts(handle, e, manual, self.emitters[ei].admitted - before);
             }
             if burst > 0 {
-                self.births(p, ei, ix, burst, 1., 0., None)
+                self.births(p, ei, ix, burst, 1., 0., None, credits)
             }
             let time_births = self.thin(e, ei, ix, time_births, &mut span);
             if time_births > 0 {
-                self.births(p, ei, ix, time_births, span.0, span.1, None)
+                self.births(p, ei, ix, time_births, span.0, span.1, None, credits)
             }
             let distance_births = self.thin(e, ei, ix, distance_births, &mut along);
             if distance_births > 0 {
-                self.births(p, ei, ix, distance_births, along.0, along.1, None)
+                self.births(p, ei, ix, distance_births, along.0, along.1, None, credits)
             }
         }
     }
@@ -278,6 +279,7 @@ impl State {
         start: f32,
         step: f32,
         event: Option<&Pending>,
+        credits:&mut u32,
     ) {
         let e = &plan.emitters[ei];
         let s = &mut self.emitters[ei];
@@ -307,7 +309,10 @@ impl State {
         schedule.ordinal = first.wrapping_add(n);
         inc(&mut s.requested, n);
         let eligible = n.min(room);
-        let accepted = eligible.min(self.budget);
+        let charge = spawn_charge(plan,e);
+        let limit = if charge==0 { self.budget } else { self.budget.min(*credits/charge) };
+        let accepted = eligible.min(limit);
+        *credits-=accepted*charge;
         inc(&mut s.dropped, n - eligible);
         inc(&mut s.birth_limited, eligible - accepted);
         self.budget -= accepted;
@@ -345,7 +350,8 @@ impl State {
             parent_emitter: event.map_or(0, |a| a.parent_emitter),
             ..Particle::default()
         };
-        if !output::appearance(plan, e, v, &mut template, update::Stages::new(e)) {
+        let stages = update::Stages::new(e);
+        if stages.birth==0 && !output::appearance(plan, e, v, &mut template, stages) {
             inc(&mut self.emitters[ei].invalid_particles, accepted);
             self.instances[ix].schedule[ei].trail_break = 1;
             return;
@@ -392,6 +398,18 @@ impl State {
                 self.instances[ix].schedule[ei].trail_break = 1;
                 continue;
             }
+            if stages.birth!=0 {
+                if !initialize(plan, e, v, &mut particle, stages, seed, event.map(|p|(p,k)), |_,_,_,_| {}) {
+                    inc(&mut self.emitters[ei].custom_errors, 1);
+                    self.instances[ix].schedule[ei].trail_break = 1;
+                    continue;
+                }
+                if !output::appearance(plan, e, v, &mut particle, stages) {
+                    inc(&mut self.emitters[ei].invalid_particles, 1);
+                    self.instances[ix].schedule[ei].trail_break = 1;
+                    continue;
+                }
+            }
             self.instances[ix].schedule[ei].trail_break = 0;
             let stats = &mut self.emitters[ei];
             let head = &mut self.heads[ei];
@@ -417,7 +435,7 @@ impl State {
             if let Some(parent) = event {
                 inc(&mut stats.child_births, 1);
                 stats.last_child_tick = self.tick;
-                stats.last_child = position;
+                stats.last_child = particle.body.position;
                 stats.last_parent = parent.parent;
             }
             if e.event_count > 0 {
@@ -441,7 +459,7 @@ fn birth_sample(
     teleport: bool,
 ) -> (Vec3, Vec3) {
     let e = &plan.emitters[ei];
-    let local = shape(plan, ei, e, seed);
+    let local = shape(plan, ei, e, seed,v);
     let mut velocity = velocity(e, seed);
     let position = if let Some(parent) = event {
         velocity = add(velocity, scale(parent.velocity, parent.inherit));
@@ -457,4 +475,116 @@ fn birth_sample(
         if teleport { now } else { mix(old, now, t) }
     };
     (position, velocity)
+}
+
+impl Pending {
+    fn inputs(&self,index:u32)->ir::EventInputs {
+        let vector=|[x,y,z]: Vec3|[x,y,z,0.];
+        let low=|n:u32|(n&0x00ff_ffff) as f32;
+        [vector(self.point),vector(self.normal),vector(self.velocity),self.tint,
+         [self.event.min(plan::MODULE_EVENT) as f32,index as f32,self.count as f32,low(self.parent)],
+         [low(self.tick),low(self.ordinal),0.,0.]]
+    }
+}
+
+/// Recover edge-specific inheritance from the cooked plan. The inspector
+/// only accepts a matching queue snapshot, never caller-supplied flags.
+pub struct Delivery {
+    parent: Pending,
+    index: u32,
+}
+impl Delivery {
+    pub fn new(plan:&Plan,source:usize,edge:usize,index:u32,raw:&EventView)->Option<Self> {
+        let e=emitters(plan).get(source)?;
+        let r=e.events[..e.event_count as usize].get(edge)?;
+        let name=if r.on>=plan::MODULE_EVENT {plan.signals[source][edge].key} else {0};
+        if index>=r.count || raw.source!=e.key || raw.count!=r.count || raw.name!=name
+            || raw.kind!=r.on.min(plan::MODULE_EVENT) || raw.target!=emitters(plan).get(r.target as usize)?.key {
+            return None;
+        }
+        Some(Self{index,parent:Pending{
+            handle: raw.handle, target:r.target, count:r.count, tick:raw.emitted,
+            parent:raw.parent, parent_emitter: source as u32, event:r.on, ordinal:raw.ordinal,
+            point:raw.position, normal:raw.normal, velocity:raw.velocity, tint:raw.tint,
+            attrs:raw.attributes, inherit:r.inherit, flags:r.flags,
+        }})
+    }
+    pub fn inputs(&self)->ir::EventInputs {self.parent.inputs(self.index)}
+}
+
+/// A local step key selects its own stream. Neither admission pressure,
+/// update steps nor a different module can advance another row's samples.
+#[inline(never)]
+fn initialize(
+    plan: &Plan,
+    e: &Emitter,
+    v: &Instance,
+    particle: &mut Particle,
+    stages: update::Stages,
+    seed: u32,
+    delivery: Option<(&Pending,u32)>,
+    mut record: impl FnMut(u32, Vec4, &ir::Particle, &ir::Particle),
+) -> bool {
+    let body = &mut particle.body;
+    for step in stages.births(e) {
+        let values = core::array::from_fn(|i| random(hash(seed ^ step.param), 32 + i as u32));
+        let prior = *body;
+        let inputs=if step.op==plan::op::RESPONSE {
+            let Some((parent,index))=delivery else{return false};
+            Some(parent.inputs(index))
+        } else {None};
+        if !ir::evaluate_input(
+            &plan.programs[step.mode as usize],
+            body, DT, particle.ordinal, &v.params[..plan.param_count as usize], values,
+            inputs.as_ref(),
+        ) {
+            return false;
+        }
+        record(step.param, values, &prior, body);
+    }
+    // There was no motion from the sampled point to the authored one.
+    body.previous = body.position;
+    particle.origin = body.position;
+    true
+}
+
+/// One isolated birth with a stationary, unrotated origin. Callers supply
+/// the evaluated parameters. No scheduling, pool or environment is advanced.
+pub fn preview_birth(
+    plan: &Plan,
+    ei: usize,
+    seed: u32,
+    ordinal: u32,
+    position: Vec3,
+    params: [Vec4; 16],
+    delivery: Option<&Delivery>,
+    record: impl FnMut(u32, Vec4, &ir::Particle, &ir::Particle),
+) -> Option<Particle> {
+    let e = emitters(plan).get(ei)?;
+    let anchor = Anchor {position, ..Anchor::WORLD};
+    let instance = Instance {
+        seed: control::instance_seed(plan, ei, seed),
+        params, current: anchor, previous: anchor, ..Instance::default()
+    };
+    let seed = hash(salt(plan, ei, instance.seed) ^ ordinal);
+    let parent=delivery.map(|d|&d.parent);
+    if parent.is_some_and(|row|row.target!=ei as u32){return None}
+    let (position, velocity) = birth_sample(plan, ei, &instance, seed, parent, 1., false);
+    let tint = match parent {
+        Some(row) if row.flags & 1 != 0 => product(e.tint, row.tint),
+        _ => e.tint,
+    };
+    let mut row = Particle {
+        body: ir::Particle {
+            position, previous: position, velocity, life: e.life, size: e.width,
+            tint, attrs: signals::inherited(plan,e.attributes,parent), ..ir::Particle::default()
+        },
+        ordinal, origin: position, ..Particle::default()
+    };
+    let stages = update::Stages::new(e);
+    if !initialize(plan,e,&instance,&mut row,stages,seed,delivery.map(|d|(&d.parent,d.index)),record)
+        || !output::appearance(plan,e,&instance,&mut row,stages) {
+        return None;
+    }
+    Some(row)
 }

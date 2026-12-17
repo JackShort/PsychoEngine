@@ -23,7 +23,7 @@ if (!apply) return preview
 return await call("fab.import", {...args, requestKey:ctx.task+"/commit"})
 ```
 
-Call the same operations with JSON from the CLI or through MCP `call`. Select `kind` explicitly. Use `model` for glTF, GLB and FBX with PBR textures, clips and skins. `surface` requires a slot and supports named channel maps. `sky` handles equirectangular skies. `audio` selects and prepares a sound. For UI, use `font` for TTF or OTF, or `image` for PNG or SVG. When there are multiple suitable members, specify `settings.file`.
+Call the same operations with JSON from the CLI or through MCP `call`. Select `kind` explicitly. Use `model` for glTF, GLB and FBX with PBR textures, clips and skins. `surface` accepts named channel maps or a [material embedded in a GLB](material-detail.md#reuse-an-embedded-material). Specify `slot` for a fixed binding. A new surface without a slot uses the first available slot for visual models only. Reimport by the same name without a slot to preserve the previous binding and flags. `sky` handles equirectangular skies. For a source at least 4096 by 2048, add `settings.backgroundWidth` of `4096` to keep [finer image detail](atmosphere.md#photographed-backgrounds) in Standard and offline frames. `audio` selects and prepares a sound. For UI, use `font` for TTF or OTF, or `image` for PNG or SVG. When there are multiple suitable members, specify `settings.file`.
 
 The font importer prepares coverage masks and layout metadata, discarding the supplied outline data. Choose `pixelsPerEm` in the range 32–192, default 96. The prepared face must fit in 8 MiB. A registered `fonts.system` in the UI configuration replaces the built-in face. Keep fallbacks for uncovered scripts. The game export contains an integrated UI package. Review the terms for the chosen asset before use.
 
@@ -53,10 +53,21 @@ Run the synthetic regressions and the read-only export audit from the engine dir
 
 ```sh
 python3 -B tests/catalog_chains.py
-python3 -B tests/export_assets.py --collection ../outputs/play193 \
-  --provenance ../outputs/fab-provenance193.json --projects examples
+python3 -B tests/material_variants.py
+python3 -B tests/export_assets.py --collection ../outputs/play213 \
+  --provenance ../outputs/fab-provenance213.json --projects target/projects213
 ```
 
-The [five-game result](evidence/export-assets193.json) records the static checks and a separate strict check of each original authoring receipt. It covers 128 active assets, 79 distinct listings and 80 source archives. Across six scenes, 420 startup and streamed material packets matched the prepared sources after accounting for slot assignment. Texture comparison follows content through cross-model deduplication. The audit also checks mesh and actor ranges, clip references, prepared font masks, sound payloads and the two unchanged source levels of filtered skies.
+The [five-game result](evidence/export-assets213.json) records the static checks and a separate strict check of each original authoring receipt. It covers 128 active assets, 79 distinct listings and 80 source archives. Across six scenes, 443 startup and streamed material packets matched the prepared sources after accounting for slot assignment. Texture comparison follows content through cross-model deduplication. The audit also checks mesh and actor ranges, clip references, prepared font masks, sound payloads and the two unchanged source levels of filtered skies.
+
+### Generated material identity
+
+Core 214 adds a read-only check for texture layers that the cooker derives from a prepared surface. In an open project, call `asset.inspect` with `{"id":"your-surface","variants":true}`. Psychoscript, CLI and MCP return the same array. The host verifies the source blob and recomputes eligible variants from its bytes. Unsupported, ineligible and non-surface assets return no candidates. Inspecting a candidate never enables it or changes the project.
+
+A version-1 `leafClusters` entry records its source ID, source digest and source slot, generated ID, normalized BLAKE3 digest, material flags and an array of `tiers`. Each tier reports the edge length, byte length and SHA-256 of its packed texel payload. The destination slot is normalized before hashing because different levels can assign different slot numbers. Verify the source digest *and* each used tier, then check the exported geometry stamps and material bindings. A candidate alone only proves the layer can be generated. This check leaves existing source attribution and grants intact.
+
+The [export audit](evidence/export-assets213.json) uses this inspector to check an earlier five-game collection. One generated layer matched all three tiers. The tests also reject stale source identities, changed texels and broken bindings.
+
+### Scalar source colors
 
 Seven imported model pieces used source-authored scalar base colors without a named surface override. Another solid-color piece had a project surface on every instance. The audit records these separately. A valid scalar material requires no texture. The counts describe declared assets and in-level bindings. They do not measure what a particular camera sees, shader quality or the visual authenticity of generated geometry.

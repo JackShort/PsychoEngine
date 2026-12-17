@@ -392,11 +392,17 @@ pub(super) async fn capture(
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
     let image = |name, format| Image::new(d, name, width, height, format);
+    // Match vertex displacement in the main pass without adding its
+    // optional G-buffer outputs to the diagnostic fragment targets.
+    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail);
+    if r.program.signals.deformation {
+        forward = world::extension_gpu::deformation::link(forward);
+    }
     let module = shader(
         d,
         "observation",
         &[
-            super::super::graphics::forward(r.program.graph.spec.as_ref(),r.program.detail).as_str(),
+            forward.as_str(),
             include_str!("../shaders/diagnostics.wgsl"),
         ]
         .join("\n"),

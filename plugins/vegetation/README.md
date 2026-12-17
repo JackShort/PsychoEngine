@@ -1,4 +1,6 @@
-# Vegetation 0.6.1
+# Vegetation 0.6.2
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.6.1.
 
 Vegetation builds plants and communities through public Psychoscript plus an optional simulation-v2 guest. The guest runs in WebGPU games and headless simulations. Generated terrain, models, shadows, foliage materials, wind animation, static collision and instance groups use ordinary engine facilities. A baked game has no ecology guest.
 

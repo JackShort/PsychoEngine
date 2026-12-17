@@ -117,3 +117,82 @@ fn vm_costs_are_measurements_only() {
     assert!(sample["costs"]["heapBeforeBytes"].is_null());
     assert_eq!(r.recording(), live.recording());
 }
+#[test]
+fn root_can_read_one_pose_and_still_return_outputs_for_all() {
+    for view in [
+        json!({"ids":["a","future"],"fields":["translation"]}),
+        json!({"ids":["future","a"],"fields":["translation","mass"],"components":["counter"]}),
+    ] {
+        let mut r = run(&projected(
+            r#"return {step(f){
+         if(Object.keys(f.actors).join()!=="a"||!f.valid("a")||f.valid("b")||f.valid("future"))throw Error("ids")
+         if(f.query({tag:"blue"}).rows.length!==1||f.ref("a").id!=="a")throw Error("query")
+         const x=f.actors.a.translation[0]+1
+         return {actors:{a:{translation:[x,0,0]},b:{translation:[-x,0,0]}}}
+        }}"#,
+            view,
+            None,
+        ));
+        r.advance(4).unwrap();
+        let game = r.state.play.as_ref().unwrap();
+        assert_eq!(game.poses["a"].translation[0], 4.);
+        assert_eq!(game.poses["b"].translation[0], -4.);
+    }
+}
+
+#[test]
+fn filtered_root_respects_behaviors_and_inactive_slots() {
+    let mut r = run(&projected(
+        r#"return {step(f){
+            if(f.valid("a")||!f.valid("b")||f.valid("c")!==(f.tick>1))throw Error("pool")
+            if(f.read("b","counter").n!==f.tick-1)throw Error("component")
+            if(f.query({tag:"blue",columns:["Transform"]}).rows.length!==1)throw Error("scope")
+            if(f.tick===1)f.spawn("copy")
+            return {}
+        }}"#,
+        json!({"ids":["c","b"],"components":["counter","Transform"]}),
+        Some(
+            r#"return {onTick(c){
+            if(!c.valid("a")||!c.valid("b"))throw Error("behavior")
+            c.write(c.me,"counter",{n:c.tick})
+        }}"#,
+        ),
+    ));
+    r.advance(4).unwrap();
+    let sdk = r.state.play.as_ref().unwrap().sdk.as_ref().unwrap();
+    for key in ["a", "b", "c"] {
+        assert_eq!(sdk.members[key].components["counter"]["n"], 4);
+    }
+}
+
+#[test]
+fn actor_ids_validate_and_omission_preserves_old_project_shape() {
+    let old = json!({"fields":["translation"],"components":[]});
+    let view = serde_json::from_value::<sdk::ActorView>(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(view).unwrap(), old);
+    for ids in [
+        json!(null),
+        json!("a"),
+        json!(["bad id"]),
+        json!(["a", "a"]),
+        json!([1]),
+        json!((0..513).map(|i| format!("e{i}")).collect::<Vec<_>>()),
+    ] {
+        assert!(serde_json::from_value::<sdk::ActorView>(json!({"ids":ids})).is_err());
+    }
+    let sorted = serde_json::from_value::<sdk::ActorView>(json!({"ids":["c","a"]})).unwrap();
+    assert_eq!(
+        serde_json::to_value(sorted).unwrap()["ids"],
+        json!(["a", "c"])
+    );
+    let mut r = run(&projected(
+        r#"return {step(f){
+        if(Object.keys(f.actors).length!==0)throw Error("nonempty")
+        return {actors:{b:{translation:[9,0,0]}}}
+    }}"#,
+        json!({"ids":[]}),
+        None,
+    ));
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().poses["b"].translation[0], 9.);
+}

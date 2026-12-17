@@ -1,4 +1,6 @@
-# Vehicles 0.5.0
+# Vehicles 0.5.1
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.5.0.
 
 Compose ground, air, water, hover and space vehicles from editable project data. One portable simulation-v2 guest runs in headless games and WebGPU exports. OuterEngine owns the bodies and the one 60 Hz integration. Controller histories, actuator states, ownership and event cursors live in typed components.
 

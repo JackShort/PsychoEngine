@@ -264,6 +264,40 @@ mod tests {
         assert!(!estimate(&solid, &[]).is_empty());
         assert!(estimate(&solid, &[0, 1]).is_empty());
         assert!(groups[0].cells.is_empty());
+
+        // Overhead visibility includes already retained opaque branches.
+        // A coincident leaf may not claim the same hole. The extra pass
+        // must also honor the remaining upper raster budget.
+        use super::super::{OVERHEAD, Pass};
+        let mut mixed = high.clone();
+        card(&mut mixed, 0., 0.);
+        for v in &mut mixed.verts[4..] {
+            v.finish[2] = 37;
+        }
+        let mut overhead = |retained: &[usize], boxes| {
+            let mut pass = Pass {
+                first: OVERHEAD,
+                upper_boxes: boxes,
+                ..Default::default()
+            };
+            weights::<4>(&low, 6, &mixed, 38, &solid, &mut groups, retained, &mut pass)
+        };
+        assert!(!overhead(&[], 1_000_000).unwrap().is_empty());
+        assert!(overhead(&[2, 3], 1_000_000).unwrap().is_empty());
+        assert!(overhead(&[2, 3], 0).is_none());
+
+        let mut pass = Pass { first: OVERHEAD, upper_boxes: 1_000_000, ..Pass::default() };
+        let mut sample = |p: &mut Pass| {
+            weights::<4>(&low, 6, &mixed, 38, &solid, &mut groups, &[2, 3], p)
+        };
+        assert!(sample(&mut pass).unwrap().is_empty());
+        assert!(pass.upper_boxes < 1_000_000);
+        pass.first += super::super::UPPER;
+        let remaining = pass.upper_boxes;
+        assert!(sample(&mut pass).unwrap().is_empty());
+        assert!(pass.upper_boxes < remaining);
+        pass.upper_boxes = 0;
+        assert!(sample(&mut pass).is_none());
     }
 
     #[test]

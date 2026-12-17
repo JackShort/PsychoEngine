@@ -36,6 +36,12 @@ fn all() -> u32 {
 fn smooth() -> f32 {
     45.
 }
+fn max_ratio() -> f64 {
+    1.5
+}
+fn shift_ms() -> f32 {
+    24.
+}
 fn blend() -> f32 {
     220.
 }
@@ -134,6 +140,16 @@ struct Emitter {
     reference: f32,
     #[serde(default = "one")]
     gain: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doppler: Option<Doppler>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Doppler {
+    #[serde(default = "max_ratio")]
+    max_ratio: f64,
+    #[serde(default = "shift_ms")]
+    smooth_ms: f32,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -402,6 +418,60 @@ impl Builder {
     }
 }
 
+impl Doppler {
+    /// A single shared ratio drives the reader or all frequency controls
+    /// inside a patch. Confirm the *entire* reachable range before linking.
+    fn link(
+        &self,
+        b: &mut Builder,
+        voice: &str,
+        source: &Source,
+        raw: &mut Value,
+    ) -> Result<Value> {
+        require(
+            (1.01..=2.).contains(&self.max_ratio),
+            "doppler.maxRatio outside 1.01..2",
+        )?;
+        in_range(self.smooth_ms, 0., 1000., "doppler.smoothMs")?;
+        // Keep the bounds on the same micro-ratio grid as the controller.
+        let low = (1e6 / self.max_ratio).ceil() / 1e6;
+        let high = (1e6 * self.max_ratio).floor() / 1e6;
+        let id = format!("{voice}_rate");
+        let rate = b.parameter(&id, low as f32, high as f32, 1., self.smooth_ms)?;
+        let scaled = |label: &str, value: f32, min: f32, max: f32| -> Result<Value> {
+            if value * (low as f32) < min || value * (high as f32) > max {
+                return Err(format!(
+                    "{voice}: doppler takes {label} outside {min}..{max} Hz. Reduce maxRatio or adjust the source"
+                ));
+            }
+            Ok(json!({"parameter":id,"scale":value}))
+        };
+        match source {
+            Source::Sample { .. } => raw["rate"] = rate,
+            Source::Oscillator { hz } => raw["hz"] = scaled("hz", *hz, 0., 21600.)?,
+            Source::Patch { node, controls } => {
+                let lib: Value = serde_json::from_str(include_str!("../../dsp.json")).unwrap();
+                let keys: &[&str] = match node.as_str() {
+                    "glass" => &["hz", "overtone", "depth"],
+                    "reed" => &["hz", "vibrato", "depth", "cutoff"],
+                    "air" => &["center"],
+                    _ => return Err("unknown doppler patch".into()),
+                };
+                for &key in keys {
+                    let c = &lib["nodes"][node]["controls"][key];
+                    let number = |field: &str| c[field].as_f64().unwrap() as f32;
+                    let value = controls
+                        .get(key)
+                        .copied()
+                        .unwrap_or_else(|| number("default"));
+                    raw["controls"][key] = scaled(key, value, number("min"), number("max"))?;
+                }
+            }
+        }
+        Ok(json!({"min":low,"max":high}))
+    }
+}
+
 impl Music {
     fn compile(&self, ns: &str, b: &mut Builder, files: &Files) -> Result<Value> {
         count(&self.stems, 1, 6, "stems")?;
@@ -574,6 +644,10 @@ impl Acoustics {
                 require(entity_id(body), "invalid emitter body")?
             }
             require(rooms.contains_key(&e.room), "unknown emitter room")?;
+            require(
+                !e.pulse || e.doppler.is_none(),
+                "doppler needs a sustained source, pulse duration is fixed",
+            )?;
             let voice = format!("{ns}_s_{key}");
             let mut raw = b.source(&voice, &e.source, None, files)?;
             let pulse = if e.pulse {
@@ -595,6 +669,11 @@ impl Acoustics {
                 require(e.tail_ms.is_none(), "tailMs applies to a pulse only")?;
                 None
             };
+            let mut row = json!({"id":key,"voice":voice,"body":e.body,"room":e.room,"at":e.at,
+                "enabled":e.enabled,"pulse":pulse,"range":e.range,"radius":e.radius,"gain":e.gain,"reference":e.reference});
+            if let Some(doppler) = &e.doppler {
+                row["doppler"] = doppler.link(b, &voice, &e.source, &mut raw)?;
+            }
             let hz = b.parameter(
                 &format!("{voice}_tone"),
                 80.,
@@ -618,8 +697,7 @@ impl Acoustics {
             ]});
             b.cost += 23;
             b.graphs.insert(voice.clone(), graph);
-            emitters.push(json!({"id":key,"voice":voice,"body":e.body,"room":e.room,"at":e.at,
-                 "enabled":e.enabled,"pulse":pulse,"range":e.range,"radius":e.radius,"gain":e.gain,"reference":e.reference}))
+            emitters.push(row)
         }
         Ok(
             json!({"rooms":rooms,"portals":portals,"routes":routes,"emitters":emitters,

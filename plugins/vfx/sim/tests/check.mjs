@@ -17,9 +17,9 @@ function key(s){
 }
 const f=v=>new Uint32Array(Float32Array.of(v).buffer)[0]
 const host=(config,previous=null)=>{
-  let checkpoint,packet,extra,veils,lamps
+  let checkpoint,packet,extra,veils,lamps,display,sight
   const step=(tick,method=null,inputs={},expected=0)=>{
-    if(!method)lamps=undefined
+    if(!method){lamps=undefined;display=undefined;sight=undefined}
     let bytes,words
     const results={}
     const fields=manifest.simulation.methods[method]
@@ -63,6 +63,8 @@ const host=(config,previous=null)=>{
         else if(channel==="extras")extra=data
         else if(channel==="veils")veils=data
         else if(channel==="lamps"){assert.equal(lamps,undefined);lamps=data}
+        else if(channel==="display"){assert.equal(display,undefined);display=data}
+        else if(channel==="sight"){assert.equal(sight,undefined);sight=data}
         else throw Error(channel)
         return n
       }
@@ -81,19 +83,25 @@ const host=(config,previous=null)=>{
     const code=instance.step(method?key(method):2)
     assert.equal(code,expected)
     if(code!==0)return
-    if(!method)assert(lamps,"missing per-tick lamps publication")
+    if(!method)assert(lamps&&(!config.length||(display&&sight)),"missing lamp, display or sight publication")
     if(fields?.mode!=="query")checkpoint=Buffer.from(bytes.slice(ptr,ptr+sz))
     return results
   }
   return {step,get packet(){return packet},get extra(){return extra},get veils(){return veils},get checkpoint(){return checkpoint},
     get lamps(){return lamps},
+    get display(){return display},
+    get sight(){return sight},
     restore(v){checkpoint=Buffer.from(v)}}
 }
 const unbound=host(Buffer.alloc(0))
 unbound.step(1)
 assert.equal(unbound.lamps.length,0)
+assert.equal(unbound.display,undefined)
 if(process.argv[3]) (await import("./native-lights.mjs")).verify(process.argv[3],host,key)
 if(process.argv[3]) (await import("./transition.mjs")).verify(process.argv[3],host,key)
+if(process.argv[3]) (await import("./visibility.mjs")).verify(process.argv[3],host)
+if(process.argv[3]) (await import("./birth.mjs")).verify(process.argv[3],host,key)
+if(process.argv[3]) (await import("./response.mjs")).verify(process.argv[3],host,key)
 // Wrong size or plan magic must fail before publication or a state commit.
 const invalid=read("falls-384.plan")
 invalid[0]^=1

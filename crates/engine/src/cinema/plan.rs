@@ -23,6 +23,8 @@ pub(super) struct Settings {
     // Preserve the serialization and identity of plans using take-based jitter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_seed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_history: Option<history::Policy>,
     pub stems: Vec<String>,
     // Pin the exclusive end of the mix context for new extracts while
     // retaining the original behavior of older plans without this field.
@@ -189,6 +191,7 @@ impl Settings {
         let result = Self {
             motion_pairs: None,
             sampling_seed: sampling::parse(a)?,
+            plugin_history: None,
             mix_through,
             preset: preset.into(),
             width,
@@ -267,8 +270,10 @@ impl Settings {
                     .sum::<u64>()
             })
             .sum::<u64>();
-        json!({"uncompressedBytes":pixels*(count*per_pixel+3*masks)+audio,"gpuTargetBytes":pixels*62+self.shadows as u64*self.shadows as u64*8,
-            "readbackStripeBytes":self.tile_size*self.width*16,"maxGpuDraws":rendered+if masks==0{0}else{count*130},"masks":masks,"frames":count,"audioBytes":audio})
+        let mut estimate=json!({"uncompressedBytes":pixels*(count*per_pixel+3*masks)+audio,"gpuTargetBytes":pixels*62+self.shadows as u64*self.shadows as u64*8,
+            "readbackStripeBytes":self.tile_size*self.width*16,"maxGpuDraws":rendered+if masks==0{0}else{count*130},"masks":masks,"frames":count,"audioBytes":audio});
+        if let Some(h)=&self.plugin_history {estimate["pluginHistory"]=h.estimate();}
+        estimate
     }
 }
 
@@ -451,6 +456,9 @@ pub(super) fn summary(id: &str, plan: &Plan) -> Value {
         "settingsBelowMaster":{"resolution":s.width<3840||s.height<2160,"temporal":s.temporal<8,"spatial":s.spatial<4,
           "shadows":s.shadows<4096,"rays":s.rays<96,"warmup":s.warmup<8}});
     result["samplingSeed"] = json!(s.sampling_seed);
+    if let Some(h)=&s.plugin_history {
+        result["pluginHistory"]=json!(h);
+    }
     result["sampling"] = sampling::source(s.sampling_seed);
     if s.review.has("depthOfField") {
         result["apertureSampling"] = depth_of_field::sampling(s, true);
@@ -495,6 +503,11 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
     let sequence = timeline::parse(&source, a)?;
     sequence.validate(&p)?;
     let mut settings = Settings::new(a, &sequence, preview)?;
+    if let Some(mode)=a.get("pluginHistory"){
+        ensure!(mode=="ticks","pluginHistory accepts ticks or omission");
+        ensure!(fs::read_to_string(player.join("player.js"))?.contains("filmHistoryVersion("),
+            "tick history needs filmHistoryVersion 1. Rebuild the game or set ENGINE_CINEMA_CLIENT");
+    }
     if settings.passes.iter().any(|p|p=="motion")
         && fs::read_to_string(player.join("player.js"))?.contains("filmMotionVersion(") {
         settings.motion_pairs = Some(1);
@@ -530,6 +543,9 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
         height: settings.height,
     };
     director.check()?;
+    if a.get("pluginHistory").is_some() {
+        settings.plugin_history=Some(history::schedule(&director,&build,settings.shadows)?.0);
+    }
     // Reject any overshoot between keys, including a cubic curve whose
     // integer keys pass validation but whose shutter samples are invalid.
     for &index in &settings.frames {

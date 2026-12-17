@@ -58,6 +58,17 @@ impl Graph {
             let report = check_program(&src, pass).map_err(|e| format!("{}: {e}", pass.id))?;
             reports.push(report)
         }
+        if let (Some(spec), Some(other)) = (&self.product_variant, self.absent_graph()?) {
+            for pass in other.passes.iter().filter(|p| spec.absent.contains_key(&p.id)) {
+                let src = other.wgsl(pass)?;
+                budget += src.len();
+                if budget > 4 * 1024 * 1024 {
+                    return Err("total expanded graph including productVariant exceeds 4 MiB".into());
+                }
+                check_program(&src, pass)
+                    .map_err(|e| format!("productVariant absent {}: {e}", pass.id))?;
+            }
+        }
         Ok(reports)
     }
 }

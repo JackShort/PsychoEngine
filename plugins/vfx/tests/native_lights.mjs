@@ -72,7 +72,7 @@ await fixture(async (page,errors)=>{
   for(const sample of proof.frames){
     assert.equal(sample.unsupported,0)
     const bytes=Object.fromEntries(sample.channels.map(c=>[c.id,c.used]))
-    assert.deepEqual(bytes,{particles:sample.live*64,extras:sample.live*16,veils:0})
+    assert.deepEqual(bytes,{particles:sample.live*64,extras:sample.live*16,veils:0,sight:0,display:0})
     assert(sample.channels.every(c=>c.publishedTick===sample.tick))
     assert.deepEqual(sample.screen,[0,0,0])
     assert.deepEqual(sample.pluginLights.sources,[{plugin:"vfx",channel:"lamps",capacity:16,publishedTick:sample.tick}])

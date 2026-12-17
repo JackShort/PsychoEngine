@@ -1,4 +1,6 @@
-# Atmosphere 0.5.3
+# Atmosphere 0.5.4
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.5.3.
 
 Atmosphere adds programmable local weather to PsychoEngine. The same portable guest runs headlessly and in the WebGPU player. Psychoscript and project data own storm tracks, surface accumulation, sound choices and game rules. Core keeps the physical sky, basic clouds, volumetric integration, lighting, rain, snow and wind when the package is absent.
 

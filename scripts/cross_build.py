@@ -301,7 +301,8 @@ def environment(p):
     bindir = LAB / "tools" / triple
     bindir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
-    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+    for key in ("RUSTC", "CARGO_BUILD_RUSTC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                 "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
         env.pop(key, None)
     env.update(CARGO_HOME=str(LAB / "cargo-home"),
@@ -343,6 +344,49 @@ def environment(p):
     return release_env.for_cargo(env, extra=flags)
 
 
+def record_link(path, arch, args, artifact, evidence):
+    """Repeat Zig's final release link with a private map before rustc removes its inputs."""
+    require(evidence.is_absolute(), "Use an absolute, private link evidence path")
+    evidence.mkdir(parents=True, exist_ok=False, mode=0o700)
+    link = subprocess.run([path, "cc", "-target", arch, *args, "-v"], stderr=subprocess.PIPE)
+    (evidence / "driver.log").write_bytes(link.stderr)
+    if link.returncode:
+        sys.stderr.buffer.write(link.stderr)
+        raise SystemExit(link.returncode)
+    windows = arch.endswith("-windows-gnu")
+    driver = "lld-link" if windows else "ld.lld"
+    lines = [s for s in link.stderr.decode().splitlines() if s.startswith(driver + " ")]
+    require(len(lines) == 1, "Could not identify a unique Zig release link")
+    argv = shlex.split(lines[0])
+    replica = evidence / ("repeat.exe" if windows else "repeat")
+    link_map = evidence / "link.map"
+    if windows:
+        require(argv.count("-OUT:" + artifact) == 1 and "-DEBUG" not in argv,
+                "Expected a stripped Windows release link")
+        if "-BREPRO" not in argv and not any(a.lower().startswith("-timestamp:") for a in argv):
+            # Only the repeat link uses the original PE/COFF timestamp.
+            with Path(artifact).open("rb") as exe:
+                exe.seek(60)
+                exe.seek(struct.unpack("<I", exe.read(4))[0])
+                require(exe.read(4) == b"PE\0\0", "Expected a PE/COFF header")
+                exe.read(4)
+                argv.append("-timestamp:" + str(struct.unpack("<I", exe.read(4))[0]))
+        argv[argv.index("-OUT:" + artifact)] = "-OUT:" + str(replica)
+        argv = ["-IMPLIB:" + str(evidence / "repeat.lib") if a.startswith("-IMPLIB:") else a for a in argv]
+        argv.extend(["-lldmap:" + str(link_map), "-verbose"])
+    else:
+        require(argv.count("-o") == 1 and argv[argv.index("-o") + 1] == artifact, "Unexpected Zig link output")
+        argv[argv.index("-o") + 1] = str(replica)
+        argv.extend(["-Map=" + str(link_map), "--why-extract=" + str(evidence / "link.used")])
+    with (evidence / "link.trace").open("xb") as stream:
+        subprocess.run([path, *argv], stdout=stream, stderr=stream, check=True)
+    original = sha(Path(artifact))
+    require(sha(replica) == original and link_map.stat().st_size, "Link evidence does not reproduce the binary")
+    report = {"target": arch, "binarySha256": original, "repeatSha256": sha(replica),
+              "files": {f.name: sha(f) for f in sorted(evidence.iterdir()) if f.is_file() and f != replica}}
+    (evidence / "match.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
 def run_zig(path, arch, tool, *args):
     require(arch in ("x86_64-linux-musl", "x86_64-windows-gnu"), "Unexpected Zig target")
     require(tool in ("cc", "c++", "link"), "Unknown compiler tool")
@@ -360,6 +404,12 @@ def run_zig(path, arch, tool, *args):
             # The Zig MinGW driver selects its own CRT and thread runtime.
             aliases.update({"-lmsvcrt": "-lc", "-l:libpthread.a": "-lpthread"})
         args = [aliases.get(a, a) for a in args]
+        evidence = os.environ.get("PSYCHOENGINE_LINK_EVIDENCE_DIR")
+        if evidence and "-o" in args:
+            output = args[args.index("-o") + 1]
+            if re.fullmatch(r"engine(?:-[a-f0-9]+)?(?:\.exe)?", Path(output).name):
+                record_link(path, arch, args, output, Path(evidence) / arch)
+                raise SystemExit(0)
         tool = "cc"
     os.execv(path, [path, tool, "-target", arch, *args])
 

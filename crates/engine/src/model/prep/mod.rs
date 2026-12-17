@@ -10,6 +10,7 @@ use std::path::Path as DiskPath;
 use world::{Asset, Project, Visual};
 
 pub mod guide;
+pub mod refinement;
 pub mod mesh;
 pub mod character;
 mod drape;
@@ -197,6 +198,13 @@ impl Source {
             let g = art::visual::primitive(v)
                 .map_err(anyhow::Error::msg)?
                 .stream;
+            if let Some(indexed) = &mut self.inline_indices
+                && v.kind == "mesh" && !v.indices.is_empty()
+                && v.indices == g.indices
+                && v.positions.iter().copied().eq(g.vertices.iter().map(|row| row.pos))
+            {
+                indexed.insert(self.pieces.len(), v.positions.len());
+            }
             let rgb = art::linear(art::to_rgb(&v.color));
             let material = Finish {
                 color: rgb.extend(alpha).to_array(),
@@ -508,6 +516,12 @@ fn process(
     let mut preparation =
         json!({"sourceTriangles":source.triangles,"sourceVertices":source.vertices});
     if let Some(rig) = settings.get("rig") {
+        if rig.get("weightCopies").is_some() {
+            ensure!(
+                settings.get("topology").is_none() && settings.get("uv").is_none(),
+                "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv"
+            );
+        }
         preparation["rigging"] = rigging::generate(&mut source, rig)?;
         *inherited = Value::Null;
     }
@@ -613,6 +627,9 @@ pub fn prepare(root: &DiskPath, p: &mut Project, a: &Value) -> Result<Value> {
                 world::fingerprint(&vis),
             ));
             let mut source = Source::default();
+            if recipe["rig"].get("weightCopies").is_some() {
+                source.inline_indices = Some(BTreeMap::new());
+            }
             source.inline(&vis, Mat4::IDENTITY, 1.)?;
             source
         }

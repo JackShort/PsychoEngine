@@ -6,18 +6,59 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const WIRE_FORMAT: &str = "static-v5-gzip-sha-br10-player-geometry-ui-environment2";
+pub const WIRE_FORMAT: &str = "static-v7-gzip-sha-br11-module-environment2";
+const V6: &str = "static-v6-gzip-sha-br10-independent-environment2";
+const V5: &str = "static-v5-gzip-sha-br10-player-geometry-ui-environment2";
 const V4: &str = "static-v4-gzip-sha-br8-environment2";
 
 pub(super) fn needs_gzip_digest(version: &Value) -> bool {
-    version == WIRE_FORMAT || version == V4
+    version == WIRE_FORMAT || version == V6 || version == V5 || version == V4
 }
 
-fn encode(source: &[u8], quality: i32) -> Result<Vec<u8>> {
+// The explicit fallback handles only files consumed by the verified binary
+// loader. Ordinary HTTP still negotiates the same RFC 7932 stream. Avoid a
+// 122,784-byte shared dictionary in the fallback decoder.
+const MAX_DIRECT: usize = 64 * 1024 * 1024;
+
+fn standalone(name: &str, bytes: usize) -> bool {
+    (32_768..=MAX_DIRECT).contains(&bytes)
+        && (matches!(
+            name.rsplit('.').next(),
+            Some("wasm" | "act" | "mesh" | "pui" | "sky" | "mat" | "psbc")
+        ) || matches!(
+            name.rsplit('/').next(),
+            Some("scenery.json" | "levels.json")
+        ))
+}
+
+pub(super) fn direct_for(
+    version: &Value,
+    name: &str,
+    bytes: usize,
+    gzip: usize,
+    br: usize,
+) -> bool {
+    (version == WIRE_FORMAT || version == V6) && direct(name, bytes, gzip, br)
+}
+
+pub(super) fn direct(name: &str, bytes: usize, gzip: usize, br: usize) -> bool {
+    // Small independently decodable payloads also benefit bare static
+    // origins where even gzip is unavailable. Avoid decoding large images
+    // in script unless the transfer saving over HTTP gzip warrants it.
+    let margin = if bytes <= 2_097_152 && bytes.saturating_sub(br) >= 32_768 {
+        1024
+    } else {
+        8192
+    };
+    standalone(name, bytes) && gzip.saturating_sub(br) >= margin
+}
+
+fn encode(source: &[u8], quality: i32, standalone: bool) -> Result<Vec<u8>> {
     let settings = brotli::enc::BrotliEncoderParams {
         quality,
         lgwin: 22,
         size_hint: source.len(),
+        use_dictionary: !standalone,
         ..Default::default()
     };
     let mut stream = Vec::new();
@@ -27,13 +68,20 @@ fn encode(source: &[u8], quality: i32) -> Result<Vec<u8>> {
 
 pub(super) fn stream(name: &str, source: &[u8]) -> Result<Vec<u8>> {
     if name.ends_with("/player_bg.wasm") && source.len() >= 1 << 20 {
+        if let Some(body) = prepared(&super::root(), source) {
+            return Ok(body);
+        }
         return encode_player(source, player_cache().ok().as_deref());
     }
     // Restrict the slower encoder to medium-sized startup structures.
     // Do not spend extra authoring time on already-compressed textures.
     let geometry = ["act", "mesh", "pui"].contains(&name.rsplit('.').next().unwrap_or(""));
     let dense = geometry && (131_072..=2_097_152).contains(&source.len());
-    encode(source, if dense { 10 } else { 8 })
+    encode(
+        source,
+        if dense { 10 } else { 8 },
+        standalone(name, source.len()),
+    )
 }
 
 // One replaceable record per existing engine controller. Only the generic
@@ -86,15 +134,67 @@ fn cached(path: &Path, source: &[u8], prefix: &str) -> Option<Vec<u8>> {
     Some(encoded.to_vec())
 }
 
+// A prepared player is shipped once per installation. It never enters the
+// project or its export as a separate file. A local source fork, old install
+// or damaged seed must take exactly the same path as a cold controller.
+const SEED: &str = "target/client/player.transfer";
+fn prepared(home: &Path, source: &[u8]) -> Option<Vec<u8>> {
+    let path = local(home, SEED).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    cached(&path, source, &format!("{WIRE_FORMAT}\n{}\n", sha(source)))
+}
+
+/// Precompute the one generic module for a new installation. Input and
+/// destination are both fixed. Project data never participates in this call.
+pub fn warm_player() -> Result<Value> {
+    use anyhow::ensure;
+    let home = super::root();
+    let player = local(&home, "target/client/player_bg.wasm")?;
+    let info = fs::symlink_metadata(&player)?;
+    ensure!(
+        info.is_file() && (1 << 20..=MAX_DIRECT as u64).contains(&info.len()),
+        "expected a 1–64 MiB WebAssembly player"
+    );
+    let source = fs::read(player)?;
+    ensure!(
+        source.starts_with(b"\0asm\x01\0\0\0") && source.len() as u64 == info.len(),
+        "invalid WebAssembly player"
+    );
+    let digest = sha(&source);
+    let prefix = format!("{WIRE_FORMAT}\n{digest}\n");
+    let (origin, stream) = if let Some(stream) = prepared(&home, &source) {
+        ("installation", stream)
+    } else {
+        crate::store::private_dir(&super::state_root())?;
+        let path = player_cache()?;
+        if let Some(stream) = cached(&path, &source, &prefix) {
+            ("controller", stream)
+        } else {
+            let stream = encode_player(&source, Some(&path))?;
+            ensure!(
+                cached(&path, &source, &prefix).as_ref() == Some(&stream),
+                "could not verify the prepared player"
+            );
+            ("encoder", stream)
+        }
+    };
+    Ok(
+        serde_json::json!({"wire":WIRE_FORMAT,"origin":origin,"playerSha256":digest,"playerBytes":source.len(),
+        "streamSha256":sha(&stream),"streamBytes":stream.len()}),
+    )
+}
+
 fn encode_player(source: &[u8], path: Option<&Path>) -> Result<Vec<u8>> {
     let Some(path) = path else {
-        return encode(source, 10);
+        return encode(source, 11, source.len() <= MAX_DIRECT);
     };
     let prefix = format!("{WIRE_FORMAT}\n{}\n", sha(source));
     if let Some(stream) = cached(path, source, &prefix) {
         return Ok(stream);
     }
-    let stream = encode(source, 10)?;
+    let stream = encode(source, 11, source.len() <= MAX_DIRECT)?;
     if stream.len() <= source.len() {
         let mut record = format!("{prefix}{}", sha(&stream)).into_bytes();
         record.extend_from_slice(&stream);
@@ -110,10 +210,114 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_sealed_generations_require_gzip_hashes() {
+    fn sealed_generations_require_gzip_hashes() {
+        assert!(needs_gzip_digest(&Value::from(V6)));
+        assert!(needs_gzip_digest(&Value::from(V5)));
         assert!(needs_gzip_digest(&Value::from(WIRE_FORMAT)));
         assert!(needs_gzip_digest(&Value::from(V4)));
         assert!(!needs_gzip_digest(&Value::Null));
+    }
+
+    #[test]
+    fn current_and_v6_choose_the_same_direct_routes() {
+        for version in [V6, WIRE_FORMAT] {
+            assert!(direct_for(
+                &Value::from(version),
+                "player_bg.wasm",
+                1050000,
+                300000,
+                222000
+            ));
+        }
+        assert!(!direct_for(
+            &Value::from(V5),
+            "player_bg.wasm",
+            1050000,
+            300000,
+            222000
+        ));
+    }
+
+    #[test]
+    fn direct_streams_bound_resources_and_save_a_request_margin() {
+        for ext in ["wasm", "act", "mesh", "pui", "mat", "sky", "psbc"] {
+            let name = format!("app/assets/file.{ext}");
+            assert!(direct(&name, 32_768, 20_000, 11_808));
+            assert!(!direct(&name, 32_767, 20_000, 11_808));
+            assert!(!direct(&name, MAX_DIRECT + 1, 20_000, 11_808));
+            assert!(!direct(&name, 2_097_153, 20_000, 11_809));
+            assert!(!direct(&name, 2_097_152, 20_000, 18_977));
+            assert!(direct(&name, 2_097_152, 20_000, 18_976));
+        }
+        for name in ["app/scenery.json", "levels.json"] {
+            assert!(direct(name, 80_000, 25_000, 23_900));
+            assert!(!direct(name, 55_000, 25_000, 23_900));
+        }
+        for name in ["player.js", "interface.mjs", "world.json", "audio.wav"] {
+            assert!(!direct(name, 400_000, 100_000, 40_000));
+        }
+    }
+
+    #[test]
+    fn direct_copy_is_the_same_standard_brotli_stream() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        let dir = std::env::temp_dir().join(crate::store::token(&db, "direct")?);
+        fs::create_dir(&dir)?;
+        let _clean = super::super::Staging(dir.clone());
+        // A second copy outside the deflate window benefits from static
+        // Brotli, even for a model made solely of high-entropy attributes.
+        let mut state = 12_345u32;
+        let slab = (0..65_536)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect::<Vec<_>>();
+        let source = slab.repeat(2);
+        let item = super::super::emit(&dir, "asset.mesh", &source, true)?;
+        let encoded = fs::read(dir.join("asset.mesh.br"))?;
+        assert_eq!(item["brotli"]["direct"], 1);
+        assert_eq!(item["brotli"]["sha256"], sha(&encoded));
+        let mut plain = Vec::new();
+        brotli::Decompressor::new(&encoded[..], 16_384).read_to_end(&mut plain)?;
+        assert_eq!(plain, source);
+        let late = super::super::emit(&dir, "later.mesh", &source, false)?;
+        assert!(late.get("brotli").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn shipped_player_must_match_verified_module_and_policy() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        let home = std::env::temp_dir().join(crate::store::token(&db, "seed")?);
+        fs::create_dir(&home)?;
+        let _clean = super::super::Staging(home.clone());
+        let path = home.join(SEED);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let module = b"web-assembly".repeat(4000);
+        assert_eq!(prepared(&home, &module), None);
+        let compressed = encode_player(&module, Some(&path))?;
+        let bytes = fs::read(&path)?;
+        assert_eq!(prepared(&home, &module), Some(compressed.clone()));
+        assert_eq!(fs::read(&path)?, bytes);
+        assert!(prepared(&home, &b"new-assembly".repeat(4000)).is_none());
+        for change in [0, WIRE_FORMAT.len() + 1, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[change] ^= 1;
+            fs::write(&path, bad)?;
+            assert!(prepared(&home, &module).is_none());
+        }
+        #[cfg(unix)]
+        {
+            fs::rename(&path, home.join("outside"))?;
+            fs::write(home.join("outside"), &bytes)?;
+            std::os::unix::fs::symlink(home.join("outside"), &path)?;
+            assert!(prepared(&home, &module).is_none());
+        }
+        assert_eq!(encode_player(&module, None)?, compressed);
+        Ok(())
     }
 
     #[test]
@@ -146,7 +350,7 @@ mod tests {
             &wrong,
             &[&source[..], b"x"].concat(),
         ] {
-            let body = encode(other, 8)?;
+            let body = encode(other, 8, true)?;
             let mut record = format!("{prefix}{}", sha(&body)).into_bytes();
             record.extend_from_slice(&body);
             fs::write(&path, record)?;

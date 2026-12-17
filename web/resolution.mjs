@@ -39,13 +39,13 @@ export class Resolution {
     if(refresh<=this.ms*1.2&&interval<250)this.intervals.push(interval)
     if(this.intervals.length>96)this.intervals.shift()
   }
-  update({frame,bytes,gpu,renderer,device}){
+  update({frame,bytes,gpu,renderer,device},targetHz=0){
     if(this.mode!=='auto'||renderer!=='spatial')return
     // GPU timestamp results arrive one or more batches late. Associate only
     // submitted frame IDs from this scale, after the first upload and reset.
     for(let i=0;i+11<gpu.length;i+=12){
       const id=gpu[i],ms=gpu[i+1]
-      if(id>this.seen&&id>this.boundary+3&&id<=frame&&Number.isFinite(ms)&&ms>0){
+      if(Number.isSafeInteger(id)&&id>this.seen&&id>this.boundary+3&&id<=frame&&Number.isFinite(ms)&&ms>0){
         this.gpu.push(ms)
         this.seen=id
       }
@@ -58,20 +58,26 @@ export class Resolution {
     const xs=this.gpu.sort((a,b)=>a-b)
     const p90=timed?xs[Math.ceil(.90*xs.length)-1]:null
     const drops=this.intervals.length?this.intervals.filter(t=>t>1.42*this.ms).length/this.intervals.length:null
-    this.last={frame,p90,samples:xs.length,drops,memory}
+    // A faster cadence shortens the window available to shade each frame.
+    // Test the *next* pixel count before spending that margin. Pressure
+    // still uses the baseline budget so a transient boost cannot force
+    // a reduction in quality. Fixed internal sizes bypass this controller.
+    const goal=Math.min(1,Math.round((this.scale+.05)*100)/100)
+    const interval=Number.isFinite(targetHz)&&targetHz>0?1000/targetHz:this.ms
+    const promotionBudget=Math.min(this.gpuBudget*.65,interval*.88*(this.scale/goal)**2)
+    this.last={frame,p90,samples:xs.length,drops,memory,promotionBudget}
     this.gpu=[]
     this.intervals=[]
     this.windows++
     if(memory||(timed?p90>this.gpuBudget:drops>.16)){
       this.slow++;this.fast=0
-    }else if(timed&&p90<this.gpuBudget*.65&&(drops===null||drops<.04)){
+    }else if(timed&&p90<promotionBudget&&(drops===null||drops<.04)){
       this.fast++;this.slow=0
     }else {this.fast=this.slow=0}
     const pressure=memory||this.slow>=2
     if(!pressure&&this.fast<6)return
     const factor=timed?Math.sqrt(this.gpuBudget*.88/p90):.90
-    const next=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):
-        Math.min(1,Math.round((this.scale+.05)*100)/100)
+    const next=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):goal
     if(next===this.scale)return
     const change={...this.last,from:this.scale,to:next,
       reason:memory?'memory':!pressure?'headroom':timed?'gpu':'missed frames'}
@@ -108,6 +114,7 @@ export class Cadence {
     this.selected=this.mode==='auto'?this.base:this.mode
     this.p80=null
     this.headroom=this.slow=0
+    this.initial=true
     this.times=[]
     this.next=null
   }
@@ -129,13 +136,15 @@ export class Cadence {
     if(this.mode!=='auto'||!gpu)return
     for(let i=0;i+11<gpu.length;i+=12){
       const id=gpu[i],cost=gpu[i+1]
-      if(id<=this.seen||id>frame)continue
+      if(!Number.isSafeInteger(id)||id<=this.seen||id>frame)continue
       this.seen=id
       if(Number.isFinite(cost)&&cost>0)this.times.push(cost)
     }
     if(this.times.length<20)return
     const samples=this.times.length
-    this.p80=this.times.sort((a,b)=>a-b)[Math.ceil(.80*samples)-1]
+    this.times.sort((a,b)=>a-b)
+    this.p80=this.times[Math.ceil(.80*samples)-1]
+    const p95=this.times[Math.ceil(.95*samples)-1]
     this.times=[]
     const displayHz=Math.round(1000/this.refresh)
     // Choose a whole number of refreshes per update whenever possible.
@@ -144,11 +153,17 @@ export class Cadence {
       displayHz/Math.ceil(displayHz/45)
     const eligible=displayHz>=80&&fastHz>=this.base+5
     const ceiling=Math.min(1000/fastHz*1.16,1000/this.base*.64)
-    this.headroom=eligible&&this.p80<=ceiling?this.headroom+1:0
+    // The first full batch can already show a large, sustained margin.
+    // Require 24 distinct GPU frames and enough time for CPU and queueing.
+    // An adapter near its limit must earn two windows as before.
+    const strong=this.initial&&samples>=24&&p95<=1000/fastHz*.56
+    this.initial=false
+    this.headroom=eligible&&this.p80<=ceiling?this.headroom+(strong?2:1):0
     this.slow=!eligible||this.p80>ceiling*1.22?this.slow+1:0
     const next=!eligible||this.slow>=2?this.base:this.headroom>=2?fastHz:this.selected
     if(next===this.selected)return
-    const change={frame,from:this.selected,to:next,displayHz,p80:this.p80,samples}
+    const change={frame,from:this.selected,to:next,displayHz,p80:this.p80,p95,samples,
+      reason:next===this.base?'pressure':strong?'initial headroom':'sustained headroom'}
     this.selected=next
     this.next=null
     this.history.push(change)

@@ -1,5 +1,28 @@
 use super::*;
-use plan::op;
+use plan::{op,METER_EMITTER,METER_ROW};
+
+/// Reuse the GPU display indices before camera clipping. The hardware and
+/// original fragment shader still decide which of these rows contribute.
+pub fn sight(p: &Plan, rows: &[[u32;16]], indices: &mut [u32;SLOTS]) -> usize {
+    let emitter = (p.flags >> METER_EMITTER) & 31;
+    if emitter == 0 { return 0; }
+    let row = (p.flags >> METER_ROW) & 4095;
+    let mut n = 0;
+    let mut local = 0;
+    for (i,record) in rows.iter().enumerate() {
+        if 1 + ((record[14] >> 16) & 255) != emitter { continue; }
+        local += 1;
+        if row == 0 || local == row {
+            // Zero denotes an unbound or cleared channel to a camera probe.
+            indices[n] = i as u32 + 1;
+            n += 1;
+        }
+    }
+    // An enabled but empty measurement needs a clipped instance for the
+    // host to distinguish a measured zero from an unsubmitted draw.
+    if n == 0 { indices[0] = u32::MAX; return 1; }
+    n
+}
 
 /// Curves multiply the authored or custom-written baseline once. They never
 /// multiply the previous frame's displayed alpha or size.
@@ -22,7 +45,7 @@ pub(super) fn appearance(
     let t = (b.age / b.life).clamp(0., 1.);
     for m in stages.appearance(e) {
         let x = if m.curve > 0 {
-            curve(&plan.curves[m.curve as usize - 1], t)
+            curve(&plan.curves[v.curve_index(plan,m.curve)], t)
         } else {
             m.a
         };
@@ -83,6 +106,23 @@ pub(super) fn projected(instance: &Instance, a: &Particle, tick: u32, factor: f3
     (position, previous)
 }
 impl State {
+    /// One quality record and sixteen parameter vectors per instance.
+    /// Skip unused tails. No additional state enters the checkpoint.
+    pub fn display(&self, plan:&Plan, out: &mut [[Vec4; 17]; INSTANCES]) -> usize {
+        let mut count=0;
+        for (i,v) in self.instances.iter().enumerate(){
+            if v.active(){
+                out[i][0]=[v.quality.reduced() as u32 as f32,1.,0.,0.];
+                if plan.flags & plan::VISUAL_GRID != 0 {
+                    out[i][0][2]=v.ticks as f32 * DT;
+                    out[i][0][3]=plan.visual_owner(v.effect) as f32;
+                }
+                out[i][1..].copy_from_slice(&v.params);
+                count=i+1;
+            }
+        }
+        count
+    }
     pub(super) fn finish(&mut self, p: &Plan) {
         for j in 0..INSTANCES {
             let v = &mut self.instances[j];
@@ -262,6 +302,8 @@ impl State {
             for m in &e.modules[..e.module_count as usize] {
                 if m.op == op::GRAVITY {
                     acceleration = add(acceleration, scale(xyz(m.a), v.factor(m.param)));
+                } else if m.op == op::INSTANCE_GRAVITY {
+                    acceleration = add(acceleration, scale(v.current.acceleration(xyz(m.a)), v.factor(m.param)));
                 } else if m.op == op::COLLIDE {
                     if m.mode & WATER != 0 {
                         let s = v.surface;

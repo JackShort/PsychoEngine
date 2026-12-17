@@ -97,14 +97,14 @@ def release_totals(names,limits):
         wasm=manifest["wasm"]
         m=wasm["manifest"]
         s=m["simulation"]
-        declared={k:s.get("systemFuel",{}).get(k,m["limits"]["fuel"]) for k in s["systems"]}
+        declared={k:s.get("systemFuel",{}).get(k,m["limits"]["fuel"]) for k in s.get("systems",[])}
         use=limits.get(name,{})
         effective={**declared,**use.get("systemFuel",{})}
         assert sorted(declared)==sorted(effective)
         assert all(0<n<=declared[k] for k,n in effective.items())
         for key,value in use.get("methodFuel",{}).items():
             assert 0<value<=s["methods"][key].get("fuel",m["limits"]["fuel"]),(name,key,value)
-        data=(d/wasm["entry"]).read_bytes()
+        data=(d/wasm["entry"]).read_bytes() if "entry" in wasm else b""
         result[name]=dict(version=manifest["version"],binary=gb.sha(data),
             base64Bytes=4*((len(data)+2)//3),wasmBytes=len(data),
             gpu=m.get("gpu",{}).get("budget",{}),published=declared,selected=effective)
@@ -155,7 +155,7 @@ def check(rows,names):
         assert s[18]["gateActive"] is False and s[20]["gateActive"] is True
     return {k:end.get(k) for k in ("tick","issues","wind","sailLoad","days","birds","medium",
                                     "thrust","lift","written","holds","open") if k in end}
-def exercise(out,*,names=ALL,export=True,budgets=BUDGETS,restore=True,profile=True):
+def exercise(out,*,names=ALL,export=True,budgets=BUDGETS,restore=True,profile=True,configure=None,inspect_run=None):
     out=out.resolve()
     out.mkdir(exist_ok=True,parents=True)
     if (out/"route.json").exists():
@@ -166,6 +166,8 @@ def exercise(out,*,names=ALL,export=True,budgets=BUDGETS,restore=True,profile=Tr
     assert totals["fuel"]<=16_000_000,totals["fuel"]
     with gb.sandbox() as p:
         rev=stage(p,names,limits=budgets)
+        if configure:
+            rev=configure(p,rev)
         lock=p.call("plugin.package.list")["lock"]
         assert set(lock)==set(names)
         for name,item in lock.items():
@@ -178,7 +180,7 @@ def exercise(out,*,names=ALL,export=True,budgets=BUDGETS,restore=True,profile=Tr
             assert observed["declaredSystemFuelPerTick"]==totals["published"]
             assert observed["encodedBytes"]==totals["encoded"]
             for name,entry in observed["guests"].items():
-                assert entry["effective"]["systemFuel"]==totals["packages"][name]["selected"]
+                assert entry["effective"].get("systemFuel",{})==totals["packages"][name]["selected"]
                 for k,v in budgets.get(name,{}).get("methodFuel",{}).items():
                     assert entry["effective"]["methodFuel"][k]==v
         print("Installed",rev,list(lock),flush=True)
@@ -231,6 +233,8 @@ def exercise(out,*,names=ALL,export=True,budgets=BUDGETS,restore=True,profile=Tr
                 current=at
                 receipts.append(dict(tick=at,digest=digest))
             gb.write(out/"restore.json",dict(snapshotTick=18,matched=receipts))
+        if inspect_run:
+            inspect_run(p,run,out)
         p.call("run.stop",run=run,expectedTick=current,requestKey="done")
         options=dict(ids=ids,names=list(names),captures=CAPTURES)
         gb.write(out/"route.json",dict(build=getattr(p,"build",None),revision=rev,commands=[],

@@ -16,12 +16,14 @@ VERTEX = """
 """
 
 
-def guest(normals, ids):
+def guest(normals, ids, materials=False):
     inputs = []
     if normals:
         inputs.append(dict(resource="@normals",name="gNormal"))
     if ids:
         inputs.append(dict(resource="@ids",name="gIds"))
+    if materials:
+        inputs.append(dict(resource="@materialIds",name="gMaterials"))
     sample = """
 fn readPixel(p:vec2i)->vec4f {
     let n=NORMAL;
@@ -34,22 +36,26 @@ fn readPixel(p:vec2i)->vec4f {
     kernel = sample + """
 @compute @workgroup_size(8) fn cs_main(@builtin(global_invocation_id) g:vec3u) {
     let uv=array<vec2f,8>(POINTS)[g.x];
-    measurements[g.x]=readPixel(vec2i(uv*oe.screen.xy));
+    let p=vec2i(uv*oe.screen.xy);
+    measurements[g.x]=readPixel(p);
+    measurements[g.x+8u]=vec4f(f32(SURFACE));
 }
-""".replace("POINTS",points)
+""".replace("POINTS",points).replace("SURFACE","textureLoad(gMaterials,p,0).x" if materials else "0u")
 
     composite = VERTEX + sample + """
 @fragment fn fs_main(@builtin(position) p:vec4f)->@location(0) vec4f {
     let value=readPixel(vec2i(p.xy));
-    return vec4f(abs(value.y),abs(value.z),select(.05,.8,value.w>0.),4.);
+    let kind=POST_KIND;
+    return vec4f(select(abs(value.y),.25,kind>0u),abs(value.z),select(.05,.8,value.w>0.),4.);
 }
 """
+    composite=composite.replace("POST_KIND","textureLoad(gMaterials,vec2i(p.xy),0).x" if materials else "0u")
     storage = dict(name="measurements",resource="samples",access="readWrite")
     grant = ["gpu.frame","gpu.render","gpu.compute","gpu.storage"]
     if inputs:
         grant.append("gpu.scene")
     gpu = dict(abi=1,budget=dict(bytes=1024,invocations=8,vertices=3),
-               resources={"samples":dict(kind="buffer",format="vec4f",bytes=128)},
+               resources={"samples":dict(kind="buffer",format="vec4f",bytes=256)},
                passes=[dict(id="diagnose",stage="compute",source=kernel,
                             groups=[1,1,1],workgroup=[8,1,1],bindings=[*inputs,storage]),
                        dict(id="mark",stage="post",vertices=3,depth="none",
@@ -93,26 +99,32 @@ def exercise(base, engine, check_only):
         else:
             raise AssertionError("accepted malformed input "+case)
 
-    for label,normal,ids in [("control",False,False),("normals",True,False),
-                              ("ids",False,True),("both",True,True)]:
-        if normal or ids:
-            unauthorized = guest(normal,ids)
+    assert catalog["@materialIds"]["field"]=="materialKindPlusOne"
+    for label,normal,ids,materials in [
+        ("control",False,False,False),("normals",True,False,False),
+        ("ids",False,True,False),("both",True,True,False),
+        ("materials",False,False,True),("surface",True,False,True),
+        ("identities",False,True,True),("all",True,True,True),
+    ]:
+        if normal or ids or materials:
+            unauthorized = guest(normal,ids,materials)
             unauthorized["grants"].remove("gpu.scene")
             deny(label+"Grant",unauthorized,"gpu.scene")
-            write = guest(normal,ids)
+            write = guest(normal,ids,materials)
             write["manifest"]["gpu"]["passes"][0]["bindings"][0]["access"]="readWrite"
             deny(label+"Write",write,"read-only")
-        args = guest(normal,ids)
+        args = guest(normal,ids,materials)
         edit = c("plugin.install",base=head(),requestKey=key(),**args)
         plan = c("plugin.inspect")
         estimate = plan["plugins"][0]["gpu"]["estimate"]
         assert estimate["normalBytesPerPixel"]==4*normal
         assert estimate["idBytesPerPixel"]==4*ids
+        assert estimate["materialIdBytesPerPixel"]==4*materials
         assert estimate["sceneCopies"]==estimate["depthCopies"]==0
 
         if not check_only:
             receipts[label] = dict(build(c,project,edit["revision"],plan),
-                                   normals=normal,ids=ids,estimate=estimate)
+                                   normals=normal,ids=ids,materials=materials,estimate=estimate)
     unknown = guest(True,True)
     unknown["manifest"]["gpu"]["passes"][0]["bindings"][1]["resource"]="@private"
     deny("absentSignal",unknown,"unknown host input")

@@ -247,6 +247,29 @@ const rig = {type:"humanoid",zones:[
 
 Use the joint names returned for the selected template. The [character example](characters.md) uses these restrictions to keep a moving arm from distorting the torso of a fitted costume.
 
+#### Copying generated influences
+
+Use `settings.rig.weightCopies` to keep a set of mesh vertices on the same blend of joints. For example, the eight boundary vertices of a panel can follow its centre. The example takes an indexed upright `mesh` with a row-major 3 × 3 grid in `ctx.input.panel`. It works in Psychoscript through `script.run` and directly with the same `models.prepare` arguments.
+
+```js
+const prepared = await call("models.prepare", {
+  base:ctx.revision, requestKey:"panel", id:"panel",
+  geometry:ctx.input.panel, author:"Example", license:"Original", distribute:false,
+  settings:{rig:{type:"chain", axis:"Y", segments:4, smooth:3,
+    weightCopies:[{piece:0, from:4, to:[0,1,2,3,5,6,7,8]}]
+  }}
+})
+return prepared.details.report.preparation.rigging.weights
+```
+
+- `piece` follows `rig.zones` order. Count visible, non-group source pieces starting at zero, visiting each parent before its parts. `from` and each item in `to` are original zero-based **local positions** in that piece's `mesh.positions`. Triangle order and cooked GPU indices can differ.
+- The solver fits the generated rig, smooths within zones and quantizes first. The copy uses all four joint slots and their exact normalized weight bytes before either LOD is reduced. It changes only the listed records, even when other UV seams share their positions. The ordinary simplifier can still remove vertices. Identical blends give identical skin transforms. Blended rotations can still shear a panel.
+- Supply 1–8,192 groups and at most 65,536 destinations in total. Each group needs a nonempty `to` array. Sources may be reused. Each destination has a single writer and cannot also be a source. Self copies, chains, cycles and invalid addresses reject the whole preparation before publication. The limits on request bytes still apply, including the Psychoscript host call limit of less than 1 MiB.
+- Use direct inline meshes with explicit triangle `indices` and a newly generated rig. A group stays inside one piece and skin. Imported assets, cooked `source` references, procedural primitive addresses, existing skins, `settings.topology` and `settings.uv` remapping are unsupported. Original per-vertex `mesh.uv` and normal arrays are supported.
+- The optional `weights.weightCopies` report counts groups, destinations and changed destination records. `nonzeroBefore` and `nonzeroAfter` count nonzero influence slots across destinations. `quantizedSum` is 255 per record and `unweighted` is zero. The parent histogram and unused joints reflect the final assignments across all original records. Omit the option for the ordinary solve and report.
+
+[The public proof](../tests/model_weight_copies.py) exercises a translated panel, both levels, a 903-group script and rejection without revising the scene. Use `--limits` to exercise both maximum counts in one direct CLI request.
+
 ### Author and retarget clips
 
 `settings.animations` takes an array of clips. Each channel targets a unique node name or `#` followed by the runtime node index. Translation and scale use triples. Rotation uses XYZW. Times are increasing local seconds. Omit `seconds` to use the last key. `curve` accepts `linear`, `step` and `cubic`. Supply [incoming tangent, value, outgoing tangent] as three consecutive rows per cubic key.
@@ -292,6 +315,8 @@ Unwrapping occurs after both levels are simplified. Changed coarse pieces occupy
 ### Recover a distorted startup mesh
 
 For a rigid source, start with [measured LOD advice](model-lod-advice.md). A dry run compares area and face allocations against your quality and startup limits. It returns settings and a checked digest for a separate derivative, or explains why the original stays in place.
+
+Use [`models.refinement`](clustered-geometry.md#change-a-prepared-model) to change the build-time streaming policy of an existing prepared model or static prototype while preserving its source, verified bytes and grants.
 
 When a textured model changes shape or smears as detail arrives, first check which geometry is drawn. [Clustered geometry](clustered-geometry.md) can use different startup triangles from the conventional coarse stream. For conventional models compare `models.inspect` with `table:"uv"`, `"charts"` and `"triangles"` at both levels. Check for newly collapsed or elongated UV faces. Repeating charts and intentional seams can already exist in the fine source. `threshold` changes when resident detail appears. `coarseTriangles` changes the startup mesh.
 

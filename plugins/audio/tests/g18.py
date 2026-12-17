@@ -36,15 +36,16 @@ def parse():
         cli.error("Python assertions are required")
     if not args.sdk and args.engine:
         p = args.engine.resolve()
-        for x in (p.parent,p.parent.parent.parent):
-            if (x/"sdk.json").is_file() and p in (x/"engine",x/"bin/outer-engine",x/"target/release/engine"):
+        for x in (p.parent,p.parent.parent,p.parent.parent.parent):
+            if (x/"sdk.json").is_file() and p in (x/"engine",x/"pe",x/"bin/pe",x/"bin/outer-engine",x/"target/release/engine"):
                 args.sdk = x
                 break
     root = args.sdk.resolve() if args.sdk else Path(os.environ.get("AUDIO_TEST_HOME",ROOT)).resolve()
     if args.sdk:
         if not (root/"sdk.json").is_file():
             cli.error("--sdk must identify a sealed SDK")
-        args.engine, args.client = root/"engine", root/"target/client"
+        args.engine = root/("pe" if (root/"pe").is_file() else "engine")
+        args.client = root/"target/client"
     else:
         args.engine = (args.engine or ROOT/"target/release/engine").resolve()
         args.client = (args.client or ROOT/"target/client").resolve()
@@ -89,7 +90,7 @@ def fingerprint(args):
     if args.sdk:
         sdk = read(HOME/"sdk.json")
         for relative, digest in dict(resources,**{
-            "bin/outer-engine":identity["engine"],"target/client/player_bg.wasm":identity["player"],
+            ("bin/pe" if "bin/pe" in sdk["files"] else "bin/outer-engine"):identity["engine"],"target/client/player_bg.wasm":identity["player"],
             "target/client/player.js":identity["glue"]}).items():
             assert sdk["files"][relative]["sha256"] == digest, ("unsealed runtime",relative)
         identity.update(sdk=sdk["release"],manifest=sha(HOME/"sdk.json"))

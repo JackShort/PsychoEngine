@@ -1,0 +1,181 @@
+// Private view experiment. Supply {settings:{preset:"waterfall",seconds:[1]},
+// emitter:"drops",draw:"sprite",rowLimit:2,reducedFlash:false} to script.run.
+const studioApi=studio()
+const fx=(await studioApi.plugin("vfx")).methods
+const {settings={},emitter="drops",draw="sprite",rowLimit=0,reducedFlash=false,edits=[],files=[]}=ctx.input
+if(!Number.isInteger(rowLimit)||rowLimit<0||rowLimit>8)throw Error("rowLimit must be an integer from 0 to 8")
+if(typeof reducedFlash!=="boolean"||!Array.isArray(edits)||edits.length>8)throw Error("Use a boolean reducedFlash and up to 8 edits")
+const opts={seconds:[1],distancesM:[4],resolution:[384,216],...settings}
+if(!opts.effect&&!opts.preset&&!files.some(f=>f.id==="source"))opts.preset="waterfall"
+const probe={version:1,emitter,draw}
+const plan=await fx.visibility({...opts,probe},files)
+const report=plan.report
+const selected=report.probe
+const params=edits.map(e=>{
+    const param=report.parameters.find(p=>p.id===e.param)
+    if(!param||!Number.isInteger(e.tick)||e.tick<2||e.tick>36000)throw Error("Each edit needs an existing param and a tick from 2 through 36000")
+    const value=Array.isArray(e.value)?e.value:[e.value,0,0,0]
+    if(value.length!==4||!value.every(Number.isFinite))throw Error("Edit value must be a scalar or four numeric lanes")
+    return {param:param.key,tick:e.tick,value}
+})
+const old=(await call("plugin.documents",{id:"vfx"})).rows.find(r=>r.document===report.id)
+const game=`return {step(f){
+    const v=f.extension("vfx").methods
+    const s=f.state
+    if(f.tick===1){
+        if(s.launch.effect)v.startSet("launched",s.launch)
+        else v.playSet("launched",s.launch)
+    }
+    if(f.results.launched){
+        if(f.results.launched.status!==1)throw Error("play failed")
+        s.handle=f.results.launched.handle
+        if(s.reduced)v.comfort("reduced",{handle:s.handle,reducedFlash:true})
+    }
+    if(f.results.reduced&&f.results.reduced.status!==1)throw Error("comfort failed")
+    for(let i=0;i<s.edits.length;++i){
+        const e=s.edits[i],id="edit"+i
+        if(f.results[id]&&f.results[id].status!==1)throw Error("edit failed "+i)
+        if(f.tick===e.tick)v.set(id,{handle:s.handle,param:e.param,value:e.value})
+    }
+}}`
+const key=report.emitters[selected.index].key
+const source=report.digest
+function scene(recipe){
+    const packet=recipe.report.preview
+    if(recipe.report.digest!==source)throw Error("Source changed during measurement")
+    const input={id:"vfx",document:report.id,source:recipe.files.source.id,
+        config:recipe.files.config.id,invocation:recipe.invocation.id,buffers:{}}
+    if(old)input.expected=old.digest
+    for(const [k,v] of Object.entries(recipe.report.graphics))input.buffers[k]=recipe.files[v.product].id
+    const series=packet.series.map(r=>({...r,state:{...r.state,edits:params,handle:0,reduced:reducedFlash}}))
+    const shots=series.flatMap(r=>r.samples)
+    const first=shots.reduce((n,s)=>Math.min(n,s.tick),36000)
+    const last=shots.reduce((n,s)=>Math.max(n,s.tick),0)
+    if(shots.length>8||first<2||params.some(e=>e.tick>=last)||reducedFlash&&first<3)throw Error("Use 1..8 samples from tick 2 (3 for comfort). Include a sample after all edits.")
+    const extensionQueries=[{plugin:"vfx",method:"stats",args:{emitter:key}}]
+    for(let index=0;index<rowLimit;index++)extensionQueries.push({plugin:"vfx",method:"particle",args:{emitter:key,index}})
+    return {...packet,series,extensionQueries,
+        gpuRanges:[...packet.gpuRanges,{plugin:"vfx",resource:"sight",offset:0,bytes:32}],
+        candidate:{...packet.candidate,scripts:{game},bindings:[input]}}
+}
+const hit=selected.passes.tested, raw=selected.passes.withoutDepth
+const measured=scene(plan)
+const baseline=scene(await fx.sheet(opts,files))
+const plain=await studioApi.render.sweep(baseline)
+const shot=(packet,pass)=>studioApi.render.sweep({...packet,measureDraw:{plugin:"vfx",pass}})
+const passed=await shot(measured,hit)
+const before=await shot(measured,raw)
+const whole=ctx.input.wholeDraw===true?await shot(baseline,draw):null
+const live=t=>t.checks[0].words[16+4*selected.index]
+function readback(t,resource,size){
+    const row=t.checks.find(v=>v.plugin==="vfx"&&v.resource===resource)
+    if(!row||row.tick!==t.tick||row.frame!==t.frame||row.offset!==0||row.words?.length!==size)
+        throw Error("Missing or stale "+resource+" readback")
+    return row.words
+}
+function policies(t){
+    if(!report.graphics.surfaces)return
+    const words=readback(t,"surfaces",144)
+    const expected=Array(144).fill(0)
+    for(const e of report.emitters){
+        const rule=e.materialFilter
+        if(!rule)continue
+        expected[rule.markerOffset/4]=rule.marker
+        rule.ids.forEach((id,i)=>expected[rule.idsOffset/4+i]=id)
+    }
+    if(words.some((n,i)=>n!==expected[i]))throw Error("Unexpected decal receiver table")
+}
+const checks=(a,b)=>{
+    policies(a)
+    policies(b)
+    const identity=["seed","seat","tick","lens","internal","commandDigest","label","sha256"]
+    const state=t=>JSON.stringify(t.extensionQueries.rows.map(q=>q.value))
+    if(identity.some(k=>JSON.stringify(a[k])!==JSON.stringify(b[k]))||
+        state(a)!==state(b)||
+        a.checks[0].words.some((v,i)=>i!==1&&v!==b.checks[0].words[i]))
+        throw Error("Measurement changed the view or counters at "+a.label)
+}
+const meter=(tile,pass)=>{
+    const c=tile.coverage
+    if(!c||c.plugin!=="vfx"||c.pass!==pass||c.frame!==tile.frame||c.tick!==tile.tick||
+        tile.checks[0].words[0]!==tile.tick||tile.checks[0].words[1]!==tile.frame)
+        throw Error("Missing or stale draw attachment "+pass)
+    return c
+}
+function diagnostics(t){
+    const stages=t.passes?.find(p=>p.id==="vfx")?.passes??[]
+    return stages.filter(p=>/(Hits|Raw)$/.test(p.name))
+}
+function submitted(t){
+    const stages=diagnostics(t)
+    if(stages.length!==8||stages.some(v=>v.submittedInstances==null))return {unavailable:"incomplete pass report"}
+    return stages.reduce((n,p)=>n+p.submittedInstances,0)
+}
+const panels=passed.tiles.map((t,i)=>{
+    const ref=plain.tiles[i],base=before.tiles[i]
+    checks(ref,t)
+    checks(t,base)
+    if(whole)checks(ref,whole.tiles[i])
+    if(submitted(ref)>0)throw Error("Unrequested diagnostic draws")
+    if(t.digest!==base.digest)throw Error("Depth pair has different simulation digests")
+    const controlSight=readback(ref,"sight",8),sight=readback(t,"sight",8)
+    if(controlSight.some(v=>v!==0)||!sight[0])throw Error("Stale sight stream")
+    const coverage=meter(t,hit),unoccluded=meter(base,raw)
+    const delta=k=>{
+        const a=unoccluded[k],b=coverage[k]
+        if(a.lowerBound||b.lowerBound)return {unavailable:"saturated hit attachment"}
+        if(a.fragments<b.fragments)throw Error("No-depth comparison inconsistent")
+        return a.fragments-b.fragments
+    }
+    const offset=16+4*selected.index
+    const q=t.checks[0].words
+    const stage=diagnostics(t).find(p=>p.name.split(".").pop()===hit)
+    const timing=stage?.gpuMs!=null&&stage.sampleFrame!=null?
+        {ms:stage.gpuMs,frame:stage.sampleFrame,ageFrames:t.frame-stage.sampleFrame}:{unavailable:"no completed timestamp"}
+    return {tick:t.tick,frame:t.frame,digest:t.digest,label:t.label,
+        seed:t.seed,seat:t.seat,lens:t.lens,internal:t.internal,commandDigest:t.commandDigest,
+        camera:measured.series.flatMap(r=>r.samples)[i].camera,image:t.image,sha256:t.sha256,
+        control:{image:ref.image,sha256:ref.sha256,frame:ref.frame,digest:ref.digest,
+            diagnosticInstances:submitted(ref),sightWords:controlSight},
+        wholeDraw:whole?meter(whole.tiles[i],draw):{unavailable:"wholeDraw not requested"},
+        depthRejectedFragments:delta("depthPassed"),depthRejectedPositive:delta("positiveWeight"),
+        live:live(t),candidates:q[offset+1],centerDepthPassed:q[offset+2],estimatedQuadPixels:q[offset+3],
+        coverage,withoutDepth:unoccluded,timing,rows:[],
+        materialFilter:selected.materialFilter??null,
+        indices:sight.map(v=>v===0||v===4294967295?null:v-1),
+        queries:t.extensionQueries?.rows?.map(r=>r.value)??[],
+        diagnosticInstances:submitted(t),submittedInstances:stage?.submittedInstances??{unavailable:"missing pass"}}
+})
+const scans=Math.min(rowLimit,Math.max(...panels.map(p=>p.live)))
+for(let particle=0;particle<scans;particle++){
+    const single=await fx.visibility({...opts,probe:{...probe,particle}},files)
+    const sweep=await shot(scene(single),hit)
+    for(let i=0;i<panels.length;i++){
+        const row=sweep.tiles[i],p=panels[i]
+        checks(passed.tiles[i],row)
+        const data=meter(row,hit)
+        const m=data.positiveWeight
+        if(particle>=p.live){
+            if(m.pixels!==0)throw Error("Inactive row has positive coverage")
+            continue
+        }
+        if(readback(row,"sight",8)[0]-1!==p.indices[particle])throw Error("Changed row order")
+        p.rows.push({particle,id:p.queries[1+particle]?.id,index:p.indices[particle],
+            tick:row.tick,frame:row.frame,pixels:m.pixels,fragments:m.fragments,lowerBound:m.lowerBound,
+            visible:m.pixels>0,image:data.image,sha256:data.sha256})
+    }
+}
+for(const p of panels){
+    const n=p.rows.filter(row=>row.visible).length
+    const m=p.coverage.positiveWeight
+    if(p.rows.length===p.live&&!m.lowerBound&&p.rows.reduce((v,r)=>v+r.fragments,0)!==m.fragments)
+        throw Error("Sum of single row fragments differs from the grouped draw")
+    p.visible=p.rows.length===p.live||m.pixels===0?{count:n,exact:true}:
+        {unavailable:"incomplete row scan",tested:p.rows.length,minimum:Math.max(1,n),maximum:p.live-p.rows.length+n}
+}
+return {version:1,revision:ctx.revision,build:passed.build,profile:passed.profile,device:passed.device,
+    input:passed.candidate,source,invocation:plan.invocation.id,emitter,draw,unit:selected.unit,layers:selected.layers,
+    reducedFlash,edits,shots:panels,sweeps:3+scans+(whole?1:0),requestedResolution:measured.resolution,
+    limits:["Positive source weight after discard and depth, before later blending. No final-color attribution.",
+            "Raw keeps shader discard and soft fades. The difference isolates hardware depth rejection.",
+            "Row indices are local to this emitter at this tick. Different draws can share pixels and particles."]}

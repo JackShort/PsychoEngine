@@ -66,9 +66,11 @@ impl<'a> Turn<'a>{
             }
         }
         let actors=f["actors"].as_object_mut().ok_or("missing actors")?;
+        let projection=plan.root_only_view();
         let pose_view=plan.pose_view();
         for(id,member)in &store.members{
-            if pose_view.is_some_and(ActorView::empty){break}
+            if projection.is_some_and(ActorView::empty){break}
+            if projection.is_some_and(|v|!v.includes(id)){continue}
             if !actors.contains_key(id)&&stage.actors[id].receive==Some(false)&&member.bindings.is_empty(){continue}
             if let Some(projection)=pose_view{
                 // The SDK also includes static actors unless explicitly filtered.
@@ -146,7 +148,7 @@ impl<'a> Turn<'a>{
                 let mut actors=serde_json::Map::new();
                 if !view.empty(){
                     for (id,a) in self.frozen["actors"].as_object().ok_or("missing actors")?{
-                        actors.insert(id.clone(),view.project(a));
+                        if view.includes(id){actors.insert(id.clone(),view.project(a));}
                     }
                 }
                 base.insert("actors".into(),Value::Object(actors));
@@ -184,7 +186,7 @@ impl<'a> Turn<'a>{
             json!(self.plan.config.behaviors[module].read)
         };
         frame["mode"]=json!(mode);
-        if module=="world"&&self.plan.config.actor_view.as_ref().is_some_and(ActorView::empty)
+        if module=="world"&&self.plan.config.actor_view.as_ref().is_some_and(ActorView::filters_actors)
             && !self.stage.plugins.as_ref().map_err(Clone::clone)?.is_empty(){
             // A fixed, narrow generation lookup only for extension commands
             // by known name. Hidden nonreceivers remain outside the snapshot.

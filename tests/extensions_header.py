@@ -38,6 +38,14 @@ static inline uint32_t psy_range(uint32_t kind, uint32_t start, uint32_t count) 
     return (kind << 24) | (start << 12) | count;
 }
 
+/* Replace a declared array with count complete elements and a zero tail.
+ * Use a readable packed payload of count * element-width words, or NULL
+ * for count=0. Incompatible types, bounds or zero tails abort the call. */
+static inline int32_t psy_set_prefix(uint32_t entity, uint32_t component, uint32_t field,
+                                     uint32_t kind, const void *src, uint32_t count) {
+    return psy_v2_set_prefix(entity, component, field, (uintptr_t)src, psy_range(kind, 0, count));
+}
+
 /* selection=0 denotes a full field. psy_range never returns zero. */
 typedef PsyReadRequest PsyRead;
 static inline uint32_t psy_get_batch(const PsyRead *rows, uint32_t count) {

@@ -9,12 +9,17 @@ case "$mode" in
 esac
 out=target/client
 extras=""
+# wasm-bindgen adds function names back even with the Rust release profile's strip flag.
+# Keep symbols for local diagnostics and verification, omit only this custom section in games.
+symbols="--remove-name-section"
+if [ "$mode" = dev ]; then symbols=""; fi
 if [ "${2:-}" = "--verification" ]; then
   out=target/verification
   extras="--features verification"
+  symbols=""
 fi
 python3 -B scripts/release_env.py cargo build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
 mkdir -p "$out"
-wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name player "target/wasm32-unknown-unknown/$profile/player.wasm"
+wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "target/wasm32-unknown-unknown/$profile/player.wasm"
 python3 -B scripts/release_env.py verify "$out/player_bg.wasm"
 wc -c "$out/player_bg.wasm"

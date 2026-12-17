@@ -44,6 +44,17 @@ pub fn small(v:&Value)->Value{
     let b=serde_json::to_vec(v).unwrap_or_default();
     if b.len()>1024{json!({"digest":world::digest(&b),"bytes":b.len(),"abbreviated":true})}else{v.clone()}
 }
+/// Cursor ownership follows a logical query across CLI, MCP and scripts.
+/// Canonicalize just the request, never the ordered objects in game state.
+/// Removing keys by swap after sorting can reorder the remaining properties.
+pub fn page_query(a: &Value, omit: &[&str]) -> Value {
+    let mut query = crate::store::canonical_request(a);
+    if let Some(object) = query.as_object_mut() {
+        object.retain(|key, _| key != "cursor" && !omit.contains(&key.as_str()));
+    }
+    query
+}
+
 pub fn page(mut items:Vec<Value>,bind:&str,a:&Value)->Result<Value>{
     let total=items.len();
     let mut start=0;
@@ -61,4 +72,25 @@ pub fn page(mut items:Vec<Value>,bind:&str,a:&Value)->Result<Value>{
     let end=start+n;
     let rows:Vec<_>=items.drain(start..end).collect();
     Ok(json!({"rows":rows,"total":total,"source":bind,"truncated":end<total,"cursor":(end<total).then(||format!("{bind}:{end}"))}))
+}
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn page_keys_canonicalize_nested_filters_without_changing_the_source() {
+        let base = json!({"table":"actors","spec":[{"low":-1,"high":2}],"fields":["clip","id"],"limit":1});
+        let next = json!({"limit":2,"cursor":"token","fields":["clip","id"],"spec":[{"high":2.0,"low":-1}],"table":"actors"});
+        let saved = next.to_string();
+        let digest = |v: &Value| world::fingerprint(&page_query(v, &["limit"]));
+        assert_eq!(digest(&base), digest(&next));
+        assert_ne!(page_query(&base,&[]), page_query(&next,&[]));
+        assert_eq!(next.to_string(), saved);
+        let mut changed = next;
+        changed["fields"] = json!(["id", "clip"]);
+        assert_ne!(digest(&base), digest(&changed));
+        changed["fields"] = base["fields"].clone();
+        changed["spec"][0]["high"] = json!(2.000001);
+        assert_ne!(digest(&base), digest(&changed));
+    }
 }

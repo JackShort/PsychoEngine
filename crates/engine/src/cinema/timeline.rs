@@ -349,6 +349,9 @@ impl Shot {
         }
         self.range.map(|f| self.time(seq, f as f64))
     }
+    pub fn history_keys(&self) -> Vec<f64> {
+        self.rates().map_or_else(|| self.range.map(f64::from).to_vec(), retime::Map::monotone_keys)
+    }
     pub fn event_time(&self, seq: &Sequence, tick: f64) -> f64 {
         let at = self.origin(seq);
         if let Some(r) = self.rates() {

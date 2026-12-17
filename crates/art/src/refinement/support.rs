@@ -7,6 +7,7 @@ use super::{Group, Point};
 use crate::{Mesh, VERTEX_BYTES, Vec2, Vec3, scene::Geometry, vec2, vec3};
 use std::collections::{BTreeMap, BTreeSet};
 mod apertures;
+mod near;
 
 const MAIN: usize = 128;
 const SCATTER: usize = 160;
@@ -19,6 +20,9 @@ pub(crate) struct Support {
     bytes: usize,
     candidates: usize,
     samples: usize,
+    contour_samples: usize,
+    near_checks: usize,
+    near_bytes: usize,
     residual: usize,
     checks: usize,
 }
@@ -28,6 +32,11 @@ impl Default for Support {
             bytes: 256 * 1024,
             candidates: 48,
             samples: 180_000_000,
+            // A shared opt-in survey must never reduce the observations
+            // available to later, ordinary interior or section samplers.
+            contour_samples: 12_000_000,
+            near_checks: 32_000_000,
+            near_bytes: 0,
             // Additional model-space section work shared by all qualifying hierarchies.
             residual: 288_000_000,
             checks: 64_000_000,
@@ -338,6 +347,77 @@ impl Support {
 }
 
 impl Support {
+    pub(super) fn start_asset(&mut self, requested: usize) {
+        self.near_bytes = requested.min(32 * 1024);
+    }
+    pub(super) fn spare(&self) -> usize {
+        self.bytes
+    }
+    // A small deviation along the outer silhouette can grow into a deep
+    // omission when a camera approaches a large structure. Keep the most
+    // frequently uncovered source faces from a second, finer pilot. This
+    // runs only when the normal, interior-weighted path selected no work.
+    fn contour<T: Point>(
+        &mut self,
+        vertices: &[T],
+        low: &[u32],
+        packed: &BTreeMap<u32, u32>,
+        details: &[u32],
+        assignments: &[usize],
+        allowances: &mut [usize],
+    ) -> Option<Vec<Vec<u32>>> {
+        let limit = (low.len() / (3 * 16)).min(128);
+        if limit == 0 || self.bytes < 12 || self.contour_samples == 0 {
+            return None;
+        }
+        let Some(scores) =
+            scores::<256, 0, _>(vertices, low, vertices, details, &mut self.contour_samples)
+        else {
+            self.contour_samples = 0;
+            return None;
+        };
+        let mut ranked = scores
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, n)| n > 0)
+            .collect::<Vec<_>>();
+        ranked.sort_unstable_by_key(|&(i, n)| (u32::MAX - n, i));
+        let mut spans = vec![vec![]; allowances.len()];
+        let mut faces = low
+            .chunks_exact(3)
+            .map(|v| key(vertices, v))
+            .collect::<BTreeSet<_>>();
+        let mut added = BTreeSet::new();
+        let mut bytes = self.bytes.min(8 * 1024);
+        let mut count = 0;
+        for (i, _) in ranked {
+            if count >= limit || bytes < 12 {
+                break;
+            }
+            let root = assignments[i];
+            let tri = &details[3 * i..3 * i + 3];
+            if allowances[root] < 3 || faces.contains(&key(vertices, tri)) {
+                continue;
+            }
+            let new = tri
+                .iter()
+                .filter(|v| !packed.contains_key(*v) && !added.contains(*v))
+                .count();
+            let cost = 12 + new * std::mem::size_of::<T>();
+            if cost > bytes {
+                continue;
+            }
+            allowances[root] -= 3;
+            faces.insert(key(vertices, tri));
+            added.extend(tri.iter().copied());
+            spans[root].extend_from_slice(tri);
+            count += 1;
+            self.bytes -= cost;
+            bytes -= cost;
+        }
+        (count > 0).then_some(spans)
+    }
+
     /// Partition witnesses by the exact node that supplied the triangle.
     /// Only the owning root can submit a face, and only on a page miss.
     /// The immutable regular cut and its directed edges do not change.
@@ -347,6 +427,7 @@ impl Support {
         indices: &[Vec<u32>],
         group: &Group,
         packed: &BTreeMap<u32, u32>,
+        contour: bool,
     ) -> Option<Vec<Vec<u32>>> {
         let roots = group.roots as usize;
         if self.candidates == 0
@@ -398,7 +479,31 @@ impl Support {
             return None;
         };
         if !pilot.iter().any(|&n| n > 0) {
-            return None;
+            let prior = if contour {
+                self.contour(
+                    vertices,
+                    &low,
+                    packed,
+                    &details,
+                    &assignments,
+                    &mut allowances,
+                )
+            } else {
+                None
+            };
+            if self.near_bytes < 12 || self.near_checks == 0 || self.bytes < 12 {
+                return prior;
+            }
+            let mut spans = prior.unwrap_or_else(|| vec![vec![]; roots]);
+            near::Survey {
+                vertices,
+                low: &low,
+                packed,
+                details: &details,
+                assignments: &assignments,
+            }
+            .extend(self, &mut allowances, &mut spans);
+            return spans.iter().any(|f| !f.is_empty()).then_some(spans);
         }
         // A requested cut may contain a mix of intermediate and terminal
         // triangles. A simplification can fill a tiny opening present in
@@ -577,6 +682,94 @@ mod tests {
         (base, source)
     }
     #[test]
+    fn optional_contour_support_respects_owner_and_raw_limits() {
+        use crate::refinement::{Node, Settings};
+        let default = Settings::resolve(&serde_json::json!({})).unwrap().unwrap();
+        assert!(!default.contour_support);
+        let opt = Settings::resolve(&serde_json::json!({"clustered":{"contourSupport":true}}))
+            .unwrap()
+            .unwrap();
+        assert!(opt.contour_support);
+        let (low, _) = pair();
+        let mut high = low.clone();
+        high.cuboid(vec3(1.504, 0., 0.), vec3(0.008, 0.5, 0.5), 0xf0eaaf);
+        let rows = vec![
+            low.indices.clone(),
+            low.indices.clone(),
+            high.indices[low.indices.len()..].to_vec(),
+        ];
+        let nodes = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| Node {
+                geometry: [u32::from(i > 0), 0, row.len() as u32],
+                children: if i == 0 { [1, 2] } else { [0; 2] },
+                ..Node::default()
+            })
+            .collect();
+        let group = Group {
+            roots: 1,
+            nodes,
+            ..Group::default()
+        };
+        let cook = |b: &mut Support, option: bool| {
+            b.forest(&high.verts, &rows, &group, &BTreeMap::new(), option)
+        };
+        let mut ordinary = Support::default();
+        assert!(cook(&mut ordinary, false).is_none());
+        assert_eq!(ordinary.contour_samples, Support::default().contour_samples);
+        let mut budget = Support::default();
+        let chosen = cook(&mut budget, true).unwrap();
+        assert_eq!(budget.samples, ordinary.samples);
+        assert!(budget.contour_samples < ordinary.contour_samples);
+        assert_eq!(chosen[0].len(), 3);
+        assert!(rows[2].chunks_exact(3).any(|tri| tri == chosen[0]));
+        assert_eq!(
+            Support::default().bytes - budget.bytes,
+            12 + 3 * VERTEX_BYTES
+        );
+        assert_eq!(chosen, cook(&mut Support::default(), true).unwrap());
+        let mut exhausted = Support {
+            contour_samples: 1,
+            ..Support::default()
+        };
+        assert!(cook(&mut exhausted, true).is_none());
+        assert_eq!(exhausted.bytes, Support::default().bytes);
+        assert_eq!(exhausted.samples, ordinary.samples);
+        assert_eq!(exhausted.contour_samples, 0);
+
+        // The optional survey extends the committed contour in place.
+        // Exhaustion, including a failed probe, cannot remove that prefix.
+        let mut short = Support { near_checks: 1, ..Support::default() };
+        short.start_asset(1024);
+        assert_eq!(cook(&mut short, true).unwrap(), chosen);
+        assert_eq!(short.near_checks, 0);
+        assert_eq!(short.bytes, budget.bytes);
+        let mut close = Support::default();
+        close.start_asset(1024);
+        let result = cook(&mut close, true).unwrap();
+        assert!(result[0].starts_with(&chosen[0]));
+        assert!(result[0].len() > chosen[0].len());
+        assert!(result[0].len() - chosen[0].len() <= rows[0].len() / 5);
+        assert_eq!(close.samples, budget.samples);
+        assert_eq!(close.contour_samples, budget.contour_samples);
+        let mut all = BTreeSet::new();
+        for tri in result[0].chunks_exact(3) {
+            assert!(rows[2].chunks_exact(3).any(|source| source == tri));
+            assert!(all.insert(key(&high.verts, tri)));
+        }
+        let vertices = result[0].iter().copied().collect::<BTreeSet<_>>().len();
+        assert_eq!(Support::default().spare() - close.spare(),
+            vertices * VERTEX_BYTES + result[0].len() * 4);
+        assert_eq!(budget.bytes - close.bytes, 1024 - close.near_bytes);
+        let checks = close.near_checks;
+        close.start_asset(0);
+        assert_eq!(close.near_bytes, 0);
+        assert_eq!(close.near_checks, checks);
+        assert_eq!(close.contour_samples, budget.contour_samples);
+    }
+
+    #[test]
     fn actual_source_faces_only_with_an_unmodified_regular_range() {
         let (base, source) = pair();
         let build = || {
@@ -655,7 +848,7 @@ mod tests {
             ..Group::default()
         };
         let output = Support::default()
-            .forest(&high.verts, &rows, &group, &BTreeMap::new())
+            .forest(&high.verts, &rows, &group, &BTreeMap::new(), false)
             .unwrap();
         assert!(output[0].is_empty());
         assert!(!output[1].is_empty());
@@ -734,7 +927,7 @@ mod tests {
             ..Group::default()
         };
         let out = Support::default()
-            .forest(&high.verts, &rows, &g, &BTreeMap::new())
+            .forest(&high.verts, &rows, &g, &BTreeMap::new(), false)
             .unwrap();
         assert_eq!(out.len(), 1);
         assert!(out[0].len() + first <= g.capacity());

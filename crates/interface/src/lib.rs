@@ -395,7 +395,7 @@ impl Surface {
                         }
                         if cmd["name"] == "camera" {
                             let lens = &cmd["data"]["lens"];
-                            if !lens["grade"].is_null() || !lens["optics"].is_null() {
+                            if !lens["grade"].is_null() || !lens["optics"].is_null() || !lens["arm"].is_null() {
                                 let checked: world::Lens = serde_json::from_value(lens.clone())
                                     .map_err(|e| format!("invalid camera lens: {e}"))?;
                                 checked.validate()?;

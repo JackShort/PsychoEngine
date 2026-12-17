@@ -350,8 +350,8 @@ fn compile_inner(def: &Value) -> Res<(Program, Value)> {
         }
     }
     if let Some(stage) = def.get("stage") {
-        if stage != "update" && stage != "particleUpdate" {
-            return Err("stage expects particleUpdate".into());
+        if stage != "update" && stage != "particleUpdate" && stage != "particleSpawn" && stage!="particleEvent" {
+            return Err("stage expects particleSpawn, particleEvent or particleUpdate".into());
         }
     }
     let source = def["source"]
@@ -401,13 +401,15 @@ fn compile_inner(def: &Value) -> Res<(Program, Value)> {
         )
     };
     let shader_name = format!("vfx_mod_{suffix}");
-    let shader = wgsl::lower(&shader_name, &b.program, &mut b.locations)?;
+    let response = def["stage"] == "particleEvent";
+    let spawn = response || def["stage"] == "particleSpawn";
+    let shader = wgsl::lower(&shader_name, &b.program, &mut b.locations, spawn, response)?;
     let reads: Vec<_> = b.reads.iter().collect();
     let writes: Vec<_> = b.writes.keys().collect();
     let slots = b
         .fields
         .iter()
-        .filter(|(_, v)| v.index >= field::CUSTOM)
+        .filter(|(_, v)| (field::CUSTOM..field::EVENT_POSITION).contains(&v.index))
         .map(|(k, v)| {
             (
                 k,
@@ -415,7 +417,8 @@ fn compile_inner(def: &Value) -> Res<(Program, Value)> {
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let report = json!({"version":1,"id":name,"sourceName":function,"stage":"particleUpdate","ir":"VIR1",
+    let stage = if response {"particleEvent"} else if spawn {"particleSpawn"} else {"particleUpdate"};
+    let report = json!({"version":1,"id":name,"sourceName":function,"stage":stage,"ir":"VIR1",
      "bytes":b.program.words[2]*4,"reservedBytes":4096,"instructions":b.program.words[1],"unitsPerParticle":b.cost,
      "reads":reads,"writes":writes,"outputTypes":b.writes,"inputs":b.used,"attributes":slots,"initial":b.initial,
      "sourceMap":b.locations,"backends":["cpu","wgsl"],"gpuOnly":false,

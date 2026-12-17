@@ -208,6 +208,59 @@ function probe(f,e,position,room,listener,open) {
   return facts
 }
 
+// The two endpoint velocities, relative to stationary air. Fixed portals
+// bend the ray. A change in route length is never interpreted as movement.
+function motion(f,e,s,listener,cut,audible){
+  const prev=s.doppler, at=s.at, ear=listener.at, path=s.facts.path
+  const d={tick:f.tick,at,ear,ratio:1,limited:false,reason:"initial"}
+  s.doppler=d
+  if(!audible){d.reason="inactive";return}
+  if(cut)d.reason="cut"
+  else if(prev){
+    const a=sub(at,prev.at), b=sub(ear,prev.ear)
+    const from=sub(at,path.length?A.portals[path[path.length-1]].at:ear)
+    const to=sub(path.length?A.portals[path[0]].at:at,ear)
+    if(60*Math.max(size(a),size(b))>=0.95*A.speed)d.reason="speed"
+    else if(Math.min(size(from),size(to))<0.001)d.reason="coincident"
+    else {
+      d.sourceAwayMps=60*dot(a,unit(from))
+      d.listenerTowardMps=60*dot(b,unit(to))
+      d.unclamped=(A.speed+d.listenerTowardMps)/(A.speed+d.sourceAwayMps)
+      const range=e.doppler
+      d.ratio=Math.max(range.min,Math.min(range.max,Math.round(d.unclamped*1e6)/1e6))
+      d.limited=d.unclamped<range.min||d.unclamped>range.max
+      d.reason=path.length?"portal":"direct"
+    }
+  }
+}
+
+// Keep every authored start, stop and beat on time. Six newly started
+// stems changing section plus three moving emitters can otherwise issue
+// 33 events. Only pitch targets can wait, always using the newest pose.
+const moving=A&&A.emitters.some(e=>!!e.doppler)
+function transport(f){
+  let left=32
+  return {
+    tick:f.tick,scene:q=>f.scene(q),remaining:()=>left,
+    sound(cue,options){left-=1;f.sound(cue,options)},
+    stopSound(id,offset=0){left-=1;f.stopSound(id,offset)},
+    soundParameter(id,value,offset=0){left-=1;f.soundParameter(id,value,offset)}
+  }
+}
+function applyMotion(bus,state){
+  for(const e of A.emitters){
+    if(!e.doppler)continue
+    const s=state.sources[e.id],d=s.doppler
+    d.deferred=false
+    // Unity is the graph default. Repeating a target would reset its ramp.
+    if(d.reason==="inactive"||d.ratio===(s.controls.rate??1))continue
+    if(bus.remaining()===0){d.deferred=true;continue}
+    bus.soundParameter(e.voice+"_rate",d.ratio)
+    s.controls.rate=d.ratio
+  }
+  state.commands=32-bus.remaining()
+}
+
 function queueGate(s,on,now,transit){
   insist(s.queue.length<32,"too many source gate changes in flight")
   const raw=now+transit
@@ -234,6 +287,11 @@ function source(f,s,e,request,listener,open,changed,now,state){
     s.room=request.room
   }
   if(request.at)s.at=point(request.at)
+  if(e.doppler){
+    insist(request.cut===undefined||typeof request.cut==="boolean","source cut needs a boolean")
+    insist(listener.cut===undefined||typeof listener.cut==="boolean","listener cut needs a boolean")
+    if(request.cut||listener.cut)changed=true
+  }
   const monitor=on||s.playing||s.queue.length
   if(!s.facts||changed||fire||on!==s.enabled||(monitor&&f.tick>=s.nextProbe)){
     s.facts=probe(f,e,s.at,s.room,listener,open)
@@ -253,6 +311,7 @@ function source(f,s,e,request,listener,open,changed,now,state){
       }
     }
   }
+  if(e.doppler)motion(f,e,s,listener,request.cut||listener.cut,monitor||s.queue.length)
   function finishBefore(end){
     if(s.end&&s.end<end){
       insist(s.end>=now,"late sample release")
@@ -285,11 +344,12 @@ function step(f,prior,options={}) {
   const now=f.tick*800
   s.tick=f.tick
   s.queries=0
-  if(M)s.music=score(f,s.music,options,now)
+  const bus=moving?transport(f):f
+  if(M)s.music=score(bus,s.music,options,now)
   if(A){
     const l=options.listener
     insist(l&&has(A.rooms,l.room),"listener needs a declared room")
-    const listener={room:l.room,at:point(l.at),right:l.right?unit(point(l.right)):[1,0,0],body:l.body}
+    const listener={room:l.room,at:point(l.at),right:l.right?unit(point(l.right)):[1,0,0],body:l.body,cut:l.cut}
     let changed=s.room!==l.room
     s.room=l.room
     if(!prior)for(const id of Object.keys(A.portals))s.portals[id]=A.portals[id].open
@@ -303,8 +363,9 @@ function step(f,prior,options={}) {
     const emit=options.sources||{}
     for(const id of Object.keys(emit))insist(A.emitters.some(v=>v.id===id),"unknown source")
     for(const e of A.emitters){
-      s.sources[e.id]=source(f,s.sources[e.id],e,emit[e.id]||{},listener,s.portals,changed,now,s)
+      s.sources[e.id]=source(bus,s.sources[e.id],e,emit[e.id]||{},listener,s.portals,changed,now,s)
     }
+    if(moving)applyMotion(bus,s)
     s.totalQueries+=s.queries
   }
   return s

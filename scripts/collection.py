@@ -62,8 +62,9 @@ def player(engine, folder, out, meta):
     game = check_id(meta["id"])
     build = receipt["build"]
     src = Path(receipt["export"]).resolve(strict=True)
-    if ".engine" in src.parts or not receipt["routes"] or \
-        {r["runner"] for r in receipt["routes"]}!={"native","browser"} or \
+    runs = [(r["name"], r["runner"]) for r in receipt["routes"]]
+    pairs = {(name, mode) for name, _ in runs for mode in ("native", "browser")}
+    if ".engine" in src.parts or not runs or len(runs) != len(pairs) or set(runs) != pairs or \
         any(r["verdict"]!="pass" for r in receipt["routes"]):
         raise ValueError("Expected an exported game with passing native and browser routes")
     checked = verify(engine, src)

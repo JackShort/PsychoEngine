@@ -12,7 +12,7 @@ function worker(materials,quality='standard'){
   const demand=new Float32Array(128)
   return vm.runInNewContext(runtime.slice(start,end)+`
     ;({reset:queueMaterials,next:nextMaterial,get size(){return materialRequests.length},demand})
-  `,{materialRequests:[],quality,renderer:{materialDemand:()=>demand},scenery:{materials},demand})
+  `,{materialRequests:[],quality,skyMap:null,backgroundRequest:false,renderer:{materialDemand:()=>demand},scenery:{materials},demand})
 }
 test('dispatch follows camera changes and stays behind resident detail',()=>{
   const layers=[{slot:17,flags:32},{slot:0,flags:0},{slot:8,flags:32,detailEdge:2048},
@@ -59,5 +59,54 @@ test('renumbering import slots preserves priority and stable ties',()=>{
     for(const slot of ids)w.demand[slot]=.1
     w.demand[ids[2]]=.3
     assert.deepEqual([w.next().slot,w.next().slot,w.next().slot],[ids[2],ids[0],ids[1]])
+  }
+})
+test('connection and device recovery query the new coarse map before dispatch',async()=>{
+  const materials=[{slot:19,flags:3},{slot:81,flags:16},{slot:7,flags:32,detailEdge:1024}]
+  const begin=runtime.indexOf('async function connect()')
+  assert(begin>=0&&begin<start)
+  for(const quality of ['compact','standard']){
+    const context={
+      quality,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
+      nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
+      output:{},g:{},base:null,humans:null,horses:null,coarseMaterials:{19:64,81:256,7:64},
+      width:640,height:360,scale:1,renderer:null,interfacePack:null,skyMap:null,
+      backgroundRequest:false,fixedProducts:false,discardArm(){},
+      Renderer:{connect:async()=>{
+        const levels=new Uint32Array(128)
+        return {
+          materials:initial=>Object.assign(levels,initial),
+          residentMaterials:()=>levels.slice(),free(){}
+        }
+      }}
+    }
+    const run=vm.runInNewContext(runtime.slice(begin,end)+
+      '\n;({connect,requests:()=>materialRequests})',context)
+    await run.connect()
+    const packets=()=>Array.from(run.requests(),p=>[p.slot,p.edge])
+    assert.deepEqual(packets(),quality==='compact'?[[19,256],[7,256]]:[[19,512],[81,512],[7,512],[7,1024]])
+    // The lost device's upgraded layers must not suppress the fresh downloads.
+    context.renderer.materials({19:512,81:512,7:1024})
+    const initial=packets()
+    await run.connect()
+    assert.deepEqual(packets(),initial)
+  }
+})
+test('only a Standard world with a matching base requests a background, including after recovery',()=>{
+  for(const quality of ['compact','standard']){
+    const context={quality,scenery:{materials:[],backgroundWidth:4096},
+      skyMap:new Uint8Array([1]),backgroundRequest:false,materialRequests:[]}
+    const reset=vm.runInNewContext(runtime.slice(start,end)+'\n;queueMaterials',context)
+    reset()
+    assert.equal(context.backgroundRequest,quality==='standard')
+    context.skyMap=null
+    reset()
+    assert.equal(context.backgroundRequest,false)
+    context.skyMap=new Uint8Array([1])
+    reset()
+    assert.equal(context.backgroundRequest,quality==='standard')
+    delete context.scenery.backgroundWidth
+    reset()
+    assert.equal(context.backgroundRequest,false)
   }
 })

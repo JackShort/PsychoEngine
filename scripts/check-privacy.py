@@ -1,23 +1,16 @@
 """Reject private documents in a staged tree or in every ancestor of a tip."""
 import argparse
-import hashlib
+import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import private_documents as privacy
 
 ROOT = Path(__file__).resolve().parents[1]
-BLOCKED = set((ROOT/"scripts/private-content.sha256").read_text().split())
-LINK = re.compile(rb"(?:docs[/\\]design/|outputs/(?:[a-z-]+-plugin\.md|engine-(?:design|requirements)\.))",re.I)
 
 def git(*args):
     return subprocess.check_output(["git","--no-replace-objects",*args],cwd=ROOT)
-
-def validate_path(path):
-    path = "/"+path.replace("\\","/").casefold()
-    if ("/docs/design/" in path or "/private-design/" in path or
-            re.search(r"/engine-(?:design|requirements)\.(?:md|html?)$",path)):
-        raise ValueError("private document path in Git tree")
 
 def staged():
     for row in git("ls-files","--stage","-z").split(b"\0"):
@@ -34,7 +27,13 @@ def history(tips):
     for tip in tips:
         if tip != "--all":
             git("rev-parse","--verify","--end-of-options",tip+"^{commit}")
-    for root in set(git("log","--format=%T",*tips,"--").splitlines()):
+    # Commit messages are visible even if no tracked file uses the name.
+    rows = git("log","--no-show-signature","--format=%T%x00%B","-z",*tips,"--").split(b"\0")
+    if rows.pop() or len(rows)%2:
+        raise ValueError("malformed commit history")
+    for body in rows[1::2]:
+        privacy.check("commit.txt",body)
+    for root in set(rows[::2]):
         for row in git("ls-tree","-rz",root).split(b"\0"):
             if row:
                 metadata,path = row.split(b"\t",1)
@@ -46,14 +45,14 @@ def check(items):
     refs = {}
     for oid,name in items:
         path = name.decode("utf-8","surrogateescape")
-        validate_path(path)
-        refs[oid] = refs.get(oid,False) or path.lower().endswith((".md",".rst",".html",".txt"))
+        privacy.validate_path(path)
+        refs.setdefault(oid,set()).add(path)
     if not refs:
         return 0
     process = subprocess.Popen(["git","--no-replace-objects","cat-file","--batch"],cwd=ROOT,
                                stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     try:
-        for oid,prose in refs.items():
+        for oid,names in refs.items():
             process.stdin.write(oid+b"\n")
             process.stdin.flush()
             header = process.stdout.readline().split()
@@ -62,10 +61,8 @@ def check(items):
             data = process.stdout.read(int(header[2]))
             if process.stdout.read(1)!=b"\n":
                 raise ValueError("incomplete Git object")
-            if hashlib.sha256(data).hexdigest() in BLOCKED:
-                raise ValueError("known private document content in Git tree")
-            if prose and LINK.search(data):
-                raise ValueError("link to private document in Git tree")
+            for name in names:
+                privacy.check(name,data)
     finally:
         process.stdin.close()
         process.stdout.close()
@@ -74,14 +71,48 @@ def check(items):
         raise ValueError("Git object reader failed")
     return len(refs)
 
+def plugin_sources(root):
+    # Include ignored and untracked allowlisted files without scanning
+    # build directories, editable source projects or the entire checkout.
+    root = root.absolute()
+    if root.is_symlink():
+        raise ValueError("invalid plugin root")
+    for package in sorted(root.iterdir()):
+        if package.is_symlink():
+            raise ValueError("linked plugin source folder")
+        manifest = package / "plugin.json"
+        if not package.is_dir() or not manifest.exists():
+            continue
+        doc = json.loads(privacy.payload("plugin.json",manifest))
+        for name in doc["files"]:
+            path = package / name
+            if Path(name).is_absolute() or ".." in Path(name).parts or path.resolve()!=path:
+                raise ValueError("invalid plugin source")
+            privacy.payload(name,path)
+
+def artifacts(root):
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError("invalid artifact directory")
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("linked artifact")
+        if not path.is_dir():
+            privacy.payload(path.relative_to(root).as_posix(),path)
+
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     exclusive=cli.add_mutually_exclusive_group()
     exclusive.add_argument("--staged",action="store_true")
     exclusive.add_argument("--push",action="store_true",help="read Git pre-push rows on stdin")
     exclusive.add_argument("--all",action="store_true")
+    exclusive.add_argument("--plugins",action="store_true",help="check each plugin's declared package inputs")
+    exclusive.add_argument("--artifacts",type=Path,help="check all files in a generated staging directory")
     cli.add_argument("tip",nargs="?")
     args=cli.parse_args()
+    if args.plugins:
+        return plugin_sources(ROOT/"plugins")
+    if args.artifacts:
+        return artifacts(args.artifacts)
     if args.push:
         tips=[line.split()[1] for line in sys.stdin if line.strip()]
         tips=[v for v in tips if v.strip("0")]

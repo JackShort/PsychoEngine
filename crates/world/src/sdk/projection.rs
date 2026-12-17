@@ -21,6 +21,32 @@ pub enum ViewMode {
 pub struct Projection {
     pub fields: Set<String>,
     pub components: Set<String>,
+    /// None selects the entire ordinary receiving set. An explicit [] selects no IDs.
+    #[serde(
+        default,
+        deserialize_with = "actor_ids",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ids: Option<Set<String>>,
+}
+
+fn actor_ids<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Set<String>>, D::Error> {
+    use serde::de::Error;
+    let values = Vec::<String>::deserialize(d)?;
+    if values.len() > 512 {
+        return Err(D::Error::custom("actorView.ids permits at most 512 IDs"));
+    }
+    let mut ids = Set::new();
+    for id in values {
+        if !valid_id(&id) || !ids.insert(id) {
+            return Err(D::Error::custom(
+                "actorView.ids requires distinct valid actor IDs",
+            ));
+        }
+    }
+    Ok(Some(ids))
 }
 
 impl TryFrom<Value> for ActorView {
@@ -38,6 +64,13 @@ impl TryFrom<Value> for ActorView {
 impl ActorView {
     pub fn validate(&self, config: &Config) -> Result<()> {
         if let Self::Fields(spec) = self {
+            if spec
+                .ids
+                .as_ref()
+                .is_some_and(|ids| ids.len() > 512 || ids.iter().any(|id| !valid_id(id)))
+            {
+                return Err("actorView.ids permits at most 512 valid actor IDs".into());
+            }
             for key in &spec.fields {
                 if !matches!(
                     key.as_str(),
@@ -89,6 +122,19 @@ impl ActorView {
 
     pub fn empty(&self) -> bool {
         matches!(self, Self::Mode(ViewMode::None))
+            || matches!(self, Self::Fields(p) if p.ids.as_ref().is_some_and(Set::is_empty))
+    }
+
+    pub(crate) fn filters_actors(&self) -> bool {
+        matches!(self, Self::Mode(ViewMode::None))
+            || matches!(self, Self::Fields(p) if p.ids.is_some())
+    }
+
+    pub(crate) fn includes(&self, id: &str) -> bool {
+        match self {
+            Self::Mode(m) => matches!(m, ViewMode::Handles),
+            Self::Fields(p) => p.ids.as_ref().is_none_or(|ids| ids.contains(id)),
+        }
     }
 
     pub fn readable(&self) -> Value {
@@ -170,10 +216,14 @@ impl ActorView {
 }
 
 impl Plan {
-    pub(crate) fn pose_view(&self) -> Option<&ActorView> {
+    /// Behavior dispatch also needs the frozen snapshot when any module is present.
+    pub(crate) fn root_only_view(&self) -> Option<&ActorView> {
         self.config
             .actor_view
             .as_ref()
-            .filter(|v| self.config.behaviors.is_empty() && v.pose_only())
+            .filter(|_| self.config.behaviors.is_empty())
+    }
+    pub(crate) fn pose_view(&self) -> Option<&ActorView> {
+        self.root_only_view().filter(|v| v.pose_only())
     }
 }

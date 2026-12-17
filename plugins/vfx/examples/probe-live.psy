@@ -1,5 +1,5 @@
 // This only reads from an existing development game. Pass a read attachment.
-const {attachment,document,handle,parameters,requestedTick,capture}=ctx.input
+const {attachment,document,handle,parameters,requestedTick,capture,measureDraw}=ctx.input
 const src=[{id:"source",document}]
 // A rollback can put the active plan on a revision other than the project head.
 const revision=ctx.input.inputRevision??ctx.revision
@@ -8,8 +8,12 @@ const pin=docs.rows.find(row=>row.document===document)
 if(!pin?.active||!pin.compiled)throw Error("VFX document is not active at this revision")
 const cook=(method,args)=>call("plugin.cook",{id:"vfx",revision,method,
     sha256:pin.release,args,files:src,requestKey:ctx.task+"/"+method})
-const plan=await cook("inspect",{handle,parameters,particles:2})
+const plan=await cook("inspect",{handle,parameters,particles:2,grid:ctx.input.grid})
 const query={attachment,...plan.report.query}
+if(measureDraw!==undefined){
+    if(typeof measureDraw!=="string"||!measureDraw.length)throw Error("measureDraw needs a VFX draw pass ID")
+    query.measureDraw={plugin:"vfx",pass:measureDraw}
+}
 const observed=capture
   ? await call("runtime.capture",{...query,requestKey:ctx.task+"/image"})
   : await call("runtime.query",query)
@@ -21,6 +25,12 @@ const compact={
     stamp:observed.stamp,build:observed.build,revision:observed.revision,instance:observed.instance,
     renderer:{extensions:observed.renderer.extensions},
     extensionQueries:observed.extensionQueries,gpuRanges:observed.gpuRanges
+}
+if(measureDraw!==undefined){
+    const c=observed.coverage
+    if(c&&!c.unavailable&&(c.pass!==measureDraw||c.plugin!=="vfx"||c.tick!==observed.stamp.tick||c.frame!==observed.stamp.gpuFrame))
+        throw Error("Draw coverage does not match the requested pass and observed frame")
+    compact.coverage=c??{unavailable:"no live draw attachment returned"}
 }
 const report=await cook("explain",{observation:compact,requestedTick,expectedInputDigest:pin.compiled})
 return {document,source:report.report.digest,profile:report.report.diagnostics,

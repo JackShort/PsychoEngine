@@ -4,9 +4,11 @@ use art::radiance::{self as map, LUT_WIDTH, TOP};
 use glam::Vec4;
 use wgpu as w;
 mod solver;
+mod background;
 use world::climate::light::Quality;
 
 pub struct Dome {
+    background: background::Background,
     texture: w::Texture,
     pub view: w::TextureView,
     pub panorama: bool,
@@ -76,6 +78,7 @@ impl Dome {
             ready: false,
             filtered: false,
             diffuse: [Vec4::ZERO; 9],
+            background: Default::default(),
         }
     }
     pub fn install(&mut self, q: &w::Queue, file: &[u8]) -> Result<(), String> {
@@ -136,6 +139,7 @@ impl Dome {
         self.diffuse = data.bands;
         self.filtered = data.brdf.is_some();
         self.ready = true;
+        self.reset_background(file);
         Ok(())
     }
 }

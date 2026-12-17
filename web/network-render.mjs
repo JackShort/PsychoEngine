@@ -24,7 +24,7 @@ function indexOf(bytes){
 async function bundle(get,folder,compact,sky){
   const read=name=>get(folder+name)
   const graph=decode(await read('scenery.json'))
-  const {actors=[],materials=[],pages=[]}=JSON.parse(graph)
+  const {actors=[],materials=[],pages=[],backgroundWidth}=JSON.parse(graph)
   const actor=id=>actors.includes(id)?read('actors/'+id+'.act'):empty
   const [base,human,horse,coarse,dome]=await Promise.all([read('scenery/foundation.mesh'),
     actor('human'),actor('horse'),materials.length?read('materials/coarse.mat'):empty,sky?read('world.sky'):empty])
@@ -33,6 +33,7 @@ async function bundle(get,folder,compact,sky){
   for(const page of pages)if(page.id!==0)chunks.push([page.id,await read('scenery/'+page.name+'.mesh')])
   const detail=compact?[]:materials.filter(layer=>layer.detailEdge).map(layer=>({
     slot:layer.slot,edge:layer.detailEdge,path:folder+'materials/'+layer.slot+'-'+layer.detailEdge+'.mat'}))
+  if(!compact&&sky&&backgroundWidth)detail.push({background:true,path:folder+'background.sky'})
   return {base,human,horse,coarse,dome,graph,fine,chunks,detail}
 }
 function install(gpu,b){
@@ -225,14 +226,25 @@ export class NetworkView{
   // A late response belongs only to the exact level bundle that queued it.
   async #upgrade(){
     const queue=this.#detail
-    const {slot,edge,path}=queue.shift()
+    const item=queue.shift()
+    const {slot,edge,path}=item
     this.#detailBusy=true
     try{
+      if(item.background){
+        if(!item.data){
+          const bytes=await this.#get(path)
+          if(this.closed||this.loading||this.#detail!==queue)return
+          item.data=Player.prepare_background(bytes)
+        }
+        item.offset=this.#renderer.backgroundSlice(item.data,item.offset??0)
+        if(item.offset)queue.push(item)
+        return
+      }
       if(this.#renderer.residentMaterials()[slot]>=edge)return
       const bytes=await this.#get(path)
       if(!this.closed&&!this.loading&&this.#detail===queue)this.#renderer.materials(bytes)
     }catch{
-      if(this.#detail===queue)this.#detailMissing.push({slot,edge})
+      if(this.#detail===queue)this.#detailMissing.push(item.background?{background:true}:{slot,edge})
     }finally{this.#detailBusy=false}
   }
   draw({camera,alpha=1,cut=false,interface:ui,selected=[]}={}){

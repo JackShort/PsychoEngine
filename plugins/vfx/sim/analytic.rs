@@ -28,12 +28,13 @@ pub fn sample_motion(
     if e.flags & LOCAL != 0 {
         return Err(SampleError::Space);
     }
-    if e.inherit != 0. || e.width_param != 0 || e.tint_param != 0 || e.flags & 0xff00 != 0 {
+    if e.inherit != 0. || e.width_param != 0 || e.tint_param != 0 || e.flags & 0xff00 != 0
+        || p.magic==plan::CHOICE_MAGIC && p.choices.shapes[ei]!=0 {
         return Err(SampleError::Dynamic);
     }
     let mut dv = [0.; 3];
     for (i, m) in e.modules[..e.module_count as usize].iter().enumerate() {
-        if m.param != 0 {
+        if m.param != 0 || p.magic==plan::CHOICE_MAGIC&&m.curve!=0&&p.choices.curves[m.curve as usize-1]!=0 {
             return Err(SampleError::Module(i));
         }
         match m.op {
@@ -61,7 +62,8 @@ pub fn sample_motion(
         .ok_or(SampleError::Emitter)?;
     let salt = spawn::salt(p, ei, control::instance_seed(p, first, seed));
     let birth = hash(salt ^ ordinal);
-    let origin = add(anchor, spawn::shape(p, ei, e, birth));
+    let instance=Instance::default();
+    let origin = add(anchor, spawn::shape(p, ei, e, birth,&instance));
     let velocity = spawn::velocity(e, birth);
     let at = |t: f32| {
         add(
@@ -87,7 +89,7 @@ pub fn sample_motion(
         ..Particle::default()
     };
     if !finite(a.body.previous)
-        || !output::appearance(p, e, &Instance::default(), &mut a, update::Stages::new(e))
+        || !output::appearance(p, e, &instance, &mut a, update::Stages::new(e))
     {
         return Err(SampleError::Nonfinite);
     }

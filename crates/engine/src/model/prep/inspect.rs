@@ -128,10 +128,7 @@ pub fn inspect(root: &DiskPath, p: &Project, revision: &str, op: &str, a: &Value
     let part = a.int("piece", 0)? as usize;
     let Sample {pose,status,control,seconds,clip:_} = sample(data,asset,a)?;
     let xf=correction(model);
-    let mut query = a.clone();
-    for key in ["limit", "cursor", "session", "revision"] {
-        query.as_object_mut().unwrap().remove(key);
-    }
+    let query = crate::error::page_query(a, &["limit", "session", "revision"]);
     let bind = world::fingerprint(&(revision, op, &asset.digest, &query));
     let mut result = match table {
         "motion" => search::page(asset, a, &bind)?,

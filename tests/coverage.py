@@ -47,9 +47,12 @@ def definition():
     saturated=layer("saturated",2050,"none","add","return OESurface(vec4f(.0001,.0001,.0001,.01),vec4f(0.));")
     saturated["source"]=saturated["source"].replace("a[i],",
         "vec2f(-1.,1.)+(a[i]+1.)*oe.screen.zw*vec2f(.75,-.75),")
+    # A measured draw beyond the abbreviated 16-pass report must remain
+    # inspectable even if every earlier pass belongs to this package.
+    padding=[dict(hidden,id=f"noop{i}")for i in range(14)]
     doc["capabilities"]=["gpu.frame","gpu.render"]
-    doc["gpu"]=dict(abi=1,budget=dict(bytes=400,invocations=0,vertices=18+2050*3),
-        resources={},passes=[occluder,planes,hidden,saturated])
+    doc["gpu"]=dict(abi=1,budget=dict(bytes=400,invocations=0,vertices=18+2050*3+len(padding)*3),
+        resources={},passes=[occluder,*padding,hidden,planes,saturated])
     return doc
 
 def author(dest,engine):
@@ -86,6 +89,10 @@ def exercise(c,out,auth,profile,width,height):
             assert not row.get("coverage")
             continue
         data=row["coverage"]
+        package=next(p for p in row["passes"] if p["id"]=="resonance")
+        assert package["truncated"] and len(package["passes"])==16
+        target=next(p for p in package["passes"] if p["name"]=="plugin.resonance."+mode)
+        assert target["executed"]
         assert data["frame"]==row["frame"] and data["tick"]==row["tick"]
         assert data["size"]==[width,height] and data["bytes"]==4*n
         a,b=data["depthPassed"],data["positiveWeight"]

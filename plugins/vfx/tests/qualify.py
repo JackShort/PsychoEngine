@@ -105,6 +105,40 @@ def check_events(load, pin):
     return result
 
 
+def check_choices(folder, load, pin):
+    def read(part):
+        return load("choices/"+part)
+    identity = read("pins")
+    assert all(identity[k] == pin[k] for k in ("engine", "player", "sdk", "release"))
+    author = read("author")
+    assert author["release"] == pin["release"] and author["playerSha256"] == pin["player"]
+    history = read("epochs")["events"]
+    assert [(r["tick"], r["ordinal"]) for r in history] == [(24, 1), (29, 0), (34, 1)]
+    assert history[1]["refusal"]
+    largest = read("maximum")
+    migrated = largest["migration"]["result"]
+    assert (migrated["status"], migrated["keptInstances"], migrated["keptParameters"]) == (1, 16, 256)
+    assert len(largest["rows"]) == 16 and all(r["value"]["value"][0] == 255 for r in largest["rows"])
+    result = dict(build=author["build"], preserved=migrated["keptParameters"], profiles={})
+    for profile in ("standard", "compact"):
+        capture = read("choices-"+profile)
+        assert capture["profile"] == profile and capture["build"] == author["build"]
+        assert all(capture[k] == pin[k] for k in ("player", "release"))
+        frames = {v["label"]: v for v in capture["frames"]}
+        assert len(frames) == len(capture["frames"]) == 7
+        for label, frame in frames.items():
+            assert frame["filename"] == f"choices-{profile}-{label}.png"
+            assert folder("choices/"+frame["filename"]).is_file()
+        assert frames["ice19"]["rgbaSha256"] == frames["idle19"]["rgbaSha256"]
+        for key in ("rgbaSha256", "records", "digest"):
+            assert frames["ice50"][key] == frames["restored50"][key]
+        diff = capture["vsIdle"]
+        assert not diff["19"]["changed"] and not capture["restored"]["changed"]
+        assert all(diff[t]["visible"] >= 50 and diff[t]["gain"][2] > 0 for t in ("21","50"))
+        result["profiles"][profile] = dict(difference=diff, restored=frames["ice50"]["rgbaSha256"])
+    return result
+
+
 def check_epochs(load, pin):
     item=load("epochs/pins")
     assert all(pin[k]==item[k] for k in ("sdk","engine","player","release"))
@@ -216,7 +250,8 @@ def check(root, tag, sdk, package, sim):
     pin = load("f/pins")
     assert pin["sdk"] == fingerprint(sdk / "sdk.json")
     assert pin["player"] == fingerprint(sdk / "target/client/player_bg.wasm")
-    assert pin["engine"] == fingerprint(sdk / "bin/outer-engine")
+    from pinned import cli as native_cli
+    assert pin["engine"] == fingerprint(native_cli(sdk))
     assert fingerprint(package / "bin/guest.wasm") == fingerprint(folder("sim/guest.wasm"))
     discovery = load("discovery/evidence")
     assert discovery["sha256"] == pin["release"]
@@ -347,6 +382,8 @@ def check(root, tag, sdk, package, sim):
         contract=load("f/mcp")
         assert source["version"]==contract["reported"]["version"]
         result["packageVersion"]=source["version"]
+        if "presets/prism-fan.json" in source["files"]:
+            result["choices"]=check_choices(folder,load,pin)
         if "lights.write" in source["permissions"]:
             result["lights"]=check_lights(root, folder, load, pin)
         if "presets/cooling-sparks.json" in source["files"]:
@@ -358,7 +395,12 @@ def check(root, tag, sdk, package, sim):
             result["diagnosis"]=check_priority(load,pin)
         checks=load("documentation/evidence")
         assert checks["sha256"]==release and checks["sdk"]==result["sdk"]
-        assert set(checks["programs"])=={"self","variant","mismatch","resources","repair","quickstart"}
+        required={"self","variant","mismatch","resources","repair","quickstart"}
+        if "examples/decals.psy" in source["files"]:
+            required.add("decals")
+        if source["wasm"]["manifest"]["gpu"].get("productVariant"):
+            required.add("unfiltered")
+        assert set(checks["programs"])==required, (required,set(checks["programs"]))
         for name,row in checks["programs"].items():
             assert row["output"]==fingerprint(folder("documentation/"+name+".json"))
         result["programs"]=checks["programs"]

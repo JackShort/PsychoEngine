@@ -1,5 +1,7 @@
 # PsychoEngine package registry
 
+The first-party plugins in this repository use the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Each current package includes `LICENSE` and `THIRD-PARTY-NOTICES.txt`. Keep both files with a redistributed package. Earlier immutable archives retain their original metadata and checksums. Use the current entries in the [catalog](CATALOG.md) for new projects. External plugin authors choose their own terms.
+
 Independently versioned, portable plugins for PsychoEngine. Each package has its own documentation, guest module, examples, tests, permissions and release ZIP. Read the [catalog](CATALOG.md) for discoverable metadata, versions and checksums.
 
 Start with the [package guide](docs/plugin-packages.md). Set `ENGINE` to a reviewed launcher. The examples here use a local build from [the checkout](README.md). Run commands below from the PsychoEngine repository root. The core, guest SDK and independent packages share one checkout. The generated `index.json` and `CATALOG.md` list only reviewed packages. External GitHub and local registries use the same package API. The repository tools use public CLI calls in disposable service state. There is no dependency on engine source and no install-time compilation.
@@ -15,10 +17,12 @@ The [end-to-end walkthrough](tools/quickstart.py) uses a temporary directory and
 
 ## First-party packages
 
-The nine packages below run through the public extension interfaces. Follow each package's guide for source inputs, sizing, permission review and examples. Versioned files retain the SDK names used at qualification. Each package contains an executable simulation guest and a separate offline authoring guest. No marketplace media is required for the bundled synthetic checks.
+The eleven packages below use the public extension interfaces. Follow each package's guide for source inputs, sizing, permission review and examples. Versioned files retain the SDK names used at qualification. Ten packages include a simulation guest. The Audio package adds an offline authoring guest and a DSP library for the shared mixer. No marketplace media is required for the bundled synthetic checks.
 
 | Package | Start here |
 | --- | --- |
+| [VFX](plugins/vfx/README.md) | Multi-emitter effects, particle programs, previews and baking |
+| [Audio](plugins/audio/README.md) | Reversible sound edits, sustained synthesis, analysis and music |
 | [Ocean](plugins/ocean/README.md) | Wave spectra, buoyancy, shoreline, wakes and spray |
 | [Atmosphere](plugins/atmosphere/README.md) | Local conditions, clouds, precipitation, lightning and surface deposits |
 | [Character animation](plugins/character-animation/README.md) | Pose control, motion selection and face animation |
@@ -29,7 +33,9 @@ The nine packages below run through the public extension interfaces. Follow each
 | [Destruction](plugins/destruction/README.md) | Fracture, support paths, physical separation and debris |
 | [Fluids](plugins/fluids/README.md) | Fluid volumes, transfers, gas transport and effects |
 
-[Harbour](tests/harbour/README.md) installs all nine in one project with [explicit budgets](tests/harbour/project.json). Its headless and browser checks cover a moving sail, changing weather, a blocked pier and a water transfer. The separate `harbour` group in [compositions.json](compositions.json) exercises installation, export, seek and restore against the generated archives in a blank project.
+[Harbour](tests/harbour/README.md) installs the nine simulation packages from Ocean through Fluids in one project with [explicit budgets](tests/harbour/project.json). Its headless and browser checks cover a moving sail, changing weather, a blocked pier and a water transfer. The separate `harbour` group in [compositions.json](compositions.json) exercises installation, export, seek and restore against the generated archives in a blank project.
+
+The [eleven-package route](tests/harbour/README.md#eleven-active-packages) adds a live waterfall and a changing sound to that fixture. Its [Core 212 checks](docs/evidence/sdk212/README.md) compare the native run with both browser rendering profiles and the exported audio graph.
 
 ## Try the local registry
 
@@ -77,7 +83,7 @@ The returned phase is five. Set `REV` to the installed revision and export the g
 
 Supply a fresh request key on each write. A previously used key always refers to its original request.
 
-The repository includes a C11 [capacitor guest](plugins/capacitor/README.md) for simulation ABI 2, and two integer ABI 1 guests, [phase](plugins/phase/README.md) and [rhythm](plugins/rhythm/README.md). Treat these original examples as private and unlicensed pending the owner's release terms. No purchased assets are included.
+The repository includes a C11 [capacitor guest](plugins/capacitor/README.md) for simulation ABI 2, and two integer ABI 1 guests, [phase](plugins/phase/README.md) and [rhythm](plugins/rhythm/README.md). These examples use the same MIT license as the other first-party plugins. No purchased assets are included.
 
 ## Build and verify a package
 

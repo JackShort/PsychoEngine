@@ -164,9 +164,12 @@ fn panorama(v:vec3f,mip:f32)->vec3f{
     let base=f32(f.settings.x);
     let logical=select(mip+base,mip,(oe_has(oe_sky_image)&&f.sky.w>.5));
     let edge=exp2(clamp(ceil(logical),base,6.))*(1./2048.);
+    return panorama_lookup(v,max(0.,logical-base),edge);
+}
+fn panorama_lookup(v:vec3f,level:f32,edge:f32)->vec3f{
     let uv=vec2f(.5+atan2(v.z,v.x+.000001)*.159154943+f.sky.y,
         clamp(acos(clamp(v.y,-1.,1.))*.318309886,edge,1.-edge));
-    let color=textureSampleLevel(sky_image,sky_sampler,uv,max(0.,logical-base)).rgb;
+    let color=textureSampleLevel(sky_image,sky_sampler,uv,level).rgb;
     return (exp2(color*15.)-1.)*(1./512.)*f.zenith.rgb;
 }
 fn environment_lobe(v:vec3f,rough:f32)->vec3f{

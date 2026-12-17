@@ -28,9 +28,13 @@ pub use quality::{Policy, Quality};
 pub use receipts::PARTIAL;
 pub use receipts::Receipt;
 mod lights;
-mod output;
+pub mod output;
 mod signals;
 mod spawn;
+#[allow(unused_imports)]
+pub use spawn::{preview_birth,Delivery};
+#[allow(unused_imports)]
+pub use signals::EventView;
 pub mod transition;
 mod update;
 mod validate;
@@ -42,6 +46,17 @@ pub const INSTANCES: usize = 16;
 pub const EVENT_GROUPS: usize = 256;
 pub const REQUESTS: usize = 256;
 pub const BIRTH_BUDGET: u32 = SLOTS as u32;
+/// Shared in the existing admission order. Ordinary shapes cost no credits.
+pub const SPAWN_CREDITS: u32 = 1024;
+pub fn spawn_charge(plan: &Plan, e:&Emitter) -> u32 {
+    e.modules[..e.module_count as usize].iter().rev()
+        .take_while(|step| plan::op::initializer(step.op))
+        .map(|step| 8 + plan.programs[step.mode as usize].words[1])
+        .sum()
+}
+pub fn requires_event(e:&Emitter)->bool {
+    e.modules[..e.module_count as usize].iter().any(|step|step.op==plan::op::RESPONSE)
+}
 
 pub const ACCEPTED: u32 = 1;
 pub const DUPLICATE: u32 = 2;
@@ -239,6 +254,20 @@ pub struct Instance {
     schedule: [Schedule; EMITTERS],
 }
 impl Instance {
+    fn selected(&self,p:&Plan,slot:u32)->usize{
+        if p.magic!=plan::CHOICE_MAGIC||slot==0{return 0}
+        let i=slot as usize-1;
+        (self.params[i][0] as usize).min(p.names(i).len()-1)
+    }
+    fn curve_index(&self,p:&Plan,base:u32)->usize{
+        let i=base as usize-1;
+        if p.magic==plan::CHOICE_MAGIC{i+self.selected(p,p.choices.curves[i])}else{i}
+    }
+    fn shape_points<'a>(&self,p:&'a Plan,ei:usize,e:&Emitter)->&'a [Vec4]{
+        let count=e.point_count as usize;
+        let first=if p.magic==plan::CHOICE_MAGIC{self.selected(p,p.choices.shapes[ei])*count}else{0};
+        &p.points[ei][first..first+count]
+    }
     pub fn active(&self) -> bool {
         self.phase != 0
     }
@@ -418,17 +447,18 @@ impl State {
                 self.advance(plan, ei, e, env)
             }
         }
+        let mut credits = SPAWN_CREDITS;
         if self.instances.iter().any(|v|v.active()&&v.quality.priority()!=0){
-            self.admit_by_priority(plan,old,prior);
+            self.admit_by_priority(plan,old,prior,&mut credits);
         }else{
             for j in 0..prior {
                 let event = self.pending[old][j];
                 if self.inspect(event.handle).is_some_and(|i| i.paused == 0) {
-                    self.deliver(plan, event)
+                    self.deliver(plan, event, &mut credits)
                 }
             }
             for (ei, e) in emitters(plan).iter().enumerate() {
-                self.emit(plan, ei, e);
+                self.emit(plan, ei, e, &mut credits);
             }
         }
         self.finish(plan);

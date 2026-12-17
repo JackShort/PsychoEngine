@@ -14,7 +14,7 @@ def static(package,out):
     meta=copy.deepcopy(original)
     changes=[]
     for row in meta["wasm"]["manifest"]["gpu"]["passes"]:
-        if "instanceRows" in row:
+        if "instanceRows" in row and row["instanceRows"]["resource"]!="sight":
             changes.append(row["id"])
             row.pop("instanceRows")
     assert len(changes)==7
@@ -53,7 +53,14 @@ def compare(a,b):
         assert x[1]==new["frame"] and o[1]==old["frame"]
         live=x[2]
         def draws(t):
-            return {p["name"].split(".")[-1]:p for p in t["passes"][0]["passes"] if p.get("vertices")}
+            result={}
+            for p in t["passes"][0]["passes"]:
+                if not p.get("vertices"):continue
+                name=p["name"].split(".")[-1]
+                if name.endswith(("Hits","Raw")):
+                    assert p["submittedInstances"]==0 and not p["executed"]
+                else:result[name]=p
+            return result
         static,active=draws(old),draws(new)
         assert len(static)==len(active)==7
         report={}

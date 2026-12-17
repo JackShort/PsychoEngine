@@ -203,6 +203,9 @@ fn run(op: &Op, bank: &Bank, n: usize) -> Result<(Clip, Option<Clip>)> {
                     data.reverse();
                     marks.reverse(n)
                 }
+                Op::RepairClicks { ref regions, .. } => {
+                    crate::clicks::repair(&a.data, &mut data, regions)?
+                }
                 Op::Gain { db, .. } => dsp::amplify(&mut data, dsp::gain(db)),
                 Op::Normalize { target_dbfs, .. } => dsp::normalize(&mut data, target_dbfs),
                 Op::Filter { kind, hz, q, .. } => Biquad::filter(kind, hz, q).apply(&mut data),

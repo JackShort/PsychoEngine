@@ -37,12 +37,31 @@ For a multi-material FBX, glTF or GLB, prefer individual overrides keyed by the 
 
 Named overrides take precedence. Allowed edges are 512 (default), 1024 and 2048. A map pair takes the largest supported edge no greater than the requested size and the largest source image dimension in that pair. A 1K source therefore tops out at 1K. Smaller maps can still be resampled to match a paired map. Each separate emissive texture counts as another pair. Inspect `details.report.textureDetail.layers` to see the local layer index, selected edge, encoded bytes and GPU storage. The field is absent when a model has no optional layers.
 
+## Reuse an embedded material
+
+A self-contained GLB can provide one surface without importing a second actor. Use the zero-based material index reported by the importer. Choose an exact member with `settings.file` when a ZIP contains several GLBs. An explicit file pins the selection across recooks. An individual GLB needs no member path. `settings.maps` and `settings.material` select different source layouts and cannot be combined.
+
+```js
+const {digest, id, slot, material, flags, file, apply} = ctx.input
+const request = {
+  base: ctx.revision, kind: "surface", id, digest, slot,
+  settings: {material, flags, textureEdge: 1024, ...(file ? {file} : {})}
+}
+const preview = await call("fab.import", {
+  ...request, dryRun: true, requestKey: ctx.task + "/surface-preview"
+})
+if (!apply) return preview.details.asset.settings
+return await call("fab.import", {...request, requestKey: ctx.task + "/surface-commit"})
+```
+
+Use the original authorized digest. Retain any explicit flags when specifying a fixed slot. Inspect `file`, `material`, `levels` and, when a color texture is present, `sourceSize` in the preview. A material can have source images of several sizes. The requested edge is a ceiling. For a local file, `asset.import` accepts `settings.kind: "surface"` with the same material selector. A GLB actor import can use `settings.textureEdge` for all of its selected materials.
+
 ## Streaming and memory
 
 The startup map remains 64 pixels, or 256 for priority costume and vegetation maps. The conventional 256 and 512 packets remain in the build. An upgraded slot adds one independent `materials/<slot>-<edge>.mat` file sealed by the build manifest. The profile controls the request path.
 
 * Compact stays on the conventional path. The browser requests no high packets and allocates no high-resolution textures.
-* Standard starts with the normal arrays. The worker requests each optional map after its normal material queue, checks the manifest length and SHA-256, decodes a complete mip pyramid and uploads one large packet at a time. A failed transfer keeps the current maps. Current-level candidates are ordered by slot priority for normal detail, followed by the high packets in level order. This policy streams the level's declared materials independent of camera visibility.
+* Standard starts with the normal arrays. The worker requests each optional map after its normal material queue, checks the manifest length and SHA-256, decodes a complete mip pyramid, then copies whole rows with a 2 MiB budget per turn. Ready mesh pages can run between turns. The previous level stays active until both color and response pyramids are complete. Replacing a map or switching profiles invalidates the partial transfer. A raw packet used as a compatibility fallback still uploads synchronously. A failed transfer keeps the current maps. Current-level candidates are ordered by slot priority for normal detail, followed by the high packets in level order. This policy streams the level's declared materials independent of camera visibility.
 * Offline frames load the highest declared Standard packet before accumulation. The worker fingerprint is part of the plan. Repeat a film using its sealed build and matching worker files.
 
 Each edge has its own lazily allocated array. An array uses two RGBA8 slices per declared pair for color with opacity and tangent normals with roughness and metalness. Allocation occurs on the first valid upload at that edge. Small slots consume no space in these arrays. The existing base arrays remain resident. A level may add up to 64 MiB of texture storage.
@@ -80,6 +99,10 @@ The same view was rendered in the order conventional, upgraded, upgraded, conven
 | Compact 640×360 | Upgraded | 512 | 6.25 ms | 9.18 ms | 1.97 ms |
 
 Both Compact runs used the same shader, memory and texture resolutions. Compact's first pass was noisier than its reverse. These figures measure GPU work on resident assets, excluding app startup, transfer time, CPU simulation, decoder costs and first-use shader compilation.
+
+### Large transfers
+
+A six-run alternating test of a 2K pair in Chromium at 640 × 360 measured a median peak synchronous call of 39.1 ms for the previous path and 0.8 ms across the three runs using bounded copies. Total median CPU time per pair changed from 39.1 to 9.4 ms. The final optional map was ready about 0.11 s later. This trades completion latency for smaller interruptions to play. It does not reduce the size of the decoded source. The [fixture](../tests/material-slices.md) checked all 44,739,240 bytes across the two layers and 12 mip levels, replacement during an upload and an interrupted profile switch.
 
 ### Regression tests
 

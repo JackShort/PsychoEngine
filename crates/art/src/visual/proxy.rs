@@ -148,11 +148,159 @@ pub(super) fn build(piece: &Piece, g: &Stream, [first, count]: [u32; 2]) -> Vec<
         });
         raster(&mut cells, dims, points);
     }
-    boxes(cells, dims, lo, upper, size)
+    let merged = boxes(cells, dims, lo, upper, size);
+    if merged.is_empty() && largest.is_finite() && piece.morph.is_none() {
+        let indices = &g.indices[first as usize..][..count as usize];
+        return sections(lo, upper, g, indices);
+    }
+    merged
 }
+
+/// A thin, curved part can occupy every cell in a 6×1×1 grid even though
+/// rays can pass through most of its bounds. For a single merged box,
+/// measure the actual cross sections and keep the split only when it
+/// removes substantial empty volume. The fixed slab count also bounds the
+/// work for triangles that span the entire length.
+fn sections(lo: Vec3, hi: Vec3, g: &Stream, indices: &[u32]) -> Vec<Box3> {
+    const N: usize = 8;
+    let d = hi - lo;
+    let axis = d.max_position();
+    let extent = d[axis];
+    let short = [d[(axis + 1) % 3], d[(axis + 2) % 3]];
+    if short[0].max(short[1]) > 0.5 * extent || short[0].min(short[1]) > 0.25 * extent {
+        return vec![];
+    }
+    let cuts: [f32; N + 1] = std::array::from_fn(|i| match i {
+        0 => lo[axis],
+        N => hi[axis],
+        _ => (lo[axis] + extent * (i as f32 / N as f32)).clamp(lo[axis], hi[axis]),
+    });
+    let mut bins = [Cell::EMPTY; N];
+    for tri in indices.chunks_exact(3) {
+        let points = [tri[0], tri[1], tri[2]]
+            .map(|j| Vec3::from_array(g.vertices[j as usize].pos).clamp(lo, hi));
+        for (i, p) in points.into_iter().enumerate() {
+            let k = (cuts.partition_point(|&edge| edge <= p[axis]) - 1).min(N - 1);
+            bins[k].union(Cell { lo: p, hi: p });
+            let q = points[(i + 1) % 3];
+            let (a, b) = if p[axis] < q[axis] { (p, q) } else { (q, p) };
+            if a[axis] == b[axis] {
+                continue;
+            }
+            let begin = cuts.partition_point(|&cut| cut < a[axis]).max(1);
+            let end = cuts.partition_point(|&cut| cut <= b[axis]).min(N);
+            // Extrema of a triangle clipped to a slab are its original
+            // vertices and the intersections of its edges with each plane.
+            for j in begin..end {
+                let x = cuts[j];
+                let t = (x - a[axis]) / (b[axis] - a[axis]);
+                let mut p = if x == a[axis] {
+                    a
+                } else if x == b[axis] {
+                    b
+                } else {
+                    a.lerp(b, t).clamp(lo, hi)
+                };
+                p[axis] = x;
+                let at = Cell { lo: p, hi: p };
+                bins[j - 1].union(at);
+                bins[j].union(at);
+            }
+        }
+    }
+    // The thin-axis floor makes this a projected area test for flat
+    // ribbons and prevents splitting uniform flat boards and beams.
+    let weight = |d: Vec3| (d / extent).max(Vec3::splat(0.002)).element_product();
+    let volume: f32 = bins
+        .iter()
+        .filter(|s| s.active())
+        .map(|s| weight(s.hi - s.lo))
+        .sum();
+    if volume >= 0.55 * weight(d) {
+        return vec![];
+    }
+    let mut out: Vec<_> = bins
+        .iter()
+        .filter(|s| s.active())
+        .map(|s| [s.lo.to_array(), s.hi.to_array()])
+        .collect();
+    if out.len() < 2 {
+        out.clear();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bent_strips_keep_their_interior_open_to_light() {
+        // The whole curved strip fills a 6 x 1 x 1 grid. There are no
+        // authored vertices near most of the internal cut planes.
+        for axis in 0..3 {
+            let mut stream = Stream::default();
+            let pose = |x, y, z| {
+                let mut p = [x, y, z];
+                p.swap(0, axis);
+                Vec3::from_array(p)
+            };
+            for (x, y, z) in [(-8., 1.5, 0.1), (0.375, 0., 2.), (8., 1.5, 0.1)] {
+                for offset in [0., 0.24] {
+                    stream.vertices.push(ModelVertex {
+                        pos: pose(x, y + offset, z).to_array(),
+                        ..Default::default()
+                    });
+                }
+            }
+            stream.indices.extend([0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5]);
+            let piece = Piece::measure(&stream, 0).unwrap();
+            let boxes = build(&piece, &stream, [0, 12]);
+            assert!((2..=MAX_PROXY_BOXES).contains(&boxes.len()));
+            let contains = |point: Vec3, epsilon: f32| {
+                boxes.iter().any(|&[lo, hi]| {
+                    point
+                        .cmpge(Vec3::from_array(lo) - Vec3::splat(epsilon))
+                        .all()
+                        && point
+                            .cmple(Vec3::from_array(hi) + Vec3::splat(epsilon))
+                            .all()
+                })
+            };
+            for (k, edge) in [(0, 2), (2, 4)] {
+                for step in 0..=256 {
+                    let f = step as f32 / 256.;
+                    for side in 0..=1 {
+                        let point = |i: usize| Vec3::from_array(stream.vertices[i + side].pos);
+                        assert!(contains(point(k).lerp(point(edge), f), 1e-5));
+                    }
+                }
+            }
+            for i in 0..=10 {
+                assert!(!contains(pose(0., 1. + 0.06 * i as f32, 0.3), 0.));
+            }
+            stream.indices.reverse();
+            assert_eq!(boxes, build(&piece, &stream, [0, 12]));
+        }
+    }
+
+    #[test]
+    fn uniformly_filled_long_faces_keep_the_one_box_path() {
+        for height in [0., 0.15] {
+            let mut stream = Stream::default();
+            for x in [-6., 6.] {
+                for z in [-0.25, 0.25] {
+                    stream.vertices.push(ModelVertex {
+                        pos: [x, if z < 0. { 0. } else { height }, z],
+                        ..Default::default()
+                    });
+                }
+            }
+            stream.indices.extend([0, 2, 1, 1, 2, 3]);
+            let piece = Piece::measure(&stream, 0).unwrap();
+            assert!(build(&piece, &stream, [0, 6]).is_empty());
+        }
+    }
 
     #[test]
     fn opposing_planar_faces_on_grid_limits_have_ordered_bounds() {

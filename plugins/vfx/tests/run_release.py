@@ -49,7 +49,8 @@ def main():
         assert json.loads(marker.read_bytes())==pins,"Use a fresh directory when the SDK or package changes"
     else:
         marker.write_text(json.dumps(pins,indent=2)+"\n")
-    entry=sdk/"bin/outer-engine"
+    from pinned import cli as native_cli
+    entry=native_cli(sdk)
     env={**os.environ,"VFX_SDK":str(sdk),"VFX_SDK_SHA256":args.expect,
          "VFX_PACKAGE":str(package),"VFX_STUDIO":str(out/"controller"),
          "VFX_SIM_OUT":str(out/"vfx-sim"),"ENGINE_HOME":str(sdk),
@@ -85,10 +86,13 @@ def main():
     def data(key):return out/("vfx-"+key)
     def tool(name,program,key,*extra):
         return run(name,[sys.executable,"-B",HERE/(program+".py"),package,data(key),*extra])
+    choices="presets/prism-fan.json" in source["files"]
     events="presets/cooling-sparks.json" in source["files"]
     migration=source["wasm"]["manifest"]["simulation"].get("onInputChange")
     ranked="startPriority" in source["wasm"]["manifest"]["simulation"].get("methods",{})
     if native:
+        if choices:
+            tool("choices","choices","choices",entry)
         if ranked:
             tool("explain","explain","explain",entry)
             tool("priority","priority","priority",entry,"--explain")
@@ -125,6 +129,8 @@ def main():
                 tool("products-"+profile,"input_graphics","products",profile,"--engine",entry,"--profile-lock")
         run("lighting",["node",HERE/"lighting.mjs",data("f"),out/"lighting"])
         for profile,capacity in [("standard",384),("compact",64)]:
+            if choices:
+                run("choices-"+profile,["node",HERE/"choices.mjs",data("choices"),profile])
             run("lamps-"+profile,["node",HERE/"native_lights.mjs",data("lamps"),profile])
             if events:
                 run("events-"+profile,["node",HERE/"event_views.mjs",data("module-events"),profile])

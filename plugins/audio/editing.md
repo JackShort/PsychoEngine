@@ -58,6 +58,7 @@ Each entry requires an `id` and `op`. It reads `input` unless the table supplies
 | `crossfade` | Combine `left` and `right` with `frames` of overlap and an optional `curve`. |
 | `fade` | Set `fadeIn` or `fadeOut` in frames and optional `curve`. Nonzero fades need at least two frames. |
 | `reverse` | Reverse both channels and reflect cue and loop positions. |
+| `repairClicks` | Replace only the named frames in the selected channels. Use `regions` with 1–64 entries, each containing `start`, `end` and `channel`. [See detection and context limits](clicks.md). |
 | `gain` | Apply `db` from −120 to 48. |
 | `normalize` | Scale to peak `targetDbfs` from −96 to 0, default −1. Digital silence stays silent. |
 | `pitch` | Change `semitones` from −24 to +24 with exactly the original frame count. |
@@ -85,6 +86,7 @@ WAV cues and labels use `cue ` and `LIST/adtl`. Forward integral loops use `smpl
 ## Measurements and limits
 
 - `after` and `before` measure the final PCM. Peak and RMS are in dBFS. `clippedSamples` counts samples outside PCM16 after rounding, and `fullScaleSamples` counts samples on either output rail. The chart marks both rails. Sample peaks are distinct from reconstructed intersample peaks.
+- Set `scanClicks:true` for candidate impulses on each measured clip. `clicks.candidates` supplies 48 kHz frame ranges for review. The scan is optional and runs independently of image generation.
 - Integrated loudness uses stereo K-weighting with 400 ms blocks, a 100 ms hop, a −70 LUFS absolute gate and a relative gate 10 LU below the accepted block mean. Very short clips or gated silence return a null result and a reason. `ungatedLufs` covers the whole clip.
 - The spectrum uses a Hann window and 4096-point FFT, with up to 96 uniformly distributed windows. Stereo power preserves anti-phase material. The logarithmic chart covers 24 Hz through 24 kHz with a −90 to 0 dBFS scale. Window spacing grows on long clips, so isolated short transients can fall between windows.
 - `difference` measures the change from the reference to the output. Its waveform difference and correlation use frame zero through the end of the shorter signal. It applies no automatic lag correction. Charts use the same time axis. Set `images:false` to omit both charts and `referenceAudio:false` to omit the reference WAV.

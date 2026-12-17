@@ -8,6 +8,7 @@ pub enum Op {
     GetRange,
     GetBatch,
     Set,
+    SetPrefix,
     Pose,
     Bone,
     JointRead,
@@ -72,6 +73,12 @@ pub const IMPORTS: &[(&str, &str, &str, Op)] = &[
         "components.write",
         "entity,component,field,in:words,words",
         Op::Set,
+    ),
+    (
+        "psy_v2.set_prefix",
+        "components.write",
+        "entity,component,field,in:words,kind8_zero12_count12",
+        Op::SetPrefix,
     ),
     ("psy_v2.pose", "transform.read", "entity,out:Pose", Op::Pose),
     ("psy_v2.bone", "animation.read", "entity,part,asset,node,inout:BonePose", Op::Bone),
@@ -275,6 +282,13 @@ pub(super) fn validate(plugin: &Plugin) -> Result<()> {
             }
         }
         crate::extension_gpu::validate(graph, &m.capabilities, &plugin.grants, &channel_limits)?;
+        // Binding a project product is a config read even when the package
+        // has no CPU guest. Graph validation checks the explicit grant.
+        if graph.resources.values().any(|r| matches!(
+            r, crate::extension_gpu::Resource::Buffer { product: Some(_), .. }
+        )) {
+            required.insert("config.read".into());
+        }
     }
     for cap in &m.capabilities {
         if !plugin.grants.contains(cap) {

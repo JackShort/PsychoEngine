@@ -544,7 +544,18 @@ impl Director<'_> {
         inside
     }
     fn resolve(&self, shot: &Shot, frame: f64) -> Result<Camera> {
-        let mut camera = self.authored(shot, frame)?;
+        self.resolve_authored(shot, frame, self.authored(shot, frame)?)
+    }
+    pub(super) fn history_camera(&self, shot: &Shot, frame: f64, tick: u32) -> Result<Camera> {
+        // Keep source time exact when inverting a ramp. Even a tiny error
+        // above an integer would address the following tick and level.
+        let mut c = self.authored_at(shot, frame, f64::from(tick))?;
+        if let Some(control) = &shot.stabilization {
+            c.steady = Some(self.take.horizons.sample(self, shot, control, frame, &c)?);
+        }
+        self.resolve_authored(shot, frame, c)
+    }
+    fn resolve_authored(&self, shot: &Shot, frame: f64, mut camera: Camera) -> Result<Camera> {
         let old_distance = if camera.focus>0. {camera.focus} else {camera.eye.distance(camera.target)};
         if let Some(fit) = &shot.framing {
             self.fit(shot, frame, &mut camera, fit)?;
@@ -587,8 +598,10 @@ impl Director<'_> {
         Ok(c)
     }
     pub(super) fn authored_base(&self, shot: &Shot, frame: f64) -> Result<Camera> {
+        self.authored_at(shot, frame, shot.time(self.seq, frame + 0.5))
+    }
+    fn authored_at(&self, shot: &Shot, frame: f64, raw: f64) -> Result<Camera> {
         let seq = self.seq;
-        let raw = shot.time(seq, frame + 0.5);
         ensure!(
             raw >= 0. && raw <= self.take.recording.ticks as f64,
             "sampling outside take"
@@ -910,6 +923,9 @@ impl Director<'_> {
         }
         let mut command=json!({"op":"plane","channel":name,"debug":debug,"samples":samples,"previous":previous,
             "warmup":if integrate{settings.warmup}else{0},"measure":name=="beauty"});
+        if let Some(history)=&settings.plugin_history {
+            command["pluginHistory"]=json!({"version":history.version,"key":history.key});
+        }
         if name=="beauty" {
             // The film host applies color after shutter integration. Keep
             // it in the receipt without expanding the old game camera ABI.

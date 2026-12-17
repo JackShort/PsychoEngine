@@ -17,8 +17,32 @@ Use the [model importer](models.md) through `asset.import` or a licensed `fab.im
 * With no `clustered` key, the cooker tries a hierarchy on rigid models with at least 2,048 triangles. It keeps ordinary levels if the foundation needs more than half the source indices or when an explicit coarse budget already leaves a single level. Explicit `true` or an object bypasses these size heuristics. Use `false` to keep conventional levels.
 * `leafTriangles` ranges from 64 to 512 and controls the partition target. `pageKiB` ranges from 32 to 2,048 and controls the packing target for model data. A sibling set is atomic and may exceed the target. Scenery prototypes share the original named page.
 * `pixelError` ranges from 0.05 to 64. The default is 1.25 at Standard. Compact multiplies this value by 1.65. This controls the projected simplification estimate, without promising an exact pixel difference on textured or perforated surfaces.
+* [`nearSupportKiB`](near-support.md) requests an extra 0 to 32 KiB of source faces per asset to reduce gaps on close approaches. It defaults to zero. The scene budget may reduce the allocation.
 * A moving placement, active skin or morph, clip, translucent surface or transmissive material keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies of static models share the source buffers and pages, with independent cuts per instance.
 * Input triangle limits still apply. Leaf triangles recover the imported fine mesh after any preparation and reduction. A conventional `threshold` controls whole-model transitions where a hierarchy is absent.
+
+### Change a prepared model
+
+Use `models.refinement` on an existing `model` or `prototype`. This keeps the packed mesh, textures, dependency records and source grants intact. A rebuild chooses the new page layout. The prepared digest comes from `asset.inspect`. The download digest in a provenance record identifies another file.
+
+This `script.run` body reads the current revision, previews the change and stages it on the same base. Supply a prepared model ID in `ctx.input.id`. The optional `contourSupport` setting keeps extra source faces around outlines in coarse pages. Measure startup bytes, page handoff and coverage on representative cameras before retaining it. See the [interrupted-stream experiment](g10-interrupt.md#remaining-contour-differences).
+
+```js
+const id = ctx.input.id
+const base = ctx.revision
+const original = await call("asset.inspect", {revision:base, id, verify:true})
+const policy = {
+  base, id, digest:original.asset.digest, mode:"on",
+  settings:{contourSupport:true, pageKiB:144}
+}
+const preview = await call("models.refinement", {
+  ...policy, dryRun:true, requestKey:ctx.task+"/preview"
+})
+if (!preview.details.changed) return {revision:base, details:preview.details}
+return await call("models.refinement", {...policy, requestKey:ctx.task+"/apply"})
+```
+
+`mode:"on"` replaces the entire clustering policy. Omitted settings use defaults. `mode:"off"` selects conventional levels. `mode:"auto"` removes the override. Omit `settings` in both cases. To recover a previous override, inspect `details.previous` in the response. A missing value is represented by `null`. A mismatched asset digest, invalid field or stale base fails without changing the asset. The receipt includes the verified byte hash, resolved settings and users. Eligibility still depends on the placements in the next build.
 
 ## Inspect the draw
 

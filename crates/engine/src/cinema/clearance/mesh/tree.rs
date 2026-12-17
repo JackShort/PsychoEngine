@@ -159,6 +159,42 @@ impl Tree {
         false
     }
 
+    // A camera arm needs first contact only. Reject each inflated node by slab
+    // distance before the existing two-sided world-space triangle sweep.
+    pub fn contact(
+        &self,
+        world: DMat4,
+        a: DVec3,
+        b: DVec3,
+        r: f64,
+        mut best: f64,
+        budget: &mut usize,
+    ) -> anyhow::Result<f64> {
+        let mut i = 0;
+        while i < self.nodes.len() && best > 0. {
+            let node = &self.nodes[i];
+            *budget = budget.checked_sub(1 + node.len as usize).ok_or_else(|| {
+                anyhow::anyhow!("Camera arm geometry budget exceeded, supply fewer samples")
+            })?;
+            let mut bb = bounds(world, node.bounds);
+            bb.lo -= DVec3::splat(r + 1e-8);
+            bb.hi += DVec3::splat(r + 1e-8);
+            if ray(a, b, bb).is_none_or(|entry| entry > best) {
+                i = node.escape as usize;
+                continue;
+            }
+            if i == 0 && self.closed && self.interior(world.inverse().transform_point3(a)) {
+                return Ok(0.);
+            }
+            i += 1;
+            for f in self.leaf(node) {
+                let tri = Triangle(f.map(|p| world.transform_point3(p.as_dvec3())));
+                best = best.min(tri.sweep(a, b, r).contact);
+            }
+        }
+        Ok(best)
+    }
+
     pub fn cast(&self, world: DMat4, a: DVec3, b: DVec3, stop: f64) -> Option<f64> {
         let inverse = world.inverse();
         let a = inverse.transform_point3(a);

@@ -31,8 +31,11 @@ pub fn request(s:&System,a:&Value)->Check<Value>{
         for i in start..(start+n).min(e.capacity){push("particle",json!({"emitter":e.key,"index":i}))}
     }
     if queries.len()>32{return Err("select fewer emitters or particle rows per request (32 calls)".into())}
+    let mut ranges=vec![json!({"plugin":"vfx","resource":"counters","x":0,"y":0,"width":384,"height":1})];
+    if a.get("grid").is_some(){ranges.push(grid::request(s,a)?)}
+    if !s.surfaces.is_empty() || flag(a,"surfaces")? {ranges.push(surfaces::request())}
     Ok(json!({"parts":["renderer","passes","gameplay","camera"],"extensionQueries":queries,
-        "gpuRanges":[{"plugin":"vfx","resource":"counters","x":0,"y":0,"width":384,"height":1}]}))
+        "gpuRanges":ranges}))
 }
 fn subset(names:&str,words:&[u32])->Value{
     json!(names.split_whitespace().zip(words.iter()).collect::<BTreeMap<_,_>>())
@@ -53,7 +56,10 @@ fn counters(s:&System,c:&Value,frame:u32,tick:u32)->Check<Value>{
     if raw.len()!=96||raw[0]!=tick||raw[1]!=frame{return Err("GPU counter frame or tick mismatch".into())}
     let by_emitter=s.names.iter().enumerate().map(|(i,k)|(k,subset(EMITTER,&raw[16+i*4..]))).collect::<BTreeMap<_,_>>();
     Ok(json!({"total":subset(TOTAL,&raw),"render":subset(RENDER,&raw[80..]),"emitters":by_emitter,
-        "ageFrames":0,"pixelCoverage":{"unavailable":"center depth samples and projected areas do not measure covered pixels"}}))
+        "ageFrames":0,
+        "visibleParticles":{"unavailable":"requires a per-row positive-weight test in the visibility sweep"},
+        "pixelCoverage":{"unavailable":"center depth samples and projected areas do not measure covered pixels. Use visibility for a private draw sweep"},
+        "overdraw":{"unavailable":"projection counters cannot measure overdraw. Inspect drawCoverage on an instrumented frame."}}))
 }
 pub fn read(s:&System,a:&Value)->Check<Value>{
     let o=&a["observation"];
@@ -98,6 +104,14 @@ pub fn read(s:&System,a:&Value)->Check<Value>{
                     let k=args["param"].as_u64().ok_or("missing parameter key")?;
                     let id=s.params.keys().find(|n|key(n) as u64==k).ok_or("unknown parameter key")?;
                     params[id]=json!({"handle":args["handle"],"value":v});
+                    let i=s.params[id] as usize;
+                    if v["status"]==sim::ACCEPTED && !s.plan.names(i).is_empty(){
+                        let ordinal=v["value"][0].as_f64().filter(|x|*x>=0.&&x.fract()==0.)
+                            .ok_or("invalid observed choice ordinal")? as usize;
+                        let tag=s.plan.names(i).get(ordinal).ok_or("choice ordinal outside the current plan")?;
+                        if v["choice"]!=tag[0]{return Err(format!("params.{id}: observed choice belongs to a different plan"))}
+                        params[id]["choice"]=s.definitions[id]["values"][ordinal].clone();
+                    }
                 },
                 Some("inspect")=>instances.push(json!({"handle":args["handle"],"value":v})),
                 _=>{}
@@ -128,7 +142,23 @@ pub fn read(s:&System,a:&Value)->Check<Value>{
             }
             samples.push(sample);
         }
-        json!({"bytes":p["bytes"],"passes":samples,"readbackTruncated":p["truncated"]==true})
+        let mut graph=json!({"bytes":p["bytes"],"passes":samples,"readbackTruncated":p["truncated"]==true});
+        // A shared scene allocation can belong to a different package. Read
+        // the variant reported by this package. Never infer it from residency.
+        let branch=&p["productVariant"];
+        if !branch.is_null(){
+            let compatible=match branch["mode"].as_str(){
+                Some("absent")=>s.surfaces.is_empty(),
+                Some("bound")=>!s.surfaces.is_empty(),
+                Some("conservative")=>true,
+                _=>false
+            };
+            if !compatible || branch["version"]!=1 || branch["product"]!="surfaces" || branch["resource"]!="surfaces"{
+                return Err("observed productVariant does not match this VFX input".into())
+            }
+            graph["productVariant"]=json!({"version":1,"product":"surfaces","resource":"surfaces","mode":branch["mode"]});
+        }
+        graph
     }else{missing.clone()};
     let mut logical=if samples==0{missing}else{json!({"samples":samples,"queryFuel":fuel,
         "instances":instances,"parameters":params,"emitters":obs,"particles":particles})};
@@ -136,8 +166,17 @@ pub fn read(s:&System,a:&Value)->Check<Value>{
     if !events.is_empty(){logical["events"]=json!(events)}
     let mut result=json!({"tick":tick,"requestedTick":expected,"exact":expected.map(|t|t==tick as u64),
         "frame":frame,"build":o["build"],"instance":o["instance"],"observed":logical,
-        "counters":gpu,"graph":passes});
+        "counters":gpu,"graph":passes,
+        "drawCoverage":visibility::coverage(o,tick,frame)?});
+    if let Some(table)=rows.as_array().and_then(|v|v.iter().find(|row|row["plugin"]=="vfx" && row["resource"]=="surfaces")){
+        result["surfaces"]=surfaces::observe(s,table,tick,frame,live)?;
+    }else if !s.surfaces.is_empty(){
+        result["surfaces"]=json!({"unavailable":"no material filter table in this observation"});
+    }
     if live{
+        if let Some(field)=rows.as_array().and_then(|v|v.iter().find(|row|row["plugin"]=="vfx"&&row["resource"]=="fields")){
+            result["grid"]=grid::observe(s,field,tick,frame,&result["observed"]["instances"])?;
+        }
         // A live instance keeps its launch build even after a plan swap or seek.
         let build=stamp.get("inputBuild").unwrap_or(&o["build"]);
         if (stamp.get("inputRevision").is_some() && !stamp["inputBuild"].is_string())

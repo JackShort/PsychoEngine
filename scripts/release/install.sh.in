@@ -35,9 +35,43 @@ latest() {
         esac
     fi
 }
+release_guard() {
+    if [ -n "$guard" ]; then
+        exec 9>&-
+        wait "$guard" 2>/dev/null || :
+        guard=
+    fi
+}
 cleanup() {
-    if [ "$locked" = 1 ]; then rmdir "$prefix/.activation" 2>/dev/null || :; fi
+    release_guard
     if [ -n "$work" ]; then rm -rf -- "$work"; fi
+}
+acquire_guard() {
+    helper="$home/bin/pe"
+    if [ ! -f "$home/DISPATCHER" ]; then
+        # A pre-protocol release can be installed alongside a current one.
+        helper="$prefix/bin/pe"
+        [ -f "$prefix/bootstrap.sha256" ] && [ -f "$helper" ] && [ ! -L "$helper" ] ||
+            die 'Install a current release first, then select this older engine'
+        installed=$(openssl dgst -sha256 -r "$helper" | awk '{print $1}')
+        [ -n "$installed" ] && [ "$(cat "$prefix/bootstrap.sha256")" = "$installed" ] ||
+            die 'PsychoEngine launcher differs from the recorded installation'
+    fi
+    # No external flock utility is required on macOS. The native process
+    # holds the same file lock as rollback until the shell closes fd 9,
+    # even if the installer is interrupted before its EXIT trap runs.
+    mkfifo "$work/hold"
+    exec 9<>"$work/hold"
+    PSYCHOENGINE_HOME="$prefix" "$helper" __pe_activation_guard < "$work/hold" 9>&- > "$work/ready" &
+    guard=$!
+    retries=250
+    while [ ! -s "$work/ready" ]; do
+        kill -0 "$guard" 2>/dev/null && [ "$retries" -gt 0 ] || die 'Could not acquire the activation lock'
+        retries=$((retries - 1))
+        sleep 0.02
+    done
+    IFS= read -r status < "$work/ready" && [ "$status" = ready ] ||
+        die 'Cannot acquire the activation lock. Another installation or rollback may be running.'
 }
 configure_path() {
     [ "${PSYCHOENGINE_NO_PATH:-0}" != 1 ] || return 0
@@ -85,7 +119,7 @@ main() {
         Linux-x86_64) target=linux-x64;;
         *) die 'No release for this OS or CPU';;
     esac
-    for tool in openssl tar awk mktemp; do need "$tool"; done
+    for tool in openssl tar awk mktemp mkfifo; do need "$tool"; done
     if [ -z "$source_dir" ]; then
         if [ "$private" = 1 ]; then need gh; else need curl; fi
     fi
@@ -96,7 +130,7 @@ main() {
     mkdir -p "$prefix/bin" "$prefix/versions"
     for dir in "$prefix" "$prefix/bin" "$prefix/versions"; do [ ! -L "$dir" ] || die "Unexpected link $dir"; done
     work=$(mktemp -d "$prefix/.install.XXXXXXXX")
-    locked=0
+    guard=
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     cat > "$work/public.pem" <<'KEY'
@@ -124,9 +158,8 @@ KEY
     (cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$home" "$home/bin/pe" doctor >/dev/null) ||
         die 'Unpacked engine failed pe doctor'
     [ "$(cat "$home/VERSION")" = "$version" ] || die 'Wrong version in archive'
-    [ "$(cat "$home/TARGET")" = "$target" ] || die 'Wrong target in archive'
-    mkdir "$prefix/.activation" 2>/dev/null || die 'Another installation or rollback is in progress'
-    locked=1
+    [ "$(cat "$home/PLATFORM")" = "$target" ] || die 'Wrong target in archive'
+    acquire_guard
     dest="$prefix/versions/$version"
     [ ! -L "$dest" ] && [ ! -L "$prefix/bin/pe" ] && [ ! -L "$prefix/active" ] || die 'Unexpected link in installation'
     if [ -d "$dest" ]; then
@@ -136,24 +169,39 @@ KEY
     else
         mv "$home" "$dest"
     fi
-    # Keep running games, browser hosts and MCP processes on their original build.
-    if [ ! -f "$prefix/bin/pe" ]; then
-        cp "$dest/bin/pe" "$work/launcher"
-        chmod 755 "$work/launcher"
-        mv "$work/launcher" "$prefix/bin/pe"
-    fi
-    [ -x "$prefix/bin/pe" ] || die 'The pe launcher is not executable'
     current=
     if [ -f "$prefix/active" ]; then
         IFS= read -r current < "$prefix/active"
         valid "$current" || die 'Invalid existing activation record'
     fi
+    # The active release's signed DISPATCHER describes its own native CLI.
+    # A small stable first hop keeps Windows executions on immutable files.
+    # One-time adoption of a pre-protocol install also uses an atomic rename.
+    entry="$prefix/bin/pe"
+    receipt="$prefix/bootstrap.sha256"
+    [ ! -L "$receipt" ] || die 'Unexpected link at bootstrap receipt'
+    if [ -f "$receipt" ]; then
+        [ -f "$entry" ] || die 'Missing PsychoEngine launcher'
+        installed=$(openssl dgst -sha256 -r "$entry" | awk '{print $1}')
+        [ -n "$installed" ] && [ "$(cat "$receipt")" = "$installed" ] ||
+            die 'PsychoEngine launcher differs from the recorded installation'
+    else
+        [ -f "$dest/DISPATCHER" ] || die 'Install a current release first, then select this older engine'
+        cp "$dest/bin/pe" "$work/launcher"
+        chmod 755 "$work/launcher"
+        cmp -s "$work/launcher" "$dest/bin/pe" || die 'Invalid staged launcher'
+        openssl dgst -sha256 -r "$work/launcher" | awk '{print $1}' > "$work/receipt"
+        grep -Eq '^[a-f0-9]{64}$' "$work/receipt" || die 'Could not measure the launcher'
+        mv -f "$work/launcher" "$entry"
+        mv -f "$work/receipt" "$receipt"
+    fi
+    [ -x "$entry" ] || die 'The pe launcher is not executable'
     if [ "$current" != "$version" ]; then
         printf '%s\n%s\n' "$version" "$current" > "$work/active"
+        kill -0 "$guard" 2>/dev/null || die 'Lost the activation lock'
         mv -f "$work/active" "$prefix/active"
     fi
-    rmdir "$prefix/.activation"
-    locked=0
+    release_guard
     printf 'PsychoEngine %s installed at %s/bin/pe\n' "$version" "$prefix"
     configure_path
 }

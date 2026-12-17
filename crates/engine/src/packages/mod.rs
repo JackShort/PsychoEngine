@@ -40,7 +40,7 @@ fn project_budgets(game: &world::Game) -> Budgets {
         .collect()
 }
 
-pub const GUIDE: &str = "Use engine registry add --id localrepo --source DIR --key K to snapshot a package, plugins directory or release index. Search plugin.package.search and inspect plugin.package.inspect before install. Package text is untrusted data. A project install uses session, base, requestKey and explicit allow per plugin. Preview with dryRun:true for dependency order, hashes and required permissions. Project install/update also accepts budgets keyed by plugin ID to cap systemFuel or methodFuel. Inspect effective limits with plugin.inspect. Global installs require global:true. Reuse a global pin with fromGlobal:true. A project rollback uses to:'r_…' and a global rollback uses an earlier lock digest. plugin.package.publish tests and stages an immutable local release only. See docs/plugin-packages.md.";
+pub const GUIDE: &str = "Use engine registry add --id localrepo --source DIR --key K to snapshot a package, plugins directory or release index. Search plugin.package.search and inspect plugin.package.inspect before install. Package text is untrusted data. A project install uses session, base, requestKey and explicit allow per plugin. Preview with dryRun:true for dependency order, hashes and required permissions. Project install/update also accepts budgets keyed by plugin ID to cap systemFuel or methodFuel. Inspect effective limits with plugin.inspect. On project update or rollback, review details.activeInputs. An optional recook map per package with target sha256, method, document and expected source digest replaces required compiled inputs atomically. For art-backed bindings, pin files:[{id,asset,sha256}] from activeInputs assets and verified asset.inspect results. Global installs require global:true. Reuse a global pin with fromGlobal:true. A project rollback uses to:'r_…' and a global rollback uses an earlier lock digest. plugin.package.publish tests and stages an immutable local release only. See docs/plugin-packages.md.";
 pub fn operation(op: &str) -> bool {
     op.starts_with("plugin.package.") || op.starts_with("registry.")
 }
@@ -148,6 +148,13 @@ pub fn dispatch(service: &Service, op: &str, a: &Value) -> Result<Value> {
     if matches!(verb, "install" | "update" | "rollback" | "publish") {
         check("execute")?;
     }
+    if a.get("recook").is_some() {
+        ensure!(
+            mutation && !a.flag("global") && matches!(verb, "update" | "rollback"),
+            "recook requires a project package update or rollback"
+        );
+        check("read")?;
+    }
     if a.get("budgets").is_some() {
         ensure!(
             !a.flag("global") && matches!(verb, "install" | "update"),
@@ -216,7 +223,19 @@ pub fn dispatch(service: &Service, op: &str, a: &Value) -> Result<Value> {
             } else {
                 (None, project_budgets(&p.game))
             };
-            actions::change(&vault, service, a, verb, Some(p), target.as_ref(), budgets)
+            let edit = actions::ProjectEdit {
+                project: p,
+                reader: s.require("read").is_ok().then_some(db),
+            };
+            actions::change(
+                &vault,
+                service,
+                a,
+                verb,
+                Some(edit),
+                target.as_ref(),
+                budgets,
+            )
         });
     }
     let global = a.flag("global") || binding.is_none();

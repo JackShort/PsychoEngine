@@ -92,7 +92,9 @@ Call `plugin.install` with `id: "meter"`, the project `base` revision, a unique 
 
 Probe it with `plugin.run` and `{ "id": "meter", "case": { "ticks": 5 } }`. The result at `report.channels.counter.preview` is `[5,0,0,0]`. Guest code can also be supplied as `wat` for compilation at authoring time. Omit both code fields only for a schema-only or GPU-only plugin with no hooks or methods. Legacy `plugin.install` accepts a previous `expected` digest for replacement. Package-managed IDs must be changed through the package commands.
 
-A probe accepts `ticks` from 1 to 600, a `seed`, gravity, terrain, environment and up to 256 entities. Each row takes `id`, optional `at`, `rotation`, `scale`, `body` and `components` belonging directly to the guest under test. Supply up to 128 calls as `{tick,method,args}`. Probe ticks start at 1. Calls on a tick run in declaration order before the hooks. Inspect `report.methods`, `entities`, `hooks`, `stateDigest` and `channels`. The probe runs the real solver with an isolated stage and a 128 million fuel ceiling. It has no gameplay script, GPU or other plugins.
+A probe accepts `ticks` from 1 to 600, a `seed`, gravity, terrain, environment and up to 256 entities. Each row takes `id`, optional `at`, `rotation`, `scale`, `body` and `components` belonging directly to the guest under test. Supply up to 128 calls as `{tick,method,args}`. Probe ticks start at 1. Calls on a tick run in declaration order before the hooks. Inspect `report.methods`, `entities`, `hooks`, `hookPeaks`, `stateDigest` and `channels`. The `hooks` detail trace records the first four ticks and the final tick only. The separate `hookPeaks` object covers **every tick**. Each of `prePhysics`, `animation` and `postPhysics` reports `fuel`, the earliest `tick` at that maximum, its complete `cost`, invocation count `samples` and `totalFuel`. The `providers` row aggregates usage per tick with at least one query. Absent stages are null. Method calls keep their individual costs in `methods`. Other counters in `cost` describe the peak-fuel invocation and may peak at a different time. The probe runs the real solver with an isolated stage and a 128 million fuel ceiling. It has no gameplay script, GPU or other plugins.
+
+**Fuel and elapsed time measure different things.** Use `hookPeaks` to size a deterministic allowance for the shipped Wasm and the pinned host. A block can be billed in full even when a conditional branch skips its arithmetic. Equivalent code compiled as a structured `if` can be billed differently from a `block` with an early `br_if`. Toolchain or optimization changes can therefore change a peak while leaving every gameplay digest intact. For speed comparisons, collect separate `run.profile` and player timings under matched workloads, including inactive and fully active ticks. Check replay digests and reservations again after changing either code or compiler.
 
 ## Compose fields and methods
 
@@ -186,6 +188,7 @@ The `plugin.inspect` report contains the machine-readable import and capability 
 | `get_range(entity,component,field,out,packed)` | `components.read` | Copy a window of a declared array. One on success, zero if the binding is absent |
 | `get_batch(requests,count)` | `components.read` | Gather complete fields and typed array windows. Returns a 32-bit presence mask |
 | `set(entity,component,field,in,words)` | `components.write` | Validated words written to an existing binding |
+| `set_prefix(entity,component,field,in,packed)` | `components.write` | Replace an array with whole elements followed by zero words. Returns one, including for an empty prefix |
 | `config(out,capacity)` | `config.read` | Read the [bound CPU input](plugin-reload.md#guest-contract) or request its byte length with zero capacity |
 | `previous_config(out,capacity)` | `config.read` | Old CPU product during the declared `onInputChange` command, zero otherwise |
 | `param(field,out,words)` | `method.read` | Exact declared argument words |
@@ -237,6 +240,25 @@ if psy::get_range(actor, psy::key("Trail"), psy::key("points"),
 The wire argument is `(kind << 24) | (start << 12) | count`. Both start and count use **elements**. For C use `psy_range` from `psy_v2.h`. The kind must match the schema exactly. In order from 1 through 9 the tags are `RANGE_F32`, `RANGE_I32`, `RANGE_U32`, `RANGE_BOOL`, `RANGE_VEC2`, `RANGE_VEC3`, `RANGE_VEC4`, `RANGE_QUAT` and `RANGE_ENTITY`. C names start with `PSY_`. Use one word for booleans and entity keys. The Rust helper checks the destination element width.
 
 An empty range at or before the end checks presence without touching the pointer. An absent component on a known entity returns zero and leaves the destination untouched. A scalar field, a type mismatch, an out-of-bounds range or invalid nonempty destination aborts the invocation. The host encodes only the requested cells. Reading 18 vec3 rows costs one host call and 216 bytes of transfer in place of 4,032 bytes for all 336 rows. The same memory and fuel limits apply.
+
+### Write active rows and clear the tail
+
+Use this when only a prefix of a fixed-size component array carries data this tick. Check for `psy_v2.set_prefix` in `plugin.inspect` before adding that import to a guest. Earlier SDKs support full `set`. Both operations require `components.write` and own one complete, bound field. This operation always discards the old tail.
+
+```rust
+let active = [[1.5_f32, 0., -2.], [3., 0., 4.]];
+psy::set_prefix(actor, psy::key("Trail"), psy::key("points"),
+                psy::RANGE_VEC3, &active);
+// Clear the complete array without sending any data.
+psy::set_prefix::<[f32; 3]>(actor, psy::key("Trail"), psy::key("points"),
+                            psy::RANGE_VEC3, &[]);
+```
+
+For C or C++, use `psy_set_prefix(actor,component,field,PSY_RANGE_VEC3,points,count)`. The wire selection is `psy_range(kind, 0, count)`, with the same element tags and dimensions as `get_range`. The start must be zero. An empty prefix ignores the pointer. A nonempty prefix requires all selected words to be readable. On success, subsequent reads in this invocation see the complete replacement. A later failure rolls it back with the other staged writes.
+
+A zero tail means numeric zero, all-zero vectors, false for booleans and null for entity references, independent of authored defaults. A partial write fails for unit quaternions and for bounds excluding zero. A full prefix must satisfy the normal field checks. Scalars, invalid shapes, absent bindings and writes from queries are rejected.
+
+Each call counts as one host call and one output. `transferBytes` includes the copied prefix. `zeroFillBytes`, present when positive, counts synthesized wire bytes separately. Both have independent 4 MiB caps per invocation. For a 336-row vec3 array with 18 active rows the transfer is 216 bytes and the zero fill is 3,816 bytes. The host still validates, materializes and stores a complete array. Profile CPU cost separately.
 
 ### Read multiple fields in one call
 

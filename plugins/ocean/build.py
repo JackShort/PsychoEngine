@@ -98,7 +98,7 @@ def build(p, *, write_files=True):
             if src.is_file() and src.suffix in {
                     ".py", ".md", ".rs", ".psy", ".mjs", ".json", ".wgsl"}:
                 files.add(src.relative_to(ROOT).as_posix())
-    return guestbuild.package(p,ROOT,name="ocean",title="Ocean",version="0.5.1",
+    return guestbuild.package(p,ROOT, license_id="MIT", name="ocean",title="Ocean",version="0.5.2",
         description="Directional wind seas and independent swells with distributed flotation, "
                     "shallow-water interaction, persistent foam, spray and WebGPU rendering.",
         features=["water.spectral","water.hydrodynamics","water.shore","water.spray"],

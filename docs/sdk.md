@@ -49,8 +49,13 @@ By default `step(f)` gets the full snapshot for receiving actors. Set `game.play
 |---|---|
 | `"none"` | An empty object. The world can still write actors by known ID and invoke installed extensions with their authorized targets. Use this mode for clocks and orchestration that need no actor reads. |
 | `"handles"` | Handle, tags, layer and an empty component map. Allows identity and tag queries. |
+| `{"ids":["courier"],"fields":["translation"],"components":[]}` | Only the active courier with its identity and position. |
 | `{"fields":["translation","clip"],"components":[]}` | The same identity information plus selected top-level fields when available. |
 | `{"fields":["velocity","worldCenterOfMass"],"components":["Transform","Vitals"]}` | Fields from the body, a built-in component and a declared game component. Requesting `Transform` also supplies translation for spatial queries. |
+
+The optional `ids` list intersects the normal receiving set with up to 512 distinct actor IDs. Omit it for all receivers or use `[]` for none. Order has no effect. An inactive ID appears when it becomes active. A typo in a syntactically valid ID therefore returns no match. Invalid, duplicate or null IDs are rejected.
+
+The world script sees the selected IDs in `f.actors` and `f.query`. For omitted actors, `f.valid` returns false and `f.ref` and `f.read` reject an unknown actor. Return `{actors:{companion:{translation:[1,2,3]}}}` to move a known actor without reading it. Scene queries and installed extension calls by known ID retain their usual scope and validation. With no other behaviors, the engine skips the excluded actor snapshots entirely. See `tests/actor-views.py` for a formation driven by one position read and 240 output commands.
 
 A missing field stays absent. `read` returns null for a component left out of the view. Behaviors retain their own declared reads. The projection changes neither permissions nor the 512 receiving actor limit. It never reduces the authoritative data available to `play.actors`. The ABI still applies its byte budget to each script frame.
 
@@ -108,6 +113,10 @@ const averageHeight = group.aggregate.height.mean
 This query reads `Transform` and `Body`. `count` covers all matches. `rows` returns up to three, with distance in metres and ties broken by ID. `truncated` reports whether more rows exist. `limit:0` requests only the summary. Aggregates run over the entire selection before pagination. They report `samples`, `missing`, `sum`, `min`, `max` and `mean`. An empty aggregate has null statistics. A measured zero is retained. A component that is absent on a particular actor adds to `missing`. An unreadable component, non-numeric present value, malformed bound or unknown filter fails the tick with `invalid_query`.
 
 Use at most eight named aggregate paths with eight segments each, 32 component columns, a row limit from 0 to 256 and no more than 16,384 visits per invocation. Omitted limit is 64. The engine also bounds work and result bytes. Use `c.request` and read `c.results` on the next tick for host physics, terrain, water and navigation queries.
+
+### Continue a page across transports
+
+Keep the same run, committed tick, filters, field order and limit when continuing `play.actors` with a returned `cursor`. The order of object properties in JSON can change when switching between CLI, MCP and Psychoscript. Array order and the values still matter. If the game advances, start a new query. The [transport regression](../tests/cursor-order.py) checks all 24 orders and stale cursors.
 
 ## Debug and verify
 

@@ -74,10 +74,12 @@ pub(super) fn prepare(
         }
         return Ok(());
     }
-    let program = packages
+    let package = packages
         .iter()
         .find(|p| p.id == key.plugin)
-        .and_then(|pkg| pkg.passes.iter().find(|pass| pass.spec.id == key.pass))
+        .ok_or("unknown GPU package for coverage")?;
+    let program = package.passes.iter()
+        .find(|pass| pass.spec.id == key.pass)
         .ok_or("unknown draw pass for coverage")?;
     let graph = game
         .project
@@ -91,6 +93,13 @@ pub(super) fn prepare(
         .iter()
         .find(|p| p.id == key.pass)
         .ok_or("unknown pass for coverage")?;
+    // Program::new discards inline shader source. Resolve from the full
+    // manifest using the exact selection that produced this bind group.
+    let selected = graph.resolved_pass(pass, package.variant.as_ref());
+    let pass = selected.as_ref();
+    if program.spec.bindings != pass.bindings || program.spec.shader != pass.shader {
+        return Err("coverage bindings do not match the connected draw".into());
+    }
     let shader = graph.coverage_wgsl(pass)?;
     let label = Some("draw fragment measurement");
     let module = d.create_shader_module(w::ShaderModuleDescriptor {

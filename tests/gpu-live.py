@@ -18,7 +18,9 @@ def verify(base,engine):
     c.session = c("session.open",project=str(base/"game"),branch="main",requestKey=key())["session"]
     order = (base/"order.json").is_file()
     source = base/("order.json" if order else "signals.json")
-    receipt = json.loads(source.read_text())["builds"]["ordered" if order else "both"]
+    builds = json.loads(source.read_text())["builds"]
+    materials = not order and "all" in builds
+    receipt = builds["ordered" if order else ("all" if materials else "both")]
     build = receipt["build"]
     plan = c("plugin.inspect",revision=receipt["revision"])["gpuOrder"]
     assert plan==receipt["order"]
@@ -34,7 +36,7 @@ def verify(base,engine):
                                                    dict(type="wait",ms=280)])
         query = dict(attachment=reader,hdrPoints=[[.5,.5]],parts=["gameplay","renderer","passes"])
         if not order:
-            query["gpuRanges"]=[dict(plugin="probe",resource="samples",x=0,y=0,width=128,height=1)]
+            query["gpuRanges"]=[dict(plugin="probe",resource="samples",x=0,y=0,width=256 if materials else 128,height=1)]
         ps = c("script.run",requestKey=key(),input=query,
                source='return await call("runtime.query",ctx.input)')["result"]
 
@@ -68,16 +70,27 @@ def verify(base,engine):
             else:
                 buf=reply["gpuRanges"][0]
                 assert (buf["gpuFrame"],buf["tick"])==(frame,tick)
-                data=struct.unpack("<32f",base64.b64decode(buf["data"],validate=True))
+                data=struct.unpack("<64f" if materials else "<32f",base64.b64decode(buf["data"],validate=True))
 
                 result["samples"]=[data[i:i+4] for i in range(0,32,4)]
                 assert any(tag>0 for x,y,z,tag in result["samples"])
                 for x,y,z,tag in result["samples"]:
                     assert min(abs(x*x+y*y+z*z-v) for v in [0,1])<.003
                     assert tag==int(tag)
+                if materials:
+                    keys=data[32::4]
+                    assert len(keys)==8 and any(keys)
+                    for i,(kind,(x,y,z,tag)) in enumerate(zip(keys,result["samples"])):
+                        assert kind==int(kind) and kind>=0
+                        assert (kind>0)==(x*x+y*y+z*z>.5)
+                        assert all(lane==kind for lane in data[32+4*i:36+4*i])
+                    result["materialIds"] = keys
                 resources=sorted(row["id"] for row in reply["renderer"]["allocations"]
-                                 if row["id"] in ("plugin.normals","plugin.ids"))
-                assert resources==["plugin.ids","plugin.normals"]
+                                 if row["id"] in ("plugin.normals","plugin.ids","plugin.materialIds"))
+                expected=["plugin.ids","plugin.normals"]
+                if materials:
+                    expected.insert(1,"plugin.materialIds")
+                assert resources==expected
                 result["attachments"]=resources
             return result
 

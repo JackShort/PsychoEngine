@@ -255,7 +255,7 @@ impl Scene {
                     let normal = terrain.normal(x, z);
                     Ok(
                         json!({"height":terrain.height(x,z),"normal":normal.to_array(),"road":terrain.road(x,z),
-                              "ground":terrain.form!=crate::Landform::Void}),
+                              "ground":terrain.has_ground()}),
                     )
                 }
                 Extra::PreviewMove { actor, value } => {

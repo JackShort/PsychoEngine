@@ -1,4 +1,6 @@
-# Cloth 0.6.10 candidate
+# Cloth 0.6.11
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.6.10.
 
 Install the portable Cloth guest when a project needs deformable fabric with explicit loads, contacts, editable seams or tracked attachments. The same Wasm advances a 60 Hz simulation on the headless host and in an exported game. The project chooses materials, worn items, routes and gameplay rules. Core fitted panels and baked clips remain available with no plugin installed.
 

@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use timeline::Shot;
 
 mod mesh;
+mod arm;
+pub(crate) use arm::camera_arm;
 
 struct Track {
     id: String,
@@ -406,30 +408,7 @@ pub(super) struct Test {
     pub result: Value,
 }
 
-#[derive(Clone, Copy)]
-struct Sweep {
-    clearance: f64,
-    contact: f64,
-    t: f64,
-}
-impl Sweep {
-    fn empty() -> Self {
-        Self {
-            clearance: f64::INFINITY,
-            contact: f64::INFINITY,
-            t: 0.,
-        }
-    }
-    fn enter(&mut self, t: f64, d: f64) {
-        if d < self.clearance {
-            self.clearance = d;
-            self.t = t;
-        }
-        if d <= 1e-9 {
-            self.contact = self.contact.min(t);
-        }
-    }
-}
+use art::camera::Sweep;
 fn ray(a: DVec3, b: DVec3, bounds: Box3) -> Option<f64> {
     let mut lo = 0_f64;
     let mut hi = 1_f64;

@@ -19,7 +19,7 @@ export async function frames(folder,builds,exercise){
           const errors=observe(page)
           try{
             await page.goto(server.url)
-            const info=await initFixture(page,{compact,width,height,scale:1,client:receipt.client,content:receipt.client})
+            const info=await initFixture(page,{compact,width,height,scale:1,fixedProducts:receipt.fixedProducts,client:receipt.client,content:receipt.client})
             await page.evaluate(async({film,width,height})=>{
               await Promise.all(meta.pages.slice(1).map(p=>load(p.id)))
               g.reset(32,0)

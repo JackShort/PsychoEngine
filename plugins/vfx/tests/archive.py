@@ -44,6 +44,13 @@ def archive(root, out):
         for profile in ("standard","compact"):
             for name in ("report.json","project.png","fallback.png","restored.png"):
                 files[f"swaps/{profile}/{name}"]=f"vfx-products/{profile}/{name}"
+    if "choices" in result:
+        for profile in ("standard", "compact"):
+            files[f"choices/{profile}.json"]=f"vfx-choices/choices-{profile}.json"
+            for frame in load(f"vfx-choices/choices-{profile}.json")["frames"]:
+                filename=f"choices-{profile}-{frame['label']}.png"
+                assert frame["filename"]==filename and Path(filename).name==filename
+                files[f"choices/{profile}/{frame['label']}.png"]=f"vfx-choices/{filename}"
     stamps = {}
     for name, relative in sorted(files.items()):
         data=(root/relative).read_bytes()

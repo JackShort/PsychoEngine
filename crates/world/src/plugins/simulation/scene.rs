@@ -364,7 +364,7 @@ impl Call<'_> {
                     for [x, z] in coords {
                         vec_ok(&[x, z])?;
                         out.push(w::Surface {
-                            ground: u32::from(terrain.form != crate::Landform::Void),
+                            ground: u32::from(terrain.has_ground()),
                             height: terrain.height(x, z),
                             normal: terrain.normal(x, z).to_array(),
                         });

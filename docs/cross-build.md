@@ -58,6 +58,23 @@ python3 -B tests/cross_build.py --probe linux-x64
 python3 -B tests/cross_build.py --inspect linux-x64 target/linux-x64/pe
 ```
 
-Inspection reports SHA-256, byte count and linkage. On the Mac it checks for system libraries using `otool`. On Linux it checks the ELF program headers and dynamic table. On Windows it reads the PE import table, rejects common external compiler runtime DLLs and checks for high-entropy ASLR, dynamic base and NX compatibility. The Windows linker may warn about an ignored auto-image-base option. Verify the actual flags with `--inspect`.
+Inspection reports SHA-256, byte count and linkage. For a Mac executable it checks for system libraries using `otool`. For Linux it checks the ELF program headers and dynamic table. For Windows it reads the PE import table, rejects common external compiler runtime DLLs and checks for high-entropy ASLR, dynamic base and NX compatibility.
 
-Run the native binary with `ENGINE_HOME="$PWD" target/macos-arm64/pe --version` on an Apple Silicon development host. A standalone installation also needs the corresponding runtime bundle. Validate the application on its destination OS before claiming runtime compatibility.
+Zig 0.17.1 reported an ignored legacy linker optimization setting on both foreign targets and an ignored auto-image-base option on Windows. The Windows image retained the expected relocation and memory-protection flags. Use `--inspect` on each new build to verify the result. Native extension guests currently require Unix process support. The Windows CLI deliberately returns `native_unavailable` for those launches.
+
+Run the native binary with `ENGINE_HOME="$PWD" target/macos-arm64/pe version` on an Apple Silicon development host. A standalone installation also needs the corresponding runtime bundle. Validate the application on its destination OS before claiming runtime compatibility.
+
+## Runtime inventory for release review
+
+Keep the compiler versions and `Cargo.lock` digest with the binary checks. An import table identifies dynamic dependencies. For static runtime inputs, also review the compiler and build cache. During the Rust 1.99.1 and Zig 0.17.1 trials the following local files were available.
+
+| Component | Where to look |
+| --- | --- |
+| Rust standard library | `share/doc/rust/COPYRIGHT-library.html` and `share/doc/rust/licenses/` under `rustc --print sysroot` |
+| Zig and runtime support | `LICENSE` at the Zig installation prefix. Use the `lib_dir` from `zig env` for the following rows |
+| Linux C runtime | `libc/musl/COPYRIGHT` |
+| Windows CRT and thread support | `libc/mingw/COPYING` plus individual source notices, including `libc/mingw/winpthreads/` |
+| Zig C++ and unwinding | Separate `LICENSE.TXT` files in `libcxx/`, `libcxxabi/` and `libunwind/` |
+| Bundled Cargo dependencies | Inspect `ring` and its nested notices, `libsqlite3-sys/sqlite3/sqlite3.c`, `meshopt/vendor/src/meshoptimizer.h`, and the matching Rust wrapper packages |
+
+The Zig cache contained archives for C, C++, ABI, unwinding, compiler and sanitizer support. A cached archive can serve a probe or supply only selected objects to a build. Its presence alone cannot establish which objects ended up in the CLI. The Windows `COPYING` file points to additional source-specific terms. The locked `meshopt 0.6.2` and `ufbx 0.11.8` archives declared licenses in their manifests and lacked standalone license files for their Rust wrappers. Keep those gaps visible in the release inventory.

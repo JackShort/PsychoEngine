@@ -250,6 +250,40 @@ def verified_file(dist, record):
     return raw
 
 
+def variant_receipts(client, revision, dist, manifest, assets):
+    """Recreate used canopy layers from a verified source at this exact revision."""
+    receipts = {}
+    for key, file in manifest["files"].items():
+        if key != "scenery.json" and not key.endswith("/scenery.json"):
+            continue
+        layers = json.loads(verified_file(dist, file)).get("materials", [])
+        for layer in layers:
+            owner = layer["id"]
+            if not owner.endswith("/leaf-clusters"):
+                continue
+            parent = owner.rsplit("/", 1)[0]
+            src = assets.get(parent, {})
+            require(src.get("format") == "surface", f"{owner} lacks a credited surface")
+            if owner not in receipts:
+                row = client("asset.inspect", revision=revision, id=parent, variants=True)
+                require(row.get("id") == parent and row.get("revision") == revision and
+                        row["asset"]["digest"] == src["digest"] and digest(row.get("sha256")),
+                        f"wrong source for {owner}")
+                choices = [v for v in row.get("variants", []) if v["id"] == owner]
+                require(len(choices) == 1, f"cannot reproduce {owner} with this engine")
+                v = choices[0]
+                require(v["kind"] == "leafClusters" and v["version"] == 1 and
+                        v["sourceId"] == parent and v["sourceDigest"] == src["digest"],
+                        f"invalid recipe for {owner}")
+                receipts[owner] = dict(v, sourceSha256=row["sha256"])
+            proof = receipts[owner]
+            require(proof["digest"] == layer.get("digest") and proof["flags"] == layer["flags"] and
+                    any(m["id"] == parent and m["slot"] == proof["sourceSlot"]
+                        and m.get("digest") == src["digest"] for m in layers),
+                    f"layer {owner} does not match its source in {key}")
+    return [receipts[k] for k in sorted(receipts)]
+
+
 def ui_inventory(dist, manifest, project, ids, credited, strict):
     """Walk the actual package records, including implicit faces in the delivery."""
     files = manifest["files"]
@@ -360,6 +394,9 @@ def audit(folder, binary, fab_only):
         world = json.loads(verified_file(dist,manifest["files"]["world.json"]))
         require(world["game"]["id"] == name, "mismatched project in delivered world")
         chains["sourceChains"] = strict_revision(c, revision, ids, world["assets"], listings, text)
+        variants = variant_receipts(c, revision, dist, manifest, world["assets"])
+        if variants:
+            chains["materialVariants"] = variants
     source_digests = set()
     for item in listings:
         url = urlparse(item["url"])
@@ -400,7 +437,7 @@ def report(args):
     summary = f"{fab} of {total} active asset records trace to {distinct} distinct Fab listings across {len(projects)} projects."
     doc = ["# Asset provenance", "", summary, "",
            "Counts include prepared models, surfaces, audio, skies, imported typefaces and other referenced project assets. Engine primitives, procedural geometry, shader effects, code, layout and built-in template fonts are outside this count. Each project uses its own revision. Shared sources count once per project in the sections below.", "",
-           "Checks match the sealed manifest, credit file and cooked asset digests. The [machine-readable inventory]("+args.out.name+".json) retains source and cooked checksums. No marketplace cache is included. These checks document traceability and do not establish rights for any other project."]
+           "Checks match the sealed manifest, credit file and cooked asset digests. The [machine-readable inventory]("+args.out.with_suffix(".json").name+") retains source and cooked checksums. No marketplace cache is included. These checks document traceability and do not establish rights for any other project."]
     for p in projects:
         doc.extend(["", "## " + safe(p["project"]),"",
                     f"Build `{p['build']}` uses {p['listed']} Fab-backed records from {len(p['listings'])} listings. Revision `{p['revision']}`.","",
@@ -408,6 +445,9 @@ def report(args):
         for item in sorted(p["listings"],key=lambda q:q["title"].lower()):
             ids = ", ".join("`"+safe(s["id"])+"`" for s in item["assets"])
             doc.append(f"| [{safe(item['title'])}]({item['url']}) | {safe(item['seller'])} | [{safe(item['license'])}]({item['licenseUrl']}) | {ids} |")
+        for variant in p.get("materialVariants", []):
+            edges = ", ".join(str(t["edge"]) for t in variant["tiers"])
+            doc.extend(["", f"Generated foliage layer `{safe(variant['id'])}` uses `{safe(variant['sourceId'])}` at {edges} pixels. Its source is counted once. The inventory records the generation recipe and the hash of each resolution."])
         for face in p['fonts']:
             if face['format']=='glyphs':
                 doc.extend(["", f"The packaged `{safe(face['alias'])}` face uses `{safe(face['asset'])}` with {face['glyphs']} prepared glyph masks at {face['pixelsPerEm']} px/em. Only shaping tables and raster masks are present."])

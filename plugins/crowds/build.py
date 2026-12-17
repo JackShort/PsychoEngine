@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT.parents[1]/"tools"))
 import guestbuild as gb
 
-VERSION="0.5.1"
+VERSION="0.5.2"
 PERMISSIONS={"time.tick","body.actuate","body.read","components.read","components.write",
              "navigation.read","controller.read","controller.write","transform.read",
              "method.read","method.write","channel.write","gpu.frame","gpu.storage","gpu.channels","gpu.render","gpu.compute","gpu.scene"}
@@ -193,7 +193,7 @@ def build(p):
         for f in (ROOT/name).rglob("*"):
             if f.is_file() and f.suffix in {".py",".psy",".json",".md",".mjs",".jsx",".css"}:
                 files.add(f.relative_to(ROOT).as_posix())
-    gb.package(p,ROOT,name="crowds",title="Crowds",version=VERSION,
+    gb.package(p,ROOT, license_id="MIT", name="crowds",title="Crowds",version=VERSION,
         description="Direct groups, fields, queues and flocks with inspectable collision-aware steering.",
         features=["crowd.groups","crowd.steering","crowd.flow","crowd.queues","crowd.diagnostics"],
         simulation=schema(),grants=PERMISSIONS,limits=LIMITS,files=sorted(files),gpu=visuals())

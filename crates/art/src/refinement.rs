@@ -31,6 +31,18 @@ pub struct Settings {
     pub pixel_error: f32,
     #[serde(rename = "pageKiB", alias = "pageKib")]
     pub page_kib: usize,
+    /// Retain a small set of terminal faces on smooth silhouettes where
+    /// the normal interior coverage pilot did not find a missing region.
+    pub contour_support: bool,
+    /// Additional raw fallback bytes in KiB. Zero preserves original packing.
+    #[serde(rename = "nearSupportKiB", skip_serializing_if = "zero_kib")]
+    pub near_support_kib: usize,
+    /// Optional raw allowance for branches and steep-angle cards under a dense canopy.
+    #[serde(rename = "canopySupportKiB", skip_serializing_if = "zero_kib")]
+    pub canopy_support_kib: usize,
+}
+fn zero_kib(v: &usize) -> bool {
+    *v == 0
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -38,6 +50,9 @@ impl Default for Settings {
             leaf_triangles: 192,
             pixel_error: 1.25,
             page_kib: 144,
+            contour_support: false,
+            near_support_kib: 0,
+            canopy_support_kib: 0,
         }
     }
 }
@@ -55,8 +70,40 @@ impl Settings {
         {
             return Err("clustered requires leafTriangles 64..512, pixelError 0.05..64 and pageKiB 32..2048".into());
         }
+        if value.near_support_kib > 32 {
+            return Err("clustered.nearSupportKiB must be an integer in 0..32".into());
+        }
+        if value.canopy_support_kib > 8 {
+            return Err("clustered.canopySupportKiB must be an integer in 0..8".into());
+        }
         Ok(Some(value))
     }
+}
+
+/// Apply the same setting to masked prototypes that do not use a split.
+#[cfg(feature = "cook")]
+pub(crate) fn near_support(settings: &serde_json::Value) -> Result<usize, String> {
+    Ok(Settings::resolve(settings)?.map_or(0, |v| v.near_support_kib * 1024))
+}
+
+/// A procedural canopy reads its policy from its driving sheet. Respect
+/// the same package override and stored local/Fab recipes as cardAtlas.
+/// Do not interpret unrelated sheet metadata as a clustering request.
+#[cfg(feature = "cook")]
+pub fn surface_support(settings: &serde_json::Value) -> Result<usize, String> {
+    for record in [Some(settings), settings.get("recipe"), settings.get("settings")]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(section) = record.get("clustered") {
+            return if section.get("nearSupportKiB").is_some() {
+                near_support(record)
+            } else {
+                Ok(0)
+            };
+        }
+    }
+    Ok(0)
 }
 
 /// A material group, possibly with multiple spatial roots. Node numbers are

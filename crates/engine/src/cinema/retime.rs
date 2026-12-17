@@ -206,4 +206,28 @@ impl Map {
         }
         s.start + s.length * ((low + high) * 0.5)
     }
+
+    /// Split the integral at rate sign changes for deterministic inverse
+    /// camera lookup even on reversal, hold and discontinuous speed keys.
+    pub fn monotone_keys(&self) -> Vec<f64> {
+        let mut keys=Vec::new();
+        for s in &self.spans {
+            keys.push(s.start);
+            for pair in s.roots().windows(2) {
+                let (mut lo,mut hi)=(pair[0],pair[1]);
+                let (a,b)=(s.rate(lo),s.rate(hi));
+                if a*b<0. {
+                    for _ in 0..56 {
+                        let mid=(lo+hi)*0.5;
+                        if (s.rate(mid)<0.)==(a<0.) {lo=mid} else {hi=mid}
+                    }
+                    keys.push(s.start+s.length*(lo+hi)*0.5);
+                } else if b==0. && hi<1. {
+                    keys.push(s.start+s.length*hi);
+                }
+            }
+        }
+        if let Some(last)=self.spans.last(){keys.push(last.start+last.length);}
+        keys
+    }
 }

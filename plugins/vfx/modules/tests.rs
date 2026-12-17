@@ -56,6 +56,47 @@ fn qualify(def: &Value) -> (Program, Value) {
 }
 
 #[test]
+fn bound_spawn_has_checked_random_lanes(){
+    let doc=json!({"id":"scatter","version":1,"stage":"particleSpawn",
+        "source":"function scatter(p,inputs,dt){return {position:p.position+p.birthRandom.xyz,tint:p.birthRandom}}",
+        "writes":["position","tint"]});
+    let (program,report)=qualify(&doc);
+    assert_eq!(report["stage"],"particleSpawn");
+    assert!(report["wgsl"].as_str().unwrap().contains("birthRandom: vec4f"));
+    let mut row=Particle::default();
+    let values=[0.1,0.2,0.3,0.4];
+    assert!(ir::evaluate_row(&program,&mut row,1./60.,4,&[],values));
+    assert_eq!(row.tint,values);
+    assert_eq!(row.position,[0.1,0.2,0.3]);
+}
+
+#[test]
+fn bound_event_uses_checked_delivery_and_sibling_inputs(){
+    let mut doc=json!({"id":"wave","version":1,"stage":"particleEvent",
+        "source":"function wave(p,inputs,dt){const w=p.eventKind+p.eventIndex+p.eventCount+p.eventParent+p.eventTick+p.eventOrdinal;return {position:p.eventPosition+p.eventNormal, velocity:p.eventVelocity, tint:p.eventTint,rotation:w+p.birthRandom.x}}",
+        "writes":["position","velocity","tint","rotation"]});
+    let (program,report)=qualify(&doc);
+    assert_eq!(report["stage"],"particleEvent");
+    assert_eq!(report["attributes"],json!({}));
+    assert!(report["wgsl"].as_str().unwrap().contains("eventData: array<vec4f,6>"));
+    let mut p=Particle::default();
+    let event=[[1.,2.,3.,0.],[0.,1.,0.,0.],[2.,-8.,4.,0.],
+               [1.,0.6,0.2,1.],[1.,3.,4.,6.],[11.,2.,0.,0.]];
+    assert!(!ir::evaluate_bound(&program,&mut p,1./60.,2,&[]));
+    assert_eq!(p,Particle::default());
+    assert!(ir::evaluate_input(&program,&mut p,1./60.,2,&[],[0.5;4],Some(&event)));
+    assert_eq!(p.position,[1.,3.,3.]);
+    assert_eq!(p.velocity,[2.,-8.,4.]);
+    assert_eq!(p.tint,event[3]);
+    assert_eq!(p.rotation,27.5);
+    doc["stage"]=json!("particleSpawn");
+    reject(&doc,"eventKind");
+    doc["stage"]=json!("particleEvent");
+    doc["attributes"]=json!({"eventNormal":{"type":"number","initial":0}});
+    reject(&doc,"read-only event input");
+}
+
+#[test]
 fn cool() {
     let (program, report) = qualify(&cooling());
     assert_eq!(report["reads"], json!(["heat"]));

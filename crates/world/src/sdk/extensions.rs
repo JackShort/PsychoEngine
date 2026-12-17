@@ -116,7 +116,9 @@ impl Probe {
             Op::Members
             | Op::Get
             | Op::GetRange
+            | Op::GetBatch
             | Op::Set
+            | Op::SetPrefix
             | Op::Param
             | Op::Result
             | Op::Config

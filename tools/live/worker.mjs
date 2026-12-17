@@ -4,6 +4,8 @@
 // instance via the worker's module map, independent of runtime-local names.
 import * as observedPlayerTypes from './player.js'
 {
+  // The connected agent may publish new product buffers at any tick.
+  if(typeof fixedProducts!=='undefined')fixedProducts=false
   const {Game,Renderer,PlanarRenderer}=observedPlayerTypes
   const renderTypes=typeof PlanarRenderer==='function'?[Renderer,PlanarRenderer]:[Renderer]
   const nativeUI=()=>typeof interfacePack!=='undefined'&&!!interfacePack&&typeof renderer?.interface_tree==='function'
@@ -297,6 +299,27 @@ render=async function(data){
   for(const type of renderTypes){
   const original=type.prototype.draw
   type.prototype.draw=function(game,text){
+    // Select one observation before the ordinary draw. Other measuring
+    // requests stay pending for later submissions, including a second
+    // attachment's simultaneous request for a different pass.
+    let measured,declined
+    if(request&&pending.size)for(const job of pending){
+      const choice=job.args.measureDraw
+      if(!choice)continue
+      measured=job
+      try{
+        const camera=JSON.parse(text)
+        const {extensions:ext,internal}=JSON.parse(this.report())
+        if(camera.debug||typeof this.extensionData!=='function'||!ext||!Object.hasOwn(ext,'coverage'))
+          throw Error('No diagnostic render attachment for this view')
+        if(!internal||internal[0]*internal[1]>8388608)throw Error('Frame exceeds measurement limit')
+        const name='plugin.'+choice.plugin+'.'+choice.pass
+        if(!ext.packages?.some(p=>p.id===choice.plugin&&p.passes.some(d=>d.name===name&&d.stage==='draw')))
+          throw Error('No matching draw in this player')
+        text=JSON.stringify({...camera,measureDraw:choice})
+      }catch(e){declined=String(e)}
+      break
+    }
     const ok=original.call(this,game,text)
     if(!ok||!request)return ok
     try{
@@ -339,14 +362,19 @@ render=async function(data){
       entry.observerMs=observeCost()-sampling
       meta=entry
       for(const job of pending){
+        if(job.args.measureDraw&&job!==measured)continue
         pending.delete(job)
         try{
           const value=inspectNow(job.args,entry,ledger,report)
-          if(job.args.capture||job.args.hdrPoints||job.args.gpuRanges){
+          if(job.args.capture||job.args.hdrPoints||job.args.gpuRanges||job.args.measureDraw){
             // Submit all copies before yielding. Readback cannot borrow the
             // renderer across frames or require a second camera pass.
-            Promise.all([job.args.capture?capture():{},sampleHDR(job.args,entry),sampleExtensions(job.args,entry,report)])
-              .then(([img,hdr,ext])=>job.ok({...value,...img,...hdr,...ext}),e=>job.fail(String(e)))
+            const unavailable=reason=>({...job.args.measureDraw,frame:entry.gpuFrame,tick:entry.tick,unavailable:String(reason)})
+            const coverage=!job.args.measureDraw?undefined:declined?unavailable(declined):
+              globalThis.__drawCoverage(this,report,entry.gpuFrame,entry.tick,job.args.measureDraw,job.args.capture?2*1024*1024:0)
+                .catch(unavailable)
+            Promise.all([job.args.capture?capture():{},sampleHDR(job.args,entry),sampleExtensions(job.args,entry,report),coverage])
+              .then(([img,hdr,ext,coverage])=>job.ok({...value,...img,...hdr,...ext,coverage}),e=>job.fail(String(e)))
           }else job.ok(value)
         }catch(e){job.fail(String(e))}
       }

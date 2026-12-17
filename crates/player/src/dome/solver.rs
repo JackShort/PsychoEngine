@@ -13,6 +13,7 @@ use world::climate::{
 pub struct Illumination {
     pub sun: Vec4,
     pub direct: Vec4,
+    pub incident: Vec4,
     pub solar: Vec4,
     pub lunar: Vec4,
     pub aerial: Vec4,
@@ -196,13 +197,15 @@ impl Dome {
         let ambient_gain = light::ambient_gain(w, sample.ambient);
         // The receiver is in linear scene space. Applying a display curve
         // here would make moonlit scattering glow after dark adaptation.
-        let sky_power = (light::luma(ambient_color) * 4.).clamp(0., 1.25) * ambient_gain;
+        let unattenuated = (light::luma(ambient_color) * 4.).clamp(0., 1.25);
+        let sky_power = unattenuated * ambient_gain;
         state.last_cost = crate::timestamp() - started;
         Illumination {
             sun: source.primary.extend(light::luma(direct)),
             solar: source.sun.extend(source.solar_visibility),
             lunar: source.moon.extend(source.phase),
             direct: direct.extend(sky_power),
+            incident: source.direct.extend(unattenuated),
             ambient_color,
             abrupt_weather,
             exposure_gain: if env.sky.is_none() {

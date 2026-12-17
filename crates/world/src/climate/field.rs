@@ -8,6 +8,9 @@ use crate::{
 use glam::{Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
+mod receiver;
+pub use receiver::Receiver;
+
 pub const VERSION: u32 = 1;
 pub const GRANT: &str = "atmosphere.write";
 pub const LIMIT: usize = 256;

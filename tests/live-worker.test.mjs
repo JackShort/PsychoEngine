@@ -42,7 +42,7 @@ for(const lazy of [false,true])for(const planar of [false,true]){
     const module=[
       `import {parentPort} from 'node:worker_threads'
        globalThis.postMessage=packet=>parentPort.postMessage(packet)
-       let g,renderer,width=640,height=360,scale=1`,
+       let g,renderer,width=640,height=360,scale=1,fixedProducts=true`,
       loads[+lazy],
       `async function render(){
          g.advance_profiled(7)
@@ -50,6 +50,7 @@ for(const lazy of [false,true])for(const planar of [false,true]){
          postMessage({type:'frame',tick:g.tick()})
        }`,
       observer,
+      'if(fixedProducts)throw Error("attached worker retained fixedProducts")',
       'await start()',
       'renderer=new '+(planar?'PlanarRenderer':'Renderer')+'()',
       'await render({sequence:3,observedInput:17})'

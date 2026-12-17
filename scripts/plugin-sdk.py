@@ -5,10 +5,35 @@ private media, sessions, development tools and upstream source credentials.
 """
 import argparse, hashlib, json, os, platform, re, shutil, subprocess, tempfile
 from pathlib import Path
+import private_documents as privacy
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "psychoengine.sdk.v1"
 LEGACY = "outerengine.sdk.v1"
+
+def sdk_document_names():
+    # The standalone verification client has no release-builder dependency.
+    import sys
+    sys.path.insert(0,str(ROOT/"scripts/release"))
+    import product
+    return set(product.DOCUMENTS) | {
+        "base-game","cross-build","distribution","engine-forks","physics-navigation-evidence",
+        "qualification","release-licenses","sample-reader"}
+
+def sdk_input(folder, rel):
+    if folder=="web" and rel.as_posix()=="THIRD-PARTY-NOTICES.txt":
+        return True
+    if folder=="licenses":
+        return rel.as_posix() in {"hack-font.txt","ubuntu-font.txt"}
+    if folder=="web" and rel.suffix==".html":
+        return rel.as_posix() in privacy.WEB_PAGES
+    if folder=="tests" and rel.suffix==".txt":
+        return rel.as_posix()=="fixtures/folio.ui/Hack-Regular.txt"
+    extensions={
+        "web":".mjs .css .svg","tools/live":".mjs","sdk":".rs .h","examples/native":".wat .c",
+        "examples/programs":".psy .jsx .css .json","kits":".json .py .psy",
+        "tests":".mjs .py .psy .json .css .jsx .rs .c .wgsl .svg .wat .ts .ttf .png"}
+    return rel.suffix in extensions[folder].split()
 
 def sha(path):
     digest=hashlib.sha256()
@@ -18,6 +43,8 @@ def sha(path):
     return digest.hexdigest()
 
 def files(root):
+    if root.is_symlink():
+        raise ValueError("Invalid SDK source folder")
     for folder,dirs,names in os.walk(root,followlinks=False):
         for name in sorted(dirs+names):
             p=Path(folder)/name
@@ -27,7 +54,7 @@ def files(root):
                 yield p.relative_to(root)
 
 def inventory(root):
-    return {p.as_posix():{"sha256":sha(root/p),"bytes":(root/p).stat().st_size,
+    return {p.as_posix():{"sha256":hashlib.sha256(privacy.payload(p.as_posix(),root/p)).hexdigest(),"bytes":(root/p).stat().st_size,
                           "exec":bool((root/p).stat().st_mode&0o111)}
             for p in sorted(files(root)) if p.as_posix()!="sdk.json"}
 
@@ -35,10 +62,13 @@ def verify(root,expected=None):
     if not root.is_dir() or root.is_symlink():
         raise ValueError("Expected a release directory")
     manifest=root/"sdk.json"
-    pin=sha(manifest)
+    raw=privacy.payload("sdk.json",manifest)
+    pin=hashlib.sha256(raw).hexdigest()
     if expected and pin!=expected:
         raise ValueError("SDK does not match the requested pin")
-    spec=json.loads(manifest.read_text())
+    spec=json.loads(raw)
+    for note in spec.get("notes",[]):
+        privacy.check("SDK note.txt",note.encode())
     if spec["schema"] not in (SCHEMA,LEGACY):
         raise ValueError("Unsupported SDK schema")
     witnessed=inventory(root)
@@ -73,7 +103,10 @@ exec "$home/engine" "$@"
 
 def command(home,state,*args):
     env=dict(os.environ,ENGINE_STATE=str(state))
-    return json.loads(subprocess.check_output([home/"engine",*args],env=env,cwd=home))
+    proc = subprocess.run([home/"pe",*args],env=env,cwd=home,stdout=subprocess.PIPE)
+    if proc.returncode:
+        raise RuntimeError(f"SDK {args[0]} failed ({proc.returncode}) "+proc.stdout.decode(errors="replace")[:1024])
+    return json.loads(proc.stdout)
 
 def headers(home):
     # Guest headers are part of the binary's public contract. Obtain them
@@ -134,6 +167,8 @@ def source_receipt(source,revision,test_base=None):
 
 def package(out,source,trace,notes,revision=None,test_base=None):
     import release_env
+    import browser_notices
+    import release_licenses
     receipt=source_receipt(source,revision,test_base)
     for artifact in [source/"target/release/engine",source/"target/client/player_bg.wasm",trace]:
         if artifact:release_env.verify(artifact)
@@ -146,9 +181,10 @@ def package(out,source,trace,notes,revision=None,test_base=None):
         home=Path(parent)/"sdk"
         def copy(a,b=None):
             src=source/a
-            if src.is_symlink() or not src.is_file():
+            if src.resolve()!=src or not src.is_file():
                 raise ValueError("Missing or unsafe SDK input "+str(src))
             dst=home/(b or a)
+            privacy.validate_path(dst.relative_to(home).as_posix())
             dst.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(src,dst)
             dst.chmod(0o755 if src.stat().st_mode&0o111 else 0o644)
@@ -156,25 +192,41 @@ def package(out,source,trace,notes,revision=None,test_base=None):
             for rel in files(source/folder):
                 if folder=="tests" and len(rel.parts)>1 and rel.parts[0]!="fixtures":
                     continue
-                if not any(k.startswith(".") or k in {"node_modules","__pycache__","target","dist"} for k in rel.parts) and rel.suffix!=".pyc":
+                if not any(k.startswith(".") or k in {"node_modules","__pycache__","target","dist"} for k in rel.parts) and sdk_input(folder,rel):
                     copy(Path(folder)/rel)
+        # Keep the historical font paths used by the host. The SDK also
+        # carries the complete native and player inventory used by its tools.
+        software = release_licenses.collect(root=source)
+        browser_notices.check(source,software)
+        folder,pin=os.environ.get(release_licenses.REVIEW),os.environ.get(release_licenses.PIN)
+        if folder or pin:
+            if not folder or not pin:
+                raise ValueError("Supply both the review folder and its independent digest")
+            software=release_licenses.Supplement(software,Path(folder),pin,source/"target/release/engine").apply()
+        release_licenses.write(home/"licenses"/"software",software.files)
+        release_licenses.verify(home/"licenses"/"software",software.files)
         if (source/"tools/preview.mjs").is_file():
             copy("tools/preview.mjs")
-        for path in ["package.json","scripts/with-env","scripts/release_env.py","scripts/author.py","target/client/player.js","target/client/player_bg.wasm"]:
+        for path in ["LICENSE","package.json","scripts/with-env","scripts/release_env.py","scripts/author.py","target/client/player.js","target/client/player_bg.wasm"]:
             copy(path)
-        for doc in (source/"docs").glob("*.md"):
-            copy(doc.relative_to(source))
+        for name in sorted(sdk_document_names()):
+            doc = source/"docs"/(name+".md")
+            if doc.is_file():
+                copy(doc.relative_to(source))
         evidence=source/"docs/evidence/plugin-packages"
         if evidence.exists():
             for rel in files(evidence):
-                if rel.parts[0]=="archives" or rel.as_posix()=="index.json":
+                if rel.parent==Path("archives") and rel.suffix==".zip" or rel.as_posix()=="index.json":
                     copy(evidence.relative_to(source)/rel)
         copy("target/release/engine","bin/pe")
-        for rel in files(source/"crates/engine/skills/psychoengine"):
-            copy(Path("crates/engine/skills/psychoengine")/rel,Path("skills/psychoengine")/rel)
+        for rel in sorted(privacy.SKILL_PAGES):
+            origin = Path("crates/engine/skills/psychoengine")/rel
+            if (source/origin).is_file():
+                copy(origin,Path("skills/psychoengine")/rel)
         if trace:
             copy(trace.resolve(),"target/debug/examples/trace")
-        shutil.copyfile(__file__,home/"scripts/plugin-sdk.py")
+        for helper in ("plugin-sdk.py","private_documents.py","private-content.sha256"):
+            shutil.copyfile(Path(__file__).with_name(helper),home/"scripts"/helper)
         for name,body in [("pe",LAUNCHER),("engine",LAUNCHER),("target/release/engine",STUB)]:
             (home/name).parent.mkdir(exist_ok=True,parents=True)
             (home/name).write_text(body)
@@ -184,7 +236,18 @@ def package(out,source,trace,notes,revision=None,test_base=None):
                 actual="bin/pe" if path=="release/engine" else "target/"+path
                 if sha(home/actual)!=expected:
                     raise ValueError("Runtime changed during copy")
+        # bin/pe is also the installed version dispatcher. Identify the
+        # private staging directory as an SDK while it emits its headers.
+        # Only the final verified manifest can leave the temporary folder.
+        (home/"sdk.json").write_text(json.dumps({"schema":"psychoengine.sdk.building"}))
         version=headers(home)
+        # Load release helpers only while building the kit.
+        import sys
+        sys.path.insert(0,str(ROOT/"scripts/release"))
+        from product import prepare_player
+        with tempfile.TemporaryDirectory() as tmp:
+            api=command(home,Path(tmp)/"state","api")
+        prepare_player(home,home/"pe",api.get("playerCache"))
         if receipt and (version!=receipt["engine"] or source_receipt(source,revision,test_base)!=receipt):
             raise ValueError("The engine revision changed during packaging")
         if receipt:

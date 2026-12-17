@@ -5,8 +5,8 @@ import {randomBytes} from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 export {delay}
-export const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.json':'application/json','.wasm':'application/wasm','.svg':'image/svg+xml','.woff2':'font/woff2','.png':'image/png','.ico':'image/x-icon'}
-export async function serve(root, {fixture=false,gzip=true,cache=false,link=null}={}){
+export const types={'.html':'text/html; charset=utf-8','.txt':'text/plain; charset=utf-8','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.json':'application/json','.wasm':'application/wasm','.svg':'image/svg+xml','.woff2':'font/woff2','.png':'image/png','.ico':'image/x-icon'}
+export async function serve(root, {fixture=false,gzip=true,brotli=true,cache=false,link=null}={}){
   const transfer={bytes:0,files:[],requests:0}
   // Shared bandwidth for documents, worker fetches and the Wasm download.
   let free=0
@@ -44,7 +44,7 @@ export async function serve(root, {fixture=false,gzip=true,cache=false,link=null
     res.setHeader('Content-Type',types[ext]||'application/octet-stream')
     res.setHeader('Cache-Control',cache && name.startsWith('/app-')?'public, max-age=31536000, immutable':'no-store')
     const offered=(req.headers['accept-encoding']||'').split(',').map(v=>v.trim().split(';')[0])
-    const br=gzip&&offered.includes('br')&&fs.existsSync(file+'.br')
+    const br=gzip&&brotli&&offered.includes('br')&&fs.existsSync(file+'.br')
     const zip=gzip&&offered.includes('gzip')&&fs.existsSync(file+'.gz')
     const encoding=br?'br':zip?'gzip':'identity'
     if(br||zip)res.setHeader('Content-Encoding',encoding)
@@ -106,7 +106,7 @@ export function observe(page){
   return errors
 }
 export async function initFixture(page,config){
-  return page.evaluate(async({compact,scale=1,width,height,client='client',content='demo'})=>{
+  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo'})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
@@ -118,7 +118,7 @@ export async function initFixture(page,config){
       return text?res.text():new Uint8Array(await res.arrayBuffer())
     }
     const start=performance.now()
-    const [{default:init,Game,Renderer},world,code,meta,base]=await Promise.all([
+    const [{default:init,Game,Renderer,prepare_background},world,code,meta,base]=await Promise.all([
        import('./'+client+'/player.js'),fetchItem('world.json',true),fetchItem('orders.psbc'),
        fetchItem('scenery.json',true),fetchItem('scenery/foundation.mesh')
     ])
@@ -127,8 +127,14 @@ export async function initFixture(page,config){
     const t1=performance.now()
     const actors=JSON.parse(meta).actors||[]
     const [human,horse]=await Promise.all(['human','horse'].map(kind=>actors.includes(kind)?fetchItem('actors/'+kind+'.act'):new Uint8Array()))
-    const r=await Renderer.connect(surface,g,meta,base,human,horse,compact,width,height,scale)
+    const r=await Renderer.connect(surface,g,meta,base,human,horse,compact,width,height,scale,fixedProducts)
     if(JSON.parse(world).game.environment.sky?.asset)r.sky(await fetchItem('world.sky'))
+    const loadBackground=async data=>{
+      const bytes=prepare_background(data)
+      let offset=0
+      do{offset=r.backgroundSlice(bytes,offset)}while(offset)
+    }
+    if(!compact&&JSON.parse(meta).backgroundWidth)await loadBackground(await fetchItem('background.sky'))
     if(JSON.parse(meta).materials?.length){
       r.materials(await fetchItem('materials/coarse.mat'))
       const fine=await Promise.all(JSON.parse(meta).materials.map(m=>fetchItem('materials/'+m.slot+'-'+(compact?256:m.detailEdge??512)+'.mat')))
@@ -152,11 +158,11 @@ export async function initFixture(page,config){
         }
         return intervals
     }
-    Object.assign(window,{r,g,wasm,draw,load,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,wasm,draw,load,loadBackground,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },config)
 }
-export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,root='target',content='demo',client='client'}={}){
+export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client'}={}){
  const server=await serve(root,{fixture:true})
  const browser=await openGPU()
  try{
@@ -164,7 +170,7 @@ export async function fixture(callback,{width=1200,height=760,compact=false,scal
    const errors=observe(page)
    await page.goto(server.url)
    console.log('browser',browser.version(),{width,height,compact,scale})
-   const info=await initFixture(page,{compact,width,height,scale,client,content})
+   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content})
    console.log('renderer',info)
    await callback(page,errors)
    if(errors.length)throw Error(errors.join('\n').slice(0,2048))

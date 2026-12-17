@@ -2,6 +2,14 @@
 use serde_json::{Value, json};
 
 pub fn schema(name: &str, root: &mut Value) {
+    if name == "models.refinement" {
+        let fields=&mut root["properties"];
+        fields["mode"]["enum"]=json!(["auto","on","off"]);
+        fields["mode"]["description"]=json!("Use automatic eligibility, request clustering or disable it. Explicit options require on.");
+        fields["digest"]["description"]=json!("Prepared digest from asset.inspect.asset.digest, distinct from the Fab acquisition digest.");
+        fields["settings"]=super::refinement::options();
+        return;
+    }
     if name == "models.mesh" {
         return super::mesh::schema::input(root);
     }
@@ -108,8 +116,9 @@ pub fn schema(name: &str, root: &mut Value) {
     }});
     p["settings"]["properties"] = json!({
         "surface":{"type":"string","description":"Apply a project surface before unwrapping. Import a local image or map ZIP via asset.import with settings.kind set to surface."},
-        "rig":{"description":"auto, humanoid, quadruped, chain or custom. Options include type, forward, joints, axis, segments, softness, smooth, replace, testPose and zones. A zone limits selected piece indices to listed joint names or #indices.",
-            "properties":{"zones":{"type":"array","maxItems":256,"items":{"type":"object","additionalProperties":false,
+        "rig":{"description":"auto, humanoid, quadruped, chain or custom. Options include type, forward, joints, axis, segments, softness, smooth, replace, testPose, zones and weightCopies. A zone limits selected piece indices to listed joint names or #indices.",
+            "properties":{"weightCopies":super::rigging::weight_copies::schema(),
+                "zones":{"type":"array","maxItems":256,"items":{"type":"object","additionalProperties":false,
                 "required":["pieces","joints"],"properties":{
                     "pieces":{"type":"array","uniqueItems":true,"minItems":1,"items":{"type":"integer","minimum":0}},
                     "joints":{"type":"array","uniqueItems":true,"minItems":1,"items":{"type":"string"}}}}}}},
@@ -144,10 +153,7 @@ pub fn schema(name: &str, root: &mut Value) {
                 "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824}
             }},
         "clustered":{"description":"Automatic for eligible static imports. Disable with false or set cluster and page sizes at cook time.",
-            "oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
-                "leafTriangles":{"type":"integer","minimum":64,"maximum":512,"default":192},
-                "pixelError":{"type":"number","minimum":0.05,"maximum":64,"default":1.25},
-                "pageKiB":{"type":"integer","minimum":32,"maximum":2048,"default":144}}}]},
+            "oneOf":[{"type":"boolean"},super::refinement::options()]},
         "threshold":{"type":"integer","minimum":1,"maximum":8192,"default":112,"description":"Projected diameter in pixels for fine geometry."},
         "mergeStatic":{"type":"boolean","default":true},
         "morphs":{"type":"boolean","default":true,"description":"Keep blend shapes, rest weights and weight animation tracks on both levels. False uses the unmodified base mesh."},
@@ -183,6 +189,11 @@ pub fn example(name: &str, request: &mut Value) {
     }
     super::character::guide::example(name,request);
     match name {
+        "models.refinement" => {
+            request["mode"]=json!("on");
+            request["settings"]=json!({"contourSupport":true,"pageKiB":144});
+            request["digest"]=json!("<asset.inspect.asset.digest>");
+        }
         "models.mesh" => {
             request["table"] = json!("vertices");
             request["piece"] = json!(0);

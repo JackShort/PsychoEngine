@@ -402,8 +402,8 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             rows.push((dist,k,result));
         }
         rows.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
-        let mut selection=a.clone();selection.as_object_mut().unwrap().remove("cursor");
-        let token=format!("{id}:{}:{}",live.version,&world::fingerprint(&selection)[..12]);
+        let selection=crate::error::page_query(a,&[]);
+        let token=format!("{id}:{}:{}",live.version,&world::fingerprint(&(op,&selection))[..12]);
         let mut out=page(rows.into_iter().map(|(_,_,r)|r).collect(),&token,a)?;
         out["tick"]=json!(tick);
         return Ok(out)
@@ -440,8 +440,8 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             if let Some(obj)=row.as_object_mut(){obj.retain(|k,_|keys.iter().any(|f|f==k))}
         }
     }
-    let mut selection=a.clone();selection.as_object_mut().unwrap().remove("cursor");
-    let binding=format!("{id}:{}:{}",live.version,&world::fingerprint(&selection)[..12]);
+    let selection=crate::error::page_query(a,&[]);
+    let binding=format!("{id}:{}:{}",live.version,&world::fingerprint(&(op,&selection))[..12]);
     let mut out=page(rows,&binding,a)?;out["tick"]=json!(run.state.tick);out["table"]=json!(table);Ok(out)
 }
 pub fn path(p:&Project,a:&Value)->Result<Value>{

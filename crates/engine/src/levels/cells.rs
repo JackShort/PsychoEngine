@@ -199,6 +199,9 @@ pub(super) fn index(
             .unwrap_or(&p.game.environment);
         if env.sky.as_ref().is_some_and(|sky| sky.asset.is_some()) {
             foundation.push(format!("{folder}world.sky"));
+            if index.background_width > 0 {
+                detail.push(format!("{folder}background.sky"));
+            }
         }
         let mut bytes = 0u64;
         for path in &foundation {

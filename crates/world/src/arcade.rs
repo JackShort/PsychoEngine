@@ -3,6 +3,9 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json,Value};
 use std::collections::BTreeMap;
+#[path="camera_arm.rs"]
+mod camera_arm;
+pub use camera_arm::CameraArm;
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -111,9 +114,16 @@ pub struct Lens{
     #[serde(default)] pub focus:f32,
     #[serde(default,skip_serializing_if="Option::is_none")] pub grade:Option<crate::grading::Grade>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub optics:Option<crate::grading::Optics>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub arm:Option<Box<CameraArm>>,
 }
 impl Lens{
     pub fn validate(&self)->Result<()>{
+        if let Some(arm)=self.arm.as_deref(){
+            arm.validate()?;
+            if Vec3::from_array(self.eye).distance(Vec3::from_array(self.target))>250.{
+                return Err("camera.arm requires an eye within 250 m of its target".into())
+            }
+        }
         if let Some(g)=self.grade{g.validate()?}
         if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
         if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)||(Vec3::from_array(self.eye)-Vec3::from_array(self.target)).length_squared()<0.0001
@@ -128,7 +138,9 @@ impl Lens{
         let lerp=|a:f32,b:f32|a+(b-a)*alpha;
         let grade=match (old.grade,self.grade){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.grade};
         let optics=match (old.optics,self.optics){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.optics};
-        let result=Self{grade,optics,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
+        let mut arm=self.arm.clone();
+        if let (Some(now),Some(before))=(&mut arm,&old.arm){now.interpolate_subjects(before,alpha)}
+        let result=Self{grade,optics,arm,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
             roll:lerp(old.roll,self.roll),focus:lerp(old.focus,self.focus),cut:false};
         if result.validate().is_ok(){result}else{self.clone()}
     }
@@ -258,9 +270,9 @@ impl Arcade{
         let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
         let navigation=stage.walk.as_ref().map_err(Clone::clone)?.as_ref().map(|_|crate::navigation::walk::Agents::default());
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
-            Lens{eye:p.position(e),target:lens.target,fov:lens.fov,grade:lens.grade,optics:lens.optics,roll:0.,focus:0.,cut:true}
+            Lens{eye:p.position(e),target:lens.target,fov:lens.fov,grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true}
         })).or_else(||p.game.passive.as_ref().map(|_|Lens{
-            eye:[0.,1.,0.],target:[0.,0.,0.],fov:60.,grade:None,optics:None,roll:0.,focus:0.,cut:true
+            eye:[0.,1.,0.],target:[0.,0.,0.],fov:60.,grade:None,optics:None,arm:None,roll:0.,focus:0.,cut:true
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::new(config.physics.clone())?;
@@ -319,17 +331,17 @@ impl Arcade{
     }
     pub(crate) fn frame(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>)->Result<Value>{
         let mut actors=serde_json::Map::new();
-        let view=stage.plan.as_ref().and_then(crate::sdk::Plan::pose_view);
+        let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
+        let view=projection.filter(|v|v.pose_only());
         let mut receiving=0;
         for (key,spec) in &stage.actors{
             if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(key)){continue}
             if !spec.receive.unwrap_or_else(||!self.physics.body(key).is_some_and(|b|b.kind==BodyKind::Static)){continue}
             receiving+=1;
+            if projection.is_some_and(|v|!v.includes(key)){continue}
             if let Some(view)=view{
-                if !view.empty(){
-                    let pose=self.poses.get(key).ok_or("missing scripted actor")?;
-                    actors.insert(key.clone(),view.pose(pose,spec));
-                }
+                let pose=self.poses.get(key).ok_or("missing scripted actor")?;
+                actors.insert(key.clone(),view.pose(pose,spec));
                 continue
             }
             let mut actor=self.raw_actor(key).ok_or("missing scripted actor")?;
@@ -652,6 +664,26 @@ mod tests{
     r.restore(&saved).unwrap();r.advance(140).unwrap();assert_eq!(end,r.state.digest());
     let mut branch=r.branch(5).unwrap();branch.enqueue(input(6,"back",-1.)).unwrap();branch.advance(245).unwrap();
     assert_ne!(end,branch.state.digest());assert_eq!(branch.state.result.unwrap().winner,None);
+ }
+ #[test]fn camera_arm_script_records_requests_and_fails_bad_edits_atomically(){
+    let mut r=start(r#"return {step(f) {
+       return {camera:{eye:[f.tick,2,6],target:[f.tick,1,0],fov:52,
+         arm:{subjects:[[f.tick,1,0,1]],ignore:"mover",maxFov:78,margin:f.tick<9?0.08:0.8}}}
+    }}"#);
+    r.advance(8).unwrap();
+    let play=r.state.play.as_ref().unwrap();
+    let lens=play.camera.interpolated(&play.previous_camera,0.5);
+    assert_eq!(lens.eye[0],7.5);
+    assert_eq!(lens.arm.unwrap().subjects[0][0],7.5);
+    let saved=r.recording();
+    let last=r.state.digest();
+    r.seek(3).unwrap();
+    r.advance(5).unwrap();
+    assert_eq!(last,r.state.digest());
+    r.restore(&saved).unwrap();
+    assert_eq!(last,r.state.digest());
+    assert!(r.step().is_err());
+    assert_eq!(last,r.state.digest());
  }
  #[test]fn runtime_atomic_errors(){
     for err in ["{actors:{unknown:{}}}","{camera:{eye:[0,0,0],target:[0,0,0],fov:60}}","{state:{x:0/0}}","{events:[{kind:'a'}],actors:{mover:{tint:[-1,2,1]}}}","{state:{x:undefined}}"]{

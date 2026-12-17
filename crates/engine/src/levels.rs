@@ -201,8 +201,10 @@ pub(super) fn collect(
         let manifest = format!("{dir_name}scenery.json");
         let index: art::scene::Manifest = project::json_file(project::local(dir, &manifest)?)?;
         add(manifest)?;
-        if dir.join(&dir_name).join("world.sky").is_file() {
-            add(format!("{dir_name}world.sky"))?;
+        for item in ["world.sky", "background.sky"] {
+            if dir.join(&dir_name).join(item).is_file() {
+                add(format!("{dir_name}{item}"))?;
+            }
         }
         if !index.materials.is_empty() {
             add(format!("{dir_name}materials/coarse.mat"))?;
@@ -218,12 +220,43 @@ pub(super) fn collect(
     }
     Ok(())
 }
+fn verify_background(
+    root: &Path, entries: &serde_json::Map<String, Value>, base: &str, width: u32,
+) -> Result<()> {
+    use art::backdrop::{DETAIL, HEADER, WIDTH};
+    let file = format!("{base}background.sky");
+    let Some(binding) = entries.get(&file) else {
+        ensure!(width == 0, "missing optional image declared by {base}scenery.json");
+        return Ok(());
+    };
+    let sky = format!("{base}world.sky");
+    ensure!(
+        entries.contains_key(&sky) && width == WIDTH as u32 && binding["startup"] == false,
+        "expected deferred background paired with {sky}"
+    );
+    let packet = fs::read(project::local(root, &file)?)?;
+    let base = fs::read(project::local(root, &sky)?)?;
+    ensure!(packet.starts_with(DETAIL)
+        && packet.get(4..HEADER) == Some(blake3::hash(&base).as_bytes().as_slice()),
+        "background image does not match {sky}");
+    Ok(())
+}
+
 pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> Result<()> {
     if !entries.contains_key("levels.json") {
         ensure!(
             !entries.keys().any(|k| k.starts_with("levels/")),
             "missing level index"
         );
+        if entries.contains_key("world.sky") || entries.contains_key("background.sky") {
+            #[derive(serde::Deserialize)]
+            struct Sky {
+                #[serde(default, rename = "backgroundWidth")]
+                width: u32,
+            }
+            let entry: Sky = project::json_file(project::local(root,"scenery.json")?)?;
+            verify_background(root, entries, "", entry.width)?;
+        }
         return Ok(());
     }
     let p: Project = project::json_file(project::local(root, "world.json")?)?;
@@ -252,6 +285,7 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
         let base = prefix(c, name);
         let manifest = format!("{base}scenery.json");
         let index: art::scene::Manifest = project::json_file(project::local(root, &manifest)?)?;
+        verify_background(root, entries, &base, index.background_width)?;
         let active = layout.presentation(&p, c, name).map_err(anyhow::Error::msg)?;
         ensure!(
             active

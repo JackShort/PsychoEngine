@@ -1,0 +1,20 @@
+// Apply an installed effect and DSP graph to the existing harbour simulation.
+// Cover playback on the same tick that the detached gate reaches the receiver.
+const original=(await call("script.read",{id:"game",revision:ctx.revision})).source
+if(!original.trim().endsWith("return {step}"))throw Error("Expected Harbour's step export")
+const fx=(await studio().plugin("vfx")).methods
+const product=await fx.create({preset:"waterfall",changes:[
+   {path:"params/flow/default",value:.6},{path:"emitters/spray/capacity",value:256}
+]})
+const binding=await call("plugin.apply",{id:"vfx",document:product.report.id,base:ctx.revision,
+  invocation:product.invocation.id,source:product.files.source.id,config:product.files.config.id,
+  requestKey:ctx.task+"/falls"})
+const ids={flow:product.report.parameters[0].key,drops:product.report.emitters[0].key,
+           spray:product.report.emitters[1].key}
+const controller=original.slice(0,original.lastIndexOf("return {step}"))
+  +"\nconst channels="+JSON.stringify(ids)+"\n"+ctx.input.control
+const result=await call("scene.patch",{base:binding.revision,requestKey:ctx.task+"/sound",ops:[
+   {op:"game.set",field:"play.audio",value:ctx.input.audio},
+   {op:"script.set",id:"game",source:controller}
+]})
+return {revision:result.revision,keys:ids}

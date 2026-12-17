@@ -10,6 +10,8 @@ pub use compiler::Checked;
 pub mod illumination;
 pub mod order;
 pub mod deformation;
+pub mod variant;
+pub mod terrain;
 
 pub const ABI: u32 = 1;
 pub const CAPABILITIES: &[&str] = &[
@@ -52,6 +54,8 @@ pub struct Graph {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub shaders: Map<String, String>,
     pub passes: Vec<Pass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_variant: Option<variant::ProductVariant>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -87,6 +91,12 @@ pub enum Resource {
         origin: [i32; 2],
         spacing_mm: u32,
         extent: [u32; 2],
+        /// Signed millimetres for absent ground only. Omission retains
+        /// historical numeric samples and the exact old manifest bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missing_elevation_mm: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_channel: Option<terrain::OriginChannel>,
     },
     Texture {
         extent: [u32; 2],
@@ -359,6 +369,7 @@ pub struct Estimate {
     pub depth_copies: u32,
     pub normal_bytes_per_pixel: u32,
     pub id_bytes_per_pixel: u32,
+    pub material_id_bytes_per_pixel: u32,
     #[serde(skip_serializing_if="is_zero_bytes")]
     pub deformation_history_bytes: u64,
     #[serde(skip_serializing_if="is_zero_bytes")]
@@ -430,16 +441,10 @@ impl Resource {
                     return Err("texture dimensions must be 1..4096".into());
                 }
             }
-            Self::Terrain {
-                origin,
-                extent,
-                spacing_mm,
-            } => {
-                if origin.iter().any(|v| v.unsigned_abs() > 1_000_000)
-                    || !(1..=100_000).contains(spacing_mm)
-                    || !extent.iter().all(|x| (2..=1024).contains(x))
-                {
-                    return Err("terrain needs a 2..1024 grid, origin within 1000 km and spacing in 1..100000 mm".into());
+            Self::Terrain { origin_channel, .. } => {
+                self.check_grid()?;
+                if let Some(source) = origin_channel {
+                    source.check(channels)?;
                 }
             }
         }
@@ -497,8 +502,12 @@ impl Graph {
         };
         if self.passes.iter().any(|p|p.lighting.is_some()){
             estimate.lighting_bytes = illumination::FRAME_BYTES;
+            if self.passes.iter().any(|p|p.lighting.is_some_and(|l|l.atmosphere)){
+                estimate.lighting_bytes += illumination::ATMOSPHERE_BYTES;
+            }
             estimate.bytes += estimate.lighting_bytes;
         }
+        let mut moving_cells = 0;
         let mut product_names = Set::new();
         for (id, item) in &self.resources {
             require("gpu.storage")?;
@@ -515,7 +524,16 @@ impl Graph {
             estimate.bytes += item.bytes();
             match item {
                 Resource::Particles { .. } => require("gpu.particles")?,
-                Resource::Terrain { .. } => require("gpu.terrain")?,
+                Resource::Terrain { origin_channel, .. } => {
+                    require("gpu.terrain")?;
+                    if origin_channel.is_some() {
+                        require("gpu.channels")?;
+                        moving_cells += item.moving_cells();
+                        if moving_cells > terrain::MAX_CELLS {
+                            return Err("moving terrain resources exceed 65536 cells per plugin".into());
+                        }
+                    }
+                }
                 Resource::Buffer {
                     channel: Some(_), ..
                 } => require("gpu.channels")?,
@@ -648,7 +666,7 @@ impl Graph {
                     match r {
                         "@clamp" | "@repeat" => (),
                         input if material(input).is_some()=>{require("gpu.materials")?;nread+=1;},
-                        "@scene" | "@sky" | "@depth" | "@normals" | "@ids" => {
+                        "@scene" | "@sky" | "@depth" | "@normals" | "@ids" | "@materialIds" => {
                             require("gpu.scene")?;
                             nread += 1;
                         }
@@ -701,6 +719,14 @@ impl Graph {
                 return Err(format!("{id}: WebGPU binding limit exceeded"));
             }
         }
+        if let Some(spec) = &self.product_variant {
+            for alt in spec.absent.values() {
+                shader_ids.insert(&alt.shader);
+                // The package pays for both source paths. Omitted bindings
+                // never give credit toward the full graph's admission.
+                estimate.source_bytes += self.shaders.get(&alt.shader).map_or(0, String::len);
+            }
+        }
         if used.len() != self.resources.len()
             || shader_ids.len() != self.shaders.len()
             || self.shaders.keys().any(|v| !identifier(v))
@@ -721,6 +747,11 @@ impl Graph {
         estimate.depth_copies = self.passes.iter().any(|p| p.requests("@depth")) as u32;
         estimate.normal_bytes_per_pixel = 4*self.passes.iter().any(|p| p.requests("@normals")) as u32;
         estimate.id_bytes_per_pixel = 4*self.passes.iter().any(|p| p.requests("@ids")) as u32;
+        estimate.material_id_bytes_per_pixel = 4*self.passes.iter().any(|p| p.requests("@materialIds")) as u32;
+        if let Some(other) = self.absent_graph()? {
+            other.structure(requested, grants, channels)
+                .map_err(|e| format!("productVariant absent: {e}"))?;
+        }
         Ok(estimate)
     }
     fn source<'a>(&'a self, p: &'a Pass) -> Result<&'a str> {
@@ -756,7 +787,7 @@ fn oe_scene_normal(code:vec4f)->vec3f {
             let field = match r.as_str() {
                 input if material(input).is_some()=>format!("var {label}:texture_2d<f32>"),
                 "@scene" | "@sky" | "@normals" => format!("var {label}:texture_2d<f32>"),
-                "@ids" => format!("var {label}:texture_2d<u32>"),
+                "@ids" | "@materialIds" => format!("var {label}:texture_2d<u32>"),
                 "@depth" => format!("var {label}:texture_depth_2d"),
                 "@clamp" | "@repeat" => format!("var {label}:sampler"),
                 _ => {
@@ -840,7 +871,14 @@ pub const TOTAL_PASSES: usize = 128;
 pub fn check_totals<'a>(graphs: impl Iterator<Item = &'a Graph>) -> Result<()> {
     let (mut bytes, mut dispatch, mut vertices, mut passes) = (0u64, 0u64, 0u64, 0usize);
     let mut history=0;
+    let mut moving_cells = 0_u64;
     for g in graphs {
+        for resource in g.resources.values() {
+            moving_cells = moving_cells.saturating_add(resource.moving_cells());
+            if moving_cells > terrain::MAX_PROJECT_CELLS {
+                return Err("combined moving terrain exceeds 262144 cells".into());
+            }
+        }
         if !g.deformations.is_empty(){
             history+=deformation::check(g,&mut Set::new())?;
             if history>deformation::MAX_HISTORY_BYTES{return Err("combined deformation history exceeds 64 MiB".into())}
@@ -862,3 +900,5 @@ pub fn check_totals<'a>(graphs: impl Iterator<Item = &'a Graph>) -> Result<()> {
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests;
+#[cfg(all(test,feature="compiler"))]
+mod variant_tests;

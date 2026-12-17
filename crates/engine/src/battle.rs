@@ -180,7 +180,7 @@ pub fn inspect(run:&Run,version:u32,op:&str,a:&Value)->Result<Value>{
     };
     let pending=op=="battle.orders"&&!a.flag("includeAi")&&a.get("to").is_none();
     rows.retain(|row|row["tick"].as_u64().is_some_and(|t|t>=from as u64&&(pending||t<=to as u64)));
-    let mut query=a.clone();query.as_object_mut().unwrap().remove("cursor");
+    let query=crate::error::page_query(a,&[]);
     let key=format!("{}:{}:{}:{}",a.text("run")?,version,op,&world::fingerprint(&query)[..12]);
     let mut out=page(rows,&key,a)?;
     out["tick"]=json!(state.tick);out["digest"]=json!(state.digest());

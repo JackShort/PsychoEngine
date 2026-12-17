@@ -145,6 +145,14 @@ fn local(vault: &Vault, root: &Path, layout: &str) -> Result<Index> {
                 if !kind.is_dir() {
                     continue;
                 }
+                // In a monorepo, some source projects generate their manifest
+                // only when packaged. Skip only truly absent manifests. A
+                // dangling symlink or unreadable file must fail the snapshot.
+                match fs::symlink_metadata(e.path().join("plugin.json")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                    Ok(m) => ensure!(m.is_file(), "expected a regular plugin.json file"),
+                }
                 let id = e
                     .file_name()
                     .into_string()

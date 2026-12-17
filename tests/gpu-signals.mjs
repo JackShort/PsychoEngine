@@ -8,7 +8,7 @@ import {frames} from './gpu-frames.mjs'
 
 const folder=process.argv[2]
 const {builds,points}=JSON.parse(await readFile(path.join(folder,'signals.json')))
-check.deepEqual(Object.keys(builds).sort(),['both','control','ids','normals'])
+check.deepEqual(Object.keys(builds).sort(),['all','both','control','identities','ids','materials','normals','surface'])
 const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
   const rows=await page.evaluate(async({film,points})=>{
     const rows=[]
@@ -18,23 +18,30 @@ const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
       submit(camera)
       const state=JSON.parse(r.report())
       const graph=JSON.parse(r.frame_graph())
-      const bytes=await r.extensionData('probe','samples',0,0,128,1)
-      const data=new Float32Array(bytes.buffer,bytes.byteOffset,32)
+      const bytes=await r.extensionData('probe','samples',0,0,256,1)
+      const data=new Float32Array(bytes.buffer,bytes.byteOffset,64)
       const width=state.internal[0],height=state.internal[1]
       const rgb=(await hdr([[.5,.5]]))[0]
       const xy=points.map(([u,v])=>[Math.trunc(Math.fround(Math.fround(u)*width)),
                                      Math.trunc(Math.fround(Math.fround(v)*height))])
       submit({...camera,debug:4})
       const ids=await r.objectIds()
+      // Independently decode the material-ID diagnostic. Sky encodes 0.
+      submit({...camera,debug:12})
+      const kinds=[]
+      for(const [x,y] of xy){
+        const c=await r.linearPixels(x,y,1,1)
+        kinds.push(Math.round(c[0]*255)+256*Math.round(c[1]*255)+65536*Math.round(c[2]*255))
+      }
       submit({...camera,debug:14})
       const samples=[]
       for(let i=0;i<xy.length;i++){
         const [x,y]=xy[i]
         const expected=[...await r.linearPixels(x,y,1,1)]
-        samples.push({raw:[...data.slice(i*4,i*4+4)],normal:expected,id:ids[y*width+x]})
+        samples.push({raw:[...data.slice(i*4,i*4+4)],normal:expected,id:ids[y*width+x],material:data[32+i*4],expectedMaterial:kinds[i]})
       }
 
-      const channels=['plugin.ids','plugin.normals']
+      const channels=['plugin.ids','plugin.normals','plugin.materialIds']
       rows.push({event,width,height,rgb,tick:g.tick(),digest:g.digest(),samples,
         tile:Number(Object.keys(meta.labels).find(k=>meta.labels[k]==='tile')),
         allocations:state.allocations.filter(a=>channels.includes(a.id)),
@@ -60,6 +67,7 @@ const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
   const formats={}
   if(receipt.normals)formats['plugin.normals']='Rgba8Unorm'
   if(receipt.ids)formats['plugin.ids']='R32Uint'
+  if(receipt.materials)formats['plugin.materialIds']='R32Uint'
   const resources=Object.keys(formats).sort()
   for(const row of rows){
     const where=[name,profile,row.event].join(' ')
@@ -90,10 +98,14 @@ const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
       const side=['side','replace'].includes(row.event)
       check(side?center.raw[0]<-.95:center.raw[2]>.95,JSON.stringify([where,center]))
     }
-    const predicted=[Math.abs(center.raw[1]),Math.abs(center.raw[2]),center.raw[3]>.5?.8:.05]
+    check.ok(center.expectedMaterial>0,where)
+    check.equal(sky.expectedMaterial,0,where)
+    check.notEqual(ground.expectedMaterial,center.expectedMaterial,where)
+    const predicted=[receipt.materials?.25:Math.abs(center.raw[1]),Math.abs(center.raw[2]),center.raw[3]>.5?.8:.05]
     check.ok(row.rgb.every((v,i)=>Math.abs(v-predicted[i])<.015),JSON.stringify([where,row.rgb,predicted]))
     for(const sample of row.samples){
       check.equal(sample.raw[3],receipt.ids?sample.id:0,JSON.stringify([where,sample]))
+      check.equal(sample.material,receipt.materials?sample.expectedMaterial:0,JSON.stringify([where,sample]))
       const target=receipt.normals?sample.normal:[0,0,0]
       const distance=Math.hypot(...target.map((v,i)=>v-sample.raw[i]))
       check.ok(distance<.012,JSON.stringify([where,sample,distance]))

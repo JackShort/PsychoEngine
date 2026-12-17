@@ -144,7 +144,7 @@ for(const {proof,inputs} of [off,on]){
     }
     assert.deepEqual([target.live,target.queueDropped,target.dropped],[live,0,0])
     const used=Object.fromEntries(passes[0].channels.map(c=>[c.id,c.used]))
-    assert.deepEqual(used,{particles:c[2]*64,extras:c[2]*16,veils:0})
+    assert.deepEqual(used,{particles:c[2]*64,extras:c[2]*16,veils:0,sight:0,display:0})
     assert(passes[0].channels.every(ch=>ch.publishedTick===tick))
     const sparks=row.particles.filter(p=>p.emitter===1)
     assert.equal(sparks.length,live)

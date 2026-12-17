@@ -7,6 +7,22 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
     let vector =
         |n: usize| json!({"type":"array","items":{"type":"number"},"minItems":n,"maxItems":n});
     match name {
+        "view.arm" => {
+            p["samples"] = json!({"type":"array","minItems":1,"maxItems":256,
+                "description":"Requested camera centers and pivots, in strictly increasing seconds. A cut starts a new continuous path.",
+                "items":{"type":"object","required":["seconds","eye","target"],"additionalProperties":false,
+                    "properties":{"seconds":{"type":"number","minimum":0,"maximum":86400},
+                        "eye":vector(3),"target":vector(3),"cut":{"type":"boolean","default":false}}}});
+            for (key,default,min,max,description) in [
+                ("radius",0.45,0.02,2.0,"Radius of the swept camera and sight corridor, in metres."),
+                ("padding",0.08,0.001,2.0,"Additional radial distance to stop before first contact."),
+                ("minimum",1.0,0.05,100.0,"Minimum arm length. Less room is reported as unresolved."),
+                ("rate",5.0,0.05,100.0,"Maximum rate of change of the correction in m/s. Uses the whole path for anticipation."),
+            ] {
+                p[key] = json!({"type":"number","default":default,"minimum":min,"maximum":max,"description":description});
+            }
+            p["ignore"]["description"]=json!("One subject entity to exclude from all probes.");
+        }
         "view.diagnose" => {
             let mut passes = FLOATS.to_vec();
             passes.extend(SIGHT);
@@ -130,6 +146,10 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
 
 pub(crate) fn example(name: &str, m: &mut Value) {
     match name {
+        "view.arm" => {
+            m["samples"]=json!([{"seconds":0,"eye":[3,2,0],"target":[0,1,0]},
+                {"seconds":0.1,"eye":[3,2,1],"target":[0,1,1]}]);
+        }
         "view.diagnose" => {
             m["entity"] = json!("pilot");
             m["tick"] = json!(42);

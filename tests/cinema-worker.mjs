@@ -34,7 +34,7 @@ function requireSpace(bytes){
 const files=new Map()
 for(const [name,item] of Object.entries(manifest.files)){
   if(/^(orders\.psbc|levels\.json|world\.json|(actors|audio)\/[A-Za-z0-9_.-]+\.(act|wav))$/.test(name)||
-    /^(levels\/[0-9a-f]{20}\/)?(scenery\.json|world\.sky|scenery\/[A-Za-z0-9_.-]+\.mesh|materials\/[A-Za-z0-9_.-]+\.mat)$/.test(name)){
+    /^(levels\/[0-9a-f]{20}\/)?(scenery\.json|world\.sky|background\.sky|scenery\/[A-Za-z0-9_.-]+\.mesh|materials\/[A-Za-z0-9_.-]+\.mat)$/.test(name)){
     files.set(name,[path.join(entry,name),item.sha256])
   }
 }

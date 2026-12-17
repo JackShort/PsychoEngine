@@ -1,5 +1,5 @@
 //! Compile this file as a no_std cdylib. Only the optional simulation host
-//! and fixed config refer to the OuterEngine SDK. The cook shares sim/mod.rs.
+//! and fixed config refer to the PsychoEngine SDK. The cook shares sim/mod.rs.
 #![no_std]
 #![allow(dead_code)]
 
@@ -337,6 +337,18 @@ fn reconfigure(s: &mut State, plan: &Plan) {
     send("cancelledBirths", r.cancelled_births);
 }
 
+#[inline(never)]
+fn publish_display(s: &State, plan:&Plan){
+    let mut rows=[[[0.;4];17];sim::INSTANCES];
+    let count=s.display(plan,&mut rows);
+    psy::publish(key("display"), &rows[..count]);
+}
+#[inline(never)]
+fn publish_sight(plan: &Plan, rows: &[[u32;16]]) {
+    let mut indices = [0u32; plan::SLOTS];
+    let n = sim::output::sight(plan, rows, &mut indices);
+    psy::publish(key("sight"), &indices[..n]);
+}
 fn invoke(token: u32, p: &Plan, s: &mut State) -> i32 {
     if token == psy::POST_PHYSICS {
         // Each hook starts with a fresh guest, so reconstruct publication
@@ -354,6 +366,17 @@ fn invoke(token: u32, p: &Plan, s: &mut State) -> i32 {
         let count = s.pack(p, rows, extra);
         psy::publish(key("particles"), &rows[..count]);
         psy::publish(key("extras"), &extra[..count]);
+        if (p.flags >> plan::METER_EMITTER) & 31 != 0 {
+            publish_sight(p, &rows[..count]);
+        } else {
+            psy::publish_bytes(key("sight"), &[]);
+        }
+        if p.flags & plan::PRESENTATION != 0 {
+            publish_display(s,p);
+        } else {
+            // Keep a current, empty channel even across plan replacements.
+            psy::publish_bytes(key("display"), &[]);
+        }
         let veils = unsafe { &mut *(&raw mut VEILS) };
         let active = s.veils(p, veils);
         psy::publish(key("veils"), &veils[..active]);
@@ -484,9 +507,14 @@ fn invoke(token: u32, p: &Plan, s: &mut State) -> i32 {
             status(sim::ACCEPTED);
             send("value", v.params[k]);
             send("target", v.targets[k]);
+            if let Some(identity)=p.names(k).get(v.params[k][0] as usize){
+                send("choice",identity[0]);
+            }
             return 0;
         }
-        let r = if token == key("set") {
+        let r = if token == key("choose") {
+            s.choose(p,h,u("param"),u("choice"))
+        } else if token == key("set") {
             s.set(p, h, u("param"), arg::<Vec4>("value"))
         } else if token == key("burst") {
             s.burst(p, h, u("request"), u("emitter"), u("count"))

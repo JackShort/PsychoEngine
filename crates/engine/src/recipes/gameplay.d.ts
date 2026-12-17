@@ -160,9 +160,19 @@ interface NpcChanges {
     conditions?:{name:string,passed:boolean,value?:unknown,expected?:unknown}[],
     rejected?:(string|{name:string,reason:string})[]}[]
 }
+/** Optional presentation-only spring arm for the spatial gameplay camera. */
+interface CameraArm {
+  radius?:number, padding?:number, minimum?:number, returnHalfLife?:number, ignore?:string,
+  /** Optional seconds of static mesh anticipation during steady tracking (0–0.3). */
+  lookAhead?:number,
+  /** Up to eight world [x, y, z, radius] spheres. Margin is per viewport edge. */
+  subjects?:[number,number,number,number][], margin?:number,
+  /** Widening requires explicit permission in vertical degrees. */
+  maxFov?:number
+}
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, ui?:Data,
-  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics},
+  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
   level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,

@@ -2,10 +2,16 @@
 //! requested size gets an independent, lazily allocated array of map pairs.
 use super::{Materials, material, w};
 use material::detail::{DETAIL_EDGES, Layout, paired_bytes};
+mod slices;
 
 pub(super) struct Detail {
     pub layout: Layout,
     banks: [Option<Bank>; 2],
+    // A bank may have been allocated by a partial or cancelled packet.
+    // Bind it on the next publication, never expose partial residency.
+    rebind: bool,
+    #[cfg(target_arch = "wasm32")]
+    pending: Option<slices::Pending>,
 }
 struct Bank {
     texture: w::Texture,
@@ -17,6 +23,9 @@ impl Detail {
         Ok(Self {
             layout: Layout::new(layers)?,
             banks: [None, None],
+            rebind: false,
+            #[cfg(target_arch = "wasm32")]
+            pending: None,
         })
     }
     fn resident(&self, i: usize) -> usize {
@@ -111,6 +120,25 @@ impl Materials {
         true
     }
 
+    fn check_detail(&self, slot: u32, edge: u32, flags: u32) -> Result<bool, String> {
+        let index = slot as usize;
+        if self.dim != 512
+            || slot >= self.count
+            || u32::from(self.detail.layout.edges[index]) != edge
+            || self.parameters[index][0] <= 0.
+            || (self.parameters[index][2] as u32 & 255) != flags
+        {
+            return Err(format!("unexpected {edge}px detail for material {slot}"));
+        }
+        Ok((self.parameters[index][0] as u32) < edge)
+    }
+
+    fn publish_detail(&mut self, q: &w::Queue, slot: u32, edge: u32, flags: u32) -> bool {
+        self.parameters[slot as usize] = self.resident_params(slot, edge, flags);
+        q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));
+        std::mem::take(&mut self.detail.rebind)
+    }
+
     /// Accept one optional stream packet or the regular material stack.
     /// True requests new texture bindings. Validate before allocation and
     /// publish the logical slot only after writing both complete pyramids.
@@ -134,17 +162,7 @@ impl Materials {
             self.install(q, stream)?;
             return Ok(false);
         }
-        let index = slot as usize;
-        let old = self.parameters[index];
-        if self.dim != 512
-            || slot >= self.count
-            || u32::from(self.detail.layout.edges[index]) != edge
-            || old[0] <= 0.
-            || (old[2] as u32 & 255) != flags
-        {
-            return Err(format!("unexpected {edge}px detail for material {slot}"));
-        }
-        if old[0] as u32 >= edge {
+        if !self.check_detail(slot, edge, flags)? {
             return Ok(false);
         }
         let i = Layout::bank(edge)?;
@@ -153,9 +171,14 @@ impl Materials {
         } else {
             Some(material::parse(stream)?[0].decode()?)
         };
-        let update = self.allocate(d, i);
+        #[cfg(target_arch = "wasm32")]
+        if self.detail.pending.as_ref().is_some_and(|p| p.slot == slot) {
+            // Direct playback may supersede a worker upload of this slot.
+            self.detail.pending = None;
+        }
+        self.detail.rebind |= self.allocate(d, i);
         let tex = &self.detail.banks[i].as_ref().unwrap().texture;
-        let first = u32::from(self.detail.layout.pairs[index]) * 2;
+        let first = u32::from(self.detail.layout.pairs[slot as usize]) * 2;
         let upload = |n: u32, map: u32, bytes: &[u8]| {
             q.write_texture(
                 w::TexelCopyTextureInfo {
@@ -197,8 +220,6 @@ impl Materials {
                 }
             }
         }
-        self.parameters[index] = self.resident_params(slot, edge, flags);
-        q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));
-        Ok(update)
+        Ok(self.publish_detail(q, slot, edge, flags))
     }
 }

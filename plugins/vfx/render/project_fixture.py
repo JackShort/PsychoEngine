@@ -55,7 +55,7 @@ def main():
     source.parent.mkdir(exist_ok=True)
     source.write_text(json.dumps(spindle()))
     imported=client("asset.import",id="spindle",path="assets/spindle.gltf",
-                    author="OuterEngine test",license="Original generated geometry",distribute=False,
+                    author="PsychoEngine test",license="Original generated geometry",distribute=False,
                     settings=dict(visual=True,triangles=512,coarseTriangles=256),
                     base=session["revision"],requestKey="import")
     geometry=project_mesh(client,"spindle",revision=imported["revision"])

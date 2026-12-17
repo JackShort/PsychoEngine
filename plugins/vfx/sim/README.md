@@ -4,7 +4,7 @@
 
 ## Calling from Psychoscript
 
-Enable `game.play.sdk = {version:1}`. Commands use an effect key and return their result in `f.results` on the next gameplay tick. Queries take only the argument object and read the last committed fixed tick. Obtain the plugin ID and parameter and emitter keys from the installed package and cooked plan. Numeric keys use 32-bit FNV-1a over UTF-8. The following starts the test waterfall with parameter `flow` set to 2 on its first frame.
+Enable `game.play.sdk = {version:1}`. Commands use an effect key and return their result in `f.results` on the next gameplay tick. Queries take only the argument object and read the last committed fixed tick. Obtain the plugin ID and parameter and emitter keys from the installed package and cooked plan. Parameter and emitter keys use 32-bit FNV-1a over UTF-8. Use the cooker’s `choices[].key` for individual options. The following starts the test waterfall with parameter `flow` set to 2 on its first frame.
 
 ```javascript
 function step(f) {
@@ -33,6 +33,7 @@ Use [manifest.json](manifest.json) for exact method fields, fixed array widths a
 | --- | --- |
 | `play`, `playSet` | Start one instance. Position is an owner-local offset when an owner is given. Supply 0–4 distinct manual parameter IDs and padded vec4 values to `playSet`. Every override must pass validation before allocation. Both the initial value and smoothing target change together. |
 | `set`, `value` | Set a manual target or read its current and target lanes. Scalars occupy x. The plan can bind values to instance age, speed or cumulative travel instead. |
+| `choose` | Set one enum, curve, gradient or asset by passing `{handle,param,choice}` with the parameter and option keys. `value.choice` returns the selected key, or zero for a control without names. |
 | `burst`, `receipt` | Queue a count for an emitter or inspect a request. A pending burst waits through pause. The applied receipt reports requested, admitted and dropped counts for that request, including partial acceptance. |
 | `pause`, `resume`, `stop` | Freeze age, births and pending events, retain fractional spacing on a stationary resume, restart the strip after motion during pause, or stop with mode 0 drain, 1 fade for `fadeTicks` or 2 clear. |
 | `place`, `attach`, `detach` | Move a free instance, bind to a world transform plus local offset, or keep the last resolved world position on release. |
@@ -45,6 +46,14 @@ Use [manifest.json](manifest.json) for exact method fields, fixed array widths a
 
 Status codes are 1 accepted, 2 duplicate, 3 expired handle, 4 invalid, 5 missing, 6 full, 7 queued and 8 partial. A duplicate never submits another burst. Use positive, unique request numbers. The 256-entry receipt history protects pending bursts, and active starts reserve their number even after history eviction. An expired handle cannot affect a newly allocated instance. Lifecycle values are 1 playing, 2 draining, 3 fading and 4 paused.
 
+## Per-force coordinates
+
+The 0.12.0 cooker adds four update opcodes to the existing record layout. Instance gravity is 22, signed attraction is 23, vortex is 24 and orbit is 25. Earlier guests reject those opcodes. Default or explicit world frames continue to use the original opcodes. Plan size, effect schema, particle row layout, checkpoint and grants are unchanged.
+
+For each instance, use the latest fixed-tick anchor already sampled by the simulation. Map an authored origin as `anchor.point(origin)`. Compute an axis from `anchor.vector(axis)`, including signed and nonuniform scale. An instance orbit rotates both position and velocity about the transformed axis. Vortex and radial forces retain the requested acceleration. Instance gravity uses the transformed direction at the original magnitude. The analytic water veil uses that same acceleration. A missing attachment skips instance forces until recovery. A collapsed axis skips its rotation or vortex on the affected step.
+
+Emitter space still selects whether the particle moves with a change of anchor. A mixed emitter may update an orbit in the current instance frame and integrate gravity in the world frame. Use [the preview](../examples/force-frames.psy) to apply the change to the portal. Use the fixed-rate simulation when the pose can change.
+
 ## Named events version 1
 
 Source `on:"module"` requires `version:1`. The [example](../presets/cooling-sparks.json) uses the existing effect schema 1. Each subscription watches one named custom update and one scalar output. A rising edge requires `before < threshold && after >= threshold`. A falling edge requires `before > threshold && after <= threshold`. The snapshot keeps that step's custom attributes even when another update overwrites them.
@@ -53,15 +62,25 @@ After successful integration and appearance, each particle emits its triggered g
 
 `queuedEvent({index})` is a read-only view of all pending groups. With a valid plan the result includes `version:1`, status, committed `tick` and `groups`, including for an absent index. On success, `kind` is 0 first contact, 1 contact, 2 death, 3 birth or 4 module. Use `emitter` and `name` together to resolve module event keys from the report. Built-in events use name zero. The row includes the instance handle, parent particle ID, target key, count, emittedTick, ordinal, position, normal, velocity, tint and four source attribute lanes. Paused groups keep their emission tick and ordinal. A queue index is transient.
 
-Only named events require binary plan VFX4 (76,320 bytes). This adds 128 nine-word records after the VFX3 lamp table, indexed by source emitter and subscription slot. Each record contains a name key, update index, scalar lane, falling flag, f32 threshold and four destination lane selectors. Each selector holds the source lane plus one, with zero preserving the child initializer. The internal event code is 4 plus subscription index. Plans without named events retain VFX2 (71,456 bytes) or VFX3 with native lights (71,712 bytes). The simulation-v2 ABI, permissions and 403,752-byte checkpoint stay unchanged. Restore only with the matching plan and package. Older guests need an upgrade before loading VFX4.
+Binary plan VFX4 (76,320 bytes) adds 128 nine-word records after the VFX3 lamp table, indexed by source emitter and subscription slot. Each record contains a name key, update index, scalar lane, falling flag, f32 threshold and four destination lane selectors. Each selector holds the source lane plus one, with zero preserving the child initializer. The internal event code is 4 plus subscription index. Plans without named events or named choices retain VFX2 (71,456 bytes) or VFX3 with native lights (71,712 bytes). The simulation-v2 ABI, permissions and 403,752-byte checkpoint stay unchanged. Restore only with the matching plan and package.
 
 Run `python3 tests/module_events.py PACKAGE FRESH_OUTPUT --pressure` from the package source against the pinned SDK. This compares native and exported player digests through play and restore, then exercises the queue and pool limits in another project.
+
+From package 0.7.0 the same layout also permits opcode 20 at the end of the module array. The existing update slots and event subscription indices stay in place. Each birth call stores a program index in `mode` and a stable local stream key in `param`. Earlier guests reject these new instructions. The admission pass charges only programmed births against a separate tick-local credit counter. The checkpoint stores no extra data. See [birth programs](../README.md#author-and-inspect-a-birth-program) for the execution and inspection contract.
+
+From package 0.8.0 opcode 21 selects a [response program](../README.md#program-a-response-to-a-particle-event) in the same ordered initializer list. It requires an incoming event route and forbids scheduled and manual bursts, distance and continuous births. The validator rejects event-field reads in ordinary initializers and updates. The existing pending queue supplies data at delivery, even if the parent has already retired. The queue format, constants and state size are unchanged. Older guests reject opcode 21. A response costs the same per call and instruction as other initializers.
+
+## Choose an option
+
+VFX5 adds one-based selectors for 16 shapes, 32 curves and 16 × 32 field positions, 16 pairs of label offset and count, and a total label count. The serialized size is 78,692 bytes plus 12 bytes per label, at most 127,844 bytes. Each label stores the first 96 bits of SHA-256 over its UTF-8 name. The first little-endian u32 is its public option key. A zero or duplicate key within a parameter fails the cook. Each instance still stores an ordinal for its current and target values. Selectors read the current instance on births or updates. No texture or mesh upload happens on a selection change.
+
+From the package source, run `python3 -B tests/choices.py PACKAGE FRESH_OUTPUT` followed by `node tests/choices.mjs FRESH_OUTPUT`. These check five named gameplay controls, migration across 4,096 options, rejection and rollback, saved input replay and pixel differences on two WebGPU profiles.
 
 ## Replace a cooked input
 
 `State::reconfigure(previous, next)` checks both plans against one committed checkpoint. It validates every active instance before changing any state. An active instance needs the same system key and a matching effect key in the new plan. A removed active member rejects the entire transition. Inactive members can change independently. Keep the package and simulation ABI fixed.
 
-Manual controls use qualified keys and the owning effect. Numbers, integers, booleans, vectors and colors keep current and target values when type and binding agree and both values fit the new bounds. Removing smoothing applies the target immediately. Active enum controls reject migration because the numeric plan cannot prove that ordinal labels stayed the same. New controls and derived bindings start with authored defaults. The next step samples bindings again.
+Manual controls use qualified keys and the owning effect. Numbers, integers, booleans, vectors and colors keep current and target values when type and binding agree and both values fit the new bounds. Removing smoothing applies the target immediately. VFX5 remaps current and target ordinals by their 96-bit identities. Reason 8 means a legacy enum lacks names. Recompile the source at a clean restart. For reason 10, look up `failedKey` and `failedHandle` in the previous plan and live instance. Retain its selected label or change the selection before removing it. New controls and derived bindings start with authored defaults. The next step samples bindings again.
 
 The simulation retains its tick, handle generation, receipt history and event serial. Each active instance retains its handle, resolved seed, request number, attachment and pause or stop state. A new emitter schedule starts at age zero on the next unpaused step. The previous transform is reset to avoid motion across the edit. Topology, live rows, position history, stale surface samples and event queues are cleared. Empty particle cells retain only their generation tokens to prevent immediate ID reuse. Queued explicit bursts receive rejected receipts with the full requested count dropped. Retrying one cannot enqueue a duplicate.
 
@@ -84,12 +103,14 @@ For [animated sources](tests/moving.py), call `plugin.animation.bind` with the c
 
 ## Channel wire format
 
-The simulation publishes four channels in `postPhysics`. All coordinates are metres in world space. Time values are seconds. Read the last two words of particle data as integer bit patterns before arithmetic. Treat the published length as authoritative.
+The bound simulation publishes six channels in `postPhysics`. All coordinates are metres in world space. Time values are seconds. Read the last two words of particle data as integer bit patterns before arithmetic. Treat the published length as authoritative.
 
 | Channel | Maximum | Layout |
 | --- | --- | --- |
 | `particles` | 2,048 × 64 bytes | Dense in emitter order and live order. Four vec4 records give position.xyz and age, velocity.xyz and lifetime, linear RGBA after appearance and fade, then width in metres, height/width ratio, flags and active birth ID. |
 | `extras` | 2,048 × 16 bytes | Matching dense order. Previous position.xyz and rotation. Paused rows repeat current position. |
+| `display` | 16 × 272 bytes | Empty unless plan flags bit 1 selects a presentation program. Seventeen vec4 records per slot through the highest active instance. One header holds reduced flash, active, zero, zero as floats, followed by sixteen evaluated parameter vectors. Inactive slots are zero. |
+| `sight` | 2,048 × 4 bytes | Empty by default. In a private visibility plan, bits 2–6 of plan flags select a one-based emitter, bits 7–18 select a one-based live row or zero for the whole emitter. Each little-endian u32 is a one-based index in the current dense particle packet. An empty selection publishes one clipped 0xffffffff sentinel. |
 | `veils` | 256 × 96 bytes | Sparse descriptors at `emitter + 16 * instance` for live velocity-aligned water line sprites. Inactive rows are zero. Publication stops after the highest active row. |
 | `lamps` | 16 × 64 bytes | SDK `PointLight` records for native transport. Stable ID, priority, scattering, zero, position.xyz, radius, previous.xyz, previous lumens, linear RGB, lumens. Zero rows clear the package's lights. |
 

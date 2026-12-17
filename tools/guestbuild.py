@@ -42,8 +42,20 @@ def cli():
 def sdk_root(binary=None):
     binary=Path(binary or cli()).resolve()
     folder=binary.parent
-    if folder.name=="bin" and (folder.parent/"sdk.json").is_file():
-        return folder.parent
+    if folder.name!="bin":
+        return folder
+    base=folder.parent
+    if (base/"sdk.json").is_file() or (base/"distribution.json").is_file():
+        return base
+    # The version selector itself lives in PREFIX/bin. Resolve its selected
+    # distribution, including project pins, instead of guessing the active version.
+    if binary.name in ("pe","pe.exe") and (base/"active").is_file():
+        result=json.loads(subprocess.check_output([binary,"doctor"],text=True,timeout=60))
+        selected=Path(result["home"]).resolve()
+        if (result["mode"]!="distribution" or not result["inventory"]["verified"] or
+                not (selected/"distribution.json").is_file() or selected.parent!=(base/"versions").resolve()):
+            raise ValueError("The selected distribution was not verified")
+        return selected
     return folder
 
 def accepts_launcher(home,exe):
@@ -243,7 +255,8 @@ def guest_payload(path):
     return dict(id=pkg["id"],manifest=m,grants=pkg["permissions"],
                 wasm=base64.b64encode((path/wasm["entry"]).read_bytes()).decode("ascii"))
 def package(p, folder, *, name, title, description, version, features, simulation,
-            grants, limits, gpu=None, providers=(), files=(), extra=(), write_files=True):
+            grants, limits, gpu=None, providers=(), files=(), extra=(), write_files=True,
+            license_id="UNLICENSED"):
     """Compile in private scratch. Fail closed on changes to reviewed permissions."""
     module, imports, cpu = rust_guest(p, folder, name, extra)
     inferred = set(cpu) | set(providers)
@@ -268,6 +281,8 @@ def package(p, folder, *, name, title, description, version, features, simulatio
         entry:module, "README.md":None, "tests/cases.json":None, "examples/use.psy":None,
         **{f:None for f in files},
         **{"src/"+src.name:None for src in (folder/"src").glob("*.rs")}}
+    if license_id != "UNLICENSED":
+        payloads.update({"LICENSE": None, "THIRD-PARTY-NOTICES.txt": None})
     if gpu:
         linked = {}
         for alias, text in gpu.pop("shaders").items():
@@ -284,7 +299,7 @@ def package(p, folder, *, name, title, description, version, features, simulatio
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(data)
     info = dict(schema=1,id=name,version=version,title=title,description=description,
-                license="UNLICENSED",engine="^0.1.0",targets=targets,capabilities=features,
+                license=license_id,engine="^0.1.0",targets=targets,capabilities=features,
                 permissions=sorted(grants),resources=limits,dependencies={},docs="README.md",
                 examples=["examples/use.psy"],tests=["tests/cases.json"],files=sorted(payloads),
                 wasm=dict(entry=entry,manifest=manifest))

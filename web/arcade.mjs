@@ -33,6 +33,7 @@ const profile=()=>['standard','compact'].includes(prefs.quality)?prefs.quality:
   innerWidth<740||navigator.hardwareConcurrency<=4||navigator.maxTouchPoints>0&&innerHeight<680?'compact':'standard'
 let quality=profile(),width,height,scale
 let worker,game,config,ui={},hud,sim,input,display,audio,menuCamera
+let cameraArm
 let mode='loading',ready=false,frameJob,operation,replay,recovery,sequence=0
 let stamp=0,deadline=0,tick=0,cut=true,lastAuto=0,capture,noticeTimeout,run=0,neutral=false
 const records=new Map()
@@ -589,10 +590,11 @@ function recovered(){
 
 function changed(data){
   hud=data.hud
+  if(data.all)cameraArm=undefined
   if(operation||replay?.seek||!inWorld())return
   display.update(hud.play)
   if(!data.all&&playing()){
-    audio.update(hud.tick,hud.play)
+    audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
     audio.events(data.events||[],hud.tick)
   }
   if(mode==='playing'&&hud.outcome)result()
@@ -609,6 +611,7 @@ function receivedFrame(data){
   metrics.workerMs=data.worker
   metrics.memory=data.memory
   if(job.run!==run||operation||replay?.seek)return
+  cameraArm=data.cameraArm
   if(job.input&&job.elapsed>0&&mode==='playing'&&data.tick>job.tick){
     if(job.neutral)neutral=false
     else input.commit()
@@ -699,7 +702,7 @@ function frame(t){
     job.changed=Object.keys(args.input).length>0
     if(job.changed&&!metrics.firstInput)metrics.firstInput=now()
   }
-  if(active)audio.update(tick,hud.play)
+  if(active)audio.update(tick,cameraArm?.resolved?{...hud.play,camera:cameraArm.resolved}:hud.play)
   frameJob=job
   post('frame',args)
   cut=false
@@ -719,7 +722,7 @@ export function inspect(){
   const intervals=[...metrics.intervals].sort((a,b)=>a-b)
   const p=q=>intervals[Math.max(0,Math.ceil(intervals.length*q)-1)]
   return structuredClone({build,game:game?.id,phase:mode,tick,quality,width,height,scale,simulation:sim,
-    camera:hud?.play?.camera,level:hud?.play?.level,outcome:hud?.outcome,replay,input:input?.inspect(),hud:display?.inspect(),audio:audio?.inspect(),
+    camera:cameraArm?.resolved||hud?.play?.camera,...(cameraArm&&{cameraArm}),level:hud?.play?.level,outcome:hud?.outcome,replay,input:input?.inspect(),hud:display?.inspect(),audio:audio?.inspect(),
     settings:prefs,nodes,metrics:{...metrics,frameMs:{p50:p(.5),p95:p(.95)}}})
 }
 

@@ -63,35 +63,88 @@ fn installation(prefix: &Path, v: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn argument(args: &[String], name: &str) -> Option<String> {
-    for (i, s) in args.iter().enumerate() {
-        if let Some(v) = s.strip_prefix("--").and_then(|x| x.strip_prefix(name)) {
-            if v.is_empty() {
-                return args.get(i + 1).cloned();
-            }
-            if let Some(value) = v.strip_prefix('=') {
-                return Some(value.to_owned());
-            }
-        }
-        if s.starts_with('{')
-            && let Ok(v) = serde_json::from_str::<Value>(s)
-            && let Some(value) = v.get(name).and_then(Value::as_str)
-        {
-            return Some(value.to_owned());
-        }
-    }
-    None
+/// Only top-level CLI fields select a version. In particular a JSON-valued
+/// --input, script source and the MCP protocol stream are game/user data.
+#[derive(Default)]
+struct Selection {
+    session: Option<String>,
+    project: Option<String>,
+    stdin: Option<String>,
 }
 
-fn project_root(args: &[String]) -> Result<Option<PathBuf>> {
-    let explicit = argument(args, "project").or_else(|| {
-        matches!(
-            args.first().map(String::as_str),
-            Some("export" | "cook" | "dev.route" | "session.open")
-        )
-        .then(|| args.get(1).filter(|s| !s.starts_with(['-', '{'])).cloned())
-        .flatten()
-    });
+fn selectors(args: &[String], mut read: impl FnMut(&str) -> Result<String>) -> Result<Selection> {
+    let mut selected = Selection::default();
+    let mut op = "";
+    let mut words = args.iter().map(String::as_str).peekable();
+    while let Some(word) = words.next() {
+        let source = match word {
+            "--json" | "--pretty" | "--direct" | "--no-output-schema" => continue,
+            "--help" | "help" | "-h" => break,
+            _ if word.starts_with("--") => {
+                let flag = &word[2..];
+                let (name, value) = match flag.split_once('=') {
+                    Some(pair) => pair,
+                    None => {
+                        // Bare boolean switches can precede another flag.
+                        if words.peek().is_some_and(|s| s.starts_with("--")) {
+                            continue;
+                        }
+                        let Some(value) = words.next() else { break };
+                        (flag, value)
+                    }
+                };
+                match name {
+                    "args" => Some(value),
+                    "session" => {
+                        selected.session = Some(value.into());
+                        continue;
+                    }
+                    "project" => {
+                        selected.project = Some(value.into());
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            _ if op.is_empty() => {
+                op = word;
+                continue;
+            }
+            "-" if !matches!(op, "script.run" | "script.submit") => Some("-"),
+            _ if word.starts_with('{') => None,
+            _ => {
+                if matches!(op, "export" | "cook" | "dev.route" | "session.open") {
+                    selected.project = Some(word.into());
+                }
+                continue;
+            }
+        };
+        // Use the CLI's existing 2 MiB file/stdin limits. Do not copy
+        // potentially large or private payloads into argv or the environment.
+        let data = match source {
+            None => serde_json::from_str::<Value>(word),
+            Some(path) => {
+                let text = read(path)?;
+                let data = serde_json::from_str::<Value>(&text);
+                if path == "-" {
+                    selected.stdin = Some(text);
+                }
+                data
+            }
+        };
+        // Leave syntax errors to the versioned CLI's regular diagnostics.
+        let Ok(data) = data else { continue };
+        if let Some(s) = data["session"].as_str() {
+            selected.session = Some(s.to_owned());
+        }
+        if let Some(s) = data["project"].as_str() {
+            selected.project = Some(s.to_owned());
+        }
+    }
+    Ok(selected)
+}
+
+fn project_root(explicit: Option<&str>) -> Result<Option<PathBuf>> {
     let cwd = env::current_dir()?;
     if let Some(dir) = explicit {
         let path = cwd.join(dir);
@@ -103,15 +156,9 @@ fn project_root(args: &[String]) -> Result<Option<PathBuf>> {
         .map(Path::to_owned))
 }
 
-fn select(args: &[String], state: &Path, current: String) -> Result<String> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("install" | "rollback" | "update" | "pin" | "unpin" | "versions")
-    ) {
-        return Ok(current);
-    }
+fn select(route: &Selection, state: &Path, current: String) -> Result<String> {
     // A reconnect belongs to the process that originally opened the session.
-    if let Some(sid) = argument(args, "session")
+    if let Some(sid) = &route.session
         && sid.starts_with("s_")
         && sid.len() <= 128
         && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -127,7 +174,7 @@ fn select(args: &[String], state: &Path, current: String) -> Result<String> {
     if let Ok(v) = env::var("PSYCHOENGINE_VERSION") {
         return version(&v);
     }
-    if let Some(dir) = project_root(args)? {
+    if let Some(dir) = project_root(route.project.as_deref())? {
         let path = dir.join(PIN);
         if path.try_exists()? {
             return version(read_small(&path)?.trim());
@@ -136,32 +183,70 @@ fn select(args: &[String], state: &Path, current: String) -> Result<String> {
     Ok(current)
 }
 
-/// Only the one installed dispatcher reads active. A versioned process or
-/// child worker never switches versions halfway through an operation.
-pub fn launch(args: &[String]) -> Result<()> {
-    let exe = env::current_exe()?;
-    if !exe.file_name().is_some_and(|v| v == NAME) {
-        return Ok(());
+const HANDOFF: &str = "__pe_dispatch_v1";
+const DISPATCH: &str = "DISPATCHER";
+const PROTOCOL: &str = "psychoengine.dispatch.v1";
+
+fn file_sha(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+// This small descriptor and the native binary are both members of the
+// signed release. Never interpret an arbitrary path from a descriptor.
+fn dispatch_digest(home: &Path, expected: &str) -> Result<Option<String>> {
+    let descriptor = home.join(DISPATCH);
+    if !descriptor.try_exists()? {
+        return Ok(None);
     }
-    let Some(bin) = exe.parent().filter(|p| p.ends_with("bin")) else {
-        return Ok(());
+    let contents = read_small(&descriptor)?;
+    let mut lines = contents.lines();
+    ensure!(
+        lines.next() == Some(PROTOCOL) && lines.next() == Some(expected),
+        "unknown dispatcher protocol or wrong release"
+    );
+    let digest = lines.next().context("missing dispatcher checksum")?;
+    ensure!(
+        lines.next().is_none()
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid dispatcher record"
+    );
+    Ok(Some(digest.into()))
+}
+
+// Resolve the active selector only from its installed release. A legacy
+// archive has no descriptor. Losing one from a v1 install is a hard failure.
+fn dispatcher(prefix: &Path, current: &str) -> Result<Option<(PathBuf, String)>> {
+    let home = installation(prefix, current)?;
+    let manifest: Value = serde_json::from_slice(&fs::read(home.join(RELEASE))?)?;
+    ensure!(
+        manifest["version"] == current && manifest["schema"] == "psychoengine.distribution.v1",
+        "wrong active release inventory"
+    );
+    let files = &manifest["files"];
+    let expected = files[&format!("bin/{NAME}")]["sha256"]
+        .as_str()
+        .context("unlisted dispatcher")?;
+    let path = home.join("bin").join(NAME);
+    ensure!(
+        !home.join("bin").is_symlink() && !path.is_symlink() && file_sha(&path)? == expected,
+        "dispatcher checksum mismatch for PsychoEngine {current}"
+    );
+    let Some(digest) = dispatch_digest(&home, current)? else {
+        ensure!(files.get(DISPATCH).is_none(), "missing dispatcher record");
+        return Ok(None);
     };
-    let prefix = bin.parent().context("missing installation root")?;
-    if prefix.join(RELEASE).is_file() || prefix.join("sdk.json").is_file() {
-        return Ok(());
-    }
-    let (current, _) = active(prefix)?;
-    let state = env::var_os("ENGINE_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| prefix.join("state"));
-    let selected = select(args, &state, current)?;
-    let home = installation(prefix, &selected)?;
-    let mut cmd = Command::new(home.join("bin").join(NAME));
-    cmd.args(args)
-        .env("ENGINE_HOME", &home)
-        .env("ENGINE_STATE", state)
-        .env("PSYCHOENGINE_HOME", prefix)
-        .env("PSYCHOENGINE_SELECTED", &selected);
+    ensure!(
+        digest == expected && files[DISPATCH]["sha256"] == file_sha(&home.join(DISPATCH))?,
+        "dispatcher record does not match the active release"
+    );
+    Ok(Some((home, digest)))
+}
+
+fn run_child(mut cmd: Command) -> Result<Option<Value>> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -169,6 +254,151 @@ pub fn launch(args: &[String]) -> Result<()> {
     }
     #[cfg(not(unix))]
     std::process::exit(cmd.status()?.code().unwrap_or(1))
+}
+
+fn unix_tools(cmd: &mut Command, args: &[String]) {
+    // A minimal PATH supplied by an agent still needs the system utilities.
+    if cfg!(unix) && matches!(args.first().map(String::as_str), Some("install" | "update")) {
+        let mut path = env::var_os("PATH").unwrap_or_default();
+        if !path.is_empty() {
+            path.push(":")
+        }
+        path.push("/usr/bin:/bin:/usr/sbin:/sbin");
+        cmd.env("PATH", path);
+    }
+}
+
+/// The launcher snapshots active exactly once. The matching signed release
+/// supplies the argument parser and selector. A pin may then choose a different
+/// runtime. Concurrent activation cannot redirect an operation in progress.
+pub fn launch(args: &mut Vec<String>) -> Result<Option<Value>> {
+    let exe = env::current_exe()?;
+    if !exe.file_name().is_some_and(|v| v == NAME) {
+        return Ok(None);
+    }
+    let Some(bin) = exe.parent().filter(|p| p.ends_with("bin")) else {
+        return Ok(None);
+    };
+    let root = bin.parent().context("missing installation root")?;
+    if root.join("sdk.json").is_file() {
+        return Ok(None);
+    }
+    let delegated = root.join(RELEASE).is_file();
+    let (prefix, current) = if delegated {
+        if args.first().is_none_or(|s| s != HANDOFF) {
+            return Ok(None);
+        }
+        let prefix = env::var_os("PSYCHOENGINE_HOME")
+            .map(PathBuf::from)
+            .context("missing launcher")?;
+        let current = env!("CARGO_PKG_VERSION");
+        ensure!(
+            env::var("PSYCHOENGINE_DISPATCH").as_deref() == Ok(current)
+                && installation(&prefix, current)?.canonicalize()? == root.canonicalize()?,
+            "incorrect dispatcher handoff"
+        );
+        args.remove(0);
+        (prefix, current.to_string())
+    } else {
+        (root.to_owned(), active(root)?.0)
+    };
+    let prefix = prefix.as_path();
+    let state = env::var_os("ENGINE_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| prefix.join("state"));
+    if !delegated {
+        let undo = args.first().is_some_and(|s| s == "rollback")
+            && args
+                .iter()
+                .skip(1)
+                .all(|s| matches!(s.as_str(), "--pretty" | "--json"));
+        let target = match dispatcher(prefix, &current) {
+            // Coordinate even a pre-protocol rollback with current installers.
+            Ok(None) if undo => return Ok(Some(rollback(prefix, &current)?)),
+            Ok(target) => target,
+            // Never execute a failed dispatcher to undo it.
+            Err(reason) if undo => {
+                let mut result = rollback(prefix, &current)?;
+                result["recovered"] = json!({"version":current,"reason":reason.to_string()});
+                return Ok(Some(result));
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some((home, digest)) = target {
+            let mut cmd = Command::new(home.join("bin").join(NAME));
+            cmd.arg(HANDOFF)
+                .args(args.iter())
+                .env("ENGINE_HOME", &home)
+                .env("ENGINE_STATE", &state)
+                .env("PSYCHOENGINE_HOME", prefix)
+                .env("PSYCHOENGINE_SELECTED", &current)
+                .env("PSYCHOENGINE_BOOTSTRAP", env!("CARGO_PKG_VERSION"))
+                .env("PSYCHOENGINE_DISPATCH", &current)
+                .env("PSYCHOENGINE_DISPATCH_SHA256", digest);
+            unix_tools(&mut cmd, args);
+            return run_child(cmd);
+        }
+        // Releases predating the handoff protocol still work when selected
+        // explicitly, including as the target of a rollback.
+    }
+    let verified = current.clone();
+    let (selected, route) = if matches!(
+        args.first().map(String::as_str),
+        Some("install" | "rollback" | "update" | "pin" | "unpin" | "versions")
+    ) {
+        (current, Selection::default())
+    } else {
+        let route = selectors(args, |path| {
+            // A named pipe is not replayable. Leave it untouched for the CLI.
+            if path == "-" || Path::new(path).is_file() {
+                crate::read_file(path)
+            } else {
+                Ok(String::new())
+            }
+        })?;
+        (select(&route, &state, current)?, route)
+    };
+    // No second exec is necessary on the normal unpinned path. If the
+    // parser consumed standard input the next stage needs its original bytes.
+    if delegated && selected == verified && route.stdin.is_none() {
+        return Ok(None);
+    }
+    let home = installation(prefix, &selected)?;
+    if selected != verified {
+        // A project or session can choose an older binary. Check its own
+        // release inventory too, even when that CLI predates this handoff.
+        dispatcher(prefix, &selected)?;
+    }
+    let mut cmd = Command::new(home.join("bin").join(NAME));
+    cmd.args(args.iter())
+        .env("ENGINE_HOME", &home)
+        .env("ENGINE_STATE", state)
+        .env("PSYCHOENGINE_HOME", prefix)
+        .env("PSYCHOENGINE_SELECTED", &selected);
+    if !delegated {
+        cmd.env("PSYCHOENGINE_BOOTSTRAP", env!("CARGO_PKG_VERSION"))
+            .env("PSYCHOENGINE_DISPATCH", env!("CARGO_PKG_VERSION"))
+            .env_remove("PSYCHOENGINE_DISPATCH_SHA256");
+        unix_tools(&mut cmd, args);
+    }
+    // The selector may have read a JSON request from stdin. Replay those
+    // exact bytes through a pipe, then close it so the CLI observes EOF.
+    // All other commands keep the original stdin, including stdio MCP.
+    if let Some(input) = route.stdin {
+        use std::io::Write;
+        let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
+        let sent = child
+            .stdin
+            .take()
+            .context("missing CLI input pipe")?
+            .write_all(input.as_bytes());
+        let status = child.wait()?;
+        if status.success() {
+            sent?;
+        }
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    run_child(cmd)
 }
 fn verify_directory(home: &Path, expected: &str) -> Result<Value> {
     let manifest: Value = serde_json::from_slice(&fs::read(home.join(RELEASE))?)?;
@@ -191,6 +421,12 @@ fn verify_directory(home: &Path, expected: &str) -> Result<Value> {
         "scripts/install.ps1",
     ] {
         ensure!(files.contains_key(name), "missing mandatory file {name}");
+    }
+    if let Some(digest) = dispatch_digest(home, expected)? {
+        ensure!(
+            files.contains_key(DISPATCH) && files[&format!("bin/{NAME}")]["sha256"] == digest,
+            "dispatcher is not bound to the verified CLI"
+        );
     }
     let mut total = 0u64;
     for (rel, rec) in files {
@@ -255,7 +491,7 @@ pub fn doctor() -> Result<Value> {
         "inventory":inventory,"player":{"ready":player_ready,"wasm":player},
         "skill":skill.parent(),"skillReady":skill.is_file(),"mcp":{"name":"psychoengine","command":"pe","args":["mcp"]},
         "ready":player_ready && skill.is_file()});
-    if let Some(dir) = project_root(&[])?
+    if let Some(dir) = project_root(None)?
         && dir.join(PIN).try_exists()?
     {
         result["projectPin"] = json!(version_pin(&dir)?);
@@ -266,6 +502,25 @@ pub fn doctor() -> Result<Value> {
         let (active, prior) = active(&prefix)?;
         result["active"] = json!(active);
         result["previous"] = json!(prior);
+        if let (Ok(bootstrap), Ok(selector)) = (
+            env::var("PSYCHOENGINE_BOOTSTRAP"),
+            env::var("PSYCHOENGINE_DISPATCH"),
+        ) {
+            let launcher = prefix.join("bin").join(NAME);
+            let sha = file_sha(&launcher)?;
+            result["dispatcher"] = json!({"bootstrapVersion":bootstrap,"bootstrapSha256":sha,
+                "bootstrapMatchesReceipt":read_small(&prefix.join("bootstrap.sha256")).ok().is_some_and(|s|s.trim()==sha),
+                "version":selector,"runtime":version,"sha256":env::var("PSYCHOENGINE_DISPATCH_SHA256").ok()});
+        } else if packaged
+            && home.join(DISPATCH).is_file()
+            && env::var("PSYCHOENGINE_SELECTED").as_deref() == Ok(version)
+            && !prefix.join("bootstrap.sha256").try_exists()?
+        {
+            // A previous installer can select this runtime without replacing
+            // its legacy launcher. A fresh installer adopts the new protocol.
+            result["dispatcher"] = json!({"runtime":version,"adoptionRequired":true,
+                "action":"Run the current verified release installer directly once"});
+        }
     }
     Ok(result)
 }
@@ -304,18 +559,52 @@ fn installed(prefix: &Path) -> Result<Value> {
     )
 }
 
-fn rollback(prefix: &Path) -> Result<Value> {
-    let lock = prefix.join(".activation");
-    fs::create_dir(&lock).context("an installation or rollback is in progress")?;
-    let outcome = (|| {
-        let (active, previous) = active(prefix)?;
-        let previous = previous.context("there is no previous release to roll back to")?;
-        verify_directory(&installation(prefix, &previous)?, &previous)?;
-        project::atomic(prefix.join("active"), format!("{previous}\n{active}\n"))?;
-        installed(prefix)
-    })();
-    fs::remove_dir(&lock)?;
-    outcome
+// Never unlink the lock file. Ownership is a kernel lock, so an interrupted
+// installer cannot leave a permanent busy marker. An older installer's
+// directory lock still prevents starting a transaction.
+fn activation_lock(prefix: &Path) -> Result<fs::File> {
+    ensure!(
+        !prefix.join(".activation").try_exists()?,
+        "a legacy activation is in progress"
+    );
+    let path = prefix.join(".activation.lock");
+    ensure!(!path.is_symlink(), "unexpected activation lock link");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock.try_lock()
+        .context("an installation or rollback is in progress")?;
+    Ok(lock)
+}
+
+// Unix sh has no portable flock builtin. The verified native helper holds
+// only the lease. Its stdin is a pipe owned by the installing shell.
+#[cfg(unix)]
+pub fn activation_guard() -> Result<()> {
+    use std::io::{Read, Write};
+    let prefix =
+        PathBuf::from(env::var_os("PSYCHOENGINE_HOME").context("missing installation root")?);
+    let _lock = activation_lock(&prefix)?;
+    writeln!(io::stdout(), "ready")?;
+    io::stdout().flush()?;
+    let _ = io::stdin().read(&mut [0u8; 1])?;
+    Ok(())
+}
+
+fn rollback(prefix: &Path, expected: &str) -> Result<Value> {
+    let _lock = activation_lock(prefix)?;
+    let (active, previous) = active(prefix)?;
+    ensure!(
+        active == expected,
+        "activation changed before rollback, retry"
+    );
+    let previous = previous.context("there is no previous release to roll back to")?;
+    verify_directory(&installation(prefix, &previous)?, &previous)?;
+    project::atomic(prefix.join("active"), format!("{previous}\n{active}\n"))?;
+    installed(prefix)
 }
 
 fn install(prefix: &Path, release: &str) -> Result<Value> {
@@ -384,7 +673,7 @@ pub fn run(args: &[String]) -> Result<Option<Value>> {
             info
         }
         "version" => {
-            json!({"name":"PsychoEngine","version":env!("CARGO_PKG_VERSION"),"engine":env!("CARGO_PKG_VERSION"),
+            json!({"name":"PsychoEngine","version":env!("CARGO_PKG_VERSION"),"engine":env!("CARGO_PKG_VERSION"),"dispatcherProtocol":1,
             "api":world::ENGINE_API,"schema":&*engine::registry::DIGEST})
         }
         "skill" => {
@@ -398,11 +687,11 @@ pub fn run(args: &[String]) -> Result<Option<Value>> {
         "install" => install(&managed()?, &version(values[0])?)?,
         "update" => install(&managed()?, "latest")?,
         "versions" => installed(&managed()?)?,
-        "rollback" => rollback(&managed()?)?,
+        "rollback" => rollback(&managed()?, env!("CARGO_PKG_VERSION"))?,
         "pin" | "unpin" => {
             let prefix = managed()?;
             let project =
-                project_root(args)?.context("run this from a game directory with game.json")?;
+                project_root(None)?.context("run this from a game directory with game.json")?;
             let path = project.join(PIN);
             if path.try_exists()? {
                 version_pin(&project)?;
@@ -447,15 +736,60 @@ mod tests {
         }
         assert_eq!(version("v0.1.0-rc.1").unwrap(), "0.1.0-rc.1");
     }
+    fn route(words: &[&str]) -> Selection {
+        let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        selectors(&args, |file| {
+            assert!(matches!(file, "request.json" | "-"));
+            Ok(r#"{"session":"s_123","project":"game"}"#.into())
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn recognizes_explicit_session_forms() {
-        for row in [
-            vec!["--session", "s_123"],
-            vec!["runtime.query", "--session=s_123"],
-            vec!["session.attach", r#"{"session":"s_123"}"#],
+    fn all_request_forms_use_the_same_selector() {
+        for words in [
+            &["session.open", "game", "--session", "s_123"][..],
+            &["session.open", "--project=game", "--session=s_123"],
+            &["session.open", r#"{"project":"game","session":"s_123"}"#],
+            &["mcp", "--args", "request.json"],
+            &["mcp", "--args=request.json"],
+            &["session.open", "--args", "-"],
+            &["session.open", "-"],
         ] {
-            let args = row.into_iter().map(str::to_owned).collect::<Vec<_>>();
-            assert_eq!(argument(&args, "session").as_deref(), Some("s_123"));
+            let parsed = route(words);
+            assert_eq!(parsed.session.as_deref(), Some("s_123"));
+            assert_eq!(parsed.project.as_deref(), Some("game"));
+            assert_eq!(parsed.stdin.is_some(), words.contains(&"-"));
+        }
+    }
+
+    #[test]
+    fn flags_can_precede_positional_project_paths() {
+        for op in ["session.open", "export", "cook", "dev.route"] {
+            let selected = route(&["--pretty", op, "--key", "request", "my game"]);
+            assert_eq!(selected.project.as_deref(), Some("my game"));
+        }
+    }
+
+    #[test]
+    fn ordinary_payloads_do_not_choose_the_engine() {
+        for words in [
+            &["mcp", "--direct"][..],
+            &["script.run", "-", "--input", r#"{"session":"s_unrelated"}"#],
+            &[
+                "script.submit",
+                "-",
+                "--input",
+                r#"{"project":"unrelated"}"#,
+            ],
+        ] {
+            let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let selected = selectors(&args, |_| panic!("unexpected input read")).unwrap();
+            assert!(
+                selected.stdin.is_none()
+                    && selected.project.is_none()
+                    && selected.session.is_none()
+            );
         }
     }
 }

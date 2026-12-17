@@ -18,6 +18,7 @@ const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
 function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
 let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
+let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
@@ -314,6 +315,7 @@ function command(c){
           }
           const {eye,target,fov,focus=0,roll=0,grade,optics}=lens
           camera={eye,target,fov,focus,roll,grade,optics}
+          if(lens.arm)camera.arm=lens.arm
        }else camera=baseCamera
        cut=!!d.cut;break
     }
@@ -521,12 +523,16 @@ function receive({data:d}){
       break
    }
    case 'notice':sample(errors,d.reason||d.text);break
-   case 'state':hud=d.hud;audio?.update(hud.tick,hud.play||{});audio?.events(d.events||[],hud.tick);break
+   case 'state':
+      hud=d.hud
+      if(d.all)cameraArm=undefined
+      audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
+      audio?.events(d.events||[],hud.tick);break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)
          if(pace)mark('game-cadence',pace)
-         const change=resolution.update(d)
+         const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
       mark('game-passes',d);telemetry={level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
@@ -562,6 +568,7 @@ function receive({data:d}){
    case 'frame':{
       busy=false
       if(!frame||d.sequence!==frame.sequence)break
+      cameraArm=d.cameraArm
       const arrival=now()
       tick=d.tick
       if(frame.phase===phase&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
@@ -591,19 +598,23 @@ function receive({data:d}){
       if(startup.hidden)document.body.dataset.phase=frame.phase
       sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
-        d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence])
+        d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
       if(timings.length===16){mark('game-frames',timings);timings=[]}
       break
    }
  }
 }
+// Counts are callback opportunities, not displayed frames. The worker can be
+// busy on a callback that the pacing policy would have skipped anyway.
+let busyCallbacks=0,heldCallbacks=0
 function loop(time){
  requestAnimationFrame(loop)
  const scan=time-lastDisplay;lastDisplay=time
  cadence.callback(scan)
- if(!ready||busy||restoring||document.hidden)return
+ if(!ready||restoring||document.hidden){busyCallbacks=heldCallbacks=0;return}
+ if(busy){busyCallbacks++;return}
  const active=phase==='playing'||phase==='replay'
- if(!cadence.due(time,active,events.length>0))return
+ if(!cadence.due(time,active,events.length>0)){heldCallbacks++;return}
  const ms=previous?time-previous:0
  if(previous&&active)sample(intervals,ms,180)
  previous=time
@@ -620,7 +631,9 @@ function loop(time){
      if(movement[i])pulse[name]=Math.round(1000*Math.max(-1,Math.min(1,(values[name]||0)+movement[i])))/1000
    }
  }else aim=[0,0]
- frame={sequence:++sequence,tick,phase,events:ui,pulse,values,movement,buffer:aim,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0}
+ frame={sequence:++sequence,tick,phase,events:ui,pulse,values,movement,buffer:aim,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0,
+   hz:active?cadence.selected:30,displayMs:cadence.refresh,busyCallbacks,heldCallbacks}
+ busyCallbacks=heldCallbacks=0
  const activeInput=phase==='playing'?values:undefined
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
     cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
@@ -635,7 +648,8 @@ export function inspect(){
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
     persistence,metrics:{load:latestMetrics,resolution:resolution.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
-    camera:phase==='menu'?menuCamera:camera||hud?.play?.camera,
+    camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
+    ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
     audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:padAdapter.id!==null,trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
 }

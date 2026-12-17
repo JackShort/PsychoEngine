@@ -52,6 +52,13 @@ fn attr(slot: u32, ty: u32, root: &str) -> String {
     match slot {
         DT => "dt".into(),
         ORDINAL => "f32(ordinal & 16777215u)".into(),
+        BIRTH_RANDOM => "birthRandom".into(),
+        EVENT_POSITION..=EVENT_VELOCITY => format!("eventData[{}].xyz",slot-EVENT_POSITION),
+        EVENT_TINT => "eventData[3]".into(),
+        EVENT_KIND..=EVENT_ORDINAL => {
+            let i=slot-EVENT_KIND;
+            format!("eventData[{}].{}",4+i/4,swizzle(i%4,1))
+        }
         AGE | POSITION | PREVIOUS | VELOCITY | LIFE | TINT | SIZE | ROTATION => {
             let id = match slot {
                 AGE => "age",
@@ -280,11 +287,12 @@ fn expr(lines: &mut Vec<String>, i: usize, ins: Inst<'_>) -> String {
         }
     }
 }
-pub(super) fn lower(name: &str, program: &Program, locations: &mut [Value]) -> Res<String> {
+pub(super) fn lower(name: &str, program: &Program, locations: &mut [Value], spawn: bool, response: bool) -> Res<String> {
     let mut pc = HEADER;
+    let extra = if response {", birthRandom: vec4f, eventData: array<vec4f,6>"} else if spawn {", birthRandom: vec4f"} else {""};
     let mut lines = vec![
         format!(
-            "fn bound_{name}(p: VfxParticle, dt: f32, ordinal: u32, params: array<vec4f,16>) -> VfxParticle {{"
+            "fn bound_{name}(p: VfxParticle, dt: f32, ordinal: u32, params: array<vec4f,16>{extra}) -> VfxParticle {{"
         ),
         "var result = p;".to_string(),
     ];
@@ -329,7 +337,8 @@ pub(super) fn lower(name: &str, program: &Program, locations: &mut [Value]) -> R
     ));
     lines.push("var params: array<vec4f,16>;".into());
     lines.extend(defaults);
-    lines.push(format!("return bound_{name}(p,dt,0u,params);"));
+    let random = if response {",vec4f(0.0f),array<vec4f,6>()"} else if spawn {",vec4f(0.0f)"} else {""};
+    lines.push(format!("return bound_{name}(p,dt,0u,params{random});"));
     lines.push("}".into());
     let source = lines.join("\n") + "\n";
     if source.len() > 65536 {

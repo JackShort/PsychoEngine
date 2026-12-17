@@ -118,6 +118,9 @@ impl Terrain{
     Self{form:Landform::Valley,water:Water::River,..Default::default()}
  }
  pub fn legacy(&self)->bool{self.form==Landform::Valley}
+ /// A void level retains numeric heights for legacy sampling but has no
+ /// height-field surface. Bodies, water and separate meshes are independent.
+ pub fn has_ground(&self)->bool{self.form!=Landform::Void}
  pub fn validate(&self)->Result<()>{
     if let Some(config)=&self.surfaces{config.validate()?}
     if let Some(config)=&self.hydrology{config.validate()?}

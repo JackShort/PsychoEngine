@@ -161,3 +161,52 @@ fn batch_cannot_bypass_the_aggregate_transfer_limit() {
     let msg = probe(&rows, [0, 8, 0, 0, 0], 128, 255, "").unwrap_err();
     assert!(msg.contains("4 MiB"), "{msg}");
 }
+#[test]
+fn profiler_counts_batched_reads_as_component_exchange() {
+    fn clock() -> f64 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TIME: AtomicU32 = AtomicU32::new(0);
+        f64::from(TIME.fetch_add(1, Ordering::Relaxed))
+    }
+    let row = [OWNER, SLOT, COUNT, 512, 1, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .map(|v| format!("\\{v:02x}"))
+        .collect::<String>();
+    let code = format!(
+        r#"(module
+        (import "psy_v2" "get_batch" (func $read (param i32 i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "{row}")
+        (func (export "step") (param i32) (result i32)
+            i32.const 0 i32.const 1 i32.const 0 i32.const 0 i32.const 0 call $read
+            i32.const 1 i32.ne if unreachable end
+            i32.const 512 i32.load i32.const 17 i32.ne if unreachable end
+            i32.const 0))"#
+    );
+    let plug = guest(
+        &code,
+        json!({"systems":["prePhysics"],"components":{"Table":{"fields":{"count":{"type":"u32"}}}}}),
+    );
+    let project = scenario(
+        plug,
+        json!({"meter":{"Table":{"count":17}}}),
+        "return {step(f){return {state:{t:f.tick}}}}",
+    );
+    let mut plain = run(&project);
+    let mut timed = run(&project);
+    timed.capture_profiles(clock);
+    plain.advance(2).unwrap();
+    timed.advance(2).unwrap();
+    assert_eq!(timed.recording(), plain.recording());
+    let mut count = 0;
+    for item in timed.profiles().markers().filter(|r| r["module"] == "meter") {
+        assert_eq!(item["costs"]["hostCalls"], 1);
+        let times = &item["costs"]["time"];
+        assert_eq!(times["exchangeMs"].as_f64(), Some(1.));
+        assert_eq!(times["hostMs"], times["exchangeMs"]);
+        assert_eq!(times["otherHostMs"].as_f64(), Some(0.));
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}

@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Visual fields · PsychoEngine</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<style>
+*{box-sizing:border-box}
+:root{font-family:system-ui,sans-serif;color:#f5f5f7;background:#101317;--ink:#aebacd;--line:#333a44;--key:#82deec}
+body{max-width:1300px;padding:40px clamp(16px,4vw,60px) 50px;margin:auto;line-height:1.55}
+header,nav,figure,section{margin:0}
+header,nav,figcaption{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:16px}
+header strong,small{font:600 .78rem ui-monospace,monospace;letter-spacing:.09em;text-transform:uppercase}
+header strong,a{color:var(--key)}
+a{text-underline-offset:.22em}a:hover{text-decoration-thickness:.15em}
+small,figcaption,p,footer{color:var(--ink)}p{max-width:76ch;margin:0 0 1.5em}
+h1{font-size:clamp(2rem,4.6vw,3.5rem);line-height:1.12;letter-spacing:-.045em;margin:32px 0 14px;font-weight:575}
+h2{font-size:1.25rem;margin:0 0 8px}
+button,select{font:inherit;color:inherit;cursor:pointer;background:#191e25;border:1px solid var(--line);border-radius:7px;min-height:42px;padding:8px 13px}
+select{padding-right:22px}button:hover,select:hover{border-color:var(--ink)}
+:focus-visible{outline:3px solid var(--key);outline-offset:3px}
+button[aria-pressed=true]{background:var(--key);color:#08161a;border-color:transparent}
+#frames{display:flex;gap:5px;flex-wrap:wrap}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0 14px}
+figure{min-width:0}img{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:8px;aspect-ratio:16/9;object-fit:contain;background:#0a121d}
+figcaption{font-size:.9rem;margin-bottom:8px}
+#readout{min-height:3.3em;font-variant-numeric:tabular-nums}
+section{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,225px) minmax(160px,260px);align-items:center;gap:clamp(16px,3vw,44px);border-top:1px solid var(--line);padding:24px 0}
+#map{display:grid;grid-template-columns:repeat(8,1fr);gap:3px;aspect-ratio:1;background:#0b0f13;padding:8px;border-radius:9px;width:100%;max-width:260px}
+#map span{border-radius:2px}
+#map span.active{outline:2px solid white}
+#map.none{display:flex;align-items:center;justify-content:center;color:var(--ink)}
+output{font-family:ui-monospace,monospace;line-height:1.8;color:var(--key);white-space:pre-wrap;display:block;margin:.6em 0}section p{margin:.4em 0 .6em}
+footer{border-top:1px solid var(--line);padding-top:20px;font-size:.92rem;display:flex;gap:18px;flex-wrap:wrap}
+@media(max-width:810px){section{grid-template-columns:1fr 1fr}section div:first-child{grid-column:1/-1}}
+@media(max-width:620px){body{padding-top:24px}header{gap:10px}.pair{grid-template-columns:1fr}button{font-size:.88rem}section{gap:13px}section div:last-child{font-size:.84rem}}
+</style>
+</head>
+<body>
+<header><strong>PsychoEngine / VFX</strong><small>WebGPU · paired captures</small></header>
+<main>
+<h1>One field, two emitters</h1>
+<p>The left emitter reads a field on the GPU. The right one bypasses it. Both views use the same particle inputs and camera. Choose a moment to compare the rendered pixels, including the pause and the return to tick 24.</p>
+<nav aria-label="Frame and profile"><div id="frames"></div>
+<select id="profile" aria-label="Rendering profile"><option value="standard">Standard</option><option value="compact">Compact</option></select></nav>
+<div class="pair">
+<figure><figcaption><strong>Field enabled</strong><small id="tick"></small></figcaption><a id="view" href="#"><img alt="Rendered particles with the field enabled" id="on"></a></figure>
+<figure><figcaption><strong>Field disabled</strong><small id="size"></small></figcaption><a id="base" href="#"><img alt="Control capture with the field disabled" id="off"></a></figure>
+</div>
+<p id="readout" aria-live="polite"></p>
+<section>
+<div><h2>What the shader sampled</h2>
+<p>The grid shows the first output channel. Blue is positive and rose is negative. Point to a cell or use the arrow keys on the grid to inspect all four values.</p>
+<p id="comparison"></p></div>
+<div id="map" tabindex="0" role="group" aria-label="Eight by eight field, arrow keys select a sample"></div>
+<div><small id="position">Sample</small><output id="value"></output><p id="note"></p></div>
+</section>
+</main>
+<footer>
+<a href="pairs.json">Samples and cameras</a><a href="summary.json">Render checks</a><a href="pressure.json">Resource costs</a><a href="SHA256SUMS">File hashes</a>
+</footer>
+<script>
+'use strict'
+const proof = /*GRID_PAIRS*/null
+const $ = id => document.getElementById(id)
+const labels = {early:'Start',raised:'Raise',paused:'Pause',hold:'Hold',jump:'Resume',clear:'Clear',restored:'Restore'}
+let current='raised', cursor=28, data=[]
+const n=val=>val.toLocaleString('en-US')
+function point(idx){
+  if(!data.length) return
+  cursor=idx
+  for(const node of $('map').children) node.classList.toggle('active',Number(node.dataset.idx)===idx)
+  $('position').textContent='Cell ('+(idx%8)+', '+Math.floor(idx/8)+')'
+  $('value').textContent=data[idx].map((v,i)=>'xyzw'[i]+'  '+(v>=0?'+':'')+v.toFixed(6)).join('\n')
+}
+function update(label){
+  current=label
+  const profile=proof[$('profile').value], row=profile.pairs[label]
+  for (const btn of $('frames').children) btn.setAttribute('aria-pressed',String(btn.value===current))
+  $('on').src=$('view').href=row.images[0]
+  $('off').src=$('base').href=row.images[1]
+  $('tick').textContent='Tick '+row.tick
+  $('size').textContent=row.size.join(' × ')
+  let message=n(row.pixels.visible)+' pixels differed by at least 8 levels in one color channel out of 255.'
+  if (label==='restored') message+=' The enabled frame exactly matches the earlier tick 24.'
+  if (label==='hold') message+=' The field values held steady across two more ticks.'
+  if (label==='clear') message='The active grid was cleared. Both frames are identical.'
+  $('readout').textContent=message
+  $('comparison').textContent='Across 256 comparisons, the largest absolute difference from the CPU reference was '+profile.cellError.toExponential(2)+'.'
+  data=row.cells
+  const host=$('map')
+  host.replaceChildren()
+  host.classList.toggle('none',!data.length)
+  $('note').textContent='Chromium '+profile.browser+' · GPU frame '+row.gpuFrame
+  if (!data.length) {
+    host.textContent='No active cells'
+    $('position').textContent='Cleared'
+    $('value').textContent='—'
+    return
+  }
+  for(let r=7;r>=0;r--) for(let x=0;x<8;x++){
+    const idx=r*8+x, cell=document.createElement('span'), v=data[idx][0]
+    cell.dataset.idx=String(idx)
+    cell.style.backgroundColor='rgba('+(v>=0?'92,201,244':'249,118,153')+','+Math.min(.98,.09+Math.abs(v)*2.5)+')'
+    cell.onpointerenter=()=>point(idx)
+    cell.onclick=()=>point(idx)
+    host.append(cell)
+  }
+  point(cursor)
+}
+$('map').onkeydown=event=>{
+  const inc={ArrowLeft:-1,ArrowRight:1,ArrowUp:8,ArrowDown:-8}[event.key]
+  if(!inc) return
+  event.preventDefault()
+  if((inc===-1&&!(cursor%8))||(inc===1&&cursor%8===7))return
+  point(Math.min(63,Math.max(0,cursor+inc)))
+}
+for(const [key,label] of Object.entries(labels)){
+  const btn=document.createElement('button')
+  btn.textContent=label
+  btn.value=key
+  btn.onclick=()=>update(key)
+  $('frames').append(btn)
+}
+$('profile').onchange=()=>update(current)
+update(current)
+</script>
+</body>
+</html>

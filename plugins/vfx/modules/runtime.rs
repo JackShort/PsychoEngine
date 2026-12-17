@@ -31,6 +31,8 @@ pub const HEADER: usize = 4;
 pub const FORMAT: u32 = 0x31524956; // "VIR1"
 pub const BOOL: u32 = 5;
 pub type Vec4 = [f32; 4];
+/// Rows for event position, normal, velocity, tint, group and source clock.
+pub type EventInputs = [Vec4; 6];
 const _: () = assert!(core::mem::size_of::<Program>() == 4096);
 pub mod op {
     pub const LITERAL: u32 = 1;
@@ -92,7 +94,18 @@ pub mod field {
     pub const SIZE: u32 = 8;
     pub const ROTATION: u32 = 9;
     pub const TINT: u32 = 10;
+    pub const BIRTH_RANDOM: u32 = 11;
     pub const CUSTOM: u32 = 16;
+    pub const EVENT_POSITION: u32 = 20;
+    pub const EVENT_NORMAL: u32 = 21;
+    pub const EVENT_VELOCITY: u32 = 22;
+    pub const EVENT_TINT: u32 = 23;
+    pub const EVENT_KIND: u32 = 24;
+    pub const EVENT_INDEX: u32 = 25;
+    pub const EVENT_COUNT: u32 = 26;
+    pub const EVENT_PARENT: u32 = 27;
+    pub const EVENT_TICK: u32 = 28;
+    pub const EVENT_ORDINAL: u32 = 29;
 }
 /// Each instruction yields a register with one to four floating lanes or
 /// a boolean. The next two words store four source registers and the
@@ -133,14 +146,24 @@ fn attr(arg: u32, ty: u32, write: bool) -> bool {
         DT | AGE | NORMALIZED | ORDINAL => !write && ty == 1,
         LIFE | SIZE | ROTATION => ty == 1,
         PREVIOUS => !write && ty == 3,
+        BIRTH_RANDOM => !write && ty == 4,
         POSITION | VELOCITY => ty == 3,
         TINT => ty == 4,
-        CUSTOM.. => arg - CUSTOM + lanes(ty) as u32 <= 4,
+        CUSTOM..=19 => arg - CUSTOM + lanes(ty) as u32 <= 4,
+        EVENT_POSITION..=EVENT_VELOCITY => !write && ty == 3,
+        EVENT_TINT => !write && ty == 4,
+        EVENT_KIND..=EVENT_ORDINAL => !write && ty == 1,
         _ => false,
     }
 }
 pub fn validate(program: &Program) -> bool {
+    validate_inputs(program,&mut false)
+}
+/// Validate the full instruction stream and classify its context once
+/// per program, even if several emitters reference the same program.
+pub fn validate_inputs(program:&Program, event:&mut bool)->bool {
     use op::*;
+    *event=false;
     let w = &program.words;
     let count = w[1] as usize;
     if w[0] != FORMAT
@@ -192,7 +215,10 @@ pub fn validate(program: &Program) -> bool {
             LITERAL | PARAM => {
                 data.len() == n && arg < 16 && (numeric || f(data[0]) == 1. || f(data[0]) == 0.)
             }
-            GET => attr(arg, ty, false),
+            GET => {
+                *event |= arg>=field::EVENT_POSITION;
+                attr(arg, ty, false)
+            },
 
             PUT => {
                 if !attr(arg, ty, true) || a != ty || data.len() != 2 * n {
@@ -578,6 +604,33 @@ pub fn evaluate_bound(
     ordinal: u32,
     params: &[Vec4],
 ) -> bool {
+    evaluate_row(program, p, dt, ordinal, params, [0.;4])
+}
+
+/// The four independent values are derived outside the interpreter, once
+/// per birth and local step. They never advance a shared random cursor.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn evaluate_row(
+    program: &Program,
+    p: &mut Particle,
+    dt: f32,
+    ordinal: u32,
+    params: &[Vec4],
+    birth_random: Vec4,
+) -> bool {
+    evaluate_input(program,p,dt,ordinal,params,birth_random,None)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn evaluate_input(
+    program: &Program,
+    p: &mut Particle,
+    dt: f32,
+    ordinal: u32,
+    params: &[Vec4],
+    birth_random: Vec4,
+    event: Option<&EventInputs>,
+) -> bool {
     use op::*;
     if program.words[0] != FORMAT || !dt.is_finite() || dt < 0. {
         return false;
@@ -592,6 +645,16 @@ pub fn evaluate_bound(
         let n = lanes(ins.ty);
         let v = match ins.op {
             LITERAL | PARAM => load(ins, params),
+            GET if ins.arg == field::BIRTH_RANDOM => birth_random,
+            GET if ins.arg >= field::EVENT_POSITION => {
+                let Some(input)=event else {return false};
+                if ins.arg<=field::EVENT_TINT {
+                    input[(ins.arg-field::EVENT_POSITION) as usize]
+                }else{
+                    let i=(ins.arg-field::EVENT_KIND) as usize;
+                    scalar(input[4+i/4][i%4])
+                }
+            }
             GET => get(p, ins, dt, ordinal),
             PUT => put(&mut candidate, ins, regs[ins.ids[0]]),
             BROADCAST => [regs[ins.ids[0]][0]; 4],

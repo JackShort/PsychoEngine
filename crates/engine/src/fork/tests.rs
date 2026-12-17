@@ -98,3 +98,22 @@ fn evidence_bound_to_comparison() -> Result<()> {
     assert!(qualify::artifacts(&dir.0, &r).is_err());
     Ok(())
 }
+#[test]
+fn cache_may_be_absent_but_must_remain_a_local_directory() -> Result<()> {
+    let holder = Folder::new("cache-state");
+    check_cache(&holder.0)?;
+    let cache = holder.0.join("cache");
+    fs::create_dir(&cache)?;
+    check_cache(&holder.0)?;
+    fs::remove_dir(&cache)?;
+    fs::write(&cache, b"file")?;
+    assert!(check_cache(&holder.0).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&cache)?;
+        let other = Folder::new("cache-other");
+        std::os::unix::fs::symlink(&other.0, &cache)?;
+        assert!(check_cache(&holder.0).is_err());
+    }
+    Ok(())
+}

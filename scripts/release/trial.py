@@ -8,7 +8,7 @@ def prepare(folder, version="0.1.0-rc.1"):
     folder.mkdir(parents=True)
     # Only the native API carrier differs. Both test versions use the same
     # engine crate dependencies, compiled web player and public game schema.
-    for rel in ("Cargo.toml","Cargo.lock","crates","sdk","web","tools/live","tools/preview.mjs",
+    for rel in ("Cargo.toml","Cargo.lock","LICENSE","crates","sdk","web","tools/live","tools/preview.mjs",
                 "scripts","licenses","kits","examples/native","examples/programs","examples/four-banners/game.json",
                 "examples/four-banners/scenes","examples/four-banners/scripts","examples/four-banners/kits",
                 "examples/four-banners/routes","package.json"):

@@ -99,7 +99,9 @@ pub fn sincos(radians: f32) -> (f32, f32) {
     let t = wrap(radians / TAU);
     (sine(t), sine(wrap(t + 0.25)))
 }
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+// Orbit rotates position and velocity together. Keep the coordinates in
+// registers across both calls instead of spilling temporary Wasm vectors.
+#[inline(always)]
 pub fn rotate(v: Vec3, axis: Vec3, (s, c): (f32, f32)) -> Vec3 {
     add(
         add(scale(v, c), scale(cross(axis, v), s)),

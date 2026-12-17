@@ -490,6 +490,7 @@ PSY_V2_IMPORT(get) int32_t psy_v2_get(uintptr_t, uintptr_t, uintptr_t, uintptr_t
 PSY_V2_IMPORT(get_range) int32_t psy_v2_get_range(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PSY_V2_IMPORT(get_batch) int32_t psy_v2_get_batch(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PSY_V2_IMPORT(set) int32_t psy_v2_set(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+PSY_V2_IMPORT(set_prefix) int32_t psy_v2_set_prefix(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PSY_V2_IMPORT(pose) int32_t psy_v2_pose(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PSY_V2_IMPORT(bone) int32_t psy_v2_bone(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PSY_V2_IMPORT(joint_read) int32_t psy_v2_joint_read(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -523,6 +524,14 @@ static inline uint32_t psy_range(uint32_t kind, uint32_t start, uint32_t count) 
     if (kind < PSY_RANGE_F32 || kind > PSY_RANGE_ENTITY ||
         start > 1024u || count > 1024u - start) return UINT32_MAX;
     return (kind << 24) | (start << 12) | count;
+}
+
+/* Replace a declared array with count complete elements and a zero tail.
+ * Use a readable packed payload of count * element-width words, or NULL
+ * for count=0. Incompatible types, bounds or zero tails abort the call. */
+static inline int32_t psy_set_prefix(uint32_t entity, uint32_t component, uint32_t field,
+                                     uint32_t kind, const void *src, uint32_t count) {
+    return psy_v2_set_prefix(entity, component, field, (uintptr_t)src, psy_range(kind, 0, count));
 }
 
 /* selection=0 denotes a full field. psy_range never returns zero. */

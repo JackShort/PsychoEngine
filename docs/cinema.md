@@ -64,6 +64,10 @@ The command line accepts a JSON object on standard input, including the session 
 
 A multiplayer authority can provide the same film source. Ask `network.recording` for `lossless: true` and give `sequence.validate`, `sequence.sample`, `film.preview` or `film.plan` its `recordingText` alongside the original sealed build. Use one of `take`, `recording` or `recordingText`. Passing the exact text avoids a JavaScript conversion of a numeric token such as `1.0` to `1` that could otherwise change the command digest. The engine still verifies the entire replay.
 
+### Select a build in Psychoscript
+
+`studio().film.sequence(shots, options)` and `film.shot(options)` retain the revision at construction. Without an explicit target, later scene edits leave these bound shots on that revision. Unbound `film.estimate` and `film.preview` use the current studio revision. An explicit `build` on either a shot or a call selects its own revision. Setting both `revision` and `build` asks the engine to verify the pair. A mismatch fails before rendering. `render.capture` and `render.sweep` follow the same rule for explicit builds. See the [two-revision test](../tests/studio-pins.py).
+
 ## Time and tracks
 
 [Named sound instances](sound-cursors.md) follow the shot's source clock across cuts, seeks, pauses and rate curves. The mixer selects the dominant listener during a dissolve. Use `film.audio` with `view:"cues"` to inspect the scheduled intervals after delivery.
@@ -149,6 +153,8 @@ Each mutating request takes its own key. Reuse a key for an identical retry only
 Override `width` and `height` with even dimensions from 64 × 64 to 3840 × 2160. Set `temporal` and `spatial` independently from 1 to 32, with at most 256 samples per exposure, `warmup` from 0 to 64, `rays` from 1 to 192, and `shadows` to 2048 or 4096. `tileSize` is a readback stripe height of 1–256 rows. The camera, GI, filters and full-resolution GPU attachments span the complete image. A smaller stripe does not make an oversized image fit device memory.
 
 Every view starts from a reconstructed replay and fresh GI state. Warm-up draws integrate the engine's dynamic irradiance field. A centered shutter samples motion within each exposure. Stratified subpixel and lens samples default to a deterministic rotation tied to the take, shot and frame. Supply an explicit [sampling seed](#lock-camera-sampling-across-takes) to compare different recordings. Parallel pupil shifts preserve the focused plane. The worker accumulates radiance in floating point before display mapping. It does not consume real-time adaptive resolution, TAA or wall-clock animation state. The GI and shadow algorithms remain those of the WebGPU game renderer.
+
+For plugins with persistent GPU buffers or textures, opt into [fixed-tick plugin history](cinema-plugin-history.md) with `pluginHistory:"ticks"`. The plan reports its separate replay and memory budgets. Ordinary GI warmup alone cannot reconstruct earlier plugin ticks.
 
 ### Channels and sound
 

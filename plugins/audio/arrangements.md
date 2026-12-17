@@ -75,4 +75,36 @@ A `portal` connects two rooms in either direction. Supply `from`, `to`, a waypoi
 
 Probes run every `everyTicks` ticks, default 3 and range 1–60. Room, portal and gate changes can force a fresh reading. `motionMs` smooths direct controls over 0–1,000 ms, default 45. `roomMs` allows 0–10,000 ms, default 220. The reported `budget` includes graph units, sample bytes, parameters, voices, script bytes and a conservative ray count. Existing game logic shares the scene query allowance and the 96-unit continuous processor budget. Check `audio.inspect`, `run.profile` and runtime voice counts after linking.
 
-This is geometric, single-path propagation for gate timing. Ongoing gain, pan and filtering follow the current probe. The model does not simulate diffraction, Doppler or a full room impulse response. Listener assignment and portal changes remain explicit gameplay choices.
+This is geometric, single-path propagation for gate timing. Ongoing gain, pan and filtering follow the current probe. Listener assignment and portal changes remain explicit gameplay choices. The model does not simulate diffraction or a full room impulse response.
+
+## Sound in motion
+
+Audio 0.2.0 can shift a sustained sound as its emitter and listener move. Try [flyby.json](examples/flyby.json) as the arrangement in the installation steps above and [flyby.psy](examples/flyby.psy) as the game's step script. The motor and its wake cross an open terrace at 69 m/s. Both voices share the path and retain their own synthesis state. No recording is required. The same arrangement is available under `examples.flyby` in the `describe` cook result.
+
+Put `"doppler":{}` on any sustained emitter to enable the effect. Omitting it keeps the original pitch and consumes no additional parameter. The object accepts two optional numbers.
+
+| Field | Meaning |
+| --- | --- |
+| `maxRatio` | Maximum upward ratio, from 1.01 to 2. The default is 1.5. The lower bound is its reciprocal. Both limits round inward to one part per million. |
+| `smoothMs` | Sample ramp from the previous value in milliseconds, from 0 to 1,000. The default is 24. A stable target lets the ramp finish. |
+
+For an imported loop, set `source` to `{"type":"sample","file":"motor"}` and supply that project's WAV to `arrange`. A single continuous reader advances faster on approach and slower on departure, including across loop boundaries. The original asset and any music stem sharing that file keep their original clocks. Filter source highs before large increases to reduce aliasing. A one-shot pulse has a fixed natural stop and tail. The compiler rejects `doppler` on pulses.
+
+An oscillator shifts its frequency. The reed and glass patches shift oscillator frequencies and modulation depth together, the reed cutoff follows the tone, and the air patch shifts its resonance. The compiler checks every affected control across the full declared range. If it rejects a source near a limit, adjust that control or narrow `maxRatio`.
+
+Supply both positions in metres on each 60 Hz tick. A source position holds until changed. For a teleport, include `cut:true` in that tick's source or listener options. A cut forces a new probe and targets unity pitch for one tick. The initial observation, coincident endpoints closer than 1 mm, and steps at or above 95% of the configured sound speed also target unity. Ramps still apply.
+
+```js
+const audio = useLibrary("flyby").step(f, f.state.audio, {
+  listener:{at:ear, room:"terrace", cut:cameraJump},
+  sources:{motor:{at:vehicle}, wake:{at:vehicle}}
+})
+```
+
+Inspect `play.inspect.state.audio.sources.motor.doppler` when storing the returned state under `audio`. The record contains the committed tick, source `at`, listener `ear`, target `ratio`, `limited` flag and `reason`. Direct and portal observations include `sourceAwayMps`, `listenerTowardMps` and the `unclamped` ratio. Inspect the actual graph parameter ending in `_rate` with `runtime.audio` for the smoothed playback value. An inactive source keeps its last pose and sends no update.
+
+The ratio is `(speedMps + listenerTowardMps) / (speedMps + sourceAwayMps)`. On a direct path, both velocities project onto the direction from the listener to the source. For a portal path, the listener uses the direction to the first waypoint and the source uses the direction away from the last waypoint. Opening a stationary door alone causes no pitch swing. Motion updates every tick using the most recently probed route, with no extra rays for velocity. A cut can trigger a probe earlier than `everyTicks`.
+
+The model assumes stationary air and fixed portal locations. It estimates velocity from consecutive poses and uses current endpoint directions. It preserves the existing propagation delay for gate edges. It does not reconstruct the source pose at the earlier emission time, simulate sonic booms or propagate multiple paths at once.
+
+Each moving voice adds one graph parameter and at most one extra command per tick. With Doppler enabled, the returned `audio.commands` counts the arrangement's commands on this tick. The controller gives existing starts, stops, room controls and score changes priority over new pitch targets. If the arrangement reaches 32 commands, `doppler.deferred` flags a deferred pitch change. On the next tick the controller tests the latest target again. The counter covers only this arrangement. Leave space for other gameplay events when composing controllers.

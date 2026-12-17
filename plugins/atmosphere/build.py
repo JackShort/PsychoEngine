@@ -194,7 +194,7 @@ def build(p, *,graphics=True,write_files=True):
         grants|=STORM_GRANTS
     files=sorted(str(f.relative_to(ROOT)) for d in ('presets','examples','tests')
                  for f in (ROOT/d).iterdir() if f.suffix in {'.psy','.md','.json','.py','.mjs'})
-    return guestbuild.package(p,ROOT,name='atmosphere',title='Atmosphere',version='0.5.3',
+    return guestbuild.package(p,ROOT, license_id="MIT", name='atmosphere',title='Atmosphere',version='0.5.4',
         description='Seeded clouds, weather regions, local wind, timed lightning and surface inputs.',
         features=['atmosphere.regions','atmosphere.clouds','atmosphere.wind','atmosphere.precipitation',
                   'atmosphere.lightning','atmosphere.surfaces'],simulation=spec,grants=grants,

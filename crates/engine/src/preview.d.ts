@@ -20,6 +20,7 @@ interface FilmOptions {
   format?:"webm"|"mp4"|"png", audio?:boolean, waitMs?:number, benchmark?:boolean,
   frame?:number, frames?:number[], temporal?:number, spatial?:number, warmup?:number,
   passes?:string[], rays?:number, shadows?:number, contactSheet?:object, samplingSeed?:number,
+  pluginHistory?:"ticks",
   subjects?:string[], measures?:string[], safe?:[number,number,number,number], radius?:number, focusTolerancePx?:number
 }
 interface FilmSource extends FilmShot {

@@ -52,8 +52,15 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
-           h.n=-sign(d)*axis;
-           h.d=max(.001,entry);
+           if node.hi.w>=2.{
+               let hit=oe_rigid_clip(node,o,d);
+               if hit.near>h.d||hit.far<max(.009,hit.near){i++;continue;}
+               h.n=hit.normal;
+               h.d=max(.001,hit.near);
+           }else{
+               h.n=-sign(d)*axis;
+               h.d=max(.001,entry);
+           }
            h.albedo=node.reflectance.xyz;
            h.emission=node.reflectance.w;
         }
@@ -71,11 +78,21 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
        if a.hi.w>=.999{
-          let d=min(d0,d1);
-          var k=0u;
-          if d.y<d.x{k=1u;}
-          if d.z<d[k]{k=2u;}
-          q[k]+=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
+          if a.hi.w>=2.{
+              let row=nodes[f.counts.y+u32(a.hi.w)-2u];
+              let basis=oe_leaf_basis(row);
+              let local=(q-.5*(a.lo.xyz+a.hi.xyz))*basis;
+              let d=oe_leaf_extent(row)-abs(local);
+              if any(d<vec3f(0.)){i++;continue;}
+              let k=select(select(2u,1u,d.y<=d.z),0u,d.x<=min(d.y,d.z));
+              q+=basis[k]*(select(-1.,1.,local[k]>0.)*(d[k]+.041));
+          }else{
+              let d=min(d0,d1);
+              var k=0u;
+              if d.y<d.x{k=1u;}
+              if d.z<d[k]{k=2u;}
+              q[k]+=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
+          }
           if length(q-p)>step_size*.52{valid=0.;break;}
        }
        i++;

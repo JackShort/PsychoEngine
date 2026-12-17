@@ -100,6 +100,12 @@ Pose observations cap at 96 MiB of GPU geometry readback, 2.4 million posed vert
 
 Additional tables include `labels`, `coverage`, `materials`, `assets`, `actors`, `visuals`, `conditions`, `draws` and `submissions`. Draw groups count geometry calls, instances and indexed triangles including indirect terrain. The first 8,192 submission rows contain index and instance spans. Isolation changes fragment selection only, so draw calls are shared across scopes. Use the raw cost channels for spatial workloads. A `tag` filter selects rows with that integer object ID. `query` filters row content by substring.
 
+### Deformed meshes
+
+For an imported Visual with an active GPU deformation stream, the diagnostic raster uses the same vertex descriptor as the displayed mesh. Posed bounds read back the selected vertex records from the submitted deformation buffer. The host applies morphs, skinning and the instance transform first, then the offset or world-space position, blend weight and authored travel limit. A fixed-tick stream interpolates the two positions in the current presentation record. Motion vectors also retain an older presentation which is excluded from the current bounds.
+
+Budget accounting includes the merged byte ranges actually read back. If the descriptor or readback is invalid, the diagnostic marks the pose unavailable and gives a reason. For independent checks use `tests/gpu-deformation.py` with `--browser`. It compares visibility against the object ID buffer on Standard and Compact, including an interpolated movement and a seek. Shader-only wind displacement remains outside CPU bounds.
+
 ## Compare materials and lighting
 
 `material.measure` gives display RGB, luma, contrast and clipping for any retained PNG region. `measurements.context.tone` and `measurements.isolated.tone` use visible subject pixels in the color previews. For linear physical references, query `albedo` and `material` buffers.

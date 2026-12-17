@@ -4,7 +4,12 @@
 // platform commands are indices, even for an army other than the first.
 function look(angle,zoom,x,z,cut){
  const h=zoom<11?2.9:zoom*.84
- command("camera",{cut,lens:{eye:[x+Math.sin(angle)*zoom,h,z+Math.cos(angle)*zoom],target:[x,h<4?1.65:0,z],fov:h<4?48:52}})
+ const dx=Math.sin(angle),dz=Math.cos(angle)
+ // Keep the rider just behind the unit centre within the frame when the
+ // camera moves in front of trees. Long views use the original orbit.
+ const arm=h<4?{radius:.45,padding:.20,returnHalfLife:.25,lookAhead:.24,minimum:1,maxFov:90,
+    subjects:[[x+dx*1.65,1.65,z+dz*1.65,1.94]],margin:.08}:null
+ command("camera",{cut,lens:{eye:[x+dx*zoom,h,z+dz*zoom],target:[x,h<4?1.65:0,z],fov:h<4?48:52,arm}})
 }
 function choose(ids){
  command("select",{ids});command("sound",{cue:"choose"})

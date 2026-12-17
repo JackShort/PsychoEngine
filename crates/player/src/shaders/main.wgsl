@@ -17,10 +17,6 @@ fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     /*OE_DETAIL_COLOR*/
     return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
 }
-fn surface_response(slot:u32,p:vec2f,lod:f32)->vec4f{
-    /*OE_DETAIL_RESPONSE*/
-    return textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);
-}
 struct SurfaceSample{
     base:vec3f, alpha:f32, detail:vec2f, roughness:f32, metal:f32
 }
@@ -28,8 +24,12 @@ fn loaded(slot:u32)->bool{return surfaces.layer[slot].x>0.&&(u32(surfaces.layer[
 fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
     let config=surfaces.layer[slot];
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
-    let tex=surface_color(slot,p,lod);
-    let nrm=surface_response(slot,p,lod);
+    var tex:vec4f;
+    var nrm:vec4f;
+    /*OE_DETAIL_PAIR*/{
+        tex=textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+        nrm=textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);
+    }
     // 8-bit neutral tangent components are exactly 128. Treat them as zero
     // so UV seams on smooth unperturbed surfaces cannot catch the light.
     let tangent=max(vec2f(-1.),(nrm.xy*255.-128.)/127.);
@@ -555,6 +555,10 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   // Reciprocal clip W must be positive for a visible projection. Keep the
+   // test after all four derivatives. On tile-based GPUs a kill-capable
+   // fragment path can avoid varying quad footprints at tiny silhouettes.
+   if v.pos.w<=0. { discard; }
    let body=!model_slot&&((v.data.x>0.&&v.data.x<1000.)||v.data.x>=10000.);
    var n=normalize(v.n+vec3f(.000001));
    var base=v.albedo.xyz;
@@ -1041,7 +1045,8 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
 fn painted_sky(d:vec3f)->vec3f{
-   if f.sky.x>.5{return panorama(d,0.);}
+   if f.sky.x>1.5{return panorama_lookup(d,0.,1./f32(textureDimensions(sky_image,0).x));}
+   if f.sky.x>.5{return f.zenith.xyz;}
    var sky=integrated_sky(d);
    let aa=.61/max(1.,f.lens.x);
    let r=.00465;

@@ -179,10 +179,7 @@ pub fn character(root: &DiskPath, p: &Project, revision: &str, a: &Value) -> Res
             .collect(),
         _ => bail!("choose sockets, roles, controls, regions, parts, actions or fit"),
     };
-    let mut query = a.clone();
-    for key in ["limit", "cursor", "session", "revision"] {
-        query.as_object_mut().unwrap().remove(key);
-    }
+    let query = crate::error::page_query(a, &["limit", "session", "revision"]);
     let mut result = page(
         rows,
         &world::fingerprint(&("models.character", revision, &c.digest, query)),

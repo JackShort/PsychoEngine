@@ -25,10 +25,14 @@ fn hash32(value:u32) -> u32 {
     var result:Vertex;
     result.pos = vec4f(2., 2., 2., 1.);
     let layer = select(lane / oe_params.x, 2u, oe_params.z == 64u);
-    let i = indices[lane % oe_params.x];
+    let packed = indices[lane % oe_params.x];
+    let i = select(packed, packed-1u, oe_params.w != 0u);
     if (i >= oe_params.x) { return result; }
     let p = dots[i];
     let extent = footprints[i].zw;
+    // Diagnostics use a dense row list instead of the ranked candidates.
+    // A zero footprint is precisely a row rejected by classify.
+    if (oe_params.w != 0u && extent.x == 0.) { return result; }
     let flags = bitcast<u32>(p.data.z);
     if (layer == 0u && (flags & 32u) == 0u) { return result; }
     if (layer == 1u && (flags & 8u) == 0u) { return result; }
@@ -322,7 +326,7 @@ fn flipbook(uv:vec2f,age:f32,phase:f32) -> vec4f {
     return vec4f(c.rgb / max(c.a,.0001), c.a);
 }
 
-@fragment fn fs_main(f:Vertex) -> OESurface {
+fn sheetSurface(f:Vertex) -> OESurface {
     if (f.layer == 0u) { return distortion(f); }
     if (f.layer == 1u) { return decal(f); }
     let phase = f.params.y;
@@ -410,5 +414,12 @@ fn flipbook(uv:vec2f,age:f32,phase:f32) -> vec4f {
     }
     var out = oe_surface(rgb, f.center, f.center, .8);
     out.color.a = clamp(alpha, 0., 1.);
+    return out;
+}
+
+@fragment fn fs_main(f:Vertex) -> OESurface {
+    var out = sheetSurface(f);
+    // Add zero RGB without changing any depth, discard or alpha decisions.
+    if (oe_params.w != 0u) { out.color = vec4f(0.,0.,0.,out.color.a); }
     return out;
 }

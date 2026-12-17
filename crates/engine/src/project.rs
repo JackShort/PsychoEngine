@@ -103,11 +103,18 @@ pub(crate) fn cook_scope(p:&Project,root:&Path,dir:&Path)->Result<()>{
     for (meta,geom) in cooked.index.pages.iter().zip(&cooked.pages){
         atomic(dir.join(format!("scenery/{}.mesh",meta.name)),geom)?;
     }
-    atomic(dir.join("scenery.json"),serde_json::to_vec(&cooked.index)?)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
-        atomic(dir.join("world.sky"),crate::radiance::cook(&source,sky.filter)?)?;
+        let (base,background)=crate::radiance::package(&source,sky.filter)?;
+        ensure!(background.is_some()==(p.assets[id].settings["backgroundWidth"]==4096),
+            "sky background settings differ from the prepared source");
+        atomic(dir.join("world.sky"),base)?;
+        if let Some(bytes)=background{
+            cooked.index.background_width=art::backdrop::WIDTH as u32;
+            atomic(dir.join("background.sky"),bytes)?;
+        }
     }
+    atomic(dir.join("scenery.json"),serde_json::to_vec(&cooked.index)?)?;
     Ok(())
 }
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{

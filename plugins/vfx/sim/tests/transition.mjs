@@ -73,7 +73,7 @@ export function verify(cookFile,host,key){
     assert.equal(s(17,"burst",burst).status,2)
     assert.equal(s(17,"play",start).status,2)
     s(18)
-    for(const stream of ["packet","extra","veils","lamps"])assert.equal(migrated[stream].length,0)
+    for(const stream of ["packet","extra","veils","lamps","display","sight"])assert.equal(migrated[stream].length,0)
     assert.equal(s(19,"resume",{handle}).status,1)
     s(19)
     assert.equal(migrated.packet.length,64)
@@ -84,5 +84,25 @@ export function verify(cookFile,host,key){
   }
   const a=replay(),b=replay()
   assert(a.packet.equals(b.packet)&&a.checkpoint.equals(b.checkpoint))
+  const program=structuredClone(next)
+  program.emitters[0].presentation={version:1,stage:"presentation",id:"tilt",
+    source:"function tilt(p,inputs,dt){return {rotation:inputs.angle}}",
+    inputs:{angle:{param:"cooling"}},writes:["rotation"]}
+  const active=cook(program)
+  const stagedDisplay=host(active.plan,fresh.plan)
+  stagedDisplay.restore(a.checkpoint)
+  assert.equal(stagedDisplay.step(19,"reconfigure").status,1)
+  assert.equal(stagedDisplay.display,undefined)
+  const restored=host(active.plan)
+  restored.restore(stagedDisplay.checkpoint)
+  restored.step(20)
+  assert.equal(restored.display.length,272)
+  assert.equal(restored.display.readFloatLE(4),1)
+  assert.equal(restored.display.readFloatLE(32),3.25)
+  const disable=host(fresh.plan,active.plan)
+  disable.restore(restored.checkpoint)
+  assert.equal(disable.step(20,"reconfigure").status,1)
+  disable.step(21)
+  assert.equal(disable.display.length,0)
   console.log(JSON.stringify({reconfigure:result,replay:true,rejections:5}))
 }

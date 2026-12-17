@@ -1,6 +1,7 @@
 // Local development transport. Start once per running game, independent of
 // attachment lifetime. Only the engine-side broker constructs messages.
 import {serve,openGPU,listenLocal} from '../../tests/harness.mjs'
+import {installCoverageProbe} from './coverage.mjs'
 import {feel} from './feel.mjs'
 import {profileWindow} from './window.mjs'
 import {instrument} from './page.mjs'
@@ -36,7 +37,7 @@ if(config.profile)await page.addInitScript(profile=>{
 },config.profile)
 await page.addInitScript(instrument)
 await page.addInitScript(installUI)
-const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installModelHooks.toString()+')()\n'
+const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installCoverageProbe.toString()+')()\n;('+installModelHooks.toString()+')()\n'
 for(const name of ['main.mjs','runtime.mjs']){
   const original=await fs.readFile(path.join(root,manifest.files[name].path))
   if(createHash('sha256').update(original).digest('hex')!==manifest.files[name].sha256)throw Error('Sealed player changed')

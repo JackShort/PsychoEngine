@@ -5,7 +5,7 @@ pub const PRE_PHYSICS:u32=1;
 pub const POST_PHYSICS:u32=2;
 pub const ANIMATION:u32=3;
 pub const NO_ENTITY:u32=0;
-/// Element tags for get_range. Offsets and counts identify complete
+/// Element tags for get_range, get_batch and set_prefix. Offsets and counts identify complete
 /// elements, including all coordinates of each vector or quaternion.
 pub const RANGE_F32:u32=1;
 pub const RANGE_I32:u32=2;

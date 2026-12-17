@@ -39,7 +39,7 @@ pub(super) fn gpu_file(name: &str) -> bool {
     } else {
         name
     };
-    if matches!(name, "scenery.json" | "world.sky") {
+    if matches!(name, "scenery.json" | "world.sky" | "background.sky") {
         return true;
     }
     let Some((folder, base)) = name.split_once('/') else {
@@ -64,6 +64,7 @@ fn cooked(name: &str) -> bool {
         || matches!(
             name,
             "audio.mjs" | "audio-graphs.mjs" | "audio-worklet.mjs" | "audio-utf8.mjs" | "input.mjs" | "interface.pui" | "credits.txt"
+            | pack::NOTICES | "ubuntu-font-license.txt" | "hack-font-license.txt"
         )
         || name
             .strip_prefix("audio/")
@@ -107,6 +108,7 @@ fn source(db: &Db, cfg: &Config) -> Result<(PathBuf, Value)> {
         "network build manifest changed"
     );
     let m: Value = serde_json::from_slice(&bytes)?;
+    pack::require_notices(&m)?;
     Ok((project::local(&dir, &format!("app-{}", cfg.build))?, m))
 }
 fn install(base: &Path, catalog: &mut Value, name: &str, data: &[u8]) -> Result<()> {
@@ -144,7 +146,10 @@ fn catalog(path: &Path, seal: &str) -> Result<Value> {
                 && entry["path"] == name.as_str(),
             "unexpected network file {name}"
         );
-        read_exact(path, name, entry)?;
+        let data = read_exact(path, name, entry)?;
+        if name == "index.html" {
+            pack::check_notice_link(std::str::from_utf8(&data)?, ".", files.contains_key(pack::NOTICES))?;
+        }
     }
     Ok(m)
 }
@@ -386,7 +391,7 @@ impl Media {
                     ),
                 );
             }
-            let page = r#"<!doctype html><meta charset="utf-8"><title>Local simulation peer</title><link rel="icon" href="data:,">"#;
+            let page = r#"<!doctype html><meta charset="utf-8"><title>Local simulation peer</title><link rel="license" href="./THIRD-PARTY-NOTICES.txt"><link rel="icon" href="data:,">"#;
             public.insert("".into(), ("text/html", Arc::from(page.as_bytes())));
             (path, m, None)
         };
@@ -396,7 +401,7 @@ impl Media {
         {
             if presentation && (gpu_file(name) || package.is_some() && name == "interface.pui") {
                 private.insert(name.clone(), entry.clone());
-            } else if CORE.contains(&name.as_str()) || package.is_some() {
+            } else if CORE.contains(&name.as_str()) || name == pack::NOTICES || package.is_some() {
                 let data = read_exact(&directory, name, entry)?;
                 public.insert(name.clone(), (pack::mime(name), data.into()));
             }
@@ -458,11 +463,15 @@ mod tests {
     }
     #[test]
     fn only_cooked_render_assets() {
+        assert!(cooked(pack::NOTICES));
+        assert!(!cooked("unrelated.txt"));
         for f in [
             "scenery.json",
             "levels.json",
             "levels/0123456789abcdef1023/scenery/foundation.mesh",
             "world.sky",
+            "background.sky",
+            "levels/0123456789abcdef1023/background.sky",
             "scenery/foundation.mesh",
             "actors/horse.act",
             "materials/3-512.mat",

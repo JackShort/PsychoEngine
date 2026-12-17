@@ -22,9 +22,14 @@ fn tangent(i:u32) -> vec3f {
     return (next - prev) * min(left,right) / max(1e-6,left + right);
 }
 
-@vertex fn vs_main(@builtin(vertex_index) v:u32, @builtin(instance_index) i:u32) -> TrailPoint {
+@vertex fn vs_main(@builtin(vertex_index) v:u32, @builtin(instance_index) lane:u32) -> TrailPoint {
     var out:TrailPoint;
     out.clip = vec4f(2., 2., 2., 1.);
+    var i = lane;
+    if (oe_params.w != 0u) {
+        i = sampleSlots[lane] - 1u;
+        if (i >= oe_params.x) { return out; }
+    }
     let j = neighbors[i].y;
     if (j >= oe_params.x) { return out; }
     let a = dots[i];
@@ -73,5 +78,6 @@ fn tangent(i:u32) -> vec3f {
     let rgb = f.color.rgb * (.79 + .86 * core) * gain * attenuation;
     var result = oe_surface(rgb,f.center,f.center,.9);
     result.color.a = clamp(f.color.a * (.63 * haze + .36 * core),0.,1.);
+    if (oe_params.w != 0u) { result.color = vec4f(0.,0.,0.,result.color.a); }
     return result;
 }

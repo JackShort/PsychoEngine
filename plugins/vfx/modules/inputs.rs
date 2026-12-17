@@ -307,6 +307,29 @@ pub(super) fn declarations(def: &Value) -> Res<Builder> {
     }
 
     let mut schema = builtin();
+    if def["stage"] == "particleSpawn" || def["stage"] == "particleEvent" {
+        if def["attributes"].get("birthRandom").is_some() {
+            return Err("attributes.birthRandom is reserved for a read-only vec4 at spawn".into());
+        }
+        schema.insert("birthRandom".into(), Field {
+            ty: 4, index: field::BIRTH_RANDOM, writable: false, bounds: Vec::new(),
+        });
+    }
+    if def["stage"] == "particleEvent" {
+        use field::*;
+        for (name,index,ty) in [
+            ("eventPosition",EVENT_POSITION,3), ("eventNormal",EVENT_NORMAL,3),
+            ("eventVelocity",EVENT_VELOCITY,3), ("eventTint",EVENT_TINT,4),
+            ("eventKind",EVENT_KIND,1), ("eventIndex",EVENT_INDEX,1),
+            ("eventCount",EVENT_COUNT,1), ("eventParent",EVENT_PARENT,1),
+            ("eventTick",EVENT_TICK,1), ("eventOrdinal",EVENT_ORDINAL,1),
+        ] {
+            if def["attributes"].get(name).is_some(){
+                return Err(format!("attributes.{name}: reserved read-only event input"));
+            }
+            schema.insert(name.into(), Field {ty,index,writable:false,bounds:Vec::new()});
+        }
+    }
     let mut initial = [0.; 4];
     let mut occupied = 0u32;
     let mut required = BTreeSet::<String>::new();

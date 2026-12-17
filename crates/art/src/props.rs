@@ -45,7 +45,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
     let low=landscape::spruce_sheet(&mut Dice::new(1889),false,tips.as_ref());
     let high=landscape::spruce_sheet(&mut Dice::new(1889),true,tips.as_ref());
     base.add(&low,id,7,INSTANCE|PARENT,237);
-    cutouts.protect(&mut base,&high,&[53,54]);
+    cutouts.protect_near(&mut base,&high,&[53,54],crate::refinement::surface_support(&asset.settings)?,|_|None);
     details.entry(7).or_default().add(&high,id,7,INSTANCE,0);
     index.prototypes.push(Prototype{id,name:"spruce".into(),role:"pine".into(),instances:vec![],scatter:true});
  }
@@ -78,10 +78,14 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
             .filter_map(|p|p["slot"].as_u64().filter(|&s|s<32).map(|s|32+s as u8))
             .collect::<std::collections::BTreeSet<_>>();
         let slots=slots.into_iter().collect::<Vec<_>>();
-        cutouts.protect_with(&mut base,high,&slots,|slot|{
+        let policy=crate::refinement::Settings::resolve(&asset.settings)?.unwrap_or_default();
+        cutouts.protect_mixed(&mut base,high,&slots,policy.near_support_kib*1024,|slot|{
             let read=source?;
             let map=crate::refinement::foliage::leaf_surface(&project.assets,asset,slot)?;
-            read(map).ok()
+            let sheet=read(map).ok()?;
+            let branches=crate::refinement::foliage::Branches::verified(
+                policy.canopy_support_kib,&project.assets,asset,|surface|read(surface).ok());
+            Some((sheet,branches))
         });
     }
     let parent=base.clusters.last_mut().ok_or("prototype has no base")?;
@@ -213,7 +217,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  if index.lights.len()>64||index.proxies.len()>2048{return Err("too many lights or GI instances".into())}
  // Rounding slack may improve a masked parent only after every other range fits.
  let ceiling=(MAX_VERTICES-500000).saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
- cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling);
+ cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
  let model_pages=crate::visual::compile(project,meshes,models,&mut index.visuals,&mut base.visuals)?;
  let mut pages=vec![];
  let names=["foundation","arcade","village","copse-north","copse-south","camp","imports","canopy","outcrops"];

@@ -15,6 +15,31 @@ from render.chambers import book
 
 
 class GraphTests(unittest.TestCase):
+    def test_empty_policy_graph_uses_the_same_sheet_inputs_for_all_three_draws(self):
+        self.assertNotIn("productVariant", render.build({"slots":render.SLOTS}))
+        g = render.build({"slots":render.SLOTS}, committed_rows=True, project_inputs=True)
+        rule = g["productVariant"]
+        self.assertEqual((g["abi"],rule["version"],rule["product"]),(1,1,"surfaces"))
+        self.assertEqual(set(rule["absent"]),{"sprite","spriteHits","spriteRaw"})
+        self.assertEqual(g["shaderFiles"]["sheets"],"render/sheets.wgsl")
+        self.assertNotIn("sheets",g["shaders"])
+        base = (HERE/"sheets.wgsl").read_text()
+        self.assertNotIn("receiverIds",base)
+        self.assertNotIn("filterTable",base)
+        self.assertNotIn("data",g["resources"]["surfaces"])
+        for p in g["passes"]:
+            if p["id"] not in rule["absent"]:
+                self.assertNotEqual(p.get("shader"),"receiver")
+                continue
+            variant = rule["absent"][p["id"]]
+            self.assertEqual(variant,dict(shader="sheets",omitBindings=["filterTable","receiverIds"]))
+            self.assertEqual(p["shader"],"receiver")
+            omitted = [b for b in p["bindings"] if b["name"] in variant["omitBindings"]]
+            self.assertEqual([b["resource"] for b in omitted],["surfaces","@materialIds"])
+            self.assertTrue(all(b["access"]=="read" for b in omitted))
+            twin = next(v for v in g["passes"] if v["id"]==p["id"].replace("sprite","glow"))
+            self.assertEqual([b for b in p["bindings"] if b not in omitted], twin["bindings"])
+
     def test_package_contract(self):
         manifest = render.build({"slots": render.SLOTS})
         self.assertEqual(manifest["abi"], 1)
@@ -31,7 +56,48 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(len(render.RENDER_COUNTERS), 16)
         self.assertEqual(len(render.EMITTER_COUNTERS), 4)
         files = set(manifest["shaderFiles"].values())
-        self.assertEqual(files, {"render/" + p.name for p in HERE.glob("*.wgsl")})
+        installed = render.build({"slots": render.SLOTS}, committed_rows=True, project_inputs=True)
+        shipped = set(installed["shaderFiles"].values())
+        self.assertEqual(files | shipped, {"render/" + p.name for p in HERE.glob("*.wgsl")})
+        self.assertEqual(shipped - files, {"render/display.wgsl"})
+        self.assertEqual(files - shipped, {"render/publish.wgsl"})
+        self.assertEqual(installed["budget"]["invocations"], manifest["budget"]["invocations"] + 4096)
+        self.assertEqual(installed["resources"]["fields"]["bytes"], 67584)
+        self.assertEqual(installed["resources"]["looks"]["product"], "presentation")
+        self.assertEqual(installed["resources"]["controls"]["bytes"],
+                         manifest_source["simulation"]["channels"]["display"]["maxBytes"])
+        self.assertEqual(installed["resources"]["endpoints"]["bytes"], 2048*16)
+        self.assertEqual(installed["resources"]["sight"]["bytes"],
+                         manifest_source["simulation"]["channels"]["sight"]["maxBytes"])
+        self.assertEqual(installed["budget"]["bytes"], 1692736)
+        self.assertEqual(installed["budget"]["vertices"], 2236512)
+        stages = {p["id"]:p for p in installed["passes"]}
+        self.assertEqual(len(stages), 25)
+        self.assertEqual(installed["resources"]["surfaces"],
+                         dict(bytes=576,kind="buffer",format="vec4u",product="surfaces"))
+        self.assertNotIn("surfaces", manifest["resources"])
+        self.assertNotIn("@materialIds", json.dumps(manifest))
+        self.assertIn("textureLoad(receiverIds,pixel,0).x",installed["shaders"]["receiver"])
+        for k,p in stages.items():
+            bindings = {b["resource"] for b in p["bindings"]}
+            for resource in ("@materialIds","surfaces"):
+                self.assertEqual(resource in bindings, k in {"sprite","spriteHits","spriteRaw"})
+            if "surfaces" in bindings:
+                self.assertEqual(p["shader"], "receiver")
+                self.assertEqual(p["lighting"], stages["sprite"]["lighting"])
+        for name in ("sprite","glow","trail","radiant"):
+            for suffix,depth in (("Hits","test"),("Raw","none")):
+                meter = stages[name+suffix]
+                self.assertEqual(meter["instanceRows"]["resource"], "sight")
+                self.assertEqual(meter["depth"], depth)
+                self.assertEqual(meter["blend"], "add")
+                self.assertEqual(meter["shader"], stages[name]["shader"])
+                self.assertEqual(meter["vertices"], stages[name]["vertices"])
+                self.assertEqual(meter["instances"], stages[name]["instances"])
+                self.assertEqual(meter["params"][2:], [stages[name]["params"][2], 1])
+        self.assertEqual(installed["passes"][0]["id"], "generate")
+        self.assertEqual(installed["passes"][1]["shader"], "display")
+        self.assertIn("endpoints", [row["resource"] for row in stages["classify"]["bindings"]])
         self.assertEqual([p["id"] for p in manifest["passes"]], [
             "publish", "reset", "classify", "rank", "link", "prefix0", "prefix1", "prefix2",
             "prefix3", "light", "mesh", "veil", "sprite", "glow", "trail", "radiant"])

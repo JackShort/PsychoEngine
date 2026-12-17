@@ -8,7 +8,10 @@ use crate::{
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
+mod branches;
 mod interior;
+mod reuse;
+pub(crate) use branches::Branches;
 
 const SIDE: usize = 112;
 const VIEWS: usize = 22;
@@ -23,6 +26,10 @@ pub(crate) struct Budget {
     // Rounding slack from prior first-pass allocations. None once used.
     reserve: Option<usize>,
     pending: Option<Expansion>,
+    additions: Vec<(usize, Mesh)>,
+    canopies: Vec<(usize, Mesh)>,
+    // At most one prototype can consume the dense-opacity pass.
+    shared: Option<(usize, reuse::Shared)>,
 }
 impl Default for Budget {
     fn default() -> Self {
@@ -31,25 +38,58 @@ impl Default for Budget {
             candidates: 6,
             reserve: Some(0),
             pending: None,
+            additions: Vec::new(),
+            canopies: Vec::new(),
+            shared: None,
         }
     }
 }
 impl Budget {
     /// Attach support to the just-emitted parent, once per shared prototype.
+    #[cfg(test)]
     pub(crate) fn protect(&mut self, base: &mut Geometry, high: &Mesh, mask: &[u8]) {
         self.protect_with(base, high, mask, |_| None);
     }
-    pub(crate) fn protect_with(
+    #[cfg(test)]
+    fn protect_with(
         &mut self,
         base: &mut Geometry,
         high: &Mesh,
         mask: &[u8],
         read: impl FnOnce(u8) -> Option<Vec<u8>>,
     ) {
+        self.protect_near(base, high, mask, 0, read)
+    }
+    pub(crate) fn protect_near(
+        &mut self,
+        base: &mut Geometry,
+        high: &Mesh,
+        mask: &[u8],
+        near: usize,
+        read: impl FnOnce(u8) -> Option<Vec<u8>>,
+    ) {
+        self.protect_mixed(base, high, mask, near, |slot| {
+            Some((read(slot)?, Branches::default()))
+        })
+    }
+    pub(crate) fn protect_mixed(
+        &mut self,
+        base: &mut Geometry,
+        high: &Mesh,
+        mask: &[u8],
+        near: usize,
+        read: impl FnOnce(u8) -> Option<(Vec<u8>, Branches)>,
+    ) {
         if mask.is_empty() || self.candidates == 0 || self.bytes < 128 {
             return;
         }
         self.candidates -= 1;
+        // Fit complete islands into the remaining shared reserve now.
+        // Otherwise a later request can be discarded in full at finish,
+        // even when a smaller group of islands would have fit.
+        let staged: usize = self.additions.iter().map(|(_, m)| cost(m)).sum();
+        let available = (32usize * 1024).saturating_sub(staged);
+        let occupied: usize = self.canopies.iter().map(|(_, m)| cost(m)).sum();
         let spent = extend(
             base,
             high,
@@ -57,7 +97,15 @@ impl Budget {
             self.bytes.min(32 * 1024),
             &mut self.reserve,
             &mut self.pending,
-            read,
+            near.min(available),
+            &mut self.additions,
+            &mut self.canopies,
+            &mut self.shared,
+            |slot| {
+                let (map, mut branches) = read(slot)?;
+                branches.bytes = branches.bytes.min(branches::LIMIT.saturating_sub(occupied));
+                Some((map, branches))
+            },
         );
         // Account for the per-prototype allocation in 1 KiB units.
         let charged = spent.next_multiple_of(1024);
@@ -74,14 +122,55 @@ impl Budget {
         base: &mut Geometry,
         groups: &mut [crate::refinement::Group],
         vertex_limit: usize,
+        spare: usize,
     ) {
+        let max_v = vertex_limit.min(crate::scene::MAX_VERTICES);
+        let max_i = crate::scene::MAX_INDICES;
         if let Some(pending) = self.pending {
-            pending.commit(
-                base,
-                groups,
-                vertex_limit.min(crate::scene::MAX_VERTICES),
-                crate::scene::MAX_INDICES,
-            )
+            pending.commit(base, groups, max_v, max_i);
+        }
+        // Append optional islands only when all previously
+        // allocated streams fit. Charge the unused opaque reserve once.
+        let mut remaining = spare;
+        // Original card ranges always have priority. Each separate shared
+        // limit is further constrained by the same unused hierarchy bytes.
+        let mut shared = self.shared;
+        for (items, limit, upper) in [
+            (self.additions, 32 * 1024, false),
+            (self.canopies, branches::LIMIT, true),
+        ] {
+            let mut left = remaining.min(limit);
+            for (cluster, replacement) in items {
+                let bytes = cost(&replacement);
+                if bytes > left {
+                    continue;
+                }
+                let c = base.clusters[cluster];
+                let start = (c.coarse[0] + c.coarse[1]) as usize;
+                let ids = &base.mesh.indices[start..][..c.support_indices() as usize];
+                let Some(&last) = ids.iter().max() else { continue };
+                // Charge exactly the original allocation. If the optional
+                // denser packet cannot fit, preserve the independent packet.
+                if upper
+                    && shared.as_ref().is_some_and(|(i, _)| *i == cluster)
+                    && let Some((_, compact)) = shared.take()
+                    && compact.commit(base, groups, cluster, last as usize + 1, &replacement, max_v, max_i)
+                {
+                    left -= bytes;
+                    remaining -= bytes;
+                    continue;
+                }
+                let op = Expansion {
+                    cluster,
+                    first_vertex: last as usize + 1,
+                    old_vertices: 0,
+                    replacement,
+                };
+                if op.commit(base, groups, max_v, max_i) {
+                    left -= bytes;
+                    remaining -= bytes;
+                }
+            }
         }
     }
 }
@@ -103,18 +192,24 @@ impl Expansion {
         groups: &mut [crate::refinement::Group],
         max_v: usize,
         max_i: usize,
-    ) {
+    ) -> bool {
         let m = &mut base.mesh;
         let c = &mut base.clusters[self.cluster];
-        let old_indices = c.support_indices() as usize;
+        let end = (c.coarse[0] + c.fallback_indices()) as usize;
+        // An append has an empty old range at the end of the
+        // committed support. Replacements still span the whole suffix.
+        let old_indices = if self.old_vertices == 0 {
+            0
+        } else {
+            c.support_indices() as usize
+        };
         let more = self.replacement;
         let dv = more.verts.len() - self.old_vertices;
         let di = more.indices.len() - old_indices;
         if m.verts.len() + dv > max_v || m.indices.len() + di > max_i {
-            return;
+            return false;
         }
-        let start = (c.coarse[0] + c.coarse[1]) as usize;
-        let end = start + old_indices;
+        let start = end - old_indices;
         let first = self.first_vertex;
         let last = first + self.old_vertices;
         // Each subsequent mesh was appended with its own local vertices.
@@ -148,6 +243,7 @@ impl Expansion {
                 advance(&mut span[0])
             }
         }
+        true
     }
 }
 
@@ -386,7 +482,7 @@ fn score(
 /// refreshing most candidates until they reach the front of the queue.
 fn select(
     patches: &[Patch],
-    mut demand: Vec<u16>,
+    demand: &mut [u16],
     mut bytes: usize,
     mut count: usize,
 ) -> Vec<usize> {
@@ -401,7 +497,7 @@ fn select(
     let mut heap = patches
         .iter()
         .enumerate()
-        .map(|(i, p)| (weight(p, &demand), Reverse(i)))
+        .map(|(i, p)| (weight(p, demand), Reverse(i)))
         .collect::<BinaryHeap<_>>();
     let mut selected = Vec::new();
     let mut work = WORK * 2;
@@ -414,7 +510,7 @@ fn select(
             continue;
         }
         work -= p.cells.len();
-        let now = weight(p, &demand);
+        let now = weight(p, demand);
         if now < prev && heap.peek().is_some_and(|&x| x > (now, Reverse(i))) {
             heap.push((now, Reverse(i)));
             continue;
@@ -437,9 +533,13 @@ fn select(
 
 #[cfg(test)]
 fn add(base: &mut Geometry, high: &Mesh, mask: &[u8], cap: usize) -> usize {
-    extend(base, high, mask, cap, &mut None, &mut None, |_| None)
+    extend(
+        base, high, mask, cap, &mut None, &mut None, 0,
+        &mut Vec::new(), &mut Vec::new(), &mut None, |_| None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extend(
     base: &mut Geometry,
     high: &Mesh,
@@ -447,7 +547,11 @@ fn extend(
     cap: usize,
     reserve: &mut Option<usize>,
     pending: &mut Option<Expansion>,
-    read: impl FnOnce(u8) -> Option<Vec<u8>>,
+    near: usize,
+    additions: &mut Vec<(usize, Mesh)>,
+    canopies: &mut Vec<(usize, Mesh)>,
+    shared: &mut Option<(usize, reuse::Shared)>,
+    read: impl FnOnce(u8) -> Option<(Vec<u8>, Branches)>,
 ) -> usize {
     let size_before = base.clusters.len();
     let Some(cluster) = base.clusters.last_mut() else {
@@ -484,10 +588,11 @@ fn extend(
     if patches.is_empty() {
         return 0;
     }
-    let Some(demand) = score(&base.mesh, start, high, mask, &mut patches) else {
+    let Some(mut demand) = score(&base.mesh, start, high, mask, &mut patches) else {
         return 0;
     };
-    let mut selected = select(&patches, demand, cap, (high.indices.len() - size) / 3);
+    let room = (high.indices.len() - size) / 3;
+    let mut selected = select(&patches, &mut demand, cap, room);
     let fits = |m: &Mesh| {
         base.mesh.verts.len() + m.verts.len() <= crate::scene::MAX_VERTICES
             && base.mesh.indices.len() + m.indices.len() <= crate::scene::MAX_INDICES
@@ -497,6 +602,7 @@ fn extend(
     if bytes == 0 || bytes > cap || !fits(&extra) {
         return 0;
     }
+    let mut further = Vec::new();
     // Spend the separate reserve once, after the existing support is fixed.
     // Missing opacity and exhausted work or packet budgets leave it intact.
     if reserve.is_some()
@@ -504,13 +610,13 @@ fn extend(
         && interior::eligible(&base.mesh, start, high, mask[0], &patches)
     {
         let slot = mask[0] - 32;
-        if let Some(data) = read(slot) {
+        if let Some((data, branches)) = read(slot) {
             // Recover only bytes already charged in whole KiB units. Future
             // prototypes keep their original allocation. At most 1 KiB
             // carries into the high-angle pass.
             let slack = credit(reserve.take().unwrap_or(0), bytes);
             if let Some(layer) = interior::Alpha::read(&data, slot) {
-                if let Some((more, higher)) = interior::supplement(
+                if let Some(interior::Supplement { more, higher, close, canopy, shared: compact }) = interior::supplement(
                     &base.mesh,
                     start,
                     high,
@@ -519,12 +625,24 @@ fn extend(
                     &mut patches,
                     &selected,
                     slack,
+                    near,
+                    branches,
                 ) {
                     selected.extend(more);
                     selected.sort_unstable();
                     let enriched = extract(high, &selected);
                     if cost(&enriched) <= bytes + interior::RESERVE && fits(&enriched) {
                         extra = enriched;
+                        further = close;
+                        if !canopy.is_empty() {
+                            let packet = extract(high, &canopy);
+                            if cost(&packet) <= branches.bytes
+                                && canopy.len() + further.len() + selected.len() + higher.len() <= room
+                            {
+                                canopies.push((size_before - 1, packet));
+                                *shared = compact.map(|v| (size_before - 1, v));
+                            }
+                        }
                         if !higher.is_empty() {
                             selected.extend(higher);
                             selected.sort_unstable();
@@ -541,6 +659,24 @@ fn extend(
                     }
                 }
             }
+        }
+    } else if near > 0 {
+        // Multiple leaf materials and geometry-only cards have no
+        // common opacity estimate. Continue the existing visibility
+        // survey from its residuals, excluding all committed islands.
+        for patch in &mut patches {
+            if patch.triangles.iter().any(|id| selected.binary_search(id).is_ok()) {
+                patch.cells.clear();
+            }
+        }
+        let faces = ((size / 3 + selected.len()) / 6).min(room - selected.len());
+        further = select(&patches, &mut demand, near, faces);
+    }
+    if !further.is_empty() {
+        further.sort_unstable();
+        let addition = extract(high, &further);
+        if cost(&addition) <= near && further.len() + selected.len() <= room {
+            additions.push((size_before - 1, addition));
         }
     }
     cluster.fine[2] |= (extra.indices.len() as u32) << 8;
@@ -701,6 +837,73 @@ mod tests {
     }
 
     #[test]
+    fn optional_cards_are_deferred_and_charged_only_to_spare_bytes() {
+        let mut low = Mesh::default();
+        card(&mut low, 0., 41);
+        let mut high = low.clone();
+        for i in 1..=21 {
+            card(&mut high, i as f32, 41);
+        }
+        let mut control = Vec::new();
+        for (request, spare, max_v, commit) in [
+            (0, 4096, 512, false),
+            (4096, 151, 512, false),
+            (4096, 152, 32, false),
+            (4096, 152, 36, true),
+        ] {
+            let mut page = Geometry::default();
+            let mut budget = Budget { bytes: 1024, ..Budget::default() };
+            page.add(&low, 7, 2, INSTANCE | PARENT, 125);
+            budget.protect_near(&mut page, &high, &[41], request, |_| None);
+            // Six cards fit in the regular allocation. At most one more
+            // fits the one-sixth bound on total waiting triangles.
+            assert_eq!(page.clusters[0].support_indices(), 36);
+            assert_eq!(budget.bytes, 0);
+            assert_eq!(budget.additions.len(), usize::from(request > 0));
+            page.add(&low, 8, 2, INSTANCE, 0);
+            let before = page.encode(0, "foundation", 0).1;
+            if control.is_empty() { control = before.clone() }
+            assert_eq!(before, control);
+            budget.finish(&mut page, &mut [], max_v, spare);
+            let (manifest, bytes) = page.encode(0, "foundation", 0);
+            assert_eq!(bytes == control, !commit);
+            assert_eq!(bytes.len() - control.len(), if commit { 152 } else { 0 });
+            let restored = Geometry::decode(&manifest, &bytes).unwrap();
+            let first = restored.clusters[0];
+            assert_eq!(first.support_indices(), if commit { 42 } else { 36 });
+            assert_eq!(restored.clusters[1].coarse[0], first.fallback_indices());
+            let mut keys = BTreeSet::new();
+            for ids in restored.mesh.indices[..first.fallback_indices() as usize].chunks_exact(3) {
+                assert!(keys.insert(signature(&restored.mesh, ids)));
+            }
+        }
+    }
+
+    #[test]
+    fn late_card_request_can_fill_only_the_remaining_shared_bytes() {
+        let mut low = Mesh::default();
+        card(&mut low, 0., 41);
+        let mut high = low.clone();
+        for i in 1..=60 {
+            card(&mut high, i as f32, 41);
+        }
+        for (prior, expected) in [(0, 2), (214, 1), (215, 0)] {
+            let mut taken = Mesh::default();
+            for i in 0..prior {
+                card(&mut taken, i as f32, 41);
+            }
+            let mut page = Geometry::default();
+            let mut budget = Budget { bytes: 2048, ..Budget::default() };
+            budget.additions.push((0, taken));
+            page.add(&low, 7, 2, INSTANCE | PARENT, 125);
+            budget.protect_near(&mut page, &high, &[41], 32768, |_| None);
+            let staged: usize = budget.additions.iter().map(|(_, m)| cost(m)).sum();
+            assert!(staged <= 32768);
+            assert_eq!(staged, (prior + expected) * 152);
+        }
+    }
+
+    #[test]
     fn rounding_recovery_cannot_spend_future_allocations() {
         let total = 52 * 1024 + interior::RESERVE;
         for prior in [0usize, 120, 32 * 1024 - 88, 32 * 1024] {
@@ -759,6 +962,9 @@ mod tests {
                 candidates: 1,
                 reserve: None,
                 pending: None,
+                additions: Vec::new(),
+                canopies: Vec::new(),
+                shared: None,
             };
             budget.protect(&mut base, &high, &[41]);
             assert_eq!(base.clusters[0].support_indices(), 0);

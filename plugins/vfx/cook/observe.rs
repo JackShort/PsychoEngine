@@ -1,4 +1,21 @@
 use super::*;
+#[derive(Default)]
+struct Events { groups:u32, samples:Vec<Value> }
+impl Events {
+    fn record(&mut self,row:&sim::EventView){
+        self.groups+=1;
+        if self.samples.len()<16{
+            self.samples.push(json!({"kind":row.kind,"name":row.name,"emittedTick":row.emitted,"ordinal":row.ordinal,
+                "handle":row.handle,"emitter":row.source,"target":row.target,
+                "parent":row.parent,"count":row.count,"position":row.position,
+                "normal":row.normal,"velocity":row.velocity,"tint":row.tint,"attributes":row.attributes}));
+        }
+    }
+    fn report(self)->Value{
+        json!({"version":1,"admittedGroups":self.groups,
+            "truncated":self.groups as usize>self.samples.len(),"samples":self.samples})
+    }
+}
 pub fn measure(s:&System,a:&Value)->Check<Value>{
     let seconds=num(a,"seconds",4.,1./60.,60.)?;
     let ticks=(seconds*60.).round() as u32;
@@ -17,25 +34,23 @@ pub fn measure(s:&System,a:&Value)->Check<Value>{
         }
     }
     let mut timeline=vec![];
-    let mut events=vec![];
-    let mut event_groups=0u32;
+    let mut events=Events::default();
+    let mut responses=Events::default();
+    let response_keys=s.plan.emitters[..s.names.len()].iter().enumerate()
+        .filter(|(i,e)|s.plan.members[*i]==effect && sim::requires_event(e))
+        .map(|(_,e)|e.key).collect::<BTreeSet<_>>();
     let mut first=vec![None;s.names.len()];
     let mut delivered=vec![None;s.names.len()];
     let stride=uint(a,"every",15,1,3600)?.max(ticks.div_ceil(360));
     let mut env=sim::Empty;
     for tick in 1..=ticks{
         state.step(&s.plan,tick,&mut env);
-        if s.plan.magic==EVENT_MAGIC{
+        if s.plan.has_events() || !response_keys.is_empty(){
             for i in 0..state.queued() as usize{
                 let Some(row)=state.event(&s.plan,i) else{continue};
-                if row.kind!=MODULE_EVENT || row.emitted!=tick{continue}
-                event_groups+=1;
-                if events.len()<16{
-                    events.push(json!({"kind":row.kind,"name":row.name,"emittedTick":row.emitted,"ordinal":row.ordinal,
-                        "handle":row.handle,"emitter":row.source,"target":row.target,
-                        "parent":row.parent,"count":row.count,"position":row.position,
-                        "normal":row.normal,"velocity":row.velocity,"tint":row.tint,"attributes":row.attributes}));
-                }
+                if row.emitted!=tick{continue}
+                if row.kind==MODULE_EVENT {events.record(&row)}
+                if response_keys.contains(&row.target){responses.record(&row)}
             }
         }
         for i in 0..s.names.len(){
@@ -72,14 +87,16 @@ pub fn measure(s:&System,a:&Value)->Check<Value>{
         if q.queue_dropped>0{cause("event.truncated","events",json!(q.queue_dropped))}
         if q.requested==0{cause("spawn.inactive","spawn",json!({"rate":e.rate,"param":e.rate_param,"requests":0}))}
         if q.live>0&&q.opacity==0.{
-            let field=if e.tint[3]==0.{"init.tint".into()}else{
-                let w=&s.info[i]["lastWriter"]["tint"];
-                if w=="init"{"init.tint".into()}else{format!("update.{}",w.as_str().unwrap_or(""))}
-            };
-            cause("opacity.zero",&field,json!({"live":q.live,"opacity":q.opacity}))
+            let inputs=&s.info[i]["appearanceSources"]["alpha"];
+            let field=inputs["inspect"].as_str().unwrap().replace('/',".");
+            cause("opacity.zero",&field,json!({"live":q.live,"opacity":q.opacity,"inputs":inputs}))
         }
         let widths=distances.iter().map(|d|{let px=q.max_width*factor/d;
-            if q.live>0&&px<1.{cause("projection.subpixel","init.width",json!({"distanceM":d,"maxProjectedPx":px,"modeled":true}))}
+            if q.live>0&&px<1.{
+                let inputs=&s.info[i]["appearanceSources"]["width"];
+                let field=inputs["inspect"].as_str().unwrap().replace('/',".");
+                cause("projection.subpixel",&field,json!({"distanceM":d,"maxProjectedPx":px,"modeled":true,"inputs":inputs}))
+            }
             json!({"distanceM":d,"maxProjectedPx":px})
         }).collect::<Vec<_>>();
         emitters.insert(label,json!({"key":e.key,"live":q.live,"peak":q.peak,"requested":q.requested,
@@ -100,9 +117,12 @@ pub fn measure(s:&System,a:&Value)->Check<Value>{
         "emitters":emitters,"causes":causes,"timeline":timeline,"order":s.names,
         "timelineColumns":["live","requested","admitted","dropped","contacts","childBirths"],
         "omissions":["no live scene or view","no external terrain, water, wind, physics scene or pose provider. Embedded fields are sampled locally","GPU timing and pixel coverage unavailable"]});
-    if s.plan.magic==EVENT_MAGIC{
-        result["moduleEvents"]=json!({"version":1,"admittedGroups":event_groups,
-            "truncated":event_groups as usize>events.len(),"samples":events});
+    if s.plan.has_events(){
+        result["moduleEvents"]=events.report();
+    }
+    if !response_keys.is_empty(){
+        result["events"]=responses.report();
+        result["events"]["scope"]=json!("Groups targeting a particleEvent program");
     }
     Ok(result)
 }
@@ -131,6 +151,8 @@ pub fn sample(s:&System,a:&Value)->Check<Value>{
                     Space=>"space: expected world".into(),
                     Dynamic=>"init: requires unbound appearance and zero velocity inheritance".into(),
                     Event=>"events: incoming or outgoing edges require a simulation".into(),
+                    Module(k) if s.plan.emitters[ei].modules[k].op>=op::INSTANCE_GRAVITY=>
+                        format!("update[{k}].frame: instance requires a pose each tick. Use report for an unrotated reference or particle for live poses"),
                     Module(k)=>format!("update[{k}]: expected constant gravity or unbound appearance"),
                     _=>"position: invalid emitter or out of range".into(),
                 };

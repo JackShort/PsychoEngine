@@ -123,19 +123,52 @@ impl Table{
         Ok(())
     }
 }
-pub fn expand(doc:&Value)->Check<(Value,Vec<Value>)>{
+// Keep the author document unchanged. The selector side table belongs only
+// to the compiler. Empty step IDs denote a shape rather than an update.
+pub type Variants=BTreeMap<(String,String),(String,Vec<Value>)>;
+impl Table{
+    fn select(&mut self,doc:&Value,variants:&mut Variants,emitter:&str,step:&str,node:&mut Value)->Check<()>{
+        let shape=step.is_empty();
+        let path=if shape{format!("emitters.{emitter}.shape")}else{format!("emitters.{emitter}.update.{step}")};
+        if !node["asset"].is_object(){return self.apply(node,path,shape)}
+        let spec=&node["asset"];
+        fields(spec,"param")?;
+        let param=name(string(spec,"param")?)?.to_string();
+        let d=&doc["params"][&param];
+        let ty=match d["type"].as_str(){
+            Some("asset")=>string(d,"kind")?,
+            Some("curve"|"gradient")=>string(d,"type")?,
+            _=>return Err(format!("{path}.asset.param: expected a declared curve, gradient or asset, got {param}"))
+        };
+        let mut items=Vec::new();
+        for (n,label) in arr(d,"values",1,32)?.iter().enumerate(){
+            let id=name(label.as_str().ok_or("expected a resource ID")?)?;
+            let field=format!("params.{param}.values[{n}]");
+            let data=self.data.get(id).ok_or_else(||format!("{field}: missing {ty} resource {id} for {path}"))?;
+            if kind(data)?!=ty{return Err(format!("{field}: expected {ty} for {path}, got {} resource {id}",kind(data)?))}
+            let mut item=node.clone();
+            item["asset"]=json!(id);
+            self.apply(&mut item,format!("{path}.asset.{param}.{id}"),shape)?;
+            items.push(item)
+        }
+        *node=items[0].clone();
+        variants.insert((emitter.to_string(),step.to_string()),(param,items));
+        Ok(())
+    }
+}
+fn expand(doc:&Value)->Check<(Value,Vec<Value>,Variants)>{
     let mut t=Table::load(doc)?;
+    let mut variants=Variants::new();
     let mut source=doc.clone();
     if let Some(map)=source.as_object_mut(){map.remove("resources");map.remove("dependencies");}
     for e in source.get_mut("emitters").and_then(Value::as_array_mut).into_iter().flatten(){
         let label=string(e,"id")?.to_owned();
         if let Some(x)=e.get_mut("shape"){
-            t.apply(x,format!("emitters.{label}.shape"),true)?
+            t.select(doc,&mut variants,&label,"",x)?
         }
         for m in e.get_mut("update").and_then(Value::as_array_mut).into_iter().flatten(){
-            let id=string(m,"id")?;
-            let path=format!("emitters.{label}.update.{id}");
-            t.apply(m,path,false)?;
+            let id=string(m,"id")?.to_owned();
+            t.select(doc,&mut variants,&label,&id,m)?;
         }
     }
     let mut locks=vec![];
@@ -143,14 +176,18 @@ pub fn expand(doc:&Value)->Check<(Value,Vec<Value>)>{
         let paths=t.paths.get(&id).ok_or_else(||format!("resources.{id}: not referenced"))?;
         locks.push(json!({"id":id,"type":r["type"],"digest":digest(&r),"fallback":t.optional.contains(&id),"paths":paths}));
     }
-    Ok((source,locks))
+    Ok((source,locks,variants))
+}
+pub fn needed(doc:&Value)->bool{
+    doc.get("resources").is_some()||doc.get("dependencies").is_some()||
+        doc["params"].as_object().is_some_and(|m|m.values().any(|d|matches!(d["type"].as_str(),Some("asset"|"curve"|"gradient"))))
 }
 pub fn validated(doc:&Value)->Check<(Value,System)>{
-    if doc.get("resources").is_none()&&doc.get("dependencies").is_none(){
+    if !needed(doc){
         return Ok((doc.clone(),lower::single(doc)?))
     }
-    let (flat,locks)=expand(doc)?;
-    let mut sys=lower::single(&flat)?;
+    let (flat,locks,variants)=expand(doc)?;
+    let mut sys=lower::with_variants(&flat,variants)?;
     if let Some(table)=doc["resources"].as_object(){
         let mut backup=table.clone();
         for dep in arr(doc,"dependencies",0,32)?{
@@ -159,8 +196,8 @@ pub fn validated(doc:&Value)->Check<(Value,System)>{
         if backup.len()<table.len(){
             let mut fallback=doc.clone();
             fallback["resources"]=Value::Object(backup);
-            let (substitute,_)=expand(&fallback)?;
-            lower::single(&substitute).map_err(|e|format!("fallback.{e}"))?;
+            let (substitute,_,choices)=expand(&fallback)?;
+            lower::with_variants(&substitute,choices).map_err(|e|format!("fallback.{e}"))?;
         }
     }
     for lock in &locks{

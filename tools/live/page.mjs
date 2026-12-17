@@ -62,6 +62,11 @@ export function instrument() {
           if(match){match.survey=entry;match.gpuFrame=entry.gpuFrame}
         }
         const row=data.observed
+        // Bind diagnostic results to the exact submitted frame. An inspect()
+        // on the next animation callback could already see a newer camera.
+        const arm=data.cameraArm
+        if(arm&&arm.tick===row.tick&&arm.frame===row.gpuFrame&&arm.frame===data.frame&&arm.tick===data.tick)
+          row.cameraArm=arm
         if(row.instrumentation){
           const {markers,ticks,...rest}=row.instrumentation
           for(const m of markers)bounded(marks,{...m,frame:row.frame,run:row.run},8192)

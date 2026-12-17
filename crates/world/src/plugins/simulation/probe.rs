@@ -2,6 +2,35 @@
 //! as a live run. They never substitute a host implementation of a guest.
 use super::*;
 use crate::{Arcade, Project, Stage};
+/// Full-run maxima are independent of the bounded detail trace. Keep
+/// the first occurrence on ties and one cost record per stage.
+struct Peak<T> {
+    samples: u32,
+    total: u64,
+    largest: Option<(u32, u64, T)>,
+}
+impl<T: Copy + serde::Serialize> Peak<T> {
+    fn new() -> Self {
+        Self { samples: 0, total: 0, largest: None }
+    }
+    fn record(&mut self, tick: u32, fuel: u64, cost: T) {
+        self.samples += 1;
+        self.total += fuel;
+        if self.largest.as_ref().is_none_or(|(_, max, _)| fuel > *max) {
+            self.largest = Some((tick, fuel, cost));
+        }
+    }
+    fn summary(&self) -> Value {
+        match self.largest {
+            Some((tick, fuel, cost)) => json!({
+                "tick":tick, "fuel":fuel, "cost":cost,
+                "samples":self.samples, "totalFuel":self.total
+            }),
+            None => Value::Null,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Case {
@@ -117,6 +146,8 @@ impl Plugin {
         let mut game = Arcade::start(&project, &stage, project.game.play.as_ref().unwrap())?;
         let mut methods = vec![];
         let mut traces = vec![];
+        let mut peaks = [Peak::<Cost>::new(), Peak::new(), Peak::new()];
+        let mut queries = Peak::new();
         let mut fuel = 0u64;
         let mut bytes = 0usize;
         for tick in 1..=case.ticks {
@@ -149,7 +180,11 @@ impl Plugin {
                 &crate::Locks::default(),
                 &providers,
             )?;
-            fuel += providers.usage().fuel;
+            let usage = providers.usage();
+            fuel += usage.fuel;
+            if usage.queries > 0 {
+                queries.record(tick, usage.fuel, usage);
+            }
             for (name, pose) in game.physics.poses() {
                 if let Some(actor) = game.poses.get_mut(name) {
                     actor.translation = pose.translation;
@@ -158,12 +193,12 @@ impl Plugin {
             }
             let animation = game.systems(&stage, tick, case.seed, Phase::Animation)?;
             let post = game.systems(&stage, tick, case.seed, Phase::PostPhysics)?;
-            fuel += pre
-                .iter()
-                .chain(&animation)
-                .chain(&post)
-                .map(|(_, cost)| cost.fuel)
-                .sum::<u64>();
+            for (peak, stage) in peaks.iter_mut().zip([&pre, &animation, &post]) {
+                for (_, cost) in stage {
+                    fuel += cost.fuel;
+                    peak.record(tick, cost.fuel, *cost);
+                }
+            }
             if fuel > 128_000_000 {
                 return Err("case consumed over 128 million Wasm fuel".into());
             }
@@ -197,6 +232,10 @@ impl Plugin {
         out["entities"] = entities;
         out["fuel"] = json!(fuel);
         out["hooks"] = json!(traces);
+        out["hookPeaks"] = json!({
+            "prePhysics":peaks[0].summary(), "animation":peaks[1].summary(),
+            "postPhysics":peaks[2].summary(), "providers":queries.summary(),
+        });
         out["digest"] = json!(crate::fingerprint(&(
             case.ticks,
             case.seed,

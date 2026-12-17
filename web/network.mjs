@@ -11,7 +11,7 @@ export class ReliableTransport{
     this.#key=key
   }
   async media(name){
-    if(!/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/.test(name))
+    if(!/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/.test(name))
       throw Error('Unknown renderer asset')
     const reply=await fetch(new URL('media/'+name,import.meta.url),{
       credentials:'omit',mode:'same-origin',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(20000),

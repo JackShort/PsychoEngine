@@ -120,13 +120,13 @@ impl Host {
 fn launch(db: &Db, h: &Host, a: &Value, mut command: Command) -> Result<Value> {
     let root = jobs::locate(db, &h.build)?;
     let dir = h.socket.parent().context("Missing local runtime folder")?;
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
     }
-    builder.create(dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir(dir)?;
     let config = json!({"root":root,"build":h.build,"instance":h.instance,"controls":h.controls,
         "socket":h.socket,"token":h.channel,"width":a.int("width",1280)?.clamp(320,2560),
         "height":a.int("height",720)?.clamp(240,1600),"visible":a.flag("visible"),"profile":a.opt("profile"),
@@ -271,6 +271,19 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             "limit must be 1..128"
         )
     }
+    if let Some(selection)=a.get("measureDraw"){
+        ensure!(matches!(op,"query"|"capture"),"measureDraw requires runtime.query or runtime.capture");
+        ensure!(selection.as_object().is_some_and(|o|o.len()==2)
+            && ["plugin","pass"].iter().all(|k|selection[*k].as_str().is_some_and(world::valid_id)),
+            "measureDraw expects exactly {{plugin,pass}} with the two installed identifiers");
+        // Reject unsupported or unknown shaders before touching the game.
+        // A live input replacement preserves the graph from this build.
+        let project=store::read(&db.sql,&h.revision)?;
+        let graph=project.game.host().and_then(|game|game.plugins.get(selection["plugin"].as_str().unwrap()))
+            .and_then(|p|p.manifest.gpu.as_ref()).context("unknown plugin for measureDraw")?;
+        let pass=graph.passes.iter().find(|p|p.id==selection["pass"]).context("unknown draw pass for measureDraw")?;
+        graph.coverage_wgsl(pass).map_err(anyhow::Error::msg)?;
+    }
     if let Some(rows)=a.get("extensionQueries"){
         ensure!(rows.as_array().is_some_and(|r|(1..=32).contains(&r.len()))&&serde_json::to_vec(rows)?.len()<=65536,
             "extensionQueries expects a bounded array of {{plugin,method,args}}");
@@ -344,6 +357,17 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
         ensure!(watching, "call runtime.subscribe before polling");
     }
     let mut result = h.request(op, a)?;
+    if let Some(selection)=a.get("measureDraw"){
+        let stamp=&result["stamp"];
+        let coverage=&result["coverage"];
+        if coverage.is_null(){
+            result["coverage"]=json!({"unavailable":"This development host does not support draw measurements"});
+        }else{
+            ensure!(coverage["plugin"]==selection["plugin"]&&coverage["pass"]==selection["pass"]
+                &&coverage["frame"]==stamp["gpuFrame"]&&coverage["tick"]==stamp["tick"],
+                "measurement does not match the presented draw");
+        }
+    }
     if op == "trace" {
         let bytes=STANDARD.decode(result.text("gzip")?)?;
         ensure!(bytes.starts_with(&[0x1f,0x8b]),"missing trace header");
@@ -372,7 +396,22 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             "inputBuild":input_build,"inputRevision":input_revision,
             "tick":stamp["tick"],"frame":stamp["frame"],"width":result["width"],"height":result["height"],
             "alpha":stamp["alpha"],"gpuFrame":stamp["gpuFrame"]});
-        result["artifact"] = evidence::retain(db, &h.revision, "image/png", &bytes, meta)?;
+        let artifact=evidence::retain(db,&h.revision,"image/png",&bytes,meta.clone())?;
+        if let Some(c)=result.get_mut("coverage").and_then(Value::as_object_mut)
+            && let Some(raw)=c.remove("png"){
+            ensure!(a.get("measureDraw").is_some(),"unexpected measurement capture");
+            let mask=STANDARD.decode(raw.as_str().context("invalid coverage bytes")?)?;
+            ensure!(mask.starts_with(b"\x89PNG\r\n\x1a\n")&&mask.len()>=24&&mask.len()<=2*1024*1024,
+                "invalid coverage mask");
+            let dim=|i:usize|u32::from_be_bytes(mask[i..i+4].try_into().unwrap());
+            ensure!(c["size"]==json!([dim(16),dim(20)]),"coverage mask has incorrect dimensions");
+            c.insert("sha256".into(),json!(pack::sha(&mask)));
+            let saved=evidence::retain(db,&h.revision,"image/png",&mask,json!({
+                "operation":"runtime.capture.coverage","presentation":meta,"sample":c,
+                "color":pack::sha(&bytes),"output":artifact["id"]}))?;
+            c.insert("image".into(),saved["id"].clone());
+        }
+        result["artifact"]=artifact;
     }
     Ok(result)
 }

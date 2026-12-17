@@ -75,6 +75,8 @@ The optional `to` defaults to `point`. Scene queries share the 64-item SDK tick 
 
 Renderer reports expose `atmosphere.optics` with sample data, spectral transmittance, primary direction, incident light, volume densities, lookup resolution, last upload size, CPU integration time, invalidation reason and history reset flags. The frame graph includes `atmosphere.history` and the most recent completed GPU timings for the shared forward, composition and temporal passes. These are full-pass costs. Timings can be unavailable on unsupported devices, before a 32-frame batch completes or after the host drains it. The local scattering grid reports its own timing when active.
 
+The same masked field is available to [WebGPU receivers](extension-gpu.md#read-local-weather) through `oe_atmosphere(p)`. It can return a lit point even with no direct light at the eye.
+
 ## A portable field provider
 
 The core integrates and lights air, including in a blank project. A package can supply spatial inputs without implementing a renderer. [Simulation ABI 2](simulation-extensions.md) owns the tick, grants and snapshot. The [provider slot](providers.md) `simulation.providers["atmosphere.field"]` associates one named CPU publication channel with this consumer. The earlier `simulation.atmosphere` spelling is also accepted. Choose one spelling per manifest. The channel is local to the declaring plugin. No special plugin ID is reserved.
@@ -165,3 +167,21 @@ The no-provider sequence, two-cell substitute and recovered sequence matched hea
 | Largest motion residual over open water | 0.00016 | 0.00046 |
 
 The water check renders a three-metre swell with a fixed phase at eye heights of 4 and 13 metres. It turns the camera by 0.375 pixels and compares the resulting far-field rows to a resampled first image. The table rounds the worst linear luminance RMS up. Before directional wave filtering the residual ranged from 0.0187 to 0.0276. With filtering the peak change in mean water contribution beside the opaque depth limit was under 0.0058. The near-field strip retained at least 0.0137 RMS contrast. These measurements concern the built-in finite view and its surface filter. They do not establish high-altitude ocean visibility or the performance of a separate extension.
+
+## Photographed backgrounds
+
+When a project owns a 2:1 panorama at least 4096 pixels wide and 2048 high, `fab.import` can retain a finer background. Keep the original entry, exposure and explicit ZIP member when renewing an existing binding. Use the digest of the download already accepted for this project.
+
+```js
+const {digest, file, id} = ctx.input
+return await call("fab.import", {
+  base: ctx.revision, id, digest, kind: "sky",
+  settings: {file, backgroundWidth: 4096}, requestKey: ctx.task + "/background"
+})
+```
+
+Select the imported asset as the scene sky. Use `sky.inspect` to compare `packageSha256`, direction samples and `backgroundDetail` on the new revision. A 4096 image requires 32 MiB of additional GPU memory. The compressed packet also consumes transfer bytes. Omit `backgroundWidth` or use 2048 to keep the base image alone.
+
+The 2048 image, lighting coefficients, reflections, extension sky binding and filtered mips stay unchanged. Compact starts with the 1024 level and never requests the extra image. During Standard play the renderer continues to draw the base while the page verifies and decodes the optional image and uploads at most 64 rows per stream step. It switches the sky draw after all 2048 rows are resident. A missing or damaged packet leaves the base in place. Replacing the base or level cancels the previous upload.
+
+Inspect `sky.background` in the renderer report for the displayed width, detail flag, upload rows, staged packet and allocated texture bytes. Full-detail film frames and Standard diagnostic views require the declared background before drawing. No separate background is required on a constant or procedural sky.

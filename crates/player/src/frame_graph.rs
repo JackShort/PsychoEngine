@@ -236,7 +236,7 @@ impl Renderer {
                 Pass::Depth => {
                     prepass = true;
                     let mut depth_writes = vec!["opaque", "motion", "depth"];
-                    if let Some(tags) = &t.signals.ids {
+                    for tags in t.signals.coverage() {
                         depth_writes.push(tags.name);
                     }
                     out.stage(
@@ -269,7 +269,7 @@ impl Renderer {
                             outputs.push(normals.name);
                         }
                         if !prepass {
-                            if let Some(tags) = &t.signals.ids {
+                            for tags in t.signals.coverage() {
                                 outputs.push(tags.name);
                             }
                         }

@@ -10,12 +10,22 @@ impl Package {
         mut passes: Vec<Program>,
         input: Option<&Input>,
         local: Option<Buffer>,
+        variant: Option<abi::variant::Selection>,
     ) -> Result<Self, String> {
         let g = plugin
             .manifest
             .gpu
             .as_ref()
             .ok_or("missing plugin GPU graph")?;
+        // A caller that opted into fixed products must reconnect before an
+        // input changes its selected shader or target attachments. Fail before
+        // publishing the GPU package or committing the simulation epoch.
+        if let Some(selection) = &variant {
+            let fixed = selection.mode != abi::variant::Mode::Conservative;
+            if g.select_product(fixed, input.map(|v| &v.buffers))? != variant {
+                return Err("Product selection changed on a fixed renderer. Reconnect without fixedProducts for live input replacement.".into());
+            }
+        }
         let mut bytes = 0;
         let mut channels = vec![];
         for (key, desc) in &g.resources {
@@ -66,6 +76,7 @@ impl Package {
         }
         Ok(Package {
             id: id.to_owned(),
+            variant,
             input: input.map(|v| v.digest.clone()),
             local,
             pending_reset: false,
@@ -76,6 +87,7 @@ impl Package {
             resources,
             descriptors,
             owned: Map::new(),
+            windows: Vec::new(),
             channels,
             bytes,
         })
@@ -110,7 +122,7 @@ impl Package {
             B::UNIFORM | B::COPY_DST,
             abi::FRAME_BYTES as usize,
         );
-        let mut item = Self::for_input(&self.id, plugin, passes, input, Some(uniform))?;
+        let mut item = Self::for_input(&self.id, plugin, passes, input, Some(uniform), self.variant.clone())?;
         item.allocate(d, q, project)?;
         item.pending_reset = true;
         Ok(item)

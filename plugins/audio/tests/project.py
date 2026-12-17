@@ -10,7 +10,7 @@ def pack(p):
     assert tested["ok"], tested
     about=p.cook("describe",{},[])["report"]
     assert about["dsp"]==read(p.package/"dsp.json")
-    assert len(about["operators"])==21
+    assert len(about["operators"])==22 and "repairClicks" in about["operators"]
     return dict(engineSha256=fingerprint(c.binary),package=p.sha,
                 examples=tested["examples"],operators=about["operators"])
 

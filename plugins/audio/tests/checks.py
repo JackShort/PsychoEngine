@@ -40,7 +40,13 @@ def edit(p,client):
     for name in ("waveform","spectrogram"):
         assert parity.png(artifact(p.call,route["files"][name])) == [960,527]
     covered = {"pitch","stretch",*(op["op"] for op in steps)}
-    for example in ("chord","loop"):
+    clean,damaged=parity.recording()
+    pin=p.add("crackle",damaged)
+    result=p.cook("edit",read(p.package/"examples/clicks.json"),[dict(pin,id="take")])
+    assert result["report"]["before"]["clicks"]["total"]==2
+    assert result["report"]["after"]["clicks"]["total"]==0
+    proof["repair"]=parity.compare_repair(clean,damaged,artifact(p.call,result["files"]["result"]))
+    for example in ("chord","loop","clicks"):
         covered.update(op["op"] for op in read(p.package/f"examples/{example}.json")["steps"])
     assert covered == set(proof["operators"])
     proof["chain"] = dict(processors=len(steps),wav=digest(raw),cost=route["cost"],

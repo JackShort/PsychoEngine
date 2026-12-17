@@ -358,7 +358,7 @@ pub fn query(p:&Project,revision:&str,a:&Value)->Result<Value>{
         rows.push(row)
     }
     rows.sort_by(|l,r|l["id"].as_str().cmp(&r["id"].as_str()));
-    let mut filter=a.clone();if let Some(o)=filter.as_object_mut(){for k in ["cursor","limit","requestKey"]{o.remove(k);}}
+    let filter=crate::error::page_query(a,&["limit","requestKey"]);
     let bind=format!("{}-{}",revision,&world::fingerprint(&filter)[..12]);
     let mut response=page(rows,&bind,a)?;response["revision"]=json!(revision);Ok(response)
 }

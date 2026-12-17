@@ -26,6 +26,8 @@ use serde_json::{json,Value};
 #[derive(Deserialize)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Camera{
+    // Only the gameplay worker runs the arm. Direct draws retain full camera control.
+    #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
     grade:Option<world::grading::Grade>,optics:Option<world::grading::Optics>,
     measure_draw:Option<extensions::Coverage>,
     cluster_error:Option<f32>,cluster_depth:bool,
@@ -38,7 +40,7 @@ struct Camera{
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
-      grade:None,optics:None,cluster_error:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_previous:false}}
 }
@@ -133,6 +135,9 @@ fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials
     group(d,pass,&inputs)
 }
 impl SteadyBindings{
+ fn sky_group(d:&Device,p:&Programs,r:&Persistent)->BindGroup{
+    group(d,&p.sky,&[buf(0,&r.uniform),tex(22,r.dome.background()),sample(23,&p.tile)])
+ }
  fn new(d:&Device,p:&Programs,r:&Persistent)->Self{
     Self::for_visuals(d,p,r,&r.materials,r.world.visuals.as_ref())
  }
@@ -168,7 +173,7 @@ impl SteadyBindings{
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,r,maps,models),medium:r.medium.bind(d,&p.medium,u,t,&r.local,&p.shadow_filter),simulate,visuals,gi,coverage,sky:group(d,&p.sky,&[buf(0,u),tex(22,&r.dome.view),sample(23,&p.tile)]),
+    Self{local:r.local.bind(d,p,r,maps,models),medium:r.medium.bind(d,&p.medium,u,t,&r.local,&p.shadow_filter),simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
          animated:std::array::from_fn(|i|group(d,&p.animated[i],&[buf(0,u),buf(7,&r.world.poses)])),
          scenery:std::array::from_fn(|i|forward(i,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,&p.figures,Some((7,&r.world.poses))))}
@@ -265,10 +270,15 @@ fn acquire(output:&w::Surface<'static>,device:&Device,config:&w::SurfaceConfigur
          _=>return Err(err("device_lost: surface could not be presented")),
       }))
 }
+impl Renderer{
+    pub(crate) fn arm_source(&self)->(&Manifest,[u32;4],u32){
+        (&self.steady.world.manifest,self.targets.dimensions(),self.steady.world.model_generation)
+    }
+}
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32)->JsResult<Renderer>{
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>)->JsResult<Renderer>{
       let manifest:Manifest=serde_json::from_str(&manifest_text).map_err(err)?;
       let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
       let dim=dims(w,h,scale);
@@ -278,7 +288,10 @@ impl Renderer{
       let switching=game.run.active_level().is_some();
       let forward=ForwardFeatures::new(&game.project,switching);
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
-      let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,opaque::Demand::new(&game.project),forward,detail);
+      // Unknown clients, changing worlds and input timelines keep all bindings.
+      let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
+      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?;
+      let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=if compact{1024}else{2048};
@@ -311,7 +324,17 @@ impl Renderer{
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
    }
-   pub fn sky(&mut self,data:&[u8])->JsResult<()>{self.steady.dome.install(&self.queue,data).map_err(err)}
+   pub fn sky(&mut self,data:&[u8])->JsResult<()>{
+       self.steady.dome.install(&self.queue,data).map_err(err)?;
+       self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);
+       Ok(())
+   }
+   #[wasm_bindgen(js_name=backgroundSlice)]
+   pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{
+       let (next,publish)=self.steady.dome.background_slice(&self.device,&self.queue,data,offset).map_err(err)?;
+       if publish {self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);}
+       Ok(next)
+   }
    #[wasm_bindgen(js_name=materialDemand)]
    pub fn material_demand(&self)->Vec<f32>{
        self.steady.world.visuals.as_ref().map(|v|v.material_demand().to_vec()).unwrap_or_default()
@@ -319,7 +342,20 @@ impl Renderer{
    #[wasm_bindgen(js_name=residentMaterials)]
    pub fn resident_materials(&self)->Vec<u32>{self.steady.materials.parameters.iter().map(|p|p[0] as u32).collect()}
    pub fn materials(&mut self,data:&[u8])->JsResult<()>{
-      if self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)? {
+      let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
+      self.material_ready(rebind);
+      Ok(())
+   }
+   /// A JS-owned prepared packet, not a Rust slice. No full-pyramid copy.
+   /// Return the byte offset for the next turn, or zero when published.
+   #[wasm_bindgen(js_name=materialSlice)]
+   pub fn material_slice(&mut self,slot:u32,edge:u32,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{
+      let (next,rebind)=self.steady.materials.material_slice(&self.device,&self.queue,slot,edge,data,offset).map_err(err)?;
+      if next==0{self.material_ready(rebind)}
+      Ok(next)
+   }
+   fn material_ready(&mut self,rebind:bool){
+      if rebind {
          if !self.program.detail {
             // A new level or live model replacement introduced detail.
             let p=&mut self.program;
@@ -327,7 +363,7 @@ impl Renderer{
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       }
-      self.extensions.material_change();self.steady.local.plan.clear();Ok(())
+      self.extensions.material_change();self.steady.local.plan.clear();
    }
    pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();Ok(())}
    pub fn resize(&mut self,w:u32,h:u32,scale:f32){
@@ -367,7 +403,7 @@ impl Renderer{
                 info["timing"]=json!({"frame":frame,"gpu":ms,"unit":"ms","source":"timestamp-query"});
               }info
           }),"device":self.device_info,"profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,
-          "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
+          "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
           "internal":self.targets.dimensions(),"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
           "pluginLights":r.lamps.published_report(r.transport.coverage.omitted(),r.transport.coverage.partial()),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
@@ -433,6 +469,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(v)=camera.rain{weather_state.rain=v}
       if let Some(v)=camera.wind{weather_state.wind=v}
       let provider=game.run.atmosphere_provider();
+      let scripted=[weather_state.wind,weather_state.clouds,weather_state.rain,weather_state.snow];
       let sky=self.steady.dome.illuminate(&self.queue,env,&mut weather_state,provider,eye,camera.seconds,offline);
       let exposure=if offline||camera.grade.is_some()||env.grade.is_some(){
           weather_state.exposure
@@ -477,9 +514,18 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           ..Default::default()
       };
       sky.bind(&mut f);
-      f.atmosphere(env,&weather_state,provider.and_then(|p|p.field));
+      let field=provider.and_then(|p|p.field);
+      f.atmosphere(env,&weather_state,field);
+      self.extensions.atmosphere(&self.queue,field,scripted,sky.incident.to_array());
       self.steady.materials.terrain(&mut f,t).map_err(err)?;
       self.program.graph.targets(&game.project.scene,&mut f);
+      // Tick-only extension graphs need the exact camera and atmospheric
+      // uniforms, but no meshes, rasterization, shadow maps, GI or resolve.
+      if offline && self.extensions.compute_history() {
+          self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,true,&f,&self.program,&self.targets,&self.steady,None).map_err(err)?;
+          self.extensions.dispatch_history(&self.device,&self.queue,&self.targets);
+          return Ok(true);
+      }
       let interface_clip=proj*view;
       let view=View{eye,clip,px,compact:self.compact};
       let r=&mut self.steady;
@@ -512,7 +558,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           dynamic.extend_from_slice(models.proxies());
           dynamic.as_slice()
       }else{r.cast.proxies.as_slice()};
-      r.transport.update(&self.queue,&mut f,center,moving,&camera.boxes,lights,new_light,camera.rays);
+      let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
+      r.transport.update(&self.queue,&mut f,center,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
       let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
@@ -691,6 +738,7 @@ impl Renderer{
             }
         }
         self.extensions.record(e,v,journal);
+        if self.extensions.advancing_history(){return}
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
         v.custom.record(&p.graph,e,&v.water,timer);
         // Offline samples stay in scene-linear HDR. Never apply the player

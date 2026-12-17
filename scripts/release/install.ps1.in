@@ -21,7 +21,8 @@ $Root = [IO.Path]::GetFullPath($Root)
 $Bin = Join-Path $Root 'bin'
 $Versions = Join-Path $Root 'versions'
 $Active = Join-Path $Root 'active'
-$Lock = Join-Path $Root '.activation'
+$OldLock = Join-Path $Root '.activation'
+$Lock = Join-Path $Root '.activation.lock'
 $Work = Join-Path $Root ('.install.' + [guid]::NewGuid().ToString('N'))
 $ArchiveTarget = 'windows-x64'
 function Assert-RegularPath([string]$Path) {
@@ -55,9 +56,9 @@ if ($Version -ceq 'latest') {
 $Version = $Version -creplace '^v',''
 if (!(Test-ReleaseVersion $Version)) { throw 'Use a version such as 0.1.0' }
 $Archive = "psychoengine-$Version-$ArchiveTarget.zip"
-foreach ($Path in @($Root,$Bin,$Versions,$Active,(Join-Path $Bin 'pe.exe'))) { Assert-RegularPath $Path }
+foreach ($Path in @($Root,$Bin,$Versions,$Active,$Lock,(Join-Path $Bin 'pe.exe'))) { Assert-RegularPath $Path }
 foreach ($Folder in @($Root,$Bin,$Versions,$Work)) { [void][IO.Directory]::CreateDirectory($Folder) }
-$HaveLock = $false
+$Lease = $null
 $OriginalState = $env:ENGINE_STATE
 $OriginalHome = $env:ENGINE_HOME
 try {
@@ -100,10 +101,12 @@ try {
     & $Exe doctor | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Unpacked engine failed pe doctor' }
     if ([IO.File]::ReadAllText((Join-Path $Unpacked 'VERSION')).Trim() -cne $Version) { throw 'Unexpected version' }
-    if ([IO.File]::ReadAllText((Join-Path $Unpacked 'TARGET')).Trim() -cne $ArchiveTarget) { throw 'Unexpected target' }
-    # Both the installer and rollback use this one directory as a short lock.
-    New-Item -ItemType Directory -Path $Lock -ErrorAction Stop | Out-Null
-    $HaveLock = $true
+    if ([IO.File]::ReadAllText((Join-Path $Unpacked 'PLATFORM')).Trim() -cne $ArchiveTarget) { throw 'Unexpected target' }
+    # An exclusive handle conflicts with rollback's open file. An interrupted
+    # process leaves no lock behind and an existing lock file can be reused.
+    if ([IO.Directory]::Exists($OldLock)) { throw 'A legacy activation is in progress' }
+    try { $Lease = [IO.File]::Open($Lock,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
+    catch { throw 'Cannot acquire the activation lock. Another installation or rollback may be running.' }
     $Dest = Join-Path $Versions $Version
     Assert-RegularPath $Dest
     if ([IO.Directory]::Exists($Dest)) {
@@ -114,15 +117,43 @@ try {
         & $Exe doctor | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Existing installation is damaged' }
     } else { [IO.Directory]::Move($Unpacked,$Dest) }
-    $Dispatcher = Join-Path $Bin 'pe.exe'
-    if (![IO.File]::Exists($Dispatcher)) {
-        [IO.File]::Copy((Join-Path $Dest 'bin\pe.exe'),(Join-Path $Work 'launcher.exe'))
-        [IO.File]::Move((Join-Path $Work 'launcher.exe'),$Dispatcher)
-    }
     $Current = ''
     if ([IO.File]::Exists($Active)) {
         $Current = [IO.File]::ReadAllLines($Active)[0]
         if (!(Test-ReleaseVersion $Current)) { throw 'Invalid activation record' }
+    }
+    # The active record selects both dispatcher and default runtime. No
+    # regular upgrade needs to move or overwrite an in-use executable.
+    $Dispatcher = Join-Path $Bin 'pe.exe'
+    $Receipt = Join-Path $Root 'bootstrap.sha256'
+    Assert-RegularPath $Receipt
+    if ([IO.File]::Exists($Receipt)) {
+        $Hash = (Get-FileHash -LiteralPath $Dispatcher -Algorithm SHA256).Hash
+        if ($Hash -ne [IO.File]::ReadAllText($Receipt).Trim()) {
+            throw 'PsychoEngine launcher differs from the recorded installation'
+        }
+    } else {
+        if (![IO.File]::Exists((Join-Path $Dest 'DISPATCHER'))) {
+            throw 'Install a current release first, then select this older engine'
+        }
+        $Candidate = Join-Path $Work 'launcher.exe'
+        $Original = Join-Path $Dest 'bin\pe.exe'
+        [IO.File]::Copy($Original,$Candidate)
+        $Hash = (Get-FileHash -LiteralPath $Candidate -Algorithm SHA256).Hash
+        if ($Hash -ne (Get-FileHash -LiteralPath $Original -Algorithm SHA256).Hash) {
+            throw 'Invalid staged launcher'
+        }
+        $Pending = Join-Path $Work 'receipt'
+        [IO.File]::WriteAllText($Pending,$Hash.ToLowerInvariant(),[Text.Encoding]::ASCII)
+        if ([IO.File]::Exists($Dispatcher)) {
+            try { [IO.File]::Replace($Candidate,$Dispatcher,$null) }
+            catch {
+                throw 'Could not migrate the pre-protocol launcher. Close old pe processes and run the new release installer directly. Activation is unchanged.'
+            }
+        } else {
+            [IO.File]::Move($Candidate,$Dispatcher)
+        }
+        [IO.File]::Move($Pending,$Receipt)
     }
     if ($Current -cne $Version) {
         $Next = Join-Path $Work 'next'
@@ -141,6 +172,6 @@ try {
 } finally {
     $env:ENGINE_HOME = $OriginalHome
     $env:ENGINE_STATE = $OriginalState
-    if ($HaveLock) { [IO.Directory]::Delete($Lock) }
+    if ($null -ne $Lease) { $Lease.Dispose() }
     if ([IO.Directory]::Exists($Work)) { [IO.Directory]::Delete($Work,$true) }
 }

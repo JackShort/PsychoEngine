@@ -67,6 +67,7 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
     for part in [
         "Cargo.toml",
         "Cargo.lock",
+        "LICENSE",
         "crates",
         "sdk",
         "scripts",

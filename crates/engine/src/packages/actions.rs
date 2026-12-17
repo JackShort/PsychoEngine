@@ -265,24 +265,29 @@ pub fn test(
     Ok(report)
 }
 
+pub struct ProjectEdit<'a> {
+    pub project: &'a mut Project,
+    pub reader: Option<&'a store::Db>,
+}
+
 pub fn change(
     vault: &Vault,
     service: &Service,
     a: &Value,
     verb: &str,
-    project: Option<&mut Project>,
+    project: Option<ProjectEdit<'_>>,
     target: Option<&Lock>,
     mut budgets: Budgets,
 ) -> Result<Value> {
     let global = project.is_none();
     let old = match &project {
-        Some(p) => p.game.package_lock.clone(),
+        Some(edit) => edit.project.game.package_lock.clone(),
         None => vault.lock(None)?,
     };
     let before = digest(&old)?;
     let prior_budgets = project
         .as_ref()
-        .map(|p| project_budgets(&p.game))
+        .map(|edit| project_budgets(&edit.project.game))
         .unwrap_or_default();
     if let Some(expected) = a.opt("expected") {
         ensure!(
@@ -292,6 +297,7 @@ pub fn change(
     }
     let mut result =
         json!({"operation":verb,"scope":if global{"global"}else{"project"},"previous":before});
+    let mut recooks = Map::new();
     let (next, modules) = if verb == "remove" {
         (remove(&old, name(a.text("id")?)?)?, Map::new())
     } else {
@@ -322,10 +328,30 @@ pub fn change(
         let required = verify::required(&plan, &old, a)?;
         result["plan"] = plan.summary();
         result["required"] = json!(required);
+        if let Some(edit) = &project
+            && edit.reader.is_some()
+        {
+            recooks = cook::recook::prepare(edit.project, &plan, a, &mut result)?;
+        }
         if a.flag("dryRun") && !required.is_empty() {
             result["status"] = json!("review_permissions");
             result["executed"] = json!(false);
             return Ok(result);
+        }
+        if required.is_empty()
+            && let Some(active) = result.get("activeInputs").and_then(Value::as_object)
+            && let Some((name, binding)) = active
+                .iter()
+                .find(|(id, _)| !recooks.contains_key(id.as_str()))
+        {
+            let document = binding.text("document")?;
+            return error::fault(
+                "plugin_recook_required",
+                &format!(
+                    "active document {document} changed, clear or recompile the input before changing the package, or provide recook.{name}"
+                ),
+                json!({"activeInputs":active,"executed":false}),
+            );
         }
         let verified = verify::execute(vault, &plan, &req, &old, a, budgets.clone())?;
         if let Some(target) = target {
@@ -352,7 +378,7 @@ pub fn change(
     } else {
         "applied"
     });
-    if let Some(p) = project {
+    if let Some(ProjectEdit { project: p, reader }) = project {
         let play = p.game.host_or_insert();
         play.plugin_budgets.retain(|id, _| !old.contains_key(id));
         play.plugin_budgets.extend(budgets);
@@ -369,6 +395,14 @@ pub fn change(
             installed.insert(id, plugin);
         }
         p.game.package_lock = next;
+        if !recooks.is_empty() {
+            result["recooked"] = cook::recook::apply_all(
+                reader.context("read capability required")?,
+                vault,
+                p,
+                recooks,
+            )?;
+        }
         p.game.prune_host();
         result["reservations"] = crate::plugins::budget::summary(p.game.host())?;
     } else if !a.flag("dryRun") && old != next {

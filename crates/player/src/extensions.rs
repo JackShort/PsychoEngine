@@ -51,7 +51,7 @@ impl Allocation {
                 x,
                 y,
                 format(f),
-                T::STORAGE_BINDING | T::COPY_SRC,
+                T::STORAGE_BINDING | T::COPY_SRC | T::COPY_DST,
             );
             return Ok(Self::Image(image));
         }
@@ -62,22 +62,8 @@ impl Allocation {
             spec.bytes() as usize,
         );
         match spec {
-            Resource::Terrain {
-                origin,
-                spacing_mm,
-                extent: [x, z],
-            } => {
-                let t = project.game.terrain();
-                let step = *spacing_mm as f32 * 0.001;
-                let mut data = Vec::with_capacity((x * z) as usize);
-                for j in 0..*z {
-                    for i in 0..*x {
-                        data.push(t.height(
-                            origin[0] as f32 + i as f32 * step,
-                            origin[1] as f32 + j as f32 * step,
-                        ));
-                    }
-                }
+            Resource::Terrain { origin_channel: None, .. } => {
+                let data = spec.terrain_heights(project.game.terrain())?;
                 q.write_buffer(&b, 0, bytemuck::cast_slice(&data));
             }
             Resource::Buffer { data, .. } if !data.is_empty() => {
@@ -114,7 +100,7 @@ fn ty(g: &Graph, b: &Binding) -> Ty {
     match b.resource.as_str() {
         input if abi::material(input).is_some() => float(true),
         "@scene" | "@sky" | "@normals" => float(true),
-        "@ids" => sampled(w::TextureSampleType::Uint),
+        "@ids" | "@materialIds" => sampled(w::TextureSampleType::Uint),
         "@depth" => sampled(w::TextureSampleType::Depth),
         "@repeat" | "@clamp" => Ty::Sampler(w::SamplerBindingType::Filtering),
         id => match &g.resources[id] {
@@ -299,6 +285,7 @@ impl Program {
                 "@depth" => tex(slot, &host.images[1].as_ref().unwrap().view),
                 "@normals" => tex(slot, &t.signals.normals.as_ref().unwrap().view),
                 "@ids" => tex(slot, &t.signals.ids.as_ref().unwrap().view),
+                "@materialIds" => tex(slot, &t.signals.material_ids.as_ref().unwrap().view),
                 id => match &owned[id] {
                     Allocation::Buffer(b) => buf(slot, b),
                     Allocation::Image(i) => tex(slot, &i.view),
@@ -429,6 +416,7 @@ impl Host {
 }
 struct Package {
     id: String,
+    variant: Option<abi::variant::Selection>,
     input: Option<String>,
     local: Option<Buffer>,
     pending_reset: bool,
@@ -442,6 +430,7 @@ struct Package {
     descriptors: Vec<Value>,
     owned: Map<String, Allocation>,
     channels: Vec<Channel>,
+    windows: Vec<terrain::Window>,
     bytes: usize,
 }
 struct Channel {
@@ -454,13 +443,20 @@ struct Channel {
 impl Package {
     fn allocate(&mut self, d: &Device, q: &Queue, project: &world::Project) -> Result<(), String> {
         self.owned.clear();
+        self.windows.clear();
         for (k, res) in &self.resources {
+            if res.moving_cells() != 0 {
+                self.windows.push(terrain::Window::new(k, res)?);
+            }
             self.owned
                 .insert(k.clone(), Allocation::create(d, q, project, res)?);
         }
         Ok(())
     }
     fn update_channels(&mut self, q: &Queue, game: &Game) -> Result<(), String> {
+        for grid in &mut self.windows {
+            grid.sync(&self.id, &self.owned, q, game)?;
+        }
         for c in &mut self.channels {
             let data = game
                 .run
@@ -485,13 +481,18 @@ impl Package {
         Ok(())
     }
 }
+#[path = "extensions/terrain.rs"]
+mod terrain;
 #[path = "extensions/order.rs"]
 mod order;
 #[path = "extensions/reload.rs"]
 mod reload;
+#[path = "extensions/history.rs"]
+mod history;
 
 #[derive(Default)]
 pub(super) struct Runtime {
+    history: Option<history::History>,
     schedule: abi::order::Schedule,
     pub(super) providers:Value,
     pub(super) replaces_water: bool,
@@ -527,7 +528,7 @@ impl Runtime {
                 .filter_map(|v| v.manifest.gpu.as_ref()),
         )?;
         state.schedule = abi::order::resolve(play)?;
-        if opaque::Demand::new(project) != p.signals {
+        if opaque::Demand::new(project,p.signals.fixed_products)? != p.signals {
             return Err("level changes required opaque GPU inputs".into());
         }
         let mut count = 0;
@@ -537,19 +538,24 @@ impl Runtime {
                 continue;
             };
             let mut passes = vec![];
+            let input = play.plugin_inputs.get(id);
+            let variant = g.select_product(p.signals.fixed_products, input.map(|p| &p.buffers))?;
             for pass in &g.passes {
+                let pass = g.resolved_pass(pass, variant.as_ref());
                 needs[0] |= pass.requests("@scene");
                 needs[1] |= pass.requests("@depth");
-                passes.push(Program::new(d, id, g, pass, count)?);
+                passes.push(Program::new(d, id, g, &pass, count)?);
                 count += 1;
             }
-            let mut item = Package::for_input(id,plugin,passes,play.plugin_inputs.get(id),None)?;
+            let mut item = Package::for_input(id,plugin,passes,input,None,variant)?;
             item.allocate(d, q, project)?;
             state.packages.push(item);
         }
         if count > 0 || p.signals.deformation {
-            let lighting=state.packages.iter().flat_map(|item|&item.passes)
-                .any(|p|p.spec.lighting.is_some()).then(||illumination::Scene::new(d));
+            let mut receivers=state.packages.iter().flat_map(|item|&item.passes)
+                .filter_map(|pass|pass.spec.lighting).peekable();
+            let lighting=receivers.peek().is_some().then(||illumination::Scene::new(d,
+                receivers.any(|l|l.atmosphere)));
             let mut host = Host {
                 lighting,
                 coverage: None,
@@ -593,6 +599,12 @@ impl Runtime {
             state.profile = Profile::new(d, q, count);
         }
         Ok(state)
+    }
+    pub(super) fn atmosphere(&mut self,q:&Queue,field:Option<world::climate::field::Field<'_>>,
+        scripted:[f32;4],incident:[f32;4]){
+        if let Some(scene)=self.host.as_mut().and_then(|host|host.lighting.as_mut()){
+            scene.atmosphere(q,field,scripted,incident);
+        }
     }
     pub(super) fn lighting_changed(&mut self) {
         if let Some(host)=&mut self.host {
@@ -662,7 +674,7 @@ impl Runtime {
         let flags =
             (reset as u32) | ((offline as u32) << 1) | (f.settings[0] << 2) | (f.settings[1] << 3);
         let hz = world::HZ as f32;
-        let u = Uniform {
+        let mut u = Uniform {
             clip: f.clip,
             previous: f.previous,
             inverse_clip: f.inv_clip,
@@ -685,6 +697,9 @@ impl Runtime {
             direct: f.direct,
             aerial: f.aerial,
         };
+        if let Some(history) = &mut self.history {
+            history.stamp(&mut u);
+        }
         q.write_buffer(&host.uniform, 0, bytemuck::bytes_of(&u));
         if let Some(l)=&mut host.lighting {l.upload(q,f,r);}
         for item in &mut self.packages {
@@ -721,7 +736,9 @@ impl Runtime {
                     pass.instances_per_layer = rows.count_per_layer(pass.spec.instances, bytes);
                     pass.partial_row_bytes = bytes % rows.stride as usize;
                 }
-                pass.executed = (pass.spec.compute() || pass.vertices > 0) && pass.instances_per_layer != 0 && (f.settings[2]==0 || (pass.index as usize)<self.schedule.before_geometry) && match pass.spec.stage {
+                let needed = pass.spec.compute()
+                    || pass.vertices > 0 && self.history.as_ref().is_none_or(|h| h.needs_draw(pass.index));
+                pass.executed = needed && pass.instances_per_layer != 0 && (f.settings[2]==0 || (pass.index as usize)<self.schedule.before_geometry) && match pass.spec.stage {
                     Stage::Init => local_reset,
                     Stage::Update | Stage::Particle => local_reset || delta != 0,
                     _ => true,
@@ -797,7 +814,13 @@ impl Runtime {
             sum += bytes;
         };
         add("plugin.frame", abi::FRAME_BYTES as usize);
-        if h.lighting.is_some(){add("plugin.lighting",abi::illumination::FRAME_BYTES as usize);}
+        if let Some(history) = &self.history {
+            add("plugin.filmHistory", history.resident());
+        }
+        if let Some(scene)=&h.lighting {
+            add("plugin.lighting",abi::illumination::FRAME_BYTES as usize);
+            if scene.has_atmosphere(){add("plugin.atmosphere",abi::illumination::ATMOSPHERE_BYTES as usize);}
+        }
         if let Some(m)=&h.coverage {add(m.image().name,m.image().bytes);}
         for img in h.images.iter().flatten() {
             add(img.name, img.bytes);
@@ -832,8 +855,15 @@ json!({"name":pass.name,"order":pass.index,"beforeGeometry":(pass.index as usize
                     "copiedScene":pass.copies[0],"copiedDepth":pass.copies[1],"timing":timing})
             }).collect::<Vec<_>>();
             let resources=&item.descriptors;
-            entries.push(json!({"id":item.id,"version":item.version,"digest":item.digest,"inputDigest":item.input,"inputResetTick":item.reset_at,"bytes":item.bytes,
-                "resources":resources,"passes":passes,"channels":item.channels.iter().map(|c|json!({"id":c.id,"resource":c.key,"used":c.used,"publishedTick":c.published,"revision":world::digest(&c.scratch[..c.used]),"tick":self.tick})).collect::<Vec<_>>()}))
+            let mut entry=json!({"id":item.id,"version":item.version,"digest":item.digest,"inputDigest":item.input,"inputResetTick":item.reset_at,"bytes":item.bytes,
+                "resources":resources,"passes":passes,"channels":item.channels.iter().map(|c|json!({"id":c.id,"resource":c.key,"used":c.used,"publishedTick":c.published,"revision":world::digest(&c.scratch[..c.used]),"tick":self.tick})).collect::<Vec<_>>()});
+            if !item.windows.is_empty() {
+                entry["terrainWindows"] = Value::Array(item.windows.iter().map(terrain::Window::report).collect());
+            }
+            if let Some(variant) = &item.variant {
+                entry["productVariant"] = json!(variant);
+            }
+            entries.push(entry);
         }
         let coverage=self.host.as_ref().and_then(|h|h.coverage.as_ref()).map(|m|m.report(self.frame));
         let lighting=self.host.as_ref().and_then(|h|h.lighting.as_ref()).map(|m|m.report());
@@ -960,7 +990,8 @@ impl Runtime {
             let mut writes = vec![];
             let mut buffers = vec!["plugin.frame".to_string()];
             if let Some(light)=p.spec.lighting{
-                buffers.push("plugin.lighting".into());
+                if light.local||light.directional{buffers.push("plugin.lighting".into());}
+                if light.atmosphere{buffers.push("plugin.atmosphere".into());}
                 if light.directional{
                     reads.push("shadowNear".into());
                     reads.push("shadowFar".into());
@@ -977,6 +1008,7 @@ impl Runtime {
                     "@depth" => reads.push("plugin.depth".into()),
                     "@normals" => reads.push("plugin.normals".into()),
                     "@ids" => reads.push("plugin.ids".into()),
+                    "@materialIds" => reads.push("plugin.materialIds".into()),
                     "@sky" => buffers.push("sky".into()),
                     input if abi::material(input).is_some() => buffers.push(input.to_string()),
                     "@repeat" | "@clamp" => (),

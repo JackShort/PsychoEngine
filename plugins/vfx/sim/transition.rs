@@ -11,6 +11,7 @@ pub const CONTROL_MISSING: u32 = 6;
 pub const CONTROL_CHANGED: u32 = 7;
 pub const ENUM_UNVERIFIABLE: u32 = 8;
 pub const OUT_OF_RANGE: u32 = 9;
+pub const CHOICE_REMOVED: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Report {
@@ -51,11 +52,47 @@ struct Controls {
     fixed_quality: bool,
 }
 
+// A migration may keep 16 instances with 16 selections of up to 256
+// labels each. Index the new plan once instead of scanning all labels
+// for every current and target value. This scratch never enters a save.
+struct ChoiceIndex {
+    heads: [[u16; 128]; 16],
+    links: [[u16; 256]; 16],
+}
+impl ChoiceIndex {
+    fn fill(&mut self, p: &Plan) {
+        for slot in 0..p.param_count as usize {
+            for (n, identity) in p.names(slot).iter().enumerate() {
+                let head = &mut self.heads[slot][identity[0] as usize & 127];
+                self.links[slot][n] = *head;
+                *head = n as u16 + 1;
+            }
+        }
+    }
+    fn locate(&self, p: &Plan, slot: usize, identity: [u32; 3]) -> Option<f32> {
+        let mut found = None;
+        let mut entry = self.heads[slot][identity[0] as usize & 127];
+        while entry != 0 {
+            let ordinal = entry as usize - 1;
+            let new = p.names(slot)[ordinal];
+            if new[0] == identity[0] {
+                if new != identity || found.is_some() {
+                    return None;
+                }
+                found = Some(ordinal as f32);
+            }
+            entry = self.links[slot][ordinal];
+        }
+        found
+    }
+}
+
 impl Controls {
     fn prepare(
         &mut self,
         previous: &Plan,
         next: &Plan,
+        labels: &ChoiceIndex,
         v: &Instance,
         report: &mut Report,
     ) -> Result<(), (u32, u32)> {
@@ -103,11 +140,18 @@ impl Controls {
             if old.binding != 0 {
                 continue;
             }
-            if old.kind == 3 {
-                // A numeric enum ordinal cannot prove that its label survived.
-                return Err((ENUM_UNVERIFIABLE, old.key));
-            }
-            let (current, target) = (v.params[i], v.targets[i]);
+            let remap=|mut value:Vec4|->Result<Vec4,(u32,u32)>{
+                if plan::named(old.kind){
+                    if previous.names(i).is_empty()||next.names(j).is_empty(){
+                        return Err((ENUM_UNVERIFIABLE,old.key))
+                    }
+                    if !validate::acceptable(old,value){return Err((BAD_STATE,old.key))}
+                    let identity=previous.names(i)[value[0] as usize];
+                    value[0]=labels.locate(next,j,identity).ok_or((CHOICE_REMOVED,old.key))?;
+                }
+                Ok(value)
+            };
+            let (current, target) = (remap(v.params[i])?, remap(v.targets[i])?);
             if !validate::acceptable(new, current) || !validate::acceptable(new, target) {
                 return Err((OUT_OF_RANGE, old.key));
             }
@@ -176,6 +220,10 @@ impl State {
             tick: self.tick,
             ..Report::default()
         };
+        let mut labels = ChoiceIndex { heads: [[0; 128]; 16], links: [[0; 256]; 16] };
+        if next.magic == plan::CHOICE_MAGIC {
+            labels.fill(next);
+        }
         let mut controls = [Controls::default(); INSTANCES];
         for (ix, v) in self.instances.iter().enumerate() {
             if !v.active() {
@@ -190,7 +238,7 @@ impl State {
             {
                 return Report::rejected(self.tick, BAD_STATE, v.handle, 0);
             }
-            if let Err((reason, key)) = controls[ix].prepare(previous, next, v, &mut report) {
+            if let Err((reason, key)) = controls[ix].prepare(previous, next, &labels, v, &mut report) {
                 return Report::rejected(self.tick, reason, v.handle, key);
             }
             report.kept_instances += 1;

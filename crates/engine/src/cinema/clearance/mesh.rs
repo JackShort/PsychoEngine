@@ -28,6 +28,28 @@ impl Survey {
     pub fn summary(&self) -> &Value {
         &self.summary
     }
+    pub fn contact<'a>(
+        &'a self,
+        a: DVec3,
+        b: DVec3,
+        radius: f64,
+        ignore: Option<&str>,
+        budget: &mut usize,
+    ) -> Result<Option<(&'a str, f64)>> {
+        let mut best = f64::INFINITY;
+        let mut result = None;
+        for p in &self.placements {
+            if Some(p.id.as_str()) == ignore {
+                continue;
+            }
+            let hit = self.trees[p.tree].contact(p.world, a, b, radius, best, budget)?;
+            if hit < best {
+                best = hit;
+                result = Some((p.id.as_str(), hit));
+            }
+        }
+        Ok(result)
+    }
     pub fn measure(
         &self,
         start: DVec3,

@@ -3,7 +3,7 @@ use serde_json::{json,Value};
 fn caps() -> Set<String> {
     CAPABILITIES.iter().map(|s| s.to_string()).collect()
 }
-fn sample() -> Graph {
+pub(super) fn sample() -> Graph {
     serde_json::from_value(json!({
         "abi":1,"budget":{"bytes":1024,"invocations":64,"vertices":3},
         "resources":{"cells":{"kind":"buffer","bytes":256,"format":"vec4f"}},
@@ -150,25 +150,26 @@ fn opaque_inputs_are_optional_typed_and_read_only() {
     let estimate=|g:&Graph| g.structure(&caps(),&caps(),&Map::new()).unwrap();
     assert_eq!(estimate(&g).normal_bytes_per_pixel,0);
     assert_eq!(estimate(&g).id_bytes_per_pixel,0);
-    for (name,resource) in [("n","@normals"),("tags","@ids")] {
+    assert_eq!(estimate(&g).material_id_bytes_per_pixel,0);
+    for (name,resource) in [("n","@normals"),("tags","@ids"),("kinds","@materialIds")] {
         g.passes[1].bindings.push(Binding{
             name:name.into(),resource:resource.into(),access:Access::Read
         });
     }
     g.passes[1].source=g.passes[1].source.replace(
         "vec3f(.1)",
-        "oe_scene_normal(textureLoad(n,vec2i(0),0))*f32(textureLoad(tags,vec2i(0),0).x)",
+        "oe_scene_normal(textureLoad(n,vec2i(0),0))*f32(textureLoad(tags,vec2i(0),0).x+textureLoad(kinds,vec2i(0),0).x)",
     );
     check(&g).unwrap();
     let e=estimate(&g);
-    assert_eq!((e.normal_bytes_per_pixel,e.id_bytes_per_pixel),(4,4));
+    assert_eq!((e.normal_bytes_per_pixel,e.id_bytes_per_pixel,e.material_id_bytes_per_pixel),(4,4,4));
     assert_eq!((e.scene_copies,e.depth_copies),(0,0));
     let mut denied=caps();
     denied.remove("gpu.scene");
     for (requested,granted) in [(&caps(),&denied),(&denied,&caps())] {
         assert!(validate(&g,requested,granted,&Map::new()).unwrap_err().contains("gpu.scene"));
     }
-    for slot in 1..=2 {
+    for slot in 1..=3 {
         let mut invalid=g.clone();
         invalid.passes[1].bindings[slot].access=Access::Write;
         assert!(check(&invalid).is_err());
@@ -281,7 +282,7 @@ fn scene_lighting_is_opt_in_bounded_and_grant_checked(){
     let mut g=sample();
     assert!(serde_json::to_value(&g).unwrap()["passes"][1].get("lighting").is_none());
     assert!(!g.wgsl(&g.passes[1]).unwrap().contains("oe_shadow_visibility"));
-    let lit=Lighting{version:1,local:true,directional:true};
+    let lit=Lighting{version:1,local:true,directional:true,atmosphere:false};
     g.passes[1].lighting=Some(lit);
     g.passes[1].source=r#"
 @vertex fn vs_main(@builtin(vertex_index) id:u32)->@builtin(position) vec4f{
@@ -340,4 +341,167 @@ fn scene_lighting_is_opt_in_bounded_and_grant_checked(){
         assert_eq!(src.contains("fn oe_shadow_visibility("),directional);
         check(&bad).unwrap();
     }
+}
+#[test]
+fn optional_missing_elevation_respects_the_ground_mask_and_legacy_contract() {
+    let original = json!({"kind":"terrain","origin":[-7,4],"spacingMm":500,"extent":[3,2]});
+    let legacy: Resource = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), original);
+    let mut value = original;
+    value["missingElevationMm"] = json!(-10_000_000);
+    let explicit: Resource = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(explicit.bytes(), 24);
+    assert!(explicit.read_only());
+    let mut terrain = crate::Terrain { form: crate::Landform::Void, ..Default::default() };
+    assert!(!terrain.has_ground());
+    assert_eq!(explicit.terrain_heights(&terrain).unwrap(), [-10000.; 6]);
+    assert_eq!(legacy.terrain_heights(&terrain).unwrap(), [0.; 6]);
+    terrain.elevation = 2.5;
+    assert_eq!(explicit.terrain_heights(&terrain).unwrap(), [-10000.; 6]);
+    assert_eq!(legacy.terrain_heights(&terrain).unwrap(), [2.5; 6]);
+    terrain.form = crate::Landform::Flat;
+    terrain.elevation = 0.;
+    assert!(terrain.has_ground());
+    assert_eq!(explicit.terrain_heights(&terrain).unwrap(), [0.; 6]);
+    terrain.field = Some(crate::terrain::HeightField {
+        origin: [-7., 4.], spacing: 0.5, columns: 3, rows: 2,
+        cm: vec![0, -100, 200, 300, 400, 500],
+    });
+    assert_eq!(explicit.terrain_heights(&terrain).unwrap(), [0., -1., 2., 3., 4., 5.]);
+    assert_eq!(explicit.terrain_heights(&terrain), legacy.terrain_heights(&terrain));
+    for invalid in [json!(1.25), json!("0"), json!(2147483648u64), json!(-2147483649i64)] {
+        value["missingElevationMm"] = invalid;
+        assert!(serde_json::from_value::<Resource>(value.clone()).is_err());
+    }
+    value["missingElevationMm"] = json!(-125);
+    value["extent"] = json!([1025, 8]);
+    let too_big: Resource = serde_json::from_value(value).unwrap();
+    assert!(too_big.terrain_heights(&terrain).is_err());
+}
+#[test]
+fn terrain_window_grants_bounds_and_project_envelope() {
+    let mut g=sample();
+    let mut spec=json!({"kind":"terrain","origin":[-64,-64],"spacingMm":500,"extent":[256,256],
+        "originChannel":{"id":"sea","offsetBytes":612,"format":"f32"}});
+    let window:Resource=serde_json::from_value(spec.clone()).unwrap();
+    g.resources.insert("bed".into(),window.clone());
+    let pass=&mut g.passes[0];
+    pass.bindings.push(Binding{name:"heights".into(),resource:"bed".into(),access:Access::Read});
+    pass.source=pass.source.replace("var x=0.;","var x=heights[id.x];");
+    g.budget.bytes=600_000;
+    let channels=Map::from([("sea".to_string(),620)]);
+    validate(&g,&caps(),&caps(),&channels).unwrap();
+    assert!(check(&g).is_err());
+    for permission in ["gpu.channels","gpu.terrain","gpu.storage"] {
+        let mut grants=caps();
+        grants.remove(permission);
+        assert!(validate(&g,&caps(),&grants,&channels).unwrap_err().contains(permission));
+    }
+    assert!(validate(&g,&caps(),&caps(),&Map::from([("sea".into(),619)])).is_err());
+    assert_eq!(serde_json::to_value(&window).unwrap(),spec);
+    check_totals([&g;4].into_iter()).unwrap();
+    assert!(check_totals([&g;5].into_iter()).is_err());
+    g.resources.insert("other".into(),window);
+    assert!(validate(&g,&caps(),&caps(),&channels).unwrap_err().contains("65536"));
+    for bytes in [1,614,616,u32::MAX-3,u32::MAX] {
+        spec["originChannel"]["offsetBytes"]=json!(bytes);
+        let bad:Resource=serde_json::from_value(spec.clone()).unwrap();
+        assert!(bad.check(&channels).is_err());
+    }
+    spec["originChannel"]=json!({"id":"sea"});
+    spec["extent"]=json!([257,256]);
+    let big:Resource=serde_json::from_value(spec.clone()).unwrap();
+    assert!(big.check(&channels).is_err());
+    for invalid in [json!({"id":"sea","format":"u32"}),json!({"id":"sea","x":1}),json!({"offsetBytes":0})] {
+        spec["originChannel"]=invalid;
+        assert!(serde_json::from_value::<Resource>(spec.clone()).is_err());
+    }
+}
+
+#[test]
+fn terrain_window_incremental_and_cold_are_identical_in_every_direction() {
+    let t=crate::Terrain::valley();
+    let spec:Resource=serde_json::from_value(json!({"kind":"terrain","origin":[-17,6],"spacingMm":373,
+       "extent":[7,5],"originChannel":{"id":"probe","format":"f32","offsetBytes":4}})).unwrap();
+    let mut win=spec.terrain_window().unwrap();
+    assert_eq!(win.update(&t,&[]).unwrap(),35);
+    assert_eq!(win.heights(),spec.terrain_heights(&t).unwrap());
+    for dx in -8i32..=8 {
+        for dz in -6i32..=6 {
+            win.update(&t,&[]).unwrap();
+            let bytes=[f32::NAN,dx as f32,dz as f32].map(f32::to_le_bytes).concat();
+            let samples=win.update(&t,&bytes).unwrap();
+            assert_eq!(samples,35-7usize.saturating_sub(dx.unsigned_abs() as usize)*5usize.saturating_sub(dz.unsigned_abs() as usize));
+            assert_eq!(win.update(&t,&bytes).unwrap(),0);
+            let mut cold=spec.terrain_window().unwrap();
+            assert_eq!(cold.update(&t,&bytes).unwrap(),35);
+            assert_eq!(win.heights(),cold.heights());
+            for (i,v) in win.heights().iter().enumerate() {
+                let x=-17.+(dx+i as i32%7) as f32 * (373.0_f32*0.001);
+                let z=6.+(dz+i as i32/7) as f32 * (373.0_f32*0.001);
+                assert_eq!(v.to_bits(),t.height(x,z).to_bits());
+            }
+        }
+    }
+    let before=(win.cells(),win.heights().to_owned());
+    for bad in [f32::NAN,f32::INFINITY,0.01,-0.5,8_388_609.,3_000_000.] {
+        let bytes=[0.,-1.,bad].map(f32::to_le_bytes).concat();
+        assert!(win.update(&t,&bytes).is_err());
+        assert!(win.update(&t,&bytes[..11]).is_err());
+        assert_eq!(before.0,win.cells());
+        assert_eq!(before.1,win.heights());
+    }
+    let spec:Resource=serde_json::from_value(json!({"kind":"terrain","origin":[0,0],"spacingMm":500,
+        "extent":[256,256],"originChannel":{"id":"probe"},"missingElevationMm":-12000})).unwrap();
+    let mut win=spec.terrain_window().unwrap();
+    let empty=crate::Terrain{form:crate::Landform::Void,..Default::default()};
+    let packet=|x:i32,z:i32|[x,z].map(i32::to_le_bytes).concat();
+    assert_eq!(win.update(&empty,&[]).unwrap(),65536);
+    assert_eq!(win.update(&empty,&packet(1,0)).unwrap(),256);
+    assert_eq!(win.update(&empty,&packet(2,-1)).unwrap(),511);
+    assert_eq!(win.origin(),Some([1.,-0.5]));
+    assert_eq!(win.update(&empty,&packet(-2_000_000,2_000_000)).unwrap(),65536);
+    assert_eq!(win.origin(),Some([-1e6,1e6]));
+    assert!(win.update(&empty,&packet(-2_000_001,0)).is_err());
+    assert!(win.heights().iter().all(|h|*h == -12.));
+}
+#[test]
+fn atmosphere_uniform_is_conditional_and_charged_once() {
+    use illumination::{ATMOSPHERE_BYTES, FRAME_BYTES as METADATA, Lighting};
+    let mut g = sample();
+    assert_eq!(ATMOSPHERE_BYTES, 8272);
+    let mut p = g.passes[1].clone();
+    let legacy: Lighting = serde_json::from_value(json!({"version":1,"directional":true})).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap().get("atmosphere").is_none());
+    assert!(!g.wgsl(&p).unwrap().contains("oe_atmosphere("));
+    p.source = r#"
+@vertex fn vs_main(@builtin(vertex_index) id:u32)->@builtin(position) vec4f{
+    return oe.clip*items[id];
+}
+@fragment fn fs_main()->OESurface{
+    let p=items[0].xyz;
+    let air=oe_atmosphere(p);
+    return oe_surface(air.radiance.xyz*air.ambient*air.weight,p,p,0.);
+}"#.into();
+    g.passes[1]=p.clone();
+    assert!(check(&g).is_err());
+    p.lighting=Some(Lighting{version:1,local:false,directional:false,atmosphere:true});
+    assert_eq!(p.scene_inputs().count(),1);
+    g.passes[1]=p.clone();
+    g.budget.bytes=FRAME_BYTES+METADATA+ATMOSPHERE_BYTES+256;
+    check(&g).unwrap();
+    assert_eq!(g.structure(&caps(),&caps(),&Map::new()).unwrap().lighting_bytes, METADATA+ATMOSPHERE_BYTES);
+    let mut grant=caps();
+    grant.remove("gpu.scene");
+    assert!(validate(&g,&caps(),&grant,&Map::new()).unwrap_err().contains("gpu.scene"));
+    g.budget.bytes-=1;
+    assert!(check(&g).unwrap_err().contains("over budget"));
+    g.budget.bytes+=1;
+    p.id="second".into();
+    p.lighting=Some(Lighting{version:1,local:true,directional:true,atmosphere:true});
+    assert_eq!(p.scene_inputs().count(),9);
+    g.budget.vertices*=2;
+    g.passes.push(p);
+    check(&g).unwrap();
+    assert_eq!(g.structure(&caps(),&caps(),&Map::new()).unwrap().bytes, g.budget.bytes);
 }

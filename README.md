@@ -8,6 +8,8 @@ Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
 [Live runtime inspection](docs/live.md): discover running development games, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)) and [verification records](docs/evidence/).
 
+PsychoEngine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
+
 ## Install
 
 Linux / macOS:
@@ -108,10 +110,12 @@ Run [Echo](tests/fixtures/echo.psy) in a fresh directory to exercise the full pi
 ```sh
 ./scripts/with-env python3 scripts/author.py tests/fixtures/echo.psy --out target/my-echo --browser
 ./pe verify target/my-echo/echo/dist/web
-./pe serve target/my-echo/echo/dist/web --port 4180
+./pe serve target/my-echo/echo/dist/web --port 4181
 ```
 
 `target/my-echo/author.json` records the session, revision, build, export path, input hashes, checks, and evidence. Pass `ENGINE_STATE="$PWD/target/my-echo/state"` to continue that session, omit `--browser` for native routes alone, or pass `--preview` to keep builds in the project store.
+
+To defer browser testing, omit `--browser`, then run `./scripts/with-env python3 scripts/replay-routes.py --engine target/release/engine target/my-echo` with the original session and build. The script verifies both copies of the build, compares recorded commands, checks and final digests, and updates `author.json` only after every route agrees. Repeat the command to check the evidence again without replaying completed routes.
 
 For direct CLI authoring:
 
@@ -169,6 +173,8 @@ The [plugin registry](PLUGINS.md) and [generated catalog](CATALOG.md) live in th
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 
+Use [the Fab export audit](docs/fab.md#static-export-checks) to check the licensed sources used by each local project. An acquisition receipt applies to the named project. It does not travel with a copy of the source tree. No raw Fab catalog or downloadable source packs belong in an export. The five games also use engine-generated geometry, effects, layout, motion and behavior.
+
 ## Example games
 
 The five example programs in `examples/programs/` include their Psychoscript, scenes, UI, and asset metadata.
@@ -185,8 +191,10 @@ Verify and serve any exported player or packaged collection locally with:
 
 ```sh
 ./pe verify <export-or-collection-dir>
-./pe serve <export-or-collection-dir> --port 4179
+./pe serve <export-or-collection-dir> --port 4180
 ```
+
+For the separately built reference collection, use `../outputs/play213` as the directory and open [the collection](http://127.0.0.1:4180/) in a WebGPU-capable browser. Use Ctrl+C to stop the server.
 
 ## Build from source
 
@@ -221,9 +229,9 @@ Use fresh output directories for independent runs. The default Rust suite exclud
 |---|---|
 | Setup | [Install & versions](docs/install.md) · [Browser runtime](docs/browser-runtime.md) · [Live inspection](docs/live.md) · [Distribution](docs/distribution.md) · [Cross-builds](docs/cross-build.md) |
 | Gameplay | [SDK](docs/sdk.md) · [Shared rules](docs/libraries.md) · [NPC perception](docs/npc.md) · [Physics](docs/physics.md) · [Navigation](docs/navigation.md) · [Gameplay queries](docs/scene-queries.md) |
-| Presentation | [Portable JSX UI](docs/portable-ui.md) · [Audio](docs/audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) |
-| Extensions | [Plugin registry](PLUGINS.md) · [Catalog](CATALOG.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
+| Presentation | [Portable JSX UI](docs/portable-ui.md) · [Audio](docs/audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) · [Gameplay capture](docs/gameplay-recording.md) · [Offline review](docs/presentation-review.md) · [Contact comparisons](docs/locomotion.md#checking-two-movement-policies) |
+| Extensions | [Pinned development SDK](docs/plugin-sdk.md) · [Plugin registry](PLUGINS.md) · [Catalog](CATALOG.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
 | Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Streaming](docs/cells.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
 | Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Characters](docs/characters.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
 | Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Color & focus](docs/grading.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
-| Production | [Film](docs/cinema.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) · [Evidence](docs/evidence/) |
+| Production | [Film](docs/cinema.md) · [Audio](docs/audio.md) · [VFX](plugins/vfx/README.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) · [Evidence](docs/evidence/) |

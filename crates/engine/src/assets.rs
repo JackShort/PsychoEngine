@@ -165,7 +165,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let format=path.extension().and_then(|s|s.to_str()).context("missing file extension")?.to_ascii_lowercase();
     let surface=a["settings"].opt("kind")==Some("surface");
     if surface{
-        ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"zip"),"use a PNG, JPEG, WebP, TGA or ZIP for a named surface");
+        ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"zip"|"glb"),"use a PNG, JPEG, WebP, TGA, GLB or ZIP for a named surface");
         ensure!(!a["settings"].flag("interface"),"import UI images and PBR surfaces separately");
     }
     let convert=matches!(format.as_str(),"fbx"|"zip")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);
@@ -220,9 +220,15 @@ pub fn inspect(root:&Path,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         let name=a.text("id")?;
         let v=p.assets.get(name).context("unknown asset")?;
         let mut result = json!({"asset":v,"id":name,"users":users(p,name),"revision":rev});
-        if a.flag("verify") {
+        if a.flag("verify") || a.flag("variants") {
             // Re-read and validate the exact blob exposed to a package cooker.
-            result["sha256"]=json!(crate::pack::sha(&bytes(root,v)?));
+            let data = bytes(root,v)?;
+            result["sha256"]=json!(crate::pack::sha(&data));
+            if a.flag("variants") {
+                result["variants"] = Value::Array(
+                    crate::surfaces::leaf_clusters::fingerprints(name, v, &data)?
+                );
+            }
         }
         Ok(result)
     }else{

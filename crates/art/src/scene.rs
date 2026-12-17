@@ -94,6 +94,7 @@ impl Placement{
 #[serde(rename_all="camelCase")]
 pub struct Manifest{
  pub version:u32,pub pages:Vec<Page>,
+ #[serde(default,skip_serializing_if="zero")]pub background_width:u32,
  #[serde(default,skip_serializing_if="crate::visual::Catalog::is_empty")]pub visuals:crate::visual::Catalog,
  #[serde(default)]pub prototypes:Vec<Prototype>,
  #[serde(default,skip_serializing_if="Vec::is_empty")]pub prototype_hierarchy:Vec<crate::refinement::Group>,

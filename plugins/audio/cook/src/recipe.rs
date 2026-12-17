@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 fn yes() -> bool {
     true
 }
+fn off(value: &bool) -> bool {
+    !value
+}
 fn one() -> usize {
     1
 }
@@ -110,6 +113,8 @@ pub struct Args {
     pub images: bool,
     #[serde(default = "yes")]
     pub reference_audio: bool,
+    #[serde(default, skip_serializing_if = "off")]
+    pub scan_clicks: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,6 +209,10 @@ pub enum Op {
     },
     Reverse {
         input: String,
+    },
+    RepairClicks {
+        input: String,
+        regions: Vec<crate::clicks::Region>,
     },
     Gain {
         input: String,
@@ -322,6 +331,7 @@ impl Op {
             | Split { input, .. }
             | Fade { input, .. }
             | Reverse { input }
+            | RepairClicks { input, .. }
             | Gain { input, .. }
             | Normalize { input, .. }
             | Pitch { input, .. }
@@ -456,6 +466,11 @@ impl Op {
                 n
             }
             Reverse { .. } => n,
+            RepairClicks { regions, .. } => {
+                more = crate::clicks::validate(regions, n)?;
+                scratch = 1024;
+                n
+            }
             Gain { db, .. } => {
                 range(*db, -120., 48., "db")?;
                 n
@@ -816,6 +831,14 @@ impl Args {
             peak_frames <= MAX_LIVE,
             "peak working frame budget exceeded",
         )?;
+        if self.scan_clicks {
+            work += 6 * frames[&output] as u64;
+            if let Some(before) = &self.compare {
+                if before != &output {
+                    work += 6 * frames[before] as u64;
+                }
+            }
+        }
         check(work <= MAX_WORK, "recipe work budget exceeded")?;
         Ok(Plan {
             order,

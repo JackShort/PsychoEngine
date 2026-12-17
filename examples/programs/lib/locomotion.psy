@@ -1,0 +1,38 @@
+// Add an indexed character under its own ID, leaving the clip source in place.
+// Pass the returned revision to the next authoring operation.
+async function indexLocomotion({source,id,base=ctx.revision,profile=true}){
+  if(!id||!source||id===source)throw Error("Choose different source and motion asset IDs")
+  const original=(await call("asset.inspect",{revision:base,id:source,verify:true})).asset
+  const cfg=original.settings
+  if(original.format!=="model"||!cfg.report?.skins||!cfg.report?.clips?.length)
+    throw Error("Expected a prepared skinned model with animation clips")
+  const settings={}
+  const earlier=cfg.recipe||cfg
+  for(const k of ["triangles","coarseTriangles","mergeStatic","threshold"])
+    if(k in earlier)settings[k]=earlier[k]
+  settings.locomotion=profile
+  let cursor=null,existing=false
+  do{
+    const q=await call("asset.list",{revision:base,search:id,limit:64,...(cursor?{cursor}:{})})
+    existing=q.rows.some(row=>row.id===id)
+    cursor=q.cursor
+  }while(!existing&&cursor)
+  const revision=existing?base:(await call("models.prepare",{
+    base,id,source,settings,requestKey:ctx.task+"/locomotion/"+id
+  })).revision
+  const data=(await call("asset.inspect",{revision,id,verify:true})).asset
+  const meta=data.settings
+  function same(a,b){
+    if(a===b)return true
+    if(!a||!b||typeof a!=="object"||typeof b!=="object"||Array.isArray(a)!==Array.isArray(b))return false
+    const keys=Object.keys(a)
+    return keys.length===Object.keys(b).length&&keys.every(k=>Object.hasOwn(b,k)&&same(a[k],b[k]))
+  }
+  const parent=meta?.inputs?.[0]
+  if(data.format!=="model"||parent?.id!==source||parent.digest!==original.digest||
+    meta.inputs.length!==1||!same(settings,meta.recipe)||
+    ["author","license","distribute"].some(k=>data[k]!==original[k])||
+    !meta.report?.locomotion?.samples)
+    throw Error("Motion data, source or recipe changed. Choose an unused ID and review the new asset.")
+  return {revision,id,digest:data.digest,existing,index:meta.report.locomotion}
+}

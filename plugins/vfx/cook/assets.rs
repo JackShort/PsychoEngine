@@ -6,6 +6,7 @@ const LIBRARY:&[(&str,&str)]=&[
     ("waterfall",include_str!("../presets/waterfall.json")),
     ("campfire",include_str!("../presets/campfire.json")),
     ("cooling-sparks",include_str!("../presets/cooling-sparks.json")),
+    ("prism-fan",include_str!("../presets/prism-fan.json")),
     ("leaves",include_str!("../presets/leaves.json")),
     ("trail",include_str!("../presets/trail.json")),
     ("wheel-spray",include_str!("../presets/wheel-spray.json")),
@@ -25,7 +26,7 @@ pub fn describe()->Value{
             "binding":"Use asset on an update or shape. It names a resource with type and data. External dependencies require a SHA-256 digest of canonical resource JSON."},
         "link":{"method":"compose","args":{"id":"grove","members":[{"id":"oak","preset":"leaves"},{"id":"fire","preset":"campfire"}]},
             "runtime":["start","startSet"],"selection":"pass member key as effect. Prefix parameters, emitters and programs with member ID and a dot"},
-        "limits":{"slots":SLOTS,"emitters":EMITTERS,"programs":8,"updatesPerEmitter":16,"params":16},
+        "limits":{"slots":SLOTS,"emitters":EMITTERS,"programs":8,"updatesPerEmitter":16,"combinedSpawnAndUpdateSteps":16,"params":16},
         "example":{"preset":"waterfall","seconds":4,"params":{"flow":2}},
         "patch":{"changes":[{"path":"emitters/spray/capacity","value":64}]},
         "source":"Pass args.effect, args.preset, or an input named source. Supply args.expected for a patch or variant."})

@@ -1,5 +1,45 @@
 # Audio verification
 
+## Core 213 playback and editing
+
+The [six-stage result](../../docs/evidence/sdk213/g18.json) uses Audio 0.3.0 with a sealed macOS arm64 host and a WebGPU player. The recording came from an original instrument in a running, muted browser game. The edit produced a 48,000-frame loop from 60,000 frames at 48 kHz. Each live comparison recorded 128,160 frames. The edited capture changed, and restoring the source reproduced the first WAV byte for byte. Read-only and bad-checksum writes were denied. The sustained graph received two edits, with one start, one stop and no dropped events. The film and block comparisons measured zero sample error. These checks do not measure the output device.
+
+## Click repair in Audio 0.3.0
+
+The [click test](tests/clicks.py) installs Audio on a sealed SDK in a blank project and imports a synthetic stereo phrase with two known faults. Use a fresh path for the first command. The second reopens the prepared game on the same SDK and needs Chromium, WebGPU, Web Audio and Playwright. Both commands use the installed [Psychoscript program](examples/clicks.psy).
+
+```sh
+python3 -B plugins/audio/tests/clicks.py --sdk "$ENGINE_SDK" \
+  --package "$AUDIO_PACKAGE" --out target/audio-clicks
+python3 -B plugins/audio/tests/clicks.py --sdk "$ENGINE_SDK" \
+  --package "$AUDIO_PACKAGE" --out target/audio-clicks --browser
+```
+
+Start with `source.wav`, `repaired.wav` and `reference.wav`. The source contains one damaged sample on the left and four on the right. Only the damaged source enters the repair. The independent clean reference scores the result. `prepared.json` records each repaired sample's absolute error in PCM16 codes. `matrix/matrix.json` covers 64 separate regions of one to eight frames on swept tones. A separate check rejects overlapping selections and stale source, recipe and output hashes before saving.
+
+Listen to `before.wav`, `after.wav` and `restored.wav` at the same volume. Each is a 52,800-frame effects-bus recording of two scheduled plays with 50 ms guards. The fixture locates the defects in both repeats, saves the approved document and baked candidate during play, tests read-only control denial, switches one cue and restores it. `compare.json` contains the camera, sample interval, bounding frame stamps, scheduled events and live levels for each recording. The test compares both PCM16 and float audio on restoration and checks that the ambient voice continues through the audition.
+
+Finally, a gameplay key starts a recurring sound. `listen.json` and `gameplay.wav` cover a separate 1.8-second tap without scheduled playback events. This test checks the spacing and channels of the two impulses through the actual game route. `report.json` records the instance ID, the build and revision pins, the continuing voice and the number of incomplete attempts. When present, `interrupted.json` retains those incomplete intervals. The fixture measures the running mixer in a muted browser. It makes no claim about speaker output or sound-device health.
+
+On SDK 213 the scheduled pair contained four detected impulses before repair and zero during preview. Ten channel samples changed across the two repeats. The original and restored waveforms matched byte for byte. The peak moved from −4.38 to −13.27 dBFS while full-window ungated loudness moved from −20.02 to −20.09 LKFS. The waveform image uses gated integrated loudness, which can differ from those live meter values. A separate gameplay capture contained four pairs of impulses at the expected 9,120-frame separation. The sweep test recovered all 288 damaged samples to within one PCM16 code and left 47,712 samples unchanged. These figures apply to the synthetic inputs in this test.
+
+## Moving sources in Audio 0.2.0
+
+The [Doppler test](tests/doppler.py) installs the local release on a matching sealed SDK. Use fresh output for the first command. The second command reopens that exact exported project, mixes the same events through the player and film mixer, then uses a muted browser on loopback. It needs Chromium, WebGPU, Web Audio and Playwright. The browser fixture taps only the running game's effects bus.
+
+```sh
+python3 -B plugins/audio/tests/doppler.py --sdk "$ENGINE_SDK" \
+  --package "$AUDIO_PACKAGE" --out target/audio-motion
+python3 -B plugins/audio/tests/doppler.py --sdk "$ENGINE_SDK" \
+  --package "$AUDIO_PACKAGE" --out target/audio-motion --browser
+```
+
+Listen to `control/control.wav` and `flyby/flyby.wav` on the same volume setting. The second pass drops in pitch as it crosses the listener. The stereo trajectory, room sends, instruments and gain definitions are identical. Compare `waveform.png` and `spectrogram.png` on shared axes. The peak, clipping and loudness measurements in `comparison.json` come from those two offline files.
+
+The calibrated reader uses a 44.1 kHz loop at 440 Hz. On SDK 212 its 48 kHz mix measured 533.286 and 374.491 Hz with a source approaching and receding at 60 m/s, 478.484 and 401.516 Hz with the listener moving at 30 m/s, and 440.000 Hz when they moved together. The absolute schedule, restored state and cropped suffix matched the game PCM. The exported player matched all 16 native checkpoints. A separate two-door fixture checks the first and last leg of the path, switching between open and closed routes without inducing pitch changes when both endpoints are still.
+
+The nine-voice case exercises six score starts, a section change and three moving emitters together. It expects 32 commands, one deferred pitch target and its recovery on the next tick. The regular flyby uses two voices. The `report.json` file identifies the guest release, player, build and schedule results. The optional browser run writes `film.json` and `live.json`. Its three measured intervals follow one held reader at rest, moving away and moving together. Inspect `interrupted`, sample ranges, source wraps and the unchanged voice start. A recorded game bus cannot establish physical speaker quality or device latency.
+
 ## Sealed SDK 197
 
 **All six G18 phases passed on the same public SDK and Audio 0.1.0 package.** The [receipt](tests/review/core197/report.json) and [phase records](tests/review/core197/progress.json) pin the host, player, module, scripts and captured data. The test used a muted browser on the local Mac. It measured the in-game sample stream. Physical speaker output and other devices remain unmeasured.
@@ -43,7 +83,7 @@ python3 -B plugins/audio/tests/g18.py \
 A sealed SDK supplies its launcher, native binary, player, live tools and film mixer together. The runner checks hashes of the selected runtime files against `sdk.json`. The package and output paths stay outside that read-only directory.
 
 ```sh
-export ENGINE_SDK=/path/to/OuterEngineSDK/core-N
+export ENGINE_SDK=/path/to/PsychoEngineSDK/core-N
 export AUDIO_PACKAGE="$PWD/target/audio-package-09"
 "$ENGINE_SDK/scripts/with-env" python3 -B plugins/audio/tests/g18.py \
   --out "$PWD/target/audio-cook/g18-N"

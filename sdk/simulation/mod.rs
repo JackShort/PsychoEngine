@@ -34,6 +34,7 @@ pub mod raw {
         get_range:"psy_v2_get_range",
         get_batch:"psy_v2_get_batch",
         set:"psy_v2_set",
+        set_prefix:"psy_v2_set_prefix",
         pose:"psy_v2_pose",
         bone:"psy_v2_bone",
         joint_read:"psy_v2_joint_read",
@@ -202,7 +203,16 @@ pub fn get_range<T: Words>(
         ) != 0
     }
 }
+// Range reads can have dynamic tags and offsets. Let the compiler share
+// their validation between callers, even in size-optimized Wasm.
 fn range_selector<T: Words>(kind: u32, start: usize, count: usize) -> u32 {
+    checked_selection::<T>(kind, start, count)
+}
+
+// For prefix writes the offset is always zero and the tag is usually known.
+// Keep those constants visible without forcing a larger body at read sites.
+#[inline(always)]
+fn checked_selection<T: Words>(kind: u32, start: usize, count: usize) -> u32 {
     let width = match kind {
         RANGE_F32 | RANGE_I32 | RANGE_U32 | RANGE_BOOL | RANGE_ENTITY => 1,
         RANGE_VEC2 => 2,
@@ -269,6 +279,23 @@ pub fn set<T: Words>(entity: u32, component: u32, field: u32, value: &T) {
             field as usize,
             ptr(value),
             words::<T>(),
+        );
+    }
+}
+/// Replace a whole component array. Copy the supplied complete elements
+/// and clear every remaining wire word to zero (including on an empty
+/// slice). The tail must satisfy the schema, including bounds. Only send
+/// a full-length slice for quaternion arrays. Invalid writes abort the call.
+#[inline(always)]
+pub fn set_prefix<T: Words>(entity: u32, component: u32, field: u32, kind: u32, src: &[T]) {
+    let packed = checked_selection::<T>(kind, 0, src.len());
+    unsafe {
+        raw::set_prefix(
+            entity as usize,
+            component as usize,
+            field as usize,
+            src.as_ptr() as usize,
+            packed as usize,
         );
     }
 }

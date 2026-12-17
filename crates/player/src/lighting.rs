@@ -4,6 +4,8 @@ use super::gpu::*;
 use bytemuck::{Pod,Zeroable};
 use serde_json::{json,Value};
 mod tiles;
+mod rigid;
+mod partition;
 
 #[derive(Clone,Copy,Default,Pod,Zeroable)]
 #[repr(C)]
@@ -70,7 +72,10 @@ pub(crate) fn unpack_probes(bytes:&[u8])->Vec<f32>{
 fn mid(a:&BoxProxy)->Vec3{(Vec4::from_array(a.min)+Vec4::from_array(a.max)).truncate()*0.5}
 /// Depth-first stackless traversal. A miss jumps to the next sibling, or exits the root.
 /// A leaf stores the material regardless of which visual page is resident.
-fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy]){
+fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize){
+    flatten_impl::<false>(out,primitives,plane_count);
+}
+fn flatten_impl<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize){
     if primitives.is_empty(){return}
     let start=out.len();
     if primitives.len()==1{
@@ -78,7 +83,12 @@ fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy]){
         // Interior nodes have hi.w=0. Leaf hi.w is the mean opacity.
         // Keep the GPU hierarchy at 48 bytes per node.
         let coverage=if node.albedo[3]<0.{(-node.albedo[3]).clamp(1e-5,1.)}else{1.};
-        node.min[3]=(start+1)as f32;node.albedo[3]=node.max[3];node.max[3]=coverage;
+        // Dynamic leaves with a narrow phase carry a private row number
+        // in place of a positive source tag. Emission remains independent.
+        node.albedo[3]=node.max[3];
+        let tag = -node.min[3];
+        node.max[3]=if tag>=2. && tag<=plane_count as f32+1. && tag.fract()==0. {tag}else{coverage};
+        node.min[3]=(start+1)as f32;
         out.push(node);return
     }
     let mut lo=Vec3::splat(f32::MAX);let mut hi=-lo;
@@ -87,11 +97,14 @@ fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy]){
     }
     let span=hi-lo;
     let axis=if span.x>span.y&&span.x>span.z{0}else if span.y>span.z{1}else{2};
-    let k=primitives.len()/2;
-    primitives.select_nth_unstable_by(k,|a,b|mid(a)[axis].total_cmp(&mid(b)[axis]));
+    let k=if SURFACE{partition::split(primitives,lo,hi)}else{None}.unwrap_or_else(||{
+        let k=primitives.len()/2;
+        primitives.select_nth_unstable_by(k,|a,b|mid(a)[axis].total_cmp(&mid(b)[axis]));
+        k
+    });
     out.push(BoxProxy::bounds(lo,hi,Vec3::ZERO,0,0.));
     let (left,right)=primitives.split_at_mut(k);
-    flatten(out,left);flatten(out,right);
+    flatten_impl::<SURFACE>(out,left,plane_count);flatten_impl::<SURFACE>(out,right,plane_count);
     out[start].min[3]=out.len()as f32;
 }
 pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
@@ -130,6 +143,7 @@ fn dirty_lamps(pending:&mut [u32],frame:&Frame,old:&[Radiance],now:&[Radiance]){
     }
 }
 pub struct Transport{
+ rigid:rigid::Records,
  pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
@@ -180,14 +194,14 @@ impl Transport{
    let common=B::STORAGE|B::COPY_DST;
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
-   let acceleration=empty(d,"occluder hierarchy",common,8192*48);
+   let acceleration=empty(d,"occluder hierarchy",common,rigid::ROWS*48);
    let lights=empty(d,"local lights",common|B::UNIFORM,64*std::mem::size_of::<Radiance>());
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
    let heights=upload(d,"terrain heights",B::STORAGE,&terrain);
    let changes=empty(d,"GI dirty cells",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
-   let mut statics=Vec::new();flatten(&mut statics,&mut manifest.proxies.clone());
-   Self{probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,heights,changes,statics,
+   let mut statics=Vec::new();flatten(&mut statics,&mut manifest.proxies.clone(),0);
+   Self{rigid:rigid::Records::default(),probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,bytes}
  }
@@ -208,7 +222,7 @@ impl Transport{
     self.bright.truncate(lights.len());
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32){
+ pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)])){
     let step=if self.compact{1.65}else{1.22};
     let center=vec3(focus.x.clamp(-56.,56.),0.,focus.z.clamp(-56.,56.));
     let width=self.dims[1][0]as f32;
@@ -240,12 +254,13 @@ impl Transport{
         dirty_lamps(&mut self.pending,f,&self.bright,lights)
     }
     if relight||changed{self.assign(q,lights)}
-    let previous_nodes=self.nodes.len();
+    let previous_nodes=self.nodes.len()+self.rigid.rows.len();
+    self.rigid.prepare(self.statics.len(),&mut dynamic,offset,planes);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
     // Mark both ends of a moving proxy. A regular refresh schedule handles more distant cells.
     if !changed {
        for (old,now) in self.last.iter().zip(&dynamic){
-         if mid(old).distance_squared(mid(now))<0.00036&&old.albedo==now.albedo&&old.max[3]==now.max[3]{continue}
+         if mid(old).distance_squared(mid(now))<0.00036&&old.albedo==now.albedo&&old.max[3]==now.max[3]&&!self.rigid.changed(old,now){continue}
          for p in [mid(old),mid(now)]{
             for k in 0..2{
                let grid=if k==0{f.grid0}else{f.grid1};
@@ -264,7 +279,11 @@ impl Transport{
        }
     }
     self.last.clone_from(&dynamic);
-    flatten(&mut self.nodes,&mut dynamic);
+    if self.rigid.rows.len() >= 16 {
+        flatten_impl::<true>(&mut self.nodes,&mut dynamic,self.rigid.rows.len());
+    }else{
+        flatten(&mut self.nodes,&mut dynamic,self.rigid.rows.len());
+    }
     let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
     let rate=if high_rays>0{1}else if self.compact{6}else{5};
     f.trace=[self.count as u32,rays,rate,changed as u32];
@@ -310,7 +329,8 @@ impl Transport{
     }
     self.rays=if f.settings[3]==2&&f.counts[3]>0{0}else{refreshed};
     let valid_nodes=self.nodes.len();
-    if previous_nodes>valid_nodes { self.nodes.resize(previous_nodes,BoxProxy::default()); }
+    self.nodes.extend_from_slice(&self.rigid.rows);
+    if previous_nodes>self.nodes.len() { self.nodes.resize(previous_nodes,BoxProxy::default()); }
     if !self.nodes.is_empty(){q.write_buffer(&self.acceleration,0,bytemuck::cast_slice(&self.nodes))}
     self.nodes.truncate(valid_nodes);
     q.write_buffer(&self.changes,0,bytemuck::cast_slice(&self.pending));
@@ -320,7 +340,7 @@ impl Transport{
            "resolution":self.reflection_map.width.saturating_sub(2),"storage":[self.reflection_map.width,self.reflection_map.height,self.reflection_map.texture.depth_or_array_layers()],
            "source":"box-projected scene proxies, terrain and live lighting","timing":"included in indirect"},
         "grids":self.dims,"probeStride":PROBE_SIZE,"probes":self.count,"raysScheduled":self.rays,"dynamicBounds":self.last.len(),
-        "nodes":self.nodes.len(),"maskedBounds":self.nodes.iter().filter(|n|n.max[3]>0.&&n.max[3]<1.).count(),"invalidated":self.changed,"bytes":self.bytes,"lightOverflow":self.coverage.overflow,"lights":self.bright.len()});
+        "orientedLeaves":self.rigid.rows.len(),"orientedFallbacks":self.rigid.fallbacks,"nodes":self.nodes.len(),"maskedBounds":self.nodes.iter().filter(|n|n.max[3]>0.&&n.max[3]<1.).count(),"invalidated":self.changed,"bytes":self.bytes,"lightOverflow":self.coverage.overflow,"lights":self.bright.len()});
     if self.coverage.overflow>0{
        report["partialLightSlots"]=json!(tiles::Coverage::indices(self.coverage.partial()));
        report["omittedLightSlots"]=json!(tiles::Coverage::indices(self.coverage.omitted()));
@@ -359,7 +379,7 @@ impl Transport{
     let mut leaf=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::ONE,8,0.37);
     leaf.albedo[3]= -0.23;
     let mut nodes=vec![];
-    flatten(&mut nodes,&mut[leaf]);
+    flatten(&mut nodes,&mut[leaf],0);
     assert_eq!((nodes[0].max[3],nodes[0].albedo[3]),(0.23,0.37));
  }
  #[test]fn tree(){
@@ -368,7 +388,7 @@ impl Transport{
        let p=vec3(d.f(-10.,10.),d.f(-2.,2.),d.f(-8.,8.));
        src.push(BoxProxy::bounds(p,p+Vec3::ONE,Vec3::ONE,i,0.))
     }
-    let mut out=vec![];flatten(&mut out,&mut src[..50]);flatten(&mut out,&mut src[50..]);
+    let mut out=vec![];flatten(&mut out,&mut src[..50],0);flatten(&mut out,&mut src[50..],0);
     assert_eq!(out.len(),198);
     assert_eq!(out[0].min[3],99.);
     assert_eq!(out[99].min[3],198.);

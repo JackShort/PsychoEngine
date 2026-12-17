@@ -3,8 +3,10 @@
 Turn a recording into a loop, design a new instrument, or compare two clips on one time scale. Audio runs inside the engine's authoring sandbox. It consumes named project files by value. It has no device, microphone or network access.
 
 - [Edit and compare](editing.md) covers the frame clock, branching, WAV formats, operators, analysis and cost limits.
+- [Repair an interior click](clicks.md) locates short impulses in a clip and the live game bus. Review an exact channel and range, save a new asset and listen on the same running instance.
 - [Generate and sustain](synthesis.md) covers seeded sources, reusable DSP nodes and sample-clock automation.
 - [Arrange a game mix](arrangements.md) covers adaptive scores, sample readers, acoustic probes, arrival timing and room returns.
+- [Sound in motion](arrangements.md#sound-in-motion) follows a passing motor and its wake with two sustained voices. Inspect the pitch ratio, the selected path and any clamping on each tick.
 
 ## First sound
 

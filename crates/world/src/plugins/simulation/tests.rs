@@ -600,7 +600,8 @@ fn prepared_imports_keep_wasm_order_and_fresh_stores() {
     assert!(Plugin::from_wat(auth.clone(), auth.capabilities, &wrong_type).is_err());
 }
 #[test]
-fn actor_view_none_preserves_validated_extension_targets() {
+fn actor_view_filters_preserve_validated_extension_targets() {
+    for view in [json!("none"), json!({"ids":["future"],"fields":["translation"]}), json!({"ids":[]})]{
     let mut p = scenario(
         counter(),
         json!({"meter":{"Slot":{"depth":3,"tag":"sample"}}}),
@@ -619,12 +620,13 @@ fn actor_view_none_preserves_validated_extension_targets() {
         .sdk
         .as_mut()
         .unwrap()
-        .actor_view = Some(serde_json::from_value(json!("none")).unwrap());
+        .actor_view = Some(serde_json::from_value(view).unwrap());
     let mut r = run(&p);
     r.advance(4).unwrap();
     let game = r.state.play.as_ref().unwrap();
     assert_eq!(game.state["value"].as_f64(), Some(6.));
     assert_eq!(game.poses["sample"].translation, [0., 0., 6.]);
+    }
 }
 #[test]
 fn hook_timing_is_opt_in_exclusive_and_not_authoritative() {
@@ -871,3 +873,83 @@ fn component_window_types_keep_whole_elements() {
 mod input;
 
 mod batch;
+mod prefix;
+#[test]
+fn fuel_peaks_cover_unsampled_ticks_and_keep_the_earliest_tie() {
+    let plug = guest(
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "state_ptr") (result i32) i32.const 128)
+            (func (export "step") (param i32) (result i32) (local $tick i32) (local $i i32)
+                (local.set $tick (i32.add (i32.load (i32.const 128)) (i32.const 1)))
+                (i32.store (i32.const 128) (local.get $tick))
+                (if (i32.or (i32.eq (local.get $tick) (i32.const 6))
+                            (i32.eq (local.get $tick) (i32.const 9)))
+                  (then (loop $more
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $more (i32.lt_u (local.get $i) (i32.const 64))))))
+                i32.const 0))"#,
+        json!({"systems":["postPhysics"],"stateBytes":4}),
+    );
+    let run = |ticks: u32| plug.test_simulation("meter", &json!({"ticks":ticks})).unwrap();
+    let report = run(13);
+    let trace = report["hooks"].as_array().unwrap();
+    assert_eq!(trace.len(), 5);
+    assert_eq!(trace[4]["tick"], 13);
+    let peak = &report["hookPeaks"]["postPhysics"];
+    assert_eq!(peak["samples"], 13);
+    assert_eq!(peak["tick"], 6);
+    assert_eq!(peak["totalFuel"], report["fuel"]);
+    assert!(trace.iter().all(|v| v["postPhysics"]["fuel"].as_u64().unwrap() < peak["fuel"].as_u64().unwrap()));
+    for tick in [6, 9] {
+        assert_eq!(run(tick)["hooks"][4]["postPhysics"], peak["cost"]);
+    }
+    for name in ["prePhysics", "animation", "providers"] {
+        assert!(report["hookPeaks"][name].is_null());
+    }
+    let always = accumulator().test_simulation("meter", &json!({"ticks":600})).unwrap();
+    for name in ["prePhysics", "postPhysics"] {
+        assert_eq!(always["hookPeaks"][name]["samples"], 600);
+        assert_eq!(always["hookPeaks"][name]["tick"], 1);
+    }
+}
+#[cfg(feature = "compiler")]
+#[test]
+fn moving_terrain_rejects_bad_publish_before_tick_commits() {
+    for (post, size) in [("nan",8),("0.5",8),("-2000001",8),("0",4),("-4",8),("0",0)] {
+        let code=format!(r#"(module
+          (import "psy_v2" "publish" (func $pub (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "step") (param i32) (result i32)
+            i32.const 4 f32.const 3 f32.const {post} local.get 0 i32.const 1 i32.eq select f32.store
+            i32.const {key} i32.const 0 i32.const 8 i32.const {size} local.get 0 i32.const 1 i32.eq select
+            i32.const 0 i32.const 0 call $pub drop i32.const 0))"#,key=key("grid"));
+        let mut m=manifest(&code,json!({"systems":["prePhysics","postPhysics"],"channels":{"grid":{"maxBytes":8}}}));
+        m.capabilities.extend(["gpu.frame","gpu.channels","gpu.compute","gpu.terrain","gpu.storage"].map(String::from));
+        m.gpu=Some(serde_json::from_value(json!({"abi":1,"budget":{"bytes":1024,"invocations":1,"vertices":0},
+            "resources":{"surface":{"kind":"terrain","origin":[0,0],"extent":[2,2],"spacingMm":500,
+                    "originChannel":{"id":"grid","format":"f32"}},
+                "out":{"kind":"buffer","format":"f32","bytes":4}},
+            "passes":[{"id":"probe","stage":"compute","groups":[1,1,1],"workgroup":[1,1,1],
+             "bindings":[{"resource":"surface","name":"heights"},{"resource":"out","name":"result","access":"readWrite"}],
+             "source":"@compute @workgroup_size(1) fn cs_main(){ result[0] = heights[0]; }"}]
+        })).unwrap());
+        let plugin=Plugin::from_wat(m.clone(),m.capabilities,&code).unwrap();
+        let mut r=run(&scenario(plugin,json!({}),"return {step(f){f.state.attempt=true}}"));
+        let initial=r.recording();
+        if post=="-4" || size==0 {
+            r.step().unwrap();
+            assert_eq!(r.extension_publication_tick("meter","grid"),Some(1));
+            assert_eq!(r.extension_channel("meter","grid").unwrap().len(),size);
+            let recording=r.recording();
+            r.seek(0).unwrap();
+            r.step().unwrap();
+            assert_eq!(r.recording(),recording);
+        }else{
+            let err=r.step().unwrap_err();
+            assert!(err.contains("PostPhysics")&&err.contains("terrain surface")&&err.contains("originChannel"),"{err}");
+            assert_eq!(initial,r.recording());
+            assert!(r.extension_channel("meter","grid").is_none());
+        }
+    }
+}

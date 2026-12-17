@@ -1,4 +1,4 @@
-# Harbour · nine packages in one game
+# Harbour · nine simulation packages with optional VFX and Audio
 
 This is a small synthetic integration test. A launch leaves a pier, an animated guide reaches out, wind loads a sail, vegetation ages and a flock crosses the water. When the gate detaches, a tagged event transfers two cubic metres between liquid volumes. The route checks the gate’s actual clearance before opening the path. The assets are original testing geometry. The game has no marketplace requirements.
 
@@ -92,3 +92,19 @@ node tests/harbour/remove_fluids.mjs "$controls"
 ```
 
 The browser test compares every exported file and every measured simulation tick. For Standard and Compact it checks screenshots, submitted particles, weather, reported GPU memory and the active extension passes. The restored measurements must equal those of the original project.
+
+## Eleven active packages
+
+The `complete` composition in [compositions.json](../../compositions.json) adds the Audio and VFX packages to the same nine releases. It runs an actual waterfall and a continuous sound graph on the original route. The gate detaches at tick 18. On tick 19 the script increases flow and starts the chime 31 samples into that tick. It then changes brightness and pitch while the sound is playing and stops it at a scheduled offset. The native mix after restore is compared to the exported Wasm graph at seven different block sizes.
+
+Run these commands from the source root with a [verified SDK](../../docs/plugin-sdk.md), Node and the browser dependencies. Use a new output directory each time.
+
+```sh
+job="$(mktemp -d)/complete"
+python3 -B tests/harbour/effects.py "$job"
+"$ENGINE_HOME/scripts/with-env" node tests/harbour/capture.mjs "$job" standard
+"$ENGINE_HOME/scripts/with-env" node tests/harbour/capture.mjs "$job" compact
+python3 -B tests/harbour/effects_report.py "$job" > "$job/combined.json"
+```
+
+Read [the recorded result](../../docs/evidence/sdk212/README.md) and [the gameplay logic](effects.game.psy). The source checks and the separate nine-package suite above remain independent. The measured eleven-package configuration leaves just 80,000 unreserved system units per tick. Re-evaluate the project limits before increasing the active population.

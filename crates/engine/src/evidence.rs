@@ -254,6 +254,9 @@ fn validate_lighting_trial(a:&Value)->Result<()>{
     Ok(())
 }
 pub fn validate_workload(a:&Value)->Result<()>{
+    if let Some(hz)=a.get("frameLimit"){
+        ensure!(matches!(hz.as_u64(),Some(30|40|60|90|120)),"profile frameLimit must be 30, 40, 60, 90 or 120");
+    }
     if let Some(scale)=a.get("scale"){
         ensure!(scale.as_f64().is_some_and(|s|(0.46..=1.0).contains(&s)),"profile scale must be 0.46 to 1.0");
     }
@@ -332,7 +335,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let meta=json!({"operation":op,"build":a["build"],"verdict":result["verdict"],"profile":result["profile"],"captures":result["captures"]});
     let doc=Blob::make(db,"application/json",&serde_json::to_vec(&result)?,meta)?;
     let mut summary=json!({"evidence":doc.id});
-    for k in ["verdict","runner","revision","build","profile","tick","route","checks","status","image","captures","cause","reason","error","visibleFraction","occluders","metrics","summary","browser","adapter","viewport","probe","geometry"]{
+    for k in ["verdict","runner","revision","build","profile","tick","route","checks","status","image","captures","cause","reason","error","visibleFraction","occluders","metrics","pacing","summary","browser","adapter","viewport","probe","geometry"]{
         if let Some(v)=result.get(k){
             if v.to_string().len()<=32768{summary[k]=v.clone()}
         }
@@ -375,4 +378,14 @@ fn sweep_comparison_requires_matching_clocks_and_camera(){
     b.as_object_mut().unwrap().remove("capture");
     assert_eq!(compare_sweep(&b,&b,&mut fields)["matched"],false);
     assert!(fields.contains(&"missingCaptureMetadata"));
+}
+#[test]
+fn measurement_accepts_only_public_fixed_cadences(){
+    assert!(validate_workload(&json!({})).is_ok());
+    for hz in [30,40,60,90,120]{
+        assert!(validate_workload(&json!({"frameLimit":hz})).is_ok());
+    }
+    for bad in [json!(null),json!("90"),json!(60.5),json!(0),json!(50),json!(240)]{
+        assert!(validate_workload(&json!({"frameLimit":bad})).is_err());
+    }
 }

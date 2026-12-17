@@ -14,6 +14,9 @@ sys.path.insert(0,str(CORE/"scripts"))
 import release_env
 TARGET=CORE/"target"/"vfx-cook"
 TOOLS={
+    "previewBirth":"Trace one seeded particle birth with no simulation advance. Supply expected digest, event and eventIndex for particleEvent.",
+    "visibility":"Prepare private emitter and optional local row sweeps. Use describe topic visibility for frame-tagged measurement and limits.",
+    "previewDisplay":"Evaluate one presentation program on a committed row with the CPU interpreter. This does not measure the GPU.",
     "list":"Show all editable example effects. Use plugin.documents to list saved project sources.",
     "resource":"Validate an independent shape, curve, gradient or vector field and get a canonical, pinned JSON artifact.",
     "read":"Read resolved values, parent information, compiled layout and stable source IDs.",
@@ -57,6 +60,9 @@ def presentation():
         passes.append(op)
     data=dict(version=1,uniformBytes=frame,reservations=graph["budget"],resources=resources,passes=passes,
         grants=sorted(render.grants()),lightLimit=dict(standard=16,compact=8),
+        productVariant=graph["productVariant"],
+        sharedScene={"materialIds":dict(bytesPerInternalPixel=4,format="r32uint",
+            scope="Maximum shared across all passes and plugins. An absent surfaces product allows the host to omit this input.")},
         unmeasured=["GPU time","rasterized area","shared view copies","device alignment"])
     return graph,json.dumps(data,sort_keys=True,indent=2)+"\n"
 
@@ -100,11 +106,13 @@ def run(out):
     shutil.copyfile(TARGET/"wasm32-unknown-unknown/release/vfx_cook.wasm",product/"cook.wasm")
     for file in ["guest.wasm","cook.wasm"]:release_env.verify(product/file)
     info=json.loads(subprocess.check_output(["cargo","metadata","--format-version=1","--no-deps","--offline","--locked"],cwd=BASE/"cook"))
-    version=next(p["version"] for p in info["packages"] if p["name"]=="vfx-cook")
+    # Package-only notice revision. The cooker and its lock stay at 0.12.0.
+    cooker=next(p["version"] for p in info["packages"] if p["name"]=="vfx-cook")
+    version="0.12.1" if cooker=="0.12.0" else cooker
     manifest=json.loads((BASE/"sim/manifest.json").read_bytes())
     manifest.update(abi=2,profile="simulation-v2",version=version,targets=["headless","web"],
         capabilities=sorted(set(manifest["capabilities"]+render.grants())),gpu=graph)
-    files=["README.md","tests/cases.json",
+    files=["README.md","tests/cases.json","LICENSE","THIRD-PARTY-NOTICES.txt",
            *(p.relative_to(BASE).as_posix() for p in sorted((BASE/"examples").rglob("*.psy"))),*manifest["gpu"]["shaderFiles"].values(),
            *("presets/"+p.name for p in sorted((BASE/"presets").glob("*.json")))]
     if out!=BASE:
@@ -117,7 +125,7 @@ def run(out):
         **({"example":example(k)} if example(k) is not None else {})) for k,v in TOOLS.items()}
     meta=dict(schema=1,id="vfx",version=manifest["version"],engine="^0.1.0",title="Programmable visual effects",
         description="Editable multi-emitter systems with deterministic simulation, in-game controls and WebGPU presentation.",
-        targets=manifest["targets"],license="UNLICENSED",permissions=manifest["capabilities"],dependencies={},
+        targets=manifest["targets"],license="MIT",permissions=manifest["capabilities"],dependencies={},
         capabilities=["particles.simulate","vfx.author","vfx.inspect","vfx.render"],resources=manifest["limits"],
         docs="README.md",examples=["examples/probe.psy"],tests=["tests/cases.json"],
         files=sorted(set(files+["bin/cook.wasm","bin/guest.wasm"])),

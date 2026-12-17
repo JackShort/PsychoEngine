@@ -134,6 +134,36 @@ fn enabled(part: &Value) -> Result<Option<bool>> {
     }
 }
 
+/// Reproduce the candidate from a verified surface blob. The level-local
+/// destination slot is not part of the identity. No mesh or project changes.
+pub(crate) fn fingerprints(id: &str, asset: &Asset, data: &[u8]) -> Result<Vec<Value>> {
+    if asset.format != "surface" || !asset.distribute {
+        return Ok(vec![]);
+    }
+    let source = asset.settings["slot"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .context("surface has no source slot")?;
+    let Some((layer, packet)) = texture::prepare(data, source, id, 0)? else {
+        return Ok(vec![]);
+    };
+    let tiles = material::parse(&packet).map_err(anyhow::Error::msg)?;
+    let mut tiers = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        ensure!(tile.slot == 0, "expected a normalized material packet");
+        tiers.push(serde_json::json!({
+            "edge": tile.edge,
+            "bytes": tile.bytes.len(),
+            "sha256": crate::pack::sha(tile.bytes),
+        }));
+    }
+    Ok(vec![serde_json::json!({
+        "kind": "leafClusters", "version": 1, "id": layer.id,
+        "sourceId": id, "sourceDigest": asset.digest, "sourceSlot": source,
+        "digest": layer.digest, "flags": layer.flags, "tiers": tiers,
+    })])
+}
+
 /// Keep the source material and mesh records, verification and credits
 /// authoritative. Every generated ID is scoped under its source asset.
 pub(crate) fn apply(

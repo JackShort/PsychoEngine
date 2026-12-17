@@ -38,7 +38,7 @@ def check_restore(p):
     try:
         advance()
         lit=channels()
-        assert {k:v["used"] for k,v in lit.items()}==dict(lamps=1024,particles=1152,extras=288,veils=0)
+        assert {k:v["used"] for k,v in lit.items()}==dict(lamps=1024,particles=1152,extras=288,veils=0,display=0,sight=0)
         saved=c("run.snapshot",run=run,expectedTick=2,requestKey=key())["snapshot"]
         end=advance()
         clear=channels()

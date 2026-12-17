@@ -4,6 +4,8 @@ import subprocess
 import zlib
 from agent import *
 
+PACKAGE=Path(os.environ.get("AUDIO_PACKAGE",CACHE/"package"))
+
 def invoke(method, args, files):
     meta = dict(version=1, method=method, args=args, files=[
         dict(id=k,bytes=len(v),mime="application/json" if k=="recipe" else "audio/wav",sha256=digest(v))
@@ -11,7 +13,7 @@ def invoke(method, args, files):
     head = json.dumps(meta, separators=(",", ":")).encode()
     packet = struct.pack("<I",len(head)) + head + b"".join(files.values())
     native = subprocess.check_output([CACHE/"release/examples/cook"], input=packet)
-    wasm = subprocess.check_output(["node", PLUGIN/"tests/cook.mjs", CACHE/"package/bin/cook.wasm"], input=packet)
+    wasm = subprocess.check_output(["node", PLUGIN/"tests/cook.mjs", PACKAGE/"bin/cook.wasm"], input=packet)
     if native != wasm:
         i = next((i for i,(x,y) in enumerate(zip(native,wasm)) if x!=y), -1)
         raise AssertionError((i,len(native),len(wasm),native[i:i+100],wasm[i:i+100]))
@@ -58,6 +60,35 @@ def measure(data):
                 if n//10<i<9*n//10 and a<=0<b]
         return dict(frames=n,hz=48000*(len(rising)-1)/(rising[-1]-rising[0]))
 
+def recording():
+    """A seamless stereo phrase with two independent, known PCM injuries."""
+    dest=io.BytesIO()
+    with wave.open(dest,"wb") as w:
+        w.setparams((2,2,48000,0,"NONE","not compressed"))
+        for i in range(24000):
+            t=math.tau*i/48000
+            env=0.6-0.4*math.cos(2*t)
+            left=0.21*math.sin(220*t)+0.095*math.sin(330*t)+0.055*math.sin(660*t)
+            right=0.19*math.sin(440*t)+0.09*math.sin(332*t)-0.06*math.sin(220*t)
+            w.writeframesraw(struct.pack("<hh",round(left*env*32768),round(right*env*32768)))
+    clean=dest.getvalue()
+    damaged=bytearray(clean)
+    struct.pack_into("<h",damaged,44+7392*4,26311)
+    for i in range(16512,16516):
+        struct.pack_into("<h",damaged,44+i*4+2,-25123)
+    return clean,bytes(damaged)
+
+def compare_repair(clean,damaged,fixed):
+    assert len(clean)==len(damaged)==len(fixed)
+    edits=[]
+    for i,(a,b,c) in enumerate(zip(*(struct.iter_unpack("<h",z[44:]) for z in (clean,damaged,fixed)))):
+        if a==b:
+            assert a==c,(i,a,b,c)
+        else:
+            edits.append([i//2,i%2,abs(b[0]-a[0]),abs(c[0]-a[0])])
+    assert len(edits)==5 and max(r[3] for r in edits)<=4,edits
+    return edits
+
 
 def chain():
     effects=[
@@ -83,9 +114,11 @@ def run():
     operators=read(PLUGIN/"examples/chord.json")
     about,files,summary["describe"]=invoke("describe",{}, {})
     assert not files and about["examples"]["generated"]==operators
+    clean,damaged=recording()
     for title,args,sources in [
         ("chord",operators,{}),
-        ("loop",read(PLUGIN/"examples/loop.json"),{"take":tone(rich=True)})
+        ("loop",read(PLUGIN/"examples/loop.json"),{"take":tone(rich=True)}),
+        ("clicks",about["examples"]["clicks"],{"take":damaged})
     ]:
         plan,products,_=invoke("validate",args,sources)
         assert not products
@@ -104,6 +137,9 @@ def run():
         assert redo["parentHash"]==digest(previous["source"])
         assert reapplied["result"]==media["result"]
         summary[title]=dict(packet=h, products={k:digest(v) for k,v in media.items()})
+        if title=="clicks":
+            assert report["before"]["clicks"]["total"]==2 and report["after"]["clicks"]["total"]==0
+            summary[title]["modified"]=compare_repair(clean,damaged,media["result"])
         print(title,"verified",flush=True)
 
     hall=read(PLUGIN/"examples/hall.json")
@@ -114,6 +150,21 @@ def run():
     other,_,_=invoke("arrange",{},pinned)
     assert other==score
     assert score["budget"]["voices"]==3 and score["readers"][0]["readerFrames"]==48000
+
+    flyby=read(PLUGIN/"examples/flyby.json")
+    moving,_,summary["flyby"]=invoke("arrange",flyby,{})
+    assert moving["budget"]["voices"]==2 and moving["budget"]["parameters"]==12
+    emitter=flyby["acoustics"]["emitters"]["motor"]
+    emitter["source"]=dict(type="sample",file="waltz")
+    shifted,products,summary["movingReader"]=invoke("arrange",flyby,sources)
+    assert shifted==invoke("arrange",{},dict(sources,recipe=products["source"]))[0]
+    assert shifted["samples"]["waltz"]["sha256"]==digest(sources["waltz"])
+    emitter["pulse"]=True
+    try:
+        invoke("arrange",flyby,sources)
+        raise AssertionError("Doppler changed the fixed pulse release")
+    except ValueError as error:
+        assert "sustained" in str(error)
 
     tone_src=tone(24000)
     summary["independence"]={}

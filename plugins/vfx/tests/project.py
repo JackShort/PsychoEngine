@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from pinned import cli as native_cli
 import sys
 
 SDK=Path(os.environ['VFX_SDK']).resolve() if os.environ.get('VFX_SDK') else None
@@ -36,17 +37,17 @@ class Project:
         self.out=Path(out).resolve()
         self.path=self.out/"project"
         self.package=Path(package).resolve()
-        exe=Path(engine).resolve() if engine else (SDK/"bin/outer-engine" if SDK else ROOT/"target/release/engine")
+        exe=Path(engine).resolve() if engine else (native_cli(SDK) if SDK else ROOT/"target/release/engine")
         c=self.client=ScopedClient(exe,self.out/"state")
         self.sdk={}
         if SDK:
-            assert exe==SDK/"bin/outer-engine", "VFX_SDK conflicts with explicit engine"
+            assert exe==native_cli(SDK), "VFX_SDK conflicts with explicit engine"
             c.env["ENGINE_HOME"]=str(SDK)
             manifest=SDK/"sdk.json"
             pin=digest(manifest)
             assert pin==os.environ["VFX_SDK_SHA256"], "SDK pin mismatch"
             data=json.loads(manifest.read_bytes())
-            assert digest(exe)==data["files"]["bin/outer-engine"]["sha256"]
+            assert digest(exe)==data["files"][exe.relative_to(SDK).as_posix()]["sha256"]
             assert digest(SDK/"target/client/player_bg.wasm")==data["files"]["target/client/player_bg.wasm"]["sha256"]
             self.sdk=dict(sdk=pin,player=data["files"]["target/client/player_bg.wasm"]["sha256"])
         c.env.pop("ENGINE_SOCKET",None)
@@ -87,6 +88,8 @@ class Project:
                   config=result["files"]["config"]["id"],source=result["files"]["source"]["id"],
                   dryRun=dry,requestKey=key())
         if expected:args["expected"]=expected
+        if result["report"].get("graphics"):
+            args["buffers"]={k:result["files"][v["product"]]["id"] for k,v in result["report"]["graphics"].items()}
         applied=self.client("plugin.apply",**args)
         if not dry:self.rev=applied["revision"]
         return applied

@@ -4,7 +4,7 @@
 //! supplied to the last vertex stage, before any shader-only wind deformation.
 use super::overlay::Sketch;
 use super::*;
-use crate::visual::{MeasuredBatch, PosedJoint};
+use crate::visual::{MeasuredBatch, PosedJoint, VertexPayload};
 use art::cast::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -211,26 +211,29 @@ async fn visual_bounds(
     let Some(v) = &r.steady.world.visuals else {
         return Ok(());
     };
-    let batches: Vec<MeasuredBatch<'_>> = v.posed_batches(o.low, o.high,&lists.models);
+    let batches: Vec<MeasuredBatch<'_>> = v.posed_batches(o.low, o.high, &lists.models)?;
     let ranges = batches
         .iter()
         .map(|entry| entry.range.clone())
         .collect::<Vec<_>>();
     let data =
         vertices::<art::visual::ModelVertex>(r, &v.vertices, &v.indices, &ranges, budget).await?;
-    // Read only the span enclosing active targets for selected placements.
-    // Row headers and joint transforms are from the submitted instance palette.
-    let span = batches
-        .iter()
-        .flat_map(|b| &b.placements)
-        .flat_map(|p| p.morph_spans())
-        .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
-        .unwrap_or(0..0);
-    let first = span.start;
-    let deltas = gather(r, &v.deltas, &[span], 4, budget).await?;
+    // Both tick streams and morphs share the model delta buffer. Gather
+    // only the addressed words, even if their backing allocations are far apart.
+    let mut spans = Vec::new();
+    for (batch, vertices) in batches.iter().zip(&data) {
+        if let (Some((first, _)), Some((last, _))) = (vertices.first(), vertices.last()) {
+            for placed in &batch.placements {
+                charge(budget, vertices.len())?;
+                placed.spans(*first, *last, &mut spans)?;
+            }
+        }
+    }
+    VertexPayload::merge(&mut spans);
+    let bytes = gather(r, &v.deltas, &spans, 4, budget).await?;
+    let payload = VertexPayload::new(spans, bytes)?;
     for (span, vertices) in batches.iter().zip(&data) {
         for placed in &span.placements {
-            charge(budget, vertices.len())?;
             let b = output.entry(placed.tag).or_default();
             b.source = "visual";
             b.draws += 1;
@@ -240,7 +243,7 @@ async fn visual_bounds(
             }
             for (id, vertex) in vertices {
                 b.add(
-                    placed.apply(vertex, *id, first, &deltas)?,
+                    placed.apply(vertex, *id, &payload)?,
                     terrain,
                     o.ground_y,
                 )?

@@ -6,6 +6,7 @@ use image::{RgbaImage,ImageReader,imageops::FilterType,codecs::jpeg::JpegEncoder
 use art::material::{self,Layer};
 use crate::{assets,fab,error::{Args,id},project};
 use world::{Project,Asset};
+mod embedded;
 pub(crate) mod leaf_clusters;
 
 /// Exact integer accumulation is stable even on large uniform tiles. Weight
@@ -175,36 +176,57 @@ pub fn maps(files:&BTreeMap<String,Vec<u8>>,a:&Value)->Result<Maps>{
         alpha:find(files,"alpha",&["_opacity","_alpha"],a)?,
     })
 }
+/// A surface name owns its slot until explicitly moved. New automatic
+/// bindings are visual-only, even when the first free slot is a terrain role.
+fn binding(p:&Project,key:&str,request:&Value,settings:&Value,default_flags:u32)->Result<(u32,u32)>{
+    let used=p.assets.iter().filter(|(id,a)|a.format=="surface"&&*id!=key)
+        .map(|(_,a)|a.settings.int("slot",255)).collect::<Result<BTreeSet<_>>>()?;
+    let old=p.assets.get(key).filter(|a|a.format=="surface");
+    if let (Some(a),Some(b))=(request.get("slot"),settings.get("slot")){
+        ensure!(a==b,"conflicting slot and settings.slot");
+    }
+    let auto=request.get("slot").is_none()&&settings.get("slot").is_none();
+    let slot=if !auto{
+        request.int("slot",settings.int("slot",255)?)?
+    }else if let Some(prev)=old{prev.settings.int("slot",255)?}else{
+        (0..material::MAX_LAYERS as u32).find(|i|!used.contains(i)).context("all named surface slots are occupied")?
+    };
+    ensure!(slot<material::MAX_LAYERS as u32&&!used.contains(&slot),"missing, invalid or duplicate material slot {slot}");
+    let prior=if let Some(prev)=old.filter(|_|auto){prev.settings.int("flags",0)?}else{default_flags};
+    let mut flags=settings.int("flags",prior)?;
+    if settings.flag("visual")||auto&&(old.is_none()||prior&material::MODEL!=0){flags|=material::MODEL}
+    Ok((slot,flags))
+}
 /// Local images and map archives share the Fab cooker. An automatic slot
 /// belongs to the named Visual only and never changes a global terrain role.
 pub fn import_local(p:&Project,key:&str,format:&str,raw:&[u8],settings:&Value)->Result<(Vec<u8>,Value)>{
-    let used=p.assets.iter().filter(|(id,a)|a.format=="surface"&&*id!=key)
-        .map(|(_,a)|a.settings.int("slot",255)).collect::<Result<BTreeSet<_>>>()?;
-    let auto=settings.get("slot").is_none();
-    let slot=if auto{
-        (0..material::MAX_LAYERS as u32).find(|i|!used.contains(i)).context("all named surface slots are occupied")?
-    }else{settings.int("slot",255)?};
-    ensure!(slot<material::MAX_LAYERS as u32&&!used.contains(&slot),"missing, invalid or duplicate material slot {slot}");
     let fields=settings.get("maps");
     if let Some(names)=fields{
         ensure!(format=="zip"&&names.is_object(),"supply a ZIP to select map filenames");
     }
-    let set=if format=="zip"{
-        let files=archive(raw)?;
-        maps(&files,settings)?
-    }else{
-        Maps{color:Some(rgba(raw)?),..Default::default()}
+    let selection=if format=="glb"||settings.get("material").is_some(){
+        ensure!(matches!(format,"zip"|"glb"),"settings.material requires a GLB or ZIP");
+        Some(embedded::select(raw,settings)?)
+    }else{None};
+    let ordinary;
+    let set=if let Some(source)=&selection{&source.maps}else{
+        ordinary=if format=="zip"{
+            maps(&archive(raw)?,settings)?
+        }else{
+            Maps{color:Some(rgba(raw)?),..Default::default()}
+        };
+        &ordinary
     };
     let base=set.color.as_ref().context("missing albedo image. Set settings.maps.color to the archive member name")?;
     let alpha=set.alpha.is_some()||base.pixels().any(|p|p[3]<255);
-    let mut flags=settings.int("flags",if alpha{material::ALPHA}else{0})?;
-    ensure!(flags<material::MODEL,"surface flags use the five low bits");
-    if auto||settings.flag("visual"){flags|=material::MODEL}
+    ensure!(settings.int("flags",0)?<material::MODEL,"surface flags use the five low bits");
+    let (slot,flags)=binding(p,key,settings,settings,if alpha{material::ALPHA}else{0})?;
     let content=set.encode(slot,flags,settings)?;
-    let report=json!({"kind":"surface","slot":slot,"flags":flags,"visualOnly":flags&material::MODEL!=0,
+    let mut report=json!({"kind":"surface","slot":slot,"flags":flags,"visualOnly":flags&material::MODEL!=0,
         "levels":material::parse(&content).map_err(anyhow::Error::msg)?.iter().map(|t|t.edge).collect::<Vec<_>>(),"sourceSize":[base.width(),base.height()],
         "channels":{"color":true,"normal":set.normal.is_some(),"orm":set.orm.is_some(),
             "occlusion":set.ao.is_some(),"metallic":set.metallic.is_some(),"roughness":set.roughness.is_some(),"alpha":alpha}});
+    if let Some(source)=selection{source.report(&mut report)}
     Ok((content,report))
 }
 pub fn local_source(root:&Path,hash:&str)->Result<(Value,Vec<u8>)>{
@@ -238,13 +260,17 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let settings=a.get("settings").cloned().unwrap_or_else(||json!({}));
     match a.opt("kind").unwrap_or("surface"){
         "surface"=>{
-            let files=archive(&raw)?;
-            let slot=a.int("slot",255)?;
-            let flags=settings.int("flags",0)?;
-            let set=maps(&files,&settings)?;
-            let content=set.encode(slot,flags,&settings)?;
+            let (slot,flags)=binding(p,key,a,&settings,0)?;
             let mut report=json!({"slot":slot,"flags":flags,"importer":1,"settings":settings});
-            if settings.get("textureEdge").is_some(){
+            if flags&material::MODEL!=0{report["visualOnly"]=json!(true)}
+            let embedded=raw.starts_with(b"glTF")||settings.get("material").is_some();
+            let set=if embedded{
+                let source=embedded::select(&raw,&settings)?;
+                source.report(&mut report);
+                source.maps
+            }else{maps(&archive(&raw)?,&settings)?};
+            let content=set.encode(slot,flags,&settings)?;
+            if embedded||settings.get("textureEdge").is_some(){
                 report["levels"]=json!(material::parse(&content).map_err(anyhow::Error::msg)?.iter().map(|t|t.edge).collect::<Vec<_>>());
             }
             stage(root,p,key,&meta,"surface",&content,&report,a.flag("dryRun"))

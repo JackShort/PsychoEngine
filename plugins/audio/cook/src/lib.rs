@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 mod analysis;
 mod arrange;
 mod charts;
+mod clicks;
 mod dsp;
 mod edit;
 mod recipe;
@@ -65,6 +66,7 @@ struct Branch {
     output: Option<String>,
     images: Option<bool>,
     reference_audio: Option<bool>,
+    scan_clicks: Option<bool>,
 }
 
 /// A stored document is a complete recipe, including the expected input
@@ -102,6 +104,9 @@ fn document(base: Option<&&[u8]>, args: &Value) -> Result<recipe::Args> {
     }
     if let Some(reference) = branch.reference_audio {
         old.reference_audio = reference
+    }
+    if let Some(scan) = branch.scan_clicks {
+        old.scan_clicks = scan
     }
     old.output = branch
         .output
@@ -180,14 +185,21 @@ fn handler(method: &str, arguments: &Value, files: &Files) -> Reply {
     let mut after = bank.remove(&plan.output).ok_or("missing render")?;
     let meta = wav::quantize(&mut after);
     let kernel = analysis::Kernel::new();
-    let result = analysis::measure(&kernel, &after, meta, args.images);
+    let measure = |clip: &sound::Clip, meta| {
+        let mut measurement = analysis::measure(&kernel, clip, meta, args.images);
+        if args.scan_clicks {
+            measurement.report["clicks"] = clicks::scan(&clip.data);
+        }
+        measurement
+    };
+    let result = measure(&after, meta);
     products.push(Product::new("result", "audio/wav", wav::encode(&after)));
     let mut reference = None;
     if let Some(id) = &plan.compare {
         if id != &plan.output {
             let mut before = bank.remove(id).ok_or("missing comparison clip")?;
             let meta = wav::quantize(&mut before);
-            let measurement = analysis::measure(&kernel, &before, meta, args.images);
+            let measurement = measure(&before, meta);
             if args.reference_audio {
                 products.push(Product::new("before", "audio/wav", wav::encode(&before)))
             }
@@ -272,14 +284,14 @@ fn describe(args: &Value, files: &Files) -> Reply {
          "workUnits":MAX_WORK,"packetBytes":MAX_WIRE,"documentBytes":512*1024,
          "markers":sound::CUES,"loops":sound::LOOPS,"voicesPerSynth":32,"pointsPerControl":64},
         "methods":{
-          "arrange":"Compile a music and acoustic controller with its continuous graphs.",
-          "edit":"Send WAVs plus a revision and steps. A synth step can generate its own input.",
+          "arrange":"Compile a music and acoustic controller with its continuous graphs. Set doppler:{} on a sustained emitter to follow motion. See examples.flyby.",
+          "edit":"Send WAVs plus a revision and steps. A synth step can generate its own input. Use repairClicks on reviewed channels and frame ranges.",
           "validate":"Plan a graph without a render. Sample validity, output clipping and VM cost require a render.",
-          "analyze":"Send WAV files. Name compare and output for an ordered A/B comparison."
+          "analyze":"Send WAV files. Name compare and output for an ordered A/B comparison. Set scanClicks:true for per-channel impulse candidates."
         },
         "operators":["trim","split","splice","concat","crossfade","fade","reverse","gain",
           "normalize","pitch","stretch","eq","filter","compress","distort","delay","reverb",
-          "layer","markers","loop","synth"],
+          "layer","markers","loop","synth","repairClicks"],
         "waves":["sine","triangle","square","sawtooth","white","pink","brown"],
         "workflow":{
           "apply":"plugin.apply with source and invocation",
@@ -290,7 +302,9 @@ fn describe(args: &Value, files: &Files) -> Reply {
         },
         "examples":{
           "loop":example(include_str!("../../examples/loop.json"))?,
+          "clicks":example(include_str!("../../examples/clicks.json"))?,
           "arrangement":example(include_str!("../../examples/hall.json"))?,
+          "flyby":example(include_str!("../../examples/flyby.json"))?,
           "generated":example(include_str!("../../examples/chord.json"))?,
           "continuous":example(include_str!("../../examples/glass.json"))?
         },

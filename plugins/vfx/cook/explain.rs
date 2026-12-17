@@ -69,9 +69,14 @@ pub fn observed(s:&System,a:&Value,d:&Value)->Check<Value>{
         }
         if stats["live"].as_u64().is_some_and(|n|n>0)&&stats["opacity"].as_f64()==Some(0.){
             let writer=s.info[i]["lastWriter"]["tint"].as_str().unwrap_or("init");
-            let field=if writer=="init"{"init/tint".to_owned()}else{format!("update/{writer}")};
-            note("tick","opacity.zero",&path(&field),json!({"meanLiveAlpha":0,"live":stats["live"],"lastWriter":writer}),
-                "Check the last tint writer and its inputs before the renderer applies fades.");
+            let inputs=&s.info[i]["appearanceSources"]["alpha"];
+            let field=inputs["inspect"].as_str().unwrap();
+            note("tick","opacity.zero",&path(field),json!({"meanLiveAlpha":0,"live":stats["live"],"lastWriter":writer,"inputs":inputs}),
+                if inputs["zeroFromSource"]==true {
+                    "The initial alpha is zero and no program replaces it. Multiplying by a fade cannot make it visible."
+                } else {
+                    "Inspect the tint source, any program that replaces it, and opacity multipliers including the live instance fade."
+                });
         }
         for (slot,field,rule) in [(e.rate_param,"spawn/rate","binding.zeroRate"),(e.width_param,"init/width","binding.zeroWidth")]{
             if slot==0{continue}
@@ -87,7 +92,7 @@ pub fn observed(s:&System,a:&Value,d:&Value)->Check<Value>{
             ("dropped","capacity.exhausted","capacity","Compare peak occupancy and capacity across instances."),
             ("recycled","capacity.recycled","overflow","Check replacement of older particles."),
             ("queueDropped","event.truncated","events","Inspect parent subscriptions and fan-out into this target."),
-            ("birthLimited","birth.limit","spawn","Check competing requests against the shared per-tick budget."),
+            ("birthLimited","birth.limit","spawn","Check competing requests against the shared birth and spawn program credit budgets."),
             ("qualityDropped","quality.thinned","fallback","Inspect the instance tier and minimum spawn rate."),
             ("missingAttachments","attachment.missed","space","Inspect the binding and last observed pose."),
             ("castLimited","casts.exhausted","update","Check the per-step scene cast limit."),

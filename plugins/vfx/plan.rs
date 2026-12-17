@@ -1,14 +1,31 @@
-//! vfx.plan/2, /3 and /4. Little-endian 32-bit fields, no pointers or padding. Shared
+//! vfx.plan/2 through /5. Little-endian 32-bit fields, no pointers or padding. Shared
 //! by the validating cooker and the fixed-tick simulation. Indices are zero
 //! based unless explicitly marked with +1 (zero then means unbound).
 use crate::ir::Program;
 pub const MAGIC: u32 = 0x32584656;
 pub const LIGHT_MAGIC: u32 = 0x33584656;
 pub const EVENT_MAGIC: u32 = 0x34584656;
+pub const CHOICE_MAGIC: u32 = 0x35584656;
+pub const CURVE:u32=6;
+pub const GRADIENT:u32=7;
+pub const SPLINE:u32=8;
+pub const MASK:u32=9;
+pub const MESH:u32=10;
+pub const VECTOR_FIELD:u32=11;
+pub const DISTANCE_FIELD:u32=12;
+pub const LABELS:usize=16*256;
+pub fn named(kind:u32)->bool{kind==3||(CURVE..=DISTANCE_FIELD).contains(&kind)}
 pub const MODULE_EVENT: u32 = 4;
 pub const NATIVE_LIGHT: u32 = 1 << 7; // Emitter.flags
 pub const NATIVE_DRAW: u32 = 1 << 29; // Particle channel, never the screen-light bit
 pub const LAMP_CAPACITY: usize = 16;
+// Reserved plan flag. The GPU program is an immutable project product.
+pub const PRESENTATION: u32 = 1 << 1;
+// Extend the existing optional display channel with instance age and ownership.
+pub const VISUAL_GRID: u32 = 1 << 19;
+// Plan.flags, private observation inputs. Zero means no selection.
+pub const METER_EMITTER: u32 = 2; // 5 bits, one-based emitter
+pub const METER_ROW: u32 = 7; // 12 bits, one-based dense local row or zero for all
 // Emitter flags shared by every row of a member.
 pub const FIXED_SEED: u32 = 1 << 3;
 pub const FIXED_QUALITY: u32 = 1 << 4;
@@ -49,17 +66,48 @@ pub struct Plan {
     // Append only. V3 adds lamps, V4 adds named event subscriptions.
     pub lights: [NativeLight; EMITTERS],
     pub signals: [[Signal; 8]; EMITTERS],
+    // V5 selectors use one-based parameter slots. The identity array only
+    // serializes the used prefix. Earlier wire formats omit this suffix.
+    pub choices: Choices,
+}
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct Choices {
+    pub shapes:[u32;EMITTERS],
+    pub curves:[u32;32],
+    pub fields:[[u32;32];EMITTERS],
+    pub ranges:[[u32;2];16],
+    pub used:u32,
+    pub labels:[[u32;3];LABELS],
+}
+impl Default for Choices {
+    fn default()->Self{unsafe{core::mem::zeroed()}}
 }
 impl Plan {
+    // One-based first emitter in a library member. This value is exactly
+    // representable even when that member's 32-bit ID is not.
+    pub fn visual_owner(&self,member:u32)->u32{
+        self.members[..self.emitter_count as usize].iter()
+            .position(|&m|m==member).map_or(0,|i|i as u32+1)
+    }
+    pub fn names(&self,i:usize)->&[[u32;3]]{
+        if self.magic!=CHOICE_MAGIC{return &[]}
+        let [first,n]=self.choices.ranges[i];
+        &self.choices.labels[first as usize..(first+n) as usize]
+    }
+    pub fn has_events(&self)->bool{
+        self.magic==EVENT_MAGIC || self.magic==CHOICE_MAGIC && self.signals.iter().flatten().any(|sig|sig.key!=0)
+    }
     pub fn has_lights(&self) -> bool {
         self.magic == LIGHT_MAGIC
-            || self.magic == EVENT_MAGIC && self.lights.iter().any(|x| x.radius > 0.)
+            || matches!(self.magic, EVENT_MAGIC|CHOICE_MAGIC) && self.lights.iter().any(|x| x.radius > 0.)
     }
     pub fn version(&self) -> u32 {
         match self.magic {
             MAGIC => 2,
             LIGHT_MAGIC => 3,
             EVENT_MAGIC => 4,
+            CHOICE_MAGIC => 5,
             _ => 0,
         }
     }
@@ -67,6 +115,9 @@ impl Plan {
         match self.magic {
             MAGIC => core::mem::offset_of!(Plan, lights),
             LIGHT_MAGIC => core::mem::offset_of!(Plan, signals),
+            EVENT_MAGIC => core::mem::offset_of!(Plan, choices),
+            CHOICE_MAGIC => core::mem::offset_of!(Plan, choices)+core::mem::offset_of!(Choices, labels)
+                +12*(self.choices.used as usize).min(LABELS),
             _ => core::mem::size_of::<Self>(),
         }
     }
@@ -102,7 +153,7 @@ pub struct Param {
     pub min: Vec4,
     pub max: Vec4,
     pub smooth: f32,  // seconds
-    pub kind: u32,    // 0 number 1 integer 2 boolean 3 enum 4 vector 5 color
+    pub kind: u32,    // 0 number 1 integer 2 boolean 3 enum 4 vector 5 color 6..12 named resources
     pub binding: u32, // 0 manual, 1 instance age, 2 speed, 3 travelled distance
 }
 #[repr(C)]
@@ -151,7 +202,7 @@ pub struct Module {
     pub a: Vec4,
     pub b: Vec4,
     pub mode: u32,
-    pub param: u32, // optional multiplier parameter +1
+    pub param: u32, // optional multiplier parameter +1, or local stable stream key for BIRTH
     pub curve: u32, // curve index +1
 }
 pub mod op {
@@ -174,6 +225,15 @@ pub mod op {
     pub const DRAG_CURVE: u32 = 17;
     pub const ROTATION: u32 = 18;
     pub const TEMPERATURE: u32 = 19;
+    pub const BIRTH: u32 = 20; // once per admitted birth, mode = VIR1 program index
+    pub const RESPONSE: u32 = 21; // once per admitted child, requires a queued parent
+    // Dedicated opcodes keep old wire layouts intact. Earlier guests reject
+    // unknown opcodes instead of accidentally running a world-space force.
+    pub const INSTANCE_GRAVITY: u32 = 22;
+    pub const INSTANCE_ATTRACT: u32 = 23;
+    pub const INSTANCE_VORTEX: u32 = 24;
+    pub const INSTANCE_ORBIT: u32 = 25;
+    pub const fn initializer(op: u32) -> bool { matches!(op,BIRTH|RESPONSE) }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

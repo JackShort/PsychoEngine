@@ -78,7 +78,9 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     }else if kind=="sky"{
         let gain=s.get("exposure").and_then(Value::as_f64).unwrap_or(0.);
         ensure!((-16.0..=16.).contains(&gain),"sky exposure in EV must lie in ±16");
-        let field=Dome::read(&bytes,&name)?;
+        let width=s.int("backgroundWidth",2048)?;
+        ensure!(matches!(width,2048|4096),"sky backgroundWidth must be 2048 or 4096");
+        let field=Dome::read(&bytes,&name,width==4096)?;
         s["sourceDimensions"]=json!([field.src_w,field.src_h]);
         let data=field.encode(2f32.powf(gain as f32))?;
         s["projection"]=json!("equirectangular");
@@ -96,28 +98,40 @@ const W:usize=2048;
 const H:usize=W/2;
 struct Dome{
     src_w:usize,src_h:usize,
-    data:Vec<[f32;4]>
+    data:Vec<[f32;4]>,
+    background:Option<Vec<[f32;4]>>,
 }
 impl Dome{
-    fn new(w:usize,h:usize)->Self{
-        Self{src_w:w,src_h:h,data:vec![[0.;4];W*H]}
+    fn new(w:usize,h:usize,detail:bool)->Self{
+        Self{src_w:w,src_h:h,data:vec![[0.;4];W*H],
+            background:detail.then(||vec![[0.;4];art::backdrop::WIDTH*art::backdrop::HEIGHT])}
     }
     fn push(&mut self,x:usize,y:usize,r:f32,g:f32,b:f32){
+        // Accumulate independently at both sizes so detail never changes
+        // the base lighting, including on source widths such as 8196.
+        if let Some(fine)=self.background.as_mut(){
+            use art::backdrop::{HEIGHT,WIDTH};
+            let idx=(y*HEIGHT/self.src_h)*WIDTH+x*WIDTH/self.src_w;
+            Self::add(&mut fine[idx],r,g,b);
+        }
         let idx=(y*H/self.src_h)*W+x*W/self.src_w;
-        let dst=&mut self.data[idx];
+        Self::add(&mut self.data[idx],r,g,b);
+    }
+    fn add(dst:&mut [f32;4],r:f32,g:f32,b:f32){
         for i in 0..3{
             let v=[r,g,b][i];
             if v.is_finite(){dst[i]+=v.clamp(0.,65504.)}
         }
         dst[3]+=1.;
     }
-    fn read(b:&[u8],name:&str)->Result<Self>{
+    fn read(b:&[u8],name:&str,detail:bool)->Result<Self>{
         let (w,h)=image::ImageReader::new(Cursor::new(b)).with_guessed_format()?.into_dimensions()?;
         ensure!((128..=16384).contains(&w)&&(64..=8192).contains(&h)&&w.abs_diff(h*2)<=(h/100).max(2),"expected a 2:1 lat-long sky, found {w}×{h}");
+        ensure!(!detail||(w>=4096&&h>=2048),"a 4096 background needs a source of at least 4096 by 2048");
         if ext(name)=="exr"{
             use exr::prelude::*;
             let img=read().no_deep_data().largest_resolution_level()
-                .rgba_channels(|size,_|Self::new(size.width(),size.height()),
+                .rgba_channels(|size,_|Self::new(size.width(),size.height(),detail),
                     |dome,pos,(r,g,b,_):(f32,f32,f32,f32)|dome.push(pos.x(),pos.y(),r,g,b))
                 .first_valid_layer().all_attributes().from_buffered(Cursor::new(b))?;
             let data=img.layer_data.channel_data.pixels;
@@ -126,14 +140,14 @@ impl Dome{
         }else{
             ensure!(w<=8192,"non-EXR maps must be at most 8192 pixels wide");
             let pixels=image::load_from_memory(b)?.into_rgb32f();
-            let mut dome=Dome::new(w as usize,h as usize);
+            let mut dome=Dome::new(w as usize,h as usize,detail);
             let hdr=ext(name)=="hdr";
             let channel=|v:f32|if hdr{v}else{v.powf(2.2)};
             for (x,y,p) in pixels.enumerate_pixels(){dome.push(x as usize,y as usize,channel(p[0]),channel(p[1]),channel(p[2]))}
             Ok(dome)
         }
     }
-/// Store a mip pyramid in a perceptual log encoding. Filter irradiance in
+    /// Store a mip pyramid in a perceptual log encoding. Filter irradiance in
     /// linear light before quantizing, including the narrow highlights.
     fn encode(mut self,gain:f32)->Result<Vec<u8>>{
         use image::{ExtendedColorType,codecs::jpeg::JpegEncoder};
@@ -172,7 +186,21 @@ impl Dome{
             }
             n/=2;
         }
-        Ok(file)
+        let Some(fine)=self.background.take() else { return Ok(file) };
+        use art::backdrop::{HEIGHT,SOURCE,WIDTH};
+        let mut rgb=Vec::with_capacity(WIDTH*HEIGHT*3);
+        for pixel in fine{
+            ensure!(pixel[3]>0.,"incomplete sky background");
+            for value in pixel[..3].iter().copied(){
+                rgb.push(power((value*gain/pixel[3]).min(63.)));
+            }
+        }
+        let mut combined=Vec::from(&SOURCE[..]);
+        combined.extend((file.len()as u32).to_le_bytes());
+        combined.extend(file);
+        JpegEncoder::new_with_quality(&mut combined,96).encode(&rgb,WIDTH as u32,HEIGHT as u32,ExtendedColorType::Rgb8)?;
+        ensure!(combined.len()<=art::radiance::LIMIT,"sky source exceeds 24 MiB");
+        Ok(combined)
     }
 }
 
@@ -231,4 +259,44 @@ fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
         bytes.extend(((v.clamp(-1.,1.)*32767.).round()as i16).to_le_bytes())
     }
     Ok((bytes,json!({"channels":ch,"rate":cfg.rate,"frames":frames,"peakBeforeClipping":peak})))
+}
+#[cfg(test)]
+mod backdrop_validation {
+    use super::*;
+    use art::backdrop::{DETAIL, HEADER, SOURCE};
+    use image::ExtendedColorType;
+    use image::codecs::jpeg::JpegEncoder;
+
+    fn image(w: u32, h: u32) -> Vec<u8> {
+        let mut file = Vec::new();
+        JpegEncoder::new(&mut file)
+            .encode(&vec![100; (w * h * 3) as usize], w, h, ExtendedColorType::Rgb8)
+            .unwrap();
+        file
+    }
+    #[test]
+    fn source_dimensions_must_support_the_selected_level() {
+        let small = image(128, 64);
+        assert!(Dome::read(&small,"small.jpg",false).is_ok());
+        assert!(Dome::read(&small,"small.jpg",true).is_err());
+        assert!(Dome::read(&image(176,96),"wide.jpg",false).is_err());
+    }
+    #[test]
+    fn separate_packets_are_bounded_and_typed() {
+        for n in [0, 1, u32::MAX] {
+            let mut source = SOURCE.to_vec();
+            source.extend(n.to_le_bytes());
+            source.extend([0;32]);
+            assert!(crate::radiance::package(&source,None).is_err());
+        }
+        let mut file = DETAIL.to_vec();
+        file.resize(HEADER,0);
+        for part in [vec![], vec![1;10], image(256,128)] {
+            let mut packet = file.clone();
+            packet.extend(part);
+            assert!(art::backdrop::decode(&packet).is_err());
+        }
+        file.resize(art::radiance::LIMIT+1,0);
+        assert!(art::backdrop::decode(&file).is_err());
+    }
 }

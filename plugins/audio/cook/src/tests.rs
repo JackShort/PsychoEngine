@@ -447,6 +447,111 @@ fn arrangement_branches_retire_but_never_substitute_sample_pins() {
 }
 
 #[test]
+fn doppler_links_one_ratio_per_sustained_voice_and_preserves_pins() {
+    let mut doc: Value = serde_json::from_str(include_str!("../../examples/hall.json")).unwrap();
+    let (legacy, original) = handler("arrange", &doc, &Files::new()).unwrap();
+    assert!(!String::from_utf8_lossy(&original[0].data).contains("doppler"));
+    assert_eq!(legacy["budget"]["parameters"], 7);
+    let e = &mut doc["acoustics"]["emitters"]["organ"];
+    e["doppler"] = json!({});
+    let (osc, _) = handler("arrange", &doc, &Files::new()).unwrap();
+    let rate = "hall_s_organ_rate";
+    let voice = "hall_s_organ";
+    let bank = &osc["install"]["audio"];
+    assert_eq!(osc["budget"]["parameters"], 8);
+    for key in ["unitsPerSample", "maxQueries", "voices"] {
+        assert_eq!(osc["budget"][key], legacy["budget"][key]);
+    }
+    assert_eq!(bank["parameters"][rate]["smoothMs"], 24.);
+    assert_eq!(
+        bank["graphs"][voice]["nodes"][0]["hz"],
+        json!({"parameter":rate,"scale":960.})
+    );
+    assert_eq!(
+        bank["graphs"]["hall_m_bells"],
+        legacy["install"]["audio"]["graphs"]["hall_m_bells"]
+    );
+    let emitter = &mut doc["acoustics"]["emitters"]["organ"];
+    emitter["source"] = json!({"type":"sample","file":"hum"});
+    emitter["doppler"] = json!({"maxRatio":1.25,"smoothMs":12});
+    let bytes = encoded(tone(4096, 330.));
+    let mut files = Files::from([("hum".into(), bytes.as_slice())]);
+    let (sample, products) = handler("arrange", &doc, &files).unwrap();
+    let bank = &sample["install"]["audio"];
+    assert_eq!(
+        bank["graphs"][voice]["nodes"][0]["rate"],
+        json!({"parameter":rate})
+    );
+    let param = &bank["parameters"][rate];
+    assert_eq!(param["default"], 1.);
+    assert_eq!(param["max"], 1.25);
+    close(param["min"].as_f64().unwrap(), 0.8, 1e-6);
+    assert_eq!(sample["samples"]["hum"]["sha256"], hash(&bytes));
+    files.insert("recipe".into(), &products[0].data);
+    assert_eq!(handler("arrange", &json!({}), &files).unwrap().0, sample);
+    files.remove("recipe");
+    doc["acoustics"]["emitters"]["organ"]["pulse"] = json!(true);
+    assert!(
+        handler("arrange", &doc, &files)
+            .err()
+            .unwrap()
+            .contains("sustained")
+    );
+}
+
+#[test]
+fn doppler_scales_patch_frequencies_and_rejects_excessive_shifts() {
+    let mut doc: Value = serde_json::from_str(include_str!("../../examples/flyby.json")).unwrap();
+    let (r, _) = handler("arrange", &doc, &Files::new()).unwrap();
+    let g = &r["install"]["audio"]["graphs"];
+    let reed = &g["flyby_s_motor"]["nodes"][0]["controls"];
+    for k in ["hz", "vibrato", "depth", "cutoff"] {
+        assert_eq!(reed[k]["parameter"], "flyby_s_motor_rate");
+    }
+    assert!(reed["level"].is_number());
+    assert_eq!(
+        g["flyby_s_wake"]["nodes"][0]["controls"]["center"]["parameter"],
+        "flyby_s_wake_rate"
+    );
+    doc["acoustics"]["emitters"]["motor"]["source"] = json!({"type":"patch","node":"glass"});
+    let (glass, _) = handler("arrange", &doc, &Files::new()).unwrap();
+    let synth = &glass["install"]["audio"]["graphs"]["flyby_s_motor"]["nodes"][0];
+    for k in ["hz", "overtone", "depth"] {
+        assert_eq!(synth["controls"][k]["parameter"], "flyby_s_motor_rate");
+    }
+    for (option, expected) in [
+        (json!({"maxRatio":1}), "maxRatio"),
+        (json!({"maxRatio":2.1}), "maxRatio"),
+        (json!({"smoothMs":-1}), "smoothMs"),
+        (json!({"smoothMs":1001}), "smoothMs"),
+        (json!({"speed":500}), "unknown field"),
+    ] {
+        let mut bad = doc.clone();
+        bad["acoustics"]["emitters"]["motor"]["doppler"] = option;
+        assert!(
+            handler("arrange", &bad, &Files::new())
+                .err()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+    for source in [
+        json!({"type":"oscillator","hz":16000}),
+        json!({"type":"patch","node":"reed","controls":{"hz":16}}),
+        json!({"type":"patch","node":"glass","controls":{"overtone":14000}}),
+        json!({"type":"patch","node":"air","controls":{"center":17999}}),
+    ] {
+        doc["acoustics"]["emitters"]["motor"]["source"] = source;
+        assert!(
+            handler("arrange", &doc, &Files::new())
+                .err()
+                .unwrap()
+                .contains("doppler takes")
+        );
+    }
+}
+
+#[test]
 fn arrangement_rejects_bad_routing_unsupported_sources_and_excessive_work() {
     let hall: Value = serde_json::from_str(include_str!("../../examples/hall.json")).unwrap();
     let deny = |doc: Value, msg: &str| {
@@ -491,4 +596,138 @@ fn arrangement_rejects_bad_routing_unsupported_sources_and_excessive_work() {
             .unwrap()
             .contains("too many inputs")
     );
+}
+
+#[test]
+fn bounded_click_repairs_preserve_the_other_channel_markers_and_sample_clock() {
+    let mut source = tone(24000, 440.);
+    source.marks = Marks {
+        markers: vec![Marker {
+            frame: 7392,
+            name: "tap".into(),
+        }],
+        loops: vec![Loop {
+            start: 0,
+            end: 24000,
+        }],
+    };
+    let clean = decoded(&encoded(source));
+    let mut bad = clean.clone();
+    bad.data[7392][0] = 0.86;
+    for x in &mut bad.data[16512..16516] {
+        x[1] = -0.92
+    }
+    let original = encoded(bad);
+    let mut files = Files::from([("take".into(), original.as_slice())]);
+    let spec: Value = serde_json::from_str(include_str!("../../examples/clicks.json")).unwrap();
+    let (report, products) = handler("edit", &spec, &files).unwrap();
+    assert_eq!(report["before"]["clicks"]["total"], 2);
+    for i in 0..2 {
+        assert_eq!(
+            report["before"]["clicks"]["candidates"][i]["region"],
+            spec["steps"][0]["regions"][i]
+        );
+    }
+    assert_eq!(report["after"]["clicks"]["total"], 0);
+    let result = decoded(&products[1].data);
+    assert_eq!(result.len(), clean.len());
+    assert_eq!(result.marks.markers, clean.marks.markers);
+    assert_eq!(result.marks.loops, clean.marks.loops);
+    for (i, (a, b)) in clean.data.iter().zip(&result.data).enumerate() {
+        for ch in 0..2 {
+            if (ch == 0 && i == 7392) || (ch == 1 && (16512..16516).contains(&i)) {
+                close(a[ch] as f64, b[ch] as f64, 3. / 32768.);
+            } else {
+                assert_eq!(a[ch], b[ch])
+            }
+        }
+    }
+    files.insert("recipe".into(), &products[0].data);
+    let (undo, back) = handler(
+        "edit",
+        &json!({"revision":"undo","output":"take","scanClicks":false}),
+        &files,
+    )
+    .unwrap();
+    assert_eq!(back[1].data, original);
+    assert!(undo["after"].get("clicks").is_none());
+}
+
+#[test]
+fn click_context_limits_and_validation_apply_before_rendering() {
+    let raw = encoded(tone(256, 330.));
+    let files = Files::from([("take".into(), raw.as_slice())]);
+    let check = |regions: Value| {
+        let args =
+            test_args(json!([{"op":"repairClicks","input":"take","id":"out","regions":regions}]));
+        handler("validate", &args, &files).is_ok()
+    };
+    let row = |a: usize, b: usize, c: &str| json!({"channel":c,"start":a,"end":b});
+    let left = row(32, 40, "left");
+    for bad in [
+        json!([]),
+        json!([row(31, 32, "left")]),
+        json!([row(222, 225, "both")]),
+        json!([row(100, 109, "right")]),
+        json!([row(89, 89, "both")]),
+        json!([row(80, 79, "left")]),
+        json!([row(80, 81, "side")]),
+        json!([left, left]),
+        json!([left, row(71, 74, "both")]),
+        json!([row(33, 39, "left"), left]),
+        json!(vec![left.clone(); 65]),
+    ] {
+        assert!(!check(bad));
+    }
+    assert!(check(json!([
+        left,
+        row(32, 34, "right"),
+        row(72, 76, "both"),
+        row(216, 224, "left")
+    ])));
+}
+
+#[test]
+fn click_scan_rejects_steps_and_bounds_dense_output() {
+    let mut x = vec![[0., 0.]; 8192];
+    for p in &mut x[300..] {
+        p[1] = 0.5
+    }
+    x[3][0] = 1.;
+    x[8190][0] = -1.;
+    assert_eq!(clicks::scan(&x)["total"], 0);
+    for i in 1..=90 {
+        x[80 * i][0] = 0.1
+    }
+    let hits = clicks::scan(&x);
+    assert_eq!(hits["total"], 90);
+    assert_eq!(hits["candidates"].as_array().unwrap().len(), 64);
+    assert_eq!(hits["omitted"], 26);
+}
+
+#[test]
+fn click_interpolation_preserves_silence_and_tones_over_all_supported_widths() {
+    for hz in [0., 440., 1900., 4200., 6800.] {
+        let clean = decoded(&encoded(tone(512, hz)));
+        for width in 1..=8 {
+            let mut x = clean.clone();
+            for sample in &mut x.data[185..185 + width] {
+                *sample = [0.77, -0.89]
+            }
+            let fixed = edit(
+                &encoded(x),
+                json!([{"id":"out","op":"repairClicks","input":"take",
+                "regions":[{"start":185,"end":185+width,"channel":"both"}]}]),
+            );
+            for i in 185..185 + width {
+                for channel in 0..2 {
+                    close(
+                        f64::from(fixed.data[i][channel]),
+                        f64::from(clean.data[i][channel]),
+                        5. / 32768.,
+                    );
+                }
+            }
+        }
+    }
 }

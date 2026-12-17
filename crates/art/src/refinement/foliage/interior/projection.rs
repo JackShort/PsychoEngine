@@ -36,6 +36,10 @@ pub(super) fn view(k: usize, [x, y, z, r]: [f32; 4]) -> View {
     let (si, co) = (TAU * unit(2) + phase).sin_cos();
     let up = if k < super::VIEWS {
         0.50 * unit(3) - 0.055
+    } else if k >= super::OVERHEAD {
+        // A uniform spherical cap over the crown. Stay off the exact
+        // pole so the camera tangent remains defined.
+        0.72 + 0.279 * unit(3)
     } else {
         0.445 + 0.45 * unit(3)
     };

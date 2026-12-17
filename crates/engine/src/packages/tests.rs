@@ -285,3 +285,149 @@ fn github_transport_reads_pinned_content_and_exact_private_release_id() {
     }
     assert!(github::commit("main").is_err());
 }
+#[test]
+fn mixed_registry_only_skips_absent_manifests() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "pe-mixed-packages-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    let service = Service {
+        state: dir.join("state"),
+        ..Service::local()
+    };
+    let vault = Vault::open(&service)?;
+    let source = dir.join("plugins");
+    let draft = source.join("draft");
+    fs::create_dir_all(&draft)?;
+    fs::write(draft.join("build.py"), "# not a package")?;
+    let register = |key: &str, layout: &str| {
+        catalog::add(
+            &vault,
+            &service,
+            &json!({"source":dir, "id":key, "layout":layout, "requestKey":key}),
+        )
+    };
+    assert!(register("empty", "sources").is_err());
+    let package = source.join("length");
+    fs::create_dir(&package)?;
+    for (file, data) in fixture() {
+        fs::write(package.join(file), data)?;
+    }
+    let mixed = register("mixed", "sources")?;
+    assert_eq!(mixed["releases"], 1);
+    assert_eq!(mixed["digest"], register("auto", "auto")?["digest"]);
+    let marker = draft.join("plugin.json");
+    fs::write(&marker, "{")?;
+    assert!(register("bad", "sources").is_err());
+    fs::write(&marker, &fixture()["plugin.json"])?;
+    assert!(register("incomplete", "auto").is_err());
+    fs::remove_file(&marker)?;
+    fs::create_dir(&marker)?;
+    assert!(register("folder", "sources").is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&marker)?;
+        std::os::unix::fs::symlink("missing", &marker)?;
+        assert!(register("dangling", "sources").is_err());
+    }
+    drop(vault);
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+/// The resolver can move an indirect package without naming it on the CLI.
+/// Permission review has to expose every affected document before the VM runs.
+#[test]
+fn recook_previews_include_changed_dependencies_and_refuse_unbound_files() -> Result<()> {
+    let mut p = world::fixtures::example();
+    let mut plan = resolve::Plan {
+        picks: Map::new(),
+        order: vec![],
+    };
+    let mut selected = json!({});
+    for id in ["root", "dep", "same"] {
+        let old = sample(id, "1.0.0", &[]);
+        let next = if id == "same" {
+            old.clone()
+        } else {
+            sample(id, "1.1.0", &[])
+        };
+        let key = format!("source-{id}");
+        let digest = bundle::sha(key.as_bytes());
+        p.documents
+            .insert(key.clone(), json!({"plugin":id,"digest":digest}));
+        p.game.package_lock.insert(
+            id.into(),
+            world::PackagePin {
+                version: old.version,
+                registry: "local".into(),
+                source: None,
+                sha256: old.sha256,
+                runtime: "0".repeat(64),
+                permissions: Set::new(),
+                dependencies: Map::new(),
+                request: (id != "dep").then(|| "*".into()),
+            },
+        );
+        let play = p.game.host_or_insert();
+        play.plugin_inputs.insert(
+            id.into(),
+            world::plugins::simulation::config::Input {
+                version: 1,
+                module: "0".repeat(64),
+                digest: "a".repeat(64),
+                source: Some(key.clone()),
+                data: "BA==".into(),
+                buffers: Map::new(),
+            },
+        );
+        play.extension_requirements
+            .entry(id.into())
+            .or_default()
+            .input = id == "dep";
+        if id != "same" {
+            selected[id] =
+                json!({"document":key,"sha256":next.sha256,"expected":digest,"method":"create"});
+        }
+        plan.picks.insert(
+            id.into(),
+            resolve::Candidate {
+                registry: "local".into(),
+                release: next,
+                source: None,
+            },
+        );
+    }
+    let before = world::fingerprint(&p);
+    let mut review = json!({});
+    let requests = cook::recook::prepare(&p, &plan, &json!({}), &mut review)?;
+    assert!(requests.is_empty());
+    let rows = &review["activeInputs"];
+    assert_eq!(rows.as_object().unwrap().len(), 2);
+    assert_eq!(rows["dep"]["required"], true);
+    assert_eq!(rows["root"]["required"], false);
+    assert!(rows.get("same").is_none());
+    assert_eq!(
+        cook::recook::prepare(&p, &plan, &json!({"recook":selected}), &mut review)?.len(),
+        2
+    );
+    assert_eq!(review["activeInputs"]["dep"]["requested"], true);
+    for (path, value) in [
+        ("document", json!("source-root")),
+        ("expected", json!("0".repeat(64))),
+        ("sha256", json!("1".repeat(64))),
+        ("expectedCompiled", json!("short")),
+        ("files", json!([])),
+        ("args", json!(false)),
+        ("input", json!("../blob")),
+    ] {
+        let mut bad = selected.clone();
+        bad["dep"][path] = value;
+        assert!(cook::recook::prepare(&p, &plan, &json!({"recook":bad}), &mut json!({})).is_err());
+    }
+    assert_eq!(world::fingerprint(&p), before);
+    Ok(())
+}

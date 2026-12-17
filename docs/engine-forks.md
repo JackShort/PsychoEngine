@@ -24,6 +24,8 @@ export PROJECT="$PWD/target/trial-project/extension-grid"
 
 Read `baseline.source` and assign that complete SHA-256 to `SOURCE`. The first run compiles native and WebAssembly code under a workspace-specific target directory. It uses the locally cached Rust dependencies, wasm-bindgen and the WebGPU player build profile. It verifies the export and every native regression route.
 
+Cargo creates the workspace's `cache` directory on the first build. After all builds finish, tagged compiler intermediates can be reclaimed with `cargo clean --offline --target-dir "$FORK/cache"` from the source workspace. Only use that command on an existing, Cargo-tagged build directory for this fork. Keep the revision, source, project and verification folders. Older caches may lack Cargo's tag, so leave them in place if Cargo declines cleanup. Opening a fork after a cleanup revalidates its pinned sources and the next build repopulates the cache.
+
 ```sh
 ./engine fork build "$FORK" --source upstream --expect "$SOURCE"
 ```

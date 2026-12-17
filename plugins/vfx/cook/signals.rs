@@ -31,7 +31,7 @@ fn destination(s: &System, doc: &Value, target: usize, id: &str, from: Scalar) -
     let e = &s.plan.emitters[target];
     let mut slot = None;
     for m in &e.modules[..e.module_count as usize] {
-        if m.op != op::CUSTOM {
+        if m.op!=op::CUSTOM && !op::initializer(m.op) {
             continue;
         }
         let p = m.mode as usize;

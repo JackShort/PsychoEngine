@@ -46,6 +46,11 @@ function check({state,resources:r,tick},expected,opts) {
     assert.equal(r.passes.includes(name),row.submitted>0,name+" pass state at "+tick)
     assert.ok(row.submitted>=0&&row.submitted<=row.instances)
   }
+  if(opts.names.includes("vfx")){
+    assert.deepEqual(state.effect,expected.state.effect,"Effect counters or tone differ at "+tick)
+    assert.ok(r.passes.includes("plugin.vfx.classify"))
+    if(state.effect?.spray>0)assert.ok(r.passes.includes("plugin.vfx.sprite"))
+  }
   if(opts.names.includes("ocean")){
     assert.equal(r.hulls,1)
     assert.ok(Math.abs(r.time-tick/60)<1e-4)

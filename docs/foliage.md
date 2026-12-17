@@ -230,6 +230,10 @@ Each level gets at most one additional material. An explicit request takes prior
 
 The derived material is named `<surface-id>/leaf-clusters` in `scenery.json`. Its digest covers the ordered 64, 256 and 512 px packets with their slot bytes normalized for transfer between levels. The cooker rotates tangent normals with the individual blades, shades overlaps and preserves the original opacity channel independently at every packaged resolution, including older independently resized masks. A signed marker in the fourth normal byte selects the shading layer on enlarged quads. Fine leaves and copied support triangles have no marker. The vertex stride, UVs, sampler count and fragment texture reads stay the same.
 
+### Follow the generated texture back to its source
+
+Use [`asset.inspect` with `variants:true`](fab.md#generated-material-identity) on the prepared surface. Compare its `leafClusters` entry to the bytes in each exported texture tier and to the part that references the generated slot. An available candidate can be absent from the exported game. This is useful when checking that a distant mesh uses the intended foliage texture after deduplication. Inspection does not cook a replacement into the live project.
+
 ### Paired broadleaf measurements
 
 This earlier shading study used the original support geometry. The [dense crown study](#extra-source-leaves-on-dense-crowns) above keeps that shading and tests the extra leaves separately.

@@ -75,6 +75,8 @@ Write `build.psy` as a Psychoscript function body. For a first read use `return 
 
 Open projects with absolute paths. Use unique request keys for writes and reuse a key only for an identical retry. Reconnect through `pe session.list` and `session.attach`. Merge a private branch and use `workspace.sync` before expecting changes on disk. Use `pe export "$PWD/island" --output dist/web` on the synchronized project or `export.web` for a session build. Exporting a game excludes the development control channel.
 
+Find the selected version's files in the `home` field of `pe doctor`. The `examples/programs/lib` directory contains reusable Psychoscript functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
+
 See `pe api` for complete schemas, `pe guide packages` for independently installed plugins and [Fab](fab.md) for the consent and license workflow. Reference games and their acquired assets are separate from the engine.
 
 ## Manage versions
@@ -84,3 +86,29 @@ See `pe api` for complete schemas, `pe guide packages` for independently install
 - `pe rollback` verifies the previous version before switching. Old version directories remain available to running games and existing sessions.
 - Inside a game, `pe pin 0.1.0` writes `.psychoengine-version`. `pe unpin` removes that pin. A missing version produces an error that identifies the required install. `PSYCHOENGINE_VERSION` selects an installed version for a shell. An existing session's recorded version takes precedence when its ID is supplied directly.
 - For offline installation, set `PSYCHOENGINE_RELEASE_DIR` to an absolute path containing versioned `v0.1.0` asset folders. Each must contain its signed sums and target archive. A sibling `latest` file is only needed for `pe update`. The same verification applies.
+
+On macOS and Linux the first shell installer needs access to standard system utilities. For later `pe install` and `pe update` calls the dispatcher appends the standard system directories when launching the installer. An agent with a restricted PATH can still use local releases. Private downloads also need `gh` on PATH.
+
+### Audit an upgrade
+
+The executable on PATH is the bootstrap launcher. It stays in place while running sessions use it. Each signed release supplies its own dispatcher through a `DISPATCHER` record containing the protocol, release version and SHA-256 of its CLI. The launcher reads the active version once, checks that release's dispatcher against the installed inventory, then hands version selection to it. Changing the single `active` file switches the dispatcher and default runtime together. An open MCP process keeps its existing engine until you reconnect.
+
+Run `pe doctor` after an update. In `dispatcher`, `version` and `sha256` identify the dispatcher used for this invocation. The `runtime` field identifies the engine selected for your game. It can be older when a pin or session is in effect. The `bootstrapVersion` and `bootstrapSha256` fields describe the installed launcher. A true `bootstrapMatchesReceipt` means its bytes still match the local `bootstrap.sha256` recorded at setup. These checks detect local changes relative to the installation. The release signature is checked when acquiring the archive.
+
+If an update stops before activation, retry it. The installer and rollback share a process lock that releases on exit. For a failed active dispatcher checksum, run `pe rollback` to verify and restore the previous release without starting the damaged one. The reply includes `recovered` when this recovery path runs. A missing or damaged rollback target leaves the selection unchanged.
+
+For an installation that predates this protocol, run the current release's verified installer directly once. The original launcher has no handoff capability. If its updater already selected a newer runtime, `pe doctor` can report `dispatcher.adoptionRequired` until you complete this step. Let any older installer finish first. If Windows reports the original executable is busy, close the old `pe` processes and rerun the installer. After this migration normal updates and rollbacks can proceed with other sessions open. Older runtime versions still work but may omit dispatcher details from their own `pe doctor` replies.
+
+### Keep an agent on the project's engine
+
+The installed dispatcher selects an engine before starting the CLI or MCP server. It first checks for an existing session, then `PSYCHOENGINE_VERSION`, then the project's pin. Otherwise it uses the active installation. Run `pe version` inside the project to check the selected version. Run `pe versions` to check the global selection. Updating or rolling back the global selection leaves pins and existing sessions in place.
+
+For example, a client working outside the game directory can save the following request as `open.json`. Replace the path with the absolute path to the game.
+
+```json
+{"project":"/work/island","requestKey":"open-island"}
+```
+
+Run `pe session.open --args open.json`. A positional project path, `--project`, inline JSON, a regular JSON file and JSON on standard input select the same project. For streamed JSON use `pe session.open -` or `pe session.open --args -`. A bare `-` after `script.run` or `script.submit` continues to mean Psychoscript source.
+
+Start a dedicated MCP server with `pe mcp --session ID` or `pe mcp --args session.json`, where the file contains `{"session":"ID"}` with the returned ID. An unbound server chooses its version at startup, before it can receive any project requests. Start it in the pinned game directory or select its version in the environment. Use separate server processes for games requiring different engines.

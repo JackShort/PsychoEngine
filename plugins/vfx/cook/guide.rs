@@ -3,7 +3,7 @@
 use super::*;
 
 const TOPICS:&[&str]=&["overview","quickstart","asset","emitters","contacts","motion",
-    "modules","graphics","runtime","quality","sheet","comparison","resources","workflow"];
+    "modules","birth","impact","presentation","grid","visibility","graphics","decals","runtime","quality","sheet","comparison","resources","workflow"];
 fn program(source:&str)->Value {
     json!({"language":"psychoscript","operation":"script.run","source":source})
 }
@@ -16,6 +16,11 @@ pub fn describe(a:&Value)->Check<Value>{
         "quickstart"=>program(concat!(include_str!("../examples/lib/effect.psy"),"\n",
             include_str!("../examples/quickstart.psy"))),
         "sheet"=>program(include_str!("../examples/sweep.psy")),
+        "visibility"=>program(include_str!("../examples/visibility.psy")),
+        "birth"=>program(include_str!("../examples/rosette.psy")),
+        "impact"=>program(include_str!("../examples/impact.psy")),
+        "grid"=>program(include_str!("../examples/grid.psy")),
+        "decals"=>program(include_str!("../examples/decals.psy")),
         "comparison"=>program(include_str!("../examples/compare.psy")),
         "resources"=>program(include_str!("../examples/field.psy")),
         "workflow"=>json!({
@@ -33,7 +38,13 @@ pub fn describe(a:&Value)->Check<Value>{
             "units":{"distance":"m","time":"s","velocity":"m/s","angular":"rad","up":"+Y","color":"linear"},
             "syntax":"Provide one of effect, preset or a source file. All IDs begin with an ASCII letter, at most 63 characters including dots, underscores and hyphens.",
             "parameters":{
-                "types":["number","integer","boolean","enum","vector","color"],
+                "types":["number","integer","boolean","enum","vector","color","curve","gradient","asset"],
+                "choices":{"planVersion":5,"preset":"prism-fan","type":["curve","gradient","asset"],
+                    "kind":["mesh","spline","mask","vectorField","distanceField"],
+                    "binding":"Declare values as named resource IDs and default as one label. Use asset:{param:name} on an update or shape. Supply kind for asset parameters.",
+                    "limits":"Same shape point count or common field dimensions, origin and spacing. All options share 32 points per emitter and 32 curves per plan.",
+                    "control":"Use parameters[].key with choices[].key in choose({handle,param,choice}). Existing set and startSet use ordinals.",
+                    "migration":"Match selected names, reject missing choices and ordinal-only legacy enums. A numeric enum binding reads the current plan ordinal."},
                 "binding":["manual","age","speed","distance","wind","windSpeed"],
                 "scope":["new","live","both","unused"],
                 "continuous":"Numbers and integers require min, max and default. Vectors have four lanes. Colors use linear RGBA or #RRGGBB[AA]. Optional smooth is seconds.",
@@ -49,6 +60,7 @@ pub fn describe(a:&Value)->Check<Value>{
             "space":["world","local"],"overflow":["drop","replaceOldest"],
             "slots":{"max":SLOTS,"instances":sim::INSTANCES,"share":"The emitter has one pool across all instances."},
             "spawn":{"rate":"Scalar per second or {param,scale}","perMetre":[0,1024],"teleport":"break after 10 m by default. bridge:true continues across jumps",
+                "modules":"Ordered {id,module} calls use particleSpawn or particleEvent. See describe topics birth and impact.",
                 "bursts":"Up to eight {time,count} entries, count 1..65535","eventOnly":"Exclude continuous, distance and scheduled births."},
             "shapes":{"point":"at","line":"from, to","box":"from, to","disc":"at, radius","sphere":"at, radius","cone":"from, to, radius",
                 "spline":"2..32 points, arc length","mask":"1..32 points with weights","mesh":"1..10 triangles of vec3, weighted by area"},
@@ -68,7 +80,7 @@ pub fn describe(a:&Value)->Check<Value>{
                     "name":"Module event key scoped by emitter, zero for built-ins.",
                     "delivery":"Next unpaused tick. Compare emittedTick and ordinal across pauses.",
                     "snapshot":"Source lanes after the watched update, position and velocity after integration, tint before contacts. Module events have a zero normal."},
-                "compatibility":"Module events require VFX4 plans. The source schema stays at 1 and the simulation ABI stays at 2.",
+                "compatibility":"Module events require VFX4 or VFX5 plans. The source schema stays at 1 and the simulation ABI stays at 2.",
                 "order":"Acyclic, delivered next step. Eight subscriptions per emitter, 256 groups per tick."}
         }),
         "contacts"=>json!({
@@ -83,10 +95,17 @@ pub fn describe(a:&Value)->Check<Value>{
         "motion"=>json!({
             "clock":"60 Hz semi-implicit Euler. Ordered forces, one integration, appearance, then ordered contacts.",
             "sample":{"args":{"preset":"campfire","emitter":"glow","seed":7,"ordinal":0,"ages":[0,10,15,40]},"clock":"ages are ticks since one independent birth. Closed-form evaluation takes no steps. At life, alive is false.","supports":"Fixed origin in world space. Static shapes, initial spread, constant gravity and lifetime appearance curves. No inherited motion, event edges, collisions, live modules or bound appearance."},
+            "frames":{"values":["world","instance"],"default":"world","modules":["gravity","attract","repel","vortex","orbit"],
+                "origin":"Point in metres. The current instance transform includes its offset, translation, rotation and scale.",
+                "direction":"axis and gravity value use the basis without translation. Normalize the orbit axis and retain acceleration strength in m/s².",
+                "clock":"Resolve once per committed step from a free instance, owner, socket or weighted skin anchor. A missing attachment skips its instance forces. A collapsed direction contributes nothing.",
+                "space":"Emitter space controls existing particle transport independently. Use local to carry particles with a moving source. World leaves the particles behind.",
+                "inspection":"Read emitters[i].forceFrames on inspect. Each entry identifies the update index, module ID, default or explicit frame. Use report for instance forces. The random-access sample has no pose history.",
+                "example":program(include_str!("../examples/force-frames.psy"))},
             "gravity":"value: vec3 acceleration in m/s²",
             "drag":"value: nonnegative coefficient",
             "speedLimit":"value: nonnegative maximum m/s",
-            "attract, repel, vortex, orbit":"origin, axis, strength",
+            "attract, repel, vortex, orbit":"origin and strength. Vortex and orbit also use axis. The frame of each module defaults to world.",
             "wind":"coupling, fallback velocity",
             "curlNoise":"strength, frequency, speed",
             "followSpline":"speed, offset 0..1, loop. Requires spline shape.",
@@ -96,11 +115,38 @@ pub fn describe(a:&Value)->Check<Value>{
                 "interpolation":["linear","step"],"extrapolate":["clamp","repeat","mirror"]}
         }),
         "modules"=>json!({
-            "stage":"particleUpdate","backend":"Fixed-tick simulation guest, native authoring reference, optional generated WGSL",
+            "stage":"particleUpdate","stages":["particleSpawn","particleEvent","particleUpdate"],
+            "event":{"example":"Run the impact topic via script.run. Pass result.visibility to the visibility topic.",
+                "declaration":"Use stage particleEvent on a spawn.eventOnly emitter with incoming events. Manual burst is rejected. Runs once per accepted child with the shared spawn credits.",
+                "fields":"p.eventPosition, eventVelocity, eventNormal are world vec3s. eventNormal is zero except for contacts. eventTint is the queued parent RGBA. Use p.birthRandom as for particleSpawn.",
+                "indices":"p.eventIndex is the original zero-based sibling, eventCount is the requested group size. p.id is the child birth ordinal. eventParent is the parent particle ID. eventTick and eventOrdinal give the low 24 bits of emittedTick and group ordinal.",
+                "eventKind":["firstContact","contact","death","birth","module"],
+                "inspect":"previewBirth({effect,expected,emitter,event,eventIndex,ordinal,seed,params}) accepts a queuedEvent result or report.measurement.events.samples entry. Supply the source digest and the child ordinal, never event.ordinal."},
+            "backend":"Fixed-tick simulation guest, native authoring reference, optional generated WGSL",
+            "spawn":{"example":"Run the birth topic source via script.run. Pass result.visibility to the visibility topic.",
+                "declaration":"Use stage particleSpawn. Put ordered {id,module} entries in emitter.spawn.modules. Spawn and update allow 16 combined calls.",
+                "fields":"Read p.birthRandom as four values in [0,1), keyed by instance seed, emitter, birth ordinal and local step ID.",
+                "limits":"1024 shared credits per tick. Each birth costs 8 per call plus VIR1 instructions. Inspect spawnPrograms and birthLimited.",
+                "inspect":"previewBirth({effect,emitter,ordinal,seed,position,params}) returns birthSample.trace for a stationary anchor without parent events."},
             "version":1,"limit":8,"attributeLanes":4,"example":assets::preset("campfire")?,
             "compile":"Validate the effect and inspect report.modules for instructions, cost, source positions, typed writes and WGSL.",
             "functions":"One function (p,inputs,dt) with const declarations and a final object of declared writes. No loops or calls into gameplay.",
             "portable":["sampleCurve","sampleGradient","sampleTexture","sampleField"]
+        }),
+        "presentation"=>json!({
+            "field":"emitters[].presentation",
+            "example":{"version":1,"stage":"presentation","id":"pulse","inputs":{"amount":0.2},
+                "source":"function pulse(p,inputs,dt){return {size:p.size*(1+inputs.amount*sin(p.age*6))}}",
+                "writes":["size"]},
+            "execution":"WebGPU particle pass from the current committed display row. Repeated views never integrate twice. Guest queries, events, replay and native lights use simulation values.",
+            "grid":"Optional presentation.grid produces an 8×8 vec4 field per active instance, sampled as p.field. Use describe topic grid for an executable example. Only presentation changes.",
+            "limits":{"instructions":24,"programsPerEmitter":1,"parameterSlots":16,"displayBytesPerInstance":272,
+                "writes":["size","tint","position","rotation","velocity"]},
+            "inputs":"Use literal values or {param:name}. No tables, custom attributes, life writes, native lamp emitters or direct shader text.",
+            "comfort":"Reduced flash bypasses display programs. Alpha never exceeds the incoming value.",
+            "apply":"Pass buffers.looks from files.presentation.id along with every other graphics product on plugin.apply. Use the same invocation for all products.",
+            "inspect":"Use previewDisplay with effect, emitter ID, particle and optional evaluated params. This is a CPU reference. Measure particles and endpoints on the GPU.",
+            "exampleFiles":["examples/display.psy","examples/display.game.psy"]
         }),
         "runtime"=>{
             let manifest:Value=serde_json::from_str(include_str!("../sim/manifest.json")).map_err(|e|e.to_string())?;
@@ -113,12 +159,23 @@ pub fn describe(a:&Value)->Check<Value>{
                     "parameters":"Counted per retained instance. New and bound controls start at defaults. Removing smoothing snaps to the target.",
                     "reasons":["accepted","previous input unavailable","invalid plan","invalid checkpoint",
                         "system changed","active effect missing","manual control missing","owner, type or binding changed",
-                        "enum labels unavailable","current or target outside new bounds"]},
+                        "enum labels unavailable","current or target outside new bounds","selected option missing or ambiguous"]},
                 "source":include_str!("../examples/falls.game.psy"),
                 "clock":"Queries read the committed tick. Commands receive a result at f.results[key] next tick."})
         },
         "graphics"=>json!({
             "renderers":["sprite","mesh","ribbon","decal","light","distortion"],
+            "decal":{"example":{"type":"decal","materialFilter":{"version":1,"mode":"allow","ids":[2,7]}},
+                "materialFilter":{"version":1,"mode":["allow","deny"],"ids":"1 to 8 unique positive u32 values, sorted on compile. Omit materialFilter to keep all receivers."},
+                "host":"VFX 0.11 requires gpu.productVariant.v1 and @materialIds on a matching CLI and WebGPU player. Check plugin.inspect before upgrading.",
+                "input":"@materialIds via gpu.scene. Match materialIds integer samples at the covered opaque pixel. Zero is sky and cannot receive a mark. IDs are surface kind plus one, not object tags or asset slots.",
+                "pick":"Request materialIds with view.diagnose. Give buffers.context.materialIds as artifact and [[x,y]] as points to view.buffer. Read rows[0].values.kindPlusOne at the opaque pixel.",
+                "scope":"Only that emitter's projected decal layer. Alpha, slope, plane and lifetime gates remain in force. Visibility spriteHits and spriteRaw use the same rule.",
+                "cost":{"sharedBytesPerInternalPixel":4,"absentBytesPerInternalPixel":0,"reservedBytes":576,
+                    "scope":"The table is always reserved. The image is shared. Other consumers or mutable inputs can retain it."},
+                "variant":"Any filter emits surfaces, even on a dormant emitter. Without it the host can use sheets for sprite, spriteHits and spriteRaw. Compare budget.graph.selection.bound with diagnostics.graph.productVariant.mode when observed. Check plugin.materialIds in renderer allocations for shared residency.",
+                "inspection":"inspect includes the policy table for filtered plans. For a plain plan set surfaces:true. profile checks frame, tick, markers and IDs. Counters count candidates, not receiving pixels.",
+                "program":"describe topic decals"},
             "light":{"transport":["screen","native"],"default":"screen",
                 "example":{"type":"light","transport":"native","lumens":1200,"radius":4,"priority":20,"scattering":0.2},
                 "native":"Required lumens 0..200000, radius 0.1..100 metres. Optional u32 priority and scattering 0..4 default to zero. Particle alpha scales flux, linear RGB clamps to 0..1.",
@@ -128,7 +185,7 @@ pub fn describe(a:&Value)->Check<Value>{
             "geometry":"graphics.geometry takes fine and optional coarse nonindexed triangle positions, 3..768 vertices each. material is linear RGB plus roughness. Models require provenance, file and sha256.",
             "sheet":"graphics.sheet takes file, sha256, tileWidth, tileHeight, rows, columns, padding, frames, fps, loop, colorSpace and interpolate. The pixel budget is 262144 including padding.",
             "mask":"Optional sheet.mask takes a matching file, sha256, channel (red, green, blue or alpha) and invert flag. Existing alpha multiplies coverage.",
-            "bindings":"Set buffers on plugin.apply to the output IDs, keyed by forms for geometry and atlas for sheet.",
+            "bindings":"Set buffers on plugin.apply to the output IDs, keyed by forms for geometry, atlas for sheet, looks for presentation and surfaces for decal policies. Use the same invocation for every product.",
             "projection":projection()
         }),
         "quality"=>json!({

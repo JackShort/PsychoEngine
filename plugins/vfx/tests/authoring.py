@@ -2,7 +2,7 @@
 from project import *
 import subprocess
 
-def mcp(p):
+def mcp(p,topics=()):
     c=p.client
     with subprocess.Popen([c.binary,"mcp","--session",c.session,"--tools","plugin"],
             env=c.env,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
@@ -28,6 +28,14 @@ def mcp(p):
         assert not guide["isError"],guide
         example=json.loads(guide["content"][0]["text"])["report"]["details"]
         assert example["language"]=="psychoscript" and example["operation"]=="script.run"
+        details={}
+        for i,topic in enumerate(topics,8):
+            call=dict(name=request["name"],arguments=dict(session=c.session,requestKey=key(),args={"topic":topic}))
+            packet=rpc("tools/call",call,i)
+            assert not packet["isError"],packet
+            data=json.loads(packet["content"][0]["text"])
+            assert data["sha256"]==p.release and data["report"]["topic"]==topic
+            details[topic]=data["report"]["details"]
         for i,k in enumerate(["method","sha256","session"]):
             args=dict(request["arguments"])
             args[k]="other"
@@ -35,7 +43,7 @@ def mcp(p):
             assert failure["isError"]
         proc.stdin.close()
         assert proc.wait(10)==0
-        return dict(available=list(methods),reported=report["report"],example=example,refusals=3)
+        return dict(available=list(methods),reported=report["report"],example=example,refusals=3,details=details)
 
 def refusal(fn,pattern):
     try:fn()

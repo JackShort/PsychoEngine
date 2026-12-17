@@ -21,7 +21,7 @@ def assets(p):
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(data)
         installed=c("asset.import",id=name,path=str(path.relative_to(p.path)),settings=settings,
-            author="OuterEngine fixture",license="Original test asset",distribute=True,base=p.rev,requestKey=key())
+            author="PsychoEngine fixture",license="Original test asset",distribute=True,base=p.rev,requestKey=key())
         p.rev=installed["revision"]
         pins[name]=installed["details"].get("sha256")
         if pins[name]:

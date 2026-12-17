@@ -82,15 +82,20 @@ pub(super) fn schedule(db: &Db, a: &Value) -> Result<Value> {
     }
     let weights: f64 = data.iter().filter_map(|v| v["weight"].as_f64()).sum();
     let [p, q] = src.plan.sequence.fps;
-    Ok(
-        json!({"plan":src.id,"build":src.plan.build,"take":src.plan.recording.integrity,"frame":frame,"channel":name,
+    let mut report=json!({"plan":src.id,"build":src.plan.build,"take":src.plan.recording.integrity,"frame":frame,"channel":name,
         "sha256":pack::sha(&serde_json::to_vec(&cmd)?),"schedule":digest,"receiptSchedule":prior,
         "samplingSeed":settings.sampling_seed,"sampling":sampling::source(settings.sampling_seed),
         "integrated":clock::pass(name)?.1,
         "matchesReceipt":prior.as_str().map(|s|s==digest),"center":camera,"warmup":cmd["warmup"],
         "weightSum":weights,"previous":cmd["previous"],"seconds":[frame as f64*q as f64/p as f64,(frame+1)as f64*q as f64/p as f64],
-        "total":data.len(),"offset":offset,"next":(next<data.len()).then_some(next),"rows":rows}),
-    )
+        "total":data.len(),"offset":offset,"next":(next<data.len()).then_some(next),"rows":rows});
+    if let Some(policy)=&settings.plugin_history {
+        report["pluginHistory"]=json!(policy);
+        if let Some(usage)=receipt["reports"][name].get("pluginHistory"){
+            report["historyUsage"]=usage.clone();
+        }
+    }
+    Ok(report)
 }
 
 #[derive(Default)]
@@ -239,6 +244,9 @@ pub(super) fn diff(db: &Db, session: &Session, a: &Value) -> Result<Value> {
     }
     if old.preview != new.preview {
         global.push("mode")
+    }
+    if old.plugin_history != new.plugin_history {
+        global.push("pluginHistory")
     }
     let lighting = (old.rays, old.shadows) != (new.rays, new.shadows);
     let mut changed = Changes::default();

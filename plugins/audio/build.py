@@ -26,7 +26,7 @@ def methods():
                   limits=dict(fuel=4_000_000_000, memoryPages=4096))
     return {
         "arrange": dict(**shared, inputs=[WAV, JSON],
-                        description="Compile a beat-synchronous score and room acoustics into a reviewed gameplay library and play.audio graph definitions. Returns a pinned arrangement source for plugin.apply.",
+                        description="Compile a beat-synchronous score and room acoustics with optional Doppler for sustained emitters into a gameplay library and play.audio graphs. Returns a pinned arrangement source for plugin.apply.",
                         example=read("examples/hall.json")),
         "describe": dict(**shared, inputs=[],
                          description="List recipe operators, DSP nodes, units, limits and runnable synthesis, editing and continuous voice examples.",
@@ -35,10 +35,10 @@ def methods():
                          description="Check hashes, headers, ranges, graph references, frame limits and active order without rendering PCM.",
                          example=read("examples/chord.json")),
         "edit": dict(**shared, inputs=[WAV, JSON],
-                     description="Edit WAVs on a 48 kHz stereo frame clock. Save the source with plugin.apply and bake result with plugin.bake. Replay or branch by passing the saved document under input ID recipe. The example expects a take WAV of at least 45600 frames.",
+                     description="Edit WAVs on a 48 kHz stereo frame clock. Use repairClicks for reviewed short ranges. Save the source with plugin.apply and bake with plugin.bake. Replay or branch with input recipe. The example expects a take WAV of at least 45600 frames.",
                      example=read("examples/loop.json")),
         "analyze": dict(**shared, inputs=[WAV],
-                        description="Measure one WAV or compare two. Use output and compare for explicit source IDs. Returns playable PCM16, common-axis waveform and spectrogram PNGs and loudness, clipping, loop and spectrum data.",
+                        description="Measure one WAV or compare two. Use output and compare for explicit source IDs. Set scanClicks:true to localize brief impulses. Returns PCM16, waveform and spectrogram PNGs and loudness, clipping, loop and spectrum data.",
                         example=dict(output="after", compare="before"))
     }
 
@@ -54,18 +54,19 @@ def run(out):
     shutil.copyfile(CACHE / "wasm32-unknown-unknown/release/audio_edit.wasm", dest / "cook.wasm")
     release_env.verify(dest / "cook.wasm")
     examples = ["examples/glass.json", "examples/play.psy", "examples/loop.json", "examples/chord.json", "examples/hall.json", "examples/hall.psy", "examples/install.psy"]
-    files = ["README.md", "editing.md", "synthesis.md", "arrangements.md", "dsp.json", "tests/cases.json", "examples/probe.psy", *examples]
+    files = ["README.md", "editing.md", "synthesis.md", "arrangements.md", "dsp.json", "tests/cases.json", "examples/probe.psy", "examples/flyby.json", "examples/flyby.psy", *examples]
+    files.extend(["examples/clicks.json", "examples/clicks.psy", "clicks.md", "LICENSE", "THIRD-PARTY-NOTICES.txt"])
     if out != HERE:
         for f in files:
             (out / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE / f, out / f)
-    manifest = dict(abi=2, profile="simulation-v2", version="0.1.0",
+    manifest = dict(abi=2, profile="simulation-v2", version="0.3.1",
                     targets=["headless", "web"], imports=[], capabilities=["audio.dsp"],
                     simulation=dict(stateBytes=0), dsp=read("dsp.json"),
                     limits=dict(fuel=0, memoryPages=0, hostCalls=0, outputs=0))
     meta = dict(schema=1, id="audio", version=manifest["version"], engine="^0.1.0",
                 title="Audio", description="Edit WAVs, repair loops, analyze mixes, design instruments and compile adaptive scores and room acoustics.",
-                targets=manifest["targets"], license="UNLICENSED", permissions=manifest["capabilities"],
+                targets=manifest["targets"], license="MIT", permissions=manifest["capabilities"],
                 dependencies={}, capabilities=["audio.edit", "audio.analyze", "audio.synthesize", "audio.arrange", "audio.acoustics"],
                 resources=manifest["limits"], docs="README.md", examples=["examples/probe.psy"], tests=["tests/cases.json"],
                 files=sorted(set([*files, "bin/cook.wasm"])), wasm=dict(manifest=manifest),

@@ -5,11 +5,14 @@ mod audio;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
+#[wasm_bindgen]
+pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
 mod instances;
 mod refinement;
 mod visual;
 mod stream;
 mod levels;
+#[cfg(any(target_arch="wasm32",test))]mod camera_arm;
 #[cfg(target_arch="wasm32")]mod render;
 #[cfg(target_arch="wasm32")]mod ui;
 #[cfg(target_arch="wasm32")]mod effects;

@@ -31,6 +31,11 @@ function step(f) {
 }
 return {step}
 """.replace("WORK","""
+    const z=f.actors.pawn000.translation[2]+.03125
+    for(let i=0;i<ids.length;++i){
+      actors[ids[i]]={translation:[i%20-10,1,z-Math.floor(i/20)]}
+    }
+""" if moving=="leader" else """
     for(const id of ids){
       const x=f.actors[id].translation
       actors[id]={translation:[x[0],x[1],x[2]+.03125]}
@@ -116,10 +121,14 @@ def main():
         parser.error("--browser needs --client")
     args.out.parent.mkdir(parents=True,exist_ok=True)
     report=dict(host=sha(args.engine.read_bytes()),ticks=TICKS,actors=len(IDS),cases={})
-    for moving,view in [(False,"none"),(True,dict(fields=["translation"],components=[]))]:
-        group="moving" if moving else "stationary"
+    poses=dict(fields=["translation"],components=[])
+    for group,moving,control,view in [
+        ("stationary",False,None,"none"),
+        ("moving",True,None,poses),
+        ("leader","leader",poses,dict(**poses,ids=[IDS[0]])),
+    ]:
         results={}
-        for name,select in [("full",None),("projected",view)]:
+        for name,select in [("full",control),("projected",view)]:
             print(group,name,flush=True)
             result=trial(args,select,moving)
             print(result["native"]["totalInputBytes"],result["native"]["dispatchMs"],flush=True)
@@ -127,6 +136,9 @@ def main():
         full,light=results["full"],results["projected"]
         assert full["positions"]==light["positions"]
         assert light["native"]["totalInputBytes"]<full["native"]["totalInputBytes"]*(.5 if moving else .02)
+        if group=="leader":
+            assert full["positions"]==report["cases"]["moving"]["full"]["positions"]
+            assert light["native"]["totalInputBytes"]*20<full["native"]["totalInputBytes"]
         report["cases"][group]=results
         args.out.write_text(json.dumps(report,indent=2)+"\n")
 

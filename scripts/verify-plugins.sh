@@ -10,6 +10,7 @@ if [ ! -x "$binary" ] || [ ! -f "$ENGINE_HOME/target/client/player_bg.wasm" ]; t
   echo "Build the CLI and WebGPU player first or select the reviewed kit." >&2
   exit 1
 fi
+python3 -B scripts/check-privacy.py --plugins
 mkdir "$out"
 digest() { shasum -a 256 "$1" | cut -c 1-64; }
 host="${ENGINE_DIGEST:-$(digest "$binary")}"
@@ -18,6 +19,7 @@ set -- --require-examples --check --targets --engine "$binary" --engine-sha256 "
 if [ -n "${BASE_INDEX:-}" ]; then set -- "$@" --base-index "$BASE_INDEX"; fi
 if [ -n "${CHANGED_FILES:-}" ]; then set -- "$@" --changed-file "$CHANGED_FILES"; fi
 python3 -B tools/catalog.py "$@" > "$out/package-report.json"
+python3 -B scripts/check-privacy.py --artifacts "$out/staged"
 if python3 -c "import sys,json; sys.exit('capacitor' not in json.load(open(sys.argv[1]))['tested'])" "$out/package-report.json"; then
   python3 -B tools/compile_guest.py --engine "$binary" > "$out/c-guest.json"
 fi

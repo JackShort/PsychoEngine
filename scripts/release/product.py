@@ -17,6 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/"scripts"))
 import release_env
+import private_documents as privacy
 
 TRIPLES = {
     "macos-arm64":"aarch64-apple-darwin",
@@ -27,17 +28,17 @@ TRIPLES = {
 SCHEMA = "psychoengine.distribution.v1"
 RUNTIME = "harness cinema-worker cinema-encode cinema-runtime cinema-mix measure shots profile gi-cost diagnostics-view diagnostics geometry-residency gi".split()
 DOCUMENTS = """
-animation-bindings atmosphere audio-loops audio authoring-tools browser-runtime
+animation-bindings atmosphere audio-loops audio authoring-tools browser-runtime camera-arm camera-collision
 cell-collision cells characters cinema-actors cinema-clipping cinema-focus
-cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry
+cinema-levels cinema-lighting cinema-motion cinema-plugin-history cinema cloth clustered-geometry near-support
 compound continuous-audio controller-extensions convex deformation delivery
-dependencies district environment extension-gpu fab foliage forward-lighting
+dependencies district environment extension-gpu fab foliage forward-lighting gameplay-recording
 geometry gpu-order gpu-signals grading graphics install instrumentation kits
 levels libraries live-audio live local-shadows locomotion mass-frames
 mass-properties material-detail materials model-lod-advice model-mesh models
 motion-sweep native-extensions navigation network-services network npc
 passive-plugins physics-planar physics planar plugin-budgets plugin-lights
-plugin-packages plugin-reload plugins portable-ui presentation profiling
+plugin-packages plugin-reload plugin-sdk plugins portable-ui presentation profiling
 providers scene-queries sdk simulation-extensions sound-cursors startup
 visual-diagnostics visual-samples water
 """.split()
@@ -58,6 +59,7 @@ def sha(path):
 
 def path_key(rel):
     s=PurePosixPath(rel).as_posix()
+    require(str(rel)==s, "Noncanonical release path")
     require(re.fullmatch(r"[A-Za-z0-9_.+/@-]+",s) and not s.startswith("/") and len(s)<220,
             "Unsafe release path "+s)
     for item in s.split("/"):
@@ -79,7 +81,7 @@ def entries(root):
             yield k,file
 
 def inventory(root):
-    return {key:dict(bytes=p.stat().st_size,sha256=sha(p),exec=bool(p.stat().st_mode&0o111))
+    return {key:dict(bytes=p.stat().st_size,sha256=hashlib.sha256(privacy.payload(key,p)).hexdigest(),exec=bool(p.stat().st_mode&0o111))
             for key,p in entries(root) if key!="distribution.json"}
 
 def write(dst,data,execute=False):
@@ -96,6 +98,39 @@ def safe_source(root,name):
     require(p.is_file(),"Missing file "+str(name))
     return p
 
+def prepare_player(home,host,wire):
+    """Prepare a relocatable record from these exact stripped WebAssembly bytes.
+
+    Old packagers and engines without a cache capability still work. Use an
+    isolated state directory even if the machine already has a warm cache.
+    """
+    if wire is None:
+        return
+    home=home.resolve()
+    raw=safe_source(home,"target/client/player_bg.wasm")
+    module=sha(raw)
+    with tempfile.TemporaryDirectory() as tmp:
+        state=Path(tmp).resolve()/"state"
+        env=dict(os.environ,ENGINE_HOME=str(home),ENGINE_STATE=str(state))
+        env.pop("ENGINE_SOCKET",None)
+        def report():
+            data=subprocess.check_output([str(host.resolve()),"cache","warm"],cwd=home,env=env,timeout=300)
+            result=json.loads(data)
+            require(result["wire"]==wire and result["playerSha256"]==module
+                    and result["playerBytes"]==raw.stat().st_size,"Different player or encoder")
+            return result
+        first=report()
+        require(first["origin"]=="encoder","Unexpected pre-existing transfer in packaging")
+        stream=safe_source(state,"transfer-cache/player.bin").read_bytes()
+        header=(wire+"\n"+module+"\n"+first["streamSha256"]).encode()
+        require(stream.startswith(header) and len(stream)==len(header)+first["streamBytes"]
+                and hashlib.sha256(stream[len(header):]).hexdigest()==first["streamSha256"],
+                "Prepared player changed during transfer")
+        write(home/"target/client/player.transfer",stream)
+        require(report()==dict(first,origin="installation") and sha(raw)==module,
+                "Staged player transfer failed the native decoder check")
+
+
 def common(out,source,host,player,installers,public_key,version,fixture):
     """Run the native host only. All four archives use identical starter data."""
     out.mkdir(parents=True)
@@ -107,7 +142,9 @@ def common(out,source,host,player,installers,public_key,version,fixture):
         def pe(*args):
             return json.loads(subprocess.check_output([str(host.resolve()),*args],cwd=tmp,env=env))
         api=pe("api")
-        require(api["engine"]==version and api["schema"]==pe("version")["schema"],
+        identity=pe("version")
+        require(identity.get("dispatcherProtocol")==1,"Native CLI lacks release dispatcher v1")
+        require(api["engine"]==version==identity["version"] and api["schema"]==identity["schema"],
                 "CLI version or schema mismatch")
         write(out/"docs/api.json",encode(api))
         write(out/"docs/psychoscript.d.ts",api["declarations"].encode())
@@ -127,64 +164,73 @@ def common(out,source,host,player,installers,public_key,version,fixture):
         src=safe_source(player,f)
         release_env.verify(src)
         write(out/"target/client"/f,src.read_bytes())
+    prepare_player(out,host,api.get("playerCache"))
     for f in ("install.sh","install.ps1"):
         write(out/"scripts"/f,safe_source(installers,f).read_bytes(),f.endswith(".sh"))
     write(out/"signing-public.pem",public_key.read_bytes())
     write(out/"VERSION",(version+"\n").encode())
-    write(out/"package.json",encode(dict(name="psychoengine",type="module",private=True,version=version)))
+    write(out/"package.json",encode(dict(name="psychoengine",type="module",private=True,version=version,license="MIT")))
     write(out/"build.json",encode(dict(fixture=fixture,engine=version,api=api["schema"],
         sources=sha(source/"Cargo.lock"),signingKey=sha(public_key))))
     return dict(operations=len(api["commands"]),schema=api["schema"],version=api["engine"])
+
+def dispatcher(version, binary):
+    return f"psychoengine.dispatch.v1\n{version}\n{sha(binary)}\n".encode("ascii")
+
 def verify(root, expected=None):
     path=safe_source(root,"distribution.json")
-    digest=sha(path)
+    raw=privacy.payload("distribution.json",path)
+    digest=hashlib.sha256(raw).hexdigest()
     if expected:
         require(digest==expected,"Distribution pin mismatch")
-    meta=json.loads(path.read_bytes())
+    meta=json.loads(raw)
     require(meta["schema"]==SCHEMA and meta["target"] in TRIPLES,"Unknown distribution format")
     require(meta["files"]==inventory(root),"Distribution inventory changed")
     target=meta["target"]
+    binary=root/"bin"/("pe.exe" if target=="windows-x64" else "pe")
+    require(safe_source(root,"DISPATCHER").read_bytes()==dispatcher(meta["version"],binary),
+            "Mismatch between release and dispatcher")
     require((root/"VERSION").read_text().strip()==meta["version"] and
-        (root/"TARGET").read_text().strip()==target,"Target or version mismatch")
+        (root/"PLATFORM").read_text().strip()==target,"Target or version mismatch")
     require(sha(root/"signing-public.pem")==meta["signingKey"],"Trust anchor mismatch")
     return dict(version=meta["version"],target=target,entries=len(meta["files"]),
                 sha256=digest,licenseStatus=meta["licenseStatus"],
                 bytes=sum(r["bytes"] for r in meta["files"].values()),api=meta["api"])
 
 def product_paths(root):
+    yield "LICENSE", safe_source(root,"LICENSE")
+    safe_source(root,"web/THIRD-PARTY-NOTICES.txt")
     for part in ("web","sdk","tools/live","crates/engine/skills/psychoengine"):
         for key,p in entries(root/part):
             dest=part if part!="crates/engine/skills/psychoengine" else "skills/psychoengine"
             if part=="web":
                 allowed={".html",".mjs",".css",".svg"}
+                if key=="THIRD-PARTY-NOTICES.txt":
+                    allowed.add(".txt")
+                require(p.suffix!=".html" or key in privacy.WEB_PAGES, "Unexpected public page "+key)
             elif part=="sdk":
                 allowed={".rs",".h"}
             elif part=="tools/live":
                 allowed={".mjs"}
             else:
                 allowed={".md"}
+                require(key in privacy.SKILL_PAGES, "Unexpected skill document "+key)
             require(p.suffix in allowed,"Unreviewed product input "+str(p))
             yield dest+"/"+key,p
+    for lib in ("scene.psy","characters.psy","diagnostics.psy","district.psy","walk.psy","play.css","play.jsx"):
+        name = "examples/programs/lib/" + lib
+        yield name, safe_source(root,name)
     for name in (["tools/preview.mjs"]+["tests/"+x+".mjs" for x in RUNTIME]+["docs/"+x+".md" for x in DOCUMENTS]):
         yield name,safe_source(root,name)
 
 def allow_common(key):
     if key in {"VERSION","signing-public.pem","build.json","docs/api.json","docs/psychoscript.d.ts",
-        "scripts/install.ps1","scripts/install.sh","package.json","target/client/player_bg.wasm","target/client/player.js"}:
+        "scripts/install.ps1","scripts/install.sh","package.json","target/client/player_bg.wasm","target/client/player.js","target/client/player.transfer"}:
         return True
     return bool(re.fullmatch(r"templates/(?:blank|duel)/(?:game\.(?:json|lock)|(?:scenes|routes|kits|ui|scripts)/[^/]+\.(?:json|psy|jsx|css))",key))
 
 def inspect_payload(path):
-    # Catalog and docs are intentionally public. A developer's machine
-    # identity, access tokens, signing secrets and game source media never are.
-    forbidden=[os.fsencode(str(ROOT)+"/"),os.fsencode(str(Path.home())+"/"),
-        b"-----BEGIN PRIVATE KEY-----",b"-----BEGIN RSA PRIVATE KEY-----",b"-----BEGIN OPENSSH PRIVATE KEY-----"]
-    patterns=[rb"gh[pousr]_[A-Za-z0-9]{32,}",rb"github_pat_[A-Za-z0-9_]{50,}"]
-    if str(Path.home())=="/":
-        forbidden.pop(1)
-    data=path.read_bytes()
-    require(not any(v in data for v in forbidden) and not any(re.search(p,data) for p in patterns),
-            "Private material or machine path in "+path.name)
+    privacy.payload(path.name,path)
 
 def package(out,source,binary,resources,licenses,target,version):
     source=source.resolve()
@@ -196,7 +242,8 @@ def package(out,source,binary,resources,licenses,target,version):
     require(license_data["target"]==TRIPLES[target] and license_data["lockSha256"]==lock,
         "License target or lock changed")
     require(build["fixture"] or not license_data["blockers"],"License review required before release")
-    subprocess.run([sys.executable,"-B",source/"scripts/release_licenses.py","--verify","--target",TRIPLES[target],licenses],
+    subprocess.run([sys.executable,"-B",source/"scripts/release_licenses.py","--verify","--check-browser",
+        "--target",TRIPLES[target],"--binary",binary.resolve(),licenses],
         stdout=subprocess.DEVNULL,check=True)
     require(binary.is_file() and not binary.is_symlink(),"Missing CLI or unexpected link")
     release_env.verify(binary)
@@ -204,8 +251,9 @@ def package(out,source,binary,resources,licenses,target,version):
     # Write nothing under the final name until after complete verification.
     with tempfile.TemporaryDirectory(dir=out.parent) as t:
         home=Path(t)/"payload"
-        write(home/"TARGET",(target+"\n").encode())
+        write(home/"PLATFORM",(target+"\n").encode())
         write(home/"bin"/("pe.exe" if target=="windows-x64" else "pe"),binary.read_bytes(),True)
+        write(home/"DISPATCHER",dispatcher(version,binary))
         for key,p in entries(resources):
             require(allow_common(key),"Unexpected shared resource "+key)
             write(home/key,p.read_bytes(),key=="scripts/install.sh")
@@ -213,8 +261,6 @@ def package(out,source,binary,resources,licenses,target,version):
             write(home/key,p.read_bytes())
         for key,p in entries(licenses):
             write(home/"licenses"/key,p.read_bytes())
-        for key,p in entries(home):
-            inspect_payload(p)
         manifest=dict(schema=SCHEMA,version=version,target=target,api=build["api"],signingKey=build["signingKey"],
             licenseStatus=license_data["status"],fixture=build["fixture"],files=inventory(home))
         write(home/"distribution.json",encode(manifest))

@@ -190,6 +190,28 @@ fn brdf_lut() -> &'static [u8] {
         data
     })
 }
+/// Split an authored panorama into a launch asset and an optional layer
+/// sampled exclusively by the background pass. Existing DME1/2 assets keep
+/// their original reflection and irradiance cooking path.
+pub fn package(data: &[u8], filter: Option<world::SkyFilter>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    use art::backdrop::{DETAIL, HEADER, SOURCE};
+    if !data.starts_with(SOURCE) {
+        return Ok((cook(data, filter)?, None));
+    }
+    ensure!((9..=map::LIMIT).contains(&data.len()), "invalid background source length");
+    let size = u32::from_le_bytes(data[4..8].try_into()?) as usize;
+    let (raw, photo) = data[8..].split_at_checked(size).context("incomplete base panorama")?;
+    ensure!(raw.starts_with(map::BOX), "expected an unfiltered background source");
+    let base = cook(raw, filter)?;
+    let mut packet = Vec::with_capacity(HEADER + photo.len());
+    packet.extend(DETAIL);
+    packet.extend(blake3::hash(&base).as_bytes());
+    packet.extend(photo);
+    // Exercise the same decoder as the browser before sealing the build.
+    art::backdrop::decode(&packet).map_err(anyhow::Error::msg)?;
+    Ok((base, Some(packet)))
+}
+
 /// Retain the two sharp image levels byte for byte. Compact starts with
 /// the second image and maps its own mip zero back to logical mip one.
 pub fn cook(data: &[u8], filter: Option<world::SkyFilter>) -> Result<Vec<u8>> {
@@ -269,7 +291,13 @@ pub fn inspect(root: &Path, p: &world::Project, rev: &str, a: &Value) -> Result<
     };
     let asset = project.assets.get(id).context("sky asset missing")?;
     let bytes = crate::assets::bytes(root, asset)?;
-    let data = cook(&bytes, sky.filter)?;
+    let (data, detail) = package(&bytes, sky.filter)?;
+    let background = detail.as_ref().map(|file| json!({
+        "width":art::backdrop::WIDTH,"height":art::backdrop::HEIGHT,"bytes":file.len(),
+        "sha256":crate::pack::sha(file),"path":"background.sky","startup":false,
+        "gpuBytes":art::backdrop::ROW * art::backdrop::HEIGHT,
+        "scope":"Standard background only. Lighting and Compact retain the base levels."
+    }));
     let mapped = checked(&data)?;
     let version = mapped.brdf.is_some();
     let tint = art::linear(art::to_rgb(&sky.tint)) * sky.brightness;
@@ -301,7 +329,7 @@ pub fn inspect(root: &Path, p: &world::Project, rev: &str, a: &Value) -> Result<
     };
     Ok(
         json!({"revision":rev,"mode":if version{"ggx"}else{"box"},"asset":id,
-        "sourceDigest":asset.digest,"packageSha256":crate::pack::sha(&data),"bytes":data.len(),
+        "backgroundDetail":background,"sourceDigest":asset.digest,"packageSha256":crate::pack::sha(&data),"bytes":data.len(),
         "yaw":sky.yaw,"brightness":sky.brightness,"ambient":sky.ambient,"tint":sky.tint,
         "roughness":r,"mip":level,"levels":mips,"rows":rows,"unavailable":unavailable,
         "units":"linear RGB, pre-exposure. Diffuse is irradiance divided by pi. No scene visibility or direct lighting.",

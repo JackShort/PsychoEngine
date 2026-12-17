@@ -2,13 +2,13 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {Resolution} from '../web/resolution.mjs'
 
-function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6}={}){
+function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz}={}){
    const gpu=[]
    for(let frame=begin+1;frame<=begin+32;frame++){
      r.present(frame,interval,refresh)
      if(cost!==null)gpu.push(frame,cost,...Array(10).fill(0))
    }
-   return r.update({frame:begin+32,bytes,gpu,renderer,device:{timestampsAvailable:cost!==null}})
+   return r.update({frame:begin+32,bytes,gpu,renderer,device:{timestampsAvailable:cost!==null}},targetHz)
 }
 test('sustained pressure backs off and delayed samples never drive a new scale',()=>{
   const r=new Resolution()
@@ -44,4 +44,28 @@ test('locked scale, planar UI and paused samples never adapt',()=>{
   r.reset(352)
   assert.equal(window(r,352,7,{bytes:500e6}).reason,'memory')
   assert.equal(r.history.length,1)
+})
+test('reserve time for the next pixel count when presenting faster than the default',()=>{
+  const regular=new Resolution(),high=new Resolution()
+  for(let i=0;i<6;i++){
+    window(regular,i*32,7.2,{targetHz:60})
+    window(high,i*32,7.2,{targetHz:120})
+  }
+  assert.equal(regular.scale,.93)
+  assert.equal(high.scale,.88)
+  assert(high.last.promotionBudget<7.2)
+  // Increasing the cadence cannot by itself force a lower scale.
+  for(let i=6;i<12;i++)window(high,i*32,8.7,{targetHz:120})
+  assert.equal(high.scale,.88)
+  for(let i=12;i<18;i++)window(high,i*32,5,{targetHz:120})
+  assert.equal(high.scale,.93)
+  assert.equal(high.history[0].reason,'headroom')
+  for(let i=18;i<24;i++)window(high,i*32,7.2,{targetHz:NaN})
+  assert.equal(high.scale,.98)
+})
+test('Compact can still use full resolution on a fast display',()=>{
+  const r=new Resolution('compact')
+  for(let i=0;i<36;i++)window(r,i*32,12,{targetHz:40})
+  assert.equal(r.scale,1)
+  assert.equal(r.history.length,6)
 })

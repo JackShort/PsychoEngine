@@ -5,6 +5,9 @@ use art::{Mat3, vec3};
 use serde::Deserialize;
 use std::collections::HashMap;
 
+#[path = "weight_copies.rs"]
+pub(super) mod weight_copies;
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Options {
@@ -19,6 +22,7 @@ struct Options {
     replace: bool,
     joints: Vec<Guide>,
     zones: Vec<Zone>,
+    weight_copies: Vec<weight_copies::Group>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -33,6 +37,7 @@ impl Default for Options {
             replace: false,
             joints: vec![],
             zones: vec![],
+            weight_copies: vec![],
         }
     }
 }
@@ -687,6 +692,8 @@ fn bind(source: &mut Source, bones: &[Bone], bounds: Range, options: &Options) -
             std::mem::swap(&mut skin, &mut next);
         }
     }
+    let copies = (!options.weight_copies.is_empty())
+        .then(|| weight_copies::apply(&options.weight_copies, &mut ids, &skin));
     let mut linked = vec![0usize; bones.len()];
     let mut histogram = [0usize; 4];
     for ((p, list), &zone) in source.pieces.iter_mut().zip(ids).zip(&zones.owner) {
@@ -721,6 +728,9 @@ fn bind(source: &mut Source, bones: &[Bone], bounds: Range, options: &Options) -
     if !zones.report.is_empty() {
         result["zones"] = json!(zones.report);
     }
+    if let Some(report) = copies {
+        result["weightCopies"] = report;
+    }
     Ok(result)
 }
 
@@ -730,7 +740,17 @@ pub(super) fn generate(source: &mut Source, value: &Value) -> Result<Value> {
             mode: mode.into(),
             ..Default::default()
         }
+    } else if let Some(rows) = value.get("weightCopies") {
+        ensure!(
+            rows.as_array().is_some_and(|groups| groups.iter().all(Value::is_object)),
+            "rig.weightCopies must be an array of objects"
+        );
+        let parsed: Options = serde_json::from_value(value.clone())
+            .context("invalid rig with weightCopies. Expected groups of {piece,from,to}")?;
+        weight_copies::validate(source, &parsed.weight_copies)?;
+        parsed
     } else {
+        ensure!(value.is_object(), "rig needs a template name or options object");
         serde_json::from_value(value.clone())?
     };
     ensure!(

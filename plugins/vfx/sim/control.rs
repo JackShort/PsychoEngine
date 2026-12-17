@@ -70,6 +70,14 @@ impl State {
         self.instances[ix] = v;
         reply(handle, ACCEPTED)
     }
+    pub fn choose(&mut self,p:&Plan,handle:u32,key:u32,choice:u32)->Reply{
+        if self.inspect(handle).is_none(){return reply(handle,EXPIRED)}
+        let Some(k)=param(p,key) else{return reply(handle,REJECTED)};
+        let mut entries=p.names(k).iter().enumerate().filter(|(_,item)|item[0]==choice);
+        let Some((index,_))=entries.next() else{return reply(handle,REJECTED)};
+        if entries.next().is_some(){return reply(handle,REJECTED)}
+        self.set(p,handle,key,[index as f32,0.,0.,0.])
+    }
     pub fn set(&mut self, p: &Plan, handle: u32, key: u32, value: Vec4) -> Reply {
         if self.inspect(handle).is_none() {
             return reply(handle, EXPIRED);
@@ -98,7 +106,8 @@ impl State {
         let Some(j) = emitter(p, key) else {
             return reply(handle, REJECTED);
         };
-        if count == 0 || count > BIRTH_BUDGET || v.phase != PLAYING || p.members[j] != v.effect {
+        if count == 0 || count > BIRTH_BUDGET || v.phase != PLAYING || p.members[j] != v.effect
+            || requires_event(&p.emitters[j]) {
             return reply(handle, REJECTED);
         }
         let n = v.schedule[j].burst;

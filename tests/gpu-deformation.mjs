@@ -37,6 +37,32 @@ const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
       return [min,max,count]
     }
     const bounds=coverage(ids)
+    const observations=[]
+    async function diagnostic(ids,alpha){
+      if(film||!moved)return
+      const digest=g.digest()
+      const frame=await r.diagnosticFrame(g,JSON.stringify({
+        low:tag,high:tag,isolate:false,passes:['ids'],overlays:[]
+      }))
+      const words=new Uint32Array(frame.sight.buffer,frame.sight.byteOffset,frame.sight.byteLength/4)
+      if(words.length!==ids.length*4)throw Error('Mismatched diagnostic resolution')
+      let count=0
+      for(let i=0;i<ids.length;i++){
+        const visible=words[i*4]===tag
+        if(visible!==(ids[i]===tag))throw Error('Wrong deformed visibility at pixel '+i)
+        if(visible)count++
+      }
+      const {pose}=JSON.parse(frame.report)
+      const panel=pose.bounds.find(row=>row.tag===tag)
+      if(!count||!pose.available||!panel||g.digest()!==digest)throw Error('Invalid deformed observation '+JSON.stringify(pose))
+      const x=g.tick()*.5-(g.tick()>0 ? .5*(1-alpha) : 0)
+      for(const [edge,expected] of [['min',[x-.8,.25,-.2]],['max',[x+.8,2.25,.2]]]){
+        if(panel[edge].some((value,i)=>Math.abs(value-expected[i])>.0001))
+          throw Error('Incorrect '+edge+' for deformed panel '+JSON.stringify(panel))
+      }
+      observations.push({tick:g.tick(),alpha,count,min:panel.min,max:panel.max,digest})
+    }
+    await diagnostic(ids,1)
     submit({...camera,debug:11})
     const depth=(await sample())[0]
     submit({...camera,debug:14})
@@ -68,12 +94,16 @@ const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
         }
       }
       for(const alpha of [0,.25,.75,1]){
-        track.push(coverage(await idMap({alpha})))
+        const observed=await idMap({alpha})
+        track.push(coverage(observed))
+        await diagnostic(observed,alpha)
       }
       g.seek(0)
-      track.push(coverage(await idMap()))
+      const restored=await idMap()
+      track.push(coverage(restored))
+      await diagnostic(restored,1)
     }
-    return {hdrPixel,tag,center:ids[p],bounds,depth,normal,probe,stream,
+    return {hdrPixel,tag,observations,center:ids[p],bounds,depth,normal,probe,stream,
       stages:stages.map(s=>s.name),shade,track,motion,active:report.geometry.visuals.draws}
   },{moved:name==='moved',film})
   const {shade,...metrics}=row
@@ -109,6 +139,7 @@ const runs=await frames(folder,builds,async(page,{name,receipt,profile,film})=>{
       check(Math.abs(v-row.normal[i])<.001&&Math.abs(v-row.probe[i])<.005,where)
     }
     const stream=row.stream
+    check.equal(row.observations.length,film?0:6,where)
     check.equal(stream.activeDraws,1,where)
     check.equal(stream.historyBytes,128*(3+n),where)
     const [part]=stream.placements

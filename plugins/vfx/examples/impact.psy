@@ -1,0 +1,51 @@
+// Run via script.run with {} or supply your own bounded (p,inputs,dt)
+// function as source. Pass the returned visibility to the visibility topic.
+const {methods:fx}=await studio().plugin("vfx")
+const source=ctx.input.source??`function fan(p,inputs,dt){
+    const n=p.eventNormal
+    const base=abs(n.x)<0.9?vec3(1,0,0):vec3(0,1,0)
+    const u=normalize(cross(n,base))
+    const v=cross(u,n)
+    const angle=6.2831853*(p.eventIndex+0.18*p.birthRandom.x)/p.eventCount
+    const radial=u*cos(angle)+v*sin(angle)
+    const impact=max(0,0-dot(p.eventVelocity,n))
+    const speed=impact*inputs.spread
+    const velocity=radial*speed+n*impact*(0.45+0.28*p.birthRandom.y)
+    const position=p.eventPosition+radial*speed*0.04
+    const tint=p.eventTint*sampleGradient(inputs.ink,p.birthRandom.z)
+    return {position,velocity,tint,impact}
+}`
+const spray={id:"scatter",version:1,stage:"particleEvent",source,
+    attributes:{impact:{type:"number",slot:0,initial:0,min:0,max:1000}},
+    inputs:{spread:{param:"spread"},ink:{type:"gradient",
+        keys:[[0,[.02,.28,2,.82]],[.68,[.08,1.6,2,.92]],[1,[2,.5,.03,1]]]}},
+    writes:["position","velocity","tint","impact"]}
+const effect={schema:1,id:"fountain",seed:907,quality:"fixed",modules:[spray],
+    params:{spread:{type:"number",min:0,max:.85,default:.58,affects:"new"}},
+    emitters:[
+        {id:"drop",capacity:1,spawn:{bursts:[{time:0,count:1}]},
+         shape:{type:"point",at:[0,1.15,0]},
+         init:{life:1,width:.11,tint:[1.25,1.1,1.7,1],velocity:[0,-6,0]},
+         update:[{id:"ground",type:"collide",surface:"plane",planeY:.2,response:"expire"}],
+         events:[{on:"firstContact",emit:"sparks",count:8}],
+         render:[{type:"sprite",blend:"add",emissive:true}]},
+        {id:"sparks",capacity:32,spawn:{eventOnly:true,modules:[{id:"spray",module:"scatter"}]},
+         init:{life:1.15,width:.145},
+         update:[{id:"fall",type:"gravity",value:[0,-8,0]}],
+         render:[{type:"sprite",blend:"add",emissive:true}]}
+    ]}
+const seed=ctx.input.seed??31
+const summary=(await fx.report({effect,seed,seconds:.5})).report
+const event=summary.measurement.events.samples[0]
+const emitter="sparks"
+const eventIndex=ctx.input.eventIndex??3
+// This is the only event group, so the child ordinal equals the sibling index.
+const args={effect,expected:summary.digest,emitter,seed,event,eventIndex,ordinal:eventIndex}
+const trace=(await fx.previewBirth(args)).report.birthSample
+const variant=(await fx.previewBirth({...args,params:{spread:.14}})).report.birthSample
+const settings={effect,seed,target:[0,.7,0],vfov:44,distancesM:[3],
+    seconds:[5/60,(event.emittedTick+1)/60,.5],resolution:[448,320],
+    profile:ctx.input.profile??"standard",warmup:1}
+return {revision:ctx.revision,digest:summary.digest,effect,trace,variant,
+    measurement:summary.measurement,programs:summary.emitters[1].spawnPrograms,
+    parameters:summary.parameters,visibility:{settings,emitter,draw:"glow",rowLimit:8}}

@@ -7,7 +7,7 @@ sys.path.insert(0, str(ROOT.parents[1] / 'tools'))
 import guestbuild
 
 NAME = 'character-animation'
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 GRANTS = {'time.tick', 'world.seed', 'components.read', 'components.write',
           'method.read', 'method.write','transform.read','scene.query','body.read','body.actuate','animation.read','animation.write','audio.read'}
 LIMITS = dict(fuel=3900000, hostCalls=8192, memoryPages=5, outputs=3072)
@@ -64,7 +64,7 @@ def simulation():
 
 
 def build(p, write_files=True):
-    return guestbuild.package(p, ROOT, name=NAME, title='Advanced Character Animation',
+    return guestbuild.package(p, ROOT, license_id="MIT",  name=NAME, title='Advanced Character Animation',
         description='Rig-aware contact solving, shared pose search, physical and paired motion, spoken '
                     'expression and portable baking tools for fitted characters.',
         version=VERSION, features=['animation.matching', 'animation.procedural', 'animation.face',

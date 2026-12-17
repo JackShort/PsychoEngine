@@ -33,6 +33,7 @@ fn curl(position: Vec3, t: f32, frequency: f32) -> Vec3 {
 /// phases can be skipped even when a different phase contains custom code.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Stages {
+    pub(super) birth: u32,
     motion: u32,
     pub(super) contacts: u32,
     appearance: u32,
@@ -42,6 +43,7 @@ impl Stages {
         let mut result = Self::default();
         for (i, op) in e.modules[..e.module_count as usize].iter().enumerate() {
             let group = match op.op {
+                op::BIRTH | op::RESPONSE => &mut result.birth,
                 op::COLLIDE => &mut result.contacts,
                 op::OPACITY | op::SIZE | op::COLOR | op::STRETCH | op::ROTATION | op::TEMPERATURE => &mut result.appearance,
                 _ => &mut result.motion,
@@ -52,6 +54,9 @@ impl Stages {
     }
     pub(super) fn appearance(self, e: &Emitter) -> impl Iterator<Item = &plan::Module> {
         select(e, self.appearance)
+    }
+    pub(super) fn births(self, e: &Emitter) -> impl Iterator<Item = &plan::Module> {
+        select(e, self.birth)
     }
 }
 /// Consume set bits in declaration order.
@@ -66,13 +71,58 @@ fn select(e: &Emitter, mut mask: u32) -> impl Iterator<Item = &plan::Module> {
     })
 }
 
+#[inline(always)]
+fn rotate_particle(b: &mut ir::Particle, center: Vec3, axis: Vec3, angle: f32) {
+    let phase = sincos(angle);
+    b.position = add(center, rotate(sub(b.position, center), axis, phase));
+    b.velocity = rotate(b.velocity, axis, phase);
+}
+
+// Keep the original world orbit boundary. Passing two temporary vectors
+// across the Wasm call would also charge users of earlier unframed effects.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn orbit(m: &plan::Module, b: &mut ir::Particle, dt: f32) {
     let axis = unit(xyz(m.b));
     let center = xyz(m.a);
-    let phase = sincos(dt * m.a[3]);
-    b.position = add(center, rotate(sub(b.position, center), axis, phase));
-    b.velocity = rotate(b.velocity, axis, phase);
+    rotate_particle(b, center, axis, dt * m.a[3]);
+}
+
+impl Anchor {
+    /// The basis carries scale, including inverse binds on skinned sources.
+    /// Transform the direction with the basis and retain the authored m/s².
+    /// A collapsed direction contributes nothing for this step.
+    pub(super) fn acceleration(&self, a: Vec3) -> Vec3 {
+        if self.axes == Self::WORLD.axes { return a }
+        scale(unit(self.vector(a)), length(a))
+    }
+}
+
+/// Each row resolves its own owner's committed pose. The emitter can carry
+/// previous motion separately, and a world-space particle can still be
+/// pulled towards a moving source. A failed binding has no usable pose.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn instance_force(v: &Instance, m: &plan::Module, b: &mut ir::Particle, dt: f32) {
+    if v.attachment_status != 0 { return }
+    let frame = &v.current;
+    let vector = xyz(m.a);
+    if m.op == op::INSTANCE_GRAVITY {
+        b.velocity = add(b.velocity, scale(frame.acceleration(vector), dt));
+        return;
+    }
+    let center = frame.point(vector);
+    let amount = dt * m.a[3];
+    if m.op == op::INSTANCE_ATTRACT {
+        b.velocity = add(b.velocity, scale(unit(sub(center, b.position)), amount));
+        return;
+    }
+    let axis = frame.vector(xyz(m.b));
+    if dot(axis, axis) <= 1e-16 { return }
+    if m.op == op::INSTANCE_ORBIT {
+        rotate_particle(b, center, unit(axis), amount);
+    } else {
+        let direction = unit(cross(axis, sub(b.position, center)));
+        b.velocity = add(b.velocity, scale(direction, amount));
+    }
 }
 
 impl State {
@@ -131,7 +181,7 @@ impl State {
                 op::DRAG => b.velocity = scale(b.velocity, 1. / (1. + (dt * m.a[0]).max(0.))),
                 op::DRAG_CURVE => {
                     let t = (b.age / b.life).clamp(0., 1.);
-                    let drag = curve(&plan.curves[m.curve as usize-1], t)[0];
+                    let drag = curve(&plan.curves[v.curve_index(plan,m.curve)], t)[0];
                     b.velocity = scale(b.velocity, 1. / (1. + (dt * drag).max(0.)))
                 }
                 op::LIMIT => {
@@ -162,8 +212,9 @@ impl State {
                     b.velocity = mix(b.velocity, wind, (dt * m.a[3]).clamp(0., 1.))
                 }
                 op::ORBIT => orbit(m, b, dt),
+                op::INSTANCE_GRAVITY..=op::INSTANCE_ORBIT => instance_force(v, m, b, dt),
                 op::FOLLOW => {
-                    let pts = &plan.points[ei][..e.point_count as usize];
+                    let pts = v.shape_points(plan,ei,e);
                     let len = pts[pts.len() - 1][3];
                     let mut d = m.a[1] * len + b.age * m.a[0] * factor;
                     if m.mode == 1 && len > 0. {
@@ -172,7 +223,10 @@ impl State {
                     path_position = Some(v.current.point(spawn::path(pts, d)))
                 }
                 op::FIELD => {
-                    let start = m.mode.saturating_sub(1) as usize;
+                    let mut start = m.mode.saturating_sub(1) as usize;
+                    if plan.magic==plan::CHOICE_MAGIC{
+                        start+=v.selected(plan,plan.choices.fields[ei][start])*(m.b[0]*m.b[1]*m.b[2]) as usize;
+                    }
                     let f = field(b.position, &plan.points[ei][start..], m);
                     b.velocity = add(b.velocity, scale(f, dt))
                 }
@@ -245,7 +299,16 @@ impl State {
                 }
                 hit
             } else if m.mode & plan::SDF != 0 {
-                collision::sample(&plan.points[ei],m,a.body.position,self.tick)
+                let mut selected=*m;
+                if plan.magic==plan::CHOICE_MAGIC{
+                    let head=((m.mode>>plan::GRID_SHIFT)&31) as usize;
+                    let dims=plan.points[ei][head];
+                    let stride=1+((dims[0]*dims[1]*dims[2]) as usize).div_ceil(4);
+                    let v=&self.instances[index(a.handle)];
+                    let choice=v.selected(plan,plan.choices.fields[ei][head]);
+                    selected.mode+=((stride*choice) as u32)<<plan::GRID_SHIFT;
+                }
+                collision::sample(&plan.points[ei],&selected,a.body.position,self.tick)
             } else {Some(plane)};
             let surface = if let Some(hit) = sample {
                 if hit.wet==0 {continue}
@@ -329,7 +392,7 @@ impl State {
     ) -> bool {
         let mut particle = self.particles[src];
         let ix = index(particle.handle);
-        let ok = if p.magic == plan::EVENT_MAGIC && e.event_count != 0 {
+        let ok = if matches!(p.magic,plan::EVENT_MAGIC|plan::CHOICE_MAGIC) && e.event_count != 0 {
             self.named_motion(p, ei, e, &mut particle, stages, env)
         } else {
             self.motion(p, ei, e, &mut particle, stages, env, None)

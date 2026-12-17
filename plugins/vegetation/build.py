@@ -106,7 +106,7 @@ def build(p, *, write_files=True):
         if path.suffix in {".json", ".psy", ".py", ".ts", ".mjs", ".md"}
     )
     return guestbuild.package(
-        p, ROOT, name="vegetation", title="Vegetation", version="0.6.1",
+        p, ROOT, license_id="MIT",  name="vegetation", title="Vegetation", version="0.6.2",
         description="Grow and prepare layered plants, place communities by habitat and "
                     "optionally simulate canopy competition, seasonal change and regrowth.",
         files=data,

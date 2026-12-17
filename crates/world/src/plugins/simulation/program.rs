@@ -8,6 +8,11 @@ pub(super) struct Procedure {
     pub params: Layout,
     pub results: Layout,
 }
+pub(super) struct ChannelBinding {
+    pub id: String,
+    pub max: u32,
+    pub terrain: Vec<(String, crate::extension_gpu::terrain::TerrainWindow)>,
+}
 pub(super) struct Program {
     pub module: Option<Module>,
     pub input: Vec<u8>,
@@ -17,7 +22,7 @@ pub(super) struct Program {
     pub components: Map<String, Layout>,
     pub keys: Symbols,
     pub methods: Map<String, Procedure>,
-    pub channels: Map<u32, (String, u32)>,
+    pub channels: Map<u32, ChannelBinding>,
     pub providers: providers::Providers,
     pub lights: Option<lights::Stream>,
     pub state_bytes: u32,
@@ -56,11 +61,19 @@ impl Program {
             );
         }
         let mut imports = Vec::new();
-        let channels = spec
-            .channels
-            .iter()
-            .map(|(s, c)| (wire::key(s), (s.clone(), c.max_bytes)))
-            .collect();
+        let mut channels: Map<_, _> = spec.channels.iter().map(|(s, c)| {
+            (wire::key(s), ChannelBinding { id: s.clone(), max: c.max_bytes, terrain: Vec::new() })
+        }).collect();
+        if let Some(graph) = &m.gpu {
+            for (key, resource) in &graph.resources {
+                if resource.moving_cells() == 0 { continue; }
+                let window = resource.terrain_window()?;
+                let channel = channels.get_mut(&wire::key(&window.source().id))
+                    .filter(|binding| binding.id == window.source().id)
+                    .ok_or("unknown terrain originChannel")?;
+                channel.terrain.push((key.clone(), window));
+            }
+        }
         let module = if bytes.is_empty() {
             None
         } else {
@@ -158,7 +171,7 @@ impl Portfolio {
         let mut fuel = 0;
         for p in self.programs.values() {
             memory += p.state_bytes as usize;
-            memory += p.channels.values().map(|c| c.1 as usize).sum::<usize>();
+            memory += p.channels.values().map(|c| c.max as usize).sum::<usize>();
             fuel += p.systems.values().sum::<u64>();
         }
         if memory > MAX_PERSISTENT {

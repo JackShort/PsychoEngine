@@ -274,6 +274,8 @@ pub fn import(root:&Path,p:&mut world::Project,a:&Value)->Result<Value>{
     let key=a.text("id")?;
     let settings=&a["settings"];let slots:BTreeMap<usize,u8>=serde_json::from_value(settings["materials"].clone())?;
     ensure!(!slots.is_empty()&&slots.values().all(|v|*v<32),"choose the material slot mapping");
+    let detail=surfaces::texture_edge(settings)?;
+    ensure!(slots.keys().all(|i|*i<file.materials().len()),"material slot mapping references a missing GLB material");
     let outfit=convert(&file,settings,&slots)?;
     let encoded=outfit.encode().map_err(anyhow::Error::msg)?;
     let verified=Outfit::decode(&encoded).map_err(anyhow::Error::msg)?;
@@ -281,8 +283,12 @@ pub fn import(root:&Path,p:&mut world::Project,a:&Value)->Result<Value>{
         if let Some((k,&slot))=m.index().and_then(|i|slots.get(&i).map(|v|(i,v))){
             let maps=material(&file,m)?;
             let flags=if verified.body.info.kind=="human"{art::material::ARMOUR}else{art::material::FUR};
-            let opts=json!({"slot":slot,"flags":flags,"importer":1,"material":k});
+            let mut opts=json!({"slot":slot,"flags":flags,"importer":1,"material":k});
+            if detail>512{opts["textureEdge"]=json!(detail)}
             let tile=maps.encode(slot as u32,flags,&opts)?;
+            if detail>512{
+                opts["levels"]=json!(art::material::parse(&tile).map_err(anyhow::Error::msg)?.iter().map(|t|t.edge).collect::<Vec<_>>());
+            }
             surfaces::stage(root,p,&format!("{key}-{k}"),&meta,"surface",&tile,&opts,a.flag("dryRun"))?;
         }
     }

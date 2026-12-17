@@ -184,3 +184,35 @@ On the prepared witch content from `877c49866221c5455350`, each pass sampled 549
 | Coarse | 1 | 2.58 mm | 4 | 0 |
 
 With an updated client on the same moving-deck fixture, WebGPU measured 214 full-weight forefeet over 204 ticks. The maximum angle dropped from 0.37184 to 0.000598 radians. All eight saved native checkpoints and the rewind replay matched. This checks a support plane and majority-weight shoe vertices. It does not guarantee garment clearance, full triangle contact on uneven terrain or support under separate toes.
+## Checking two movement policies
+
+Use the [Psychoscript indexing helper](../examples/programs/lib/locomotion.psy) on a rig that already has clips and skinning. Give it a new ID. It checks the source digest and recipe before reusing an existing result. Commit subsequent changes against the returned revision. [Witchlight](../examples/programs/witchlight.psy) uses this helper when preparing the actor.
+
+In [the game program](../examples/programs/witchlight.game.psy), ordinary travel uses graph mode and casts and celebrations select explicit clips. This lets the graph match the measured movement of the actor. A manual walk at a constant playback rate produced noticeable ground slip when the actor was moving much faster than the recorded stride.
+
+To compare two already exported projects with replay receipts, run the following commands from a checkout. Use the same player, controls and shot ticks for both versions. Each project directory must contain `author.json` and its original session must remain available. Use empty output directories for each run.
+
+```sh
+for version in baseline candidate; do
+  for profile in standard compact; do
+    python3 -B tests/motion_contacts.py --engine "$ENGINE" "target/$version" ascent witch "$profile" \
+      "target/$version-contact/$profile" --shots 36,65,110,159,201,231,316,411,474,532
+  done
+done
+python3 -B tools/compare_contacts.py target/baseline-contact target/candidate-contact witchlight \
+  --presentation target/paired-frames.json >target/paired-audit.json
+python3 -B tools/collect_presentation.py target/paired-frames.json target/paired-review
+```
+
+The [Core 215 comparison](evidence/sdk215/motion.json) rejects changes to the tick, root position, level or cut schedule. Standard and Compact each submitted every tick. Travel ended with victory at tick 539 of a 560-tick input plan. The state was restored and replayed from tick 269 in each run.
+
+| Quantity | Manual travel | Motion graph |
+|---|---:|---:|
+| Contacts with weight at least 0.999 | 576 | 528 |
+| Longest sole distance to its planted target | 52.58 mm | 0.00113 mm |
+| Pairs of consecutive ticks on the same planted foot and anchor | 537 | 496 |
+| Largest sole movement over such a pair | 48.23 mm | 0.002 mm |
+| Largest pelvis correction change, excluding cuts | 158.20 mm | 58.67 mm |
+| Pelvis changes larger than 80 mm | 6 | 0 |
+
+Contact counts differ because the selected gait changes stance duration. These figures describe the solved rig. The [separate mesh check](evidence/sdk215/mesh.json) samples 549 poses from five clips, testing 941 planted contacts against a flat plane per run. With toe planting enabled, the number of samples penetrating by more than 2 mm fell from 63 to 5 on the coarse mesh and from 285 to 8 at full detail. Maximum full-detail penetration fell from 9.79 mm to 3.01 mm. Check the actual surface, partial blends and moving platforms separately.

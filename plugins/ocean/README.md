@@ -1,4 +1,6 @@
-# Ocean 0.5.1
+# Ocean 0.5.2
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.5.1.
 
 Ocean is a portable OuterEngine plugin for directional seas, distributed hull loads and a shallow coast. It uses a Rust simulation-v2 guest and WebGPU compute, particle, surface and post passes. A game controls it through ordinary water queries, Psychoscript methods and typed components. No engine source or custom player is required.
 

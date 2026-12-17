@@ -264,7 +264,7 @@ fn resolve_set(installed: Map<&str, Option<&Graph>>) -> Result<Schedule> {
         let slot = &slots[i];
         let pass = &graphs[slot.owner].1.passes[slot.local];
         if !pass.compute()
-            || ["@scene", "@depth", "@normals", "@ids"]
+            || ["@scene", "@depth", "@normals", "@ids", "@materialIds"]
                 .into_iter()
                 .any(|key| pass.requests(key))
         {

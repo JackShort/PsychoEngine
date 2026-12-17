@@ -201,6 +201,7 @@ impl Service{
                     "plugin.bake"=>crate::packages::cook::materialize(&db,p,&a),
                     "plugin.animation.bind"=>crate::plugins::animation::bind(&db.root,p,&a),
                     "geometry.fit"=>crate::geometry::fit(&db.root,p,&a),
+                    "models.refinement"=>crate::model::pipeline::prep::refinement::configure(&db.root,p,&a),
                     "models.prepare"=>crate::model::pipeline::prep::prepare(&db.root,p,&a),
                     "models.assemble"=>crate::model::pipeline::prep::character::assemble(&db.root,p,&a),
                     "asset.import"=>crate::assets::import(&db.root,p,&a),
@@ -208,6 +209,7 @@ impl Service{
                 })
             },
             _ if op.starts_with("job.")||op.starts_with("build.")||op=="export.web"||op=="publish.plan"=>crate::jobs::dispatch(&db,&s,op,&a),
+            "view.arm"=>crate::cinema::camera_arm(&db,&a),
             _ if cmd.effect=="test"||matches!(op,"artifact.list"|"artifact.read"|"evidence.pin"|"view.compare"|"view.records"|"view.buffer"|"material.measure"|"profile.compare")=>crate::evidence::dispatch(&db,&s,op,&a),
             _=>{
                 let rev=a.opt("revision").unwrap_or(&s.head);

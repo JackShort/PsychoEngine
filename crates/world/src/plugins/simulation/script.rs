@@ -208,7 +208,7 @@ pub(crate) fn link(text: &mut String, play: &crate::Play) -> Result<()> {
         .ok_or("missing SDK context constructor")?;
     let names = serde_json::to_string(&plugins).map_err(|e| e.to_string())?;
     let mut api=include_str!("extension.psy").replace("__EXTENSION_METHODS__", &names);
-    if play.sdk.as_ref().and_then(|s|s.actor_view.as_ref()).is_some_and(crate::sdk::ActorView::empty) {
+    if play.sdk.as_ref().and_then(|s|s.actor_view.as_ref()).is_some_and(crate::sdk::ActorView::filters_actors) {
         api=format!("{}{}",include_str!("extension-targets.psy"),api.replace("handle(target)","extensionTarget(target)"));
     }
     text.insert_str(at,&api);

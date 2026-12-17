@@ -1,4 +1,6 @@
-# Crowds 0.5.1 for PsychoEngine
+# Crowds 0.5.2 for PsychoEngine
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.5.1.
 
 Use this package to move a formation through a bottleneck, coordinate visitors taking seats, or steer animals through water or air. A project supplies destinations, membership, roles and the reasons to act. A portable Wasm guest plans and coordinates movement. The engine resolves contacts, owns the simulation clock, saves state and renders the supplied GPU passes. No live agent is required to play.
 

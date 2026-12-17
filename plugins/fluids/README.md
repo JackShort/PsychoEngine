@@ -1,4 +1,6 @@
-# Fluids 0.3.2
+# Fluids 0.3.3
+
+This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.3.2.
 
 Author a bounded fountain, flooded room, smoke plume, lava channel or magical vortex through Psychoscript. One portable Wasm guest owns the committed fields. Nine WebGPU passes reconstruct the visible liquid and gas. Camera placement, quality changes and offline shutter samples leave the solver alone.
 

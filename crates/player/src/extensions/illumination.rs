@@ -1,7 +1,8 @@
 //! Alias the exact light bins, occluders, shadow images and comparison sampler
 //! that the opaque pass just consumed. Only the public metadata is repacked.
 use super::*;
-use abi::illumination::{FRAME_BYTES, Input, PROXY_VISITS};
+use abi::illumination::{ATMOSPHERE_BYTES, FRAME_BYTES, Input, PROXY_VISITS};
+use world::climate::field::{Field, Receiver};
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -18,11 +19,13 @@ const _: () = assert!(std::mem::size_of::<Metadata>() as u64 == FRAME_BYTES);
 
 pub(super) struct Scene {
     uniform: Buffer,
+    air: Option<Buffer>,
+    size_mask: [u32; 4],
     counts: [u32; 4],
     pub(super) mapped: bool,
 }
 impl Scene {
-    pub(super) fn new(d: &Device) -> Self {
+    pub(super) fn new(d: &Device, atmosphere: bool) -> Self {
         Self {
             uniform: empty(
                 d,
@@ -30,9 +33,36 @@ impl Scene {
                 B::UNIFORM | B::COPY_DST,
                 FRAME_BYTES as usize,
             ),
+            air: atmosphere.then(|| {
+                empty(
+                    d,
+                    "plugin atmosphere",
+                    B::UNIFORM | B::COPY_DST,
+                    ATMOSPHERE_BYTES as usize,
+                )
+            }),
+            size_mask: [0; 4],
             counts: [0; 4],
             mapped: false,
         }
+    }
+    pub(super) fn has_atmosphere(&self) -> bool {
+        self.air.is_some()
+    }
+    pub(super) fn atmosphere(
+        &mut self,
+        q: &Queue,
+        field: Option<Field<'_>>,
+        weather: [f32; 4],
+        source: [f32; 4],
+    ) {
+        let Some(air) = &self.air else { return };
+        self.size_mask = field.map_or([0; 4], |grid| {
+            let h = grid.header();
+            [h.size[0], h.size[1], h.size[2], h.mask]
+        });
+        let data = Receiver::new(field, weather, source);
+        q.write_buffer(air, 0, bytemuck::bytes_of(&data));
     }
     pub(super) fn upload(&mut self, q: &Queue, f: &Frame, r: &Persistent) {
         self.mapped = r.local.plan.entries.iter().any(|v| v.valid);
@@ -49,9 +79,14 @@ impl Scene {
         q.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&data));
     }
     pub(super) fn report(&self) -> Value {
-        json!({"version":1,"bytes":FRAME_BYTES,"localSources":self.counts[1],
+        let mut report = json!({"version":1,"bytes":FRAME_BYTES,"localSources":self.counts[1],
                "proxyNodes":self.counts[0],"proxyVisitLimit":PROXY_VISITS,
-               "localShadowMaps":self.mapped,"sunFilterTaps":if self.counts[2]==0{4}else{1}})
+               "localShadowMaps":self.mapped,"sunFilterTaps":if self.counts[2]==0{4}else{1}});
+        if self.has_atmosphere() {
+            report["bytes"] = json!(FRAME_BYTES + ATMOSPHERE_BYTES);
+            report["atmosphere"] = json!({"version":1,"bytes":ATMOSPHERE_BYTES,"active":self.size_mask[3]!=0,"size":self.size_mask[..3],"mask":self.size_mask[3]});
+        }
+        report
     }
     pub(super) fn bind<'a>(
         &'a self,
@@ -61,6 +96,10 @@ impl Scene {
         p: &'a Programs,
     ) -> w::BindGroupEntry<'a> {
         match input {
+            Input::Atmosphere => buf(
+                index,
+                self.air.as_ref().expect("declared atmosphere binding"),
+            ),
             Input::Frame => buf(index, &self.uniform),
             Input::Filter => sample(index, &p.shadow_filter),
             Input::Near => tex(index, &r.shadow[0].view),
@@ -74,7 +113,9 @@ impl Scene {
 }
 pub(super) fn entry(input: Input) -> Ty {
     match input {
-        Input::Frame | Input::Sources | Input::Tiles => buffer(w::BufferBindingType::Uniform),
+        Input::Atmosphere | Input::Frame | Input::Sources | Input::Tiles => {
+            buffer(w::BufferBindingType::Uniform)
+        }
         Input::Filter => Ty::Sampler(w::SamplerBindingType::Comparison),
         Input::Near | Input::Far => sampled(w::TextureSampleType::Depth),
         Input::Occluders => buffer(w::BufferBindingType::Storage { read_only: true }),

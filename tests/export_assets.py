@@ -58,7 +58,7 @@ def sky(data):
     return tuple(layers[:2])
 
 
-def tiles(data):
+def tiles(data, evidence=None):
     """MAT1 packets. Keep only normalized hashes, never sampled colors."""
     i = 0
     while i < len(data):
@@ -79,6 +79,10 @@ def tiles(data):
             require(max(raw[::2]) > 0, "fully invisible alpha material")
         # Bundle allocation changes exactly this four-byte slot word.
         code = sha256(data[i:i+4] + bytes(4) + data[i+8:end]).hexdigest()
+        if evidence is not None:
+            # Some startup layers include the exact 256 px streaming packet.
+            marker = (end-i, sha256(raw).digest())
+            require(evidence.setdefault((slot,edge), marker)==marker, "conflicting material packets")
         yield slot, edge, flags, code
         i = end
 
@@ -144,17 +148,48 @@ def appearances(scene, assets, stats):
     return usage, clips
 
 
-def material_tiers(scene, prefix, get, prepared_maps, stats):
+def derived_layers(proof, records, assets, project, maps):
+    """Reconcile generated layers with the credited source and an active leaf part."""
+    variants = {}
+    for v in proof.get("materialVariants", []):
+        owner, parent, slot = v["id"], v["sourceId"], v["sourceSlot"]
+        require(v["kind"]=="leafClusters" and v["version"]==1 and owner==parent+"/leaf-clusters"
+                and digest(v["digest"]) and owner not in maps, "unrecognized or duplicate variant")
+        src = assets.get(parent, {})
+        record = records.get(parent, {})
+        require(src.get("format")=="surface" and src.get("digest")==v["sourceDigest"]
+                and record.get("distribute") and record["settings"]["slot"]==slot,
+                "generated layer has no matching source surface")
+        eligible = [p for key,a in assets.items() if a["format"]=="prototype" and records[key]["distribute"]
+                    for p in records[key]["settings"]["parts"] if p.get("leaves") is True
+                    and p.get("slot")==slot and p.get("leafClusters",True) is True]
+        require(eligible, "no credited prototype requests this leaf source")
+        raw = prepared(project, src)
+        require(sha256(raw).hexdigest()==v["sourceSha256"], "variant source changed")
+        extra = {}
+        rows = list(tiles(raw, extra))
+        require(all(s==slot and f & ~32 == 3 and f|32==v["flags"] for s,_,f,_ in rows),
+                "invalid source slot or flags for clustered leaves")
+        require([q["edge"] for q in v["tiers"]]==[64,256,512] and
+                all(digest(q["sha256"]) and 28<q["bytes"]<=256*1024 for q in v["tiers"]),
+                "invalid variant tier fingerprints")
+        maps[owner] = {tier["edge"]:tier["sha256"] for tier in v["tiers"]}
+        variants[owner] = (v, extra)
+    return variants
+
+
+def material_tiers(scene, prefix, get, prepared_maps, stats, variants, used, bindings):
     entries = scene.get("materials", [])
     if not entries:
         return {}
-    packet = list(tiles(get(prefix+"materials/coarse.mat")))
+    evidence = {}
+    packet = list(tiles(get(prefix+"materials/coarse.mat"),evidence))
     require(len(entries)==len(packet)==len({q[0] for q in packet}), "invalid startup material coverage")
     by_slot = {slot:(edge,flags,code) for slot,edge,flags,code in packet}
     active = {}
     for item in entries:
         slot, flags, owner = item["slot"],item["flags"],item["id"]
-        require(slot in by_slot and slot not in active and owner in prepared_maps, "missing or stale material owner")
+        require(slot in by_slot and slot not in active and owner in prepared_maps, f"missing or stale material owner {owner} in slot {slot}")
         edge, actual_flags, code = by_slot[slot]
         initial = 256 if not flags&32 and (flags&24 or slot in (12,19,20,21,22)) else 64
         expected = prepared_maps[owner]
@@ -165,7 +200,23 @@ def material_tiers(scene, prefix, get, prepared_maps, stats):
         require(set(expected)=={64,*quality}, "declared and prepared tiers differ")
         for n in quality:
             item_bytes = get(f"{prefix}materials/{slot}-{n}.mat")
-            require(list(tiles(item_bytes))==[(slot,n,flags,expected[n])], "streamed map differs from prepared map")
+            require(list(tiles(item_bytes,evidence))==[(slot,n,flags,expected[n])], "streamed map differs from prepared map")
+        if owner in variants:
+            v, source = variants[owner]
+            src = v["sourceSlot"]
+            require(item.get("digest")==v["digest"] and flags==v["flags"] and 24<=slot<128 and slot!=src,
+                    "wrong generated layer identity")
+            require(any(q["slot"]==src and q["id"]==v["sourceId"] and q.get("digest")==v["sourceDigest"]
+                        for q in entries), "source surface missing from scene")
+            for q in v["tiers"]:
+                size, mask = evidence[slot,q["edge"]]
+                require(size==q["bytes"] and mask==source[src,q["edge"]][1],
+                        "generated opacity or metal stream changed")
+            require(slot not in bindings, "multiple variants share one slot")
+            bindings[slot] = src
+            used.add(owner)
+            stats["generatedLeafLayers"] += 1
+            stats["verifiedVariantTiers"] += len(v["tiers"])
         active[slot] = expected
         stats["materialPackets"] += 1+len(quality)
     stats["materialSlots"] += len(active)
@@ -210,7 +261,7 @@ def actor(raw, tag, layers, stats):
     require(pos==len(raw),"unclaimed actor data")
 
 
-def mesh(page, raw, layers):
+def mesh(page, raw, layers, bindings, marked):
     """Check ART1 geometry and optional VIZ1/VIZ2 stream boundaries."""
     require(len(raw)==page["bytes"] and len(raw)>=20 and digest(page["digest"]), "mesh page size mismatch")
     magic, key, vertices, count, clusters = struct.unpack_from("<5I",raw)
@@ -220,6 +271,13 @@ def mesh(page, raw, layers):
     pos=indices(raw,20+32*vertices,count,vertices)
     require({v-32 for v in raw[42:20+32*vertices:32] if v>=32}.issubset(layers),
             "missing static mesh material")
+    # ART1 stores the negated generated slot in the fourth normal byte.
+    # The regular material byte must still reference the original leaf.
+    for marker, kind in zip(raw[35:20+32*vertices:32],raw[42:20+32*vertices:32]):
+        if marker >= 128:
+            variant = 256-marker
+            require(bindings.get(variant)==kind-32, "invalid generated layer marker on mesh")
+            marked[variant] += 1
     for _ in range(clusters):
         require(pos+48<=len(raw),"short cluster record")
         c=struct.unpack_from("<4f8I",raw,pos)
@@ -241,11 +299,15 @@ def mesh(page, raw, layers):
     require(pos==len(raw),"invalid mesh payload length")
 
 
-def geometry(scene, prefix, get, models, layers, usage, found, stats):
+def geometry(scene, prefix, get, models, layers, usage, found, stats, bindings):
+    marked = Counter()
     for page in scene["pages"]:
         raw = get(prefix+"scenery/"+page["name"]+".mesh")
-        mesh(page,raw,layers)
+        mesh(page,raw,layers,bindings,marked)
         stats["meshPages"] += 1
+    require(set(marked)==set(bindings), "unreferenced generated layer")
+    if marked:
+        stats["clusteredLeafVertices"] += sum(marked.values())
     visual = scene.get("visuals", {})
     visible = visual.get("models", [])
     require(all(type(n) is int and 0<=n<len(visible) for n in visual.get("slots",[])), "invalid visual instance slot")
@@ -332,6 +394,8 @@ def check(delivery, project, proof):
         elif fmt=="wav":
             require(get("audio/"+name+".wav")==prepared(project,asset), "audio payload changed")
             stats["sounds"] += 1
+    variants = derived_layers(proof,records,assets,project,maps)
+    used_variants = set()
     found = defaultdict(set)
     roles=set()
     for filename in files:
@@ -341,7 +405,8 @@ def check(delivery, project, proof):
         scene = json.loads(get(filename))
         roles.update(row["role"] for row in scene["prototypes"])
         stats["scenes"] += 1
-        layers = material_tiers(scene,prefix,get,maps,stats)
+        bindings = {}
+        layers = material_tiers(scene,prefix,get,maps,stats,variants,used_variants,bindings)
         for name, asset in assets.items():
             if asset["format"]=="prototype":
                 for part in records[name]["settings"]["parts"]:
@@ -351,7 +416,8 @@ def check(delivery, project, proof):
             require(actors.get(tag)==get(prefix+"actors/"+tag+".act"), "actor payload changed")
             actor(actors[tag],tag,layers,stats)
             stats["actors"] += 1
-        geometry(scene,prefix,get,models,layers,usage,found,stats)
+        geometry(scene,prefix,get,models,layers,usage,found,stats,bindings)
+    require(used_variants==set(variants), "unused variant recipe")
     for name, asset in assets.items():
         if asset["format"]=="prototype" and records[name]["settings"].get("role"):
             require(records[name]["settings"]["role"] in roles, "unresolved prototype role")

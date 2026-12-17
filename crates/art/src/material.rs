@@ -142,11 +142,17 @@ pub fn prepare(raw:&[u8])->Result<Vec<u8>,String>{
     Ok(out)
 }
 pub fn pyramid(raw:&[u8])->Result<(u32,u32,u32,&[u8]),String>{
+    let (slot,edge,flags)=pyramid_header(raw,raw.len())?;
+    Ok((slot,edge,flags,&raw[16..]))
+}
+/// The upload worker can validate a complete JS-owned packet without
+/// copying its entire payload into the presentation instance of Wasm.
+pub fn pyramid_header(raw:&[u8],bytes:usize)->Result<(u32,u32,u32),String>{
     if raw.len()<16||&raw[..4]!=b"MLV1"{return Err("invalid material upload".into())}
     let part=|i:usize|u32::from_le_bytes(raw[i*4..(i+1)*4].try_into().unwrap());
     let (slot,edge,flags)=(part(1),part(2),part(3));
     if slot>=MAX_LAYERS as u32||!(EDGES.contains(&edge)||detail::DETAIL_EDGES.contains(&edge))||flags>255{return Err("invalid material details".into())}
     let len=(0..=edge.ilog2()).map(|i|8*(edge>>i).pow(2)).sum::<u32>();
-    if raw.len()!=16+len as usize{return Err("bad texture pyramid size".into())}
-    Ok((slot,edge,flags,&raw[16..]))
+    if bytes!=16+len as usize{return Err("bad texture pyramid size".into())}
+    Ok((slot,edge,flags))
 }

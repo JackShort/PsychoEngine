@@ -43,6 +43,9 @@ pub struct Cost {
     pub host_calls: u16,
     pub outputs: u16,
     pub transfer_bytes: u32,
+    /// Zero words synthesized by set_prefix never cross the guest boundary.
+    #[serde(skip_serializing_if = "no_fill")]
+    pub zero_fill_bytes: u32,
     pub samples: u32,
     pub queries: u32,
     pub candidates: u32,
@@ -55,6 +58,9 @@ pub struct Cost {
     pub nav_candidate_bound: u32,
     pub controller_moves: u32,
     pub movement_rows: u32,
+}
+fn no_fill(bytes: &u32) -> bool {
+    *bytes == 0
 }
 impl Effects {
     pub(super) fn commit(

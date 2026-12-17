@@ -249,13 +249,13 @@ pub fn install(item: &Asset, dir: &Path, node: bool) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let scratch = folder.join(format!(".install-{}-{id}", std::process::id()));
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     }
-    builder.create(&scratch)?;
+    #[cfg(not(unix))]
+    fs::create_dir(&scratch)?;
     let stage = Stage(scratch);
     let archive = stage.0.join("download");
     let unpacked = stage.0.join("unpacked");

@@ -83,8 +83,9 @@ impl Call<'_> {
                 mem.put(b, &ids)
             }
             Op::GetBatch => self.get_batch([a,b,c,d,e],mem),
-            Op::Get | Op::GetRange | Op::Set => {
-                if op == Op::Set {
+            Op::Get | Op::GetRange | Op::Set | Op::SetPrefix => {
+                let write = matches!(op, Op::Set | Op::SetPrefix);
+                if write {
                     self.mutable()?;
                 }
                 let entity = self.entity(a)?;
@@ -97,17 +98,31 @@ impl Call<'_> {
                     .get(entity)
                     .and_then(|data| data.get(component))
                 else {
-                    if op != Op::Set {
+                    if !write {
                         return Ok(0);
                     }
                     return Err(format!("{entity}: missing {component}"));
                 };
                 let row = (a, b, c);
-                if op == Op::Set {
-                    let value = field.decode(&mem.words(d, e, field)?, self.symbols)?;
+                if write {
+                    let mut fill = self.effects.cost.zero_fill_bytes;
+                    let (value, result) = if op == Op::SetPrefix {
+                        let count = field.prefix_words(e)?;
+                        // Bound expansion even when a guest repeatedly clears a large
+                        // array without transferring a single byte of linear memory.
+                        fill += ((field.words() - count) * 4) as u32;
+                        if fill > 4 * 1024 * 1024 {
+                            return Err("set_prefix zero fill exceeds 4 MiB per invocation".into());
+                        }
+                        let words = if count == 0 { Vec::new() } else { mem.take::<u32>(d, count)? };
+                        (field.decode_prefix(&words, self.symbols)?, 1)
+                    } else {
+                        (field.decode(&mem.words(d, e, field)?, self.symbols)?, e as i32)
+                    };
                     let update = (entity.to_owned(), component.to_owned(), name.to_owned(), value);
                     self.effects.writes.insert(row, update);
-                    return Ok(e as i32);
+                    self.effects.cost.zero_fill_bytes = fill;
+                    return Ok(result);
                 }
                 if span.is_none() && e as usize != field.words() {
                     return Err(format!("expected {} words", field.words()));
@@ -170,9 +185,10 @@ impl Call<'_> {
                 if op == Op::Publish {
                     self.mutable()?;
                 }
-                let (id, max) = self.program.channels.get(&a).ok_or("undeclared channel")?;
+                let binding = self.program.channels.get(&a).ok_or("undeclared channel")?;
+                let (id, max) = (&binding.id, binding.max);
                 if op == Op::Publish {
-                    if c > *max {
+                    if c > max {
                         return Err(format!("channel {id} exceeds {max} bytes"));
                     }
                     let data = mem.take::<u8>(b, c as usize)?;
@@ -187,6 +203,9 @@ impl Call<'_> {
                     }
                     if let Some(stream) = self.program.lights.as_ref().filter(|s| s.channel == *id) {
                         stream.decode(&data)?;
+                    }
+                    for (name, window) in &binding.terrain {
+                        window.validate(&data).map_err(|e| format!("channel {id} terrain {name}: {e}"))?;
                     }
                     self.effects.channels.insert(
                         id.clone(),

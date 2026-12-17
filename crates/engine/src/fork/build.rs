@@ -30,7 +30,7 @@ pub(super) fn toolchain() -> Result<Value> {
     Ok(
         json!({"rustc":identity("rustc",&["-vV"])?,"cargo":identity("cargo",&["-V"])?,
         "bindgen":identity("wasm-bindgen",&["--version"])?,"target":"wasm32-unknown-unknown",
-        "sourcePaths":"remap1","profile":"web","host":"release","os":std::env::consts::OS,"arch":std::env::consts::ARCH}),
+        "sourcePaths":"remap1","wasmNames":false,"profile":"web","host":"release","os":std::env::consts::OS,"arch":std::env::consts::ARCH}),
     )
 }
 fn logged(c: &mut Command, dir: &Path, name: &str) -> Result<u128> {
@@ -131,6 +131,7 @@ impl Workspace {
                     "--target",
                     "web",
                     "--no-typescript",
+                    "--remove-name-section",
                     "--out-name",
                     "player",
                     "--out-dir",

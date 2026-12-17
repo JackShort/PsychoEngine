@@ -29,6 +29,7 @@ pub fn compile(doc:&Value)->Check<System>{
     let mut ids=BTreeSet::new();
     let mut lock=vec![];
     let mut resources=vec![];
+    let mut variants=resolve::Variants::new();
     let mut params=Object::new();
     let mut emitters=vec![];
     let mut modules=vec![];
@@ -45,6 +46,10 @@ pub fn compile(doc:&Value)->Check<System>{
         // The single-effect grammar excludes nested collections.
         inheritance::validate(src)?;
         let (expanded,local)=resolve::validated(src).map_err(|e|format!("members.{alias}.source.{e}"))?;
+        for ((emitter,step),(param,mut rows)) in local.variants{
+            for m in &mut rows{bind(m,"param",alias)}
+            variants.insert((format!("{alias}.{emitter}"),step),(format!("{alias}.{param}"),rows));
+        }
         for mut receipt in local.resources{
             receipt["member"]=json!(alias);
             resources.push(receipt);
@@ -72,6 +77,12 @@ pub fn compile(doc:&Value)->Check<System>{
             let spec=local.plan.emitters[partition.len()-first];
             partition.push((id,local.plan.seed,key(string(&e,"id")?),spec));
             bind(&mut e,"id",alias);
+            if let Some(inputs)=e.pointer_mut("/presentation/inputs").and_then(Value::as_object_mut){
+                for value in inputs.values_mut(){bind(value,"param",alias)}
+            }
+            if let Some(inputs)=e.pointer_mut("/presentation/grid/inputs").and_then(Value::as_object_mut){
+                for value in inputs.values_mut(){bind(value,"param",alias)}
+            }
             for k in ["duration","period"]{
                 if let Some(d)=src.get(k){if e.get(k).is_none(){e[k]=d.clone()}}
             }
@@ -80,6 +91,9 @@ pub fn compile(doc:&Value)->Check<System>{
             }
             if let Some(rows)=e.get_mut("update").and_then(Value::as_array_mut){
                 for m in rows{bind(m,"module",alias);bind(m,"param",alias)}
+            }
+            if let Some(rows)=e.pointer_mut("/spawn/modules").and_then(Value::as_array_mut){
+                for m in rows{bind(m,"module",alias)}
             }
             if let Some(rows)=e.get_mut("events").and_then(Value::as_array_mut){
                 for event in rows{bind(event,"emit",alias)}
@@ -92,7 +106,7 @@ pub fn compile(doc:&Value)->Check<System>{
             "path":format!("members/{alias}/source"),"dependencies":original["dependencies"]}));
     }
     let flat=json!({"schema":1,"id":doc["id"],"params":params,"modules":modules,"emitters":emitters});
-    let mut system=lower::single(&flat)?;
+    let mut system=lower::with_variants(&flat,variants)?;
     for (i,(id,seed,salt,spec)) in partition.into_iter().enumerate(){
         system.plan.emitters[i].flags|=spec.flags&(FIXED_SEED|FIXED_QUALITY);
         system.plan.emitters[i].period=spec.period;

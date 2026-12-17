@@ -3,6 +3,8 @@
 use super::{Deserialize, Pass, Result, Serialize};
 
 pub const FRAME_BYTES: u64 = 1200;
+pub const ATMOSPHERE_BYTES: u64 = 80 + 32 * crate::climate::field::LIMIT as u64;
+pub const ATMOSPHERE: &str = include_str!("illumination/atmosphere.wgsl");
 pub const PROXY_VISITS: u32 = 128;
 pub const LOCAL: &str = include_str!("illumination/local.wgsl");
 pub const SUN: &str = include_str!("illumination/sun.wgsl");
@@ -25,6 +27,8 @@ pub struct Lighting {
     pub directional: bool,
     #[serde(default)]
     pub local: bool,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub atmosphere: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
@@ -36,11 +40,13 @@ pub enum Input {
     Tiles,
     Occluders,
     Atlas,
+    Atmosphere,
 }
 
 impl Input {
     fn declaration(self) -> &'static str {
         match self {
+            Self::Atmosphere => "var<uniform> oe_air_grid:OEAirGrid",
             Self::Frame => "var<uniform> oe_lighting:OELighting",
             Self::Filter => "var oe_shadow_compare:sampler_comparison",
             Self::Near => "var oe_shadow_a:texture_depth_2d",
@@ -56,10 +62,11 @@ impl Pass {
     pub fn scene_inputs(&self) -> impl Iterator<Item = Input> {
         use Input::*;
         self.lighting.into_iter().flat_map(|l| {
-            [Frame, Filter, Near, Far, Sources, Tiles, Occluders, Atlas]
+            [Frame, Filter, Near, Far, Sources, Tiles, Occluders, Atlas, Atmosphere]
                 .into_iter()
                 .filter(move |s| match s {
-                    Frame | Filter => true,
+                    Atmosphere => l.atmosphere,
+                    Frame | Filter => l.local || l.directional,
                     Near | Far => l.directional,
                     _ => l.local,
                 })
@@ -73,9 +80,9 @@ impl Pass {
                     self.id
                 ));
             }
-            if l.version != 1 || !(l.directional || l.local) {
+            if l.version != 1 || !(l.directional || l.local || l.atmosphere) {
                 return Err(format!(
-                    "{}: lighting version 1 requires directional or local",
+                    "{}: lighting version 1 requires directional, local or atmosphere",
                     self.id
                 ));
             }
@@ -98,6 +105,9 @@ struct OELighting {
                 "@group(0) @binding({slot}) {};\n",
                 input.declaration()
             ));
+        }
+        if l.atmosphere {
+            code.push_str(ATMOSPHERE);
         }
         if l.directional {
             code.push_str(SUN);

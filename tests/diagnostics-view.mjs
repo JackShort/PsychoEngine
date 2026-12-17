@@ -48,6 +48,7 @@ async function prepare({args,recording,shots,folder,resources}) {
     r.commitLevel(g,staged)
     current=destination
     window.meta=JSON.parse(raw)
+    if(args.profile!=='compact'&&meta.backgroundWidth)await loadBackground(await get(prefix+'background.sky'))
     for(const m of meta.materials??[])r.materials(await get(prefix+'materials/'+m.slot+'-'+(args.profile==='compact'?256:m.detailEdge??512)+'.mat'))
     for(const p of meta.pages.slice(1))if(!held.has(p.id))r.page(p.id,await get(prefix+'scenery/'+p.name+'.mesh'))
   }

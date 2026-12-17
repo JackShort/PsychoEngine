@@ -95,8 +95,10 @@ var<workgroup> sizes:array<u32,64>;
     let coord=vec2i(loc.xy);
     if any(coord>=vec2i(textureDimensions(mip))){return;}
     var z=0.;
+    // Duplicate the final valid depth on partially covered tiles.
+    let last=vec2i(textureDimensions(src_depth))-1;
     for(var j=0;j<8;j++){for(var i=0;i<8;i++){
-        z=max(z,textureLoad(src_depth,coord*8+vec2i(i,j),0));
+        z=max(z,textureLoad(src_depth,min(last,coord*8+vec2i(i,j)),0));
     }}
     textureStore(mip,coord,vec4f(z));
 }

@@ -258,7 +258,7 @@ def live(p):
             if after:
                 assert after<=package["inputResetTick"]<=tick
             sizes={stream["id"]:stream["used"] for stream in package["channels"]}
-            assert sizes==dict(particles=gpu["live"]*64,extras=gpu["live"]*16,veils=0)
+            assert sizes==dict(particles=gpu["live"]*64,extras=gpu["live"]*16,veils=0,display=0,sight=0)
             assert all(stream["publishedTick"]==tick for stream in package["channels"])
             lamps=seen["renderer"]["pluginLights"]
             rows=[v for v in lamps["rows"] if v["plugin"]=="vfx"]

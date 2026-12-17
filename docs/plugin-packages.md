@@ -2,10 +2,10 @@
 
 Install a versioned plugin with the CLI, MCP or an authoring Psychoscript program. The project revision owns its resolved versions, grants and executable code. Loading a game never contacts a registry or runs a compiler.
 
-For external development start with the [pinned public SDK](../../OuterEngineSDK/README.md) and the [registry in this repository](../PLUGINS.md). Use the SDK's own launcher and keep its files unchanged. From the PsychoEngine checkout, the following tutorial creates a separate package and a game, exports it using only public calls, then checks replay on the exported player.
+For external development start with the [pinned development SDK](plugin-sdk.md) and the [registry in this repository](../PLUGINS.md). Use the SDK's own launcher and keep its files unchanged. From the PsychoEngine checkout, the following tutorial creates a separate package and a game, exports it using only public calls, then checks replay on the exported player.
 
 ```sh
-python3 -B tools/quickstart.py --engine ../OuterEngineSDK/core-176/engine
+python3 -B tools/quickstart.py --engine "$ENGINE_HOME/pe"
 ```
 
 The examples use an offline copy of the [release index](evidence/plugin-packages/index.json) and three individual ZIPs. Run the commands from the engine root. Use a fresh directory for the sample project and unique request keys for different writes.
@@ -160,6 +160,55 @@ The `game.packageLock` map pins a registry name, version, release SHA-256, runti
 
 Use the current base and the applicable grant map for each command. Pass grants only for IDs in the desired graph. Removal rejects an ID still needed by a dependent and drops dependencies that become unreachable. Project rollback revalidates the complete package set from an ancestor and preserves unrelated project edits. Global rollback uses an earlier actor-local digest. Check `plugin list --global` for the most recent 32 changes. A stale base, validation failure, denied permission or failing fixture aborts the edit. A revision pinned by a running simulation remains usable. Saved simulations still require their compatible guest and state layout.
 
+## Keep a required input live during an update
+
+An active document belongs to one exact package release. An explicit recook lets the engine recompile its source in the same edit that changes the package. The game can keep `extensionRequirements[id].input` enabled throughout.
+
+1. Preview a project `plugin.package.update` or `plugin.package.rollback`. Review the new releases, permissions and authoring tools in the plan and package metadata. With read access, `details.activeInputs` lists affected source bindings including transitive packages. A response marked `review_permissions` has run no guest code.
+2. Give `recook` an entry for each affected package ID. Include the **target archive** `sha256`, its `method`, the current `document` ID and the current source SHA-256 in `expected`. The input file ID defaults to `source`. Use `input` to override it and `args` for method-specific JSON. The top-level `expected` continues to mean the installed lock digest.
+3. Preview with the reviewed `allow` map, inspect `details.recooked` and optionally pin `expectedCompiled` for each binding. Commit against the same base with a unique request key. Staging and retry work as for other edits. For rollback, pass `to` and the target archive SHA-256 from the ancestor. This recompiles the current document, preserving unrelated edits.
+
+This Psychoscript example receives the approved update proposal, permission map and archive digest. The same requests work in the CLI and MCP.
+
+```js
+const {proposal, allow, sha256} = ctx.input
+const op = "plugin.package.update"
+const plan = {...proposal, id:"vfx", base:ctx.revision, sha256}
+const review = await call(op, {...plan, dryRun:true})
+const bound = review.details.activeInputs?.vfx
+if (!bound || bound.sha256 !== sha256) throw Error("Review the changed package plan")
+const {document, expected} = bound
+const recook = {vfx:{document, expected, method:"create", sha256}}
+const request = {...plan, allow, recook}
+const preview = await call(op, {...request, dryRun:true})
+if (preview.details.status !== "preview") throw Error("Review the permission map")
+recook.vfx.expectedCompiled = preview.details.recooked.vfx.compiled
+return await call(op, {...request, requestKey:ctx.task+"/update"})
+```
+
+Recooking needs project read, stage and execute access plus the normal commit and local path grants where applicable. Grant checks and package tests precede authoring. The sandbox receives one verified JSON document and only the additional pinned inputs selected by the caller. Methods share a ceiling of four billion fuel, each within its own limits. A method must return the same JSON `source` and a binary `config`. The host binds emitted binary products to declared GPU slots and verifies sizes and fingerprints. It keeps the original asset references and distribution restrictions. The receipt records code and request hashes, compiled digest, product hashes, sizes, memory and fuel. The operation publishes one project revision or leaves the previous one untouched. No intermediate artifacts become project files.
+
+### Rebuild an input that depends on mesh or texture files
+
+Supply `recook.<package>.files` only when the method also needs project assets. Each of the one to seven rows has a tool input `id`, a project `asset` ID and the lowercase `sha256` returned by `asset.inspect({id,verify:true})`. The document already occupies one file slot. Use unique file labels, including the document label. Asset IDs can differ from tool labels. The document dependency digest and the SHA-256 of the cooker input serve different checks.
+
+Insert this block after constructing `recook` above when the caller has authorized the specific file bindings in `ctx.input.bindings`.
+
+```js
+const files = []
+for (const {id,asset,sha256} of ctx.input.bindings) {
+    const source = await call("asset.inspect",{id:asset,revision:ctx.revision,verify:true})
+    if (!source.asset.distribute || source.asset.digest !== bound.assets?.[asset] ||
+        sha256 !== source.sha256) throw Error("Review asset "+asset)
+    files.push({id,asset,sha256})
+}
+recook.vfx.files = files
+```
+
+The first review exposes `activeInputs.<package>.assets` for documents with dependencies. Supplying an unrelated asset, private artifact or path fails even when the bytes match a listed source. The permission review checks references and byte limits without invoking the new package. The authorized preview and commit both verify the current blob, input SHA-256, declared MIME types and packet size. All additional asset bytes together must fit 32 MiB per edit. Each invocation must also fit its ordinary 32 MiB limit including the document and header. `details.recooked.<package>.files` identifies the verified inputs. The original provenance remains attached.
+
+For a changed source schema, new asset dependencies or a tool requiring more input slots, create a private branch. There, clear the old binding, update the package, explicitly migrate and bind the source, restore any requirements and run project checks before merging. The original branch stays playable.
+
 ## Stage a release
 
 ```sh
@@ -175,7 +224,7 @@ A package contains up to 255 declared payloads plus `plugin.json` (127 payloads 
 
 ## Register local or GitHub sources
 
-Use a local package directory, single ZIP, monorepo with `plugins/<id>/plugin.json` or directory containing `index.json` and `archives/`. Choose `--layout package`, `sources` or `index` to override detection. Adding a source copies and verifies its content into the actor's private state. Repeat registration with a new request key and `--expected "$CURRENT_INDEX_DIGEST"` to refresh it. Optionally provide the new canonical index digest as `--sha256`. A changed ZIP under the same registry, ID and version is refused even after removal.
+Use a local package directory, single ZIP, monorepo with `plugins/<id>/plugin.json` or directory containing `index.json` and `archives/`. Choose `--layout package`, `sources` or `index` to override detection. A local `sources` scan includes immediate `plugins/<id>/` folders with a `plugin.json`. Source projects that have yet to generate a manifest are skipped. Malformed manifests, links, inaccessible entries and mismatched IDs fail the snapshot. A source tree with no packages is rejected. Adding a source copies and verifies its content into the actor's private state. Repeat registration with a new request key and `--expected "$CURRENT_INDEX_DIGEST"` to refresh it. Optionally provide the new canonical index digest as `--sha256`. A changed ZIP under the same registry, ID and version is refused even after removal.
 
 For a reviewed offline mirror, set `COMMIT` to its actual 40-character lowercase Git commit and `SNAPSHOT` to its index and archives directory.
 

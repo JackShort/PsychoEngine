@@ -65,3 +65,41 @@ test('whole refreshes, no accumulated pause debt and menu wake on input',()=>{
     check(!c.due(21020,false))
   }
 })
+
+test('first window with sustained extra headroom can raise the rate',()=>{
+  for(const [profile,cost,hz] of [['compact',9,40],['standard',4,120]]){
+    const c=new Cadence(profile)
+    const change=stream(c,1,cost)
+    check.equal(change.reason,'initial headroom')
+    check.equal(change.p95,cost)
+    check.equal(c.selected,hz)
+    check.equal(change.samples,32)
+    check.equal(stream(c,1,cost),undefined)
+    check.equal(stream(c,33,35),undefined)
+    check.equal(stream(c,65,35).to,c.base)
+    check.equal(stream(c,97,cost),undefined)
+    check.equal(stream(c,129,cost).reason,'sustained headroom')
+  }
+})
+test('first-window shortcut rejects stale, sparse and bursty samples',()=>{
+  function packet(id,cost){return [id,cost,...Array(10).fill(0)]}
+  const c=new Cadence('compact')
+  for(let i=0;i<64;i++)c.callback(1000/120)
+  c.reset(128)
+  check.equal(stream(c,1,2),undefined)
+  const gpu=[]
+  for(let i=0;i<22;i++)gpu.push(...packet(129+i,5))
+  for(const id of [0,128,145,NaN,159.2,161])gpu.push(...packet(id,5))
+  check.equal(c.feedback({gpu,frame:160}),undefined)
+  check.equal(c.selected,30)
+  check.equal(stream(c,161,5).to,40)
+  c.reset()
+  const burst=[]
+  for(let i=0;i<32;i++)burst.push(...packet(1+i,i<30?7:22))
+  check.equal(c.feedback({gpu:burst,frame:32}),undefined)
+  check.equal(c.selected,30)
+  check.equal(stream(c,33,7).to,40)
+  c.reset()
+  check.equal(stream(c,1,8,60),undefined)
+  check.equal(c.selected,30)
+})

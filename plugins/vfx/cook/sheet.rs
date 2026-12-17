@@ -9,14 +9,14 @@ pub(super) fn control(s:&System,k:&str,v:&Value)->Check<(u32,Vec4)>{
     let value=match p.kind{
         4=>vector::<4>(v,k)?,5=>color(v)?,
         2=>[u32::from(v.as_bool().ok_or("expected boolean")?) as f32,0.,0.,0.],
-        3 if v.is_string()=>{
-            let i=s.definitions[k]["values"].as_array().and_then(|a|a.iter().position(|x|x==v)).ok_or_else(||format!("params.{k}: unknown enum label {}",brief(v)))?;
+        3|CURVE..=DISTANCE_FIELD if v.is_string()=>{
+            let i=s.definitions[k]["values"].as_array().and_then(|a|a.iter().position(|x|x==v)).ok_or_else(||format!("params.{k}: unknown choice {}",brief(v)))?;
             [i as f32,0.,0.,0.]
         }
         _=>[float(v,k,p.min[0],p.max[0])?,0.,0.,0.],
     };
     if (0..4).any(|i|value[i]<p.min[i]||value[i]>p.max[i])||
-        (1..=3).contains(&p.kind)&&value[0].fract()!=0.{
+        (matches!(p.kind,1|2)||named(p.kind))&&value[0].fract()!=0.{
         return Err(format!("params.{k}: sample outside declared bounds"))
     }
     Ok((p.key,value))
@@ -88,7 +88,11 @@ pub(super) fn schedule(s:&System,a:&Value)->Check<Value>{
     let profile=text(a,"profile","standard")?;
     if !matches!(profile,"standard"|"compact"){return Err("expected standard or compact".into())}
     let resolution=a.get("resolution").cloned().unwrap_or(json!([512,288]));
+    let mut ranges=vec![json!({"plugin":"vfx","resource":"counters","offset":0,"bytes":384})];
+    if !s.surfaces.is_empty(){
+        ranges.push(json!({"plugin":"vfx","resource":"surfaces","offset":0,"bytes":surfaces::BYTES}));
+    }
     Ok(json!({"series":series,"columns":distances.len(),"profile":profile,"warmup":uint(a,"warmup",1,0,96)?,
-        "resolution":resolution,"jitter":false,"gpuRanges":[{"plugin":"vfx","resource":"counters","offset":0,"bytes":384}],
+        "resolution":resolution,"jitter":false,"gpuRanges":ranges,
         "candidate":{"exposure":num(a,"exposure",1.,0.1,4.)?}}))
 }

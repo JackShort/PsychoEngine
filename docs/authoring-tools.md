@@ -79,6 +79,8 @@ Call `plugin.apply` with the same plan plus a new `requestKey` to commit. Use `p
 
 One immutable input per guest is currently bound, at most 256 KiB per guest and 1 MiB for the project. Include your own index if one guest needs several records. `plugin.apply {base,id,clear:true,requestKey}` disconnects the input and retains the source. Removing a package releases its input, runtime and render graph. Keep optional provider lookups conditional. Scripts that depend on an extension can declare `play.extensionRequirements` to reject missing modules, missing inputs, changed method modes or missing passes before a project revision becomes playable.
 
+To change a managed package while its document stays bound, use the [atomic recook option](plugin-packages.md#keep-a-required-input-live-during-an-update) on project updates and rollbacks. The host supplies the saved JSON to the reviewed tool, verifies source identity and compiles the replacement products inside one project edit. A `plugin_recook_required` error lists the affected input bindings before any authoring tools run.
+
 Use `plugin.bake` for WAV and PNG outputs. Supply `base`, `id`, `invocation`, `product` (output name), `artifact`, a **new** `asset` ID, `author`, `license` and `requestKey`. A WAV may take `cue`. Distribution is off by default. The baked asset records its source chain. For distribution, editable recipe inputs are checked against their invocation digest and all inherited asset digests and grants. Missing, changed or restricted sources block the bake. A recipe built from conflicting versions of an asset must be refreshed. An authoring tool cannot award distribution rights.
 
 ### Project graphics

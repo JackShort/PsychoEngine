@@ -13,6 +13,7 @@ use world::{
     plugins::{cook as vm, simulation::config::Input},
 };
 mod apply;
+pub(super) mod recook;
 mod wire;
 pub use apply::{bind, documents, materialize, validate_documents};
 pub const DATA: &str = "application/octet-stream";
@@ -80,6 +81,49 @@ impl Catalog {
     }
 }
 
+struct Invocation<'a> {
+    tool: &'a Tool,
+    code: String,
+    input: wire::Request,
+    result: vm::Product,
+}
+
+fn execute<'a>(
+    db: &Db,
+    p: &Project,
+    b: &'a bundle::Bundle,
+    method: &str,
+    a: &Value,
+    fuel: u64,
+) -> Result<Invocation<'a>> {
+    let name = &b.release.id;
+    let tool = b
+        .meta
+        .authoring
+        .as_ref()
+        .and_then(|catalog| catalog.tools.get(method))
+        .context("undeclared authoring method")?;
+    let module = b
+        .files
+        .get(&tool.entry)
+        .context("missing authoring module")?;
+    let input = wire::packet(db, p, tool, method, a)?;
+    let result = vm::run(
+        module,
+        &input.packet,
+        tool.limits.memory_pages,
+        tool.limits.fuel.min(fuel),
+    )
+    .map_err(anyhow::Error::msg)
+    .with_context(|| format!("{name}.{method} failed in the private authoring VM"))?;
+    Ok(Invocation {
+        tool,
+        code: sha(module),
+        input,
+        result,
+    })
+}
+
 pub fn dispatch(service: &Service, db: &Db, s: &Session, a: &Value) -> Result<Value> {
     const OP: &str = "plugin.cook";
     s.require("read")?;
@@ -105,28 +149,15 @@ pub fn dispatch(service: &Service, db: &Db, s: &Session, a: &Value) -> Result<Va
         "package identity mismatch"
     );
     let method = id(a.text("method")?)?;
-    let tool = b
-        .meta
-        .authoring
-        .as_ref()
-        .and_then(|catalog| catalog.tools.get(method))
-        .context("undeclared authoring method")?;
-    let module = b
-        .files
-        .get(&tool.entry)
-        .context("missing authoring module")?;
-    let input = wire::packet(db, &p, tool, method, a)?;
-    let result = vm::run(
-        module,
-        &input.packet,
-        tool.limits.memory_pages,
-        tool.limits.fuel,
-    )
-    .map_err(anyhow::Error::msg)
-    .with_context(|| format!("{name}.{method} failed in the private authoring VM"))?;
+    let Invocation {
+        tool,
+        code,
+        input,
+        result,
+    } = execute(db, &p, &b, method, a, vm::MAX_FUEL)?;
     let (report, products) = wire::decode(&result.packet, tool)?;
     let run = sha(&input.packet);
-    let recipe = json!({"schema":1,"plugin":name,"version":pin.version,"revision":rev,"release":pin.sha256,"code":sha(module),
+    let recipe = json!({"schema":1,"plugin":name,"version":pin.version,"revision":rev,"release":pin.sha256,"code":code,
         "method":method,"packet":run,"args":input.args,"files":input.sources,"outputs":products.iter()
         .map(|(k,(t,v))| (k,json!({"mime":t,"bytes":v.len(),"sha256":sha(v)}))).collect::<Map<_,_>>()});
     store::once(&db.sql, &s.actor, OP, a, |_| {

@@ -44,6 +44,7 @@ fn coefficients(p: &Plan, e: &Emitter) -> Option<Coefficients> {
                     k.end = k.alpha;
                     continue;
                 }
+                if p.magic==plan::CHOICE_MAGIC&&p.choices.curves[m.curve as usize-1]!=0{return None}
                 let c = &p.curves[m.curve as usize - 1];
                 if c.count != 2 || c.mode != 0 || c.x[0] != 0. || c.x[1] != 1. {
                     return None;

@@ -120,6 +120,69 @@ pub fn validate_documents(p: &Project) -> Result<()> {
     }
     Ok(())
 }
+/// Both explicit artifact binding and a reviewed, in-memory recook must
+/// enforce the same graph slots, size limits, digests and provenance.
+pub(super) fn compile_input<'a>(
+    guest: &world::plugins::Plugin,
+    key: &str,
+    doc: &mut Value,
+    bytes: &[u8],
+    requested: impl Iterator<Item = &'a String>,
+    mut product: impl FnMut(&str, &str) -> Result<Option<Vec<u8>>>,
+) -> Result<Input> {
+    use world::extension_gpu::Resource;
+    use world::plugins::simulation::config::{MAX_BUFFER, MAX_BUFFERS_TOTAL};
+    let graph = guest.manifest.gpu.as_ref();
+    for target in requested {
+        ensure!(
+            matches!(
+                graph.and_then(|g| g.resources.get(target)),
+                Some(Resource::Buffer {
+                    product: Some(_),
+                    ..
+                })
+            ),
+            "unknown GPU product binding {target}"
+        );
+    }
+    let mut buffers = Map::new();
+    let mut records = Map::new();
+    let mut total = 0;
+    if let Some(graph) = graph {
+        for (target, item) in &graph.resources {
+            let Resource::Buffer {
+                product: Some(label),
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let Some(data) = product(target, label)? else {
+                continue;
+            };
+            total += data.len();
+            ensure!(
+                data.len() <= MAX_BUFFER && total <= MAX_BUFFERS_TOTAL,
+                "GPU bindings exceed project limits"
+            );
+            records.insert(
+                target.clone(),
+                json!({"product":label,"bytes":data.len(),"sha256":sha(&data)}),
+            );
+            buffers.insert(target.clone(), data);
+        }
+    }
+    let cooked = Input::new(guest, bytes, Some(key.into()))
+        .map_err(anyhow::Error::msg)?
+        .with_buffers(guest, buffers)
+        .map_err(anyhow::Error::msg)?;
+    if !records.is_empty() {
+        doc["buffers"] = json!(records)
+    }
+    doc["compiled"] = json!(cooked.digest);
+    Ok(cooked)
+}
+
 pub fn bind(db: &Db, p: &mut Project, a: &Value) -> Result<Value> {
     let name = bundle::name(a.text("id")?)?;
     if a.flag("clear") {
@@ -178,26 +241,28 @@ pub fn bind(db: &Db, p: &mut Project, a: &Value) -> Result<Value> {
     let guest = host.plugins.get(name).context("plugin not installed")?;
     if let Some(product) = a.opt("config") {
         let bytes = file(db, product, &run, "config", DATA, &inv)?;
-        let mut buffers = Map::new();
-        let mut records = Map::new();
-        if let Some(fields) = a.get("buffers") {
-            for (target, artifact) in fields
+        let empty = serde_json::Map::new();
+        let fields = match a.get("buffers") {
+            None => &empty,
+            Some(v) => v
                 .as_object()
-                .context("buffers needs resource IDs mapped to artifact IDs")?
-            {
-                let resource = guest
-                    .manifest
-                    .gpu
-                    .as_ref()
-                    .and_then(|g| g.resources.get(target));
-                let Some(world::extension_gpu::Resource::Buffer {
-                    product: Some(label),
-                    ..
-                }) = resource
-                else {
-                    bail!("unknown GPU product binding {target}")
+                .context("buffers needs resource IDs mapped to artifact IDs")?,
+        };
+        let cooked = compile_input(
+            guest,
+            key,
+            &mut doc,
+            &bytes,
+            fields.keys(),
+            |target, label| {
+                let Some(artifact) = fields.get(target) else {
+                    ensure!(
+                        run["outputs"].get(label).is_none(),
+                        "supply buffers.{target} for the emitted product {label}"
+                    );
+                    return Ok(None);
                 };
-                let bytes = file(
+                let product = file(
                     db,
                     artifact
                         .as_str()
@@ -207,35 +272,9 @@ pub fn bind(db: &Db, p: &mut Project, a: &Value) -> Result<Value> {
                     DATA,
                     &inv,
                 )?;
-                records.insert(
-                    target.clone(),
-                    json!({"product":label,"bytes":bytes.len(),"sha256":sha(&bytes)}),
-                );
-                buffers.insert(target.clone(), bytes);
-            }
-        }
-        if let Some(graph) = &guest.manifest.gpu {
-            for (target, item) in &graph.resources {
-                if let world::extension_gpu::Resource::Buffer {
-                    product: Some(label),
-                    ..
-                } = item
-                {
-                    ensure!(
-                        run["outputs"].get(label).is_none() || buffers.contains_key(target),
-                        "supply buffers.{target} for the emitted product {label}"
-                    );
-                }
-            }
-        }
-        let cooked = Input::new(guest, &bytes, Some(key.into()))
-            .map_err(anyhow::Error::msg)?
-            .with_buffers(guest, buffers)
-            .map_err(anyhow::Error::msg)?;
-        if !records.is_empty() {
-            doc["buffers"] = json!(records)
-        }
-        doc["compiled"] = json!(cooked.digest);
+                Ok(Some(product))
+            },
+        )?;
         host.plugin_inputs.insert(name.into(), cooked);
     } else {
         ensure!(
