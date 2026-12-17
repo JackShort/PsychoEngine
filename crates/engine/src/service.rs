@@ -174,7 +174,7 @@ impl Service{
             "workspace.status"=>db.status(&s),
             "workspace.import"=>db.import(&s,&a),
             "workspace.sync"=>db.sync(&s,&a),
-            "render.capture"|"render.sweep"|"render.close"=>crate::preview::dispatch(&db,&s,op,&a),
+            "render.capture"|"render.export"|"render.sweep"|"render.close"=>crate::preview::dispatch(&db,&s,op,&a),
             "script.submit"=>crate::jobs::submit_script(&db,&s,&a,self),
             "script.run"=>{
                 let agent=self.clone();program::execute(&db,&s,&a,Arc::new(move|name,input|agent.call(name,input)))

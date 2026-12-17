@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod frame;
 mod trial;
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -197,6 +198,23 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     s.require("read")?;
     if let Some(r) = store::receipt(&db.sql, &s.actor, op, store::request(a)?, a)? {
         return Ok(r);
+    }
+    if op == "render.export" {
+        return frame::export(db, s, a);
+    }
+    if op == "render.capture"
+        && [
+            "passes",
+            "source",
+            "attachment",
+            "run",
+            "hdrPoints",
+            "previewStops",
+        ]
+        .iter()
+        .any(|k| a.get(k).is_some())
+    {
+        return frame::capture(db, s, a);
     }
     let started = Instant::now();
     let [w, h]: [u32; 2] =

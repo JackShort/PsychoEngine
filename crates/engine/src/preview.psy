@@ -58,9 +58,35 @@ function studio() {
         }
         return {methods,revision:pin,catalog}
     }
+    async function capture(options={}) {
+        const args=options.source==="live"?options:pinned(options)
+        const frame=await call("render.capture",{...args,requestKey:key()})
+        if(!frame.manifest)return frame
+        async function inspect(query,pixel){
+            if(!frame.buffers.sight)throw Error("No geometry buffers for this frame. Use hdrPoints at live capture time.")
+            const result={}
+            for(const name of Object.keys(frame.buffers)){
+                const artifact=frame.buffers[name]
+                if(name!=="sight"&&artifact===frame.buffers.sight)continue
+                const part=await call("view.buffer",{artifact,...query})
+                result[name]=pixel?part.rows[0]:part.stats
+            }
+            if(pixel&&result.sight.covered){
+                const labels=await call("view.records",{evidence:frame.evidence,table:"labels",tag:result.sight.tag,limit:1})
+                result.entity=labels.rows.length?labels.rows[0].entity:null
+            }
+            return result
+        }
+        return {...frame,data:frame,
+            inspectPixel:(x,y)=>inspect({points:[[x,y]]},true),
+            inspectRegion:box=>inspect({region:[box.x,box.y,box.width,box.height]},false),
+            compare:(previous,pass="beauty",options={})=>call("view.compare",
+                {...options,left:previous.captures[pass],right:frame.captures[pass]}),
+            export:path=>call("render.export",{manifest:frame.manifest,path,requestKey:key()})}
+    }
     return {film,plugin,scene:{update,undo,snapshot:()=>revision},
         render:{sweep:options=>call("render.sweep",{...pinned(options),requestKey:key()}),
-            capture:options=>call("render.capture",{...pinned(options),requestKey:key()}),
+            capture,
             compare:(left,right)=>call("view.compare",{left:left.image.id,right:right.image.id}),
             close:()=>call("render.close",{})}}
 }

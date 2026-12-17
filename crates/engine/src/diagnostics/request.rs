@@ -157,6 +157,25 @@ fn validate(a: &mut Value) -> Result<()> {
     if isolate {
         stride *= 2
     }
+    if let Some(stops) = a.get("previewStops") {
+        for (name, value) in stops.as_object().context("expected previewStops by pass")? {
+            ensure!(
+                seen.contains(name.as_str())
+                    && matches!(
+                        name.as_str(),
+                        "direct"
+                            | "indirect"
+                            | "specular"
+                            | "localRadiance"
+                            | "bounce"
+                            | "emission"
+                            | "fog"
+                    ),
+                "previewStops requires a selected lighting pass, got {name}"
+            );
+            finite(value, name, -12., 12.)?;
+        }
+    }
     for item in overlays.as_array().context("overlays must be an array")? {
         let name = item.as_str().context("expected diagnostic overlay name")?;
         ensure!(
@@ -232,6 +251,20 @@ pub(super) fn prepare(db: &Db, s: &Session, revision: &str, input: &mut Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_stops_are_bounded_to_selected_light_passes() {
+        for bad in [
+            json!({"indirect":13}),
+            json!({"direct":1}),
+            json!({"ids":1}),
+            json!({"indirect":"4"}),
+        ] {
+            assert!(
+                validate(&mut json!({"passes":["indirect","ids"],"previewStops":bad})).is_err()
+            );
+        }
+        validate(&mut json!({"passes":["indirect"],"previewStops":{"indirect":4}})).unwrap();
+    }
     #[test]
     fn bound_combinations() {
         let mut a = json!({"entity":"pilot"});

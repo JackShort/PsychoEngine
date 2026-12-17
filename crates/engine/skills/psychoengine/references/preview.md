@@ -47,3 +47,28 @@ pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
 ```
 
 Use `await checkpoint(25,{next:4})` in submitted scripts. Store a small JSON cursor within 64 KiB. Poll progress.checkpoint, then read result.result and result.previews on success. Repeat job.wait if still running. To cancel use `job.cancel "$JOB" --key stop-1`. Cancellation withdraws the lease. Work already running may finish, but the worker checks its lease at host calls and before publishing. Resume from progress.checkpoint or error.lastProgress.checkpoint by passing the cursor as input to a new submission and reading ctx.input. Verify any previously committed edits first. Checkpoints store only the JSON data you supply.
+
+## Inspect a synchronized frame
+
+Use `passes` for diagnostic capture. Without that option the regular preview, sheet and clip workflow is unchanged. Run this as a `script.run` body in a session with read and execute access.
+
+```js
+const {render} = studio()
+const frame = await render.capture({
+  tick: 360, resolution: [960, 540],
+  passes: ["beauty","depth","normals","albedo","objectIds","direct","indirect","shadows"],
+  previewStops: {indirect: 4}
+})
+const pixel = await frame.inspectPixel(480, 270)
+const region = await frame.inspectRegion({x: 450, y: 240, width: 60, height: 60})
+const files = await frame.export("./diagnostics")
+return {capture: frame.data, pixel, region, files}
+```
+
+Use `passes:"all"` for the complete renderer set, including cost, velocity and wireframe. Each request pins one build, camera and replay. Supply `build` and either `recording` or `run` to reproduce inputs. Set `camera.alpha` for sub-tick interpolation. A camera override is an object, not a camera ID. For frame comparison call `await frame.compare(previousFrame, "beauty", {threshold:2})` and inspect both differences and mismatched conditions. Return `frame.data` for JSON without methods.
+
+The PNGs are under `captures`. Read the raw `buffers` handles with `view.buffer`. Top-left pixel coordinates are zero based. Object IDs, material IDs and depths share the sight buffer. Geometry samples refer to the front surface. Particles and postprocessing can affect the displayed beauty image independently. The 96 MiB readback limit applies to all requested channels together. Reduce resolution or request fewer passes if necessary. Optional `previewStops` adjusts only the PNG displays of selected direct, indirect, specular, localRadiance, bounce, emission and fog channels by up to 12 stops in either direction.
+
+CLI and MCP use `render.capture` and `render.export` with a session and unique request keys. Export takes the returned `manifest` ID and a fresh single folder name. It writes PNGs, zlib-compressed numeric buffers and frame.json with channel layouts and checksums under the project's private .engine/captures directory.
+
+For a running instance use `render.capture({source:"live",attachment:ctx.input.attachment,passes:"all",hdrPoints:[[0.5,0.5]]})`. This captures the next presented image, frame stamp, camera and requested normalized HDR samples on the attached instance. Replay-only channels appear in `unavailable`. Live capture never starts a replay, changes the camera or pauses gameplay.

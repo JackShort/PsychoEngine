@@ -94,7 +94,12 @@ async function prepare({args,recording,shots,folder,resources}) {
   if(frame.debug!==0||frame.tick!==tick)throw Error('No committed frame at the requested tick')
   window.verifyProbe=()=>{
     const [sameTick,digest,recording,gameCamera,sceneCameras,sameLevel]=fingerprint().map((v,i)=>v===state[i])
-    return {sameTick,digest,recording,gameCamera,sceneCameras,sameLevel,presentation:r.report()===committed}
+    // Timestamp queries from earlier submissions can resolve while mapping
+    // the diagnostic buffers. Compare every non-timing field of both reports.
+    const stable=report=>JSON.stringify(report,(key,value)=>
+      key==='timing'||key==='timings'?undefined:value)
+    return {sameTick,digest,recording,gameCamera,sceneCameras,sameLevel,
+      presentation:stable(frame)===stable(JSON.parse(r.report()))}
   }
   const groups=JSON.parse(g.hud()).groups??[], actors=frame.cast?.actors??[]
   const labels={...meta.labels}

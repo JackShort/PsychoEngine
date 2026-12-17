@@ -122,6 +122,7 @@ pub(super) fn compare_conditions(
         "digest",
         "matrix",
         "exposure",
+        "previewStops",
         "sampling",
         "poseDigest",
         "residency",
@@ -195,6 +196,9 @@ impl Observation<'_> {
         buffer: &str,
     ) -> Result<()> {
         let mut m = metadata(out, self.input, scope, key);
+        if let Some(stops) = self.input["args"]["previewStops"].get(key) {
+            m["previewStops"] = stops.clone();
+        }
         m["display"] = json!(preview::description(key));
         if key == "depth" {
             m["depthRange"] = out["depthRange"].clone();
@@ -261,7 +265,16 @@ impl Observation<'_> {
             }
             let raw = self.raw(scope, key, &files[key])?;
             self.buffer(out, scope, key, &raw)?;
-            let rgba = preview::render(key, &raw, exposure, range, background.or(color.as_deref()));
+            let stops = self.input["args"]["previewStops"][key]
+                .as_f64()
+                .unwrap_or(0.) as f32;
+            let rgba = preview::render(
+                key,
+                &raw,
+                exposure * stops.exp2(),
+                range,
+                background.or(color.as_deref()),
+            );
             self.image(out, scope, key, &rgba, key)?;
             if key == "color" {
                 measure::tone(out, scope, &rgba, &sight);
@@ -340,6 +353,7 @@ pub(super) fn process(
 pub(super) fn summary(out: &Value, summary: &mut Value) {
     for k in [
         "frameStamp",
+        "camera",
         "visibility",
         "groundGap",
         "jointCount",

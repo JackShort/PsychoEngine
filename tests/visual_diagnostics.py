@@ -1,6 +1,7 @@
 """End-to-end P0-04 check. All measurements come through public operations."""
 import argparse
 import base64
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -11,7 +12,7 @@ import tempfile
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from author import Client, root
+from author import Client, await_build, root
 
 
 def make_character():
@@ -95,8 +96,8 @@ def author(client, out):
             "Visual": dict(kind="box", size=[13, 4.0, .2], color="#475975", roughness=.83)}),
     ]
     revision = client("scene.patch", base=model["revision"], ops=ops, requestKey="scene")["revision"]
-    job = client("build.create", revision=revision, requestKey="build")["id"]
-    build = client("job.wait", job=job, timeoutMs=90000)
+    job = client("build.create", revision=revision, requestKey="build")
+    build = await_build(client, job)
     assert build["state"] == "succeeded", build
     build = build["result"]["build"]
     run = client("run.start", build=build, requestKey="start")["run"]
@@ -287,6 +288,34 @@ def light_study(client, out, setup, pinned):
     return dict(calls=response["calls"], sheet=study["sheet"], samples=rows, reference=result["good"])
 
 
+def bundled_frame(client, pinned):
+    options = dict(build=pinned["build"], run=pinned["run"], camera=pinned["camera"],
+                   resolution=[320, 180], tick=30, passes="all", previewStops={"indirect": 3})
+    script = """
+    const {render}=studio()
+    const f=await render.capture(ctx.input)
+    return {frame:f.data, center:await f.inspectPixel(160,90),
+            stats:await f.inspectRegion({x:140,y:70,width:40,height:40}),
+            diff:await f.compare(f,"normals"), files:await f.export("./frame30")}
+    """
+    data = client("script.run", input=options, source=script, requestKey="bundle30")["result"]
+    frame = data["frame"]
+    assert frame["frameStamp"]["tick"] == 30 and len(frame["captures"]) == 21
+    assert frame["buffers"]["depth"] == frame["buffers"]["objectIds"]
+    assert data["stats"]["sight"]["tag"]["count"] == 1600
+    assert data["center"]["sight"]["pixel"] == [160,90] and not data["diff"]["difference"]["changed"]
+    path = Path(data["files"]["path"])
+    assert (path / "beauty.png").is_file() and (path / "sight.bin").is_file()
+    saved = json.loads((path / "frame.json").read_text())
+    assert saved["frameStamp"] == frame["frameStamp"]
+    for channels in saved["files"].values():
+        for channel in channels.values():
+            assert channel["metadata"]["frameStamp"] == frame["frameStamp"]
+            assert hashlib.sha256((path / channel["file"]).read_bytes()).hexdigest() == channel["sha256"]
+    reject(client, "render.export", "single directory", manifest=frame["manifest"], path="../bad", requestKey="unsafe-frame")
+    reject(client, "render.capture", "duplicate pass", passes=["objectIds","ids"], requestKey="duplicate-frame")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", type=Path, default=root / "target/debug/engine")
@@ -309,6 +338,7 @@ def main():
         setup = author(client, out)
         setup_path.write_text(json.dumps(setup, indent=2))
     data, pinned = capture(client, out, setup)
+    bundled_frame(client, pinned)
     measurements = inspect(client, out, setup, data, pinned)
     result = dict(setup=setup, evidence=data["evidence"], visibility=data["visibility"], jointCount=data["jointCount"],
                   groundGap=data["groundGap"], unchanged=data["unchanged"], checks=measurements)
