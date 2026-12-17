@@ -1,3 +1,5 @@
+![Psycho Engine etched into frosted glass beside a flaming skull](docs/assets/psycho-engine-banner.png)
+
 # PsychoEngine
 
 An agent-first real-time simulation and game engine. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). PsychoEngine builds, simulates, and renders the rest.
