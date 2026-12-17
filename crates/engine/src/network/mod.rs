@@ -1,0 +1,44 @@
+//! Local authoritative multiplayer. Only a build pin and a journal of public
+//! inputs survive a process restart. No caller can install a world snapshot.
+use crate::{
+    error::{self, Args},
+    jobs, pack, project, runner,
+    store::{self, Db, Session},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    path::PathBuf,
+};
+use world::{Action, Command, Project, Recording, Run, State};
+
+mod authority;
+mod config;
+mod host;
+mod http;
+mod journal;
+mod location;
+mod pace;
+mod package;
+mod peer;
+mod room;
+pub mod services;
+mod tcp;
+mod trace;
+mod wire;
+use authority::*;
+use config::*;
+pub use host::{HostReply, HostRequest, HostTransport, run_local_host, serve};
+pub use journal::dispatch;
+use peer::*;
+use room::*;
+use trace::*;
+use wire::*;
+
+fn sim<T>(value: world::Result<T>) -> Result<T> {
+    value.map_err(anyhow::Error::msg)
+}
+const PROTOCOL: &str = "engine-local-v1";

@@ -1,0 +1,367 @@
+//! Keep an allocation-free journal as the renderer actually encodes a frame.
+//! Expand it only on explicit inspection. Cross-frame references are labelled
+//! by physical object, never by which frame a delayed GPU timer came from.
+use super::*;
+use serde_json::json;
+
+#[derive(Copy, Clone, Default)]
+pub(super) enum Pass {
+    #[default]
+    Visibility,
+    Shadow(usize),
+    LocalShadows,
+    Bounce,
+    Depth,
+    Refine,
+    Forward,
+    Volume,
+    Pyramid,
+    Particles,
+    Compose,
+    GeometryInputs,
+    Deformation,
+    Extensions,
+    Program(usize),
+    Temporal,
+    Bloom,
+    Present,
+    Overlay,
+    Debug,
+}
+#[derive(Default)]
+pub(super) struct Journal {
+    order: [Pass; 32],
+    used: usize,
+}
+impl Journal {
+    pub fn add(&mut self, pass: Pass) {
+        self.order[self.used] = pass;
+        self.used += 1;
+    }
+}
+pub(super) struct Layout {
+    resources: Vec<Value>,
+    stages: Vec<Value>,
+    atmosphere: Option<Value>,
+}
+impl Layout {
+    fn new() -> Self {
+        Self {
+            resources: vec![],
+            stages: vec![],
+            atmosphere: None,
+        }
+    }
+    pub(super) fn persistent_image(&mut self,key:&str,img:&Image){
+        self.image(key,img,true);
+        self.resources.last_mut().unwrap()["physical"]=json!(key);
+    }
+    pub(super) fn image(&mut self, key: &str, img: &Image, persistent: bool) {
+        self.resources.push(json!({"id":key,"physical":img.name,"extent":[img.width,img.height],
+           "samples":1,"layers":img.texture.depth_or_array_layers(),"format":format!("{:?}",img.texture.format()),"bytes":img.bytes,"persistent":persistent}))
+    }
+    pub(super) fn stage(&mut self, name: &str, kind: &str, reads: &[&str], writes: &[&str], buffers: &[&str]) {
+        self.stages
+            .push(json!({"index":self.stages.len(),"name":name,"kind":kind,
+            "reads":reads,"writes":writes,"bufferGroups":buffers}))
+    }
+    fn display(&mut self, c: &w::SurfaceConfiguration) {
+        self.resources.push(
+            json!({"id":"display","physical":"surface","extent":[c.width,c.height],
+            "samples":1,"format":format!("{:?}",c.format),"bytes":null,"external":true}),
+        )
+    }
+    fn finish(mut self, frame: u32, tick: u32) -> String {
+        let mut logical = 0u64;
+        let mut used = std::collections::BTreeMap::new();
+        for r in &mut self.resources {
+            let mut first = None;
+            let mut last = None;
+            for (i, stage) in self.stages.iter().enumerate() {
+                if ["reads", "writes"]
+                    .iter()
+                    .any(|k| stage[*k].as_array().unwrap().contains(&r["id"]))
+                {
+                    first.get_or_insert(i);
+                    last = Some(i);
+                }
+            }
+            r["firstUse"] = json!(first);
+            r["lastUse"] = json!(last);
+            let n = r["bytes"].as_u64().unwrap_or(0);
+            logical += n;
+            used.insert(r["physical"].as_str().unwrap().to_owned(), n);
+        }
+        let physical = used.values().sum::<u64>();
+        json!({"frame":frame,"tick":tick,"stages":self.stages,"textures":self.resources,"atmosphere":self.atmosphere,
+               "logicalBytes":logical,"physicalBytes":physical,"savedBytes":logical-physical,
+               "scope":"Frame targets, shadow maps and active local radiance. Persistent scene data, atlas, storage buffers, swapchain and driver-private memory are excluded from these byte totals. Intervals are inclusive."}).to_string()
+    }
+}
+pub(super) fn unavailable() -> String {
+    json!({"unavailable":"No frame has been submitted at this extent yet."}).to_string()
+}
+pub(super) fn plane(frame: u32, tick: u32, c: &w::SurfaceConfiguration, depth: &Image) -> String {
+    let mut out = Layout::new();
+    out.display(c);
+    out.image("unusedDepthBinding", depth, true);
+    out.stage(
+        "spritesAndInterface",
+        "render",
+        &[],
+        &["display"],
+        &["interface", "sprites"],
+    );
+    out.finish(frame, tick)
+}
+impl Renderer {
+    fn atmosphere_layout(&self) -> Value {
+        let f=&self.frame;
+        let dome=&self.steady.dome;
+        let last=self.clock.as_ref().and_then(|c| c.recent_air_passes());
+        let timing=last.map(|(frame,[forward,compose,history])|json!({
+            "frame":frame, "source":"timestamp-query", "unit":"ms",
+            "forward":forward,"composition":compose,"temporal":history
+        }));
+        let bytes:usize=self.targets.history.iter().map(|h|h.bytes).sum();
+        json!({
+            "optics":dome.optics_report(f),
+            "medium":self.steady.medium.report(f,self.clock.as_ref()),
+            "skyBytes":dome.bytes, "exposure":f.grade.y,
+            "shadows":{"direction":f.sun.truncate().to_array(),"clouds":f.weather.y,
+                "nearPitchM":f.grade.z,"farPitchM":f.grade.w},
+            "history":{"sharedBytes":bytes,"reset":f.settings[1]!=0,"dedicatedBytes":0},
+            "timing":timing,
+            "timingScope":"Whole shared passes. Unavailable before the first completed batch, on unsupported devices or after draining timings."
+        })
+    }
+    pub(super) fn describe_frame(&self) -> String {
+        if self.generation == 0 {
+            return unavailable();
+        }
+        let t = &self.targets;
+        let i = (self.frames.saturating_sub(1) % 2) as usize;
+        let mut out = Layout::new();
+        out.atmosphere = Some(self.atmosphere_layout());
+        let shadows = ["shadowNear", "shadowFar"];
+        let mapped = self.steady.local.plan.entries.iter().any(|v| v.valid);
+        let mut illumination = shadows.to_vec();
+        if mapped {
+            out.image("localShadows", &self.steady.local.image, true);
+            illumination.push("localShadows");
+        }
+        let local = self.frame.reflection_counts[0] > 0 && self.frame.settings[3] != 3;
+        if local {
+            out.image("localRadiance", &self.steady.transport.reflection_map, true)
+        }
+        for (id, img) in shadows.iter().zip(&self.steady.shadow) {
+            out.image(id, img, false)
+        }
+        for (id, img) in [
+            ("opaque", &t.color),
+            ("motion", &t.motion),
+            ("depth", &t.depth),
+            ("scene", &t.water),
+            ("bloom", &t.bloom),
+        ] {
+            out.image(id, img, false)
+        }
+        out.image("pyramid", &t.hiz, true);
+        for map in t.signals.iter() {
+            out.image(map.name, map, false);
+        }
+        out.image("wide", &t.wide, true);
+        out.image("previous", &t.history[1 - i], true);
+        out.image("current", &t.history[i], true);
+        if self.film.is_none() {
+            out.display(&self.config)
+        }
+        let spec = self.program.graph.spec.as_ref();
+        if let Some(plan) = &t.custom.plan {
+            for r in &plan.resources {
+                out.image(
+                    &format!("output/{}", r.logical),
+                    &t.custom.images[r.physical],
+                    false,
+                );
+            }
+        }
+        let logical = |name: &str| {
+            if name == "scene" {
+                "scene".to_owned()
+            } else {
+                format!("output/{name}")
+            }
+        };
+        let mut final_scene = "scene".to_owned();
+        let mut prepass = false;
+        for pass in self.journal.order.iter().take(self.journal.used) {
+            match *pass {
+                Pass::Visibility => out.stage(
+                    "visibility",
+                    "compute",
+                    if self.steady.world.cuts().next().is_some() {
+                        &["pyramid", "wide"]
+                    } else {
+                        &["pyramid"]
+                    },
+                    &[],
+                    &["draw lists", "cluster feedback"],
+                ),
+                Pass::Shadow(layer) => out.stage(
+                    shadows[layer],
+                    "render",
+                    &[],
+                    &[shadows[layer]],
+                    &["instances", "poses"],
+                ),
+                Pass::LocalShadows => out.stage(
+                    "localShadows",
+                    "render",
+                    &[],
+                    &["localShadows"],
+                    &["poses", "draw lists", "materials"],
+                ),
+                Pass::Bounce => out.stage(
+                    "indirect",
+                    "compute",
+                    &illumination,
+                    if self.frame.reflection_counts[2] > 0 {
+                        &["localRadiance"]
+                    } else {
+                        &[]
+                    },
+                    &["probes previous", "probes current", "lights", "scene BVH"],
+                ),
+                Pass::Depth => {
+                    prepass = true;
+                    let mut depth_writes = vec!["opaque", "motion", "depth"];
+                    if let Some(tags) = &t.signals.ids {
+                        depth_writes.push(tags.name);
+                    }
+                    out.stage(
+                        "clusterDepth",
+                        "render",
+                        &[],
+                        &depth_writes,
+                        &["draw lists", "poses"],
+                    )
+                }
+                Pass::Refine => out.stage(
+                    "currentDepth",
+                    "compute",
+                    &["depth"],
+                    &["pyramid", "wide"],
+                    &["draw lists", "cluster feedback"],
+                ),
+                Pass::Forward => {
+                    let ids = matches!(self.frame.settings[2], 4 | 12);
+                    let mut inputs = if ids { vec![] } else { illumination.clone() };
+                    if !ids && local {
+                        inputs.push("localRadiance")
+                    }
+                    if prepass {
+                        inputs.push("depth")
+                    }
+                    let mut outputs = vec!["opaque", "motion", "depth"];
+                    if !ids {
+                        if let Some(normals) = &t.signals.normals {
+                            outputs.push(normals.name);
+                        }
+                        if !prepass {
+                            if let Some(tags) = &t.signals.ids {
+                                outputs.push(tags.name);
+                            }
+                        }
+                    }
+                    out.stage(
+                        if ids { "objectIds" } else { "forward" },
+                        "render",
+                        &inputs,
+                        &outputs,
+                        &["draw lists", "materials", "lights", "probes current"],
+                    )
+                }
+                Pass::Volume => out.stage(
+                    "volumeLighting",
+                    "compute",
+                    if mapped { &["localShadows"] } else { &[] },
+                    &[],
+                    &["lights", "scattering volume"],
+                ),
+                Pass::Pyramid => {
+                    out.stage("depthHistory", "compute", &["depth"], &["pyramid"], &[])
+                }
+                Pass::Particles => out.stage(
+                    "particles",
+                    "compute",
+                    &[],
+                    &[],
+                    &["particle states", "collision proxies"],
+                ),
+                Pass::Compose => out.stage(
+                    "atmosphere",
+                    "render",
+                    if mapped {
+                        &["opaque", "motion", "depth", "localShadows"]
+                    } else {
+                        &["opaque", "motion", "depth"]
+                    },
+                    &["scene"],
+                    &["hydrology", "lights", "particles"],
+                ),
+                Pass::GeometryInputs => self.extensions.describe(&mut out,true),
+                Pass::Deformation=>{
+                    if let Some(models)=self.steady.world.visuals.as_ref(){
+                        for (owner,id,_,_) in models.deformation_copies(){
+                            let key=format!("plugin/{owner}/{id}");
+                            out.stage(&format!("{owner}.deform.{id}"),"copy",&[],&[],&[&key,"vertex history"]);
+                        }
+                    }
+                }
+                Pass::Extensions => self.extensions.describe(&mut out,false),
+                Pass::Program(n) => {
+                    let p = &spec.unwrap().passes[n];
+                    let inputs: Vec<_> = p.inputs.iter().map(|k| logical(k)).collect();
+                    let input_names: Vec<_> = inputs.iter().map(String::as_str).collect();
+                    final_scene = logical(&p.output);
+                    out.stage(
+                        &format!("custom.{}", p.id),
+                        if p.stage == world::graphics::Stage::Compute {
+                            "compute"
+                        } else {
+                            "render"
+                        },
+                        &input_names,
+                        &[&final_scene],
+                        &[],
+                    )
+                }
+                Pass::Temporal => out.stage(
+                    "temporal",
+                    "render",
+                    &[&final_scene, "motion", "previous"],
+                    &["current"],
+                    &[],
+                ),
+                Pass::Bloom => out.stage("bloom", "render", &["current"], &["bloom"], &[]),
+                Pass::Present => out.stage(
+                    "transfer",
+                    "render",
+                    &["current", "bloom"],
+                    &["display"],
+                    &[],
+                ),
+                Pass::Debug => out.stage("diagnostic", "render", &["opaque"], &["display"], &[]),
+                Pass::Overlay => out.stage(
+                    "interface",
+                    "render",
+                    &["depth", "display"],
+                    &["display"],
+                    &["interface"],
+                ),
+            }
+        }
+        out.finish(self.frames, self.last_tick)
+    }
+}

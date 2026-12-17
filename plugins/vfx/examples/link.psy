@@ -1,0 +1,26 @@
+// Public script.run against a separate authoring copy of Witchlight.
+// Preserve the game's command handler, objectives, routes, state and input.
+const game=ctx.input.gameplay.trim()
+const end="return {step}"
+if(!game.endsWith(end))throw Error("Expected a gameplay module ending in return {step}")
+const fx=(await studio().plugin("vfx")).methods
+const autumn=await fx.read({preset:"leaves",changes:[
+    {path:"emitters/litter/spawn/rate/scale",value:13},
+    {path:"emitters/litter/init/width",value:.086}]})
+const build=await fx.compose({id:"ascent",members:[
+    {id:"hearth",preset:"campfire"},
+    {id:"wood",effect:autumn.report.source,digest:autumn.report.digest},
+    {id:"thread",preset:"trail"}
+]})
+const bind=await call("plugin.apply",{id:"vfx",base:ctx.revision,document:"ascent",invocation:build.invocation.id,
+    source:build.files.source.id,config:build.files.config.id,requestKey:ctx.task+"/link"})
+const keys={}
+for(const m of build.report.members)keys[m.id]=m.key
+const source=game.slice(0,-end.length)+"\nconst effect="+JSON.stringify(keys)+"\n"+ctx.input.particles
+const ops=[
+ {op:"script.set",id:"game",source},
+ {op:"game.set",field:"play.extensionRequirements",value:{vfx:{abi:2,input:true,
+   methods:{start:"command",inspect:"query"},channels:["particles"],passes:["sprite","trail"]}}}
+]
+const applied=await call("scene.patch",{base:bind.revision,ops,requestKey:ctx.task+"/present"})
+return {revision:applied.revision,source:build.report.digest,members:build.report.members,budget:build.report.budget}

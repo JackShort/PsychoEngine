@@ -1,0 +1,124 @@
+"""Isolated agent API checks. All authoring goes through public commands."""
+from argparse import ArgumentParser
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sample(doc, language):
+    src = (ROOT / "docs" / (doc + ".md")).read_text()
+    return src.split("```" + language + "\n")[1].split("```")[0]
+
+
+class Project:
+    def __init__(self, args, temp, template="blank", capabilities=None):
+        self.binary = args.engine.resolve()
+        self.client = args.client.resolve() if args.client else None
+        self.trace = args.trace.resolve()
+        self.temp = temp
+        self.root = temp / "game"
+        self.env = dict(os.environ, ENGINE_STATE=str(temp / "sessions"))
+        self.env.pop("ENGINE_SOCKET", None)
+        if self.client:
+            home = temp / "engine"
+            (home / "target").mkdir(parents=True)
+            (home / "target" / "client").symlink_to(self.client, target_is_directory=True)
+            for folder in ["web", "tests", "tools"]:
+                (home / folder).symlink_to(ROOT / folder, target_is_directory=True)
+            self.env["ENGINE_HOME"] = str(home)
+        self.session = None
+        self.call("project.create", path=str(self.root), template=template, requestKey="new")
+        grants = {"capabilities": capabilities} if capabilities is not None else {}
+        self.session = self.call("session.open", project=str(self.root), requestKey="open", **grants)["session"]
+
+    def call(self, op, reject=None, **args):
+        if self.session:
+            args["session"] = self.session
+        p = subprocess.run([self.binary, op, json.dumps(args)], capture_output=True, text=True,
+                           env=self.env, cwd=ROOT, timeout=150)
+        if reject is not None:
+            assert p.returncode and reject in p.stdout + p.stderr, (op, p.stdout[:1000], p.stderr[:800])
+            return None
+        assert not p.returncode, (op, p.stdout[:1600], p.stderr[:800])
+        return json.loads(p.stdout)
+
+    def mcp(self, op, **params):
+        group = op.split(".")[0]
+        with subprocess.Popen([self.binary, "mcp", "--tools", group], env=self.env,
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            def rpc(method, values, index=None):
+                message = dict(jsonrpc="2.0", method=method, params=values)
+                if index is not None:
+                    message["id"] = index
+                print(json.dumps(message), file=proc.stdin, flush=True)
+                if index is not None:
+                    return json.loads(proc.stdout.readline())["result"]
+            rpc("initialize", {"protocolVersion":"2025-11-25","capabilities":{},
+                               "clientInfo":{"name":group,"version":"1"}}, 1)
+            rpc("notifications/initialized", {})
+            result = rpc("tools/call", {"name":op.replace(".", "_"),
+                         "arguments":dict(session=self.session, **params)}, 2)
+            proc.stdin.close()
+            assert proc.wait(15) == 0
+            assert not result.get("isError"), result
+            return result["structuredContent"]
+
+    def wait_job(self, job_id):
+        # A wait timeout leaves the build running. Keep the same job, and
+        # bound each process below call()'s independent 150-second timeout.
+        for _ in range(4):
+            ready = self.call("job.wait", job=job_id, timeoutMs=90000)
+            if ready["state"] not in ("queued", "running", "interrupted"):
+                return ready
+        raise TimeoutError(f"Job {job_id} is still {ready['state']} after four waits")
+
+    def export(self, rev):
+        job = self.call("build.create", revision=rev, requestKey="build")
+        ready = self.wait_job(job["id"])
+        assert ready["state"] == "succeeded", ready
+        assert self.call("build.verify", build=ready["build"])["verified"] > 8
+        self.call("export.web", build=ready["build"], path="dist/test", requestKey="export")
+        self.build = ready["build"]
+        self.dist = self.root / "dist/test"
+        self.base = next(self.dist.rglob("world.json")).parent
+        return self.base
+
+    def node(self, script, *params, env=None):
+        proc = subprocess.run(["node", ROOT/"tests"/script, *params],
+                              env=env or self.env, text=True, capture_output=True,
+                              cwd=ROOT, timeout=180)
+        assert not proc.returncode, (proc.stdout[-1200:], proc.stderr[-4000:])
+        return proc.stdout.strip()
+
+    def compare(self, run):
+        ledger = self.call("run.recording", run=run)["recording"]
+        record = self.temp/"recording.json"
+        record.write_text(json.dumps(ledger))
+        native = dict(self.env, TRACE=str(self.trace), CLIENT=str(self.base))
+        result = self.node("trace.mjs", self.base, record, env=native)
+        assert ledger["digest"] in result, result
+        return result
+
+
+@contextmanager
+def fixture(name,template="blank",capabilities=None):
+    parser = ArgumentParser()
+    parser.add_argument("--engine", type=Path, default=ROOT/"target/debug/engine")
+    parser.add_argument("--trace", type=Path, default=ROOT/"target/debug/examples/trace")
+    parser.add_argument("--client", type=Path)
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    if args.browser and not args.client:
+        parser.error("--browser needs --client")
+    # Project work may contain temporary symlinks. Never put those
+    # inside an immutable SDK whose inventory may be verified mid-test.
+    parent=os.environ.get("ENGINE_TEST_ROOT")
+    if not parent and not (ROOT/"sdk.json").is_file():
+        parent=ROOT/"target"
+    with tempfile.TemporaryDirectory(dir=parent, prefix=name+"-") as folder:
+        yield Project(args, Path(folder), template, capabilities), args.browser

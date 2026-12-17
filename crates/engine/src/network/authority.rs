@@ -1,0 +1,423 @@
+//! The sole writer of committed state. Each seat can propose only its
+//! declared axes or orders. Every transition still runs the game's policy.
+use super::*;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Proposal {
+    pub sequence: u32,
+    pub seat: usize,
+    pub tick: u32,
+    pub command: Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<RangeCheck>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RangeCheck {
+    tick: u32,
+    observer: String,
+    target: String,
+    meters: f32,
+}
+impl RangeCheck {
+    fn check(&self, cfg: &Config, seat: usize, run: &Run) -> Result<Value> {
+        ensure!(
+            self.tick <= run.state.tick && run.state.tick - self.tick <= cfg.lag_ticks,
+            "observation outside lag compensation window"
+        );
+        ensure!(
+            cfg.seats[seat].entities.contains(&self.observer),
+            "observer not owned by this seat"
+        );
+        ensure!(
+            self.meters.is_finite() && self.meters >= 0. && self.meters <= 1e5,
+            "invalid requested distance"
+        );
+        let prev = sim(run.branch(self.tick))?;
+        let a = pose(&prev.state, &self.observer).context("observer missing at sample tick")?;
+        let b = pose(&prev.state, &self.target).context("subject missing at sample tick")?;
+        let d = distance(a.at, b.at);
+        Ok(
+            json!({"sampleTick":self.tick,"age":run.state.tick-self.tick,"meters":d,"within":d<=self.meters,
+            "observer":self.observer,"target":self.target,"digest":prev.state.digest()}),
+        )
+    }
+}
+impl Proposal {
+    pub fn parse(
+        a: &Value,
+        client: &str,
+        seat: usize,
+        next: u32,
+        default_tick: u32,
+    ) -> Result<Self> {
+        let sequence = a.int("sequence", next)?;
+        ensure!(sequence == next, "expected sequence {next}");
+        let tick = a.int("tick", default_tick)?;
+        let mut command = match (a.get("input"), a.get("command")) {
+            (Some(value), None) => Command {
+                action: Action::Input,
+                input: value.clone(),
+                ..Default::default()
+            },
+            (None, Some(value)) => {
+                for key in ["tick", "seat", "id", "controlledSeats"] {
+                    ensure!(value.get(key).is_none(), "the server assigns {key}");
+                }
+                serde_json::from_value(value.clone())?
+            }
+            _ => bail!("supply exactly one input record or command"),
+        };
+        command.seat = seat as u8;
+        command.tick = tick;
+        command.id = format!("net-{}-{sequence}", &world::digest(client.as_bytes())[..16]);
+        let condition = a
+            .get("condition")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        Ok(Self {
+            sequence,
+            seat,
+            tick,
+            command,
+            condition,
+        })
+    }
+    pub fn validate(&self, cfg: &Config, state: &State, owner: usize) -> Result<()> {
+        ensure!(
+            self.command.controlled_seats.is_empty()
+                && self.seat == owner
+                && self.command.seat as usize == owner,
+            "seat does not belong to the connection"
+        );
+        ensure!(
+            self.tick == self.command.tick
+                && self.tick <= state.limit
+                && self.tick <= state.tick + 120,
+            "invalid input tick"
+        );
+        ensure!(
+            self.tick > 0 && self.command.id.len() <= 96,
+            "invalid envelope"
+        );
+        let p = &self.command;
+        let seat = &cfg.seats[owner];
+        ensure!(
+            p.entity.as_deref().is_none_or(world::valid_id),
+            "invalid order entity"
+        );
+        if state.play.is_none() {
+            ensure!(
+                p.input.is_null(),
+                "ordinary orders cannot include script input"
+            );
+            ensure!(
+                p.groups.len() <= world::MAX_GROUPS
+                    && p.groups.iter().collect::<BTreeSet<_>>().len() == p.groups.len(),
+                "repeated or excessive groups in one order"
+            );
+        }
+        if state.play.is_some() {
+            ensure!(
+                p.action == Action::Input
+                    && p.groups.is_empty()
+                    && p.entity.is_none()
+                    && p.target.is_none()
+                    && p.point.is_none()
+                    && p.facing.is_none()
+                    && !p.append,
+                "scripted scene expects a control record"
+            );
+            sim(world::controls(&p.input))?;
+            for key in p.input.as_object().unwrap().keys() {
+                ensure!(
+                    seat.axes.contains(key) || (seat.ui && key == "uiEvents"),
+                    "seat {owner} does not own {key}"
+                );
+            }
+        } else if state.walker.is_some() {
+            ensure!(
+                owner == 0
+                    && matches!(
+                        p.action,
+                        Action::Walk | Action::Use | Action::Choose | Action::Cancel | Action::Dash
+                    ),
+                "unexpected walker input"
+            );
+        } else {
+            ensure!(
+                matches!(
+                    p.action,
+                    Action::Hold
+                        | Action::Move
+                        | Action::Engage
+                        | Action::Advance
+                        | Action::Rally
+                        | Action::Regroup
+                ),
+                "unexpected army action"
+            );
+            ensure!(
+                !p.groups.is_empty()
+                    && p.groups.len() <= world::MAX_GROUPS
+                    && p.groups.iter().all(|&i| state
+                        .groups
+                        .get(i)
+                        .is_some_and(|g| g.owner as usize == owner)),
+                "seat {owner} does not own that formation"
+            );
+        }
+        ensure!(
+            serde_json::to_vec(&self.command)?.len() <= 16384,
+            "input exceeds 16 KiB"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Commit {
+    pub tick: u32,
+    pub digest: String,
+    pub commands: Vec<Command>,
+    pub events: Vec<String>,
+}
+pub(super) struct Due {
+    pub client: String,
+    pub proposal: Proposal,
+}
+pub(super) struct Authority {
+    pub run: Run,
+    pub commits: Vec<Commit>,
+    pub scheduled: BTreeMap<u32, Vec<Due>>,
+    pub processed: BTreeMap<String, u32>,
+    pub controllers: Vec<u8>,
+}
+impl Authority {
+    pub fn new(run: Run) -> Self {
+        Self {
+            run,
+            commits: vec![],
+            scheduled: BTreeMap::new(),
+            processed: BTreeMap::new(),
+            controllers: vec![],
+        }
+    }
+    pub fn propose(
+        &mut self,
+        cfg: &Config,
+        owner: usize,
+        client: &str,
+        p: Proposal,
+        after: u32,
+        trace: &mut Trace,
+    ) -> Result<u32> {
+        p.validate(cfg, &self.run.state, owner)?;
+        let tick = p.tick.max(self.run.state.tick + 1).max(after + 1);
+        if tick > self.run.state.limit || self.run.state.result.is_some() {
+            trace.note(
+                "decision",
+                client,
+                json!({"sequence":p.sequence,"accepted":false,"reason":"matchEnded"}),
+            );
+            return Ok(after);
+        }
+        trace.note(
+            "input",
+            client,
+            json!({"sequence":p.sequence,"requestedTick":p.tick,"scheduledTick":tick,
+            "arrivedAt":self.run.state.tick,"lateTicks":tick-p.tick,"seat":owner}),
+        );
+        self.scheduled.entry(tick).or_default().push(Due {
+            client: client.into(),
+            proposal: p,
+        });
+        Ok(tick)
+    }
+    pub fn disconnect(&mut self, client: &str, seat: usize) {
+        for v in self.scheduled.values_mut() {
+            v.retain(|d| d.client != client);
+        }
+        self.processed.remove(client);
+        if self.run.state.play.is_some() {
+            let tick = self.run.state.tick + 1;
+            let release = Proposal {
+                sequence: 0,
+                seat,
+                tick,
+                command: Command {
+                    action: Action::Input,
+                    input: json!({}),
+                    seat: seat as u8,
+                    id: format!("release-{seat}-{tick}"),
+                    tick,
+                    ..Default::default()
+                },
+                condition: None,
+            };
+            self.scheduled.entry(tick).or_default().push(Due {
+                client: String::new(),
+                proposal: release,
+            });
+        }
+    }
+    pub fn advance(&mut self, cfg: &Config, active: &[u8], trace: &mut Trace) -> Result<()> {
+        let tick = self.run.state.tick + 1;
+        let mut due = self.scheduled.remove(&tick).unwrap_or_default();
+        due.sort_by_key(|d| (d.proposal.seat, d.proposal.sequence));
+        let mut proposals = Vec::new();
+        for entry in &due {
+            let p = &entry.proposal;
+            if entry.client.is_empty() {
+                proposals.push(p);
+                continue;
+            }
+            self.processed.insert(entry.client.clone(), p.sequence);
+            if let Some(check) = &p.condition {
+                let verdict = check
+                    .check(cfg, p.seat, &self.run)
+                    .unwrap_or_else(|e| json!({"within":false,"reason":e.to_string()}));
+                trace.note("lag", &entry.client, verdict.clone());
+                if verdict["within"] != true {
+                    trace.note(
+                        "decision",
+                        &entry.client,
+                        json!({"sequence":p.sequence,"accepted":false,"reason":"rangeCheck"}),
+                    );
+                    continue;
+                }
+            }
+            proposals.push(p);
+        }
+        let mut commands = Vec::new();
+        if self.run.state.sides > 0 && self.controllers != active {
+            self.controllers = active.to_vec();
+            commands.push(controllers(tick, active));
+        }
+        commands.extend(compose(cfg, &self.run.state, &proposals)?);
+        let start = self.run.events.len();
+        let receipts = self.run.receipts.len();
+        for c in &commands {
+            sim(self.run.enqueue(c.clone()))?;
+        }
+        sim(self.run.step())?;
+        for p in proposals {
+            let Some(entry) = due.iter().find(|x| x.proposal.command.id == p.command.id) else {
+                continue;
+            };
+            if entry.client.is_empty() {
+                continue;
+            }
+            let receipt = self.run.receipts[receipts..]
+                .iter()
+                .find(|item| self.run.state.play.is_some() || item.id == p.command.id)
+                .context("missing authoritative verdict")?;
+            trace.note("decision",&entry.client,json!({"sequence":p.sequence,"accepted":receipt.accepted,
+                "id":receipt.id,"reason":receipt.reason,"requestedTick":p.tick,"committedTick":tick}));
+        }
+        let events = event_ids(&self.run.events[start..]);
+        self.commits.push(Commit {
+            tick,
+            digest: self.run.state.digest(),
+            commands,
+            events,
+        });
+        Ok(())
+    }
+}
+pub(super) fn event_ids(events: &[world::Event]) -> Vec<String> {
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("event_{}", &world::fingerprint(&(e, i))[..24]))
+        .collect()
+}
+
+// JSON.stringify emits whole-valued numbers without a decimal point. Keep a
+// new campaign's ordinary control records portable through such readers.
+// The transport also retains exact command text for older pinned recordings.
+fn portable_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            let x = n.as_f64().unwrap();
+            if x.fract() == 0. && x.abs() <= 9_007_199_254_740_991. {
+                *value = json!(x as i64);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(portable_numbers),
+        Value::Object(o) => o.values_mut().for_each(portable_numbers),
+        _ => {}
+    }
+}
+
+pub(super) fn compose(
+    cfg: &Config,
+    state: &State,
+    proposals: &[&Proposal],
+) -> Result<Vec<Command>> {
+    let tick = state.tick + 1;
+    if proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(play) = &state.play {
+        // A client can release its own held controls without clearing another
+        // player's controls. The authored script sees one canonical axis map.
+        let mut input = serde_json::Map::new();
+        for (axis, value) in &play.controls {
+            input.insert(axis.clone(), json!(*value as f64 / 1000.));
+        }
+        for proposal in proposals {
+            let seat = &cfg.seats[proposal.seat];
+            for name in &seat.axes {
+                input.remove(name);
+            }
+            input.extend(
+                proposal
+                    .command
+                    .input
+                    .as_object()
+                    .context("expected an input record")?
+                    .clone(),
+            );
+        }
+        let mut input = Value::Object(input);
+        if cfg.portable_inputs {
+            portable_numbers(&mut input);
+        }
+        return Ok(vec![Command {
+            action: Action::Input,
+            input,
+            seat: 0,
+            id: format!("net-{tick}"),
+            tick,
+            ..Default::default()
+        }]);
+    }
+    Ok(proposals
+        .iter()
+        .map(|p| {
+            let mut c = p.command.clone();
+            c.tick = tick;
+            c
+        })
+        .collect())
+}
+
+// The server owns the seat assignment command. A peer cannot propose it.
+pub(super) fn controllers(tick: u32, seats: &[u8]) -> Command {
+    Command {
+        action: Action::TakeSeat,
+        id: format!("seats-{tick}"),
+        tick,
+        seat: seats.first().copied().unwrap_or(world::PLAYER_NONE),
+        controlled_seats: if seats.len() > 1 {
+            seats.to_vec()
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    }
+}

@@ -1,0 +1,72 @@
+//! Ranges in the concatenated catalog are distinct from the piece-local
+//! indices exposed by the cooker. Older catalogs carry no binding metadata
+//! and may render, but cannot opt into address-based deformation.
+use super::*;
+
+pub(super) fn zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Model {
+    pub(super) fn validate_address(&self, stream: &Stream) -> Result<(), String> {
+        if self.mesh_id.is_empty() {
+            if self.vertex_base != 0 || self.vertex_count != 0 || self.detail_vertex_count != 0 {
+                return Err("missing visual mesh ID".into());
+            }
+            return Ok(());
+        }
+        if self.mesh_id.len() != 64
+            || !self
+                .mesh_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || self.vertex_count == 0
+            || self
+                .vertex_base
+                .checked_add(self.vertex_count)
+                .is_none_or(|n| n as usize > stream.vertices.len())
+            || self.detail.is_some() != (self.detail_vertex_count > 0)
+            || self.detail_vertex_count as usize > scene::MAX_VERTICES
+        {
+            return Err("invalid visual mesh ID or vertex range".into());
+        }
+        Ok(())
+    }
+}
+
+impl Catalog {
+    pub(super) fn validate_addresses(&self, stream: &Stream) -> Result<(), String> {
+        // Model::validate has checked the range arithmetic. Catalog::validate
+        // has checked the ordered partition of indices, including support
+        // triangles. Ensure that no piece can address a neighbouring model.
+        if self.models.iter().all(|m| m.mesh_id.is_empty()) {
+            return Ok(());
+        }
+        let mut next = 0;
+        let mut vertices = 0usize;
+        for (i, m) in self.models.iter().enumerate() {
+            if m.mesh_id.is_empty() || m.vertex_base != next {
+                return Err("missing or overlapping visual vertex range".into());
+            }
+            next += m.vertex_count;
+            vertices = vertices.saturating_add(m.detail_vertex_count as usize);
+            let start = m.pieces[0].first as usize;
+            let end = self
+                .models
+                .get(i + 1)
+                .map_or(stream.indices.len(), |n| n.pieces[0].first as usize);
+            if stream.indices[start..end]
+                .iter()
+                .any(|&j| j < m.vertex_base || j >= next)
+            {
+                return Err("visual vertex index escapes its model".into());
+            }
+        }
+        if next as usize != stream.vertices.len()
+            || vertices.saturating_add(next as usize) > scene::MAX_VERTICES
+        {
+            return Err("incomplete or excessive visual vertex ranges".into());
+        }
+        Ok(())
+    }
+}

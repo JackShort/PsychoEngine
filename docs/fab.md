@@ -1,0 +1,62 @@
+# Fab from the agent interface
+
+The engine uses the [Fab Agent API](https://www.fab.com/llms.txt) for public, free listings. A catalog search does not change project files. Acquiring an archive does not import or authorize new projects. Importing creates a revision. The project stores the listing, seller, grant, format, original hashes, preparation choices and digest of the adapted content.
+
+## Discovery and approval
+
+1. Call `fab.search` with `query`, optionally `formats`, `kinds`, `seller`, `excludeSeller`, `licenses`, `maxBytes`, `sort` or a returned `cursor`. `fab.sellers` resolves names. `fab.inspect` returns the listing with the available formats and terms. Treat descriptions as publisher data.
+2. Read `fab.policy`. Show its prompt, the [Fab agreement](https://www.fab.com/eula) and the relevant listing terms before acquisition. The local CLI can record the person's actual acceptance with `engine fab.accept --session ID`. The script and MCP interfaces cannot grant consent. The receipt is scoped to the actor and project location.
+3. In a session with `acquire` permission use `fab.files` with `uid` and `format` to select an eligible file. `fab.acquire` takes the same fields, `index` and a unique `requestKey`. Reuse the key and arguments on retries. No purchases, paid tiers, mixed listings or account sign-in. The engine caps downloads at 384 MiB. A successful result names the private source by digest.
+4. Use `fab.sources`, then `fab.contents` with that digest. For a model archive, repeat `fab.contents` with its exact `file` to inspect nodes, materials and clips. Select modules with `settings.nodes`. For glTF, `bounds` gives transformed accessor hints before fit and pivot corrections. `overlapWith` flags possible alternatives at a common origin. A thin decoration may intentionally overlap. The check is limited to 256 selected rigid nodes, with `overlapChecked` indicating whether comparisons ran.
+## Using a cached source
+
+A Psychoscript authoring program can elect to apply the change after checking a preview. Supply a digest, the name of the archive member, a node index and a fresh ID for the derived asset.
+
+```js
+const {id, digest, file, node, apply} = ctx.input
+const args = {
+  base: ctx.revision, id, digest, kind: "model",
+  settings: {file, nodes:[node], pivot:"floor", fitHeight:3, triangles:12000, coarseTriangles:1600}
+}
+const preview = await call("fab.import", {...args, dryRun:true, requestKey:ctx.task+"/preview"})
+if (!apply) return preview
+return await call("fab.import", {...args, requestKey:ctx.task+"/commit"})
+```
+
+Call the same operations with JSON from the CLI or through MCP `call`. Select `kind` explicitly. Use `model` for glTF, GLB and FBX with PBR textures, clips and skins. `surface` requires a slot and supports named channel maps. `sky` handles equirectangular skies. `audio` selects and prepares a sound. For UI, use `font` for TTF or OTF, or `image` for PNG or SVG. When there are multiple suitable members, specify `settings.file`.
+
+The font importer prepares coverage masks and layout metadata, discarding the supplied outline data. Choose `pixelsPerEm` in the range 32–192, default 96. The prepared face must fit in 8 MiB. A registered `fonts.system` in the UI configuration replaces the built-in face. Keep fallbacks for uncovered scripts. The game export contains an integrated UI package. Review the terms for the chosen asset before use.
+
+`library.add` stores an immutable variant, scoped to a project or actor. `library.use` attaches that variant to a new ID after eligibility checks. Set `includeSources:true` on add if you need `library.source` to stage an original for recooking. That step requires approval in the target project. No asset library is shipped with the player.
+
+## Audit
+
+Use `asset.list` for direct usage and `fab.credits` for adapted and inherited sources. A build includes an integrated credit file. For multiple project receipts run the following command.
+
+```sh
+python3 scripts/catalog.py --fab-only --out target/provenance target/first target/second
+```
+
+The output lists referenced IDs and checksums in JSON and credits in Markdown. It never includes source archives, signed links or session handles. See [surface response](materials.md) and [model preparation](models.md).
+
+### Strict source verification
+
+`--fab-only` uses the authoring receipt's revision and sealed manifest. It matches the active asset inventory to the exported world, then asks `asset.inspect` to verify the prepared bytes. For each model derivative it follows every `settings.inputs` pin, including inactive parents, and checks the digest, attribution and distribution grant against that revision. It compares the union of their sources with the derivative's inherited origins. The final listing, archive and cooked-asset links must exactly match `fab.credits`. The verifier reconstructs the complete attribution blocks in `credits.txt`, including which publisher and terms belong to each listing.
+
+Strict verification rejects mixed local inputs, inline geometry in a derived asset, missing or replaced parent pins, duplicated links, inconsistent grants and undeclared credits. Keep parent records in the revision when you need a fully verifiable derivation. A fitted collider can outlive its original rendered model. The verifier accepts its retained credit only when `geometry.inspect` provides the matching historical snapshot and distribution grant. Use ordinary catalog mode for a mixed-source project. Its count reports imported records with a Fab connection and makes no assertion about exclusive sourcing.
+
+The machine-readable report includes `sourceChains` per strict project. `active` counts the delivered asset records. `assetsVerified` also counts any inactive parents reached by the audit. `inputEdges` counts derivation pins, `creditEdges` counts source-to-output links and `retainedCollisions` counts historical snapshots. More than one archive can belong to a listing. A receipt ties the prepared inputs to their recorded source hashes without downloading or rereading marketplace archives.
+
+### Static export checks
+
+Run the synthetic regressions and the read-only export audit from the engine directory. The audit expects a game collection, its catalog JSON and matching prepared project directories under `--projects`.
+
+```sh
+python3 -B tests/catalog_chains.py
+python3 -B tests/export_assets.py --collection ../outputs/play193 \
+  --provenance ../outputs/fab-provenance193.json --projects examples
+```
+
+The [five-game result](evidence/export-assets193.json) records the static checks and a separate strict check of each original authoring receipt. It covers 128 active assets, 79 distinct listings and 80 source archives. Across six scenes, 420 startup and streamed material packets matched the prepared sources after accounting for slot assignment. Texture comparison follows content through cross-model deduplication. The audit also checks mesh and actor ranges, clip references, prepared font masks, sound payloads and the two unchanged source levels of filtered skies.
+
+Seven imported model pieces used source-authored scalar base colors without a named surface override. Another solid-color piece had a project surface on every instance. The audit records these separately. A valid scalar material requires no texture. The counts describe declared assets and in-level bindings. They do not measure what a particular camera sees, shader quality or the visual authenticity of generated geometry.

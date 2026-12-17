@@ -1,0 +1,63 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import vm from 'node:vm'
+
+// Exercise the worker's real queue in isolation without requiring a GPU.
+const runtime=readFileSync(new URL('../web/runtime.mjs',import.meta.url),'utf8')
+const start=runtime.indexOf('function queueMaterials(')
+const end=runtime.indexOf('async function start(',start)
+assert(start>=0&&end>start)
+function worker(materials,quality='standard'){
+  const demand=new Float32Array(128)
+  return vm.runInNewContext(runtime.slice(start,end)+`
+    ;({reset:queueMaterials,next:nextMaterial,get size(){return materialRequests.length},demand})
+  `,{materialRequests:[],quality,renderer:{materialDemand:()=>demand},scenery:{materials},demand})
+}
+test('dispatch follows camera changes and stays behind resident detail',()=>{
+  const layers=[{slot:17,flags:32},{slot:0,flags:0},{slot:8,flags:32,detailEdge:2048},
+                {slot:117,flags:32,detailEdge:1024},{slot:28,flags:32}]
+  const w=worker(layers)
+  w.reset()
+  w.demand[117]=.42
+  w.demand[8]=.33
+  w.demand[28]=.01
+  assert.equal(w.next().slot,117)
+  w.demand[17]=.83
+  assert.equal(w.next().slot,17)
+  assert.equal(w.next().slot,8)
+  assert.equal(w.next().slot,0)
+  assert.equal(w.next().slot,28)
+  assert.equal(w.next().edge,1024)
+  assert.equal(w.next().edge,2048)
+  assert.equal(w.size,0)
+  w.reset({0:512,8:512,17:512,28:512,117:1024})
+  assert.equal(w.size,1)
+  assert.equal(w.next().edge,2048)
+  w.reset({8:2048,117:1024})
+  assert.equal(w.size,3)
+})
+test('compact schedules 256px display layers once even on former hardcoded slots',()=>{
+  const layers=[{slot:14,flags:16},{slot:19,flags:3},{slot:20,flags:32,detailEdge:2048},
+                {slot:12,flags:0},{slot:18,flags:32}]
+  const w=worker(layers,'compact')
+  w.reset({18:512})
+  w.demand[20]=.2
+  const slots=[]
+  while(w.size){
+    const it=w.next()
+    assert.equal(it.edge,256)
+    assert.equal(it.extra,false)
+    slots.push(it.slot)
+  }
+  assert.deepEqual(slots,[20,14,19,12])
+})
+test('renumbering import slots preserves priority and stable ties',()=>{
+  for(const ids of [[12,14,15],[127,17,26]]){
+    const w=worker(ids.map(slot=>({slot,flags:32})))
+    w.reset()
+    for(const slot of ids)w.demand[slot]=.1
+    w.demand[ids[2]]=.3
+    assert.deepEqual([w.next().slot,w.next().slot,w.next().slot],[ids[2],ids[0],ids[1]])
+  }
+})

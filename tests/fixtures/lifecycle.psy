@@ -1,0 +1,130 @@
+// Run with script.run in an empty project. Each numbered parcel must reach
+// exactly the intended generation of the receiver on the following tick.
+const batch=!!ctx.input.batch
+const data=properties=>({type:"object",properties})
+const number={type:"integer",default:0}
+const sdk={
+  version:1,
+  components:{Parcel:data({sent:number,received:number})},
+  events:{ticket:number,wake:number},
+  behaviors:{
+    relay:{script:"relay",batch,spawn:["signal"],publish:["ticket"],subscribe:["wake"],
+      hooks:["onSpawn","onStart","onEnable","onDisable","onDestroy","onMessage","onTimer",batch?"onBatch":"onTick"]},
+    mailbox:{script:"mailbox",subscribe:["ticket"],read:["Parcel"],write:["Parcel"],
+      state:data({calls:number})}
+  }
+}
+
+const dispatch=`
+function post(c,n){
+  const row=Math.floor(n/10),col=n%10
+  const child=c.spawn("signal",{translation:[row-4,0.5+col*0.6,0]},{Parcel:{sent:n}})
+  // A handle passed through an object copy still names the same generation.
+  c.send({...child},"ticket",n,"receive")
+  return child
+}
+`
+const game=dispatch+`
+return {step(f){
+  const s=f.state
+  if(f.tick===1){
+    s.old=post(f,999)
+    f.destroy({...s.old})
+    if(f.input.duplicate)f.destroy(s.old)
+    f.destroy("first")
+    f.enable("last","unit",false)
+  }
+  if(f.tick===2){
+    s.fresh=post(f,20)
+    s.visibleDuringSpawn=f.valid(s.fresh)
+    f.destroy("last")
+    f.send("beta","wake",32,"unit")
+  }
+  if(f.tick===3){
+    s.oldIsStale=!f.valid(s.old)
+    s.newIsLive=f.valid(s.fresh)
+    f.enable("beta","unit",false)
+  }
+  if(f.tick===4)f.enable("beta","unit",true)
+  if(f.tick>=7&&f.pressed.collect&&!s.collected){
+    s.collected=f.ref("sig03")
+    f.destroy(s.collected)
+    f.schedule("refill",1)
+  }
+  if(s.refilled)s.reused=!f.valid(s.collected)&&f.valid(s.refilled)
+  return {ui:{generation:s.reused?s.refilled.generation:0,
+    message:s.reused?"Parcel delivered to generation 2":"Press R to recycle a parcel"}}
+},onTimer(f,t){
+  if(t.key==="refill")f.state.refilled=post(f,90)
+}}
+`
+const relay=dispatch+`
+function note(c,phase){c.event("phase",{id:c.id,phase})}
+function update(c){
+  if(c.id==="alpha"&&c.tick<=6)post(c,c.tick*10+1)
+  if(c.id==="alpha"&&c.input.foreign)c.destroy("beta")
+  if(c.id==="beta"&&c.tick===6)post(c,62)
+}
+return {
+  onSpawn(c){if(c.id==="beta")post(c,12)},
+  onStart(c){if(c.id==="beta"){post(c,13);c.schedule("next",1)}},
+  onTimer(c,t){if(t.key==="next")post(c,22)},
+  onMessage(c,m){if(m.name==="wake")post(c,m.data)},
+  onEnable(c){
+    note(c,"enabled")
+    if(c.id==="beta"&&c.tick===5)post(c,52)
+  },
+  onDisable(c){
+    note(c,"disabled")
+    if(c.id==="beta"&&c.tick===4)post(c,42)
+  },
+  onDestroy(c){note(c,"destroyed")},
+  onTick:update,
+  onBatch(f,rows){
+    if(f.tick===6&&rows.length!==2)throw new Error("tick-only owners were split")
+    for(const c of rows)update(c)
+  }
+}
+`
+const mailbox=`
+return {
+  onSpawn(c){c.event("appeared",c.me)},
+  onMessage(c,m){
+    const p=c.read(c.me,"Parcel")
+    if(++c.state.calls!==1||m.data!==p.sent)throw new Error("misdirected ticket")
+    c.write(c.me,"Parcel",{received:m.data})
+    if(m.data===13)c.schedule("late",8,null,8)
+    c.event("delivered",{id:c.id,generation:c.me.generation,value:m.data})
+  },
+  // A human may wait arbitrarily long before pressing R. The original
+  // mailbox may fire normally, but its successor must never inherit it.
+  onTimer(c,t){if(c.me.generation!==1)throw new Error("retired timer reached "+c.id)},
+  onDestroy(c){
+    if(c.read(c.me,"Parcel").received!==13)throw new Error("wrong retirement view")
+    c.event("retired",c.me)
+  }
+}
+`
+
+const ops=[
+  {op:"terrain.configure",value:{form:"void",water:"dry"}},
+  {op:"game.set",field:"play.sdk",value:sdk},
+  {op:"game.set",field:"play.controls",value:{move:false,actions:[{id:"collect",label:"Collect",key:"KeyR"}]}},
+  {op:"script.set",id:"game",source:game},
+  {op:"script.set",id:"relay",source:relay},
+  {op:"script.set",id:"mailbox",source:mailbox},
+  {op:"set",entity:"camera",component:"Transform",field:"translation",value:[0,3,10]},
+  {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,1,0]}
+]
+for(const id of ["alpha","beta","first","last"]){
+  ops.push({op:"create",id,components:{Driver:{bindings:{unit:{module:"relay"}}}}})
+}
+for(let i=0;i<14;i++){
+  const id="sig"+(i<10?"0":"")+i
+  ops.push({op:"create",id,components:{
+    Driver:{pool:"signal",components:{Parcel:{}},bindings:{receive:{module:"mailbox"}}},
+    Visual:{kind:"sphere",size:[0.48,0.48,0.48],emission:0.8,color:i%2?"#febb56":"#68bcd4"}
+  }})
+}
+const result=await call("scene.patch",{base:ctx.revision,ops,requestKey:ctx.task+"/install"})
+return {revision:result.revision,batch}

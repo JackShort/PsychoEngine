@@ -1,0 +1,30 @@
+// This only reads from an existing development game. Pass a read attachment.
+const {attachment,document,handle,parameters,requestedTick,capture}=ctx.input
+const src=[{id:"source",document}]
+// A rollback can put the active plan on a revision other than the project head.
+const revision=ctx.input.inputRevision??ctx.revision
+const docs=await call("plugin.documents",{id:"vfx",revision})
+const pin=docs.rows.find(row=>row.document===document)
+if(!pin?.active||!pin.compiled)throw Error("VFX document is not active at this revision")
+const cook=(method,args)=>call("plugin.cook",{id:"vfx",revision,method,
+    sha256:pin.release,args,files:src,requestKey:ctx.task+"/"+method})
+const plan=await cook("inspect",{handle,parameters,particles:2})
+const query={attachment,...plan.report.query}
+const observed=capture
+  ? await call("runtime.capture",{...query,requestKey:ctx.task+"/image"})
+  : await call("runtime.query",query)
+const active=observed.stamp.inputRevision??observed.revision
+if(active!==revision)throw Error("Capture belongs to another input revision. Retry with inputRevision "+active)
+const pkg=observed.renderer.extensions.packages.find(row=>row.id==="vfx")
+if(pkg?.inputDigest!==pin.compiled)throw Error("Observed VFX input differs from the bound document")
+const compact={
+    stamp:observed.stamp,build:observed.build,revision:observed.revision,instance:observed.instance,
+    renderer:{extensions:observed.renderer.extensions},
+    extensionQueries:observed.extensionQueries,gpuRanges:observed.gpuRanges
+}
+const report=await cook("explain",{observation:compact,requestedTick,expectedInputDigest:pin.compiled})
+return {document,source:report.report.digest,profile:report.report.diagnostics,
+        explanation:report.report.explanation,
+        frame:observed.stamp.frame,stamp:observed.stamp,presentation:observed.presentation,
+        artifact:observed.artifact?.id,camera:observed.camera,flow:observed.gameplay.state.flow,
+        handle:observed.gameplay.state.handle,invocation:report.invocation.id}

@@ -1,0 +1,393 @@
+use super::*;
+
+fn one() -> f32 {
+    1.
+}
+fn depth() -> usize {
+    4
+}
+fn enabled() -> bool {
+    true
+}
+fn mask() -> u32 {
+    u32::MAX
+}
+fn sun_distance() -> f32 {
+    256.
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Profile {
+    pub range: f32,
+    pub fov: f32,
+    pub eye: [f32; 3],
+    pub forward: [f32; 3],
+    pub min_exposure: f32,
+    pub proximity: f32,
+    pub hearing: f32,
+    pub threshold: f32,
+    pub obstruction: f32,
+    pub categories: Vec<String>,
+    pub occlusion: bool,
+    pub terrain: bool,
+    pub layer: u32,
+    pub mask: u32,
+    pub sense_every: u32,
+    pub decide_every: u32,
+    pub stagger: bool,
+    pub max_signals: usize,
+    pub targets: Vec<String>,
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            range: 20.,
+            fov: 120.,
+            eye: [0.; 3],
+            forward: [0., 0., -1.],
+            min_exposure: 0.,
+            proximity: 0.,
+            hearing: 20.,
+            threshold: 0.001,
+            obstruction: 0.35,
+            categories: vec![],
+            occlusion: true,
+            terrain: true,
+            layer: u32::MAX,
+            mask: u32::MAX,
+            sense_every: 1,
+            decide_every: 1,
+            stagger: false,
+            max_signals: 12,
+            targets: vec![],
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Agent {
+    pub profile: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub team: Option<String>,
+    #[serde(default)]
+    pub phase: Option<u32>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Target {
+    #[serde(default)]
+    pub offset: [f32; 3],
+    #[serde(default = "one")]
+    pub exposure: f32,
+}
+impl Default for Target {
+    fn default() -> Self {
+        Self {
+            offset: [0.; 3],
+            exposure: 1.,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Light {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub origin: Option<[f32; 3]>,
+    #[serde(default)]
+    pub offset: [f32; 3],
+    pub radius: f32,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default = "enabled")]
+    pub shadows: bool,
+    #[serde(default = "mask")]
+    pub mask: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Sun {
+    pub direction: [f32; 3],
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default = "sun_distance")]
+    pub distance: f32,
+    #[serde(default = "mask")]
+    pub mask: u32,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FactKind {
+    Number,
+    Integer,
+    Boolean,
+    String,
+    Position,
+    Entity,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Sharing {
+    #[default]
+    Private,
+    Team,
+    All,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FactSpec {
+    #[serde(rename = "type")]
+    pub kind: FactKind,
+    #[serde(default)]
+    pub ttl: Option<u32>,
+    #[serde(default)]
+    pub share: Sharing,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub profiles: Map<String, Profile>,
+    pub agents: Map<String, Agent>,
+    #[serde(default)]
+    pub targets: Map<String, Target>,
+    #[serde(default)]
+    pub facts: Map<String, FactSpec>,
+    #[serde(default = "one")]
+    pub ambient: f32,
+    #[serde(default)]
+    pub lights: Map<String, Light>,
+    #[serde(default)]
+    pub sun: Option<Sun>,
+    #[serde(default = "depth")]
+    pub trace_depth: usize,
+}
+
+fn valid_list(keys: &[String]) -> bool {
+    keys.len() <= MAX_AGENTS
+        && keys.iter().all(|k| name(k))
+        && keys.iter().collect::<Set<_>>().len() == keys.len()
+}
+fn offset(v: [f32; 3]) -> bool {
+    v.iter().all(|x| x.abs() <= 1000.)
+}
+fn unit(v: [f32; 3]) -> bool {
+    offset(v) && vector(v).length_squared() > 1e-12
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=64).contains(&self.profiles.len())
+            || self.agents.len() > MAX_AGENTS
+            || self.targets.len() > MAX_AGENTS
+            || self.facts.len() > 64
+            || self.lights.len() > 32
+            || self.trace_depth > 16
+            || !(0.0..=64.).contains(&self.ambient)
+        {
+            return Err("NPC capacity is 1–64 profiles, 512 agents, 512 targets, 64 fact keys, 32 lamps and 16 traces per actor. Ambient exposure must be 0–64".into());
+        }
+        if !self
+            .profiles
+            .keys()
+            .chain(self.agents.keys())
+            .chain(self.targets.keys())
+            .chain(self.facts.keys())
+            .chain(self.lights.keys())
+            .all(|k| name(k))
+        {
+            return Err("Invalid NPC identifier".into());
+        }
+        for (k, p) in &self.profiles {
+            if ![p.range, p.hearing, p.proximity]
+                .iter()
+                .all(|x| (0.0..=10_000.).contains(x))
+                || !(0.0..=360.).contains(&p.fov)
+                || !unit(p.forward)
+                || !offset(p.eye)
+                || !(0.0..=64.).contains(&p.min_exposure)
+                || !(0.0..=1.).contains(&p.obstruction)
+                || !(0.0..=1_000_000.).contains(&p.threshold)
+                || !(1..=MAX_TICKS).contains(&p.sense_every)
+                || !(1..=MAX_TICKS).contains(&p.decide_every)
+                || !(1..=MAX_SIGNALS).contains(&p.max_signals)
+                || !valid_list(&p.targets)
+                || !valid_list(&p.categories)
+                || p.categories.len() > 64
+            {
+                return Err(format!(
+                    "npc.profiles.{k}: check sense distances, directions, exposure, intervals and signal limits"
+                ));
+            }
+        }
+        let mut pairs = 0;
+        for (k, a) in &self.agents {
+            let p = self
+                .profiles
+                .get(&a.profile)
+                .ok_or_else(|| format!("npc.agents.{k}: unknown profile {}", a.profile))?;
+            if !valid_list(&a.targets)
+                || a.team.as_ref().is_some_and(|v| !name(v))
+                || a.phase.is_some_and(|v| v >= MAX_TICKS)
+            {
+                return Err(format!("npc.agents.{k}: invalid targets, team or phase"));
+            }
+            pairs += if !a.targets.is_empty() {
+                a.targets.len()
+            } else if !p.targets.is_empty() {
+                p.targets.len()
+            } else {
+                self.targets.len()
+            };
+        }
+        if pairs > 65_536 {
+            return Err("NPC plan exceeds 65,536 directed target pairs. Use shared profiles with explicit target lists".into());
+        }
+        for (k, t) in &self.targets {
+            if !offset(t.offset) || !(0.0..=64.).contains(&t.exposure) {
+                return Err(format!("npc.targets.{k}: invalid offset or exposure"));
+            }
+        }
+        for (k, l) in &self.lights {
+            if l.source.is_some() == l.origin.is_some()
+                || l.source.as_ref().is_some_and(|v| !name(v))
+                || l.origin.is_some_and(|v| !coordinate(v))
+                || !offset(l.offset)
+                || !(0.001..=10_000.).contains(&l.radius)
+                || !(0.0..=64.).contains(&l.intensity)
+            {
+                return Err(format!(
+                    "npc.lights.{k}: supply one source or origin, positive radius and intensity 0–64"
+                ));
+            }
+        }
+        if self.sun.as_ref().is_some_and(|l| {
+            !unit(l.direction)
+                || !(0.0..=64.).contains(&l.intensity)
+                || !(0.001..=10_000.).contains(&l.distance)
+        }) {
+            return Err("npc.sun: invalid light direction, intensity or distance".into());
+        }
+        for (k, f) in &self.facts {
+            if f.ttl.is_some_and(|v| !(1..=MAX_TICKS).contains(&v)) {
+                return Err(format!("npc.facts.{k}: ttl must be 1–{MAX_TICKS} ticks"));
+            }
+        }
+        Ok(())
+    }
+    fn actor_ids(&self) -> impl Iterator<Item = &String> {
+        self.agents
+            .keys()
+            .chain(self.targets.keys())
+            .chain(self.profiles.values().flat_map(|p| &p.targets))
+            .chain(self.agents.values().flat_map(|a| &a.targets))
+            .chain(self.lights.values().filter_map(|l| l.source.as_ref()))
+    }
+    pub fn validate_project(&self, p: &Project) -> Result<()> {
+        self.validate()?;
+        let actors = p
+            .scene
+            .entities
+            .iter()
+            .filter(|e| e.components.driver.is_some() || e.components.body.is_some())
+            .map(|e| e.id.as_str())
+            .collect::<Set<_>>();
+        for id in self.actor_ids() {
+            if !actors.contains(id.as_str()) {
+                return Err(format!(
+                    "npc: {id} needs a Driver or Body on the scene root"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Assignment {
+    pub id: String,
+    pub targets: Arc<[String]>,
+    pub phase: u32,
+}
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub(super) world: String,
+    pub(super) sight: Option<crate::climate::Atmosphere>,
+    pub(super) weather: crate::climate::Weather,
+    pub(super) config: Config,
+    pub(super) groups: Map<String, Vec<Assignment>>,
+}
+fn sorted(keys: &[String]) -> Arc<[String]> {
+    let mut list = keys.to_vec();
+    list.sort();
+    list.into()
+}
+impl Plan {
+    pub fn from_project(p: &Project) -> Option<Self> {
+        let config = p.game.play.as_ref()?.npc.as_ref()?;
+        let targets: Arc<[String]> = config.targets.keys().cloned().collect::<Vec<_>>().into();
+        let shared = config
+            .profiles
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    if v.targets.is_empty() {
+                        targets.clone()
+                    } else {
+                        sorted(&v.targets)
+                    },
+                )
+            })
+            .collect::<Map<_, _>>();
+        let mut groups = Map::<String, Vec<Assignment>>::new();
+        for (id, a) in &config.agents {
+            let Some(profile) = config.profiles.get(&a.profile) else {
+                continue;
+            };
+            let phase = a.phase.unwrap_or_else(|| {
+                if profile.stagger {
+                    let b = blake3::hash(id.as_bytes());
+                    u32::from_le_bytes(b.as_bytes()[..4].try_into().unwrap())
+                } else {
+                    0
+                }
+            });
+            let list = if a.targets.is_empty() {
+                shared[&a.profile].clone()
+            } else {
+                sorted(&a.targets)
+            };
+            groups
+                .entry(a.profile.clone())
+                .or_default()
+                .push(Assignment {
+                    id: id.clone(),
+                    targets: list,
+                    phase,
+                });
+        }
+        Some(Self {
+            world: p.game.id.clone(),
+            sight: p.game.environment.atmosphere.clone().filter(|a|a.sight),
+            weather: (&p.game.environment).into(),
+            config: config.clone(),
+            groups,
+        })
+    }
+    pub(super) fn check_actors(&self, game: &Arcade) -> Result<()> {
+        self.config.validate()?;
+        for id in self.config.actor_ids() {
+            // A level catalog validates all targets before partitioning.
+            // Scope::generation rejects unloaded actors during observation.
+            if game.level.is_none() && !game.poses.contains_key(id) {
+                return Err(format!("npc: {id} needs an actor with Driver or Body"));
+            }
+        }
+        Ok(())
+    }
+}

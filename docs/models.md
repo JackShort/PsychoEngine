@@ -1,0 +1,475 @@
+# Models, materials and animation
+
+Use `guide {"topic":"models"}` to find the authoring operations. The CLI takes a dotted name and a JSON object. The host binds the session for `call(name,args)` inside Psychoscript. On MCP use `engine mcp --tools models` and replace each dot with an underscore, for example `models_pose`. Include the session ID in CLI and MCP project operations. Discovery commands such as `guide` take no session.
+
+For immutable mesh access from an asset cooker, see [Cooked mesh and skin access](model-mesh.md). `models.mesh` pages both levels of geometry, joint maps, inverse bind transforms and morph deltas, with stable IDs for matching simulation poses to rendered vertices.
+
+For a replaceable face, fitted outfit, held prop, named action set or controller shape, see [Modular characters](characters.md). It covers `models.character`, `models.assemble` and `models.cast`, including expression layers and posed garment checks.
+
+## A working example
+
+In a blank project, submit this function body as `script.run` with a unique `requestKey`. It makes a skinned, curved marker entirely from local geometry. It inspects a pose before placing the model in the world. Change the sample credit and distribution fields for your own geometry.
+
+```js
+const stem = await call("models.prepare", {
+  base:ctx.revision, id:"marker", requestKey:"prepare-marker",
+  geometry:{
+    kind:"capsule", color:"#d45630", roughness:0.32, metallic:0.18,
+    size:[0.46,2,0.46], translation:[0,1,0], segments:32
+  },
+  author:"Example author", license:"Original example", distribute:true,
+  settings:{
+    rig:{type:"chain",axis:"Y",segments:5},
+    topology:"repair", uv:{mode:"atlas",padding:3,bake:true},
+    triangles:2200, coarseTriangles:180, threshold:84
+  }
+})
+const pose = await call("models.pose", {
+  revision:stem.revision, id:"marker", clip:"rig-check",
+  seconds:0.75, table:"bones"
+})
+const scene = await call("scene.patch", {
+  base:stem.revision, requestKey:"place-marker", ops:[
+    {op:"create",id:"sign",components:{
+      Transform:{translation:[0,0,0]},
+      Visual:{kind:"model",asset:"marker",clip:"rig-check"}
+    }}
+  ]
+})
+return {revision:scene.revision, joints:pose.rows,
+        variants:stem.details.report.preparation.variants}
+```
+
+Each edit returns a new `revision`. Supply this value as the next `base`. Preview an edit with `dryRun:true` before publishing. Give each distinct mutation its own stable request key. Use `scene.patch` to add a `Driver` or `Body` to a root when a game script or physics should move it. Static animated models use simulation time.
+
+## Visual components
+
+Coordinates are right-handed metres with Y up. Entity roots use terrain-relative placement. Child entity transforms are local to their parent. A Visual adds its own local transform after the entity transform. Quaternions are unit XYZW values. Positive dimensions and scales avoid ambiguous mirror transforms.
+
+```json
+{
+  "id":"beacon",
+  "components":{
+    "Driver":{},
+    "Visual":{
+      "parts":[
+        {"kind":"box","size":[1.4,0.18,1.4],"translation":[0,0.09,0],"bevel":0.04,"color":"#485060"},
+        {"kind":"cylinder","size":[0.27,2,0.27],"translation":[0,1.18,0],"metallic":0.65},
+        {"kind":"sphere","size":[0.52,0.52,0.52],"translation":[0,2.26,0],"color":"#ff7933","emission":4}
+      ]
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `group` by default. A group must contain `parts`. Other kinds may also have children. |
+| `translation`, `rotation`, `scale` | Local transform for the part and descendants. Scale defaults to [1,1,1]. |
+| `size` | Multiplier applied only to this geometry. A unit sphere has diameter one. Plane width and depth use X and Z. Mesh and imported model coordinates are multiplied directly. |
+| `box`, `plane`, `sphere`, `cylinder`, `cone`, `capsule`, `tube`, `torus` | Centred primitives. Lathed shapes revolve about Y. A plane lies in XZ with its normal up. `segments` accepts 3–128 and defaults to 24. `bevel` is a box corner radius before local scale. `tube` specifies wall thickness on a hollow cylinder or minor radius on a torus in unit mesh space. Default 0.12, minimum 0.001, below 0.5 on a tube and below 0.25 on a torus. |
+| `mesh` | `positions` in local space plus optional zero-based triangle `indices`. Without indices, use triplets of positions. Optional `normals` and `uv` have one entry per position. Omitted normals are area-weighted. Omitted UVs are zero. Split shared vertices for hard edges and seams. Up to 240,000 positions and 720,000 indices per part. |
+| `model` | `asset` references a model, GLB, glTF or static prototype ID. Optionally select `clip`, `speed` from −32 to 32 and `looping`, which defaults to true. Negative non-looping playback starts at the end. Use a model asset for skeletons, preparation and live replacement. |
+| `color` | `#RRGGBB`, default white. Also accepts `tint`. Multiplies imported base color and emission. Each part has its own color. |
+| `roughness`, `metallic` | Values from 0 to 1 for untextured primitives and meshes. Defaults are 0.55 and 0. Imported models use their material factors. |
+| `material`, `repeat` | An optional project surface replaces the base, normal, roughness and metal maps. Apply to individual geometry. `repeat` scales UVs between 0.001 and 1024. |
+| `emission`, `opacity` | Emission adds colored light from 0 to 128, subject to any imported emissive mask. Opacity multiplies down the hierarchy and defaults to 1. Transparent pieces draw back to front by piece centre. |
+| `visible`, `castsShadow`, `gi` | Default true. A disabled group blocks that feature for its descendants. GI uses proxy geometry. Shadows use the selected mesh level. |
+
+An entity can contain up to 2,048 Visual nodes and nest 16 levels. Repeated primitives or model IDs share vertex and index data. Keep a moving assembly under one driver or body. Static child entities follow the nearest driving ancestor through any intervening static transforms. A child can start its own clip using its authored Visual. For script control of clip clocks, markers or root motion, put the model directly on the driven entity as its top-level Visual.
+
+## Import local and licensed assets
+
+Place local sources under the project's `assets/` directory outside `assets/data/`. Supply a self-contained GLB, glTF with embedded resources, FBX or ZIP containing a model and its dependent files. Archive references resolve in memory. The importer does not fetch URLs or follow references to host files. Pin the local source with `digest` when available.
+
+```js
+const result = await call("asset.import", {
+  base:ctx.revision, id:"canopy", path:"assets/source/canopy.zip",
+  author:ctx.input.author, license:ctx.input.license,
+  distribute:ctx.input.distribute, requestKey:"canopy-source",
+  settings:{
+    visual:true, file:"scene/Canopy.fbx", pivot:"floor", fitHeight:4.2,
+    triangles:38000, coarseTriangles:2100, threshold:125,
+    materials:{"Roof":{"color":"maps/cloth.png","normal":"maps/cloth_n.png"}}
+  }
+})
+return result.details
+```
+
+FBX, ZIP, a request for preparation, and sources larger than 24 MiB select conversion automatically. Set `settings.visual:true` for predictable conversion of smaller GLB and glTF files. Small unconverted glTF assets can also serve older `Prop` references.
+
+For a named local PBR surface, call `asset.import` with the same author, license and distribution fields and `settings:{kind:"surface"}`. Supply one PNG, JPEG, TGA or WebP as the base color, or a ZIP with `settings.maps` such as `{color:"oak.png",normal:"oak_n.png",orm:"oak_orm.png"}`. ZIP map names follow the table below except for emission. The report lists the source dimensions, channels, assigned slot and mip levels. Use the asset ID as `Visual.material` or `models.prepare`'s `settings.surface`.
+
+An automatic slot is reserved for named Visual references. An explicit `settings.slot` from 0 through 127 can also bind the material to a global scene role. Include `visual:true` with the slot to keep it exclusive to Visuals. `flags` defaults to 1 for cutout alpha and 0 otherwise. Set it explicitly to disable or enable masking. Use `roughness`, `metallic`, `gain` or `flipGreen` to adjust the conversion.
+
+For Fab, use `fab.search`, `fab.inspect` and `fab.policy` first. Present the applicable terms and policy prompt to the user. Only after an affirmative response record acceptance using the local CLI and the matching terms. An acquisition-enabled session can list `fab.files` and acquire an eligible free source. Use `fab.contents` to identify files, nodes and clips. Import from the acquired digest in a separate edit.
+
+```js
+const input = {
+  base:ctx.revision, id:"canopy", kind:"model", digest:ctx.input.digest,
+  settings:{file:ctx.input.member, fitHeight:4.2, pivot:"floor"}
+}
+const preview = await call("fab.import",{...input,dryRun:true})
+return preview.details.report
+```
+
+Review `warnings` and counts. Submit `fab.import` with the same input, omit `dryRun` and include a fresh `requestKey` to stage the asset. Keep each source within its approved project and permitted use. `asset.inspect` exposes the author, grant, settings, source metadata and users. `fab.credits` groups active Fab references by listing. The exported credit text includes local authors and derived inputs. Source archives and acquisition credentials stay out of the web player.
+
+### Import settings
+
+| Setting | Operation |
+|---|---|
+| `file`, `scene` | Exact ZIP member path if multiple models are present. `scene` is the zero-based glTF scene. The default scene or first scene is used otherwise. |
+| `nodes`, `excludeNodes`, `allNodes` | Include or exclude mesh nodes by exact source name or index, singly or in arrays. Without a selection, common collision prefixes and baked LOD1–9 meshes are skipped. `allNodes:true` includes them. A node selection acts on individual geometry nodes. |
+| `metresPerUnit`, `up`, `rotation` | Uniform scale and source up axis `X`, `Y` or `Z`. FBX import first converts file units and axes to metres and Y up. Optional Euler angles [x,y,z] are in radians and composed in YXZ order. |
+| `fitWidth`, `fitHeight`, `fitDepth` | Choose one non-flat dimension. Uniformly resize fitted bind bounds to the given metres. |
+| `pivot`, `offset` | Keep `source` origin, choose `center` or centre XZ at `floor`. Then add [x,y,z] in metres. |
+| `clips`, `fps` | Select clips by name or zero-based index. An empty array omits all. FBX samples animation stacks at 30 Hz by default, clamped to 1–120 Hz. glTF retains step, linear or cubic keyframes. |
+| `morphs` | Defaults to true. Import blend shapes, rest weights and weight animation. Set false to use the original base vertices and remove the associated channels. Also available on `models.prepare`. |
+| `triangles`, `coarseTriangles` | Targets per model between 1 and 500,000. Fine defaults to 32,000. Coarse defaults to one twelfth clamped to 64–2,400. The simplifier considers normals, UVs, common skin influences and each vertex’s largest positional morph. Small islands can raise delivered counts. Inspect both counts. |
+| `clustered` | Automatic for eligible rigid, opaque placements. Set `false` for conventional levels or specify `{leafTriangles:192,pixelError:1.25,pageKiB:144}`. [Clustered static geometry](clustered-geometry.md) explains the per-region error target, residency, parent substitution, budgets and inspection. |
+| `threshold`, `mergeStatic` | Fine geometry activates at a projected diameter of 112 pixels by default, within 1–8,192. Compact mode increases the threshold. Hysteresis reduces popping. Rigid models without skins, morphs or clips bake node transforms and batch compatible opaque materials unless `mergeStatic:false`. Disable merging to retain static hierarchy for later clip authoring. |
+| `maps` | Override files by channel using `color`, `normal`, `orm`, `occlusion`, `metallic`, `roughness`, `alpha` and `emissive`. Set a channel to `null` to remove a link. ORM packs occlusion, roughness and metallic in RGB. Separate scalar maps use red and override the corresponding packed channel. |
+| `materials` | Map exact source material names to channel overrides. Named overrides take precedence over global `maps`. FBX resolves embedded or linked maps, then searches unambiguous archive names. |
+| `vertexColors` | FBX color policy. Use `auto` (default), `rgb`, `rgba` or `ignore`. |
+| `textureEdge` | Choose 512 (default), 1024 or 2048 as the upper resolution for a stored texture pair. Per-material settings can override it. |
+| `flipGreen`, `gain`, `roughness`, `metallic`, `emission`, `cutoff` | Flip normal Y, adjust albedo gain from 0.05 to 4, override material factors and glow, or set an alpha mask threshold. |
+
+The renderer handles textured metallic and roughness response, tangent-space normals, coverage masks, alpha blending, vertex colors, shadow maps, environment light, view-dependent reflections and DDGI. Occlusion is baked into albedo. Imported alpha and metal values are losslessly compressed after resampling. Color, tangent XY and roughness use JPEG compression. Levels are 64, 256 and 512 pixels square by default. For closeups, [stream 1K or 2K material pairs](material-detail.md) with `settings.textureEdge` globally or by named material. A mapped emissive channel consumes a separate layer. All channels share one repeating UV pair per vertex, including the base-color transform from glTF. Independent map UV sets, point clouds, lines and material graphs are outside this pipeline. FBX reads the first skin deformer on each mesh. Use ordinary triangle geometry and PNG, JPEG, TGA or WebP maps. Review the import warnings for missing texture links and skipped geometry.
+
+### Opaque FBX vertex colors
+
+Some FBX exporters leave unused parts of a vertex color set at zero RGBA. On a textured opaque material, `auto` treats an all-zero sample as neutral white, retains painted RGB at every other sample and sets vertex alpha to one. An opaque black sample remains black. The automatic rule preserves all channels for cutouts, blended or partly transparent materials and untextured pieces. Set `vertexColors:"rgb"` to retain every RGB value and discard vertex opacity, `"rgba"` for literal multiplication by all four channels or `"ignore"` to force white. This policy is specific to FBX. Texture alpha and explicit material opacity are independent.
+
+Read `report.vertexColors` after import or `summary.vertexColors` on `models.inspect`. A fresh import counts input vertices before simplification. Existing FBX packages with the original file recorded in their import report get the automatic rule during inspection and baking. Their report marks `legacy:true` and counts corrected records across both packed streams. The stored artifact and an already exported application remain unchanged. The updated stream receives a new mesh ID, so refresh any bindings pinned to the former mesh.
+
+[The ID comparison](evidence/g10-opaque-fbx.json) uses a licensed statue in an isolated Witchlight summit scene with the gameplay camera and a close view. Held and fully resident geometry each showed gaps of 71 to 241 rows before the repair. Neither profile had an empty row through the repaired silhouette. The fresh source import and the repaired legacy package matched vertex, index and texture streams. The current importer separately recomputes mean material albedo for indirect lighting.
+
+### Blend shapes and morph animation
+
+Import with `asset.import` and `settings.visual:true` or `fab.import` with `kind:"model"` on an acquired source. GLB and glTF support dense and sparse position and normal deltas, node weights overriding mesh defaults, `extras.targetNames` and step, linear or cubic weight tracks. Generated normals follow deformed triangles when the source lacks base and target normals. Texture tangents come from the current surface and UVs. Explicit tangent offsets have no separate runtime stream.
+
+FBX channels use normalized weights. A source value of 100 percent gives a weight of 1 on an ordinary shape. The importer samples animated channels at `fps`, includes key times and resolves progressive in-between shapes into individual target weights. Use `models.inspect` with `table:"morphs"` to identify the exact runtime names and order. Missing or duplicated names receive a generated label. Both the node and its target accept `#` followed by a zero-based index.
+
+```js
+const pose = await call("models.pose", {
+  id:"guide", table:"morphs", clip:"greet", seconds:0.35,
+  animation:{morphs:[
+    {node:"Face", target:"Smile", weight:0.8},
+    {node:"Face", target:"#2", weight:0, mix:0.5}
+  ]}
+})
+return {weights:pose.rows, bounds:pose.summary}
+```
+
+An animation can override up to 128 distinct node and target pairs. The sampler evaluates the base clip, crossfade and masked layers first. Each override interpolates toward `weight` using `mix` from 0 to 1, default 1. Signed weights from −32 to 32 permit corrective shapes and exaggeration. The same object works on an actor’s `animation.morphs` in a game script. Omit the field to retain the current controls. Send `morphs:[]` to clear them.
+
+For a mesh with two targets, this `models.prepare` setting authors a weight clip. Each key has one scalar per target in node order. Cubic keys use three rows per time, in the same order as transform tracks.
+
+```json
+{"animations":[{"name":"blink","channels":[
+  {"node":"Face","path":"weights","times":[0,0.09,0.21],"values":[[0,0],[1,1],[0,0]]}
+]}]}
+```
+
+The cooker preserves vertex identity through simplification, UV seams, subdivision and re-rigging. Retargeting copies weights by matching target names on explicitly mapped or uniquely named mesh nodes. Unmatched destination shapes keep their rest weights. Review `retarget.unmatchedMorphs` or use `strict:true`. Compatible live swaps preserve each node’s target order, names and rest weights.
+
+The player applies position and normal offsets in bind space before skinning, including in shadow and visibility passes. It retains previous weights for motion vectors. Signed displacement ranges expand culling and indirect-light proxy boxes. Collision fitting samples the rest weights. Animated morphs leave runtime colliders unchanged.
+
+## Keep source credits through a custom cooker
+
+When a cooker reconstructs geometry using [immutable mesh pages](model-mesh.md) or other asset data, include the original project inputs in `derivedFrom`. The field accepts 1–64 distinct asset IDs with their exact content digests. Use the asset's `digest` for each pin. The mesh pagination pin and SHA-256 verification field identify different things.
+
+```js
+const rev = ctx.revision
+const source = await call("asset.inspect", {revision:rev, id:ctx.input.asset, verify:true})
+return await call("models.prepare", {
+  base:rev, id:ctx.input.resultId, geometry:ctx.input.geometry,
+  author:ctx.input.author, license:ctx.input.license, distribute:ctx.input.distribute,
+  derivedFrom:[{id:source.id, digest:source.asset.digest}],
+  requestKey:ctx.task+"/derived"
+})
+```
+
+The engine reads and verifies the immutable source bytes before baking. A missing asset, stale digest, duplicate ID or extra field in a pin rejects the request. The new model records the contributions in `details.inputs` alongside any inline geometry, source, retargeting inputs and surface. All contributors must permit distribution for the output to be distributable. The author and license on the new geometry describe the cooker's contribution. A pinned source contributes its own license and cannot be given a more permissive grant by the caller.
+
+The dependency graph follows each recorded input while its ID and digest match, and retains the archived digest after removal or replacement. Fab and local credits survive further model derivation and source removal. The caller must declare every source used outside the engine. The pin proves which bytes were referenced and cannot prove how a custom program used them.
+
+## Prepare a reusable variant
+
+`geometry.kind:"drape"` creates a [fitted textile panel](cloth.md) with optional simulated motion. It can play as a model or follow a socket on a [modular character](characters.md).
+
+`models.prepare` creates a new ID from an existing `source` asset or an inline `geometry` Visual. It leaves the input intact. Inline geometry accepts primitives, triangle meshes and nested parts. Supply `author` and `license`. Inline `distribute` defaults to false. To apply an existing surface, pass `settings.surface` with its project asset ID. A derived model retains its input digests, authors, licenses and Fab origins. It is distributable only if every input permits distribution.
+
+```js
+const derived = await call("models.prepare", {
+  base:ctx.revision, source:"statue", id:"walking-statue",
+  requestKey:"fit-statue", settings:{
+    fitHeight:1.85, pivot:"floor",
+    rig:{type:"humanoid",forward:"-Z",testPose:true},
+    topology:{mode:"rebuild",passes:1,maxEdge:0.08,relax:0.04},
+    triangles:26000, coarseTriangles:1800,
+    uv:{mode:"atlas",padding:3,maxAngle:66,bake:true}
+  }
+})
+return derived.details.report.preparation
+```
+
+The model importer also accepts `rig`, `animations`, `topology`, `uv` and `measure:true` directly. Use `models.prepare` for operations involving another project asset, such as `surface` or `retarget`. The input to a derived operation is the highest available cooked level, so retain high-detail originals when making independent variants. Select existing clips with `settings.clips` on the derivative to remove unused keyframes before adding new clips.
+
+### Rigging and skin weights
+
+`rig:"auto"` tries an upright humanoid, then a quadruped, using mesh cross sections in the fitted rest pose. Humanoids need separated legs with outstretched or angled arms. Quadrupeds need four distinct lower limbs. `forward` defaults to `+Z` and accepts `-Z`. Poor orientation, fused limbs, an unusual pose or a different anatomy can produce `unsupported_anatomy` with diagnostic measurements. Inspect auto-fits visually. An accepted fit indicates the geometric tests passed.
+
+A chain follows its chosen axis with 2–64 segments. Use `rig:{type:"chain",axis:"-X",segments:8}` for a flexible strip. For supervised placement, specify 1–256 unique joints in parent-first order. Coordinates and radii are in fitted model metres.
+
+```json
+{
+  "type":"custom",
+  "joints":[
+    {"name":"base","position":[0,0,0]},
+    {"name":"middle","parent":"base","position":[0,1,0],"radius":0.25},
+    {"name":"tip","parent":"middle","position":[0,1.8,0],"tip":[0,2,0]}
+  ]
+}
+```
+
+Weights depend on distance to bone segments. Coincident seam positions share weights. `smooth` controls 0–8 neighbour passes and defaults to 3. `softness` controls falloff from 0.05 to 4 and defaults to 0.8. The four strongest influences are normalized to an exact byte sum of 255. Inspect `rigging.bones` and `rigging.weights`, including `unusedJoints` and `byInfluenceCount`. The optional `rig-check` clip bends the rig at 0.75 s and returns to rest at 1.5 s. Set `testPose:false` to omit it. Existing skins or clips require `rig.replace:true` to freeze bind geometry and build a fresh rig on the derivative.
+
+Use `rig.zones` when closely spaced parts should follow different joints. Each zone lists the zero-based source pieces and joint names or `#index` keys permitted to influence them. A single joint rigidly pins those pieces. Multiple joints restrict automatic weighting and smoothing to that set. Coincident positions weld only within their own zone. Unlisted pieces use the full template. At most 256 zones are allowed and each piece can belong to one zone. The preparation report includes `rigging.weights.zones` for review.
+
+```js
+const rig = {type:"humanoid",zones:[
+  {pieces:[0,1],joints:["pelvis","spine","chest"]},
+  {pieces:[2],joints:["head"]}
+]}
+```
+
+Use the joint names returned for the selected template. The [character example](characters.md) uses these restrictions to keep a moving arm from distorting the torso of a fitted costume.
+
+### Author and retarget clips
+
+`settings.animations` takes an array of clips. Each channel targets a unique node name or `#` followed by the runtime node index. Translation and scale use triples. Rotation uses XYZW. Times are increasing local seconds. Omit `seconds` to use the last key. `curve` accepts `linear`, `step` and `cubic`. Supply [incoming tangent, value, outgoing tangent] as three consecutive rows per cubic key.
+
+```json
+{
+  "animations":[{
+    "name":"lean",
+    "channels":[{
+      "node":"middle","path":"rotation","curve":"linear",
+      "times":[0,0.65,1.3],
+      "values":[[0,0,0,1],[0,0,0.2,0.979796],[0,0,0,1]]
+    }]
+  }],
+  "markers":{"lean":[{"time":0.65,"name":"apex"}]}
+}
+```
+
+Use `settings.retarget` to bring clips from a second imported model to the current target skeleton.
+
+```json
+{
+  "retarget":{
+    "source":"motion-source","clips":["walk"],"prefix":"transfer-",
+    "fps":30,"root":"Hips","translation":true,
+    "map":{"Hips":"pelvis","LeftArm":"upperArm.L","Hair":null}
+  }
+}
+```
+
+Explicit mappings run from source to target. A null destination skips that source joint. Matched names, common side labels and aliases supply additional pairs where unambiguous. `strict:true` rejects unmatched source joints. Rotation deltas are measured in model space and applied to target rest transforms. Root translation defaults to the mapped pelvis or first mapped target and scales with the ratio of the longest bind dimensions. Override `scale` or disable `translation`. The transfer bakes linear keys at 1–120 Hz and retains marker names and scaled root samples. Inspect `retarget.mapping`, `unmatched` and the resulting clip names. Check contacts and limb lengths with `models.pose` on both skeletons.
+
+### Topology, UVs and fidelity
+
+`topology:"repair"` welds matching vertices while protecting material boundaries, UV seams, normals and influences. It removes duplicate and degenerate triangles. `weld` selects a positional tolerance of 0–0.25 m. `mode:"rebuild"` adds conforming triangular subdivision, edge flips and optional tangential relaxation. Set `maxEdge` in metres to split long edges, or omit it to subdivide all eligible faces. Choose 1–3 `passes`, `relax` from 0 to 0.45, `flips` and `normals`. With `normals:true` the cooker recalculates vertex normals. This is triangular remeshing. It does not infer semantic loops or artist-directed quad topology.
+
+Omit `uv` to keep authored UVs. `uv:"atlas"` unwraps connected, similarly oriented surfaces. `uv:"box"` uses principal-axis projections. Both pack padded chart rectangles on one 512×512 atlas. `padding` defaults to 2 and accepts 0–16 pixels. `maxAngle` is 1–85 degrees with a default of 66. `texelsPerMetre` caps the requested density. A dense or fragmented mesh may reach `atlas_full`. Reduce the number of islands, triangle targets or padding and inspect the result.
+
+Unwrapping occurs after both levels are simplified. Changed coarse pieces occupy separate lower-density regions to avoid interpolation across unrelated seams. `bake` defaults to true when source textures exist. It resamples the original material with four coverage samples per texel, rotates tangent-space detail into the new UV frame and dilates chart borders. `bake:false` retains the old maps against the new coordinates and can visibly change their alignment. On very detailed assets prefer original UVs when they already fit the material.
+
+`report.preparation.variants` contains fine and coarse triangle counts, bytes and comparisons to the input. Four 96×96 orthographic CPU views use 256-pixel material levels. `bind` tests the fitted bind pose. `deformation` uses the midpoint of the first nonzero-duration clip and records the sampled name and time. If there is no such clip, it reports `available:false`. `silhouetteError` is one minus intersection over union. `depthRmsMetres` and `materialContinuity` use pixels covered in both frames. Continuity is one minus mean absolute linear RGB albedo error. These estimates do not measure every pose, lighting effect or camera angle. Use WebGPU captures to judge the final appearance.
+
+### Recover a distorted startup mesh
+
+For a rigid source, start with [measured LOD advice](model-lod-advice.md). A dry run compares area and face allocations against your quality and startup limits. It returns settings and a checked digest for a separate derivative, or explains why the original stays in place.
+
+When a textured model changes shape or smears as detail arrives, first check which geometry is drawn. [Clustered geometry](clustered-geometry.md) can use different startup triangles from the conventional coarse stream. For conventional models compare `models.inspect` with `table:"uv"`, `"charts"` and `"triangles"` at both levels. Check for newly collapsed or elongated UV faces. Repeating charts and intentional seams can already exist in the fine source. `threshold` changes when resident detail appears. `coarseTriangles` changes the startup mesh.
+
+For a rigid model with split faces, preview a repair from its best cooked level. Supply the pinned `base`, `source` ID, an unused `candidate` ID and the original triangle budgets in `ctx.input`. Keep any existing `mergeStatic` and `threshold` settings in `budgets`. Omit transforms already baked into the model.
+
+```js
+const {base,source,candidate,budgets} = ctx.input
+const preview = await call("models.prepare", {
+  base, source, id:candidate, dryRun:true,
+  settings:{...budgets, measure:true, topology:{mode:"repair",weld:0}}
+})
+return preview.details.report.preparation.variants
+```
+
+Zero-tolerance welding reconnects matching vertices while keeping incompatible UV charts separate. Leave `uv` unset to preserve authored maps. Compare with a preview that omits `topology`. When both lose detail, test a higher coarse budget against startup bytes and visible instance counts. Check fine triangles, materials, deformation and collision compatibility before [replacing the model](#replace-content-without-losing-the-run). Keep the source pins, original grants and required archived inputs. Verify active credits and inspect matched WebGPU frames with and without the detail pages.
+
+In [the measured cases](evidence/model-uv.json), the Low Signal shelf kept its original 1,080-face target. Its WebGPU corridor mask mismatch against resident geometry fell from 24.78% to 3.99%. The After Hours windows needed a larger budget for similar silhouettes in CPU projections. Their 3,050-face candidate added 69,168 raw startup bytes and 2,034 triangles per coarse instance.
+
+## Inspect the result
+
+`models.inspect` samples the bind pose. `models.pose` optionally accepts `clip`, `seconds`, `looping` and an `animation` object with layer, look or IK controls. With the model at the origin those target points are in fitted model coordinates. `looping` defaults to false in a pose query. Use `lod:"fine"` or `"coarse"`, `piece` index, a `limit` up to 250 and the returned `cursor`. A cursor expires when the revision or pose changes. Each response includes a digest, sampled bounds and counts.
+
+```sh
+engine models.inspect '{"session":"SESSION","id":"marker","table":"charts","lod":"coarse"}'
+engine models.pose '{"session":"SESSION","id":"marker","clip":"rig-check","seconds":0.75,"table":"vertices","piece":0,"limit":8}'
+```
+
+| Table | Data |
+|---|---|
+| `pieces` | Node, skin, local bounds, material factors and both triangle counts. |
+| `nodes`, `bones` | Node index, parent, position and column-major matrices. Bones also report inverse binds, influence counts and weight sums. |
+| `weights`, `vertices` | Indexed bind position, local normal, UV, sampled position and named joint weights for a piece. |
+| `morphs` | Mesh node and name, target label and index, rest weight and sampled weight. The sampled vertices and bounds use this pose. |
+| `triangles` | Piece-local face index, vertex IDs, UVs, sampled vertex positions, face normal and area in square metres. |
+| `clips`, `materials` | Clip durations, marker times and root sample counts, or texture digests and per-level sizes. |
+| `motion` | Indexed animation phases, predicted path points, fitted landmarks and active ankle contacts. See [Locomotion](locomotion.md). |
+| `uv`, `charts`, `seams`, `overlaps` | Independent bind-pose checks for the actual selected stream, including chart areas, split edges, boundaries, positive-area overlaps and projected density. |
+
+Check `overlapComplete` before relying on `overlapPairs`. Coverage is reported for complete in-bounds layouts without overlaps. Repeating or stacked author UVs can intentionally overlap. `safePaddingPixels` is a conservative lower bound from reconstructed UV island rectangles and the atlas border. A zero can indicate intersecting rectangles even when the chart triangles do not overlap. The requested packing margin and the measured values are separate fields.
+
+### Locate a failing part
+
+`asset.import` verifies the source mesh, rig, materials and LOD ranges. When the project is built, `web.export` also assigns shared texture slots and generates local proxy boxes for indirect light. This later step can uncover a cook error even when `models.inspect` returned a valid source mesh.
+
+For a part validation error, read the asset ID and zero-based part number in the job message. Open `models.inspect` with the asset `id` and `table:"pieces"`. If present, the error also carries the rig node index and name. For a static merged part the node is unbound. A path like `material.color[3]` identifies the alpha channel. `boxes[2].y` means the third generated box has an invalid Y interval. Equal endpoints are legal for a plane. Report a generated-box error with the model digest, settings and engine pin. A geometry rebuild should preserve the original endpoints.
+
+[The regression](../tests/mesh_proxy.py) imports six opposing flat triangles via public APIs and checks every proxy against its model bounds after a complete Web export.
+
+## Drive animation at runtime
+
+For automatic phase selection, stride matching and support-relative foot placement, prepare a model with `settings.locomotion:true`. Inspect the graph and sampled search with `models.match`. The [locomotion guide](locomotion.md) covers explicit clips, trajectories, contact intervals, moving platforms, retargeting and replay tests.
+
+In a game module installed via `script.set`, return actor changes by entity ID. Unspecified actor fields keep their existing values. This example assumes a driven entity `guide` with the named clips and a direct upper arm, forearm and hand hierarchy. The positions are world targets.
+
+```js
+function step(f) {
+  const pose = f.actors.guide
+  const walking = !!f.input.move
+  const animation = {
+    fade:0.2, rate:1,
+    layers:[{clip:"breathe",mask:"spine",weight:0.35,additive:true}],
+    look:[{node:"head",axis:[0,0,-1],target:[1,1.65,-2],limit:0.8}],
+    ik:[{root:"upperArm.L",joint:"forearm.L",end:"hand.L",
+         target:[0.42,1.15,-0.35],pole:[1,0.6,0.4],weight:0.6}]
+  }
+  const guide = {clip:walking ? "walk" : "idle",animation}
+  const steps = (f.state.steps || 0) + (pose.markers || []).length
+  return {actors:{guide},state:{steps}}
+}
+return {step}
+```
+
+A clip change resets the base clock. Sending the same name again preserves the clock. Send `seconds` for an explicit seek and `clip:""` to return the top-level model to its rest pose. Actor `rate` lives inside `animation` and ranges from 0 to 32. It scales the base clock. Visual `speed` controls signed sampling. `fade` blends the previous and current pose over 0–60 seconds.
+
+After the base crossfade the sampler applies `layers` in order. Each accepts `clip`, `seconds`, `speed`, `looping`, `weight`, `mask` and `additive`. Omit `seconds` to continue the same layer at the same index. The mask includes the named node and its descendants. Additive layers apply deltas relative to local rest transforms. A layer has its own clock, independent of base rate.
+
+The sampler then solves `look` and `ik`. Each look target swings a nonzero local `axis`, default +Z, toward a point. `limit` is in radians up to π. Each two-bone IK chain uses a direct parent, child and grandchild with nonzero segment lengths. `pole` steers the bend. Reach clamps to the segment lengths. Weights range from 0 to 1. Provide up to eight entries per array. Pass an empty array to clear that group. Inspect `missingClips` and `unresolvedTargets` for unmatched names or degenerate chains.
+
+Driver fields `visible`, `tint` as linear RGB, `opacity` and `emission` multiply or gate the rendered hierarchy. Use `translation`, `rotation` and `scale` for a driven root, or change a dynamic body's forces and velocities through the [physics tools](physics.md).
+
+### Interrupting a crossfade
+
+A character can start running while its idle-to-walk transition is still in progress. With a positive `fade`, the next transition starts from the full moving pose. Each previous clip continues at its own rate and the earlier fade finishes on its original schedule. The runtime blends local translations, scales, rotations and morph weights in time order. It applies overlays, look targets and IK once after that blend. A zero-duration change discards the previous clips immediately.
+
+`animation.history` is read-only. It appears in actor inspection while older transitions still contribute. Send only the desired `clip` and authoring controls in a script command. Each source stores a clock and a mix, so seeking or restoring a recording does not require a saved render frame. The animation solver uses two reusable pose buffers. Motion matching, predicted sole positions and root displacement use the same carryover. Only the active destination publishes markers.
+
+Up to six interrupted sources can contribute alongside the ordinary source and destination. An actor can therefore sample up to eight base clips, plus any authored layers. Further interruptions fold the least influential older source into the next one. This preserves the remaining scalar weights and bounds work. Rapid changes beyond that limit can introduce a small approximation, especially in rotations. The simulation charges each retained source when a plugin requests the evaluated skeleton.
+
+The [Witchlight measurements](evidence/interrupted-motion.json) compare the same sealed export on SDK 209 and development player 211a. During a fast Shift toggle, the larger wrist displacement fell from 37.0 to 3.2 cm in one tick. The larger ankle displacement fell from 54.3 to 5.3 cm. Across 325 simulation ticks, both clients preserved root transforms, camera, primary clocks, and final state digests. The interrupted runs changed individual state digests while the extra history was present. Keep the original player for archived recordings ending in those intervals.
+
+The Standard and Compact WebGPU checks used the game camera at 640 × 400. The largest joint movement on screen fell from 55.1 to 12.5 px. On both profiles the actor's visible mask changed at 20,696 pixels over seven adjacent tick pairs before the fix and 8,314 after. Some subsequent ticks moved farther as the motion spread over time. The three zero-time frame boundaries had 17,258 changed pixels before and zero after. The test also restored tick 21 and checked the submitted joint rows and visible pixel count again.
+
+This is a continuity fix. A clip crossfade alone cannot plant a foot. On the scripted test actor, the real shoe surface still reached 7.8 cm below the terrain during a direct start. During the rapid toggle the peak improved from 6.6 to 6.1 cm, but the number of frames deeper than 2 cm rose from three to seven. Use [locomotion contacts](locomotion.md) for physical supports. The staff is scaled down in these clips, so the check measures the wrist socket offset. Separate IK tests hold both a hand and a foot within 0.025 mm of their targets over 512 consecutive clip changes and a restored checkpoint.
+
+To repeat the browser comparison, set `app` to the sealed Witchlight app directory and `client` to a second player directory under `target`. Use fresh output directories. Pick `compact` in both invocations for a second profile.
+
+```sh
+node tests/interrupted-motion.mjs "$app" "$app" target/before-motion - standard
+node tests/interrupted-motion.mjs "$app" "$client" target/after-motion target/before-motion standard
+cargo test -j1 -p world --lib visual::animation::fades
+```
+
+### Cues and displacement
+
+Set `markers` and `rootMotion` at import or preparation. For example, use the following settings with a clip that lasts at least 0.72 seconds.
+
+```json
+{
+  "markers":{"walk":[{"time":0.21,"name":"left"},{"time":0.72,"name":"right"}]},
+  "rootMotion":{"node":"pelvis","axes":[true,false,true],"fps":60,"strip":true,"clips":["walk"]}
+}
+```
+
+The 60 Hz simulation reports `clipTime`, `clipDuration`, `clipEnded`, `markers` and `rootDelta` to the next game step. Markers are names crossed in playback order on the base clip, including reverse and loop boundaries. Up to 64 are returned per interval. Root motion samples the selected translation axes in corrected model space. `strip:true` converts the visual clip to in-place motion on those axes. The game receives world-space displacement in metres, including model and actor transforms. The script decides how to apply it. Fade transitions blend outgoing and incoming displacement. A string `rootMotion:"pelvis"` uses XZ, 60 Hz and stripping. Sampling is limited to 4,096 intervals per clip and 65,536 total samples.
+
+## Replace content without losing the run
+
+Keep assets and entity IDs stable. A donor asset must already exist in the project. `models.compatibility` reports affected references, geometry bounds, issues and warnings. `models.replace` runs the same checks and stages the selected content under the original ID. It leaves the donor unchanged.
+
+| Mode | Content |
+|---|---|
+| `all` | Complete donor model, or a surface in the original texture slot. |
+| `mesh` | Donor geometry and its levels, keeping the target's clip keys and per-piece material bindings. |
+| `materials` | Donor material factors and textures by piece index, or one donor surface across the model. |
+| `textures` | Replace texture layers and retain target factors. |
+| `animations` | Donor clips and keyframes against the same rest skeleton. |
+
+Subset mesh and material operations between models require matching piece counts. Review UVs and piece order before publishing. Live replacement requires compatible node names, indices, parents, bind transforms, skin palettes, inverse binds, clip names and durations. Changes to simulation clocks, cues, scripts, scene references or actual collider geometry require a new run. A bind-bound change above 2% of an original axis extent, with a 1 mm minimum tolerance, asks for collision review when a body or collider is attached to the hierarchy. A stale generated fit also triggers review. Use `keepCollider:true` only after reviewing the warning. It retains existing physical shapes and their source credits. [Regenerate a fit](geometry.md) separately with `geometry.fit`.
+
+```js
+const change = {id:"marker",replacement:"marker-blue",mode:"all"}
+const check = await call("models.compatibility",{...change,revision:ctx.revision})
+if (!check.compatible) return check
+const edit = await call("models.replace",{
+  ...change,base:ctx.revision,requestKey:"switch-marker"
+})
+return {before:ctx.revision,after:edit.revision,details:edit.details}
+```
+
+A donor may itself depend on the model being replaced. The host snapshots the required original records under content-checked IDs before redirecting the new model's source pins. This keeps attribution, distribution grants and the live model ID intact. Inspect `preservedSources` for that mapping. These records consume project asset slots and storage budget. An archived source is immutable while referenced. Remove it only once no pins depend on it.
+
+The donor stays unchanged. `staleInactiveInputs` identifies idle models to reprepare before using again. A stale active dependency, cycle, grant mismatch, missing upstream source or conflicting archive record blocks the replacement. Check the compatibility response before committing a replacement.
+
+For a native simulation, apply the compatible revision with `run.reload` and the current `expectedTick`. To reverse a project edit use `revision.revert` with the published revision as both `base` and `revision` when it is still the branch head. Reload that inverse revision if needed.
+
+For a running development browser, seal both revisions using `build.create` and `job.wait`. Use the same player and game program. Start the current build through `runtime.open` with `controls:true` and request `runtime.attach` with `access:"control"`. A read-only attachment can inspect the game. The following Psychoscript takes the active and target build IDs and the control attachment as input.
+
+```js
+const pair = {fromBuild:ctx.input.current,build:ctx.input.next}
+const review = await call("models.preflight",pair)
+if (!review.compatible) return review
+const applied = await call("models.swap",{
+  ...pair,attachment:ctx.input.control,requestKey:"swap-marker"
+})
+return {tick:applied.tick,generation:applied.modelGeneration,
+        rollback:applied.rollback,invalidated:applied.invalidated}
+```
+
+The development host validates the target manifest, fetches verified streams, stages new GPU resources, then publishes at a safe tick. Supply `expectedTick` when the game is paused and the exact boundary matters. The simulation, entity IDs and input stream survive. The renderer refreshes shadow, depth, motion, temporal and indirect-light histories and requests higher geometry and texture levels. `runtime.query` keeps the startup `build` and reports the current `modelBuild`. To undo, call `models.swap` with the returned `rollback` fields, the same control attachment and a fresh request key. Project edits and live publication have separate rollback operations. An exported player has no development host or swap route.
+
+## Budgets and verification
+
+* Import limits include 384 MiB per local model source, 4,096 archive members, 256 MiB per expanded member and 512 MiB total expanded data. The project permits up to 1,024 immutable assets, 24 MiB each and 256 MiB combined.
+* The cooker accepts up to 3 million input triangles, 4.5 million vertices, 8,192 pieces, 4,096 nodes and 256 selected clips per source. A scene has separate limits of 2.4 million Visual vertices, 5.4 million indices, one million key records, 65,536 placed pieces and 131,072 posed nodes or joints.
+* A node can carry 256 blend shapes. Source expansion stops at 12 million vertex deltas. The cooked scene permits 4,194,304 deltas across both levels and 131,072 placement rows, counting a header and one row per target per piece. Positions use a per-target range, with signed 16-bit components for position and normal deltas, 12 bytes per vertex and target. The 24 MiB individual asset limit still applies. Check `report.morphTargets`, `morphDeltas` and `morphBytes`. Reports with more than 256 targets omit the name list. Query `models.inspect` for those names. Lower the triangle budgets or exclude unused meshes when needed.
+* The browser shares 128 material layers among named surfaces and automatic model maps. Identical cooked model maps are deduplicated. The player starts with 64-pixel textures and coarse meshes. Priority surfaces in slots 12 and 19 through 22 or flagged as fur or armour start at 256 pixels. The player streams 512-pixel levels on Standard or 256 on Compact, and loads fine geometry by projected size. Optional 1K and 2K pairs stream into separate arrays on Standard. One fully resident layer with its mip chain costs about 2.67 MiB at full quality. The arrays allocate through the highest occupied slot.
+* Opaque placements batch by geometry. Current and previous joint matrices support skinned motion vectors. Rigid indirect-light occluders use a triangle grid. Animated occluders use dominant-joint bounds where useful. At most 24 boxes are used per piece, with a single-box fallback and prioritization under pressure. The proxies use coverage-weighted average albedo for model maps and named surface overrides, plus the mean color of mapped emission. Brightness changes flag nearby probes for a refresh. These approximations are separate from collision geometry.
+* Query `renderer.geometry.visuals` through `runtime.query` for counts, resident bytes, visible parts, fine levels, draws, animated joints, proxies and omissions. A camera with `audit:true` also records per-entity IDs, controller roots, transforms, active clips and resolved targets.
+* `morphParts` and `morphTargets` count active rows, including previous-frame weights needed for motion. `morphUpload` reports dynamic bytes this frame. `morphBytes` reports the GPU allocation, including reserved detail data and an empty binding when unused. The camera audit includes `morphCount` and the first 64 weight records per entity. Use `models.pose` for the full paged list.
+
+After building the native engine and web client, run these tests from the engine directory. They use isolated temporary projects and local procedural sources.
+
+```sh
+python3 tests/models.py --build --browser
+python3 tests/models.py --bank --build --browser
+python3 tests/model_morphs.py
+```
+
+The first test exercises Psychoscript and MCP, checks the native replay digest across replacement and rollback, and captures the original, replacement and restored WebGPU frames. The bank test streams 40 distinct textured models with 120 placements and 24 skinned instances. It checks for 40 opaque draws, fine geometry, high texture residency and no streaming errors. Use `--build` alone for the browser-independent checks. Reuse a saved output directory with `--out PATH --resume --browser` and repeat `--bank` for the bank test.
+
+The morph test generates a five-target skinned glTF, authors and transfers a clip, drives a per-instance override, then compares [WebGPU diagnostic captures](visual-diagnostics.md) and native posed bounds at both levels. It saves a contact sheet, per-frame measurements and `proof.json`. Use `--native-only` to skip Chromium.

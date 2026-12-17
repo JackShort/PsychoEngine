@@ -1,0 +1,1084 @@
+struct Skin{
+    pose:array<mat4x4f,48>,
+    last_pose:array<mat4x4f,48>,
+    dye:vec4f,
+    data:vec4f,
+}
+@group(0) @binding(7) var<storage,read> skins:array<Skin>;
+@group(0) @binding(8) var material_map:texture_2d<f32>;
+@group(0) @binding(9) var tile_sampler:sampler;
+
+@group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
+@group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
+struct LayerTable{ layer:array<vec4f,128> }
+@group(0) @binding(12) var<uniform> surfaces:LayerTable;
+/*OE_MATERIAL_DETAIL*/
+fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
+    /*OE_DETAIL_COLOR*/
+    return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+}
+fn surface_response(slot:u32,p:vec2f,lod:f32)->vec4f{
+    /*OE_DETAIL_RESPONSE*/
+    return textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);
+}
+struct SurfaceSample{
+    base:vec3f, alpha:f32, detail:vec2f, roughness:f32, metal:f32
+}
+fn loaded(slot:u32)->bool{return surfaces.layer[slot].x>0.&&(u32(surfaces.layer[slot].z)&32u)==0u;}
+fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
+    let config=surfaces.layer[slot];
+    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+    let tex=surface_color(slot,p,lod);
+    let nrm=surface_response(slot,p,lod);
+    // 8-bit neutral tangent components are exactly 128. Treat them as zero
+    // so UV seams on smooth unperturbed surfaces cannot catch the light.
+    let tangent=max(vec2f(-1.),(nrm.xy*255.-128.)/127.);
+    return SurfaceSample(rgb(tex.rgb),tex.a,tangent,nrm.z,nrm.w);
+}
+fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
+    let a=cross(dy,n);
+    let b=cross(n,dx);
+    let tangent=a*s.x+b*t.x;
+    let bitangent=a*s.y+b*t.y;
+    let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*delta.x+bitangent*delta.y)*inv);
+}
+fn axis_uv(p:vec3f,n:vec3f)->vec2f{
+    if abs(n.y)>.84{return p.xz;}
+    return vec2f(select(p.z,p.x,abs(n.z)>abs(n.x)),-p.y);
+}
+
+struct Vertex{
+    @location(0) pos:vec3f,
+    @location(1) norm:vec4f,
+    @location(2) color:vec4f,
+    @location(3) props:vec4u,
+    @location(4) uv:vec2f,
+    @location(5) tag:u32,
+}
+struct Object{
+    @location(6) right:vec4f,
+    @location(7) up:vec4f,
+    @location(8) front:vec4f,
+    @location(9) center:vec4f,
+    @location(10) info:vec4f,
+}
+struct ShadePoint{
+    @builtin(position) pos:vec4f,
+    @location(0) uv:vec2f,
+    @location(1) @interpolate(flat) kind:u32,
+    @location(2) card:vec2f,
+}
+fn model_matrix(obj:Object)->mat4x4f{
+    return mat4x4f(obj.right,obj.up,obj.front,obj.center);
+}
+struct Varying{
+   @invariant @builtin(position) pos:vec4f,
+   @location(0) p:vec3f,
+   @location(1) n:vec3f,
+   @location(2) albedo:vec4f,
+   @location(3) uv:vec2f,
+   @location(4) @interpolate(flat) props:vec4u,
+   @location(5) @interpolate(flat) dye:vec4f,
+   @location(6) @interpolate(flat) data:vec4f,
+   @location(7) old:vec4f,
+   @location(8) vertex_mask:f32,
+}
+struct Pixel{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   /*OE_SIGNAL_FIELDS*/
+}
+fn understory(m:u32)->bool{return (m>=29u&&m<32u)||m==44u||m==52u;}
+fn blade_t(ao:f32)->f32{return sat((ao*255.-163.)*(1./92.));}
+fn sway(p:vec3f,v:Vertex,t:f32)->vec3f{
+    let m=v.props.z;let uv=v.uv;
+    var o=p;
+    let k=uv.y;let wind=f.weather.x;
+    if m==2u||m==22u||understory(m){
+       let wave=sin(t*2.2+p.x*1.9-p.z*.631)+.38*sin(t*4.3+p.z*.8);
+       // Crops need their own root and tip, independent of the atlas row.
+       let bend=select(1.-uv.y,blade_t(v.color.a),v.norm.w>.125);
+       let d=wave*wind*.047*select(select(1.,bend,m>=29u),k,m==2u);
+       o+=vec3f(d,-.25*abs(d),d*.407);
+    }else if m==3u||m==23u||m==45u||m==51u||m==53u||m==54u{
+       let x=sin(t*1.3+p.x*.49-p.z*.341+p.y*.28);
+       o+=vec3f(x,x*.14,-.33*x)*wind*min(.076,max(.0,p.y)*.012);
+    }else if m==9u||m==25u{
+       let phase=p.x*.75+p.z*.32-t*4.2+uv.x*9.;
+       o+=vec3f(-.038*sin(phase*.7),.052*cos(phase*.63)-.088,.179*sin(phase)+.052*sin(phase*1.7+uv.y*3.))*uv.x*wind;
+    }
+    return o;
+}
+// Resolve the layer once per vertex. Negative markers address a
+// pre-baked spray. Keep the original kind for wind, visibility,
+// material IDs, shadows and illumination. The fourth property is a
+// vertex-only repeat count or a joint channel for these kinds.
+fn card_layer(v:Vertex)->u32{
+    if v.props.z>=29u&&v.props.z<64u{
+        if v.norm.w<-.125{return u32(round(-127.*v.norm.w));}
+        return fixed_layer(v.props.z);
+    }
+    return v.props.w;
+}
+fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
+    var o:Varying;
+    let p=model*vec4f(v.pos,1.);
+    let prev=old*vec4f(v.pos,1.);
+    o.p=sway(p.xyz,v,f.eye.w);
+    o.pos=f.clip*vec4f(o.p,1.);
+    o.old=f.previous*vec4f(sway(prev.xyz,v,f.view.w),1.);
+    o.n=normalize((model*vec4f(v.norm.xyz,0.)).xyz);
+    if v.props.z==9u||v.props.z==25u{
+       let phase=p.x*.75+p.z*.32-f.eye.w*4.2+v.uv.x*9.;
+       o.n=normalize(o.n-vec3f(cos(phase)*v.uv.x*.82,.12*sin(phase),0.)*f.weather.x);
+    }
+    o.albedo=vec4f(rgb(v.color.rgb),v.color.a);
+    o.uv=v.uv;o.props=vec4u(v.props.xyz,card_layer(v));o.dye=dye;o.data=state;
+    o.vertex_mask=v.norm.w;
+    return o;
+}
+const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
+@vertex fn scenery(v:Vertex,obj:Object)->Varying{
+    let model=model_matrix(obj);
+    let id=select(f32(v.tag),obj.info.w,obj.info.w>0.);
+    var o=vs_main(v,model,model,vec4f(1.),vec4f(id,0.,0.,0.));
+    o.albedo=vec4f(o.albedo.rgb*obj.info.rgb,o.albedo.a);
+    if v.props.z>=32u&&v.props.z<64u{o.uv*=f32(max(1u,v.props.w));}
+    let axis=mat3x3f(obj.right.xyz,obj.up.xyz,obj.front.xyz);
+    let len2=vec3f(dot(axis[0],axis[0]),dot(axis[1],axis[1]),dot(axis[2],axis[2]));
+    o.n=normalize(axis*(v.norm.xyz/max(vec3f(1e-12),len2))+vec3f(1e-8));
+    return o;
+}
+fn joint(i:u32,k:u32,previous:bool)->mat4x4f{
+    if previous {return skins[i].last_pose[k];}
+    return skins[i].pose[k];
+}
+fn palette(v:Vertex,i:u32,previous:bool)->mat4x4f{
+    // Same pinned skin in the visible, velocity, shadow and ID passes.
+    // See art::cloth::point for diagnostic geometry in physical metres.
+    if v.props.z==20u{
+        let root=joint(i,v.props.w,previous);
+        let u=v.uv.x;
+        let free=v.uv.y*v.uv.y;
+        if v.props.w==15u{
+            let hem=joint(i,46u,previous)*(1.-u)+joint(i,47u,previous)*u;
+            return root*(1.-v.uv.y)+hem*v.uv.y;
+        }
+        let side=joint(i,select(10u,11u,v.pos.x>0.),previous);
+        let lift=free*sq(2.*u-1.);
+        return root*(1.-lift)+side*lift;
+    }
+    if v.props.z<32u||v.props.z>=64u {return joint(i,v.props.w,previous);}
+    let idx=unpack4xU8(v.tag)+vec4u(16u);
+    let weight=vec4u(v.props.xyw,255u-v.props.x-v.props.y-v.props.w);
+    if weight.x==255u{return joint(i,idx.x,previous);}
+    var m=joint(i,idx.x,previous)*f32(weight.x);
+    if weight.y>0u{m+=joint(i,idx.y,previous)*f32(weight.y);}
+    if weight.z>0u{m+=joint(i,idx.z,previous)*f32(weight.z);}
+    if weight.w>0u{m+=joint(i,idx.w,previous)*f32(weight.w);}
+    return m*(1./255.);
+}
+@vertex fn character(v:Vertex,@builtin(instance_index) instance:u32)->Varying{
+    return vs_main(v,palette(v,instance,false),palette(v,instance,true),
+         skins[instance].dye,skins[instance].data);
+}
+fn caster(v:Vertex,model:mat4x4f,light:mat4x4f)->vec4f{
+    let p=model*vec4f(v.pos,1.);
+    return light*vec4f(sway(p.xyz,v,f.eye.w),1.);
+}
+fn terrain_shadow(v:Vertex,obj:Object,light:mat4x4f)->ShadePoint{
+    return ShadePoint(caster(v,model_matrix(obj),light),v.uv*f32(max(1u,v.props.w)),
+        v.props.z,vec2f(v.norm.w,v.color.a));
+}
+@vertex fn terrain_near(v:Vertex,obj:Object)->ShadePoint{return terrain_shadow(v,obj,f.sun_near);}
+@vertex fn terrain_far(v:Vertex,obj:Object)->ShadePoint{return terrain_shadow(v,obj,f.sun_far);}
+fn fixed_layer(kind:u32)->u32{
+    if kind<32u{return max(1u,f.ground_layers[1][kind-28u])-1u;}
+    return kind-32u;
+}
+fn threshold(layer:u32,footprint:f32)->f32{
+   let t=smoothstep(.0038,.148,footprint);
+   if layer==19u{return mix(.442,.476,t);}
+   if layer==20u{return mix(.379,.09,t);}
+   if layer==21u||layer==22u{return mix(.293,.148,t);}
+   if layer==12u{return mix(.321,.135,t);}
+   return mix(.432,.335,t);
+}
+// A cropped scan can end in opaque texels, even at its finest mip.
+// Feather the exposed sides and stagger individual tips in card space.
+// The UV phase belongs to the crop, so camera motion cannot move a cut.
+fn card_alpha(alpha:f32,uv:vec2f,card:vec2f)->f32{
+    if card.x<.125{return alpha;}
+    let t=blade_t(card.y);
+    let x=(card.x*254.-159.)*(1./95.);
+    let phase=uv.x*18.+x*6.8+(x*.91+.43)*t*(1.-t)*1.9;
+    let blade=abs(fract(phase)*2.-1.);
+    let canopy=t+t*t*(.15*x*x+.122*blade);
+    let bound=abs(x)+.151*t*t;
+    return alpha*(1.-smoothstep(.91,.996,max(canopy,bound)));
+}
+@fragment fn cutout(v:ShadePoint){
+    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+    if v.kind>=29u&&v.kind<64u{
+        let slot=fixed_layer(v.kind);
+        let config=surfaces.layer[slot];
+        if (u32(config.z)&1u)!=0u{
+            let lod=max(config.y,log2(max(.001,span*config.w))-.77);
+            let opacity=surface_color(slot,v.uv,lod).a;
+            if card_alpha(opacity,v.uv,v.card)<threshold(slot,span){discard;}
+        }
+    }
+}
+@vertex fn figure_near(v:Vertex,@builtin(instance_index) i:u32)->@builtin(position) vec4f{return caster(v,palette(v,i,false),f.sun_near);}
+@vertex fn figure_far(v:Vertex,@builtin(instance_index) i:u32)->@builtin(position) vec4f{return caster(v,palette(v,i,false),f.sun_far);}
+
+
+// Local model instances share a geometry page. A zero joint base selects the
+// rigid path. Previous and current joint palettes use the exact same indices.
+struct ModelVertex {
+    @location(0) pos:vec3f,
+    @location(1) norm:vec4f,
+    @location(2) color:vec4f,
+    @location(3) joints:vec4u,
+    @location(4) uv:vec2f,
+    @location(5) weights:vec4f,
+}
+struct ModelInstance {
+    @location(6) mx:vec4f, @location(7) my:vec4f, @location(8) mz:vec4f,
+    @location(9) lx:vec4f, @location(10) ly:vec4f, @location(11) lz:vec4f,
+    @location(12) tint:vec4f,
+    @location(13) glow:vec4f,
+    @location(14) response:vec4f,
+    @location(15) refs:vec4u,
+}
+struct ModelJoint{current:mat4x4f,old:mat4x4f}
+@group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
+// The upper 24 bits hold a 1-based row offset in the dynamic prefix.
+// Displacements are signed normalized 16-bit pairs, shared across instances.
+@group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f}
+/*OE_STREAM_FUNCTIONS*/
+fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos);
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u {return result;}
+    let head=(row-1u)*4u;
+    let vertex=(index-model_deltas[head])*3u;
+    let count=model_deltas[head+1u];
+    for(var i=0u;i<count;i++){
+        let base=head+(i+1u)*4u;
+        let first=model_deltas[base]+vertex;
+        let scale=bitcast<f32>(model_deltas[base+1u]);
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        let prior=bitcast<f32>(model_deltas[base+3u]);
+        let xy=unpack2x16snorm(model_deltas[first]);
+        let zx=unpack2x16snorm(model_deltas[first+1u]);
+        let yz=unpack2x16snorm(model_deltas[first+2u]);
+        let delta=vec3f(xy,zx.x)*scale;
+        result.point+=delta*weight;
+        result.previous+=delta*prior;
+        result.normal+=vec3f(zx.y,yz)*(weight*2.);
+    }
+    if dot(result.normal,result.normal)<1e-12 {result.normal=vec3f(0.,1.,0.);}
+    return result;
+}
+fn affine(x:vec4f,y:vec4f,z:vec4f)->mat4x4f{
+    return transpose(mat4x4f(x,y,z,vec4f(0.,0.,0.,1.)));
+}
+fn model_joint(index:u32,previous:bool)->mat4x4f{
+    if previous{return model_joints[index].old;}
+    return model_joints[index].current;
+}
+fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
+    var m=affine(instance.mx,instance.my,instance.mz);
+    if previous{m=affine(instance.lx,instance.ly,instance.lz);}
+    if instance.refs.y==0u{return m;}
+    let joint=v.joints+vec4u(instance.refs.y-1u);
+    var skin=model_joint(joint.x,previous)*v.weights.x;
+    if v.weights.y>0.{skin+=model_joint(joint.y,previous)*v.weights.y;}
+    if v.weights.z>0.{skin+=model_joint(joint.z,previous)*v.weights.z;}
+    if v.weights.w>0.{skin+=model_joint(joint.w,previous)*v.weights.w;}
+    return m*skin;
+}
+fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
+    let x=m[0].xyz;let y=m[1].xyz;let z=m[2].xyz;
+    let right=cross(y,z);
+    let normal=mat3x3f(right,cross(z,x),cross(x,y))*n;
+    let sign_det=select(1.,-1.,dot(x,right)<0.);
+    return normalize(normal*sign_det+vec3f(1e-20));
+}
+// The upper 24 bits of the texture reference travel in the flat
+// properties varying, separate from the morph row and emissive layer.
+struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
+fn coating(bits:u32)->Coating{
+    let ior=1.+1.5*f32(bits>>25u)/127.;
+    return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
+}
+fn pane_alpha(layer:Coating,nov:f32)->f32{
+    let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
+    return 1.-layer.weight*(1.-fresnel)*(.945-.19*layer.rough);
+}
+@vertex fn visual(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->Varying{
+    var o:Varying;
+    let m=deform(v,instance,false);
+    let old=deform(v,instance,true);
+    let shape=morph_vertex(v,instance.refs.w,index);
+    o.p=(m*vec4f(shape.point,1.)).xyz;
+    o.pos=f.clip*vec4f(o.p,1.);
+    o.old=f.previous*old*vec4f(shape.previous,1.);
+    o.n=transform_normal(m,shape.normal);
+    /*OE_STREAM_VISUAL*/
+    o.uv=v.uv*instance.response.z;
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+    o.albedo=instance.tint*vec4f(rgb(v.color.rgb),select(v.color.a,1.,mask));
+    o.dye=instance.glow;
+    o.props=vec4u(u32(round((1.-instance.response.x)*255.)),u32(round(instance.response.y*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+    o.data=vec4f(f32(instance.refs.x),instance.response.w,1.,0.);
+    o.vertex_mask=select(1.,v.color.a,mask);
+    return o;
+}
+struct ModelShadow {
+    @builtin(position) pos:vec4f,
+    @location(0) uv:vec2f,
+    @location(1) @interpolate(flat) kind:u32,
+    @location(2) opacity:vec4f,
+}
+fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->ModelShadow{
+    let m=deform(v,instance,false);
+    let mask=instance.glow.w>0.&&instance.response.w<.5;
+    let shape=morph_vertex(v,instance.refs.w,index);
+    let layer=coating(instance.refs.z);
+    var tint_alpha=instance.tint.a;
+    if layer.family==2u{
+        var normal=transform_normal(m,shape.normal);
+        /*OE_STREAM_NORMAL*/
+        let cosine=abs(dot(normal,f.sun.xyz));
+        tint_alpha*=pane_alpha(layer,cosine);
+    }
+    var projected=light*m*vec4f(shape.point,1.);
+    /*OE_STREAM_CASTER*/
+    return ModelShadow(projected,v.uv*instance.response.z,64u+(instance.refs.z&255u),
+        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)));
+}
+@vertex fn visual_near(v:ModelVertex,obj:ModelInstance,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,obj,f.sun_near,i);}
+@vertex fn visual_far(v:ModelVertex,obj:ModelInstance,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,obj,f.sun_far,i);}
+fn model_alpha(kind:u32,uv:vec2f,span:f32)->f32{
+    if kind<64u||kind>=192u{return 1.;}
+    let slot=kind-64u;
+    let config=surfaces.layer[slot];
+    if config.x==0.||(u32(config.z)&1u)==0u{return 1.;}
+    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+    return surface_color(slot,uv,lod).a;
+}
+@fragment fn visual_cutout(v:ModelShadow){
+    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+    let coverage=model_alpha(v.kind,v.uv,span)*v.opacity.w;
+    if coverage<v.opacity.y{discard;}
+    let opacity=v.opacity.x*select(1.,coverage,v.opacity.z>.5);
+    if opacity<1.&&opacity<hash2(floor(v.pos.xy)){discard;}
+}
+
+fn symbol(p:vec2f,emblem:u32)->f32{
+    let q=abs(p);let r=length(p);
+    if emblem==0u{
+       let outline=.193+.053*cos((p.y+.02)*32.)-.348*pow(q.y,1.13);
+       let leaf=1.-smoothstep(outline,outline+.014,q.x);
+       let small=1.-smoothstep(.0,.018,abs(fract((p.y+q.x*.64)*5.)-.5));
+       let vein=1.-smoothstep(.006,.017,abs(p.x-p.y*.022));
+       return sat(leaf*(1.-smoothstep(.257,.331,q.y))*(1.-vein*.81-small*.45)+vein*step(.194,p.y)*step(p.y,.433));
+    }
+    if emblem==1u{
+       let angle=atan2(p.y,p.x);
+       return max(1.-smoothstep(.183,.198,r),step(.223,r)*(1.-smoothstep(.252,.289,r-.082*cos(angle*12.))));
+    }
+    if emblem==2u{
+        let v=p.y+.068*sin(p.x*10.);
+        return (1.-smoothstep(.038,.054,min(abs(v),abs(abs(v)-.149))))*(1.-smoothstep(.28,.34,q.x));
+    }
+    let diamond=q.x*1.19+q.y;
+    return (1.-smoothstep(.357,.383,diamond))*smoothstep(.124,.148,diamond);
+}
+fn heraldry(uv:vec2f,tint:vec3f,emblem:u32,banner:bool)->vec3f{
+    let p=uv-vec2f(.5);
+    let edge=min(.5-abs(p.x),.5-abs(p.y));
+    let rim=(1.-smoothstep(.026,.034,edge))+step(.067,edge)*(1.-step(.078,edge));
+    let gold=vec3f(.997,.635,.196);
+    let detail=symbol((p+select(vec2f(0.,.056),vec2f(.05,0.),banner))*select(vec2f(1.08,1.13),vec2f(1.312,1.),banner),emblem);
+    let accent=select(vec3f(1.,.885,.622),vec3f(.239,.052,.008),emblem==1u);
+    return mix(mix(tint,gold,sat(rim)),accent,detail);
+}
+fn paths(q:vec2f)->f32{
+    let x=q.x;let z=q.y;
+    let a=abs(x*.81-z*.69+1.65*sin(z*.09)-1.);
+    let b=abs(x*.65+z*.75+2.15*sin(x*.074)+.8);
+    let c=abs(z+4.+1.6*sin(x*.155))+max(.0,17.-x);
+    return min(min(a,b),min(c,abs(length(q)-4.2)+.2));
+}
+fn detail_tex(p:vec2f,lod:f32)->vec4f{
+    return textureSampleLevel(material_map,tile_sampler,p,lod);
+}
+fn triplanar(p:vec3f,n:vec3f,lod:f32)->vec4f{
+   let a=n*n;let b=a*a;
+   let w=b/max(.001,b.x+b.y+b.z);
+   return detail_tex(p.yz,lod)*w.x+detail_tex(p.xz,lod)*w.y+detail_tex(p.xy,lod)*w.z;
+}
+fn fur(seed:f32)->vec3f{
+    if seed<.16{return vec3f(.746,.642,.477);}
+    if seed<.41{return vec3f(.307,.102,.052);}
+    if seed<.66{return vec3f(.175,.084,.046);}
+    if seed<.83{return vec3f(.082,.062,.051);}
+    return vec3f(.454,.151,.054);
+}
+fn specular(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
+   let h=(v+l)*inverseSqrt(max(.000001,dot(v+l,v+l)));
+   let nh=sat(dot(n,h));let nv=sat(dot(n,v));let nl=sat(dot(n,l));
+   let a=max(.034,rough*rough);
+   let distribution=a*a/max(.0001,PI*sq(nh*nh*(a*a-1.)+1.));
+   let k=(rough+1.)*(rough+1.)*.125;
+   let geom=.25/max(.001,(nv*(1.-k)+k)*(nl*(1.-k)+k));
+   let fresnel=f0+(1.-f0)*pow(1.-sat(dot(v,h)),5.);
+   return min(vec3f(4.),fresnel*distribution*geom*nl);
+}
+struct Reflections { diffuse:vec3f, glossy:vec3f }
+fn local_brdf(p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->Reflections{
+   var reflected:Reflections;
+   if f.counts.z==0u{return reflected;}
+   let tile=light_tile(p);
+   for(var i=0u;i<8u;i++){
+      let key=tile_index(tile,i);
+      if key==0u{break;}
+      let sample=local_light(key-1u,p,n);
+      if sample.cosine<=0.{continue;}
+      reflected.diffuse+=sample.radiance*sample.cosine;
+      reflected.glossy+=sample.radiance*specular(n,v,sample.wi,f0,rough);
+   }
+   return reflected;
+}
+fn encode_id(i:u32)->vec3f{
+    return vec3f(f32(i&255u),f32((i>>8u)&255u),f32((i>>16u)&255u))/255.;
+}
+
+// Evaluate opacity and diagnostic visibility exactly once before expensive lighting.
+// Using the same vertex entry points keeps depth invariant on both passes.
+fn coverage_test(v:Varying){
+   let kind=v.props.z;
+   let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+   if f.settings.z==4u&&f.mask.x>0u{
+       let flag=kind==9u||kind==25u;
+       let tag=u32(v.data.x);
+       if tag<f.mask.x||tag>f.mask.y||(f.mask.z==1u&&!flag){discard;}
+   }
+   if kind>=64u{
+       let coverage=model_alpha(kind,v.uv,span)*v.vertex_mask;
+       if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+   }
+   if kind>=29u&&kind<64u{
+       let slot=fixed_layer(kind);
+       let config=surfaces.layer[slot];
+       if (u32(config.z)&1u)!=0u{
+           let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+           let alpha=surface_color(slot,v.uv,lod).a;
+           let coverage=card_alpha(alpha,v.uv,vec2f(v.vertex_mask,v.albedo.a));
+           if coverage<threshold(slot,span){discard;}
+       }
+   }
+}
+// A discarded fragment that has exactly the same depth as another object must
+// never inherit its ID. Resolve the diagnostic ID inside the visibility pass.
+@fragment fn id_coverage(v:Varying)->Pixel{
+   coverage_test(v);
+   let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
+   var o:Pixel;
+   o.color=vec4f(encode_id(id),1.);
+   return o;
+}
+@fragment fn coverage(v:Varying)->Pixel{
+   coverage_test(v);
+   var o:Pixel;
+   /*OE_COVERAGE_ID*/
+   return o;
+}
+fn mix_ground(a:SurfaceSample,b:SurfaceSample,t:f32)->SurfaceSample{
+   return SurfaceSample(mix(a.base,b.base,t),1.,mix(a.detail,b.detail,t),mix(a.roughness,b.roughness,t),mix(a.metal,b.metal,t));
+}
+@group(0) @binding(32) var local_radiance:texture_2d_array<f32>;
+fn local_tap(index:u32,ray:vec3f)->vec4f{
+    let a=abs(ray);
+    let major=max(a.x,max(a.y,a.z));
+    let s=select(vec3f(-1.),vec3f(1.),ray>=vec3f(0.));
+    let p=ray/max(1e-7,major);
+    var face=0u;var uv=vec2f(0.);
+    if major==a.x{
+        uv=vec2f(-s.x*p.z,-p.y);face=select(1u,0u,s.x>0.);
+    }else if major==a.y{
+        uv=vec2f(p.x,s.y*p.z);face=select(3u,2u,s.y>0.);
+    }else{
+        uv=vec2f(s.z*p.x,-p.y);face=select(5u,4u,s.z>0.);
+    }
+    let side=f32(f.reflection_counts.y);
+    let coord=uv*(.5-1./side)+.5;
+    return textureSampleLevel(local_radiance,sky_sampler,coord,i32(index*6u+face),0.);
+}
+// Rough lobes cross cube faces in direction space. Misses contribute zero
+// radiance and zero coverage, preserving the distant lighting term.
+fn local_lobe(index:u32,ray:vec3f,r:f32)->vec4f{
+    if r<.18{return local_tap(index,ray);}
+    let axis=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(ray.y)>.95);
+    let u=normalize(cross(axis,ray))*(r*r*.61);
+    let v=cross(ray,u);
+    return (local_tap(index,ray+u)+local_tap(index,ray-u)+local_tap(index,ray+v)+local_tap(index,ray-v))*.25;
+}
+fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
+    if !oe_has(oe_reflection_boxes)||f.reflection_counts.x==0u||r>=.68||f.settings.w==3u{return vec4f(0.);}
+    var result=vec4f(0.);
+    var total=0.;
+    for(var j=0u;j<f.reflection_counts.x;j++){
+        let b=f.reflections[j];
+        let border=b.extent_gain.xyz-abs(p-b.center_fade.xyz);
+        let wall=min(border.x,min(border.y,border.z));
+        if wall<=0.||b.extent_gain.w<=0.{continue;}
+        let w=smoothstep(0.,b.center_fade.w,wall)*b.extent_gain.w;
+        let dist=reflection_exit(b,p,reflected);
+        let ray=normalize(p+dist*reflected-b.capture.xyz);
+        result+=local_lobe(j,ray,r)*w;
+        total+=w;
+    }
+    return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
+}
+// The mesh format is a pipeline constant. Scenery and cast use packed
+// classes 0..63, while visual() supplies a 64-based material index.
+// Only visual instances carry coating bits. Both paths use the same light
+// field and retain the fabric response of procedural cloth.
+fn shade_surface(v:Varying,model_slot:bool)->Pixel{
+   let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
+   let kind=v.props.z;
+   let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   let body=!model_slot&&((v.data.x>0.&&v.data.x<1000.)||v.data.x>=10000.);
+   var n=normalize(v.n+vec3f(.000001));
+   var base=v.albedo.xyz;
+   var ao=select(v.albedo.a,1.,model_slot);var rough=1.-f32(v.props.x)/255.;var metal=f32(v.props.y)/255.;
+   var wetness=f.storm.z;
+   let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
+   let allow_light=kind!=17u&&v.data.x!=1001.;
+   var layer=coating(select(0u,v.props.w,model_slot));
+   if kind==20u{layer=Coating(5u,.69,.74,.04);}
+   var canopy=layer.family==6u;
+   var organic=kind==2u||kind==3u||kind==22u||kind==23u||canopy;
+   let flag=kind==9u||kind==25u;
+   let cloth=kind==7u||kind==8u||flag||kind==10u||kind==20u;
+   let badge=u32(v.dye.w);
+   if kind==1u {
+       let p=v.p.xz;let shape=detail_tex(p*.023,lod-1.);
+       let fine=detail_tex(p*.159,lod);
+       let speck=detail_tex(p*.524,lod+1.8);
+       let rd=select(v.uv.x*.69,paths(p+shape.rg*.48-.24),f.land.w>.5);
+       let path=1.-smoothstep(.12,.937,rd+(shape.b-.5)*.86+(fine.a-.5)*.43);
+       let edges=smoothstep(.26,.49,rd)*(1.-smoothstep(.51,.65,rd));
+       let clearing=(1.-smoothstep(1.9,4.92,length(p)+.64*(fine.r-.5)))*.67;
+       let soil=max(path,clearing*f.land.w);
+       let dirt=select(f.trail.rgb*(.67+.86*fine.a),mix(vec3f(.365,.221,.103),vec3f(.669,.492,.255),fine.a),f.land.w>.5);
+       let variation=(.76+.413*fine.b+.182*speck.a)*(.782+.388*shape.r);
+       base=mix(base*(.81+.311*shape.g),dirt*(1.-.162*edges),soil)*variation;
+       let pool=select(.0,1.-smoothstep(f.weather.w+.05,f.weather.w+.42,v.p.y),f.lake.w>.5);
+       wetness=sat(max(pool,f.storm.z*(.5+fine.g)));
+       base=mix(base,vec3f(.173,.157,.088)*(.5+fine.a),pool*.83);
+       n=normalize(n+vec3f(speck.r-.5,.0,speck.g-.5)*.186+vec3f(fine.r-.5,.0,fine.g-.5)*.209);
+       ao*=.962+.119*(fine.a-.5);
+   }else if kind==4u||kind==16u||kind==5u{
+       let stone=triplanar(v.p*.26,n,lod+.94);
+       var blend=.776+.434*stone.z+.122*(stone.w-.5);
+       if kind==4u{
+          let wall=vec2f(select(v.p.z,v.p.x,abs(n.z)>abs(n.x)),v.p.y);
+          let y=wall.y*2.06+stone.g*.064;
+          let x=wall.x*.91+floor(y)*.461+stone.r*.074;
+          let brick=vec2f(x,y);
+          let edge=min(abs(fract(x)-.5),abs(fract(y)-.5));
+          let g=.5-max(abs(fract(x)-.5),abs(fract(y)-.5));
+          let face=step(abs(n.y),.65)*(.67+edge*.47);
+          blend*=1.+face*(.17*(hash2(floor(brick))-.5)-(1.-smoothstep(.0,.047,g))*.44);
+          let moss=smoothstep(.614,.872,stone.b)*sat(n.y+.44);
+          base=mix(base,vec3f(.18,.242,.053),moss*.73);
+       }
+       if kind==5u{blend*=.96+.109*sin((v.p.x+v.p.z)*44.+stone.b*7.);}
+       n=normalize(n+(stone.rgb-.5)*.122);
+       base*=blend;
+   }else if kind==8u||kind==20u{
+       base*=v.dye.rgb;
+       if kind==20u{
+          let edge=min(1.-v.uv.y,.5-abs(v.uv.x-.5));
+          let blur=clamp(.58*max(length(ds),length(dt)),.001,.026);
+          let band=1.-smoothstep(.018-blur,.018+blur,edge);
+          let piping=1.-smoothstep(.005-blur,.005+blur,abs(edge-.038));
+          let stitching=symbol((v.uv-.5)*1.38,badge);
+          let thread=max(max(band,.91*piping),stitching*.84);
+          base=mix(base*vec3f(.445,.411,.381),vec3f(.477,.294,.089),thread);
+          base*=.72+.28*ao;
+       }
+   }else if kind==9u||kind==10u{
+       base=heraldry(v.uv,v.dye.xyz,badge,flag);
+   }else if kind==13u{
+       base*=fur(v.data.y);
+   }else if kind==11u{
+       base*=vec3f(1.,.969,.904)*(.55+.51*hash1(v.data.y*63.));
+   }else if kind==12u{
+       base*=.46+1.08*hash1(v.data.y*18.553);
+   }
+   if kind==1u&&oe_has(oe_ground_tiles)&&f.ground_layers[0].x>0u{
+       let layer=f.ground_layers[0];let scale=f.ground_rates[0];
+       let p=v.p.xz;
+       let broad=detail_tex((p+vec2f(11.,9.))*.013,0.);
+       let medium=detail_tex(p*.074,lod);
+       let footprint=max(length(dx.xz),length(dy.xz));
+       let warp=(broad.xy-.5)*.171;
+       var ground=baked(layer.x-1u,p*scale.x+warp,footprint*scale.x);
+       if layer.z>0u{
+           var variant_tile=baked(layer.z-1u,vec2f(p.y,-p.x)*scale.z+warp.yx,footprint*scale.z);
+           variant_tile.detail=vec2f(-variant_tile.detail.y,variant_tile.detail.x);
+           let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
+           ground=mix_ground(ground,variant_tile,amount);
+       }
+       if layer.y>0u{
+           let path=select(v.uv.x*.79,paths(p+(broad.rg-.5)*.61),f.land.w>.5);
+           let weight=1.-smoothstep(.05,1.08,path+(broad.r-.5)*.65+(medium.a-.5)*.47);
+           let trail=baked(layer.y-1u,p*scale.y+warp*.56,footprint*scale.y);
+           ground=mix_ground(ground,trail,weight);
+       }
+       if f.ground_layers[1].x>0u&&v.uv.y>0.{
+           let rate=f.ground_rates[1].x;
+           let coast=baked(f.ground_layers[1].x-1u,p*rate+warp.yx,footprint*rate);
+           ground=mix_ground(ground,coast,smoothstep(.0,1.,v.uv.y));
+       }
+       var detail=vec3f(ground.detail.x,0.,ground.detail.y);
+       if layer.w>0u&&v.n.y<.92{
+           let steep=1.-smoothstep(.54,.92,v.n.y+(medium.r-.5)*.19);
+           let projection=select(v.p.xy,v.p.zy,abs(v.n.x)>abs(v.n.z));
+           let cliff=baked(layer.w-1u,projection*scale.w,max(length(dx),length(dy))*scale.w);
+           let projected=select(vec3f(cliff.detail,0.),vec3f(0.,cliff.detail.yx),abs(v.n.x)>abs(v.n.z));
+           detail=mix(detail,projected,steep);
+           ground=mix_ground(ground,cliff,steep);
+       }
+       base=ground.base*(.74+broad.b*.38+medium.b*.14);
+       n=normalize(v.n+detail*.89);rough=max(.04,ground.roughness);metal=ground.metal;
+       ao*=.91+broad.b*.15;
+   }else if kind==1u&&loaded(0u)&&loaded(1u){
+       let p=v.p.xz;
+       let broad_noise=detail_tex((p+vec2f(11.,9.))*.013,0.);
+       let path=select(v.uv.x*.79,paths(p+(broad_noise.rg-.5)*.61),f.land.w>.5);
+       let ring=1.-smoothstep(1.45,6.1,length(p)+1.1*(broad_noise.g-.5));
+       let footprint=max(length(dx.xz),length(dy.xz));
+       let warp=(detail_tex(p*.009,0.).xy-.5)*.147;
+       let meadow=baked(0u,p*.34+warp,footprint*.34);
+       let trail=baked(1u,p*.274+warp,footprint*.274);
+       let dry=baked(select(0u,7u,loaded(7u)),vec2f(p.y,-p.x)*.201+warp*.71,footprint*.201);
+       let coverage_mix=smoothstep(.19,.815,broad_noise.a*.68+broad_noise.b*.32+dry.base.r*.48);
+       let soil=max(1.-smoothstep(.06,1.13,path+(broad_noise.r-.5)*.8+(meadow.base.g-.14)*1.312),ring*.53*f.land.w);
+       let broad=mix(vec3f(.71,.68,.54),vec3f(1.37,1.24,1.02),broad_noise.b);
+       let blend=mix(meadow.base,dry.base,coverage_mix*.68);
+       let turf=blend*mix(vec3f(1.024,1.037,1.05),base*2.92,vec3f(.203));
+       let trodden=trail.base*vec3f(1.09,1.034,.982);
+       base=mix(turf,trodden,soil)*broad*1.19;
+       let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
+       base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
+       let perturb=mix(mix(meadow.detail,vec2f(-dry.detail.y,dry.detail.x),coverage_mix*.61),trail.detail,soil);
+       n=normalize(v.n+vec3f(perturb.x,.0,perturb.y)*.895);
+       rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
+       ao*=.9+broad_noise.b*.166;
+   }else if kind==28u&&loaded(9u){
+       let leather=baked(9u,v.uv*.46,max(length(ds),length(dt))*.46);
+       base*=.334+3.28*leather.base;
+       n=cotangent(v.n,clamp(leather.detail*3.2,vec2f(-.42),vec2f(.42)),dx,dy,ds,dt);
+       rough=clamp(.43+2.68*(leather.roughness-.677),.28,.8);
+   }else if kind==4u||kind==5u||kind==16u||kind==27u{
+       var layer=2u;
+       var rate=.332;
+       if kind==5u{layer=3u;rate=.423;}
+       if kind==27u{layer=6u;rate=.211;}
+       if kind==16u{layer=select(4u,5u,base.r>base.b*1.47);rate=.51;}
+       if loaded(layer){
+           let coord=axis_uv(v.p,v.n)*rate;
+           let s=axis_uv(dx,v.n)*rate;
+           let t=axis_uv(dy,v.n)*rate;
+           let tile=baked(layer,coord,max(length(s),length(t)));
+           let weight=select(.865,.913,kind==4u);
+           var tone=mix(vec3f(.56),v.albedo.rgb*1.38,.55);
+           if kind==5u{tone=vec3f(.294,.251,.209)+v.albedo.rgb*3.15;}
+           if kind==27u{tone=vec3f(1.396,1.112,.826);}
+           if kind==16u{tone=vec3f(.73)+v.albedo.rgb*1.16;}
+           base=mix(base*.57,tile.base*tone*1.33,weight);
+           n=cotangent(v.n,tile.detail*.9,dx,dy,s,t);
+           rough=mix(rough,tile.roughness,.9);
+       }
+   }else if kind>=29u&&!model_slot{
+       let slot=fixed_layer(kind);
+       if loaded(slot)||(kind<32u&&surfaces.layer[slot].x>0.){
+           let sample=baked(v.props.w,v.uv,max(length(ds),length(dt)));
+           let flags=u32(surfaces.layer[slot].z);
+           n=cotangent(v.n,sample.detail*.93,dx,dy,ds,dt);
+           base*=sample.base;
+           rough=sample.roughness;
+           metal=sample.metal;
+           if (flags&2u)!=0u{
+               organic=true;
+               canopy=!understory(kind);
+               n=normalize(mix(v.n,n,select(.36,.48,canopy)));
+               if canopy{
+                   // Tree crowns encode a linear multiplier over the
+                   // scan. Undo the RGB conversion on this factor.
+                   base=sample.base*sqrt(max(vec3f(0.),v.albedo.rgb));
+               }else{
+                   base*=vec3f(1.03,1.02,.943);
+               }
+               rough=max(.56,rough);metal=0.;
+           }
+           if kind>=32u&&(slot==10u||slot==11u){
+              let stone=baked(2u,axis_uv(v.p,v.n)*.64,max(length(dx),length(dy))*.64);
+              n=normalize(n+(stone.detail.x*normalize(dx)+stone.detail.y*normalize(dy))*.44);
+              base*=vec3f(1.81,1.94,2.18)*(.79+stone.base*1.74);
+              rough=max(rough,.68);
+           }
+           if kind>=32u&&slot==23u{
+               let dye=v.albedo.rgb;
+               let canvas=mix(vec3f(.863,.816,.67),dye*1.22,smoothstep(.022,.134,abs(sample.base.r-sample.base.b)));
+               base=canvas*max(.042,luma(sample.base))*(1.203+smoothstep(.04,.33,luma(sample.base)));
+               rough=max(.58,rough);
+           }
+           if (flags&8u)!=0u{
+               let coat=fur(v.data.y);
+               base*=mix(vec3f(.88,.949,.98),coat*2.41,.574);
+               let value=max(.0,luma(sample.base));
+               if v.data.y<.176 {base=mix(base,vec3f(.836,.795,.726)*sqrt(value)*1.34,.84);}
+               if v.data.y>.81 {base=mix(base,vec3f(.866,.79,.73)*value,.56);}
+               rough=mix(.61,rough,.51);
+           }
+       }
+   }
+   if model_slot&&kind<192u{
+       let slot=kind-64u;
+       if surfaces.layer[slot].x>0.{
+           let sample=baked(slot,v.uv,max(length(ds),length(dt)));
+           base*=sample.base;
+           n=cotangent(n,sample.detail,dx,dy,ds,dt);
+           rough*=sample.roughness;
+           metal*=sample.metal;
+           if (u32(surfaces.layer[slot].z)&2u)!=0u{
+               // Thin foliage cards use the same two-sided diffuse and
+               // transmission as terrain foliage. Face the visible side.
+               organic=true;
+               canopy=true;
+               n=normalize(mix(v.n,n,.58)+vec3f(0.,.0001,0.));
+               n=select(n,-n,dot(n,V)<0.);
+               metal=0.;
+               rough=max(.51,rough);
+           }
+       }
+   }
+   if kind==17u{
+       let crag=detail_tex(vec2f(v.p.x+v.p.z*.478,v.p.y)*vec2f(.008,.0046),.54);
+       let rock=triplanar(v.p*vec3f(.023,.013,.023),v.n,1.21);
+       let snow=smoothstep(38.,56.,v.p.y+16.*(crag.r-.5))*smoothstep(.16,.72,v.n.y+.58*(rock.b-.5));
+       base=mix(base*(.541+.8*crag.g)*(.6+.677*rock.r),vec3f(.667,.713,.744),snow);
+       n=normalize(v.n+(rock.rgb-.5)*.58);
+       rough=.826;
+   }
+   if kind==10u&&loaded(9u){
+       let grain=baked(9u,v.uv*1.4,max(length(ds),length(dt))*1.4);
+       let wear=detail_tex(vec2f(v.uv.x*1.63,v.uv.y*.37)+v.data.y,lod);
+       let varnish=vec3f(.274,.236,.204)+grain.base*.71;
+       base*=varnish*(.89+wear.b*.24);
+       base=mix(base,vec3f(.078,.048,.021),.52*smoothstep(.561,.797,wear.r));
+       n=cotangent(v.n,grain.detail*.83,dx,dy,ds,dt);
+       rough=grain.roughness;
+   }
+   if kind==6u&&v.data.x<1000.{
+       base*=.684;
+       metal=max(metal,.83);
+   }
+   if cloth&&loaded(8u)&&dist<22.{
+       let panel=kind==20u;
+       let rate=select(3.,.93,panel);
+       let textile=baked(8u,v.uv*rate,max(length(ds),length(dt))*rate);
+       n=cotangent(n,clamp(textile.detail*select(.41,4.13,panel),vec2f(-.49),vec2f(.49)),dx,dy,ds,dt);
+       rough=select(.83,clamp(.31+textile.roughness*.62,.59,.94),panel);
+       base*=select(.65+.58*textile.base,clamp(1.+(textile.base-.708)*3.2,vec3f(.62),vec3f(1.3)),panel);
+   }
+   if organic{
+       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087,lod+.9);
+       base*=.72+.36*fleck.b+.22*fleck.a;
+       if canopy&&!model_slot{
+           let warmth=smoothstep(.35,.894,.61*fleck.r+.31*fleck.a+.291*v.albedo.r);
+           base*=mix(vec3f(.83,.88,1.23),vec3f(1.30,.99,.78),warmth);
+       }
+       if kind==3u||kind==23u{
+           let streak=detail_tex((v.p.xz+v.p.y)*.86,lod+1.83);
+           n=normalize(n+(streak.rgb-.5)*.52);
+           base*=.86+.34*smoothstep(.351,.639,streak.a);
+       }
+   }
+   if cloth&&dist<12.{
+       let uv=select(v.p.xy*1.514,v.uv*.896+vec2f(v.data.y,.0),kind==20u);
+       let span=max(length(ds),length(dt));
+       let weave=detail_tex(uv,select(lod+2.6,log2(max(1.,span*214.)),kind==20u));
+       base*=select(.944+.121*weave.a,.648+.31*weave.a+.39*weave.b,kind==20u);
+   }
+   var custom_emission=vec3f(0.);
+   // authored surface evaluation
+   if f.storm.w>.0001{
+       let grain=noise(v.p.xz*4.2+v.p.y*.92);
+       let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
+       let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
+       base=mix(base,vec3f(.66,.75,.81)*(.89+.19*grain),coverage);
+       n=normalize(mix(n,vec3f(0.,1.,0.),coverage*.41));
+       rough=mix(rough,.84,coverage);
+       metal*=1.-coverage;
+       wetness*=1.-coverage;
+   }
+   if layer.family==2u||layer.family==4u||layer.family==5u||layer.family==6u{
+       n=select(n,-n,dot(n,V)<0.);
+   }
+   if layer.family==2u{
+       rough=mix(rough,layer.rough,layer.weight);
+       metal*=1.-layer.weight;
+   }
+   if layer.family==6u{
+       metal*=1.-layer.weight;
+       rough=max(rough,.51*layer.weight);
+   }
+   base*=1.-.19*wetness;
+   rough=mix(rough,max(.118,rough*.384),wetness);
+   // Gather first so sun, shadow and local light results need not stay
+   // live across the eight probe taps.
+   var bounce=vec3f(.296,.321,.351);
+   // Fold I(n) + t I(-n) into (1+t) I(n (1-t)/(1+t)) for
+   // first-order probe irradiance. This also broadens tap selection
+   // on thin foliage, with one gather for both sides.
+   let diffuse_n=select(n,n*((1.-.56)/(1.+.56)),canopy);
+   if allow_light{
+       if f.settings.w!=3u{
+           // Beyond the probe volume use the directional sky instead of
+           // smearing the lighting at the last cell over distant objects.
+           let cell=(v.p-f.grid0.xyz)/grid_spacing(0u);
+           let edge=min(cell,vec3f(f.dims0.xyz)-1.-cell);
+           let outside=sat(-min(edge.x,min(edge.y,edge.z))*.66);
+           if outside>=1.{
+               // Once fully outside both grids the clamped field has zero
+               // weight. Avoid reading 8 neighboring probes per fragment.
+               bounce=environment_diffuse(diffuse_n);
+           }else{
+               bounce=indirect(v.p,diffuse_n);
+               if outside>.0{bounce=mix(bounce,environment_diffuse(diffuse_n),outside);}
+           }
+       }else{
+           bounce=indirect(v.p,diffuse_n);
+       }
+   }
+   let ndl=dot(n,f.sun.xyz);
+   let sun=scene_sun(v.p);
+   let shadow_n=select(n,n*clamp(ndl*5.,-1.,1.),canopy);
+   let shade=select(1.,umbra(v.p,shadow_n,true),allow_light);
+   let trans=select(0.,.29,organic||cloth||kind==11u);
+   // Reflection and transmission integrate opposite hemispheres. Approximate
+   // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
+   let leaf_dot=dot(n,V);
+   var lambert=vec3f(sat(ndl)+trans*sat(-ndl));
+   if canopy{
+       let facing=smoothstep(-.49,.49,leaf_dot);
+       let front=sat((.19+ndl)*(1./1.19));
+       let back=sat((.19-ndl)*(1./1.19));
+       let forward=sq(sq(sat(.5-.5*dot(f.sun.xyz,V))));
+       let through=vec3f(.96,1.,.64)*(.52+.47*forward);
+       lambert=vec3f(mix(back,front,facing))+through*mix(front,back,facing);
+   }
+   var f0=mix(vec3f(.039+.039*wetness),base,metal);
+   if layer.family==2u||layer.family==3u||layer.family==4u{
+       f0=mix(f0,vec3f(layer.reflectance),layer.weight);
+   }
+   let local=local_brdf(v.p,n,V,f0,rough);
+   let diffuse=base*(1.-metal*.698);
+   var direct=diffuse*(sun*shade*lambert+local.diffuse)*.31831;
+   var gi=diffuse*bounce*ao;
+   if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);}
+   let reflected=reflect(-V,n);let nv=sat(select(leaf_dot,abs(leaf_dot),canopy));
+   var distant=vec3f(0.);
+   if f.sky.x>.5{distant=environment_lobe(reflected,rough);}
+   else{distant=sky_light(reflected);}
+   let sky_visibility=select(sat(.18+reflected.y*.897),1.,f.trail.w>.5&&f.sky.w>.5);
+   var env_ref=mix(bounce*.57,distant*.526,sky_visibility);
+   let fresnel=f0+(1.-f0)*pow(1.-nv,5.);
+   var split=fresnel*(1.-rough*.72);
+   if f.sky.w>.5{
+       env_ref=mix(bounce,distant,sky_visibility);
+       split=environment_brdf(nv,rough,f0);
+   }
+   let local_env=local_environment(v.p,reflected,rough);
+   let far_env=env_ref;
+   env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
+   let brdf=local.glossy+specular(n,V,f.sun.xyz,f0,rough)*sun*shade;
+   var spec=(brdf+split*env_ref*ao)*select(1.,.244+wetness*.648,kind==1u||organic);
+   // Thin layers are evaluated in the lighting pass. Their contributions
+   // stay separate in the direct, indirect and specular diagnostics.
+   if model_slot&&layer.family==1u {
+       let coat_f=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
+       let beneath=1.-layer.weight*coat_f;
+       var sky_coat=far_env;
+       if f.sky.x>.5{sky_coat=environment_lobe(reflected,layer.rough);}
+       let coat_env=local_environment(v.p,reflected,layer.rough);
+       sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
+       var coat_weight=vec3f(coat_f*(1.-layer.rough*.72));
+       if f.sky.w>.5{coat_weight=environment_brdf(nv,layer.rough,vec3f(layer.reflectance));}
+       let highlight=specular(n,V,f.sun.xyz,vec3f(layer.reflectance),layer.rough)*sun*shade;
+       let lamps=local_brdf(v.p,n,V,vec3f(layer.reflectance),layer.rough);
+       direct*=beneath;
+       gi*=beneath;
+       spec=spec*beneath+layer.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
+   }else if model_slot&&layer.family==2u{
+       // The transparent pipeline uses straight alpha. Preserve the
+       // reflected lobe as the destination shows through at grazing angles.
+       let pane=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),V)));
+       direct*=1.-.86*layer.weight;
+       gi*=1.-.76*layer.weight;
+       spec/=max(.035,pane);
+   }else if model_slot&&layer.family==3u{
+       // Channel-dependent wrap approximates shallow subsurface scattering.
+       let width=vec3f(.48,.23,.16)*(.65+layer.rough);
+       let wrap=clamp((vec3f(ndl)+width)/(1.+width),vec3f(0.),vec3f(1.));
+       let rim=vec3f(.34,.073,.028)*sat(-ndl)*pow(sat(dot(-f.sun.xyz,V)),4.);
+       direct+=diffuse*sun*shade*.31831*layer.weight*(wrap-vec3f(sat(ndl))+rim);
+       spec*=1.-.19*layer.weight;
+   }
+   if model_slot&&layer.family==4u {
+       // The V axis follows fibers. A broad, pigment-tinted secondary
+       // lobe sits alongside a narrow specular streak along the tangent.
+       let tangent=dx*dt.x-dy*ds.x;
+       let fall=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(n.y)>.95);
+       let along=select(cross(n,fall),tangent,dot(tangent,tangent)>1e-13);
+       let strand=normalize(along+.045*n);
+       let h=normalize(V+f.sun.xyz+vec3f(1e-12));
+       let facing=dot(strand,h);
+       let sharp=exp2(-sq(facing-.07)*mix(107.,10.,layer.rough));
+       let wide=exp2(-sq(facing+.18)*mix(41.,5.,layer.rough));
+       let strand_light=sun*shade*(.28+.72*sat(ndl))+.37*local.diffuse;
+       spec=spec*(1.-.48*layer.weight)+layer.weight*strand_light*(sharp*layer.reflectance+wide*sqrt(max(vec3f(0.),base))*.071);
+       direct+=layer.weight*base*sun*shade*.079*sat(-ndl);
+   }else if layer.family==5u{
+       // Grazing-angle fabric sheen and a soft diffuse terminator.
+       let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
+       spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
+       direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
+   }
+   var glow=vec3f(0.);
+   if model_slot{
+       glow=v.dye.xyz;
+       let glow_slot=v.props.w&255u;
+       if glow_slot<128u&&surfaces.layer[glow_slot].x>0.{
+           glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+       }
+   }
+   if kind==15u{
+       var power=1.;
+       if v.props.w!=0u{
+           power=0.;
+           if v.props.w<=f.counts.z{power=sat(lights[v.props.w-1u].color_watts.w);}
+       }
+       glow=base*3.61*power;
+   }
+   var c=direct+gi+spec+glow+custom_emission;
+   if body{
+      let rim=pow(1.-nv,2.);
+      c+=base*.049+v.dye.rgb*(.014+v.data.z*rim*.327*smoothstep(5.,14.,dist));
+      c+=v.data.w*(.1+.9*rim)*vec3f(.088,.043,.014);
+   }
+   if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
+   c=atmosphere(v.p,c,-V,dist);
+   switch f.settings.z{
+      case 1u:{c=direct;}
+      case 2u:{c=gi;}
+      case 3u:{c=spec;}
+      case 5u:{c=.5+.5*n;}
+      case 6u:{c=vec3f(shade);}
+      case 7u:{c=base;}
+      case 8u:{c=bounce;}
+      case 9u:{c=v.p+vec3f(96.);}
+      case 10u:{c=glow;}
+      case 11u:{c=vec3f(v.pos.w); if v.pos.w>0.{c=vec3f(1./v.pos.w);}}
+      case 13u:{c=atmosphere(v.p,vec3f(0.),-V,dist);}
+      case 14u:{c=n;}
+      case 15u:{c=vec3f(rough,metal,ao);}
+      case 17u:{c=local_env.rgb;}
+      case 18u:{c=vec3f(shade,cloud_shadow(v.p),aerial_transmittance(f.eye.xyz,v.p,dist));}
+      default:{}
+   }
+   let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
+   let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&luma(glow)>.25));
+   var o:Pixel;
+   let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.);
+   o.color=vec4f(min(c,vec3f(ceiling)),1.);
+   // Screen reflections are sharp. Rough models use the prefiltered sky.
+   var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
+   if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
+   if layer.family==1u{reflection=max(reflection,.44*layer.weight*(1.-smoothstep(.075,.29,layer.rough)));}
+   o.motion=vec4f(velocity,reactive,reflection);
+   /*OE_NORMAL_OUT*/
+   return o;
+}
+@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false);}
+@fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true);}
+@fragment fn transparent(v:Varying)->Pixel{
+   let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+   let coverage=model_alpha(v.props.z,v.uv,span)*v.vertex_mask;
+   var out=shade_surface(v,true);
+   let layer=coating(v.props.w);
+   var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   if layer.family==2u{
+       let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
+       alpha*=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),eye)));
+   }
+   if coverage<v.dye.w||alpha<.005{discard;}
+   out.color.a=alpha;
+   out.motion=vec4f(out.motion.xy,.93,alpha);
+   return out;
+}
+fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
+fn painted_sky(d:vec3f)->vec3f{
+   if f.sky.x>.5{return panorama(d,0.);}
+   var sky=integrated_sky(d);
+   let aa=.61/max(1.,f.lens.x);
+   let r=.00465;
+   // Angular source disks. Clip the display radiance of the sun (never
+   // its incident energy) to keep subpixel highlights stable under TAA.
+   if f.solar.w>0.&&dot(f.sun.xyz,f.solar.xyz)>.999{
+       let disk=1.-smoothstep(r-aa,r+aa,length(d-f.solar.xyz));
+       sky+=min(f.direct.rgb*24.,vec3f(160.))*disk;
+   }
+   if f.lunar.y> -r&&dot(d,f.lunar.xyz)>.9998&&f.lunar.w>.0001{
+       let t=(d-f.lunar.xyz)/r;
+       let normal=t-f.lunar.xyz*sqrt(sat(1.-dot(t,t)));
+       let reflected=max(0.,dot(normal,f.solar.xyz));
+       let disk=1.-smoothstep(1.-aa/r,1.+aa/r,length(t));
+       let power=select(vec3f(.32),min(vec3f(4.),f.direct.rgb*34./max(.12,f.lunar.w)),dot(f.sun.xyz,f.lunar.xyz)>.999);
+       sky+=disk*reflected*power;
+   }
+   if f.weather.y>.0001&&d.y>0.{
+       let q=cloud_uv(f.eye.xyz,d);
+       // At low elevation a pixel spans whole noise cells. Filter their
+       // contribution toward the mean, fading out before cloud_uv clamps.
+       let footprint=.0025*max(24.,580.+f.aerial.z-f.eye.y)/max(1.,f.lens.x*d.y*d.y);
+       let unresolved=smoothstep(vec2f(.09),vec2f(1.12),footprint*vec2f(1.,4.21));
+       let samples=vec2f(fbm(q),fbm(q*4.21+noise(q)));
+       let field=.5+dot((samples-.5)*(1.-unresolved),vec2f(.78,.22));
+       let cover=smoothstep(.76-.47*f.weather.y,.93-.44*f.weather.y,field)*smoothstep(.05,.119,d.y);
+       let mu=sat(dot(d,f.sun.xyz));
+       let scattered=sky_ambient()+sunlight()*(.094+.25*mu*mu*mu);
+       sky=mix(sky,scattered*(1.-.55*smoothstep(.41,.88,field)),cover);
+   }
+   return sky;
+}
+@fragment fn sky(v:Quad)->Pixel{
+   let d=normalize(point(v.uv,.9995)-f.eye.xyz);
+   let c=painted_sky(d);
+   var o:Pixel;
+   o.color=vec4f(select(c,vec3f(0.),f.settings.z>0u&&f.settings.z!=13u),1.);
+   o.motion=vec4f(v.uv-uv_for(f.previous*vec4f(f.eye.xyz+d*480.,1.)),.236,0.);
+   return o;
+}

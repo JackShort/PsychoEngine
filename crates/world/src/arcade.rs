@@ -1,0 +1,663 @@
+//! Interpolated world-space poses for scripted scenes.
+use crate::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json,Value};
+use std::collections::BTreeMap;
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct Presentation{
+ #[serde(default,skip_serializing_if="Option::is_none")] pub light:Option<Light>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub emitter:Option<illumination::Emission>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub animation:Option<crate::visual::Animation>,
+ pub translation:[f32;3],pub rotation:[f32;4],pub scale:[f32;3],pub visible:bool,
+ pub clip:Option<String>,pub seconds:f32,pub tint:[f32;3],pub emission:f32,pub opacity:f32,
+}
+impl Default for Presentation{
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.}}
+}
+impl State {
+ pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
+    let frame=self.host()?;
+    let current=frame.poses.get(id)?;
+    let mut pose=current.sample(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.));
+    pose.visible&=frame.physics.pose(id).is_none_or(|b|b.enabled);
+    Some(pose)
+ }
+}
+use glam::{Quat,Vec3};
+use physics::{PhysicsQuery,ContactPhase};
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Default)]
+#[serde(rename_all="camelCase",deny_unknown_fields,default)]
+pub struct Driver{
+    /// Per-actor data sent to the game, e.g. patrol speed or a pool index.
+    pub data:Value,
+    pub hidden:bool,
+    pub receive:Option<bool>,
+    #[serde(skip_serializing_if="Option::is_none")]pub pool:Option<String>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub components:BTreeMap<String,Value>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub bindings:BTreeMap<String,crate::sdk::Binding>,
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Default)]
+#[serde(rename_all="camelCase",deny_unknown_fields,default)]
+pub struct Play{
+    #[serde(skip_serializing_if="Option::is_none")]pub navigation:Option<crate::navigation::walk::Config>,
+    #[serde(skip_serializing_if="Option::is_none")]pub levels:Option<crate::levels::Config>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugins:BTreeMap<String,crate::plugins::Plugin>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugin_budgets:BTreeMap<String,crate::plugins::simulation::FuelBudget>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugin_inputs:BTreeMap<String,crate::plugins::simulation::config::Input>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub extension_requirements:BTreeMap<String,crate::plugins::Requirement>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub bindings:BTreeMap<String,crate::plugins::simulation::Attachments>,
+    #[serde(skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Config>,
+    #[serde(skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Config>,
+    pub state:Value,
+    pub ui:Value,pub controls:Value,pub audio:Value,
+    pub physics:PhysicsConfig,
+    /// Runtime-only projection from the checked cell directory.
+    #[serde(skip)] pub cell_solids:crate::levels::window::Solids,
+}
+impl Play {
+    pub fn validate(&self)->Result<()>{
+        self.physics.validate()?;
+        if let Some(cfg)=&self.navigation{cfg.validate()?}
+        crate::audio::validate_play(self)?;
+        crate::audio::EventBank::compile(&self.audio)?;
+        if let Some(npc)=&self.npc{npc.validate()?}
+        for (k,v) in [("state",&self.state),("ui",&self.ui),("controls",&self.controls),("audio",&self.audio)]{
+            let kib=if k=="audio"&&v.get("graphs").is_some(){128}else{32};
+            if !v.is_null()&&(!v.is_object()||v.to_string().len()>kib*1024){return Err(format!("play.{k} must be an object up to {kib} KiB"))}
+        }
+        Ok(())
+    }
+}
+#[derive(Clone,Debug)]
+pub struct Stage{
+    pub subjects:Vec<crate::visual::ensemble::Placement>,
+    pub walk:Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
+    pub level:Option<crate::levels::Context>,
+    pub plugins:Result<crate::plugins::Plan>,
+    pub audio:crate::audio::Sources,
+    pub sound_bank:Result<crate::audio::EventBank>,
+    pub npc:Option<crate::npc::Plan>,
+    pub weather:crate::climate::Weather,
+    pub atmosphere:crate::climate::Atmosphere,
+    pub day_cycle:f32,
+    pub plan:Option<crate::sdk::Plan>,
+    pub timelines:crate::visual::Timelines,
+    pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
+}
+impl Stage{
+    pub fn from_project(p:&Project)->Self{
+        let actors=p.scene.entities.iter().filter_map(|e|{
+            let c=&e.components;
+            let driver=c.driver.clone().or_else(||(c.body.is_some()||!c.extensions.is_empty()).then(Driver::default))?;
+            Some((e.id.clone(),driver))
+        }).collect();
+        let plugins=crate::plugins::Plan::from_project(p);
+        let subjects=if p.game.passive.is_some() && plugins.is_ok(){
+            crate::visual::ensemble::placements(p).unwrap_or_default()
+        }else{vec![]};
+        let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors}
+    }
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct Lens{
+    pub eye:[f32;3],pub target:[f32;3],pub fov:f32,
+    #[serde(default)] pub roll:f32,
+    #[serde(default)] pub cut:bool,
+    #[serde(default)] pub focus:f32,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub grade:Option<crate::grading::Grade>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub optics:Option<crate::grading::Optics>,
+}
+impl Lens{
+    pub fn validate(&self)->Result<()>{
+        if let Some(g)=self.grade{g.validate()?}
+        if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
+        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)||(Vec3::from_array(self.eye)-Vec3::from_array(self.target)).length_squared()<0.0001
+            ||!(5.0..=155.).contains(&self.fov)||self.roll.abs()>100.||!(0.0..=10000.).contains(&self.focus){
+            return Err("camera requires distinct eye and target, FOV 5–155 degrees and finite roll/focus".into())
+        }
+        Ok(())
+    }
+    pub fn interpolated(&self,old:&Self,alpha:f32)->Self{
+        if self.cut||alpha>=1.{return self.clone()}
+        let blend=|a,b|(Vec3::from_array(a).lerp(Vec3::from_array(b),alpha)).to_array();
+        let lerp=|a:f32,b:f32|a+(b-a)*alpha;
+        let grade=match (old.grade,self.grade){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.grade};
+        let optics=match (old.optics,self.optics){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.optics};
+        let result=Self{grade,optics,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
+            roll:lerp(old.roll,self.roll),focus:lerp(old.focus,self.focus),cut:false};
+        if result.validate().is_ok(){result}else{self.clone()}
+    }
+}
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase")]
+pub struct Arcade{
+    #[serde(default,skip_serializing_if="crate::audio::Transport::is_empty")]
+    pub sounds:crate::audio::Transport,
+    #[serde(default,skip_serializing_if="crate::audio::SoundTimeline::is_empty")]
+    pub sound_timeline:crate::audio::SoundTimeline,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub navigation:Option<crate::navigation::walk::Agents>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub level:Option<crate::levels::Active>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugins:BTreeMap<String,crate::plugins::Reply>,
+    #[serde(default,skip_serializing_if="crate::plugins::simulation::Storage::is_empty")]pub extensions:crate::plugins::simulation::Storage,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Storage>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub locks:Option<Locks>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub weather:Option<crate::climate::Weather>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub weather_blend:Option<crate::climate::Transition>,
+    pub state:Value,pub ui:Value,
+    pub camera:Lens,pub previous_camera:Lens,
+    pub controls:BTreeMap<String,i16>,
+    pub physics:Physics,
+    pub poses:BTreeMap<String,Presentation>,
+    pub previous:BTreeMap<String,Presentation>,
+    #[serde(default,skip_serializing_if="crate::visual::joints::History::is_empty")]
+    pub joint_layers:crate::visual::joints::History,
+    #[serde(default,skip_serializing_if="crate::visual::ensemble::Tracks::is_empty")]
+    pub ensemble:crate::visual::ensemble::Tracks,
+    pub hits:Value,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
+}
+// Only finite validated numbers enter an authoritative frame.
+impl Eq for Arcade{}
+#[derive(Debug,Deserialize,Default)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+struct Changes{
+    level:Option<crate::levels::Directive>,
+    distant:BTreeMap<String,crate::levels::cells::Command>,
+    plugins:BTreeMap<String,crate::plugins::Request>,
+    npc:Option<crate::npc::Changes>,
+    weather:Option<crate::climate::WeatherEdit>,
+    state:Option<Value>,camera:Option<Lens>,ui:Option<Value>,
+    actors:BTreeMap<String,Change>,
+    events:Vec<Signal>,
+    sounds:Vec<Value>,
+    queries:BTreeMap<String,Value>,
+    finish:Option<Finish>,
+}
+#[derive(Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finish{win:bool,reason:String}
+#[derive(Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signal{kind:String,#[serde(default)]detail:Value}
+#[derive(Debug,Deserialize,Default)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+struct Change{
+    navigate:Option<crate::navigation::walk::Goal>,
+    light:Option<illumination::LightEdit>,emitter:Option<illumination::EmitterEdit>,
+    animation:Option<crate::visual::AnimationChange>,
+    translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
+    visible:Option<bool>,tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
+    emission:Option<f32>,opacity:Option<f32>,enabled:Option<bool>,snap:bool,
+    velocity:Option<[f32;3]>,angular_velocity:Option<[f32;3]>,
+    impulse:Option<[f32;3]>,force:Option<[f32;3]>,torque:Option<[f32;3]>,
+    mass:Option<f32>,inertia:Option<[f32;3]>,inertia_orientation:Option<[f32;4]>,center_of_mass:Option<[f32;3]>,
+    mass_properties:Option<physics::MassProperties>,
+    actions:Vec<BodyAction>,
+}
+impl Change {
+    // Rotation alone composes with a controller's translation. A competing
+    // target, enabled-state edit or velocity would silently replace one owner.
+    fn changes_controller(&self)->bool {
+        self.translation.is_some() || self.velocity.is_some() || self.angular_velocity.is_some()
+            || self.enabled.is_some() || self.actions.iter().any(|a| matches!(a,
+                BodyAction::MoveAndSlide(_) | BodyAction::KinematicTarget{..}
+                | BodyAction::Teleport{..} | BodyAction::Velocity(_)
+                | BodyAction::AngularVelocity(_) | BodyAction::Enabled(_)))
+    }
+    // All property fields constitute one mutation before other body actions.
+    fn take_mass(&mut self)->Result<Option<physics::MassProperties>>{
+        let short=physics::MassProperties{
+            mass:self.mass.take(),inertia:self.inertia.take(),inertia_orientation:self.inertia_orientation.take(),
+            center_of_mass:self.center_of_mass.take(),
+            ..Default::default()
+        };
+        let mut patch=self.mass_properties.take();
+        if !short.empty() && patch.replace(short).is_some(){return Err("conflicting mass property writes".into())}
+        let mut duplicate=false;
+        self.actions.retain(|a|{
+            if let BodyAction::MassProperties(v)=a{duplicate|=patch.replace(*v).is_some();false}else{true}
+        });
+        if duplicate{return Err("conflicting mass property writes".into())}
+        Ok(patch)
+    }
+    fn changes_mass(&self)->bool {
+        self.mass_properties.is_some()||self.mass.is_some()||self.inertia.is_some()||self.inertia_orientation.is_some()||self.center_of_mass.is_some()
+            ||self.actions.iter().any(|a|matches!(a,BodyAction::MassProperties(_)))
+    }
+}
+impl Presentation{
+    pub fn sample(&self,old:&Self,t:f32)->Self{
+        if t>=1.||self.visible!=old.visible{return self.clone()}
+        let mix=|a,b|Vec3::from_array(a).lerp(Vec3::from_array(b),t).to_array();
+        let q=Quat::from_array(old.rotation).slerp(Quat::from_array(self.rotation),t);
+        let jumped=self.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|g|g.jumped);
+        let sec=if !jumped&&self.clip==old.clip&&self.seconds>=old.seconds{old.seconds+(self.seconds-old.seconds)*t}else{self.seconds};
+        Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation:q.to_array(),scale:mix(old.scale,self.scale),
+            seconds:sec,tint:mix(old.tint,self.tint),emission:old.emission+(self.emission-old.emission)*t,
+            opacity:old.opacity+(self.opacity-old.opacity)*t,..self.clone()}
+    }
+    fn validate(&self)->Result<()>{
+        let ok=|a:&[f32],lo,hi|a.iter().all(|v| (lo..=hi).contains(v));
+        if !ok(&self.translation,-10000.,10000.)||!ok(&self.scale,0.0001,1000.)||!ok(&self.tint,0.,64.)||
+            !ok(&[self.emission],0.,1e4)||!ok(&[self.opacity],0.,1.)||!ok(&[self.seconds],0.,1e6)||
+            !(0.999..=1.001).contains(&Quat::from_array(self.rotation).length_squared())||self.clip.as_ref().is_some_and(|s| s.len()>160){
+            return Err("invalid dynamic transform, material or animation value".into())
+        }
+        Ok(())
+    }
+}
+impl Arcade{
+    pub fn start(p:&Project,stage:&Stage,config:&Play)->Result<Self>{
+        config.validate()?;
+        let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
+        let navigation=stage.walk.as_ref().map_err(Clone::clone)?.as_ref().map(|_|crate::navigation::walk::Agents::default());
+        let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
+            Lens{eye:p.position(e),target:lens.target,fov:lens.fov,grade:lens.grade,optics:lens.optics,roll:0.,focus:0.,cut:true}
+        })).or_else(||p.game.passive.as_ref().map(|_|Lens{
+            eye:[0.,1.,0.],target:[0.,0.,0.],fov:60.,grade:None,optics:None,roll:0.,focus:0.,cut:true
+        })).ok_or("a scripted world needs an opening Camera")?;
+        camera.validate()?;
+        let mut physics=Physics::new(config.physics.clone())?;
+        let mut poses=BTreeMap::new();
+        for e in &p.scene.entities{
+            let c=&e.components;
+            let Some(actor)=stage.actors.get(&e.id)else{continue};
+            if e.parent.is_some(){return Err(format!("{}: Body and Driver belong on scene roots",e.id))}
+            let mut t=c.transform.translation;
+            t[1]+=stage.terrain.height(t[0],t[2]);
+            let rotation=Quat::from_array(c.transform.rotation).normalize().to_array();
+            if let Some(b)=&c.body{physics.insert(&e.id,b,t,rotation)?;}
+            let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,scale:c.transform.scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
+                clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
+            pose.validate()?;
+            poses.insert(e.id.clone(),pose);
+        }
+        config.cell_solids.install(&mut physics)?;
+        physics.validate()?;
+        let state=if config.state.is_null(){json!({})}else{config.state.clone()};
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,state,
+            ui:json!({}),controls:Default::default(),hits:json!({})};
+        if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
+        if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
+        game.center_cells(stage)?;
+        Ok(game)
+    }
+    pub fn hud(&self)->Value{
+        let mut view=self.ui.clone();
+        if !self.sounds.is_empty(){view["soundCursors"]=self.sounds.snapshot()}
+        else if let Some(v)=view.as_object_mut(){v.remove("soundCursors");}
+        view["camera"]=json!(&self.camera);
+        if let Some(level)=&self.level{view["level"]=level.summary()}
+        view
+    }
+    pub fn actor(&self,key:&str)->Option<Value>{
+        let mut actor=self.raw_actor(key)?;
+        if let Some(evidence)=self.npc.as_ref().and_then(|s|s.inspect(key)){actor["npc"]=evidence}
+        Some(actor)
+    }
+    pub(crate) fn raw_actor(&self,key:&str)->Option<Value>{
+        let pose=self.poses.get(key)?;
+        let mut actor=json!(pose);
+        if let Some(r)=self.navigation.as_ref().and_then(|s|s.report(key)){actor["navigation"]=r;}
+        if let Some(body)=self.physics.pose(key){
+            actor.as_object_mut()?.extend(serde_json::to_value(body).ok()?.as_object()?.clone());
+            let def=self.physics.body(key)?;
+            actor["mass"]=json!(def.mass);
+            actor["inertia"]=json!(self.physics.principal_inertia(key)?);
+            actor["inertiaOrientation"]=json!(self.physics.principal_orientation(key)?);
+            actor["centerOfMass"]=json!(def.center_of_mass);
+            actor["worldCenterOfMass"]=json!(self.physics.center_of_mass(key)?);
+            actor["autoInertia"]=json!(def.inertia.is_none());
+        }
+        Some(actor)
+    }
+    pub(crate) fn frame(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>)->Result<Value>{
+        let mut actors=serde_json::Map::new();
+        let view=stage.plan.as_ref().and_then(crate::sdk::Plan::pose_view);
+        let mut receiving=0;
+        for (key,spec) in &stage.actors{
+            if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(key)){continue}
+            if !spec.receive.unwrap_or_else(||!self.physics.body(key).is_some_and(|b|b.kind==BodyKind::Static)){continue}
+            receiving+=1;
+            if let Some(view)=view{
+                if !view.empty(){
+                    let pose=self.poses.get(key).ok_or("missing scripted actor")?;
+                    actors.insert(key.clone(),view.pose(pose,spec));
+                }
+                continue
+            }
+            let mut actor=self.raw_actor(key).ok_or("missing scripted actor")?;
+            stage.timelines.decorate(key,&mut actor,self.previous.get(key),&self.poses[key])?;
+            actor["data"]=spec.data.clone();
+            if let Some(handle)=self.level_handle(stage,key){actor["handle"]=json!(handle)}
+            actors.insert(key.clone(),actor);
+        }
+        let mut held=serde_json::Map::new();let mut pressed=serde_json::Map::new();let mut released=serde_json::Map::new();
+        for (key,v) in &self.controls{
+            held.insert(key.clone(),json!(*v as f64/1000.));
+            if *v!=0&&previous.get(key).copied().unwrap_or(0)==0{pressed.insert(key.clone(),json!(true));}
+        }
+        for (key,v) in previous{
+            if *v!=0&&self.controls.get(key).copied().unwrap_or(0)==0{released.insert(key.clone(),json!(true));}
+        }
+        let contacts=self.physics.pending_contacts();
+        if contacts.len()>1024||receiving>512{return Err("gameplay input exceeds 512 active actors or 1024 contacts, filter layers or disable Driver.receive".into())}
+        let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
+            "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
+        frame["actors"]=Value::Object(actors);
+        if !self.sounds.is_empty(){frame["soundCursors"]=self.sounds.snapshot()}
+        let bank=stage.sound_bank.as_ref().map_err(Clone::clone)?;
+        if bank.has_parameters(){frame["soundParameters"]=self.sound_timeline.parameters(bank,tick)}
+        if let Some(level)=self.level_view(stage){frame["level"]=level}
+        if !stage.plugins.as_ref().map_err(Clone::clone)?.is_empty(){frame["plugins"]=json!(self.plugins)}
+        if let Some(npc)=&self.npc{frame["npc"]=npc.frame()?;}
+        frame["weather"]=json!(self.weather(stage));
+        Ok(frame)
+    }
+    pub(crate) fn edit_actor(&mut self,id:&str,v:Value)->Result<()>{
+        let mut c:Change=serde_json::from_value(v).map_err(|e|e.to_string())?;
+        c.snap=true;
+        self.apply(id,c)
+    }
+    fn apply(&mut self,id:&str,mut c:Change)->Result<()>{
+        if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
+        if let Some(patch)=c.take_mass()?{c.actions.insert(0,BodyAction::MassProperties(patch))}
+        let pose=self.poses.get_mut(id).ok_or_else(||format!("unknown driver {id}"))?;
+        if let Some(v)=c.rotation{
+            let q=Quat::from_array(v);if !q.is_finite()||q.length_squared()<0.000001{return Err("degenerate quaternion".into())}
+            pose.rotation=q.normalize().to_array()
+        }
+        if let Some(v)=c.translation{pose.translation=v}
+        if let Some(v)=c.scale{pose.scale=v}
+        if let Some(v)=c.tint{pose.tint=v}
+        if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
+        if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
+        pose.animate(c.clip,c.seconds,c.animation)?;
+        if let Some(v)=c.visible{pose.visible=v}
+        if let Some(v)=c.emission{pose.emission=v}
+        if let Some(v)=c.opacity{pose.opacity=v}
+        pose.validate()?;
+        if let Some(body)=self.physics.body(id){
+            let a=match(body.kind,c.translation,c.rotation){
+                (BodyKind::Kinematic,Some(_),_)|(BodyKind::Kinematic,_,Some(_)) if !c.snap=>
+                    Some(BodyAction::KinematicTarget{translation:pose.translation,rotation:pose.rotation}),
+                (_,Some(_),_)=>Some(BodyAction::Teleport{translation:pose.translation,rotation:pose.rotation}),
+                (_,None,Some(_))=>Some(BodyAction::Rotation(pose.rotation)),
+                _=>None,
+            };
+            if let Some(action)=a{self.physics.apply(id,action)?}
+        }
+        c.actions.extend(c.enabled.map(BodyAction::Enabled));
+        c.actions.extend(c.velocity.map(BodyAction::Velocity));
+        c.actions.extend(c.angular_velocity.map(BodyAction::AngularVelocity));
+        c.actions.extend(c.impulse.map(BodyAction::Impulse));
+        c.actions.extend(c.force.map(BodyAction::Force));
+        c.actions.extend(c.torque.map(BodyAction::Torque));
+        if c.actions.len()>32{return Err("at most 32 physical actions per actor per tick".into())}
+        for a in c.actions{self.physics.apply(id,a)?}
+        if c.snap{self.previous.insert(id.to_string(),pose.clone());}
+        Ok(())
+    }
+    fn record_effects(&mut self,stage:&Stage,step:&mut Step,tick:u32,seed:u32,changes:&mut Changes)->Result<()>{
+        if changes.sounds.len()>32||changes.events.len()>64{return Err("too many events from step".into())}
+        let locked=self.locks.as_ref().is_some_and(|locks|locks.has("audio"));
+        for value in self.sound_timeline.tick(stage,&mut self.sounds,tick,seed,locked,std::mem::take(&mut changes.sounds))?{
+            step.events.push(Event::new(tick,"audio",None,None,None,&value.to_string()));
+        }
+        for signal in changes.events.drain(..){
+            if !valid_id(&signal.kind)||signal.detail.to_string().len()>1024{return Err("invalid game event".into())}
+            step.events.push(Event::new(tick,&format!("game.{}",signal.kind),None,None,None,&signal.detail.to_string()));
+        }
+        Ok(())
+    }
+}
+pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
+    let fields=input.as_object().ok_or("input needs a record of normalized axes")?;
+    if fields.len()>48{return Err("at most 48 axes in an input record".into())}
+    let mut axes=BTreeMap::new();
+    for (name,v) in fields{
+        if name=="uiEvents"{
+            let events=v.as_array().ok_or("uiEvents must be a list")?;
+            if events.len()>32||events.iter().any(|v|!v.is_object())||v.to_string().len()>8192{return Err("invalid UI event list".into())}
+            continue
+        }
+        let value=v.as_f64().ok_or("input action must be a number")?;
+        if !valid_id(name)||!(-1.0..=1.).contains(&value){return Err("invalid control or range, expected -1..1".into())}
+        let n=(value*1000.).round()as i16;
+        if n!=0{axes.insert(name.clone(),n);}
+    }
+    Ok(axes)
+}
+impl State{
+    pub(crate) fn script_tick(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
+        // A private write set contains all effects, including contacts. On any
+        // script or validation error the publicly observable state stays put.
+        let stage=nav.stage.as_deref().ok_or("no scripted stage")?;
+        let mut game=self.play.as_ref().ok_or("missing game state")?.clone();
+        let tick=self.tick+1;
+        let held=game.controls.clone();
+        let mut step=Step::default();
+        for cmd in commands{
+            let accepted=cmd.seat==self.player&&cmd.action==Action::Input;
+            let reason=if cmd.seat!=self.player{"foreign"}else if !accepted{"invalid_action"}else{"accept"};
+            if accepted{game.controls=controls(&cmd.input)?}
+            step.receipts.push(Receipt{tick,id:cmd.id.clone(),accepted,reason:reason.to_string(),per_group:vec![],groups:vec![]});
+        }
+        if !game.locks.as_ref().is_some_and(|v|v.has("weather")) { game.advance_weather(); }
+        for event in game.sounds.advance(tick,game.locks.as_ref().is_some_and(|v|v.has("audio")))?{
+            step.events.push(Event::new(tick,"audio",None,None,None,&event.to_string()));
+        }
+        temp.mark(crate::sdk::Cut::Inputs);
+        game.sense_npc(stage,tick)?;
+        temp.mark(crate::sdk::Cut::Perception);
+        let mut view=game.frame(stage,tick,self.seed,&held)?;
+        view["seat"]=json!(self.player);
+        let messages=commands.iter().filter(|c|c.action==Action::Input&&c.seat==self.player)
+          .filter_map(|c|c.input["uiEvents"].as_array()).flatten().collect::<Vec<_>>();
+        if !messages.is_empty(){
+            if messages.len()>32{return Err("UI event budget exceeded".into())}
+            view["uiEvents"]=json!(messages);
+        }
+        temp.measure(1);
+        let locks=game.locks.clone().unwrap_or_default();
+        let data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
+            crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?
+        }else{rules.frame(&view)?};
+        temp.measure(2);
+        if locks.has("physics")&&!locks.has("scripts"){
+            game.physics.consume_paused_contacts();
+        }
+        let mut changes:Changes=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
+        if let Some(state)=changes.state.take(){
+            if !state.is_object()||state.to_string().len()>65536{return Err("state must be an object up to 64 KiB".into())}
+            game.state=state;
+        }
+        if let Some(ui)=changes.ui.take(){
+            if !ui.is_object()||ui.to_string().len()>32768{return Err("ui must be an object up to 32 KiB".into())}
+            game.ui=ui;
+        }
+        game.previous_camera.clone_from(&game.camera);
+        game.camera.cut=false;
+        if let Some(cam)=changes.camera.take(){cam.validate()?;if !locks.has("camera"){game.camera=cam;}}
+        // A weather lock holds both the current value and any active blend.
+        // Explicit run.intervene patches still use the checked setter directly.
+        if let Some(w)=changes.weather.take() && !locks.has("weather"){game.set_weather(stage,w)?;}
+        if locks.has("audio"){changes.sounds.clear()}
+        game.commit_npc(stage,changes.npc.take())?;
+        game.call_plugins(stage,tick,self.seed,std::mem::take(&mut changes.plugins))?;
+        game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
+        temp.mark(crate::sdk::Cut::Changes);
+        if changes.queries.len()>64||changes.actors.len()>512{return Err("tick budget is 64 queries and 512 actor changes".into())}
+        let mut hits=serde_json::Map::new();
+        let mut results=0;
+        let mut water=crate::water::Queries::default();
+        let providers=crate::plugins::simulation::providers::Budget::default();
+        let cache=crate::physics::FrameQueries::default();
+        cache.expect(changes.queries.len());
+        for(key,query)in changes.queries{
+            if !valid_id(&key){return Err("query needs a stable key".into())}
+            let value=if matches!(query["type"].as_str(),Some("route"|"routeCheck")){
+                results+=1;
+                game.request_navigation(stage,tick,&query)?
+            }else if query["type"]=="water"{
+                let sample=water.sample(stage,&game.physics,tick,&query,game.water_provider(stage,tick-1,self.seed,&providers))?;
+                results+=usize::from(!sample.is_null());
+                sample
+            }else{
+                let query:PhysicsQuery=serde_json::from_value(query).map_err(|e|format!("queries.{key}: {e}"))?;
+                let list=cache.cast(&game.physics,&stage.terrain,&query)?;
+                results+=list.len();json!(list)
+            };
+            if results>512{return Err("more than 512 hits in a single tick".into())}
+            hits.insert(key,value);
+        }
+        game.hits=Value::Object(hits);
+        temp.mark(crate::sdk::Cut::Queries);
+        game.previous.clone_from(&game.poses);
+        game.joint_layers.advance(&locks);
+        if game.locks.is_none(){
+            for pose in game.poses.values_mut(){pose.advance_animation();}
+        }else if !locks.has("animation"){
+            for (id,pose) in &mut game.poses{if !locks.actors.contains(id){pose.advance_animation();}}
+        }
+        temp.mark(crate::sdk::Cut::Poses);
+        if !locks.has("physics")&&(game.navigation.is_some()||changes.actors.values().any(|a|a.navigate.is_some())){
+            let mut goals=BTreeMap::new();
+            for(id,c)in &mut changes.actors{
+                if locks.actors.contains(id){continue}
+                if let Some(goal)=c.navigate.take(){
+                    if c.translation.is_some()||c.velocity.is_some()||c.angular_velocity.is_some()||c.enabled.is_some()||!c.actions.is_empty(){
+                        return Err(format!("actors.{id}: navigate conflicts with physical movement intents"))
+                    }
+                    goals.insert(id.clone(),goal);
+                }
+            }
+            for(id,motion)in game.navigate(stage,tick,&goals)?{
+                changes.actors.get_mut(&id).unwrap().actions.push(BodyAction::MoveAndSlide(motion));
+            }
+        }
+        temp.mark(crate::sdk::Cut::Navigation);
+        let mut changed_mass=std::collections::BTreeSet::new();
+        let mut changed_motion=std::collections::BTreeSet::new();
+        for(id,mut change)in changes.actors{
+            if locks.actors.contains(&id)||locks.has("physics")&&game.physics.body(&id).is_some(){continue}
+            if locks.has("animation"){change.animation=None;change.clip=None;change.seconds=None;}
+            if change.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|q|q.enabled){
+                stage.timelines.require_locomotion(&id)?;
+            }
+            if !game.extensions.is_empty() && change.changes_mass(){changed_mass.insert(id.clone());}
+            if !game.extensions.is_empty() && change.changes_controller(){changed_motion.insert(id.clone());}
+            game.apply(&id,change).map_err(|e|format!("actors.{id}: {e}"))?;
+        }
+        temp.measure(3);
+        if !game.extensions.is_empty()&&!locks.has("physics"){
+            game.systems_owned(stage,tick,self.seed,crate::plugins::simulation::Phase::PrePhysics,changed_mass,changed_motion)?;
+        }
+        if !game.physics.is_empty()&&!locks.has("physics"){
+            game.step_bodies(stage,tick,self.seed,&locks,&providers)?;
+            for(id,body)in game.physics.poses(){
+                let Some(target)=game.poses.get_mut(id)else{
+                    if game.physics.cell_owner(id).is_some(){continue}
+                    return Err("missing actor in physics step".into())
+                };
+                target.translation=body.translation;
+                target.rotation=body.rotation;
+            }
+            for c in game.physics.events().iter().filter(|c| c.phase!=ContactPhase::Stay){
+                let kind=match (c.sensor,c.phase){
+                    (true,ContactPhase::Begin)=>"trigger.begin",(true,_)=>"trigger.end",
+                    (false,ContactPhase::Begin)=>"contact.begin",(false,_)=>"contact.end",
+                };
+                step.events.push(Event::new(tick,kind,None,None,None,&json!([&c.a,&c.b]).to_string()))
+            }
+        }
+        // A post hook that consumes final joint attachments needs the same
+        // foot planting/IK controls the renderer receives at alpha = 1.
+        let post = !game.extensions.is_empty()&&!locks.has("physics");
+        let posed = post && stage.plugins.as_ref().is_ok_and(|p|p.final_pose_hooks());
+        if post&&!posed{
+            game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
+        }
+        temp.mark(crate::sdk::Cut::Physics);
+        if !locks.has("animation"){
+            stage.timelines.locomote(&mut game,&stage.terrain,tick,&locks)?;
+            if !game.extensions.is_empty() && stage.plugins.as_ref().is_ok_and(|p|p.animation_hooks()) {
+                game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::Animation)?;
+            }
+        }
+        if posed{
+            game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
+        }
+        temp.measure(4);
+        if let Some(directive)=changes.level{
+            if changes.finish.is_some(){return Err("a tick cannot finish and request a level".into())}
+            game.request_level(stage,&mut step,tick,self.limit,directive)?;
+        }
+        game.advance_cells(stage,tick,&changes.distant,&mut step)?;
+        if game.level.as_ref().is_some_and(|v|v.entered==tick&&!v.cells.as_ref().is_some_and(|s|s.continuous_camera)){game.camera.cut=true;}
+        let end=changes.finish.or_else(||(tick==self.limit).then_some(Finish{win:false,reason:"time_limit".into()}));
+        if let Some(end)=end{
+            if end.reason.trim().is_empty()||end.reason.len()>256{return Err("finish needs a reason of 1–256 bytes".into())}
+            step.events.push(Event::new(tick,"match.ended",None,None,None,&end.reason));
+            self.result=Some(MatchEnd{tick,winner:end.win.then_some(0),reason:end.reason,active:vec![1]});
+        }
+        self.tick=tick;self.orders+=step.receipts.iter().filter(|r|r.accepted).count()as u32;
+        self.play=Some(game);
+        temp.measure(5);
+        Ok(step)
+    }
+}
+#[cfg(test)]
+mod freeze_tests;
+#[cfg(test)]
+mod tests{
+ use super::*;
+ fn start(src:&str)->Run{
+    let mut p=fixtures::example();
+    p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
+     "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"mover","name":"Actor","components":{"Driver":{"data":{"rate":2}}}}]})).unwrap();
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+ }
+ fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn scripted_movement_and_replay(){
+    let mut r=start(r#"
+      function step(f) {
+        const x=(f.state.x||0)+(f.input.right||0)*f.actors.mover.data.rate
+        return {state:{x},actors:{mover:{translation:[x,0,0],tint:[1,0.2,0.08]}},
+          ui:{stats:[{label:"X",value:x}]},camera:{eye:[x,4,7],target:[x,0,0],fov:53},
+          sounds:f.pressed.right?["chime"]:[],
+          events:f.released.right?[{kind:"stop",detail:{x}}]:[],
+          finish:f.tick===250?{win:x===200,reason:"travel"}:null}
+      }
+      return {step}"#);
+    r.enqueue(input(1,"go",1.)).unwrap();
+    r.enqueue(input(101,"stop",0.)).unwrap();
+    r.advance(7).unwrap();
+    assert_eq!(r.state.presentation("mover",0.5).unwrap().translation[0],13.);
+    r.advance(122).unwrap();
+    let saved=r.recording();r.advance(170).unwrap();
+    assert_eq!(r.state.result.as_ref().unwrap().winner,Some(0));
+    assert_eq!(r.events.iter().filter(|e|e.kind=="audio"||e.kind=="game.stop").count(),2);
+    let end=r.state.digest();r.seek(95).unwrap();r.advance(155).unwrap();assert_eq!(end,r.state.digest());
+    r.restore(&saved).unwrap();r.advance(140).unwrap();assert_eq!(end,r.state.digest());
+    let mut branch=r.branch(5).unwrap();branch.enqueue(input(6,"back",-1.)).unwrap();branch.advance(245).unwrap();
+    assert_ne!(end,branch.state.digest());assert_eq!(branch.state.result.unwrap().winner,None);
+ }
+ #[test]fn runtime_atomic_errors(){
+    for err in ["{actors:{unknown:{}}}","{camera:{eye:[0,0,0],target:[0,0,0],fov:60}}","{state:{x:0/0}}","{events:[{kind:'a'}],actors:{mover:{tint:[-1,2,1]}}}","{state:{x:undefined}}"]{
+        let src=format!("return {{step(f){{return f.tick===1?{{state:{{done:1}}}}:{err} }} }}");
+        let mut r=start(&src);r.step().unwrap();let d=r.state.digest();let e=r.events.len();
+        assert!(r.step().is_err(),"accepted {src}");assert_eq!(d,r.state.digest());assert_eq!(r.events.len(),e);
+    }
+ }
+}

@@ -1,0 +1,371 @@
+use super::builder::{self, Draft};
+use super::*;
+use crate::{
+    Mesh,
+    visual::{Imported, ModelVertex, Stream},
+};
+use world::{Project, Visual};
+
+struct Packed<V> {
+    map: BTreeMap<u32, u32>,
+    vertices: Vec<V>,
+    indices: Vec<u32>,
+}
+impl<V: Copy> Packed<V> {
+    fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            vertices: vec![],
+            indices: vec![],
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.vertices.len() * std::mem::size_of::<V>() + self.indices.len() * 4
+    }
+    fn append(&mut self, vertices: &[V], indices: &[u32]) -> [u32; 2] {
+        let first = self.indices.len() as u32;
+        for &old in indices {
+            let i = *self.map.entry(old).or_insert_with(|| {
+                let i = self.vertices.len() as u32;
+                self.vertices.push(vertices[old as usize]);
+                i
+            });
+            self.indices.push(i);
+        }
+        [first, indices.len() as u32]
+    }
+    fn set(&mut self, vertices: &[V], indices: &[u32], node: &mut Node, page: u32, base: u32) {
+        let [first, count] = self.append(vertices, indices);
+        node.geometry = [page, base + first, count];
+    }
+    fn preserve(&mut self, vertices:&[V], indices:&[Vec<u32>], group:&mut Group, base:u32, budget:&mut Support)
+    where V:Point {
+        if let Some(spans)=budget.forest(vertices,indices,group,&self.map){
+            group.support=spans.iter().map(|ids|{
+                if ids.is_empty(){return [0,0]}
+                let [at,n]=self.append(vertices,ids);
+                [base+at,n]
+            }).collect();
+        }
+    }
+}
+impl Packed<ModelVertex> {
+    fn stream(self) -> Stream {
+        Stream {
+            vertices: self.vertices,
+            indices: self.indices,
+            ..Default::default()
+        }
+    }
+}
+impl Packed<crate::Vertex> {
+    fn mesh(self) -> Mesh {
+        let mut m = Mesh::default();
+        m.verts = self.vertices;
+        m.indices = self.indices;
+        m
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Use {
+    placements: usize,
+    moving: bool,
+    blend: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Budget {
+    placed_nodes: usize,
+    indirect: usize,
+    output: usize,
+    vertices: usize,
+    indices: usize,
+    support: Support,
+}
+impl Budget {
+    fn reserve(&mut self, g: &Group, count: usize) -> bool {
+        self.placed_nodes += g.nodes.len() * count;
+        self.indirect += count;
+        self.output += g.capacity() * count;
+        self.placed_nodes <= MAX_PLACED_NODES
+            && self.indirect <= MAX_PLACED_GROUPS
+            && self.output <= MAX_CUT_INDICES
+    }
+}
+pub(crate) struct Models {
+    uses: BTreeMap<String, Use>,
+    budget: Budget,
+}
+impl Models {
+    pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
+        fn visit(p:&Project, v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
+            let opaque = opaque && v.opacity >= 0.9999;
+            if let Some(name) = &v.asset {
+                let u = out.entry(name.clone()).or_default();
+                u.placements += 1;
+                u.moving |= moving || v.clip.is_some() || v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
+                u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
+            }
+            for child in &v.parts {
+                visit(p, child, moving, opaque, out)
+            }
+        }
+        let mut uses = BTreeMap::new();
+        for e in &p.scene.entities {
+            let Some(v) = &e.components.visual else {
+                continue;
+            };
+            let mut moving = false;
+            let mut entity = Some(e);
+            for _ in 0..=32 {
+                let Some(e) = entity else { break };
+                let c = &e.components;
+                moving |= c.driver.is_some()
+                    || c.body
+                        .as_ref()
+                        .is_some_and(|b| b.kind != world::physics::BodyKind::Static);
+                entity = e.parent.as_deref().and_then(|s| p.by_id(s));
+            }
+            visit(p, v, moving, true, &mut uses);
+        }
+        let mut budget = Budget::default();
+        for model in uses.keys().filter_map(|key| models.get(key)) {
+            budget.vertices += model.stream.vertices.len() + model.detail.vertices.len();
+            budget.indices += model.stream.indices.len() + model.detail.indices.len();
+        }
+        Self { uses, budget }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cook(
+        &mut self,
+        name: &str,
+        settings: &serde_json::Value,
+        slot: u32,
+        base_first: u32,
+        page_start: u32,
+        data: &mut Imported,
+        groups: &mut Vec<Group>,
+        pages: &mut BTreeMap<u32, Stream>,
+    ) -> Result<&'static str, String> {
+        let Some(settings_value) = Settings::resolve(settings)? else {
+            return Ok("disabled");
+        };
+        let Some(u) = self.uses.get(name) else {
+            return Ok("unplaced");
+        };
+        if u.moving {
+            return Ok("moving");
+        }
+        let model = &data.model;
+        if u.blend
+            || model.pieces.iter().any(|p| {
+                p.material.blend || p.material.color[3] < 0.9999 && p.material.cutoff == 0.
+                || p.material.shading.is_some_and(|s|s.transmission()>0.)
+            })
+        {
+            return Ok("transparent");
+        }
+        if !model.rig.clips.is_empty()
+            || !model.rig.morphs.is_empty()
+            || model
+                .pieces
+                .iter()
+                .any(|p| p.skin.is_some() || p.morph.is_some())
+        {
+            return Ok("deformed");
+        }
+        let source = if model.detail.is_some() {
+            &data.detail
+        } else {
+            &data.stream
+        };
+        let explicit = settings.get("clustered").is_some();
+        if !explicit && data.model.detail.is_none() && settings.get("coarseTriangles").is_some(){
+            return Ok("single level");
+        }
+        if !explicit && source.indices.len() < 2048 * 3 {
+            return Ok("small");
+        }
+        let mut foundation = Packed::new();
+        let mut ranges = vec![];
+        let mut staged = Vec::<Packed<ModelVertex>>::new();
+        let mut built = vec![];
+        let mut budget = self.budget;
+        let vertices = &source.vertices;
+        for (i, piece) in model.pieces.iter().enumerate() {
+            let [first, count] = model
+                .detail
+                .as_ref()
+                .map_or([piece.first, piece.count], |d| d.ranges[i]);
+            let input = &source.indices[first as usize..(first + count) as usize];
+            let coarse = if model.detail.is_some() {
+                piece.count as usize / 3
+            } else {
+                input.len() / 30
+            };
+            let Some(mut draft) =
+                builder::build(vertices, input, coarse, settings_value, slot, i as u32)
+            else {
+                ranges.push(foundation.append(vertices, input));
+                continue;
+            };
+            if !budget.reserve(&draft.group, u.placements) {
+                return Ok("placed buffer budget");
+            }
+            let start = foundation.indices.len() as u32;
+            if let Some(slot) = piece.material.texture {
+                draft.group.materials.push(slot)
+            }
+            for j in 0..draft.group.roots as usize {
+                foundation.set(
+                    vertices,
+                    &draft.indices[j],
+                    &mut draft.group.nodes[j],
+                    0,
+                    base_first,
+                );
+            }
+            ranges.push([start, foundation.indices.len() as u32 - start]);
+            if piece.material.cutoff==0. {
+                foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support);
+            }
+            for n in 0..draft.group.nodes.len() {
+                let children = draft.group.nodes[n].child_range();
+                if children.is_empty() {
+                    continue;
+                }
+                // The transfer target is soft. An indivisible sibling set
+                // may be larger. A parent can never be only partly replaced.
+                let need = children
+                    .clone()
+                    .map(|i| draft.indices[i].len() * (4 + std::mem::size_of::<ModelVertex>()))
+                    .sum::<usize>();
+                if staged
+                    .last()
+                    .is_none_or(|last| last.bytes() + need > settings_value.page_kib * 1024)
+                {
+                    if page_start as usize + staged.len() >= 1056 {
+                        return Ok("page budget");
+                    }
+                    staged.push(Packed::new());
+                }
+                let page = page_start + staged.len() as u32 - 1;
+                let block = staged.last_mut().unwrap();
+                for j in children {
+                    block.set(
+                        vertices,
+                        &draft.indices[j],
+                        &mut draft.group.nodes[j],
+                        page,
+                        0,
+                    )
+                }
+            }
+            built.push(draft.group);
+        }
+        if built.is_empty() {
+            return Ok("no reducible cluster");
+        }
+        if !explicit && ranges.iter().map(|r|r[1] as usize).sum::<usize>() * 2 > source.indices.len() {
+            return Ok("locked borders");
+        }
+        budget.vertices = budget
+            .vertices
+            .saturating_sub(data.stream.vertices.len() + data.detail.vertices.len())
+            + foundation.vertices.len()
+            + staged.iter().map(|p| p.vertices.len()).sum::<usize>();
+        budget.indices = budget
+            .indices
+            .saturating_sub(data.stream.indices.len() + data.detail.indices.len())
+            + foundation.indices.len()
+            + staged.iter().map(|p| p.indices.len()).sum::<usize>();
+        if budget.vertices > crate::scene::MAX_VERTICES
+            || budget.indices > crate::scene::MAX_INDICES
+        {
+            return Ok("stream budget");
+        }
+        for (piece, [first, count]) in data.model.pieces.iter_mut().zip(ranges) {
+            piece.first = first;
+            piece.count = count
+        }
+        // Original source and prepared files stay intact. Only the shipping
+        // catalog exchanges its whole-object detail pointer for a forest.
+        data.model.detail = None;
+        data.detail = Stream::default();
+        data.stream.vertices = foundation.vertices;
+        data.stream.indices = foundation.indices;
+        for (i, page) in staged.into_iter().enumerate() {
+            pages.insert(page_start + i as u32, page.stream());
+        }
+        self.budget = budget;
+        groups.extend(built);
+        Ok("clustered")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prototype(
+    settings: &serde_json::Value,
+    high: &Mesh,
+    low: &Mesh,
+    slot: u32,
+    page: u32,
+    placements: usize,
+    base: u32,
+    page_first: u32,
+    budget: &mut Budget,
+) -> Result<Option<(Mesh, Mesh, Group)>, String> {
+    let Some(options) = Settings::resolve(settings)? else {
+        return Ok(None);
+    };
+    if placements == 0 || high.indices.len() < 2048 * 3 && settings.get("clustered").is_none() {
+        return Ok(None);
+    }
+    let Some(Draft { mut group, indices }) = builder::build(
+        &high.verts,
+        &high.indices,
+        low.indices.len() / 3,
+        options,
+        slot,
+        0,
+    ) else {
+        return Ok(None);
+    };
+    group.materials = high
+        .verts
+        .iter()
+        .map(|v| v.finish[2] as u32)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut next = *budget;
+    if !next.reserve(&group, placements) {
+        return Ok(None);
+    }
+    let mut root = Packed::new();
+    let mut rest = Packed::new();
+    for (i, node) in group.nodes.iter_mut().enumerate() {
+        if i < group.roots as usize {
+            root.set(&high.verts, &indices[i], node, 0, base)
+        } else {
+            rest.set(&high.verts, &indices[i], node, page, page_first)
+        }
+    }
+    if settings.get("clustered").is_none() && root.indices.len() * 2 > high.indices.len() {
+        return Ok(None);
+    }
+    if !settings["parts"].as_array().is_some_and(|parts|parts.iter().any(|p|p["leaves"].as_bool()==Some(true))) {
+        root.preserve(&high.verts,&indices,&mut group,base,&mut next.support);
+    }
+    next.vertices += root.vertices.len() + rest.vertices.len();
+    next.indices += root.indices.len() + rest.indices.len();
+    if next.vertices > crate::scene::MAX_VERTICES / 2
+        || next.indices > crate::scene::MAX_INDICES / 2
+    {
+        return Ok(None);
+    }
+    *budget = next;
+    Ok(Some((root.mesh(), rest.mesh(), group)))
+}

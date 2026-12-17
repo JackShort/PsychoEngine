@@ -1,0 +1,97 @@
+"""Keep host-specific Rust source paths out of distributable binaries.
+
+Used by scripts/build.sh, scripts/wasm.sh and the built-in package builders.
+Cargo's encoded option preserves whitespace and existing target flags.
+"""
+import os
+import sys
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SEP = "\x1f"
+
+
+def mappings(env):
+    home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
+    # Last matching prefix wins in rustc. Specific roots override home.
+    pairs = [(home, "/user"),
+             (ROOT, "/psychoengine"),
+             (env.get("CARGO_HOME") or home / ".cargo", "/cargo"),
+             (env.get("RUSTUP_HOME") or home / ".rustup", "/rustup"),
+             (env.get("CARGO_TARGET_DIR") or ROOT / "target", "/build")]
+    result = {}
+    for raw, normalized in pairs:
+        path = Path(raw).absolute()
+        for item in [path, path.resolve()]:
+            if item.parent == item:
+                continue
+            if "=" in str(item) or SEP in str(item):
+                raise ValueError("Unsupported delimiter in Rust build path")
+            result[str(item)] = normalized
+    return sorted(result.items(), key=lambda item: len(item[0]))
+
+
+def flags(env):
+    return [f"--remap-path-prefix={src}={dst}" for src, dst in mappings(env)]
+
+
+def tool_environment(env):
+    env = dict(env)
+    if sys.platform == "darwin" and "DYLD_FALLBACK_LIBRARY_PATH" not in env:
+        # A system shell or Python launcher removes DYLD variables on macOS.
+        # rust-objcopy must be able to load its toolchain's LLVM library.
+        directory = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True, env=env).strip()) / "lib"
+        if (directory / "libLLVM.dylib").is_file():
+            env["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join((str(directory), "/usr/local/lib", "/usr/lib"))
+    return env
+
+
+def for_cargo(env, wasm=False, extra=()):
+    env = tool_environment(env)
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        args = [v for v in env["CARGO_ENCODED_RUSTFLAGS"].split(SEP) if v]
+    elif "RUSTFLAGS" in env:
+        args = env["RUSTFLAGS"].split()
+    elif wasm:
+        args = env.get("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", "").split()
+    else:
+        args = []
+    env["CARGO_ENCODED_RUSTFLAGS"] = SEP.join([*args, *flags(env), *extra])
+    return env
+def verify(path):
+    """Fail packaging if a local Rust path still occurs. No leaked paths in logs."""
+    data = Path(path).read_bytes()
+    for src, kind in mappings(os.environ):
+        if any(os.fsencode(src + slash) in data for slash in ("/", "\\")):
+            raise ValueError(f"{Path(path).name} contains an absolute local path ({kind}). Rebuild using scripts/build.sh.")
+
+
+def host(path):
+    """On Apple targets the linker adds its own absolute object paths."""
+    path = Path(path)
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            dest = Path(folder) / path.name
+            subprocess.run(["strip", "-S", "-x", "-o", dest, path], check=True)
+            verify(dest)
+            os.replace(dest, path)
+    else:
+        verify(path)
+
+
+if __name__ == "__main__":
+    command, *rest = sys.argv[1:]
+    if command == "verify":
+        for path in rest:
+            verify(path)
+    elif command == "host":
+        host(*rest)
+    elif command == "rustc":
+        os.execvpe(command, [command, *flags(os.environ), *rest], tool_environment(os.environ))
+    elif command == "cargo":
+        env = for_cargo(os.environ, "wasm32-unknown-unknown" in rest)
+        os.execvpe(command, [command, *rest], env)
+    else:
+        raise SystemExit("Expected verify, host, rustc or cargo")

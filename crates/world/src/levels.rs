@@ -1,0 +1,433 @@
+//! Authored scene partitions and atomic swaps at a declared simulation tick.
+//! The source catalog is immutable. Only the active level participates in
+//! local physics and queries. Explicit world activity may span unloaded scenes.
+//! Network, GPU and worker readiness never enter a recording.
+use crate::{
+    Arcade, Environment, Event, Navigation, Project, Result, Stage, State, Step, Terrain,
+    sdk::Handle, valid_id,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    sync::Arc,
+};
+
+pub mod cells;
+pub mod window;
+mod layout;
+pub(crate) mod loader;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+pub use layout::Layout;
+pub const MAX_SCENES: usize = 32;
+pub const MAX_REFERENCES: usize = 128;
+pub const MAX_TRANSFERS: usize = 128;
+pub const MAX_LEAD: u32 = 600;
+fn lead() -> u32 {
+    2
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Config {
+    pub version: u32,
+    pub initial: String,
+    pub scenes: Map<String, Definition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<cells::Grid>,
+    /// Root templates available on every level. A template only retains its
+    /// runtime changes when the transition explicitly names that actor.
+    #[serde(default)]
+    pub shared: Vec<String>,
+    /// Stable IDs to observe even when their level is unloaded.
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default = "lead")]
+    pub lead_ticks: u32,
+    /// Optional input axis. Cancels even when the browser is waiting for data.
+    #[serde(default)]
+    pub cancel_input: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Definition {
+    pub roots: Vec<String>,
+    pub tags: Vec<String>,
+    pub camera: Option<String>,
+    pub state: Map<String, Value>,
+    pub terrain: Option<Terrain>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub navigation:Option<crate::navigation::walk::Config>,
+    pub environment: Option<Environment>,
+}
+
+/// Immutable metadata attached to a level's navigation and gameplay stage.
+#[derive(Clone, Debug)]
+pub struct Context {
+    pub cells: Option<cells::Plan>,
+    /// Authoritative entity count. Render-only projections append beyond this prefix.
+    pub members:usize,
+    pub id: String,
+    pub world: String,
+    pub names: Set<String>,
+    pub shared: Set<String>,
+    pub references: Map<String, Option<String>>,
+    /// Fixed-tick animation queries distinguish known dormant identities.
+    pub(crate) inactive_animation:Set<u32>,
+    pub lead_ticks: u32,
+    pub cancel_input: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Carry {
+    pub entities: Set<String>,
+    pub state: Set<String>,
+    pub camera: bool,
+    pub weather: bool,
+    pub world_timers: bool,
+    pub world_streams: bool,
+    /// Private guest buffers and channel state for selected simulation plugins.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    pub extensions: Set<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rebase: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Placement {
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub stop: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Request {
+    pub to: String,
+    #[serde(default)]
+    pub carry: Carry,
+    #[serde(default)]
+    pub place: Map<String, Placement>,
+    #[serde(default)]
+    pub lead_ticks: Option<u32>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Directive {
+    Load(Request),
+    Cancel { cancel: bool },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Pending {
+    pub at: u32,
+    pub requested: u32,
+    pub request: Request,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Receipt {
+    pub tick: u32,
+    pub from: String,
+    pub to: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Active {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<cells::Storage>,
+    pub id: String,
+    pub serial: u32,
+    pub entered: u32,
+    pub pending: Option<Pending>,
+    pub last: Option<Receipt>,
+    /// Generation counters for games without a component SDK. SDK games use
+    /// Storage.generations, including the tombstones of unloaded actors.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub generations: Map<String, u32>,
+}
+fn label(s: &str) -> bool {
+    valid_id(s) && !matches!(s, "constructor" | "prototype" | "__proto__")
+}
+impl Active {
+    pub(crate) fn start(stage: &Stage) -> Option<Self> {
+        let c = stage.level.as_ref()?;
+        let generations = if stage.plan.is_none() {
+            stage.actors.keys().map(|k| (k.clone(), 1)).collect()
+        } else {
+            Map::new()
+        };
+        Some(Self {
+            id: c.id.clone(),
+            cells: c.cells.as_ref().map(cells::Storage::new),
+            serial: 1,
+            entered: 0,
+            pending: None,
+            last: None,
+            generations,
+        })
+    }
+    pub fn summary(&self) -> Value {
+        let mut summary = json!({"id":self.id,"serial":self.serial,"entered":self.entered,"last":self.last,
+            "pending":self.pending.as_ref().map(|p|json!({"to":p.request.to,"at":p.at,"requested":p.requested}))});
+        if let Some(cells) = &self.cells { summary["cell"] = cells.summary() }
+        summary
+    }
+    pub(crate) fn receipt(
+        &mut self,
+        step: &mut Step,
+        tick: u32,
+        to: &str,
+        status: &str,
+        reason: Option<String>,
+    ) {
+        let last = Receipt {
+            tick,
+            from: self.id.clone(),
+            to: to.into(),
+            status: status.into(),
+            reason,
+        };
+        step.events.push(Event::new(
+            tick,
+            &format!("level.{status}"),
+            None,
+            None,
+            None,
+            &json!(&last).to_string(),
+        ));
+        self.last = Some(last);
+    }
+}
+
+impl Arcade {
+    pub fn level_handle(&self, stage: &Stage, id: &str) -> Option<Handle> {
+        let level = self.level.as_ref()?;
+        self.poses.get(id)?;
+        if let Some(sdk) = &self.sdk {
+            return Some(sdk.members.get(id)?.handle.clone());
+        }
+        Some(Handle {
+            world: stage.level.as_ref()?.world.clone(),
+            id: id.into(),
+            generation: *level.generations.get(id)?,
+        })
+    }
+    pub fn level_view(&self, stage: &Stage) -> Option<Value> {
+        let active = self.level.as_ref()?;
+        let context = stage.level.as_ref()?;
+        let mut view = active.summary();
+        let refs = context
+            .references
+            .iter()
+            .map(|(id, owner)| {
+                let handle = self.level_handle(stage, id);
+                let status = if owner.as_ref().is_some_and(|v| *v != active.id) {
+                    "unloaded"
+                } else if handle.is_none() && self.poses.contains_key(id) {
+                    "inactive"
+                } else {
+                    "loaded"
+                };
+                (
+                    id.clone(),
+                    json!({"id":id,"level":owner,"status":status,"handle":handle}),
+                )
+            })
+            .collect();
+        view["refs"] = Value::Object(refs);
+        if context.cells.as_ref().is_some_and(|x|x.grid.collision.is_some()) {
+            for id in context.references.keys(){
+                if let Some(owner)=self.physics.cell_owner(id){
+                    view["refs"][id]["collision"]=json!({"owner":owner,"borrowed":owner!=active.id});
+                }
+            }
+        }
+        if let (Some(state), Some(plan)) = (&active.cells, &context.cells) {
+            view["cell"]["size"] = json!(plan.grid.size);
+            view["cell"]["neighbors"] = json!(plan.neighbors);
+            view["distant"] = state.view(plan);
+        }
+        Some(view)
+    }
+}
+
+impl Request {
+    fn check(&self, c: &Context, tick: u32, limit: u32) -> Result<u32> {
+        if !c.names.contains(&self.to) {
+            return Err(format!("unknown level {}", self.to));
+        }
+        if self.carry.rebase && c.cells.is_none(){return Err("carry.rebase needs a level cell grid".into())}
+        let lead = self.lead_ticks.unwrap_or(c.lead_ticks);
+        if !(1..=MAX_LEAD).contains(&lead) || tick.saturating_add(lead) > limit {
+            return Err("transition needs 1–600 ticks of lead time before the game limit".into());
+        }
+        if self.carry.entities.len() > MAX_TRANSFERS
+            || self.carry.state.len() > MAX_TRANSFERS
+            || self.carry.state.iter().any(|k| !label(k))
+        {
+            return Err("carry needs up to 128 actors and 128 named state fields".into());
+        }
+        for id in &self.carry.entities {
+            if !c.shared.contains(id) {
+                return Err(format!("carry requires a shared root actor: {id}"));
+            }
+        }
+        for (id, place) in &self.place {
+            if !self.carry.entities.contains(id) {
+                return Err(format!("place requires a carried actor: {id}"));
+            }
+            if place
+                .translation
+                .is_some_and(|t| !t.into_iter().all(|v| v.abs() <= 10000.))
+                || place.rotation.is_some_and(|q| {
+                    !(0.999..=1.001).contains(&glam::Quat::from_array(q).length_squared())
+                })
+            {
+                return Err(format!("invalid arrival transform for {id}"));
+            }
+        }
+        Ok(tick + lead)
+    }
+}
+impl Arcade {
+    pub(crate) fn request_level(
+        &mut self,
+        stage: &Stage,
+        step: &mut Step,
+        tick: u32,
+        limit: u32,
+        directive: Directive,
+    ) -> Result<()> {
+        let context = stage
+            .level
+            .as_ref()
+            .ok_or("level transition requires game.play.levels")?;
+        let level = self.level.as_mut().ok_or("missing active level")?;
+        match directive {
+            Directive::Cancel { cancel: true } => {
+                if let Some(old) = level.pending.take() {
+                    level.receipt(step, tick, &old.request.to, "cancelled", None)
+                }
+            }
+            Directive::Cancel { cancel: false } => {
+                return Err("use {cancel:true} to withdraw a pending transition".into());
+            }
+            Directive::Load(request) => {
+                if !label(&request.to) {
+                    return Err("level.to needs a valid level ID".into());
+                }
+                if level.pending.is_some() {
+                    return Err("a transition is already pending".into());
+                }
+                match self.extensions.check_carry(&request.carry).and_then(|()|request.check(context, tick, limit)) {
+                    Ok(at) => {
+                        step.events.push(Event::new(
+                            tick,
+                            "level.requested",
+                            None,
+                            None,
+                            None,
+                            &json!({
+                                "from":level.id,"to":request.to,"at":at
+                            })
+                            .to_string(),
+                        ));
+                        level.pending = Some(Pending {
+                            request,
+                            requested: tick,
+                            at,
+                        });
+                    }
+                    Err(message) => level.receipt(step, tick, &request.to, "failed", Some(message)),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn config(p: &Project) -> Option<&Config> {
+    p.game.play.as_ref()?.levels.as_ref()
+}
+/// Authoritative projected scene, without presentation-only neighbors.
+pub fn project(p: &Project, id: &str) -> Result<Project> {
+    let config = config(p).ok_or("project has no levels")?;
+    Layout::new(p, config)?.project(p, config, id)
+}
+/// Render-only projection, including opt-in static scenery in the surrounding cells.
+pub fn presentation(p:&Project,id:&str)->Result<Project>{
+    let c=config(p).ok_or("project has no levels")?;
+    Layout::new(p,c)?.presentation(p,c,id)
+}
+pub(crate) fn scoped(p: &Project, id: &str) -> Result<(Project, Navigation)> {
+    let config = config(p).ok_or("project has no levels")?;
+    let layout = Layout::new(p, config)?;
+    let active = layout.project(p, config, id)?;
+    let mut nav = Navigation::cook(&active);
+    let stage = nav
+        .stage
+        .as_mut()
+        .ok_or("level requires a gameplay stage")?;
+    Arc::make_mut(stage).level = Some(layout.context(p, config, id)?);
+    Ok((active, nav))
+}
+pub(crate) fn start(p: &Project, seed: u32, seat: u8) -> Result<(State, Navigation)> {
+    if let Some(c) = config(p) {
+        let (active, nav) = scoped(p, &c.initial)?;
+        let state = State::start(&active, &nav, seed, seat)?;
+        Ok((state, nav))
+    } else {
+        let nav = Navigation::cook(p);
+        let state = State::start(p, &nav, seed, seat)?;
+        Ok((state, nav))
+    }
+}
+/// Construct the active level with a blank runtime. All activation and transfer
+/// checks finish before the owner replaces either gameplay or navigation.
+pub(crate) fn load(p: &Project, id: &str) -> Result<(Arcade, Navigation)> {
+    let (active, nav) = scoped(p, id)?;
+    let stage = nav.stage.as_deref().ok_or("missing level stage")?;
+    let game = Arcade::start(
+        &active,
+        stage,
+        active.game.play.as_ref().ok_or("missing play contract")?,
+    )?;
+    Ok((game, nav))
+}
+/// Preflight dormant scenes before publication without retaining their state.
+pub fn preflight(p: &Project) -> Result<()> {
+    if let Some(c) = config(p) {
+        for name in c.scenes.keys().filter(|k| **k != c.initial) {
+            load(p, name).map_err(|e| format!("game.play.levels.scenes.{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ownership changes can affect collision, AI and camera state even when all
+/// body definitions are unchanged. Bind the layout to replays and hot reloads.
+pub(crate) fn layout_signature(p: &Project) -> Option<String> {
+    config(p)?;
+    let ids = p
+        .scene
+        .entities
+        .iter()
+        .map(|e| {
+            (
+                &e.id,
+                &e.parent,
+                &e.tags,
+                &e.components.camera,
+                e.components.camera.as_ref().map(|_| p.position(e)),
+            )
+        })
+        .collect::<Vec<_>>();
+    Some(crate::fingerprint(&(&p.game.id, &p.game.environment, ids)))
+}

@@ -1,0 +1,749 @@
+//! Compile an adaptive score and acoustic routing into an ordinary game
+//! library and public graph definitions. Generated code is the fixed,
+//! reviewed template in runtime.psy. No caller-provided code is evaluated.
+use super::{Files, Product, RATE, Reply, Result, hash, parse, recipe, wav};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Map<T> = BTreeMap<String, T>;
+type Point = [f64; 3];
+
+fn one() -> f32 {
+    1.
+}
+fn yes() -> bool {
+    true
+}
+fn meter() -> u32 {
+    4
+}
+fn quantum() -> u32 {
+    1
+}
+fn speed() -> f32 {
+    343.
+}
+fn every() -> u32 {
+    3
+}
+fn rays() -> u32 {
+    5
+}
+fn all() -> u32 {
+    u32::MAX
+}
+fn smooth() -> f32 {
+    45.
+}
+fn blend() -> f32 {
+    220.
+}
+fn radius() -> f32 {
+    0.32
+}
+fn reach() -> f32 {
+    90.
+}
+fn loss() -> f32 {
+    18.
+}
+fn corner() -> f32 {
+    1250.
+}
+fn portal_loss() -> f32 {
+    2.
+}
+fn portal_cutoff() -> f32 {
+    14000.
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Source {
+    Sample {
+        file: String,
+        #[serde(default)]
+        start: usize,
+        #[serde(default)]
+        end: Option<usize>,
+        #[serde(default)]
+        beats: Option<u32>,
+        #[serde(default)]
+        fit_rate: bool,
+    },
+    Oscillator {
+        hz: f32,
+    },
+    Patch {
+        node: String,
+        #[serde(default)]
+        controls: Map<f32>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Stem {
+    source: Source,
+    #[serde(default)]
+    pan: f32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Music {
+    bpm: f64,
+    #[serde(default = "meter")]
+    beats_per_bar: u32,
+    #[serde(default = "quantum")]
+    quantize_beats: u32,
+    #[serde(default = "one")]
+    fade_beats: f32,
+    #[serde(default)]
+    offset_samples: u32,
+    initial: String,
+    stems: Map<Stem>,
+    sections: Map<Map<f32>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Emitter {
+    source: Source,
+    at: Point,
+    room: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    pulse: bool,
+    #[serde(default)]
+    tail_ms: Option<f32>,
+    #[serde(default = "radius")]
+    radius: f32,
+    #[serde(default = "reach")]
+    range: f32,
+    #[serde(default = "one")]
+    reference: f32,
+    #[serde(default = "one")]
+    gain: f32,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Room {
+    size: f32,
+    send: f32,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Portal {
+    from: String,
+    to: String,
+    at: Point,
+    #[serde(default = "yes")]
+    open: bool,
+    #[serde(default = "portal_loss")]
+    loss_db: f32,
+    #[serde(default = "portal_cutoff")]
+    cutoff_hz: f32,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Material {
+    #[serde(default = "loss")]
+    loss_db: f32,
+    #[serde(default = "corner")]
+    cutoff_hz: f32,
+}
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            loss_db: loss(),
+            cutoff_hz: corner(),
+        }
+    }
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Acoustics {
+    rooms: Map<Room>,
+    emitters: Map<Emitter>,
+    #[serde(default)]
+    portals: Map<Portal>,
+    #[serde(default)]
+    barriers: Map<Material>,
+    #[serde(default)]
+    unknown: Material,
+    #[serde(default = "all")]
+    mask: u32,
+    #[serde(default = "yes")]
+    terrain: bool,
+    #[serde(default = "speed")]
+    speed_mps: f32,
+    #[serde(default = "rays")]
+    rays: u32,
+    #[serde(default = "every")]
+    every_ticks: u32,
+    #[serde(default = "smooth")]
+    motion_ms: f32,
+    #[serde(default = "blend")]
+    room_ms: f32,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Pin {
+    sha256: String,
+    sample_rate: usize,
+    channels: usize,
+    frames: usize,
+    bytes: usize,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Arrangement {
+    #[serde(default = "quantum")]
+    version: u32,
+    name: String,
+    revision: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    parent_hash: Option<String>,
+    #[serde(default)]
+    music: Option<Music>,
+    #[serde(default)]
+    acoustics: Option<Acoustics>,
+    #[serde(default)]
+    samples: Map<Pin>,
+}
+fn require(ok: bool, msg: &str) -> Result<()> {
+    if !ok {
+        return Err(msg.into());
+    }
+    Ok(())
+}
+fn id(value: &str) -> Result<()> {
+    let first = value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic);
+    require(
+        first
+            && value.len() <= 32
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !matches!(
+                value,
+                "constructor"
+                    | "prototype"
+                    | "toString"
+                    | "hasOwnProperty"
+                    | "valueOf"
+                    | "toLocaleString"
+                    | "isPrototypeOf"
+                    | "propertyIsEnumerable"
+            ),
+        "use 1–32 letters, digits or underscores starting with a letter",
+    )
+}
+fn count<T>(map: &Map<T>, min: usize, max: usize, kind: &str) -> Result<()> {
+    if !(min..=max).contains(&map.len()) {
+        return Err(format!("{kind} requires {min}..{max} entries"));
+    }
+    for key in map.keys() {
+        id(key).map_err(|e| format!("{kind}.{key}: {e}"))?
+    }
+    Ok(())
+}
+fn point(p: Point) -> Result<()> {
+    require(
+        p.iter().all(|v| v.abs() <= 100_000.),
+        "world point outside ±100000 m",
+    )
+}
+fn in_range(v: f32, lo: f32, hi: f32, label: &str) -> Result<()> {
+    if !(lo..=hi).contains(&v) {
+        return Err(format!("{label} outside {lo}..{hi}"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Builder {
+    graphs: Map<Value>,
+    params: Map<Value>,
+    pins: Map<Pin>,
+    cost: usize,
+    timings: Vec<Value>,
+}
+impl Builder {
+    fn parameter(
+        &mut self,
+        name: &str,
+        min: f32,
+        max: f32,
+        default: f32,
+        ms: f32,
+    ) -> Result<Value> {
+        let value = json!({"default":default,"min":min,"max":max,"smoothMs":ms});
+        require(
+            self.params.insert(name.into(), value).is_none(),
+            "parameter name collision",
+        )?;
+        Ok(json!({"parameter":name}))
+    }
+    fn source(
+        &mut self,
+        voice: &str,
+        s: &Source,
+        tempo: Option<u64>,
+        files: &Files,
+    ) -> Result<Value> {
+        Ok(match s {
+            Source::Oscillator { hz } => {
+                in_range(*hz, 0.1, 20000., "oscillator hz")?;
+                self.cost += 2;
+                json!({"id":"raw","type":"oscillator","hz":hz})
+            }
+            Source::Patch { node, controls } => {
+                self.cost += match node.as_str() {
+                    "glass" => 5,
+                    "reed" => 11,
+                    "air" => 6,
+                    _ => return Err("source patch requires glass, reed or air".into()),
+                };
+                let lib: Value = serde_json::from_str(include_str!("../../dsp.json")).unwrap();
+                for (name, value) in controls {
+                    let c = &lib["nodes"][node]["controls"][name];
+                    let lo = c["min"].as_f64().ok_or("unknown DSP control")? as f32;
+                    let hi = c["max"].as_f64().ok_or("unknown DSP control")? as f32;
+                    in_range(*value, lo, hi, name)?
+                }
+                json!({"id":"raw","type":"plugin","node":node,"plugin":"audio","controls":controls})
+            }
+            Source::Sample {
+                file,
+                start,
+                end,
+                beats,
+                fit_rate,
+            } => {
+                require(
+                    file != "recipe" && entity_id(file),
+                    "invalid sample asset ID",
+                )?;
+                if !self.pins.contains_key(file) {
+                    let data = files
+                        .get(file)
+                        .ok_or_else(|| format!("missing WAV input {file}"))?;
+                    let meta = wav::Input::graph(data)?;
+                    require(
+                        !meta.float && meta.bits == 16 && meta.rate <= 96_000,
+                        "sample readers require PCM16 at 8–96 kHz",
+                    )?;
+                    self.pins.insert(
+                        file.clone(),
+                        Pin {
+                            sha256: hash(data),
+                            sample_rate: meta.rate,
+                            frames: meta.total_frames,
+                            channels: meta.channels,
+                            bytes: data.len(),
+                        },
+                    );
+                }
+                let pin = &self.pins[file];
+                let end = end.unwrap_or(pin.frames);
+                require(
+                    end <= pin.frames && end.saturating_sub(*start) >= 4,
+                    "invalid sample interval",
+                )?;
+                let frames = (end - start) as u64;
+                let mut rate = 1.0f32;
+                if let Some(bpm) = tempo {
+                    let beats = beats.ok_or("music samples need a loop length in beats")?;
+                    require((1..=256).contains(&beats), "beats outside 1..256")?;
+                    let goal = u64::from(beats) * 60_000 * pin.sample_rate as u64;
+                    if *fit_rate {
+                        rate = (frames as f64 * bpm as f64 / goal as f64) as f32;
+                        in_range(rate, 0.0625, 4., "fitted sample rate")?;
+                    } else {
+                        require(
+                            frames * bpm == goal,
+                            "sample loop is off tempo. Stretch it offline or opt in to fitRate to change its pitch",
+                        )?;
+                    }
+                    let expected =
+                        goal as f64 * RATE as f64 / (bpm as f64 * pin.sample_rate as f64);
+                    let period =
+                        frames as f64 * RATE as f64 / (f64::from(rate) * pin.sample_rate as f64);
+                    self.timings.push(json!({"graph":voice,"file":file,"beats":beats,
+                        "rate":rate,"targetFrames":expected,"readerFrames":period,
+                        "roundingErrorFrames":period-expected,"semitones":12.*libm::log2(f64::from(rate))}));
+                } else {
+                    require(
+                        beats.is_none() && !*fit_rate,
+                        "only music readers accept beats and fitRate",
+                    )?
+                }
+                self.cost += 6;
+                json!({"id":"raw","type":"sample","file":file,"start":start,"end":end,"loop":true,"rate":rate})
+            }
+        })
+    }
+}
+
+impl Music {
+    fn compile(&self, ns: &str, b: &mut Builder, files: &Files) -> Result<Value> {
+        count(&self.stems, 1, 6, "stems")?;
+        count(&self.sections, 1, 16, "sections")?;
+        require(
+            self.sections.contains_key(&self.initial),
+            "unknown initial score section",
+        )?;
+        let milli = (self.bpm * 1000.).round();
+        require(
+            (30_000.0..=300_000.0).contains(&milli) && (self.bpm * 1000. - milli).abs() < 1e-6,
+            "music bpm must be 30..300 with up to three decimals",
+        )?;
+        require(
+            (1..=16).contains(&self.beats_per_bar) && (1..=64).contains(&self.quantize_beats),
+            "beatsPerBar must be 1..16 and quantizeBeats 1..64",
+        )?;
+        require(self.offset_samples < 800, "offsetSamples must be 0..799")?;
+        let fade = (f64::from(self.fade_beats) * 60_000. / self.bpm) as f32;
+        in_range(fade, 0., 10000., "fade time in milliseconds")?;
+        for row in self.sections.values() {
+            for (key, gain) in row {
+                require(self.stems.contains_key(key), "unknown stem in section")?;
+                in_range(*gain, 0., 2., "stem gain")?
+            }
+        }
+        let mut stems = vec![];
+        for (key, spec) in &self.stems {
+            in_range(spec.pan, -1., 1., "stem pan")?;
+            let voice = format!("{ns}_m_{key}");
+            let level = format!("{voice}_amp");
+            let start = self.sections[&self.initial]
+                .get(key)
+                .copied()
+                .unwrap_or_default();
+            let gain = b.parameter(&level, 0., 2., start, fade)?;
+            let raw = b.source(&voice, &spec.source, Some(milli as u64), files)?;
+            let graph = json!({"continuous":true,"bus":"music","fade":0.005,"nodes":[raw,
+                {"id":"out","type":"gain","input":"raw","pan":spec.pan,"gain":gain}]});
+            b.graphs.insert(voice.clone(), graph);
+            b.cost += 1;
+            stems.push(json!({"id":key,"voice":voice,"level":level}))
+        }
+        Ok(
+            json!({"milliBpm":milli as u64,"meter":self.beats_per_bar,"quantum":self.quantize_beats,
+            "fadeFrames":(fade*48.).round() as u32,"offset":self.offset_samples,"initial":self.initial,
+            "stems":stems,"sections":self.sections}),
+        )
+    }
+}
+
+fn transmission(loss: f32, hz: f32) -> Result<Value> {
+    in_range(loss, 0., 96., "lossDb")?;
+    in_range(hz, 80., 20000., "cutoffHz")?;
+    Ok(json!({"gain":super::dsp::gain(-loss),"cutoff":hz}))
+}
+fn entity_id(s: &str) -> bool {
+    super::valid_id(s)
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && !matches!(
+            s,
+            "constructor" | "prototype" | "toString" | "valueOf" | "hasOwnProperty"
+        )
+}
+
+/// Simple paths are an author-time bound. This prevents a dynamic portal
+/// layout from unexpectedly exceeding the gameplay scene-query allowance.
+type Routes = Map<Map<Vec<Vec<String>>>>;
+fn paths(
+    ac: &Acoustics,
+    src: &str,
+    room: &str,
+    visited: &mut BTreeSet<String>,
+    path: &mut Vec<String>,
+    out: &mut Routes,
+) -> Result<()> {
+    if room != src {
+        let list = out
+            .entry(src.to_owned())
+            .or_default()
+            .entry(room.to_owned())
+            .or_default();
+        require(
+            list.len() < 3,
+            "more than three alternative paths between rooms",
+        )?;
+        list.push(path.clone())
+    }
+    if path.len() >= 3 {
+        return Ok(());
+    }
+    for (key, link) in &ac.portals {
+        let other = if link.from == room {
+            &link.to
+        } else if link.to == room {
+            &link.from
+        } else {
+            continue;
+        };
+        if !visited.insert(other.clone()) {
+            continue;
+        }
+        path.push(key.clone());
+        paths(ac, src, other, visited, path, out)?;
+        path.pop();
+        visited.remove(other);
+    }
+    Ok(())
+}
+impl Acoustics {
+    fn compile(&self, ns: &str, b: &mut Builder, files: &Files) -> Result<Value> {
+        count(&self.rooms, 1, 8, "rooms")?;
+        count(&self.portals, 0, 8, "portals")?;
+        count(&self.emitters, 1, 3, "emitters")?;
+        require(self.barriers.len() <= 64, "more than 64 barrier materials")?;
+        require(
+            matches!(self.rays, 1 | 3 | 5) && (1..=60).contains(&self.every_ticks),
+            "rays must be 1, 3 or 5 and everyTicks must be 1..60",
+        )?;
+        require(self.mask != 0, "mask cannot be empty")?;
+        in_range(self.speed_mps, 50., 3000., "speedMps")?;
+        in_range(self.motion_ms, 0., 1000., "motionMs")?;
+        in_range(self.room_ms, 0., 10000., "roomMs")?;
+        let mut rooms = Map::new();
+        let mut portals = Map::new();
+        let mut barriers = Map::new();
+        let mut routes = Routes::new();
+        for (key, room) in &self.rooms {
+            in_range(room.send, 0., 1., "room send")?;
+            in_range(room.size, 0., 1., "room size")?;
+            let (a, b) = libm::sincosf(room.size * std::f32::consts::FRAC_PI_2);
+            rooms.insert(
+                key.clone(),
+                json!({"tight":room.send*b.max(0.),"wide":room.send*a.max(0.)}),
+            );
+        }
+        for (key, p) in &self.portals {
+            require(
+                p.from != p.to && rooms.contains_key(&p.from) && rooms.contains_key(&p.to),
+                "portal needs two different declared rooms",
+            )?;
+            point(p.at)?;
+            let t = transmission(p.loss_db, p.cutoff_hz)?;
+            portals.insert(
+                key.clone(),
+                json!({"at":p.at,"open":p.open,"gain":t["gain"],"cutoff":t["cutoff"]}),
+            );
+        }
+        for key in self.rooms.keys() {
+            let mut seen = BTreeSet::from([key.clone()]);
+            paths(self, key, key, &mut seen, &mut vec![], &mut routes)?;
+        }
+        for (key, m) in &self.barriers {
+            require(
+                key == "@terrain" || entity_id(key),
+                "barrier needs a valid physical object ID",
+            )?;
+            barriers.insert(key.clone(), transmission(m.loss_db, m.cutoff_hz)?);
+        }
+        let unknown = transmission(self.unknown.loss_db, self.unknown.cutoff_hz)?;
+
+        let mut emitters = vec![];
+        for (key, e) in &self.emitters {
+            point(e.at)?;
+            in_range(e.radius, 0., 50., "emitter radius")?;
+            in_range(e.range, 0.1, 10000., "emitter range")?;
+            in_range(e.reference, 0.05, e.range, "emitter reference distance")?;
+            in_range(e.gain, 0., 2., "emitter gain")?;
+            if let Some(body) = &e.body {
+                require(entity_id(body), "invalid emitter body")?
+            }
+            require(rooms.contains_key(&e.room), "unknown emitter room")?;
+            let voice = format!("{ns}_s_{key}");
+            let mut raw = b.source(&voice, &e.source, None, files)?;
+            let pulse = if e.pulse {
+                let Source::Sample {
+                    file, start, end, ..
+                } = &e.source
+                else {
+                    return Err("a pulse emitter needs a WAV sample".into());
+                };
+                require(e.enabled, "a pulse uses trigger in place of enabled")?;
+                let tail = e.tail_ms.unwrap_or(1200.);
+                in_range(tail, 0., 10_000., "pulse tailMs")?;
+                let pin = &b.pins[file];
+                let length = (end.unwrap_or(pin.frames) - start) as u64;
+                raw["loop"] = json!(false);
+                let duration = (length * RATE as u64).div_ceil(pin.sample_rate as u64);
+                Some(duration + (tail * 48.).round() as u64)
+            } else {
+                require(e.tail_ms.is_none(), "tailMs applies to a pulse only")?;
+                None
+            };
+            let hz = b.parameter(
+                &format!("{voice}_tone"),
+                80.,
+                20000.,
+                20000.,
+                self.motion_ms,
+            )?;
+            let gain = b.parameter(&format!("{voice}_amp"), 0., 2., 0., self.motion_ms)?;
+            let pan = b.parameter(&format!("{voice}_pan"), -1., 1., 0., self.motion_ms)?;
+            let tight = b.parameter(&format!("{voice}_tight"), 0., 1., 0., self.room_ms)?;
+            let wide = b.parameter(&format!("{voice}_wide"), 0., 1., 0., self.room_ms)?;
+            let graph = json!({"continuous":true,"bus":"effects","fade":0.003,"nodes":[
+                raw,
+                {"id":"color","type":"filter","mode":"lowpass","input":"raw","hz":hz},
+                {"id":"main","type":"gain","input":"color","gain":gain,"pan":pan},
+                {"id":"small","type":"reverb","input":"main","mix":1,"room":0.22,"damping":0.68},
+                {"id":"large","type":"reverb","input":"main","mix":1,"room":0.88,"damping":0.24},
+                {"id":"near","type":"gain","input":"small","gain":tight},
+                {"id":"far","type":"gain","input":"large","gain":wide},
+                {"id":"out","type":"mix","inputs":["main","near","far"]}
+            ]});
+            b.cost += 23;
+            b.graphs.insert(voice.clone(), graph);
+            emitters.push(json!({"id":key,"voice":voice,"body":e.body,"room":e.room,"at":e.at,
+                 "enabled":e.enabled,"pulse":pulse,"range":e.range,"radius":e.radius,"gain":e.gain,"reference":e.reference}))
+        }
+        Ok(
+            json!({"rooms":rooms,"portals":portals,"routes":routes,"emitters":emitters,
+            "barriers":barriers,"unknown":unknown,"mask":self.mask,"terrain":self.terrain,
+            "speed":self.speed_mps,"every":self.every_ticks,"rays":self.rays}),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Branch {
+    revision: String,
+    #[serde(default)]
+    music: Option<Music>,
+    #[serde(default)]
+    acoustics: Option<Acoustics>,
+}
+
+fn arrangement(args: &Value, files: &Files) -> Result<Arrangement> {
+    let Some(data) = files.get("recipe") else {
+        return parse(args);
+    };
+    let mut doc: Arrangement = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+    if args.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(doc);
+    }
+    let patch: Branch = parse(args)?;
+    if patch.music.is_some() {
+        doc.music = patch.music
+    }
+    if patch.acoustics.is_some() {
+        doc.acoustics = patch.acoustics
+    }
+    doc.parent = Some(doc.revision);
+    doc.revision = patch.revision;
+    doc.parent_hash = Some(hash(data));
+    Ok(doc)
+}
+
+pub(super) fn arrange(args: &Value, files: &Files) -> Reply {
+    let mut doc = arrangement(args, files)?;
+    require(doc.version == 1, "expected arrangement version 1")?;
+    id(&doc.name)?;
+    require(
+        super::valid_id(&doc.revision),
+        "invalid arrangement revision",
+    )?;
+    if let Some(parent) = &doc.parent {
+        require(
+            super::valid_id(parent) && *parent != doc.revision,
+            "expected distinct parent revision",
+        )?
+    }
+    if let Some(digest) = &doc.parent_hash {
+        require(
+            doc.parent.is_some() && recipe::digest(digest),
+            "invalid parent digest",
+        )?
+    }
+    require(
+        doc.music.is_some() || doc.acoustics.is_some(),
+        "arrange requires music or acoustics",
+    )?;
+    let mut b = Builder::default();
+    let music = doc
+        .music
+        .as_ref()
+        .map(|m| m.compile(&doc.name, &mut b, files))
+        .transpose()?;
+    let acoustics = doc
+        .acoustics
+        .as_ref()
+        .map(|a| a.compile(&doc.name, &mut b, files))
+        .transpose()?;
+    let dependency_bytes = b.pins.values().map(|p| p.bytes).sum::<usize>();
+    require(
+        dependency_bytes <= 8 * 1024 * 1024,
+        "graph sample inputs exceed 8 MiB",
+    )?;
+    let num_files = files.len() - usize::from(files.contains_key("recipe"));
+    require(
+        num_files == b.pins.len(),
+        "unreferenced file in arrangement",
+    )?;
+    // A branch may retire a source or add a different asset. It cannot
+    // silently replace the bytes behind a retained project asset ID.
+    let branch = files.contains_key("recipe") && args.as_object().is_some_and(|o| !o.is_empty());
+    for (id, pin) in &doc.samples {
+        match b.pins.get(id) {
+            Some(value) if value == pin => {}
+            None if branch => {}
+            _ => return Err(format!("changed or removed WAV pin {id}")),
+        }
+    }
+    doc.samples = b.pins;
+    require(
+        b.cost <= 96,
+        "arrangement exceeds 96 continuous processor units",
+    )?;
+    let raw = serde_json::to_vec(&json!(doc)).map_err(|e| e.to_string())?;
+    require(
+        raw.len() <= 512 * 1024,
+        "arrangement document exceeds 512 KiB",
+    )?;
+    let digest = hash(&raw);
+    let runtime = json!({"music":music,"acoustics":acoustics,"revision":digest});
+    let code = format!("const C={}\n{}", runtime, include_str!("runtime.psy"));
+    require(code.len() <= 40 * 1024, "generated library exceeds 40 KiB")?;
+    let max_scene = doc
+        .acoustics
+        .as_ref()
+        .map_or(0, |s| s.emitters.len() * (12 + s.rays as usize));
+    let voice_count = b.graphs.len();
+    let audio = json!({"parameters":b.params,"graphs":b.graphs});
+    let script = format!("{}_control", doc.name);
+    let report = json!({"version":1,"name":doc.name,"revision":doc.revision,
+        "parent":doc.parent,"parentHash":doc.parent_hash,"recipeSha256":digest,
+        "readers":b.timings,"samples":doc.samples,
+        "budget":{"unitsPerSample":b.cost,"voices":voice_count,"libraryBytes":code.len(),
+            "sampleBytes":dependency_bytes,"parameters":b.params.len(),"maxQueries":max_scene},
+        "install":{"library":doc.name,"script":script,"source":code,"audio":audio}});
+    Ok((
+        report,
+        vec![Product::new("source", "application/json", raw)],
+    ))
+}

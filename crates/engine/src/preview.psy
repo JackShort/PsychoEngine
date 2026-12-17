@@ -1,0 +1,62 @@
+async function checkpoint(percent,data=null) {
+    return call("script.checkpoint",{percent,data})
+}
+let studioSequence=0
+function studio() {
+    let revision=ctx.revision
+    const history=[]
+    const key=()=>ctx.task+"/studio/"+(++studioSequence)
+    async function update(ops) {
+        const result=await call("scene.patch",{base:revision,ops,requestKey:key()})
+        if(result.revision!==revision) history.push(result.revision)
+        revision=result.revision
+        return result
+    }
+    async function undo(id=history[history.length-1]) {
+        if(!id)throw Error("No edit to undo")
+        const result=await call("revision.revert",{base:revision,revision:id,requestKey:key()})
+        if(id===history[history.length-1])history.pop()
+        revision=result.revision
+        return result
+    }
+    function direct(action, options={}) {
+        const pin=options.fromPreview||options.build?{}:{revision}
+        return call("film.direct",{...pin,...options,action,requestKey:key()})
+    }
+    function bind(spec) {
+        const invoke=(action,options={})=>direct(action,{...spec,...options})
+        return {
+            preview:options=>invoke("preview",options),
+            still:options=>invoke("still",options),
+            estimate:options=>invoke("estimate",options),
+            render:options=>invoke("render",options)
+        }
+    }
+    const film={...bind({}),
+        shot:options=>bind({revision,...options}),
+        sequence:(shots,options={})=>bind({revision,shots,...options}),
+        wait:async(ticket,timeoutMs=90000)=>{
+            const job=typeof ticket==="string"?ticket:ticket.job
+            const status=await call("job.wait",{job,timeoutMs})
+            return status.state==="succeeded"?{...status.result,job,state:status.state}:{...status,job}
+        },
+        promote:(preview,options={})=>direct("render",{...options,fromPreview:typeof preview==="string"?preview:preview.plan})}
+    async function plugin(id) {
+        const pin=revision
+        const catalog=await call("plugin.tools",{revision:pin,id})
+        if(!catalog.rows.length)throw Error("No installed authoring methods for "+id)
+        const methods={}
+        for(const row of catalog.rows){
+            const method=row.method,sha256=row.sha256
+            if(["constructor","prototype","__proto__","then"].includes(method))continue
+            methods[method]=async (args={},files=[])=>call("plugin.cook",{
+                revision:pin,id,method,sha256,args,files,requestKey:key()})
+        }
+        return {methods,revision:pin,catalog}
+    }
+    return {film,plugin,scene:{update,undo,snapshot:()=>revision},
+        render:{sweep:options=>call("render.sweep",{revision,...options,requestKey:key()}),
+            capture:options=>call("render.capture",{revision,...options,requestKey:key()}),
+            compare:(left,right)=>call("view.compare",{left:left.image.id,right:right.image.id}),
+            close:()=>call("render.close",{})}}
+}

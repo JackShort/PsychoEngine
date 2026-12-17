@@ -1,0 +1,148 @@
+# Procedural sound
+
+A sound graph synthesizes a stereo source in Rust. The same graph produces the same 48 kHz floating point samples in native runs, WebAssembly, exported games and film renders. Give it a stable name under `play.audio.graphs` and trigger it with `sound` in Psychoscript. A graph can share the game's buses with WAV files and existing presets.
+
+## A signal and a reply
+
+For pause, seek, rate changes and synchronization to a stable recording or graph instance, see [sound playback cursors](sound-cursors.md).
+
+In a blank project, apply this `scene.patch` with a `script.set` for the `game` module below. A filtered noise bed starts with play. The bell sounds on tick 3, with an extra delay of 120 samples (2.5 ms). Press Space for a higher reply.
+
+```json
+[
+  {"op":"game.set","field":"play","value":{
+    "state":{},"sdk":{"version":1},
+    "controls":{"move":false,"actions":[{"id":"reply","key":"Space"}]},
+    "audio":{
+      "reverb":0,"graphMix":{"voices":4,"gains":{"music":0.65}},
+      "ambient":{"graph":"air","gain":0.12},
+      "cues":{"answer":{"graph":"bell","gain":0.65,"pitch":1.25,"bus":"ui","caption":"Reply"}}
+    }
+  }},
+  {"op":"game.set","field":"environment.vegetation","value":0},
+  {"op":"terrain.configure","value":{"form":"flat","water":"dry"}},
+  {"op":"create","id":"beacon","at":[2,1,0],"components":{"Driver":{},
+    "Visual":{"kind":"sphere","size":[1,1,1],"color":"#F7AD48"}}},
+  {"op":"audio.set","id":"bell","value":{
+    "duration":0.74,"gain":0.33,"bus":"effects","seed":17,
+    "nodes":[
+      {"id":"mod","type":"oscillator","hz":4.2},
+      {"id":"strike","type":"oscillator","wave":"triangle",
+       "hz":{"keys":[[0,920],[0.018,660],[0.7,630]]},"modulator":"mod","depth":8},
+      {"id":"hiss","type":"noise","color":"pink"},
+      {"id":"soft","type":"gain","input":"hiss","gain":0.07},
+      {"id":"sum","type":"mix","inputs":["strike","soft"]},
+      {"id":"tone","type":"filter","input":"sum","mode":"lowpass","hz":3500},
+      {"id":"v","type":"envelope","input":"tone","attack":0.003,"decay":0.18,
+       "sustain":0.02,"release":0.16,"duration":0.36},
+      {"id":"echo","type":"delay","input":"v","seconds":0.108,
+       "feedback":0.22,"mix":0.23,"pingPong":true},
+      {"id":"room","type":"reverb","input":"echo","mix":0.14}
+    ]
+  }},
+  {"op":"audio.set","id":"air","value":{
+    "duration":1,"gain":0.1,"bus":"ambient","fade":0.022,"seed":23,
+    "nodes":[
+      {"id":"airflow","type":"noise","color":"brown"},
+      {"id":"breeze","type":"filter","mode":"lowpass","input":"airflow","hz":580}
+    ]
+  }}
+]
+```
+
+```js
+function step(f) {
+  if (f.tick === 3) f.sound("bell", {at:[2,1,0], offsetSamples:120})
+  if (f.pressed.reply) f.sound("answer")
+}
+return {step}
+```
+
+Plain scripts can return `{sounds:[{cue:"answer"}]}` without the SDK. To alert NPCs to a sound, also call `emitSound(category,intensity,options)`. NPC hearing and sound playback have separate purposes and budgets. A muted player can still play a game with NPC hearing.
+
+## Build a source
+
+Set `duration` in seconds, a `nodes` array and optionally an `output` node ID. The last node is the default output. Every edge names an ID, including forward references. All nodes must contribute to the output. The compiler rejects duplicate names, cycles, missing edges, disconnected branches, unknown fields and invalid parameter ranges. Feedback stays inside the delay and reverb processors.
+
+`gain` defaults to 0.35 and accepts 0–4. `pan` spans −1 (left) to +1 (right) with equal-power balance. `fade` tapers both ends for 0.002 seconds by default. It can be zero or up to half the duration. Allocate time for any echo tail inside `duration`. A `seed` is an unsigned 32-bit integer. Each noise node derives a stream from the graph seed and its ID, so moving a node in the array preserves its output.
+
+A control accepts either a number or `{"keys":[[0,440],[0.12,660],[0.4,550]]}`. Use 2–32 time/value pairs at increasing sample positions inside the graph. Values interpolate linearly at the sample clock and hold outside the keys. Parameters called controls in the table accept this form. All time values use seconds.
+
+| Node type | Required | Controls and options |
+| --- | --- | --- |
+| `oscillator` | `hz` | `hz` and `depth` are controls from 0 to 21600 Hz. Use `sine`, `triangle`, `square` or `sawtooth` for `wave`. `phase` is in turns. A `modulator` ID applies frequency modulation with the specified depth. |
+| `noise` | — | `color` selects `white`, `pink` or `brown`. An explicit `seed` overrides the named stream. |
+| `gain` | `input` | `gain` control −16 to 16, `pan` control −1 to 1. |
+| `multiply` | `a`, `b` | Multiply the two signals per channel for amplitude or ring modulation. |
+| `mix` | `inputs` | Add 2–16 signals. Set gain separately for headroom. |
+| `envelope` | `input` | A gate starts at `start`, default 0. `duration` includes `attack`, `decay` and `release`, leaving the remaining time at `sustain` (0–1, default 0.7). Outside the gate the signal is zero. |
+| `filter` | `input`, `hz` | `mode` selects `lowpass`, `highpass`, `bandpass` or `notch`. The cutoff control spans 10–21600 Hz. `q` spans 0.15–16. |
+| `delay` | `input`, `seconds` | Delay one sample to 3 s. `feedback` spans −0.98 to 0.98. `pingPong` swaps channels in feedback. `mix` is a 0–1 control. |
+| `reverb` | `input` | Four delay lines with damped feedback. `room`, `damping` and the `mix` control each span 0–1. |
+| `drive` | `input`, `amount` | Soft saturation. `amount` is a 0–32 control and `mix` a 0–1 control. |
+
+Source duration is 0.005–8 seconds. Use up to 32 graphs, 48 nodes per graph, 12 seconds of combined delay lines per graph, 48 seconds of total stereo output and 44 million weighted processing units per catalog. `audio.inspect` reports the processing cost and memory per source. A graph-enabled `play.audio` accepts up to 128 KiB of serialized configuration. The renderer checks each intermediate sample for overflow and reports the node and sample number.
+
+## Bind and route cues
+
+A graph's own ID is a cue. Add aliases in `play.audio.cues` with `graph`, optional `bus`, `gain`, `pitch`, `priority`, `range`, `duck`, `caption` and `captionMs`. Bind one source type per alias. An alias can reuse a graph name only if it points to that same graph. A source defaults to the `effects` bus and 20 metres of range. Use `music` for one looping entry and `ambient` for one or up to four. Their `rise` (−1 to 3) multiplies level by `1 + rise × tension` as the scripted UI changes `tension` from 0 to 1. For example, `{"graph":"air","gain":0.15,"rise":0.7}`.
+
+- A trigger can supply `id`, `at`, `offsetSamples`, `bus`, `priority`, `range`, `gain` and `pitch`. Use a fresh ID for each intended occurrence or omit it. Positions are `[x,y,z]` in world metres. The listener uses camera eye, target and roll. Positional voices pan to the listener's right vector, attenuate by distance and filter high frequencies behind the camera.
+- Trigger gain multiplies cue gain up to 3. Pitch factors multiply and clamp to 0.22–4. Loops cap gain at 2 and pitch at 0.4–2. A trigger can override `range` (0.1–10000 metres) and `priority` (0–5). Dialogue defaults to priority 3, UI to 2, other cues to 1 and beds to 5.
+- `graphMix.voices` sets 1–32 graph voices, including beds. A new source can replace the oldest voice of the lowest strictly smaller priority. Simultaneous cues with equal priority keep their slots in submission order. `graphMix.gains` sets `master`, `music`, `ambient`, `effects`, `dialogue` and `ui` gains from 0 to 4. Dialogue or `duck:true` attenuates music toward `graphMix.duck`, default 0.34.
+- Set up to 16 `graphMix.zones` to feed a room return while the camera moves through a space. For example, `[{"id":"hall","center":[8,2,-4],"halfExtents":[5,3,7],"fade":2,"send":0.35}]`. A zone is axis-aligned in world metres. Its send fades linearly across the specified distance outside the box. The strongest overlapping send wins. Effects feed the room at this level and music at 70% of it. Reflections decay after a cut. The player uses a two-second true stereo impulse from the Rust room processor. Set `play.audio.reverb` to zero to turn off the player's separate global room.
+- `play.audio.events` can also map a game event kind to `{"cue":"bell","minTicks":12}`. A script can issue up to 32 sounds per tick. `offsetSamples` adds 0–799 stereo frames within a tick. A simulation tick lasts exactly 800 frames at 48 kHz.
+
+## Agent commands
+
+Use `engine <operation> '<JSON>'`, Psychoscript `call(operation,args)` or the corresponding MCP tool with underscores, such as `audio_inspect`. CLI and MCP requests include the session. Edits accept the usual `base`, `requestKey` and optional `dryRun`. Multiple edits can share one `scene.patch` so aliases and their graphs arrive atomically.
+
+| Operation | Inputs | Output |
+| --- | --- | --- |
+| `audio.set` | `id`, `value` | Add or replace one graph in the current `play.audio`. |
+| `audio.remove` | `id` | Remove a graph. Update any dependent aliases or beds in the same transaction. |
+| `audio.inspect` | Optional `revision`, `id`, `source`, `bake` or a proposed full `value` | Source order, bindings, loops, memory, costs and file budget. Baking adds each clip's peak, RMS, clipped samples and floating point digest. |
+| `audio.render` | `requestKey`, optional `revision`, `mix`, `run`, `fromTick` | A private WAV artifact, schedule, mix and bus meters, drops, active count, first signal, source details and floating point digest. |
+| `artifact.read` | `id`, optional `offset` and `bytes` | Base64 WAV bytes, up to 262144 bytes per call. Continue at `next` until null. |
+
+A Psychoscript audition can use the current session and revision.
+
+```js
+const bank = await call("audio.inspect", {bake:true})
+const take = await call("audio.render", {
+  requestKey:"bell-take-1",
+  mix:{
+    samples:72000,
+    listeners:[
+      {sample:0, eye:[0,1,3], target:[0,1,0]},
+      {sample:48000, eye:[4,1,3], target:[4,1,0], gains:{effects:0.8}}
+    ],
+    events:[
+      {id:"signal", cue:"bell", sample:2400, at:[2,1,0]},
+      {id:"echo", cue:"answer", tick:39, offsetSamples:200}
+    ]
+  }
+})
+return {files:bank.files, wav:take.artifact.id, report:take.report}
+```
+
+`mix.samples` counts stereo frames, default 48000. `mix.offset` runs a pre-roll before the retained output, including active voices, filter history, room reflections and ducking. The limit is 1440000 frames (30 seconds) including pre-roll. Scheduled times and the first signal use absolute positions on this clock. A time is a `sample` or a `tick`. Triggers may add `offsetSamples`. Submit up to 1024 events, sorted automatically by time. Listener keys must increase and may specify `eye`, `target`, `up`, `roll` in radians, `tension`, `gains` and `cut`. An optional `up` is a nonzero world vector perpendicular or oblique to the viewing direction. The mixer builds screen right before applying roll. To match a [stabilized film lens](cinema-motion.md), pass the sampled `camera.stabilization.up` with `roll:0`. The renderer interpolates spatial parameters and gains, holding the prior listener until a cut. With no listener the camera is at the origin looking down −Z.
+
+Use `loops:false` to omit beds, `loopOrigin` for their starting phase in sample frames, or `stem:"effects"` to retain one bus with the original voice policy and ducking intact. The native graph mix uses windowed-sinc pitch conversion and no final limiter. Meters count individual channel samples above unit magnitude. Both a digest of unclamped floating point stereo and the 16-bit PCM WAV are available for comparisons.
+
+For a gameplay take, pass `run` to `audio.render`. The tool reads the current cursor and rebuilds listener keys in a private replay. Leave out explicit events, listeners and loop origin. The default spans tick zero through the cursor, subject to the 30-second limit. `fromTick` starts a fresh segment, preserves loop phase and excludes earlier triggers. Use an earlier `fromTick` and `mix.offset` to retain a tail across a cut. `source.nonGraphCues` lists sample or preset events outside this procedural mix. In-engine film and live playback also play legacy samples and presets.
+
+### Files and playback
+
+`audio.inspect.files` and the build receipt's `audio` field report the cooked WAV budget. The player visits music, four ambient slots and then cues in JavaScript enumeration order, loading each unique ID once. It accepts 32 files up to 180 seconds each. An encoded file must fit 8 MiB and the remaining decode budget. Decoded samples share 24 MiB. Cooked PCM16 keeps each file’s original 8–96 kHz clock. The player converts one signed sample to one Float32 value. The exact buffer budget is `sourceFrames × channels × 4` bytes. Device conversion happens at playback. `decodePolicy` is `source` and `decodeRates` lists loaded frequencies. `decodeRate` is their common rate, or null for mixed rates or an empty bank. Each row identifies the cue names, current budget, estimated cost, suggested maximum duration and `wouldLoad`. Check `verdict` and `issues` before export. Optional media with a preset fallback can still build. The player verifies file size and SHA-256 before decoding.
+
+A graph-enabled build starts a dedicated worker with the verified player module. It renders once, transfers source buffers to Web Audio and exits. The player anchors incoming ticks to the audio clock, retaining sample offsets within catch-up batches. Pause, restart and seek reset this anchor. The live mixer uses the browser's panner, resampler, global room and limiter. Offline film uses a fixed 48 kHz context and the same source samples. Use the native mixer for bitwise comparison of complete graph mixes.
+
+Player inspection exposes `audio.files`, `decodedFiles`, `decodedBytes`, `decodedRate`, `decodedRates`, `decodePolicy`, `outputRate` and `errors`. `audio.graphs` contains clip digests, active voices, cue history, drop reasons, clock rebases, routing, room send and bus meters. The live meters cover the latest 1024 mono samples before device limiting. A scheduled event certifies a schedule. A meter records an internal signal. Physical speaker output remains `unmeasured`.
+
+For embedded clients, instantiate `world::audio::Bank` in Rust or `new SoundBank(JSON.stringify(config))` in the initialized player module. In WebAssembly, `clip(id)` and `mix(JSON.stringify(request))` return interleaved stereo `Float32Array` values. `inspect()`, `clipInfo(id)` and `report()` return JSON strings. Release the Wasm handle with `free()`.
+
+## Checks
+
+Run `cargo test --locked -p world --features compiler --lib audio` and `cargo test --locked -p engine --lib audio`. With a built engine, trace example and web client, `python3 -B tests/audio.py --client target/client --browser` authors this example through public commands. It checks graph rejection and transaction rollback, sample evidence, replay isolation, native/Wasm parity, worker playback, a local WAV, a moving film listener, exact seek, room decay and late or oversubscribed cues. The browser runs muted.
+

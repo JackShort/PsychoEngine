@@ -1,0 +1,733 @@
+//! Common geometry, animation and material processing for local and Fab sources.
+//! Readers receive only a bounded in-memory archive, never a path or URL loader.
+use crate::{error::Args, surfaces};
+use anyhow::{Context, Result, bail, ensure};
+use art::{Mat4, Quat, Vec2, Vec3, visual::*};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path as FilePath;
+
+#[path = "maps.rs"]
+mod maps;
+#[path = "coarse_uv.rs"]
+mod coarse_uv;
+#[path = "morph.rs"]
+mod morph;
+use morph::RawDelta;
+#[path = "prep/mod.rs"]
+pub mod prep;
+#[path = "timing.rs"]
+mod timing;
+#[path = "locomotion.rs"]
+mod locomotion;
+pub use timing::separate_motion;
+#[path = "bundle.rs"]
+mod bundle;
+#[path = "fbx_scene.rs"]
+mod fbx_scene;
+#[path = "vertex_colors.rs"]
+mod vertex_colors;
+#[path = "variants.rs"]
+pub(crate) mod variants;
+#[path = "gltf_scene.rs"]
+mod gltf_scene;
+pub use bundle::{describe, for_project, from_fab, import_local};
+type Files = BTreeMap<String, Vec<u8>>;
+
+const MAX_TRIANGLES: usize = 3_000_000;
+const MAX_VERTICES: usize = 4_500_000;
+const MAX_PARTS: usize = 8_192;
+const MAX_TEXTURES: usize = art::material::MAX_LAYERS;
+#[derive(Clone, Default)]
+struct RawPiece {
+    vertices: Vec<ModelVertex>,
+    targets: Vec<Vec<RawDelta>>,
+    indices: Vec<u32>,
+    node: Option<usize>,
+    skin: Option<usize>,
+    material: Finish,
+}
+#[derive(Default)]
+struct Source {
+    basis: Option<Mat4>,
+    atlas_coarse: Vec<Option<RawPiece>>,
+    pieces: Vec<RawPiece>,
+    rig: Rig,
+    keys: Vec<Key>,
+    triangles: usize,
+    vertices: usize,
+    morph_samples: usize,
+    images: BTreeMap<String, image::RgbaImage>,
+    image_edge: u32,
+    maps: Vec<Vec<u8>>,
+    warnings: BTreeSet<String>,
+    material_names: BTreeSet<String>,
+}
+struct Package {
+    imported: Imported,
+    maps: Vec<Vec<u8>>,
+    report: Value,
+}
+impl Source {
+    fn add(&mut self, part: RawPiece) -> Result<()> {
+        if part.indices.is_empty() {
+            return Ok(());
+        }
+        self.triangles += part.indices.len() / 3;
+        self.vertices += part.vertices.len();
+        part.check_morphs()?;
+        self.morph_samples += part.target_count();
+        self.check_morph_budget(0, 0)?;
+        ensure!(
+            self.triangles <= MAX_TRIANGLES
+                && self.vertices <= MAX_VERTICES
+                && self.pieces.len() < MAX_PARTS,
+            "expanded geometry exceeds import capacity"
+        );
+        ensure!(
+            part.indices.len() % 3 == 0
+                && part
+                    .indices
+                    .iter()
+                    .all(|&i| (i as usize) < part.vertices.len()),
+            "invalid triangle list"
+        );
+        ensure!(
+            part.vertices
+                .iter()
+                .all(|v| v.pos.iter().chain(&v.uv).all(|x| x.abs() <= 1.0e10)),
+            "invalid geometry coordinate"
+        );
+        self.pieces.push(part);
+        Ok(())
+    }
+    fn select_clips<'a>(
+        settings: &Value,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<bool>> {
+        let names = names.map(str::trim).collect::<Vec<_>>();
+        let selected = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| choose(settings, "clips", name, i))
+            .collect::<Vec<_>>();
+        if let Some(value) = settings.get("clips") {
+            for key in value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice)
+            {
+                let valid = key.as_u64().is_some_and(|i| i < names.len() as u64)
+                    || key.as_str().is_some_and(|s| names.contains(&s));
+                ensure!(
+                    valid,
+                    "unknown clip {key}. Choose by source index or name from {:?}",
+                    &names[..names.len().min(24)]
+                );
+            }
+        }
+        ensure!(
+            selected.iter().filter(|&&s| s).count() <= 256,
+            "more than 256 selected clips. Supply settings.clips with names or indices"
+        );
+        Ok(selected)
+    }
+    fn clip_name(&self, source: &str) -> String {
+        let label = source.trim();
+        let base = if label.is_empty() {
+            format!("clip-{}", self.rig.clips.len())
+        } else {
+            label.to_string()
+        };
+        let mut name = base.clone();
+        for k in 1.. {
+            if self.rig.clips.iter().all(|c| c.name != name) {
+                break;
+            }
+            name = format!("{base}-{k}");
+        }
+        name
+    }
+    fn fits(&self, settings: &Value) -> Result<(Mat4, Vec3, Vec3)> {
+        let scale = settings["metresPerUnit"].as_f64().unwrap_or(1.) as f32;
+        ensure!((0.000001..=10_000.).contains(&scale), "invalid unit scale");
+        let up = match settings.opt("up").unwrap_or("Y") {
+            "Y" => Mat4::IDENTITY,
+            "Z" => Mat4::from_rotation_x(-art::FRAC_PI_2),
+            "X" => Mat4::from_rotation_z(art::FRAC_PI_2),
+            _ => bail!("up must be X, Y or Z"),
+        };
+        let triple = |name: &str| -> Result<Vec3> {
+            let value = if let Some(v) = settings.get(name) {
+                serde_json::from_value(v.clone())?
+            } else {
+                [0.; 3]
+            };
+            let v = Vec3::from_array(value);
+            ensure!(
+                v.is_finite() && v.abs().max_element() < 1.0e6,
+                "invalid {name}"
+            );
+            Ok(v)
+        };
+        let m = art::trs(Vec3::ZERO, triple("rotation")?, Vec3::splat(scale))
+            * up
+            * self.basis.unwrap_or(Mat4::IDENTITY);
+        let mut pose = Pose::default();
+        self.rig.sample(&self.keys, None, 0., false, &mut pose);
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = -lo;
+        for p in &self.pieces {
+            let node = p.node.map_or(Mat4::IDENTITY, |i| pose.world[i]);
+            let mut seen = vec![false; p.vertices.len()];
+            for &index in &p.indices {
+                let i = index as usize;
+                if seen[i] {
+                    continue;
+                }
+                seen[i] = true;
+                let v = &p.vertices[i];
+                let x = p.position(i, &pose);
+                let pos = if let Some(i) = p.skin {
+                    v.joints
+                        .iter()
+                        .zip(v.weights)
+                        .filter(|(_, w)| *w > 0)
+                        .map(|(&j, w)| {
+                            pose.joints[pose.starts[i] + j as usize].transform_point3(x)
+                                * (w as f32 / 255.)
+                        })
+                        .sum()
+                } else {
+                    node.transform_point3(x)
+                };
+                let point = m.transform_point3(pos);
+                ensure!(point.is_finite(), "nonfinite bind transform");
+                lo = lo.min(point);
+                hi = hi.max(point);
+            }
+        }
+        let mut fit = None;
+        for (axis, name) in ["fitWidth", "fitHeight", "fitDepth"]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(v) = settings.get(name) {
+                let target = v.as_f64().context("expected a number of metres")? as f32;
+                ensure!(
+                    fit.is_none() && (0.00001..=4096.).contains(&target) && (hi - lo)[axis] > 1e-10,
+                    "choose one positive, non-flat fitted dimension"
+                );
+                fit = Some(target / (hi - lo)[axis]);
+            }
+        }
+        let fit = fit.unwrap_or(1.);
+        let center = (lo + hi) * 0.5;
+        let pivot = match settings.opt("pivot").unwrap_or("source") {
+            "source" => Vec3::ZERO,
+            "center" => center,
+            "floor" => Vec3::new(center.x, lo.y, center.z),
+            _ => bail!("pivot must be source, center or floor"),
+        };
+        let offset = triple("offset")? - pivot * fit;
+        let correction = Mat4::from_translation(offset) * Mat4::from_scale(Vec3::splat(fit)) * m;
+        let lo = lo * fit + offset;
+        let hi = hi * fit + offset;
+        ensure!(
+            lo.abs().max(hi.abs()).max_element() < 1.0e6 && correction.is_finite(),
+            "model out of range. Set fitHeight, fitWidth or fitDepth"
+        );
+        Ok((correction, lo, hi))
+    }
+    fn finish(self, file: &str, settings: &Value) -> Result<Package> {
+        self.finish_indexed(file, settings, &Value::Null)
+    }
+    fn finish_indexed(mut self, file: &str, settings: &Value, inherited: &Value) -> Result<Package> {
+        ensure!(
+            settings.get("lodAdvice").is_none() && settings.get("coarseAllocation").is_none(),
+            "use models.prepare with a cooked source asset for lodAdvice or coarseAllocation"
+        );
+        ensure!(
+            self.triangles > 0,
+            "no triangle geometry matched the selected scene or nodes"
+        );
+        self.rig.validate(&self.keys).map_err(anyhow::Error::msg)?;
+        let (matrix, lo, hi) = self.fits(settings)?;
+        let mut motion = self.motion(settings, matrix)?;
+        let locomotion = self.index_motion(settings, matrix, lo, &mut motion, inherited)?;
+        let requested = settings.int("triangles", 32_000)? as usize;
+        let coarse =
+            settings.int("coarseTriangles", (requested / 12).clamp(64, 2400) as u32)? as usize;
+        let threshold = settings.int("threshold", 112)?;
+        art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
+        ensure!(
+            (1..=500_000).contains(&requested)
+                && (1..=500_000).contains(&coarse)
+                && (1..=8192).contains(&threshold),
+            "invalid triangle or LOD budget"
+        );
+        // Keep each source island's triangle share during reduction. Only after
+        // both LODs exist may a static scene be batched by material. This preserves
+        // handles, railings and other small disconnected pieces under low budgets.
+        let source_nodes = self.rig.nodes.len();
+        let source_pieces = self.pieces.len();
+        let merge = settings["mergeStatic"].as_bool().unwrap_or(true)
+            && self.rig.clips.is_empty()
+            && self.rig.morphs.is_empty()
+            && self.rig.skins.is_empty();
+        let mut pose = Pose::default();
+        if merge {
+            self.rig.sample(&self.keys, None, 0., false, &mut pose);
+        }
+        let mut batches = Vec::<(RawPiece, RawPiece)>::new();
+        let mut seen = BTreeMap::new();
+        let atlas = !self.atlas_coarse.is_empty();
+        ensure!(
+            !atlas || self.atlas_coarse.len() == self.pieces.len(),
+            "incomplete UV levels"
+        );
+        let mut prepared = self.atlas_coarse.into_iter();
+        for mut p in self.pieces {
+            let mut coarse_uv = prepared.next().flatten();
+            if merge {
+                if let Some(index) = p.node.take() {
+                    p.bake(pose.world[index])?;
+                    if let Some(low) = &mut coarse_uv {
+                        low.node = None;
+                        low.bake(pose.world[index])?;
+                    }
+                }
+            }
+            let count = p.indices.len() / 3;
+            let budget = |n: usize| {
+                ((n as f64 * count as f64 / self.triangles as f64).round() as usize).max(1)
+            };
+            let fine = if atlas {
+                p
+            } else {
+                reduce(&p, budget(requested), false)?
+            };
+            let lite = if atlas {
+                coarse_uv.unwrap_or_else(|| fine.clone())
+            } else {
+                reduce(&fine, budget(coarse.min(requested)), true)?
+            };
+            if merge && !fine.material.blend && fine.material.color[3] >= 1. {
+                let key = serde_json::to_vec(&fine.material)?;
+                let slot = *seen.entry(key).or_insert(batches.len());
+                if let Some((base, high)) = batches.get_mut(slot) {
+                    base.combine(lite);
+                    high.combine(fine);
+                    continue;
+                }
+            }
+            batches.push((lite, fine));
+        }
+        let mut pack = Imported::default();
+        pack.model.correction = Some(matrix.to_cols_array());
+        if !merge {
+            pack.model.rig = self.rig;
+            pack.stream.keys = self.keys;
+        }
+        let mut high = Vec::new();
+        let mut deferred = false;
+        for (lite, fine) in batches {
+            deferred |= lite.indices.len() != fine.indices.len();
+            let mut piece = append(&mut pack.stream, lite)?;
+            let info = append(&mut pack.detail, fine)?;
+            piece.detail_morph = info.morph;
+            for k in 0..3 {
+                piece.min[k] = piece.min[k].min(info.min[k]);
+                piece.max[k] = piece.max[k].max(info.max[k]);
+            }
+            high.push([info.first, info.count]);
+            pack.model.pieces.push(piece);
+        }
+        if deferred {
+            pack.model.detail = Some(Detail {
+                page: 0,
+                threshold: threshold as f32,
+                ranges: high,
+            });
+        } else {
+            pack.detail = Stream::default();
+            for part in &mut pack.model.pieces {
+                part.detail_morph = None;
+            }
+        }
+        ensure!(
+            pack.stream.deltas.len() + pack.detail.deltas.len() <= MAX_MORPH_DELTAS,
+            "model blend shapes exceed {MAX_MORPH_DELTAS} deltas across LODs. Reduce triangles or disable morphs"
+        );
+        pack.stream.validate().map_err(anyhow::Error::msg)?;
+        pack.detail.validate().map_err(anyhow::Error::msg)?;
+        pack.model
+            .validate_detail(&pack.detail)
+            .map_err(anyhow::Error::msg)?;
+        pack.model
+            .validate(&pack.stream)
+            .map_err(anyhow::Error::msg)?;
+        if pack.stream.indices.len() / 3 > coarse + coarse / 10 {
+            self.warnings.insert("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.".into());
+        }
+        let rig = &pack.model.rig;
+        let clips = rig
+            .clips
+            .iter()
+            .map(|c| {
+                json!({"name":c.name,"seconds":c.length,"channels":c.channels.len(),
+            "markers":motion[&c.name].markers,"rootSamples":motion[&c.name].root.len()})
+            })
+            .collect::<Vec<_>>();
+        let mut report = json!({"file":file,"importer":2,"materials":self.material_names,"textureLayers":self.maps.len(),
+            "inputTriangles":self.triangles,"triangles":pack.detail.indices.len().max(pack.stream.indices.len())/3,"coarseTriangles":pack.stream.indices.len()/3,
+            "vertices":pack.detail.vertices.len().max(pack.stream.vertices.len()),"parts":pack.model.pieces.len(),
+            "inputParts":source_pieces,"nodes":source_nodes,"runtimeNodes":rig.nodes.len(),"skins":rig.skins.len(),"joints":rig.joint_count(),"clips":clips,
+            "min":lo.to_array(),"max":hi.to_array(),"size":(hi-lo).to_array(),"meters":true,"warnings":self.warnings});
+        if !rig.nodes.is_empty() {
+            report["nodeNames"] = json!(rig.nodes.iter().map(|n| &n.name).collect::<Vec<_>>());
+            if !rig.morphs.is_empty() {
+                let count = pack.stream.deltas.len() + pack.detail.deltas.len();
+                report["morphTargets"] = json!(rig.morph_count());
+                if rig.morph_count() <= MAX_MORPH_TARGETS {
+                    report["morphs"] = json!(rig.morphs);
+                } else {
+                    report["morphsOmitted"] = json!(true);
+                }
+                report["morphDeltas"] = json!(count);
+                report["morphBytes"] = json!(count * size_of::<MorphDelta>());
+            }
+        }
+        if !motion.is_empty() {
+            report["motion"] = json!(motion);
+        }
+        maps::report_detail(&self.maps, &mut report)?;
+        if let Some(summary) = locomotion {
+            report["locomotion"] = summary;
+        }
+        Ok(Package {
+            imported: pack,
+            maps: self.maps,
+            report,
+        })
+    }
+}
+
+impl RawPiece {
+    fn bake(&mut self, m: Mat4) -> Result<()> {
+        if m == Mat4::IDENTITY {
+            return Ok(());
+        }
+        let det = m.determinant();
+        ensure!(det.is_finite(), "invalid static node matrix");
+        // Cofactors also give the normal of a surface flattened along one axis.
+        let x = m.x_axis.truncate();
+        let y = m.y_axis.truncate();
+        let z = m.z_axis.truncate();
+        let normal = glam::Mat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * det.signum();
+        for (i, vertex) in self.vertices.iter_mut().enumerate() {
+            vertex.pos = m.transform_point3(Vec3::from_array(vertex.pos)).to_array();
+            let n = Vec3::from_array(
+                [vertex.normal[0], vertex.normal[1], vertex.normal[2]].map(f32::from),
+            );
+            let before = n;
+            let n = (normal * n).normalize_or(Vec3::Y);
+            for shape in &mut self.targets {
+                let d = &mut shape[i];
+                d.position = m.transform_vector3(d.position);
+                d.normal = (normal * (before / 127. + d.normal)).normalize_or(n) - n;
+            }
+            vertex.normal = n.extend(0.).to_array().map(|x| (x * 127.).round() as i8);
+        }
+        if det < 0. {
+            for tri in self.indices.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
+        Ok(())
+    }
+    fn combine(&mut self, src: Self) {
+        debug_assert!(self.targets.is_empty() && src.targets.is_empty());
+        let base = self.vertices.len() as u32;
+        self.vertices.extend(src.vertices);
+        self.indices
+            .extend(src.indices.into_iter().map(|i| base + i));
+    }
+}
+fn append(stream: &mut Stream, p: RawPiece) -> Result<Piece> {
+    let first = stream.indices.len();
+    let base = stream.vertices.len() as u32;
+    let morph = p.encode_morphs(stream, base)?;
+    stream.vertices.extend(p.vertices);
+    stream
+        .indices
+        .extend(p.indices.into_iter().map(|i| base + i));
+    let mut piece = Piece::measure(stream, first).map_err(anyhow::Error::msg)?;
+    piece.node = p.node;
+    piece.skin = p.skin;
+    piece.material = p.material;
+    piece.morph = morph;
+    Ok(piece)
+}
+fn reduce(piece: &RawPiece, limit: usize, coarse: bool) -> Result<RawPiece> {
+    simplify_piece(piece, limit, coarse, false)
+}
+fn simplify_piece(piece: &RawPiece, limit: usize, coarse: bool, preserve: bool) -> Result<RawPiece> {
+    use meshopt::{SimplifyOptions as S, VertexDataAdapter};
+    let v = &piece.vertices;
+    let max = limit.saturating_mul(3);
+    let mut indices = if piece.indices.len() <= max {
+        piece.indices.clone()
+    } else {
+        let adapter = VertexDataAdapter::new(
+            bytemuck::cast_slice(v),
+            std::mem::size_of::<ModelVertex>(),
+            0,
+        )?;
+        // Compare skin weights by joint identity, independent of the order
+        // influences happened to occupy in the authoring file. Keep the eight
+        // most frequent joints in the simplifier's bounded attribute stride.
+        let mut influence = vec![0usize; if piece.skin.is_some() { MAX_NODES } else { 0 }];
+        if piece.skin.is_some() {
+            for p in v {
+                for (joint, weight) in p.joints.into_iter().zip(p.weights) {
+                    influence[joint as usize] += weight as usize;
+                }
+            }
+        }
+        let mut joints = (0..influence.len())
+            .filter(|&i| influence[i] != 0)
+            .collect::<Vec<_>>();
+        joints.sort_unstable_by_key(|&i| (std::cmp::Reverse(influence[i]), i));
+        joints.truncate(8);
+        let mut weights = vec![0.008, 0.008, 0.008, 0.05, 0.05];
+        weights.resize(5 + joints.len(), 0.065);
+        // Preserve moving details such as a lip or eyelid during reduction.
+        let deformation = piece.deformation_attribute();
+        if deformation.is_some() {
+            weights.extend([0.08; 3]);
+        }
+        let mut attr = Vec::with_capacity(v.len() * weights.len());
+        for (vi, p) in v.iter().enumerate() {
+            attr.extend([
+                p.normal[0] as f32 / 127.,
+                p.normal[1] as f32 / 127.,
+                p.normal[2] as f32 / 127.,
+                p.uv[0],
+                p.uv[1],
+            ]);
+            for &i in &joints {
+                attr.push(
+                    p.joints
+                        .iter()
+                        .position(|&j| j as usize == i)
+                        .map_or(0., |n| p.weights[n] as f32 / 255.),
+                );
+            }
+            if let Some(d) = &deformation {
+                attr.extend(d[vi].to_array());
+            }
+        }
+        let mut options = S::Regularize | S::Permissive;
+        if coarse || piece.skin.is_none() {
+            options |= S::Prune;
+        }
+        let locks = vec![false; v.len()];
+        let simplify = |flags| {
+            meshopt::simplify_with_attributes_and_locks(
+                &piece.indices,
+                &adapter,
+                &attr,
+                &weights,
+                weights.len() * 4,
+                &locks,
+                max,
+                1.,
+                flags,
+                None,
+            )
+        };
+        let mut result = simplify(if preserve { S::Regularize } else { options });
+        if !preserve && (result.is_empty() || result.len() > max * 2) {
+            let simpler = meshopt::simplify_sloppy(&piece.indices, &adapter, max, 1., None);
+            if !simpler.is_empty() {
+                result = simpler;
+            }
+        }
+        // Even an extremely small material island retains at least one face.
+        if result.is_empty() && preserve {
+            return Ok(piece.clone());
+        }
+        if result.is_empty() {
+            result.extend_from_slice(&piece.indices[..3]);
+        }
+        if !preserve && coarse && (piece.material.texture.is_some() || piece.material.emissive_map.is_some()) {
+            coarse_uv::guard(piece, result, max, || simplify(S::Regularize))
+        } else {
+            result
+        }
+    };
+    indices = meshopt::optimize_vertex_cache(&indices, v.len());
+    let (vertices, targets) = if piece.targets.is_empty() {
+        (meshopt::optimize_vertex_fetch(&mut indices, v), Vec::new())
+    } else {
+        piece.compact(&mut indices)
+    };
+    Ok(RawPiece {
+        vertices,
+        targets,
+        indices,
+        node: piece.node,
+        skin: piece.skin,
+        material: piece.material,
+    })
+}
+
+fn choose(settings: &Value, key: &str, name: &str, index: usize) -> bool {
+    let matches = |v: &Value| v.as_str() == Some(name) || v.as_u64() == Some(index as u64);
+    match settings.get(key) {
+        None => true,
+        Some(Value::Array(list)) => list.iter().any(matches),
+        Some(value) => matches(value),
+    }
+}
+fn include_node(settings: &Value, name: &str, index: usize) -> bool {
+    let lower = name;
+    let default_visible = if settings.get("nodes").is_some() || settings.flag("allNodes") {
+        true
+    } else {
+        let name = lower.to_ascii_lowercase();
+        !["ucx_", "ubx_", "usp_", "ucp_", "collision_"]
+            .iter()
+            .any(|s| name.starts_with(s))
+            && !(1..=9)
+                .any(|i| name.contains(&format!("lod{i}")) || name.contains(&format!("lod_{i}")))
+    };
+    default_visible
+        && choose(settings, "nodes", name, index)
+        && (settings.get("excludeNodes").is_none()
+            || !choose(settings, "excludeNodes", name, index))
+}
+fn weights(
+    vertex: &mut ModelVertex,
+    items: impl Iterator<Item = (u16, f32)>,
+    count: usize,
+) -> Result<()> {
+    let mut best = [(0u16, 0f32); 4];
+    for (i, w) in items {
+        ensure!(
+            w.is_finite() && w >= 0. && (w == 0. || (i as usize) < count),
+            "invalid joint index or influence"
+        );
+        if w <= best[3].1 {
+            continue;
+        }
+        best[3] = (i, w);
+        best.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    let total = best.iter().map(|v| v.1).sum::<f32>();
+    if total <= 1e-12 {
+        return Ok(());
+    }
+    ensure!(total.is_finite(), "invalid skin weight");
+    let mut left = 255u8;
+    let mut sum = 0.;
+    for (n, (j, w)) in best.into_iter().enumerate() {
+        sum += w;
+        let next = if n == 3 {
+            0
+        } else {
+            255 - ((sum / total * 255.).round() as u8)
+        };
+        vertex.joints[n] = j;
+        vertex.weights[n] = left.saturating_sub(next);
+        left = next;
+    }
+    Ok(())
+}
+fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
+    surfaces::texture_edge(settings)?;
+    for values in settings["materials"].as_object().into_iter().flat_map(|m|m.values()) {
+        surfaces::texture_edge(values)?;
+    }
+    ensure!(
+        settings.get("morphs").is_none_or(Value::is_boolean),
+        "morphs must be true or false"
+    );
+    let files = if bytes.starts_with(b"PK") {
+        surfaces::archive(bytes)?
+    } else {
+        Files::from([(file.to_string(), bytes.to_vec())])
+    };
+    let supported = |s: &str| {
+        [".glb", ".gltf", ".fbx"]
+            .iter()
+            .any(|suffix| s.to_lowercase().ends_with(suffix))
+    };
+    let path = if let Some(name) = settings.opt("file") {
+        ensure!(
+            files.contains_key(name),
+            "model file {name} is missing. Use a path in the archive"
+        );
+        name
+    } else {
+        let candidates = files
+            .keys()
+            .filter(|k| supported(k) && !k.contains("__MACOSX"))
+            .collect::<Vec<_>>();
+        ensure!(
+            candidates.len() == 1,
+            "choose settings.file from the GLB, glTF or FBX files: {:?}",
+            candidates.iter().take(12).collect::<Vec<_>>()
+        );
+        candidates[0]
+    };
+    ensure!(supported(path), "expected GLB, glTF or FBX");
+    let mut source = Source::default();
+    if path.to_lowercase().ends_with(".fbx") {
+        source.read_fbx(&files, path, settings)?;
+        let colors = vertex_colors::source(&mut source, settings)?;
+        let mut data = prep::import(source, path, settings)?;
+        data.report["vertexColors"] = colors;
+        Ok(data)
+    } else {
+        source.read_gltf(&files, path, settings)?;
+        prep::import(source, path, settings)
+    }
+}
+
+/// Archive-only relative lookup. Never touch the host's files, even when a
+/// model contains an exporter machine's absolute texture filename.
+fn lookup<'a>(files: &'a Files, file: &str, name: &str) -> Option<&'a [u8]> {
+    if name.len() > 2048 || name.contains("://") || name.starts_with("data:") {
+        return None;
+    }
+    let clean = name.replace('\\', "/").replace("%20", " ");
+    let parent = FilePath::new(file).parent().unwrap_or(FilePath::new(""));
+    let joined = parent.join(&clean);
+    let mut normal = std::path::PathBuf::new();
+    for item in joined.components() {
+        match item {
+            std::path::Component::Normal(s) => normal.push(s),
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            _ => {}
+        }
+    }
+    let key = normal.to_str()?;
+    if let Some(data) = files.get(key).or_else(|| files.get(&clean)) {
+        return Some(data);
+    }
+    let leaf = normal.file_name()?.to_str()?;
+    let mut candidates = files.iter().filter(|(k, _)| {
+        k.rsplit('/')
+            .next()
+            .is_some_and(|x| x.eq_ignore_ascii_case(leaf))
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first.1.as_slice())
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

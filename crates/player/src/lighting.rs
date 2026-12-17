@@ -1,0 +1,377 @@
+use art::{*,scene::{BoxProxy,Radiance,Manifest}};
+use wgpu::{self as w,Buffer,BufferUsages as B};
+use super::gpu::*;
+use bytemuck::{Pod,Zeroable};
+use serde_json::{json,Value};
+mod tiles;
+
+#[derive(Clone,Copy,Default,Pod,Zeroable)]
+#[repr(C)]
+pub struct AirCell {
+    pub center:Vec4, pub radius:Vec4, pub albedo:Vec4,
+    pub style:[u32;4],
+}
+#[derive(Clone,Copy,Default,Pod,Zeroable)]
+#[repr(C)]
+pub struct ReflectionBox {
+    pub center_fade:Vec4, pub extent_gain:Vec4, pub capture:Vec4,
+}
+#[derive(Clone,Copy,Default,Pod,Zeroable)]
+#[repr(C)]
+pub struct Frame {
+    pub clip:Mat4,pub previous:Mat4,pub inv_clip:Mat4,
+    pub sun_near:Mat4,pub sun_far:Mat4,
+    pub eye:Vec4,pub view:Vec4,pub sun:Vec4,pub weather:Vec4,pub grade:Vec4,
+    pub screen:Vec4,pub lens:Vec4,
+    pub grid0:Vec4,pub grid1:Vec4,pub old_grid1:Vec4,
+    pub dims0:[u32;4],pub dims1:[u32;4],pub grid_params:Vec4,
+    pub counts:[u32;4],pub settings:[u32;4],pub trace:[u32;4],pub aux:Vec4,pub mask:[u32;4],pub land:Vec4,pub trail:Vec4,pub lake:Vec4,pub sky:Vec4,pub zenith:Vec4,
+    pub storm:Vec4,pub air_counts:[u32;4],pub air:[AirCell;world::climate::MAX_VOLUMES],pub material_ids:[[u32;4];4],
+    pub ground_layers:[[u32;4];2],pub ground_rates:[[f32;4];2],pub ground_albedo:[Vec4;5],pub sky_diffuse:[Vec4;9],
+    pub reflection_counts:[u32;4],pub reflections:[ReflectionBox;world::reflections::MAX_PROBES],
+    pub shadow_slots:[[u32;4];16],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
+    pub display:[Vec4;5],pub optics:Vec4,
+    pub solar:Vec4,pub lunar:Vec4,pub direct:Vec4,pub aerial:Vec4,
+}
+impl Frame{
+    pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
+        self.storm=vec4(weather.snow,weather.lightning,
+             weather.wetness.unwrap_or(self.weather.z),weather.snow_cover.unwrap_or(weather.snow));
+        if let Some(s)=&env.atmosphere{
+            for (target,v) in self.air.iter_mut().zip(&s.volumes){
+                target.center=v.origin(self.eye.w).extend(v.scale);
+                let scale=field.map_or(1.,|g|g.sample(target.center.truncate(),weather).density);
+                target.radius=Vec3::from_array(v.radii).extend(v.density*scale);
+                target.albedo=Vec3::from_array(v.albedo).extend(v.erosion);
+                target.style=[v.seed,(v.kind==world::climate::Medium::Mist) as u32,0,0];
+                self.air_counts[0]+=1;
+            }
+        }
+    }
+}
+/// Eight FP32 vectors on the GPU. See Probe in light.wgsl.
+/// Inspection and film verification keep their original nine-vector layout.
+const PROBE_SIZE:usize=8*16;
+pub(crate) fn unpack_probes(bytes:&[u8])->Vec<f32>{
+    let mut out=Vec::with_capacity(bytes.len()/PROBE_SIZE*36);
+    for record in bytes.chunks_exact(PROBE_SIZE){
+        let mut values=record.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap()));
+        let mut z=[0.;4];
+        for (i,coefficient) in z[..3].iter_mut().enumerate(){
+            out.extend(values.by_ref().take(3));
+            *coefficient=values.next().unwrap();
+            out.push(if i==0{1.}else{0.});
+        }
+        out.extend(z);
+        out.extend(values);
+    }
+    out
+}
+fn mid(a:&BoxProxy)->Vec3{(Vec4::from_array(a.min)+Vec4::from_array(a.max)).truncate()*0.5}
+/// Depth-first stackless traversal. A miss jumps to the next sibling, or exits the root.
+/// A leaf stores the material regardless of which visual page is resident.
+fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy]){
+    if primitives.is_empty(){return}
+    let start=out.len();
+    if primitives.len()==1{
+        let mut node=primitives[0];
+        // Interior nodes have hi.w=0. Leaf hi.w is the mean opacity.
+        // Keep the GPU hierarchy at 48 bytes per node.
+        let coverage=if node.albedo[3]<0.{(-node.albedo[3]).clamp(1e-5,1.)}else{1.};
+        node.min[3]=(start+1)as f32;node.albedo[3]=node.max[3];node.max[3]=coverage;
+        out.push(node);return
+    }
+    let mut lo=Vec3::splat(f32::MAX);let mut hi=-lo;
+    for b in primitives.iter(){
+        lo=lo.min(Vec4::from_array(b.min).truncate());hi=hi.max(Vec4::from_array(b.max).truncate())
+    }
+    let span=hi-lo;
+    let axis=if span.x>span.y&&span.x>span.z{0}else if span.y>span.z{1}else{2};
+    let k=primitives.len()/2;
+    primitives.select_nth_unstable_by(k,|a,b|mid(a)[axis].total_cmp(&mid(b)[axis]));
+    out.push(BoxProxy::bounds(lo,hi,Vec3::ZERO,0,0.));
+    let (left,right)=primitives.split_at_mut(k);
+    flatten(out,left);flatten(out,right);
+    out[start].min[3]=out.len()as f32;
+}
+pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
+    let up=if sun.y.abs()>0.992{Vec3::Z}else{Vec3::Y};
+    let basis=Mat4::look_to_rh(Vec3::ZERO,-sun,up);
+    let pitch=width/res as f32;
+    let q=basis.transform_point3(center);
+    let eye=vec3((q.x/pitch).round()*pitch,(q.y/pitch).round()*pitch,q.z+118.);
+    let view=Mat4::from_translation(-eye)*basis;
+    let h=width*0.5;
+    Mat4::orthographic_rh(-h,h,-h,h,0.01,247.)*view
+}
+/// Restrict immediate refresh to the old and new source volumes plus a
+/// bounce margin. The rest of the grid continues its staggered refresh.
+fn dirty_lamps(pending:&mut [u32],frame:&Frame,old:&[Radiance],now:&[Radiance]){
+    for i in 0..old.len().max(now.len()){
+        if old.get(i)==now.get(i){continue}
+        for lamp in [old.get(i),now.get(i)].into_iter().flatten(){
+            if lamp.color_watts[3]==0.{continue}
+            let src=Vec4::from_array(lamp.pos_radius);
+            for (k,(grid,[w,h,z,_],offset)) in [(frame.grid0,frame.dims0,0),(frame.grid1,frame.dims1,frame.dims0[3])].into_iter().enumerate(){
+                let spacing=vec3(grid.w,frame.grid_params[k],grid.w);
+                let r=src.w+if k==0{9.}else{6.};
+                let delta=src.truncate()-grid.truncate();
+                let lo=((delta-r)/spacing).ceil().as_ivec3().max(glam::IVec3::ZERO);
+                let hi=((delta+r)/spacing).floor().as_ivec3().min(glam::ivec3(w as i32,h as i32,z as i32)-1);
+                for y in lo.y..=hi.y{for j in lo.z..=hi.z{for x in lo.x..=hi.x{
+                    let pos=vec3(x as f32,y as f32,j as f32)*spacing;
+                    if pos.distance_squared(delta)<=r*r{
+                        let idx=offset+x as u32+w*(j as u32+z*y as u32);
+                        pending[idx as usize]|=1;
+                    }
+                }}}
+            }
+        }
+    }
+}
+pub struct Transport{
+ pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
+ pub lights:Buffer,pub tiles:Buffer,pub heights:Buffer,pub changes:Buffer,
+ pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
+ pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
+ pub old_center:Vec4,pub bytes:usize,
+ pub reflection_map:Image,pub reflection_write:w::TextureView,probes:Vec<world::reflections::ReflectionProbe>,pub reflection_rays:u32,
+}
+fn dim(w:u32,h:u32)->[u32;4]{[w,h,w,w*h*w]}
+impl Transport{
+ pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment)->Self{
+   let water_y=env.water_y;
+   let probes=env.reflection_probes.iter().take(world::reflections::MAX_PROBES).cloned().collect::<Vec<_>>();
+   // The producer writes six 2D layers per box. The forward pass uses
+   // a guard texel on each face for bilinear filtering at the seams.
+   let side=if probes.is_empty(){1}else{world::reflections::resolution(compact)+2};
+   let layers=probes.len().max(1) as u32 * 6;
+   let name="local radiance";
+   let texture=d.create_texture(&w::TextureDescriptor{
+       label:Some(name),size:w::Extent3d{width:side,height:side,depth_or_array_layers:layers},
+       dimension:w::TextureDimension::D2,format:HDR,sample_count:1,mip_level_count:1,
+       usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::STORAGE_BINDING,
+       view_formats:&[],texture_binding_view_dimension:None
+   });
+   let view=texture.create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),
+       usage:Some(w::TextureUsages::TEXTURE_BINDING),..Default::default()});
+   let reflection_write=texture.create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),
+       usage:Some(w::TextureUsages::STORAGE_BINDING),..Default::default()});
+   let reflection_map=Image{texture,view,bytes:(side*side*layers*8) as usize,name,width:side,height:side};
+   let dims=if compact{[dim(18,5),dim(14,6)]}else{[dim(24,6),dim(20,8)]};
+   let count=(dims[0][3]+dims[1][3])as usize;
+   let mut terrain=Vec::with_capacity(129*129);
+   for z in -64..=64{for x in -64..=64{terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(x as f32,z as f32)});}}
+   if t.surfaces.is_some(){
+       // Additional region weights share the height index. Updating a
+       // material only replaces its mean albedo in the frame uniform.
+       let water=world::water::Field::new(t,water_y,None);
+       for z in -64..=64{for x in -64..=64{
+           let i=((z+64)*129+x+64)as usize;
+           let (x,z)=(x as f32,z as f32);
+           let trail=1.-world::terrain::smooth(0.05,1.08,t.road(x,z)*0.79);
+           let sand=water.sand_fraction(x,z,terrain[i],world::terrain::noise(x*0.09,z*0.09));
+           let cliff=1.-world::terrain::smooth(0.54,0.92,t.normal(x,z).y);
+           let patch=world::terrain::smooth(0.18,0.83,world::terrain::noise(x*0.073,z*0.073));
+           let q=|n:f32|(n.clamp(0.,1.)*31.).round()as u32;
+           terrain.push((q(trail)|(q(sand)<<5)|(q(cliff)<<10)|(q(patch)<<15))as f32);
+       }}
+   }
+   let common=B::STORAGE|B::COPY_DST;
+   let size=count*PROBE_SIZE;
+   let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
+   let acceleration=empty(d,"occluder hierarchy",common,8192*48);
+   let lights=empty(d,"local lights",common|B::UNIFORM,64*std::mem::size_of::<Radiance>());
+   let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
+   let heights=upload(d,"terrain heights",B::STORAGE,&terrain);
+   let changes=empty(d,"GI dirty cells",common,count*4);
+   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
+   let mut statics=Vec::new();flatten(&mut statics,&mut manifest.proxies.clone());
+   Self{probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,heights,changes,statics,
+       nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
+       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,bytes}
+ }
+ pub fn assign(&mut self,q:&w::Queue,lights:&[Radiance]){
+    self.coverage=tiles::Coverage::default();
+    let mut cells=[[0u32;8];256];
+    for (i,l) in lights.iter().take(64).enumerate(){
+       if l.color_watts[3]!=0.{self.coverage.insert(&mut cells,i,l.pos_radius)}
+    }
+    q.write_buffer(&self.tiles,0,bytemuck::cast_slice(&cells));
+    // Clear stale records when the list shrinks. A gpu.scene reader is
+    // authorized for this presentation, not a tail from an earlier frame.
+    let prior=self.bright.len();
+    self.bright.clear();
+    self.bright.extend_from_slice(lights);
+    if prior>lights.len(){self.bright.resize(prior,Radiance::default());}
+    if !self.bright.is_empty(){q.write_buffer(&self.lights,0,bytemuck::cast_slice(&self.bright))}
+    self.bright.truncate(lights.len());
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32){
+    let step=if self.compact{1.65}else{1.22};
+    let center=vec3(focus.x.clamp(-56.,56.),0.,focus.z.clamp(-56.,56.));
+    let width=self.dims[1][0]as f32;
+    let mut org=((center/step).round()-Vec3::splat(width*0.5))*step;org.y= -0.42;
+    let size=if self.compact{6.6}else{4.91};
+    f.grid0=vec4(-0.5*(self.dims[0][0]-1)as f32*size,-0.23,-0.5*(self.dims[0][2]-1)as f32*size,size);
+    f.grid1=org.extend(step);
+    f.old_grid1=if self.old_center.w==0.{f.grid1}else{self.old_center};
+    self.old_center=f.grid1;
+    f.dims0=self.dims[0];f.dims1=self.dims[1];
+    f.grid_params.x=if self.compact{2.63}else{2.16};f.grid_params.y=if self.compact{1.36}else{1.04};
+    let mut dynamic=Vec::with_capacity(actors.len()+extra.len());
+    dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
+    let changed=dynamic.len()!=self.last.len()||invalidate;
+    let relight=self.bright!=lights;
+    if relight||changed{
+        self.history=4;
+        self.hot.clear();
+        for lamp in lights.iter().chain(&self.bright){
+            let position=Vec4::from_array(lamp.pos_radius);
+            let color=Vec4::from_array(lamp.color_watts);
+            if color.truncate().max_element()*color.w>28.&&!self.hot.contains(&position){
+                self.hot.push(position)
+            }
+        }
+    }
+    self.pending.fill(0);
+    if relight&&!changed{
+        dirty_lamps(&mut self.pending,f,&self.bright,lights)
+    }
+    if relight||changed{self.assign(q,lights)}
+    let previous_nodes=self.nodes.len();
+    self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
+    // Mark both ends of a moving proxy. A regular refresh schedule handles more distant cells.
+    if !changed {
+       for (old,now) in self.last.iter().zip(&dynamic){
+         if mid(old).distance_squared(mid(now))<0.00036&&old.albedo==now.albedo&&old.max[3]==now.max[3]{continue}
+         for p in [mid(old),mid(now)]{
+            for k in 0..2{
+               let grid=if k==0{f.grid0}else{f.grid1};
+               let spacing=vec3(grid.w,f.grid_params[k],grid.w);
+               let base=((p-grid.truncate())/spacing).floor().as_ivec3();
+               let [w,h,z,_]=self.dims[k];
+               for j in 0..8{
+                  let v=base+glam::ivec3(j&1,(j>>1)&1,j>>2);
+                  if v.min_element()>=0&&v.x<w as i32&&v.y<h as i32&&v.z<z as i32{
+                     let index=if k==0{0}else{self.dims[0][3]}+v.x as u32+w*(v.z as u32+v.y as u32*z);
+                     self.pending[index as usize]=1
+                  }
+               }
+            }
+         }
+       }
+    }
+    self.last.clone_from(&dynamic);
+    flatten(&mut self.nodes,&mut dynamic);
+    let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
+    let rate=if high_rays>0{1}else if self.compact{6}else{5};
+    f.trace=[self.count as u32,rays,rate,changed as u32];
+    let side=self.reflection_map.width;
+    let n=self.probes.len()as u32;
+    self.reflection_rays=if f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){0}else{n*6*side*side};
+    f.reflection_counts=[n,side,self.reflection_rays,0];
+    for (b,p) in f.reflections.iter_mut().zip(&self.probes) {
+        b.center_fade=Vec3::from(p.center).extend(p.feather());
+        b.extent_gain=Vec3::from(p.half_extents).extend(p.strength);
+        b.capture=p.origin().extend(0.);
+    }
+    f.air_counts[1]=lights.iter().filter(|l|l.cone[1]>0.&&l.color_watts[3]>0.).count() as u32;
+    f.counts[1]=self.nodes.len()as u32;f.counts[2]=lights.len()as u32;
+    let grid_shift=glam::IVec3::from_array(((f.grid1-f.old_grid1).truncate()/step).round().as_ivec3().to_array());
+    // Extra angular samples near bright sources reduce sparkle on colored bounce.
+    // Use the old and new influence volumes for a few frames after a switch.
+    if high_rays==0&&!self.hot.is_empty(){
+        let fine=self.dims[1];let w=fine[0];let near=f.dims0[3];
+        for n in 0..fine[3]{
+            let pos=org+vec3((n%w)as f32*step,(n/(w*w))as f32*f.grid_params.y,((n/w)%w)as f32*step);
+            if self.hot.iter().any(|v|v.truncate().distance_squared(pos)<(v.w+6.).min(13.).powi(2)){
+                self.pending[(near+n)as usize]|=if self.history>0&&!relight{3}else{2}
+            }
+        }
+    }
+    if self.history>0{
+        self.history-=1;
+        if self.history==0{self.hot.retain(|v|lights.iter().any(|l|l.pos_radius==v.to_array()));}
+    }
+    self.changed=if changed{self.count as u32}else{self.pending.iter().map(|v|v&1).sum()};
+    let mut refreshed=0;
+    for (i,&v) in self.pending.iter().enumerate(){
+        let i=i as u32;let fine=i>=self.dims[0][3];
+        let interval=if fine{(rate/2).max(1)}else{rate};
+        let mut fresh=changed||(v&1)!=0||(i+f.counts[3])%interval==0;
+        if !fresh&&fine&&grid_shift!=glam::IVec3::ZERO{
+            let local=i-self.dims[0][3];let w=self.dims[1][0];
+            let x=(local%w)as i32+grid_shift.x;let z=((local/w)%w)as i32+grid_shift.z;
+            fresh=x<0||x>=w as i32||z<0||z>=w as i32;
+        }
+        if fresh{refreshed+=if v&2!=0{rays*4}else{rays}}
+    }
+    self.rays=if f.settings[3]==2&&f.counts[3]>0{0}else{refreshed};
+    let valid_nodes=self.nodes.len();
+    if previous_nodes>valid_nodes { self.nodes.resize(previous_nodes,BoxProxy::default()); }
+    if !self.nodes.is_empty(){q.write_buffer(&self.acceleration,0,bytemuck::cast_slice(&self.nodes))}
+    self.nodes.truncate(valid_nodes);
+    q.write_buffer(&self.changes,0,bytemuck::cast_slice(&self.pending));
+ }
+ pub fn summary(&self)->Value{
+    let mut report=json!({"reflections":{"probes":self.probes,"raysScheduled":self.reflection_rays,"bytes":self.reflection_map.bytes,
+           "resolution":self.reflection_map.width.saturating_sub(2),"storage":[self.reflection_map.width,self.reflection_map.height,self.reflection_map.texture.depth_or_array_layers()],
+           "source":"box-projected scene proxies, terrain and live lighting","timing":"included in indirect"},
+        "grids":self.dims,"probeStride":PROBE_SIZE,"probes":self.count,"raysScheduled":self.rays,"dynamicBounds":self.last.len(),
+        "nodes":self.nodes.len(),"maskedBounds":self.nodes.iter().filter(|n|n.max[3]>0.&&n.max[3]<1.).count(),"invalidated":self.changed,"bytes":self.bytes,"lightOverflow":self.coverage.overflow,"lights":self.bright.len()});
+    if self.coverage.overflow>0{
+       report["partialLightSlots"]=json!(tiles::Coverage::indices(self.coverage.partial()));
+       report["omittedLightSlots"]=json!(tiles::Coverage::indices(self.coverage.omitted()));
+    }
+    report
+ }
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn probe_inspection_preserves_all_coefficients_and_meta(){
+    let gpu=(0..64).map(|i|i as f32-13.).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    let expanded=unpack_probes(&gpu);
+    assert_eq!(expanded.len(),72);
+    for (i,record) in expanded.chunks_exact(36).enumerate(){
+        let f=|j:i32|(32*i as i32+j-13)as f32;
+        assert_eq!(&record[..16],&[f(0),f(1),f(2),1.,f(4),f(5),f(6),0.,f(8),f(9),f(10),0.,f(3),f(7),f(11),0.]);
+        assert_eq!(&record[16..],(12..32).map(f).collect::<Vec<_>>());
+    }
+ }
+ #[test]fn moving_sources_do_not_clear_all_history(){
+    let dims=dim(18,5);
+    let grid=vec4(-45.,0.,-45.,5.);
+    let f=Frame{dims0:dims,dims1:dims,grid0:grid,grid1:grid,grid_params:vec4(2.,2.,0.,0.),..Default::default()};
+    let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.;4],..Default::default()};
+    let mut v=vec![0;2*dims[3]as usize];
+    dirty_lamps(&mut v,&f,&[source(-20.),source(40.)],&[source(20.),source(40.)]);
+    for grid in v.chunks(dims[3]as usize){
+        assert_eq!(grid[9*18+5],1);
+        assert_eq!(grid[9*18+13],1);
+        assert_eq!(grid[9*18+17],0);
+        assert_eq!(grid[9*18+9],0);
+        assert!(grid.iter().sum::<u32>()<dims[3]/4)
+    }
+ }
+ #[test]fn foliage_keeps_opacity_and_emission(){
+    let mut leaf=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::ONE,8,0.37);
+    leaf.albedo[3]= -0.23;
+    let mut nodes=vec![];
+    flatten(&mut nodes,&mut[leaf]);
+    assert_eq!((nodes[0].max[3],nodes[0].albedo[3]),(0.23,0.37));
+ }
+ #[test]fn tree(){
+    let mut d=Dice::new(2);let mut src=vec![];
+    for i in 1..=100{
+       let p=vec3(d.f(-10.,10.),d.f(-2.,2.),d.f(-8.,8.));
+       src.push(BoxProxy::bounds(p,p+Vec3::ONE,Vec3::ONE,i,0.))
+    }
+    let mut out=vec![];flatten(&mut out,&mut src[..50]);flatten(&mut out,&mut src[50..]);
+    assert_eq!(out.len(),198);
+    assert_eq!(out[0].min[3],99.);
+    assert_eq!(out[99].min[3],198.);
+    assert!(out.iter().enumerate().all(|(i,v)|v.min[3]as usize>i&&v.min[3]as usize<=out.len()))
+ }
+}

@@ -1,0 +1,593 @@
+use super::*;
+use crate::{
+    Landform, Physics,
+    physics::{PhysicsQuery, QueryFilter, QueryIndex},
+};
+
+fn one() -> f32 {
+    1.
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Sound {
+    pub category: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub origin: Option<[f32; 3]>,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub range: Option<f32>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Heard {
+    pub tick: u32,
+    pub sequence: u32,
+    pub category: String,
+    pub source: Option<String>,
+    pub generation: Option<u32>,
+    pub origin: [f32; 3],
+    pub distance: f32,
+    pub emitted: f32,
+    pub intensity: f32,
+    pub attenuation: f32,
+    pub obstructed: bool,
+    pub blocker: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Near {
+    pub id: String,
+    pub generation: u32,
+    pub position: [f32; 3],
+    pub distance: f32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Visible {
+    pub id: String,
+    pub generation: u32,
+    pub position: [f32; 3],
+    pub sample: [f32; 3],
+    pub distance: f32,
+    pub angle: f32,
+    pub exposure: f32,
+}
+/// Probe diagnostics go to inspection. Policy sees only accepted evidence.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Probe {
+    pub id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transmittance: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+}
+
+struct Line<'a> {
+    from: DVec3,
+    to: DVec3,
+    owner: &'a str,
+    other: Option<&'a str>,
+    layer: u32,
+    mask: u32,
+    terrain: bool,
+}
+impl<'a> Line<'a> {
+    fn for_actor(
+        p: &Profile,
+        owner: &'a str,
+        other: Option<&'a str>,
+        from: DVec3,
+        to: DVec3,
+    ) -> Self {
+        Self {
+            from,
+            to,
+            owner,
+            other,
+            layer: p.layer,
+            mask: p.mask,
+            terrain: p.terrain,
+        }
+    }
+}
+
+/// Lazily build one collider tree for all querying agents at the same barrier.
+struct Rays<'a> {
+    physics: &'a Physics,
+    terrain: &'a Terrain,
+    index: Option<QueryIndex<'a>>,
+}
+impl<'a> Rays<'a> {
+    fn new(s: &Scope<'a>) -> Self {
+        Self {
+            physics: &s.game.physics,
+            terrain: s.terrain,
+            index: None,
+        }
+    }
+    fn first(&mut self, mut line: Line<'_>) -> Result<Option<String>> {
+        if let Some(plane) = self.physics.config().plane {
+            line.from = plane.project(line.from);
+            line.to = plane.project(line.to);
+        } else if line.terrain && self.terrain.form != Landform::Void {
+            // A grounded point exactly on the surface should not occlude
+            // itself. Keep below-grade and genuinely elevated endpoints.
+            for point in [&mut line.from, &mut line.to] {
+                let h = f64::from(self.terrain.height(point.x as f32, point.z as f32));
+                if (point.y - h).abs() <= 0.002 {
+                    point.y = h + 0.003;
+                }
+            }
+        }
+        let displacement = line.to - line.from;
+        let distance = displacement.length();
+        if distance < 0.002 {
+            return Ok(None);
+        }
+        let filter = QueryFilter {
+            limit: 2,
+            ignore: Some(line.owner.into()),
+            sensors: false,
+            terrain: line.terrain,
+            layer: line.layer,
+            mask: line.mask,
+        };
+        let q = PhysicsQuery::Ray {
+            origin: position(line.from),
+            direction: position(displacement / distance),
+            distance: (distance - 0.001) as f32,
+            filter,
+        };
+        let index = self.index.get_or_insert_with(|| self.physics.query_index());
+        let hits = index.query(self.terrain, &q)?;
+        Ok(hits
+            .into_iter()
+            .find(|h| line.other != Some(h.id.as_str()))
+            .map(|h| h.id))
+    }
+}
+/// Rendering depth never changes a planar line of sight or sound range.
+fn projected(scope: &Scope<'_>, v: DVec3) -> DVec3 {
+    scope
+        .game
+        .physics
+        .config()
+        .plane
+        .map_or(v, |plane| plane.project(v))
+}
+fn falloff(distance: f64, radius: f32) -> f64 {
+    if radius <= 0. {
+        return 0.;
+    }
+    let level = (1. - distance / f64::from(radius)).max(0.);
+    level * level
+}
+
+fn exposure(
+    s: &Scope<'_>,
+    id: &str,
+    sample: DVec3,
+    rays: &mut Rays<'_>,
+    stats: &mut Stats,
+) -> Result<f32> {
+    let config = &s.plan.config;
+    let mut light = f64::from(config.ambient);
+    if let Some(sun) = &config.sun {
+        let end = sample + vector(sun.direction).normalize() * f64::from(sun.distance);
+        stats.light_rays += 1;
+        if rays
+            .first(Line {
+                from: sample,
+                to: end,
+                owner: id,
+                other: None,
+                layer: u32::MAX,
+                mask: sun.mask,
+                terrain: true,
+            })?
+            .is_none()
+        {
+            light += f64::from(sun.intensity)
+        }
+    }
+    for l in config.lights.values() {
+        let (to, gain) = if let Some(name) = &l.source {
+            let Some(pose) = s.pose(name) else { continue };
+            if !pose.visible || pose.emission <= 0. || pose.opacity <= 0. {
+                continue;
+            }
+            (
+                local(pose, l.offset),
+                f64::from(pose.emission) * f64::from(pose.opacity),
+            )
+        } else {
+            (
+                vector(l.origin.ok_or("NPC lamp has no origin")?) + vector(l.offset),
+                1.,
+            )
+        };
+        let contribution =
+            f64::from(l.intensity) * gain * falloff(projected(s, sample - to).length(), l.radius);
+        if contribution <= 0. {
+            continue;
+        }
+        if l.shadows {
+            stats.light_rays += 1;
+            if rays
+                .first(Line {
+                    from: sample,
+                    to,
+                    owner: id,
+                    other: l.source.as_deref(),
+                    layer: u32::MAX,
+                    mask: l.mask,
+                    terrain: true,
+                })?
+                .is_some()
+            {
+                continue;
+            }
+        }
+        light += contribution;
+    }
+    let sensitivity = config.targets.get(id).map_or(1., |v| v.exposure);
+    let alpha = s.game.poses[id].opacity;
+    Ok(zero(
+        (light * f64::from(sensitivity) * f64::from(alpha)).clamp(0., 64.) as f32,
+    ))
+}
+
+struct Candidate<'a> {
+    id: &'a str,
+    generation: u32,
+    position: [f32; 3],
+    sample: DVec3,
+    distance: f64,
+    angle: f32,
+}
+
+fn trim_sounds(list: &mut Vec<Heard>, capacity: usize, dropped: &mut u32) {
+    list.sort_unstable_by(|a, b| {
+        b.intensity
+            .total_cmp(&a.intensity)
+            .then(b.tick.cmp(&a.tick))
+            .then(a.sequence.cmp(&b.sequence))
+    });
+    *dropped += list.len().saturating_sub(capacity) as u32;
+    list.truncate(capacity);
+}
+struct Senses<'a, 'b> {
+    scope: &'b Scope<'a>,
+    rays: Rays<'a>,
+    lights: Map<String, f32>,
+    stats: &'b mut Stats,
+    tick: u32,
+}
+impl Senses<'_, '_> {
+    fn agent(&mut self, p: &Profile, a: &config::Assignment, state: &mut AgentState) -> Result<()> {
+        let scope = self.scope;
+        let view = &mut state.view;
+        if view.decide {
+            view.heard.clear()
+        }
+        let Some(owner) = scope.pose(&a.id) else {
+            view.sense = false;
+            view.decide = false;
+            view.sense_tick = None;
+            view.visible.clear();
+            view.proximity.clear();
+            view.heard.clear();
+            state.probes.clear();
+            state.pending.clear();
+            return Ok(());
+        };
+        let due = |interval: u32| (self.tick - 1) % interval == a.phase % interval;
+        view.sense = due(p.sense_every);
+        view.decide = due(p.decide_every);
+        self.stats.scheduled += usize::from(view.decide);
+        if !view.sense {
+            return Ok(());
+        }
+        self.stats.sensed += 1;
+        view.sense_tick = Some(self.tick);
+        self.stats.delivered += state.pending.len();
+        view.heard.append(&mut state.pending);
+        trim_sounds(&mut view.heard, p.max_signals, &mut state.dropped_sounds);
+        view.proximity.clear();
+        view.visible.clear();
+        state.probes.clear();
+        let mut log = |probe: Probe| {
+            if state.probes.len() < 64 {
+                state.probes.push(probe)
+            }
+        };
+        let eye = projected(scope, local(owner, p.eye));
+        let forward = if let Some(plane) = scope.game.physics.config().plane {
+            // A default -Z look direction is perpendicular to the side
+            // view. Use local +X until the author supplies a planar axis.
+            let facing = plane
+                .project(vector(p.forward))
+                .try_normalize()
+                .unwrap_or(DVec3::X);
+            plane
+                .project(rotation(owner) * facing)
+                .try_normalize()
+                .unwrap_or(DVec3::X)
+        } else {
+            rotation(owner) * vector(p.forward).normalize()
+        };
+        let min_cos = DVec2::from_angle(f64::from(p.fov).to_radians() * 0.5).x;
+        let mut candidates = vec![];
+        for id in a.targets.iter() {
+            if id == &a.id {
+                continue;
+            }
+            self.stats.targets += 1;
+            let Some(target) = scope.pose(id) else {
+                log(Probe {
+                    id: id.clone(),
+                    status: "inactive".into(),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let generation = scope.generation(id).ok_or("Inactive observation target")?;
+            if p.proximity > 0. {
+                let d = projected(
+                    scope,
+                    vector(target.translation) - vector(owner.translation),
+                )
+                .length();
+                if d <= f64::from(p.proximity) {
+                    view.proximity.push(Near {
+                        id: id.clone(),
+                        generation,
+                        position: target.translation,
+                        distance: d as f32,
+                    })
+                }
+            }
+            if !target.visible || target.opacity <= 0. {
+                log(Probe {
+                    id: id.clone(),
+                    status: "hidden".into(),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let offset = scope
+                .plan
+                .config
+                .targets
+                .get(id)
+                .map_or([0.; 3], |t| t.offset);
+            let sample = projected(scope, local(target, offset));
+            let delta = sample - eye;
+            let distance = delta.length();
+            if p.range <= 0. || distance > f64::from(p.range) {
+                log(Probe {
+                    id: id.clone(),
+                    status: "range".into(),
+                    distance: Some(distance as f32),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let direction = delta.try_normalize().unwrap_or(forward);
+            let cos = direction.dot(forward).clamp(-1., 1.);
+            let angle = zero(
+                DVec2::new(cos, direction.cross(forward).length())
+                    .to_angle()
+                    .to_degrees() as f32,
+            );
+            if p.fov == 0. || cos + 1e-10 < min_cos {
+                log(Probe {
+                    id: id.clone(),
+                    status: "cone".into(),
+                    distance: Some(distance as f32),
+                    angle: Some(angle),
+                    ..Default::default()
+                });
+                continue;
+            }
+            candidates.push(Candidate {
+                id,
+                generation,
+                position: target.translation,
+                sample,
+                distance,
+                angle,
+            });
+        }
+        candidates.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(b.id)));
+        view.proximity
+            .sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+        view.proximity.truncate(p.max_signals);
+        for c in candidates {
+            let mut probe = Probe {
+                id: c.id.to_owned(),
+                distance: Some(c.distance as f32),
+                angle: Some(c.angle),
+                ..Default::default()
+            };
+            if view.visible.len() >= p.max_signals {
+                probe.status = "capacity".into();
+                log(probe);
+                continue;
+            }
+            if p.occlusion {
+                self.stats.sight_rays += 1;
+                let line = Line::for_actor(p, &a.id, Some(c.id), eye, c.sample);
+                if let Some(hit) = self.rays.first(line)? {
+                    probe.status = "occluded".into();
+                    probe.blocker = Some(hit);
+                    log(probe);
+                    continue;
+                }
+            }
+            let light = if let Some(&level) = self.lights.get(c.id) {
+                level
+            } else {
+                let level = exposure(scope, c.id, c.sample, &mut self.rays, self.stats)?;
+                self.lights.insert(c.id.to_owned(), level);
+                level
+            };
+            let light = if let Some(air) = &scope.plan.sight {
+                let weather = scope.game.weather.as_ref().unwrap_or(&scope.plan.weather);
+                let transmission =
+                    air.visibility_in(position(eye), position(c.sample), self.tick, weather, scope.field);
+                probe.transmittance = Some(transmission);
+                if transmission < 0.02 {
+                    probe.status = "atmosphere".into();
+                    log(probe);
+                    continue;
+                }
+                (light + 2.5 * weather.lightning) * transmission
+            } else {
+                light
+            };
+            probe.exposure = Some(light);
+            if light < p.min_exposure {
+                probe.status = "dark".into();
+                log(probe);
+                continue;
+            }
+            probe.status = "visible".into();
+            log(probe);
+            view.visible.push(Visible {
+                id: c.id.to_owned(),
+                generation: c.generation,
+                position: c.position,
+                sample: position(c.sample),
+                distance: c.distance as f32,
+                angle: c.angle,
+                exposure: light,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Storage {
+    pub(super) fn observe(&mut self, scope: &Scope<'_>, chunk: usize) -> Result<()> {
+        let mut pass = Senses {
+            scope,
+            rays: Rays::new(scope),
+            lights: Map::new(),
+            stats: &mut self.stats,
+            tick: self.tick,
+        };
+        for (name, group) in &scope.plan.groups {
+            let profile = &scope.plan.config.profiles[name];
+            for batch in group.chunks(chunk) {
+                for assignment in batch {
+                    if let Some(state) = self.agents.get_mut(&assignment.id) {
+                        pass.agent(profile, assignment, state)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit(&mut self, scope: &Scope<'_>, sounds: Vec<Sound>) -> Result<()> {
+        if sounds.is_empty() {
+            return Ok(());
+        }
+        let mut rays = Rays::new(scope);
+        self.stats.emitted = sounds.len();
+        for (i, event) in sounds.into_iter().enumerate() {
+            if !name(&event.category)
+                || !(0.0..=1_000_000.).contains(&event.intensity)
+                || event.range.is_some_and(|v| !(0.001..=10_000.).contains(&v))
+                || event.origin.is_some_and(|v| !coordinate(v))
+            {
+                return Err(format!(
+                    "npc.sounds[{i}]: invalid category, intensity, range or origin"
+                ));
+            }
+            let handle = event
+                .source
+                .as_deref()
+                .map(|id| scope.handle(id))
+                .transpose()?;
+            let origin = event
+                .origin
+                .or_else(|| {
+                    event
+                        .source
+                        .as_deref()
+                        .and_then(|id| scope.game.poses.get(id).map(|p| p.translation))
+                })
+                .ok_or_else(|| format!("npc.sounds[{i}]: supply source or origin"))?
+                .map(zero);
+            let to = vector(origin);
+            for (id, state) in &mut self.agents {
+                if event.source.as_ref() == Some(id) {
+                    continue;
+                }
+                let p = &scope.plan.config.profiles[&state.view.profile];
+                if p.hearing <= 0.
+                    || (!p.categories.is_empty() && !p.categories.contains(&event.category))
+                {
+                    continue;
+                }
+                let Some(listener) = scope.pose(id) else {
+                    continue;
+                };
+                let from = local(listener, p.eye);
+                let distance = projected(scope, to - from).length();
+                let mut attenuation =
+                    falloff(distance, p.hearing.min(event.range.unwrap_or(p.hearing)));
+                let minimum = f64::from(p.threshold);
+                let emitted = f64::from(event.intensity);
+                if emitted * attenuation < minimum || emitted * attenuation <= 0. {
+                    continue;
+                }
+                let mut blocker = None;
+                if p.occlusion {
+                    self.stats.sound_rays += 1;
+                    blocker =
+                        rays.first(Line::for_actor(p, id, event.source.as_deref(), from, to))?;
+                    if blocker.is_some() {
+                        attenuation *= f64::from(p.obstruction)
+                    }
+                }
+                let intensity = emitted * attenuation;
+                if intensity < minimum || intensity <= 0. {
+                    continue;
+                }
+                state.pending.push(Heard {
+                    tick: self.tick,
+                    sequence: i as u32,
+                    category: event.category.clone(),
+                    source: event.source.clone(),
+                    generation: handle.as_ref().map(|h| h.generation),
+                    origin,
+                    distance: distance as f32,
+                    emitted: event.intensity,
+                    intensity: intensity as f32,
+                    attenuation: attenuation as f32,
+                    obstructed: blocker.is_some(),
+                    blocker,
+                });
+                if state.pending.len() > p.max_signals {
+                    trim_sounds(&mut state.pending, p.max_signals, &mut state.dropped_sounds)
+                }
+            }
+        }
+        Ok(())
+    }
+}

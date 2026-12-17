@@ -1,0 +1,758 @@
+use super::*;
+use crate::{Run, Stage, cook_rules, fixtures, sdk};
+use serde::de::DeserializeOwned;
+
+fn read<T: DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+fn base() -> Value {
+    json!({
+        "profiles":{"observer":{"range":12,"fov":120,"hearing":16,"obstruction":0.4,"proximity":2}},
+        "agents":{"watcher":{"profile":"observer","targets":["player"],"team":"north"}},
+        "facts":{
+            "lastSeen":{"type":"position","ttl":3,"share":"team"},
+            "suspect":{"type":"entity","share":"all"},
+            "affinity":{"type":"number"},
+            "goal":{"type":"string"},
+            "alert":{"type":"boolean"},
+            "count":{"type":"integer"}
+        },
+        "traceDepth":6
+    })
+}
+fn project(script: &str, npc: Value) -> Project {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({"npc":npc})));
+    p.scene = read(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"watcher","name":"Observer","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.25}}}},
+        {"id":"player","name":"Target","components":{"Transform":{"translation":[0,1,-4]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.25}}}},
+        {"id":"stone","name":"Obstacle","components":{"Transform":{"translation":[2,1,-2]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.25,1,0.25]}}}}
+    ]}));
+    p.scripts.insert(p.game.rules.clone(), script.into());
+    p
+}
+fn run(p: &Project) -> Run {
+    p.validate().unwrap();
+    let code = cook_rules(&sdk::link(p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+    Run::new(p, &code, 345, 0).unwrap()
+}
+fn state(r: &Run) -> &Storage {
+    r.state.play.as_ref().unwrap().npc.as_ref().unwrap()
+}
+fn game(p: &Project) -> (Stage, Arcade) {
+    let stage = Stage::from_project(p);
+    let game = Arcade::start(p, &stage, p.game.play.as_ref().unwrap()).unwrap();
+    (stage, game)
+}
+fn tick(g: &mut Arcade, s: &Stage, n: u32, intents: Value) {
+    g.sense_npc(s, n).unwrap();
+    g.commit_npc(s, Some(read(intents))).unwrap();
+}
+const MONITOR: &str = r#"
+function step(f){
+  const a=f.npc.agents.watcher
+  const seen=a.visible.length>0
+  const heard=a.heard.length>0
+  const memory=a.facts.lastSeen
+  const selected=seen?"follow":heard?"investigate":memory?"recall":"rest"
+  const npc={decisions:[{
+    agent:"watcher",selected,
+    conditions:[{name:"sight",passed:seen},{name:"noise",passed:heard}],
+    inputs:{count:a.visible.length},
+    rejected:seen?["rest"]:[{name:"follow",reason:"no sight"}]
+  }]}
+  if(seen)npc.write=[
+    {agent:"watcher",key:"lastSeen",value:a.visible[0].position,confidence:0.9,subject:"player"},
+    {agent:"watcher",key:"suspect",value:a.visible[0].id}
+  ]
+  const actors={}
+  if(f.tick===1)actors.player={translation:[4,1,-4],visible:false}
+  if(f.tick===2)npc.sounds=[{source:"player",category:"step",intensity:0.8}]
+  if(f.tick===3)actors.player={visible:true}
+  return {npc,actors,state:{selected,memory:!!memory,heard}}
+}
+return {step}
+"#;
+#[test]
+fn see_hide_hear_expire_and_restore_replays_identical_evidence() {
+    let p = project(MONITOR, base());
+    let mut r = run(&p);
+    r.advance(1).unwrap();
+    let a = &state(&r).agents["watcher"];
+    assert_eq!(a.view.visible[0].id, "player");
+    assert_eq!(a.view.visible[0].distance, 4.);
+    let fact = &a.view.facts["lastSeen"];
+    assert_eq!(fact.tick, 1);
+    assert_eq!(fact.expires, Some(4));
+    assert_eq!(fact.subject.as_ref().unwrap().id, "player");
+    assert_eq!(fact.value, json!([0., 1., -4.]));
+    assert_eq!(
+        a.view.facts["suspect"].reference.as_ref().unwrap().id,
+        "player"
+    );
+    assert!(a.traces().next().unwrap().observed.facts.is_empty());
+    r.advance(1).unwrap();
+    let a = &state(&r).agents["watcher"];
+    assert!(a.view.visible.is_empty());
+    assert_eq!(a.probes[0].status, "hidden");
+    assert!(a.view.heard.is_empty());
+    assert_eq!(a.pending.len(), 1);
+    assert_eq!(state(&r).stats.sound_rays, 1);
+    let saved = r.recording();
+    let archive = serde_json::to_vec(&r.state).unwrap();
+    r.advance(1).unwrap();
+    let heard = &state(&r).agents["watcher"].view.heard[0];
+    assert_eq!(heard.category, "step");
+    assert_eq!(heard.tick, 2);
+    assert_eq!(heard.origin, [4., 1., -4.]);
+    assert!(heard.obstructed);
+    assert_eq!(heard.blocker.as_deref(), Some("stone"));
+    assert!(heard.intensity > 0.12 && heard.intensity < 0.14);
+    assert_eq!(
+        r.state.play.as_ref().unwrap().state["selected"],
+        "investigate"
+    );
+    let mid = r.state.digest();
+    r.advance(1).unwrap();
+    assert_eq!(state(&r).stats.expired, 1);
+    let a = &state(&r).agents["watcher"];
+    assert!(!a.view.facts.contains_key("lastSeen"));
+    assert!(a.view.facts.contains_key("suspect"));
+    assert!(a.view.heard.is_empty());
+    assert!(a.view.visible.is_empty());
+    assert_eq!(a.probes[0].status, "occluded");
+    assert_eq!(a.probes[0].blocker.as_deref(), Some("stone"));
+    let evidence = state(&r).inspect("watcher").unwrap();
+    assert_eq!(
+        a.traces().map(|v| v.selected.as_str()).collect::<Vec<_>>(),
+        ["follow", "recall", "investigate", "rest"]
+    );
+    assert_eq!(
+        evidence["traces"][2]["observed"]["heard"][0]["blocker"],
+        "stone"
+    );
+    assert_eq!(evidence["traces"][3]["rejected"][0]["reason"], "no sight");
+    assert_eq!(
+        r.state.play.as_ref().unwrap().actor("watcher").unwrap()["npc"],
+        evidence
+    );
+    assert!(!r.events.iter().any(|e| e.kind == "audio"));
+    let digest = r.state.digest();
+    r.seek(3).unwrap();
+    assert_eq!(r.state.digest(), mid);
+    r.advance(1).unwrap();
+    assert_eq!(r.state.digest(), digest);
+    r.restore(&saved).unwrap();
+    r.advance(2).unwrap();
+    assert_eq!(r.state.digest(), digest);
+    assert_eq!(state(&r).inspect("watcher").unwrap(), evidence);
+    let mut restored = run(&p);
+    restored.state = serde_json::from_slice(&archive).unwrap();
+    restored.advance(2).unwrap();
+    assert_eq!(restored.state.digest(), digest);
+}
+
+fn add_observer(p: &mut Project, id: &str, team: &str, translation: [f32; 3]) {
+    p.scene
+        .entities
+        .push(read(json!({"id":id,"name":id,"components":{
+            "Transform":{"translation":translation},"Driver":{}
+        }})));
+    let npc = p.game.play.as_mut().unwrap().npc.as_mut().unwrap();
+    npc.agents.insert(
+        id.into(),
+        read(json!({"profile":"observer","targets":["player"],"team":team})),
+    );
+}
+#[test]
+fn heading_range_proximity_and_hidden_targets_are_independent() {
+    let p = project("", base());
+    let (s, mut g) = game(&p);
+    g.poses.get_mut("player").unwrap().translation = [0., 1., 1.];
+    tick(&mut g, &s, 1, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert_eq!(a.probes[0].status, "cone");
+    assert_eq!(a.probes[0].angle, Some(180.));
+    assert_eq!(a.view.proximity[0].distance, 1.);
+    g.poses.get_mut("watcher").unwrap().rotation = [0., 1., 0., 0.];
+    tick(&mut g, &s, 2, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert_eq!(a.view.visible[0].angle, 0.);
+    g.poses.get_mut("player").unwrap().visible = false;
+    tick(&mut g, &s, 3, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert!(a.view.visible.is_empty());
+    assert_eq!(a.view.proximity[0].id, "player");
+    g.poses.get_mut("player").unwrap().visible = true;
+    g.poses.get_mut("player").unwrap().translation = [0., 1., 12.5];
+    tick(&mut g, &s, 4, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert!(a.view.visible.is_empty() && a.view.proximity.is_empty());
+    assert_eq!(a.probes[0].status, "range");
+}
+#[test]
+fn gameplay_exposure_uses_dynamic_lamps_and_occluding_geometry() {
+    let mut cfg = base();
+    cfg["ambient"] = json!(0.05);
+    cfg["profiles"]["observer"]["minExposure"] = json!(0.3);
+    cfg["lights"] = json!({"sconce":{"origin":[4,1,0],"radius":15,"intensity":2}});
+    let p = project("", cfg.clone());
+    let (s, mut g) = game(&p);
+    tick(&mut g, &s, 1, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert_eq!(a.probes[0].status, "dark");
+    assert_eq!(a.probes[0].exposure, Some(0.05));
+    assert!(a.view.visible.is_empty());
+    g.physics
+        .apply("stone", crate::BodyAction::Enabled(false))
+        .unwrap();
+    tick(&mut g, &s, 2, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert!(a.view.visible[0].exposure > 0.75);
+    cfg["lights"] = json!({"torch":{"source":"watcher","offset":[0,0,-3],"radius":5}});
+    let mut p = project("", cfg);
+    add_observer(&mut p, "helper", "north", [-1., 1., 0.]);
+    let (s, mut g) = game(&p);
+    tick(&mut g, &s, 1, json!({}));
+    let a = &g.npc.as_ref().unwrap();
+    assert_eq!(a.stats.sight_rays, 2);
+    assert_eq!(a.stats.light_rays, 1);
+    for actor in a.agents.values() {
+        assert!((actor.view.visible[0].exposure - 0.69).abs() < 1e-6)
+    }
+    g.poses.get_mut("watcher").unwrap().emission = 0.;
+    tick(&mut g, &s, 2, json!({}));
+    let a = &g.npc.as_ref().unwrap();
+    for actor in a.agents.values() {
+        assert_eq!(actor.probes[0].status, "dark")
+    }
+}
+#[test]
+fn sounds_are_buffered_across_nonmatching_sampling_and_decision_intervals() {
+    let mut cfg = base();
+    cfg["profiles"]["observer"] = json!({"senseEvery":3,"decideEvery":5,"categories":["step"],
+        "hearing":16,"threshold":0.2,"maxSignals":2});
+    let p = project("", cfg);
+    let (s, mut g) = game(&p);
+    tick(
+        &mut g,
+        &s,
+        1,
+        json!({"write":[{"agent":"watcher","key":"lastSeen","value":[1,2,3],"ttl":2}]}),
+    );
+    tick(
+        &mut g,
+        &s,
+        2,
+        json!({"sounds":[
+            {"source":"player","category":"step","intensity":1},
+            {"source":"player","category":"step","intensity":0.6},
+            {"source":"player","category":"step","intensity":0.75},
+            {"source":"player","category":"wind","intensity":3},
+            {"origin":[0,1,-10],"category":"step","intensity":0.1},
+            {"source":"watcher","category":"step","intensity":20}
+        ]}),
+    );
+    for i in 3..=7 {
+        tick(&mut g, &s, i, json!({}));
+        let a = &g.npc.as_ref().unwrap().agents["watcher"];
+        assert!(a.view.facts.is_empty());
+        assert_eq!(a.view.sense, i == 4 || i == 7);
+        assert_eq!(a.view.decide, i == 6);
+        assert_eq!(a.dropped_sounds, 1);
+        if (4..=6).contains(&i) {
+            assert_eq!(
+                a.view.heard.iter().map(|h| h.sequence).collect::<Vec<_>>(),
+                [0, 2]
+            );
+            assert_eq!(a.view.heard[0].intensity, 0.5625);
+            assert_eq!(a.view.heard[0].tick, 2);
+        } else {
+            assert!(a.view.heard.is_empty())
+        }
+    }
+}
+
+#[test]
+fn typed_facts_share_by_team_and_resolve_conflicts_without_order_bias() {
+    let mut p = project("", base());
+    add_observer(&mut p, "ally", "north", [-1., 1., 0.]);
+    add_observer(&mut p, "guide", "north", [-2., 1., 0.]);
+    let (s, mut g) = game(&p);
+    let mut reverse = g.clone();
+    let mut effects = json!({
+        "write":[
+            {"agent":"watcher","key":"lastSeen","confidence":0.45,"value":[0,1,-3]},
+            {"agent":"guide","key":"lastSeen","confidence":0.9,"value":[0,1,-4]},
+            {"agent":"ally","key":"affinity","subject":"player","value":-0.45},
+            {"agent":"ally","key":"count","value":3},
+            {"agent":"ally","key":"goal","value":"home"},
+            {"agent":"ally","key":"alert","value":true}
+        ],
+        "share":[
+            {"agent":"watcher","key":"lastSeen","to":"ally"},
+            {"agent":"guide","key":"lastSeen","to":["watcher","ally"]}
+        ]
+    });
+    tick(&mut g, &s, 1, effects.clone());
+    for key in ["write", "share"] {
+        effects[key].as_array_mut().unwrap().reverse()
+    }
+    tick(&mut reverse, &s, 1, effects);
+    assert_eq!(g, reverse);
+    let a = g.npc.as_ref().unwrap();
+    assert_eq!(a.stats.shared, 1);
+    let f = &a.agents["ally"].view.facts;
+    assert_eq!(f["affinity"].subject.as_ref().unwrap().id, "player");
+    assert_eq!(f["lastSeen"].author.id, "guide");
+    assert_eq!(f["lastSeen"].shared_by.as_ref().unwrap().id, "guide");
+    assert_eq!(f["lastSeen"].confidence, 0.9);
+    assert_eq!(a.agents["watcher"].view.facts["lastSeen"].confidence, 0.45);
+    tick(
+        &mut g,
+        &s,
+        2,
+        json!({
+            "forget":[{"agent":"ally","key":"count"}],
+            "share":[{"agent":"ally","key":"lastSeen","to":"watcher"}]
+        }),
+    );
+    let a = g.npc.as_ref().unwrap();
+    assert!(!a.agents["ally"].view.facts.contains_key("count"));
+    let shared = &a.agents["watcher"].view.facts["lastSeen"];
+    assert_eq!(shared.author.id, "guide");
+    assert_eq!(shared.shared_by.as_ref().unwrap().id, "ally");
+    assert_eq!(shared.received, 2);
+    assert_eq!(shared.tick, 1);
+    assert_eq!(shared.expires, Some(4));
+    tick(&mut g, &s, 3, json!({}));
+    tick(&mut g, &s, 4, json!({}));
+    assert_eq!(g.npc.as_ref().unwrap().stats.expired, 3);
+}
+
+#[test]
+fn malformed_policy_writes_and_illegal_sharing_roll_back_the_entire_tick() {
+    for (request, needle) in [
+        (
+            json!({"write":[{"agent":"watcher","key":"lastSeen","value":5}]}),
+            "position",
+        ),
+        (
+            json!({"write":[{"agent":"watcher","key":"goal","value":"home"}],
+            "share":[{"agent":"watcher","key":"goal","to":"watcher"}]}),
+            "private",
+        ),
+        (
+            json!({"write":[{"agent":"watcher","key":"lastSeen","value":[1,2,3]}],
+            "share":[{"agent":"watcher","key":"lastSeen","to":"other"}]}),
+            "outside",
+        ),
+        (
+            json!({"write":[{"agent":"watcher","key":"suspect","value":"nonexistent"}]}),
+            "inactive",
+        ),
+        (
+            json!({"write":[{"agent":"watcher","key":"alert","value":true}],"forget":[{"agent":"watcher","key":"alert"}]}),
+            "conflicting",
+        ),
+        (
+            json!({"write":[{"agent":"watcher","key":"count","value":2.5}]}),
+            "integer",
+        ),
+        (
+            json!({"write":[{"agent":"watcher","key":"count","value":1,"confidence":1.5}]}),
+            "confidence",
+        ),
+        (
+            json!({"sounds":[{"category":"step","intensity":1}]}),
+            "source",
+        ),
+        (
+            json!({"decisions":[{"agent":"watcher","selected":"bad","conditions":[{"name":"dup","passed":false},{"name":"dup","passed":true}]}]}),
+            "invalid trace",
+        ),
+    ] {
+        let script =
+            format!("return {{step(f){{return {{state:{{changed:true}},npc:{request}}}}}}}");
+        let mut p = project(&script, base());
+        add_observer(&mut p, "other", "south", [-1., 1., 0.]);
+        let mut r = run(&p);
+        let before = r.state.clone();
+        let failure = r.advance(1).unwrap_err();
+        assert!(failure.contains(needle), "{failure}");
+        assert_eq!(before, r.state);
+    }
+}
+
+#[test]
+fn generation_bound_references_cannot_bind_a_recycled_actor() {
+    let mut p = project(
+        r#"
+    return {step(f){
+      const state=f.state
+      if(f.tick===1||f.tick===4)state.subject=f.spawn("reserve",{translation:[0,1,-4]})
+      if(f.tick===2)return {npc:{write:[
+          {agent:"watcher",key:"suspect",value:state.subject},
+          {agent:"watcher",key:"lastSeen",value:[0,1,-4],subject:state.subject}
+      ]}}
+      if(f.tick===3)f.destroy(state.subject)
+      return {}
+    }}
+    "#,
+        base(),
+    );
+    let play = p.game.play.as_mut().unwrap();
+    play.sdk = Some(read(json!({"version":1})));
+    p.scene
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "player")
+        .unwrap()
+        .components
+        .driver
+        .as_mut()
+        .unwrap()
+        .pool = Some("reserve".into());
+    let mut r = run(&p);
+    r.advance(2).unwrap();
+    let old = &state(&r).agents["watcher"].view.facts["suspect"];
+    assert_eq!(old.reference.as_ref().unwrap().generation, 1);
+    r.advance(1).unwrap();
+    assert_eq!(state(&r).stats.invalidated, 2);
+    r.advance(2).unwrap();
+    let a = &state(&r).agents["watcher"];
+    assert!(a.view.facts.is_empty());
+    assert_eq!(a.view.visible[0].generation, 2);
+}
+
+fn sdk_project(batch: bool, behavior: &str) -> Project {
+    let mut cfg = base();
+    cfg["profiles"]["observer"]["decideEvery"] = json!(3);
+    cfg["profiles"]["observer"]["senseEvery"] = json!(2);
+    let mut p = project(
+        r#"
+      return {step(f){
+        const heard=f.npc.agents.watcher.heard.length
+        if(f.tick===2)return {npc:{sounds:[{source:"player",category:"step",intensity:1}]}}
+        return {state:{heard,active:f.npc.decide.length}}
+      }}
+    "#,
+        cfg,
+    );
+    for i in 0..15 {
+        add_observer(
+            &mut p,
+            &format!("helper{i}"),
+            "north",
+            [-0.15 * (i + 1) as f32, 1., 0.],
+        );
+    }
+    p.game.play.as_mut().unwrap().sdk = Some(read(json!({"version":1,"behaviors":{
+        "think":{"script":"think","batch":batch,"interval":13,"budget":125000,
+             "read":["Npc"],"write":["Npc"],"hooks":["onDecide","onDecideBatch"],
+             "state":{"type":"object","properties":{"turns":{"type":"integer","default":0}}}}
+    }})));
+    for e in &mut p.scene.entities {
+        if e.id == "watcher" || e.id.starts_with("helper") {
+            e.components
+                .driver
+                .as_mut()
+                .unwrap()
+                .bindings
+                .insert("mind".into(), read(json!({"module":"think"})));
+        }
+    }
+    p.scripts.insert("think".into(), behavior.into());
+    p
+}
+const POLICY: &str = r#"
+function decide(c){
+  const seen=c.npc.visible.length>0
+  const loud=c.npc.heard.length>0
+  c.state.turns+=1
+  c.remember("count",c.state.turns)
+  c.remember("alert",loud||seen)
+  c.decide(loud?"listen":seen?"approach":"return",{
+    conditions:[{name:"heard",passed:loud},{name:"visible",passed:seen}],
+    inputs:{turn:c.state.turns}
+  })
+  if(c.id==="watcher"&&c.tick===1){
+    c.remember("lastSeen",[0,1,-4])
+    c.shareFact("lastSeen",["helper1","helper2"])
+    c.emitSound("signal",0.75)
+  }
+  if(c.id==="helper1"&&c.tick===7)c.forget("lastSeen")
+}
+return {
+  onDecide:decide,
+  onDecideBatch(context,rows){for(const member of rows)decide(member)}
+}
+"#;
+#[test]
+fn batch_and_individual_behavior_dispatch_generate_identical_decisions() {
+    let mut a = run(&sdk_project(false, POLICY));
+    let mut b = run(&sdk_project(true, POLICY));
+    for n in 1..=10 {
+        a.advance(1).unwrap();
+        b.advance(1).unwrap();
+        assert_eq!(state(&a), state(&b), "tick {n}");
+        let expected = if n % 3 == 1 { 16 } else { 0 };
+        assert_eq!(state(&a).stats.scheduled, expected);
+        assert_eq!(state(&a).stats.decisions, expected);
+        assert_eq!(state(&a).stats.sensed, if n % 2 == 1 { 16 } else { 0 });
+        if n == 1 {
+            assert_eq!(state(&a).stats.shared, 2);
+            assert_eq!(state(&a).stats.emitted, 1);
+        }
+        if n == 4 {
+            let member = &state(&a).agents["helper1"];
+            assert_eq!(member.view.heard.len(), 2);
+            assert_eq!(member.traces().last().unwrap().selected, "listen");
+            assert!(!member.view.facts.contains_key("lastSeen"));
+        }
+    }
+    for agent in state(&a).agents.values() {
+        assert_eq!(agent.view.facts["count"].value, 4)
+    }
+    assert_eq!(
+        a.state.play.as_ref().unwrap().sdk,
+        b.state.play.as_ref().unwrap().sdk
+    );
+    let saved = b.recording();
+    b.advance(17).unwrap();
+    b.restore(&saved).unwrap();
+    assert_eq!(state(&b), state(&a));
+}
+
+#[test]
+fn behavior_capabilities_guard_access_and_ownership() {
+    let mut p = sdk_project(true, POLICY);
+    p.game
+        .play
+        .as_mut()
+        .unwrap()
+        .sdk
+        .as_mut()
+        .unwrap()
+        .behaviors
+        .get_mut("think")
+        .unwrap()
+        .write
+        .clear();
+    let mut r = run(&p);
+    let digest = r.state.digest();
+    assert!(
+        r.advance(1)
+            .unwrap_err()
+            .contains("write capability for Npc")
+    );
+    assert_eq!(digest, r.state.digest());
+    let mut other = run(&sdk_project(
+        true,
+        r#"return {onDecide(c){
+      if(c.id==="watcher")c.remember("alert",true,{agent:"helper1"})
+    }}"#,
+    ));
+    assert!(other.advance(1).unwrap_err().contains("another actor"));
+    let mut sealed = sdk_project(
+        false,
+        r#"return {onTick(c){
+      if(c.npc)throw new Error("no private observation expected")
+    }}"#,
+    );
+    let behavior = sealed
+        .game
+        .play
+        .as_mut()
+        .unwrap()
+        .sdk
+        .as_mut()
+        .unwrap()
+        .behaviors
+        .get_mut("think")
+        .unwrap();
+    behavior.read.clear();
+    behavior.hooks.clear();
+    run(&sealed).advance(1).unwrap();
+}
+
+#[test]
+fn dense_staggered_schedule_is_invariant_to_input_order_and_chunk_size() {
+    let mut cfg = base();
+    cfg["profiles"]["observer"] =
+        json!({"targets":["player"],"senseEvery":5,"decideEvery":7,"stagger":true});
+    let mut p = project("", cfg);
+    for i in 0..255 {
+        add_observer(
+            &mut p,
+            &format!("unit{i}"),
+            "north",
+            [(i % 16) as f32 - 8., 1., (i / 16) as f32 * 0.5],
+        );
+    }
+    let (stage, mut a) = game(&p);
+    p.scene.entities.reverse();
+    let (other, mut b) = game(&p);
+    let mut first = a.npc.take().unwrap();
+    let mut second = b.npc.take().unwrap();
+    let left = Scope {
+        game: &a,
+        plan: stage.npc.as_ref().unwrap(),
+        terrain: &stage.terrain,
+        field: None,
+    };
+    let right = Scope {
+        game: &b,
+        plan: other.npc.as_ref().unwrap(),
+        terrain: &other.terrain,
+        field: None,
+    };
+    let mut sensed = 0;
+    let mut decisions = 0;
+    for tick in 1..=35 {
+        first.sense_chunks(&left, tick, 1).unwrap();
+        second.sense_chunks(&right, tick, 128).unwrap();
+        assert_eq!(first, second);
+        assert!(first.stats.scheduled > 0 && first.stats.scheduled < 90);
+        sensed += first.stats.sensed;
+        decisions += first.stats.scheduled;
+        let changes = if tick == 5 {
+            read(json!({"sounds":[{"source":"player","category":"step"}]}))
+        } else {
+            Changes::default()
+        };
+        first
+            .commit(left.plan, &a, left.terrain, changes.clone())
+            .unwrap();
+        second
+            .commit(right.plan, &b, right.terrain, changes)
+            .unwrap();
+        assert_eq!(first, second);
+    }
+    assert_eq!(sensed, 7 * 256);
+    assert_eq!(decisions, 5 * 256);
+}
+
+#[test]
+fn declarations_and_unknown_actor_references_fail_before_play() {
+    for cfg in [
+        json!({"profiles":{"observer":{"senseEvery":0}},"agents":{}}),
+        json!({"profiles":{"observer":{"fov":361}},"agents":{}}),
+        json!({"profiles":{"observer":{}},"agents":{"a":{"profile":"missing"}}}),
+        json!({"profiles":{"observer":{}},"agents":{},"facts":{"goal":{"type":"string","ttl":0}}}),
+        json!({"profiles":{"observer":{}},"agents":{},"lights":{"a":{"radius":3}}}),
+    ] {
+        assert!(read::<Config>(cfg).validate().is_err())
+    }
+    let mut cfg = base();
+    cfg["agents"]["watcher"]["targets"] = json!(["unknown"]);
+    let p = project("", cfg);
+    let stage = Stage::from_project(&p);
+    let play = p.game.play.as_ref().unwrap();
+    assert!(play.npc.as_ref().unwrap().validate_project(&p).is_err());
+    assert!(
+        Arcade::start(&p, &stage, play)
+            .unwrap_err()
+            .contains("unknown")
+    );
+}
+#[test]
+fn atmosphere_blocks_before_reentering_a_clear_sight_line() {
+    let mut p = project("return {step(f){return {}}}", base());
+    p.game.environment.atmosphere = Some(read(json!({
+        "sight":true,"volumes":[{"id":"bank","kind":"mist","center":[0,1,-2],"radii":[1,3,2],
+            "velocity":[6,0,0],"density":4,"erosion":0}]
+    })));
+    let (s, mut g) = game(&p);
+    tick(&mut g, &s, 1, json!({}));
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert!(a.view.visible.is_empty());
+    assert_eq!(a.probes[0].status, "atmosphere");
+    assert!(a.probes[0].transmittance.unwrap() < 0.02);
+    for i in 2..=16 {
+        tick(&mut g, &s, i, json!({}));
+    }
+    let a = &g.npc.as_ref().unwrap().agents["watcher"];
+    assert_eq!(a.view.visible.len(), 1);
+    assert!(a.probes[0].transmittance.unwrap() > 0.98);
+}
+
+#[test]
+fn atmosphere_transition_ends_on_exact_tick_and_replays() {
+    let p = project(
+        r#"
+    function step(f){
+        if(f.tick===1)return {weather:{durationTicks:60,wind:-4,snow:1,wetness:0.65,clouds:0.22}}
+        if(f.tick===62)return {weather:{snow:1.2}}
+        return {}
+    }
+    return {step}
+    "#,
+        base(),
+    );
+    let mut r = run(&p);
+    r.advance(31).unwrap();
+    let w = r.state.play.as_ref().unwrap().weather.as_ref().unwrap();
+    assert_eq!(w.snow, 0.5);
+    let mid = r.state.digest();
+    r.advance(30).unwrap();
+    let g = r.state.play.as_ref().unwrap();
+    assert!(g.weather_blend.is_none());
+    assert_eq!(g.weather.as_ref().unwrap().snow, 1.);
+    let final_state = r.state.digest();
+    assert!(r.advance(1).is_err());
+    assert_eq!(r.state.digest(), final_state);
+    r.seek(31).unwrap();
+    assert_eq!(r.state.digest(), mid);
+    r.advance(30).unwrap();
+    assert_eq!(r.state.digest(), final_state);
+}
+
+#[test]
+fn planar_senses_project_depth_but_keep_source_identity_and_position() {
+    let mut config = base();
+    config["profiles"]["observer"]["proximity"] = json!(5.);
+    config["lights"] = json!({"lamp":{"origin":[4,1,61],"radius":1,"intensity":1}});
+    config["ambient"] = json!(0.);
+    let mut p = project(MONITOR, config);
+    p.game.play.as_mut().unwrap().physics.plane = Some(crate::physics::Plane::Xy);
+    for e in &mut p.scene.entities {
+        let at = &mut e.components.transform.translation;
+        match e.id.as_str() {
+            "watcher" => *at = [0., 1., 25.],
+            "player" => *at = [4., 1., -41.],
+            "stone" => *at = [2., 1., 17.],
+            _ => {}
+        }
+    }
+    let (stage, mut game) = game(&p);
+    tick(
+        &mut game,
+        &stage,
+        1,
+        json!({"sounds":[{"category":"step","source":"player"}]}),
+    );
+    let observer = &game.npc.as_ref().unwrap().agents["watcher"];
+    assert_eq!(observer.view.proximity[0].distance, 4.);
+    assert!(observer.view.visible.is_empty());
+    assert_eq!(observer.probes[0].blocker.as_deref(), Some("stone"));
+    game.physics
+        .apply("stone", crate::BodyAction::Enabled(false))
+        .unwrap();
+    tick(&mut game, &stage, 2, json!({}));
+    let observer = &game.npc.as_ref().unwrap().agents["watcher"];
+    let sight = &observer.view.visible[0];
+    assert_eq!(sight.distance, 4.);
+    assert_eq!(sight.position, [4., 1., -41.]);
+    assert_eq!(sight.sample, [4., 1., 0.]);
+    assert_eq!(sight.exposure, 1.);
+    let sound = &observer.view.heard[0];
+    assert_eq!(sound.origin, [4., 1., -41.]);
+    assert_eq!(sound.distance, 4.);
+    assert_eq!(sound.blocker.as_deref(), Some("stone"));
+}

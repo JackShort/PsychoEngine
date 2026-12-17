@@ -1,0 +1,27 @@
+// Choose a common focus for a group without moving the camera or actors.
+// Supply a build, subjects, eye and target. This program writes no project files.
+const i=ctx.input
+const pin={build:i.build,revision:i.revision||ctx.revision}
+const [width,height]=i.resolution||[640,400]
+const opts={subjects:i.subjects,focusTolerancePx:i.limitPx??1}
+const camera={eye:i.eye,target:i.target,focalMm:i.focalMm??35,
+  nearMeters:i.nearMeters??.07,farMeters:i.farMeters??490}
+const shot={id:"check",range:[0,1],startTick:i.tick??0,
+  tracks:{...camera,focusMeters:i.focusMeters??3,aperture:i.aperture??2}}
+const sequence={version:1,aspect:[width,height],fps:[24,1],shots:[shot]}
+const sample=async()=>await call("sequence.sample",{...pin,sequence,...opts,width,height,frame:0})
+const before=await sample()
+const view=before.views[0]
+const span=i.coverBounds?view.depthOfField.bounds:view.depthOfField.anchors
+const suggested=span.suggestion
+if(span.excluded||!suggested?.feasible)
+  return {ready:false,field:view.depthOfField,subjects:view.subjects}
+shot.tracks.focusMeters=suggested.focusMeters
+shot.tracks.aperture=Math.max(shot.tracks.aperture,suggested.minimumFNumber)
+const after=await sample()
+const estimate=await studio().film.estimate({...pin,sequence,...opts,
+  resolution:[width,height],temporal:1,spatial:i.samples??8})
+return {ready:true,plan:estimate.plan,sampling:estimate.apertureSampling,
+  original:view.depthOfField,adjusted:after.views[0].depthOfField,
+  subjects:after.views[0].subjects.map(s=>({id:s.id,focus:s.depthOfField})),
+  tracks:shot.tracks}

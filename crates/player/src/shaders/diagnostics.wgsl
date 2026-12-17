@@ -1,0 +1,55 @@
+// Diagnostic-only entry points use the player vertex stages, maps and opacity
+// tests. All targets, uniforms and counters are private to this observation.
+fn diagnostic_selected(v:Varying)->bool{
+    let tag=u32(v.data.x);
+    return f.mask.x==0u || (tag>=f.mask.x&&tag<=f.mask.y
+        &&(f.mask.z==0u||v.props.z==9u||v.props.z==25u));
+}
+
+@fragment fn diagnostic_sight(v:Varying)->@location(0) vec4u{
+    coverage_test(v);
+    if !diagnostic_selected(v){discard;}
+    return vec4u(u32(v.data.x),v.props.z+1u,bitcast<u32>(1./v.pos.w),bitcast<u32>(v.pos.z));
+}
+
+@fragment fn diagnostic_shaded(v:Varying)->@location(0) vec4f{
+    coverage_test(v);
+    if !diagnostic_selected(v){discard;}
+    let shaded=shade_surface(v,v.props.z>=64u);
+    if f.settings.z==16u{return vec4f(shaded.motion.xy*f.screen.xy,0.,1.);}
+    return shaded.color;
+}
+
+@group(0) @binding(24) var observation_depth:texture_depth_2d;
+struct DiagnosticWork{
+    raster:atomic<u32>,covered:atomic<u32>,front:atomic<u32>,mapped:atomic<u32>,
+}
+@group(0) @binding(25) var<storage,read_write> diagnostic_work:array<DiagnosticWork>;
+
+// Count real triangle fragments. No depth rejection is enabled on this pass.
+// Compare against a separate target with identical alpha tests to record front
+// fragments. These are workload counters, never an estimate of elapsed time.
+@fragment fn diagnostic_cost(v:Varying)->@location(0) vec4f{
+    let pixel=vec2u(v.pos.xy);
+    let i=pixel.y*u32(f.screen.x)+pixel.x;
+    if !diagnostic_selected(v){discard;}
+    atomicAdd(&diagnostic_work[i].raster,1u);
+    coverage_test(v);
+    atomicAdd(&diagnostic_work[i].covered,1u);
+    let front=textureLoad(observation_depth,pixel,0);
+    // The fixed depth interpolator and a fragment's reported device Z can
+    // differ by one last bit even for the very same triangle on Metal.
+    if bitcast<u32>(v.pos.z)<=bitcast<u32>(front)+2u{atomicAdd(&diagnostic_work[i].front,1u);}
+    if v.props.z>=32u&&v.props.z<192u{atomicAdd(&diagnostic_work[i].mapped,1u);}
+    return vec4f(0.);
+}
+
+@fragment fn diagnostic_wire(v:Varying)->@location(0) vec4f{
+    coverage_test(v);
+    if !diagnostic_selected(v){discard;}
+    let front=textureLoad(observation_depth,vec2u(v.pos.xy),0);
+    // Lines and filled triangles can cover slightly different sample centres.
+    // Use a small tolerance on the overlay only, leaving the depth pass exact.
+    if f.mask.w==0u&&v.pos.z>front+max(0.000001,0.003*(1.-front)){discard;}
+    return vec4f(.33,.93,1.,1.);
+}

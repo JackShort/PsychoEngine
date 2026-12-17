@@ -1,0 +1,778 @@
+//! A fixed-rate rigid-body world. Authoring data uses metres, kg, seconds,
+//! world-space vectors and XYZW quaternions. Public inputs are checked before
+//! mutation. Stepping stages the entire tick and publishes only on success.
+use crate::{Result, Terrain, valid_id};
+use glam::{DQuat as Q, DVec3 as V, dvec3};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+mod checkpoint;
+mod cells;
+mod controller;
+mod convex;
+pub use convex::{CompoundProperties, ConvexProperties, MassFrame, PartProperties};
+mod geometry;
+mod inertia_frame;
+mod mass;
+pub use mass::{MassProperties, Keep};
+mod mesh;
+use mesh::SharedBody;
+mod motion;
+mod planar;
+pub use planar::Plane;
+mod query;
+mod solver;
+mod wheel;
+pub use controller::{CharacterMove, Movement};
+pub use query::{Hit, PhysicsQuery, QueryFilter, QueryIndex};
+pub(crate) use query::{FrameQueries,ScanStats};
+pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
+
+pub const GROUND_ID: &str = "@terrain";
+pub const MAX_BODIES: usize = 4096;
+pub const MAX_CONTACTS: usize = 8192;
+const SLEEP_TICKS: u16 = 36;
+const MAX_SPEED: f32 = 10000.;
+const MAX_SPIN: f32 = 1000.;
+const MAX_POSITION: f32 = 100000.;
+const MAX_FORCE: f32 = 1.0e8;
+const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BodyKind {
+    Static,
+    #[default]
+    Dynamic,
+    Kinematic,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Shape {
+    Sphere {
+        radius: f32,
+    },
+    Box {
+        half_extents: [f32; 3],
+    },
+    /// A segment of length 2 * half_height on local Y, swept by a sphere.
+    Capsule {
+        radius: f32,
+        half_height: f32,
+    },
+    /// A closed, outward-wound, filled convex polyhedron in local space.
+    Convex {
+        vertices: Vec<[f32; 3]>,
+        triangles: Vec<[u16; 3]>,
+    },
+    /// Disjoint filled convex pieces, all vertices in the common body frame.
+    Compound { parts: Vec<Shape> },
+    /// Local-space triangle soup for static bodies.
+    Mesh {
+        vertices: Vec<[f32; 3]>,
+        triangles: Vec<[u16; 3]>,
+    },
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self::Sphere { radius: 0.5 }
+    }
+}
+
+impl Shape {
+    pub fn validate(&self) -> Result<()> {
+        let size = |x: &f32| (0.001..=1000.).contains(x);
+        match self {
+            Self::Sphere { radius } if size(radius) => Ok(()),
+            Self::Box { half_extents } if half_extents.iter().all(size) => Ok(()),
+            Self::Capsule {
+                radius,
+                half_height,
+            } if size(radius) && (0.0..=1000.).contains(half_height) => Ok(()),
+            Self::Convex { .. } | Self::Compound { .. } => convex::prepare(self).map(drop),
+            Self::Mesh {
+                vertices,
+                triangles,
+            } => {
+                if !(3..=4096).contains(&vertices.len())
+                    || !(1..=4096).contains(&triangles.len())
+                    || !vertices.iter().all(|v| bounded(*v, 1000.))
+                {
+                    return Err(
+                        "Mesh requires 3–4096 local vertices (±1000 m) and 1–4096 triangles".into(),
+                    );
+                }
+                for tri in triangles {
+                    if tri.iter().any(|&i| usize::from(i) >= vertices.len()) {
+                        return Err("Mesh index outside vertices".into());
+                    }
+                    let [a, b, c] = tri.map(|i| vec(vertices[usize::from(i)]));
+                    if (b - a).cross(c - a).length_squared() < 1.0e-16 {
+                        return Err("Mesh contains a degenerate triangle".into());
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                Err("Shape dimensions must be 0.001–1000 m. Capsule halfHeight may be zero".into())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Body {
+    pub kind: BodyKind,
+    pub shape: Shape,
+    pub enabled: bool,
+    pub sensor: bool,
+    pub layer: u32,
+    pub mask: u32,
+    pub terrain: bool,
+    pub mass: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inertia: Option<[f32; 3]>,
+    /// Unit XYZW from principal axes to body axes, about center_of_mass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inertia_orientation: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "mass::centered")]
+    pub center_of_mass: [f32; 3],
+    pub friction: f32,
+    pub restitution: f32,
+    pub gravity_scale: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub lock_rotation: bool,
+    pub ccd: bool,
+    pub can_sleep: bool,
+    pub buoyancy: f32,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self {
+            kind: BodyKind::Dynamic,
+            shape: Shape::default(),
+            enabled: true,
+            sensor: false,
+            layer: 1,
+            mask: u32::MAX,
+            terrain: true,
+            mass: 1.,
+            inertia: None,
+            inertia_orientation: None,
+            center_of_mass: [0.; 3],
+            friction: 0.6,
+            restitution: 0.,
+            gravity_scale: 1.,
+            linear_damping: 0.,
+            angular_damping: 0.,
+            velocity: [0.; 3],
+            angular_velocity: [0.; 3],
+            lock_rotation: false,
+            ccd: false,
+            can_sleep: true,
+            buoyancy: 0.,
+        }
+    }
+}
+
+impl Body {
+    /// Local principal moments of inertia in kg·m², using the solver mass model.
+    pub fn principal_inertia(&self) -> [f32; 3] {
+        arr(motion::inertia(self))
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.validated_hull().map(drop)
+    }
+    fn validated_hull(&self) -> Result<Option<Box<convex::Hull>>> {
+        let hull = convex::prepare(&self.shape)?;
+        if hull.is_none() { self.shape.validate()?; }
+        if self.inertia.is_some() || self.inertia_orientation.is_some() || self.center_of_mass != [0.;3] {
+            if self.kind!=BodyKind::Dynamic {return Err("Only dynamic bodies can override mass properties".into())}
+            MassProperties::of(self).validate()?;
+        }
+        if matches!(self.shape, Shape::Mesh { .. }) && self.kind != BodyKind::Static {
+            return Err("Mesh collision shapes require a static body".into());
+        }
+        if self.layer == 0
+            || !(0.001..=1.0e6).contains(&self.mass)
+            || !(0.0..=8.).contains(&self.friction)
+            || !(0.0..=1.).contains(&self.restitution)
+            || !(-100.0..=100.).contains(&self.gravity_scale)
+            || !(0.0..=100.).contains(&self.buoyancy)
+            || ![self.linear_damping, self.angular_damping]
+                .iter()
+                .all(|d| (0.0..=1000.).contains(d))
+        {
+            return Err("Expected nonzero layer, mass 0.001–1000000, friction 0–8, restitution 0–1, gravityScale ±100, buoyancy 0–100 and damping 0–1000".into());
+        }
+        check_motion(self, self.velocity, self.angular_velocity)?;
+        if let Some(h) = hull.as_ref().filter(|_| self.inertia.is_none() && self.kind==BodyKind::Dynamic) {
+            let (moments,_) = h.frame(self.mass,self.center_of_mass);
+            MassProperties { inertia:Some(arr(moments)), ..Default::default() }.validate()?;
+        }
+        Ok(hull)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum JointKind {
+    #[default]
+    Ball,
+    Distance {
+        distance: f32,
+    },
+    Rope {
+        length: f32,
+    },
+    Hinge {
+        axis_a: [f32; 3],
+        axis_b: [f32; 3],
+        #[serde(default)]
+        motor_speed: f32,
+        #[serde(default)]
+        max_torque: f32,
+    },
+    Fixed {
+        #[serde(default = "identity")]
+        rotation: [f32; 4],
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Joint {
+    pub a: String,
+    pub b: String,
+    #[serde(default)]
+    pub anchor_a: [f32; 3],
+    #[serde(default)]
+    pub anchor_b: [f32; 3],
+    #[serde(default)]
+    pub kind: JointKind,
+    #[serde(default)]
+    pub contacts: bool,
+}
+
+impl Joint {
+    pub fn validate(&self) -> Result<()> {
+        if self.a == self.b
+            || !valid_id(&self.a)
+            || !valid_id(&self.b)
+            || !bounded(self.anchor_a, 1000.)
+            || !bounded(self.anchor_b, 1000.)
+        {
+            return Err(
+                "Joint requires different body IDs and local anchors within ±1000 m".into(),
+            );
+        }
+        match self.kind {
+            JointKind::Ball => Ok(()),
+            JointKind::Distance { distance } | JointKind::Rope { length: distance }
+                if (0.0..=10000.).contains(&distance) =>
+            {
+                Ok(())
+            }
+            JointKind::Hinge {
+                axis_a,
+                axis_b,
+                motor_speed,
+                max_torque,
+            } if [axis_a, axis_b]
+                .iter()
+                .all(|v| bounded(*v, 1.) && (vec(*v).length_squared() - 1.).abs() < 0.001)
+                && motor_speed.abs() <= MAX_SPIN
+                && (0.0..=MAX_FORCE).contains(&max_torque) =>
+            {
+                Ok(())
+            }
+            JointKind::Fixed { rotation } if valid_rotation(rotation) => Ok(()),
+            _ => Err("Invalid joint length, axis, motor or rest rotation".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhysicsConfig {
+    /// An independent planar world using the same action and event API.
+    /// Omit to keep unrestricted three-dimensional physics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<Plane>,
+    pub gravity: [f32; 3],
+    pub substeps: u8,
+    pub iterations: u8,
+    pub terrain_layer: u32,
+    pub terrain_friction: f32,
+    pub terrain_restitution: f32,
+    pub joints: Vec<Joint>,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        Self {
+            plane: None,
+            gravity: [0., -9.81, 0.],
+            substeps: 2,
+            iterations: 8,
+            terrain_layer: 1,
+            terrain_friction: 0.7,
+            terrain_restitution: 0.,
+            joints: vec![],
+        }
+    }
+}
+
+impl PhysicsConfig {
+    /// Authoring gravity restricted to the active physical dimensions.
+    pub fn effective_gravity(&self) -> [f32; 3] {
+        let mut gravity = self.gravity;
+        if let Some(axis) = self.plane {
+            gravity[axis.depth()] = 0.;
+        }
+        gravity
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !bounded(self.gravity, 1000.)
+            || !(1..=8).contains(&self.substeps)
+            || !(1..=32).contains(&self.iterations)
+            || self.terrain_layer == 0
+            || !(0.0..=8.).contains(&self.terrain_friction)
+            || !(0.0..=1.).contains(&self.terrain_restitution)
+            || self.joints.len() > 1024
+        {
+            return Err("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most 1024 joints".into());
+        }
+        for joint in &self.joints {
+            joint.validate()?;
+            if let Some(plane) = self.plane {
+                plane.joint(joint)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum BodyAction {
+    MassProperties(MassProperties),
+    Velocity([f32; 3]),
+    AngularVelocity([f32; 3]),
+    Impulse([f32; 3]),
+    AngularImpulse([f32; 3]),
+    ImpulseAt {
+        impulse: [f32; 3],
+        point: [f32; 3],
+    },
+    Force([f32; 3]),
+    ForceAt {
+        force: [f32; 3],
+        point: [f32; 3],
+    },
+    Torque([f32; 3]),
+    Rotation([f32; 4]),
+    Teleport {
+        translation: [f32; 3],
+        rotation: [f32; 4],
+    },
+    KinematicTarget {
+        translation: [f32; 3],
+        rotation: [f32; 4],
+    },
+    MoveAndSlide(CharacterMove),
+    Wheel(Wheel),
+    Enabled(bool),
+    Wake,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Pose {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub enabled: bool,
+    pub sleeping: bool,
+    pub grounded: bool,
+    pub support: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement: Option<Movement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wheels: Vec<WheelContact>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContactPhase {
+    Begin,
+    Stay,
+    End,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContactEvent {
+    pub a: String,
+    pub b: String,
+    pub phase: ContactPhase,
+    pub sensor: bool,
+    pub point: [f32; 3],
+    /// Unit normal pointing from the surface of b toward a.
+    pub normal: [f32; 3],
+    pub penetration: f32,
+    pub impulse: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    body: SharedBody,
+    pose: Pose,
+    force: [f32; 3],
+    torque: [f32; 3],
+    quiet: u16,
+    target: Option<([f32; 3], [f32; 4])>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller: Option<CharacterMove>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    wheels: Vec<Wheel>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    config: PhysicsConfig,
+    #[serde(default, rename = "waterTick", skip_serializing_if = "Option::is_none")]
+    water_tick: Option<u32>,
+    bodies: BTreeMap<String, Entry>,
+    #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
+    cell_owners: BTreeMap<String,String>,
+    events: Vec<ContactEvent>,
+    // Only a paused experiment can consume a callback batch without
+    // replacing it with another solver step. Omit this in ordinary saves.
+    #[serde(default, rename = "callbacksConsumed", skip_serializing_if = "std::ops::Not::not")]
+    callbacks_consumed: bool,
+}
+
+/// A complete, ordered checkpoint. All scalar fields are finite by construction,
+/// including after checkpoint restore, so equality is reflexive.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Snapshot")]
+pub struct Physics(Snapshot);
+
+impl Eq for Physics {}
+
+impl Physics {
+    /// Joints may refer to bodies that are about to be inserted. Call validate
+    /// after insertion, before publishing the initialized scene.
+    pub fn new(mut config: PhysicsConfig) -> Result<Self> {
+        config.validate()?;
+        checkpoint::config(&mut config);
+        Ok(Self(Snapshot {
+            config,
+            ..Default::default()
+        }))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.bodies.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.0.bodies.len()
+    }
+    pub fn config(&self) -> &PhysicsConfig {
+        &self.0.config
+    }
+    pub fn body(&self, id: &str) -> Option<&Body> {
+        self.0.bodies.get(id).map(|entry| &*entry.body)
+    }
+    pub fn pose(&self, id: &str) -> Option<&Pose> {
+        self.0.bodies.get(id).map(|entry| &entry.pose)
+    }
+    pub fn poses(&self) -> impl ExactSizeIterator<Item = (&str, &Pose)> {
+        self.0
+            .bodies
+            .iter()
+            .map(|(id, entry)| (id.as_str(), &entry.pose))
+    }
+    /// Import durable motion into an already validated destination body.
+    /// The new world determines support, wheel hits and contact history.
+    pub(crate) fn inherit_motion(
+        &mut self,
+        id: &str,
+        old: &Pose,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        stop: bool,
+    ) -> Result<()> {
+        check_transform(translation, rotation)?;
+        if let Some(plane) = self.0.config.plane {
+            plane.rotation(rotation)?;
+            if !stop {
+                plane.linear(old.velocity)?;
+                plane.angular(old.angular_velocity)?;
+            }
+        }
+        let entry = self
+            .0
+            .bodies
+            .get_mut(id)
+            .ok_or_else(|| format!("missing destination body {id}"))?;
+        let pose = &mut entry.pose;
+        pose.translation = translation.map(zero);
+        pose.rotation = rotation.map(zero);
+        pose.enabled = old.enabled;
+        pose.velocity = if stop { [0.; 3] } else { old.velocity };
+        pose.angular_velocity = if stop { [0.; 3] } else { old.angular_velocity };
+        Ok(())
+    }
+    pub fn events(&self) -> &[ContactEvent] {
+        &self.0.events
+    }
+    /// The solver and inspectors retain the last solved pair history, while
+    /// step() and behavior hooks see each batch only on the next script tick.
+    pub(crate) fn pending_contacts(&self) -> &[ContactEvent] {
+        if self.0.callbacks_consumed { &[] } else { self.events() }
+    }
+    pub(crate) fn consume_paused_contacts(&mut self) {
+        self.0.callbacks_consumed = !self.0.events.is_empty();
+    }
+    pub fn insert(
+        &mut self,
+        id: &str,
+        body: &Body,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+    ) -> Result<()> {
+        if !valid_id(id) || self.0.bodies.contains_key(id) || self.len() >= MAX_BODIES {
+            return Err(format!(
+                "Expected a unique body ID and at most {MAX_BODIES} bodies, got {id:?}"
+            ));
+        }
+        check_transform(translation, rotation)?;
+        if let Some(plane) = self.0.config.plane {
+            plane.body(body, rotation)?;
+        }
+        let pose = Pose {
+            translation: translation.map(zero),
+            rotation: unit(rotation),
+            velocity: body.velocity.map(zero),
+            angular_velocity: body.angular_velocity.map(zero),
+            enabled: body.enabled,
+            sleeping: false,
+            grounded: false,
+            support: None,
+            movement: None,
+            wheels: vec![],
+        };
+        self.0.bodies.insert(
+            id.to_owned(),
+            Entry {
+                pose,
+                body: SharedBody::new(body.clone())?,
+                force: [0.; 3],
+                torque: [0.; 3],
+                quiet: 0,
+                target: None,
+                controller: None,
+                wheels: vec![],
+            },
+        );
+        Ok(())
+    }
+    fn check_links(&self) -> Result<()> {
+        for joint in &self.0.config.joints {
+            let a = self
+                .body(&joint.a)
+                .ok_or_else(|| format!("Unknown joint body {}", joint.a))?;
+            let b = self
+                .body(&joint.b)
+                .ok_or_else(|| format!("Unknown joint body {}", joint.b))?;
+            if a.kind != BodyKind::Dynamic && b.kind != BodyKind::Dynamic {
+                return Err("At least one end of a joint must be dynamic".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn apply(&mut self, id: &str, action: BodyAction) -> Result<()> {
+        if let Some(owner)=self.cell_owner(id){
+            return Err(format!("{id}: immutable cell collision owned by {owner}"))
+        }
+        let entry = self
+            .0
+            .bodies
+            .get_mut(id)
+            .ok_or_else(|| format!("Unknown body {id}"))?;
+        motion::apply(entry, action, self.0.config.plane)
+    }
+    pub fn step(&mut self, terrain: &Terrain, water_y: f32) -> Result<()> {
+        let tick = self
+            .0
+            .water_tick
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("Water clock overflow")?;
+        self.step_at(terrain, water_y, tick)
+    }
+    /// Advance one fixed step ending at a declared global tick. Passing the
+    /// match clock keeps wave phases aligned through restarts and transfers.
+    pub fn step_at(&mut self, terrain: &Terrain, water_y: f32, tick: u32) -> Result<()> {
+        self.step_using(terrain,water_y,tick,None)
+    }
+    pub(crate) fn uses_buoyancy(&self)->bool{
+        self.0.config.plane.is_none()&&self.0.bodies.values().any(|v|v.body.buoyancy>0.&&v.pose.enabled&&v.body.kind==BodyKind::Dynamic)
+    }
+    fn step_using(&mut self, terrain: &Terrain, water_y: f32, tick: u32,provider:Option<crate::plugins::simulation::providers::Water<'_>>) -> Result<()> {
+        self.check_links()?;
+        if tick == 0 {
+            return Err("Physics step must end at a positive tick".into());
+        }
+        if !water_y.is_finite() {
+            return Err("Invalid water level".into());
+        }
+        if self.is_empty() {
+            return Ok(());
+        }
+        let moves = self.moves(terrain)?;
+        let wheels = self.wheels(terrain)?;
+        solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels,provider)
+    }
+}
+
+fn zero(x: f32) -> f32 {
+    if x == 0. { 0. } else { x }
+}
+fn identity() -> [f32; 4] {
+    IDENTITY
+}
+fn vec(a: [f32; 3]) -> V {
+    V::from_array(a.map(f64::from))
+}
+fn arr(v: V) -> [f32; 3] {
+    v.to_array().map(|x| zero(x as f32))
+}
+fn quat(a: [f32; 4]) -> Q {
+    Q::from_array(a.map(f64::from)).normalize()
+}
+fn unit(a: [f32; 4]) -> [f32; 4] {
+    quat(a).to_array().map(|x| zero(x as f32))
+}
+fn bounded(a: [f32; 3], limit: f32) -> bool {
+    a.iter().all(|v| v.abs() <= limit)
+}
+fn valid_rotation(q: [f32; 4]) -> bool {
+    (Q::from_array(q.map(f64::from)).length_squared() - 1.).abs() < 0.001
+}
+fn check_transform(t: [f32; 3], r: [f32; 4]) -> Result<()> {
+    if !bounded(t, MAX_POSITION) || !valid_rotation(r) {
+        return Err(
+            "Expected finite world position within ±100 km and a unit XYZW quaternion".into(),
+        );
+    }
+    Ok(())
+}
+fn check_motion(body: &Body, v: [f32; 3], w: [f32; 3]) -> Result<()> {
+    if !bounded(v, MAX_SPEED)
+        || !bounded(w, MAX_SPIN)
+        || (body.kind == BodyKind::Static && (v != [0.; 3] || w != [0.; 3]))
+        || (body.lock_rotation && w != [0.; 3])
+    {
+        return Err("Expected velocity ±10000 m/s and spin ±1000 rad/s. Static bodies cannot move, locked bodies cannot spin".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+// A locked body keeps its momentum for release. The solver sees an immovable
+// collision surface in the meantime. Do not publish temporary body definitions.
+impl Physics {
+    pub(crate) fn set_gravity(&mut self, gravity: [f32; 3]) -> Result<()> {
+        let mut next = self.0.config.clone();
+        next.gravity = gravity;
+        next.validate()?;
+        checkpoint::config(&mut next);
+        self.0.config = next;
+        for entry in self
+            .0
+            .bodies
+            .values_mut()
+            .filter(|e| e.body.kind == BodyKind::Dynamic)
+        {
+            entry.quiet = 0;
+            entry.pose.sleeping = false;
+        }
+        Ok(())
+    }
+    pub(crate) fn step_locked(
+        &mut self,
+        terrain: &Terrain,
+        water_y: f32,
+        tick: u32,
+        locks: &crate::Locks,
+        provider:Option<crate::plugins::simulation::providers::Water<'_>>,
+    ) -> Result<()> {
+        if locks.actors.is_empty() {
+            return self.step_using(terrain,water_y,tick,provider);
+        }
+        self.check_links()?;
+        let mut scratch = self.clone();
+        let mut keep = Vec::new();
+        for key in &locks.actors {
+            let Some(entry) = scratch.0.bodies.get_mut(key) else {
+                continue;
+            };
+            if entry.body.kind == BodyKind::Static {
+                continue;
+            }
+            keep.push((key.clone(), entry.clone()));
+            let mut body = (*entry.body).clone();
+            body.kind = BodyKind::Kinematic;
+            body.inertia = None;
+            body.inertia_orientation = None;
+            body.center_of_mass = [0.; 3];
+            body.velocity = [0.; 3];
+            body.angular_velocity = [0.; 3];
+            entry.body = SharedBody::new(body)?;
+            entry.pose.velocity = [0.; 3];
+            entry.pose.angular_velocity = [0.; 3];
+            entry.pose.sleeping = false;
+            entry.controller = None;
+            entry.target = None;
+            entry.wheels.clear();
+            entry.force = [0.; 3];
+            entry.torque = [0.; 3];
+        }
+        let moves = scratch.moves(terrain)?;
+        let wheels = scratch.wheels(terrain)?;
+        solver::step(&mut scratch.0, terrain, water_y, tick, &moves, &wheels,provider)?;
+        for (key, entry) in keep {
+            scratch.0.bodies.insert(key, entry);
+        }
+        *self = scratch;
+        Ok(())
+    }
+}

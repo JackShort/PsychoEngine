@@ -1,0 +1,140 @@
+//! Reusable device resources. Layouts are reflected per shader entry point.
+use wgpu as w;
+use wgpu::util::DeviceExt;
+use w::{Buffer,Device,Texture,TextureView,TextureFormat as F,TextureUsages as T,BufferUsages as B,ShaderModule};
+use std::borrow::Cow;
+#[path="forward_features.rs"] mod forward_features;
+pub use forward_features::ForwardFeatures;
+pub const DEPTH:F=F::Depth32Float;
+pub const HDR:F=F::Rgba16Float;
+pub fn empty(d:&Device,name:&str,usage:B,n:usize)->Buffer{
+ d.create_buffer(&w::BufferDescriptor{label:Some(name),size:n.max(4).next_multiple_of(4)as u64,usage,mapped_at_creation:false})
+}
+pub fn upload<T:bytemuck::Pod>(d:&Device,name:&str,usage:B,src:&[T])->Buffer{
+ d.create_buffer_init(&w::util::BufferInitDescriptor{label:Some(name),usage,contents:bytemuck::cast_slice(src)})
+}
+#[derive(Clone)]
+pub struct Image{pub texture:Texture,pub view:TextureView,pub bytes:usize,pub name:&'static str,pub width:u32,pub height:u32}
+impl Image{
+ pub fn new(d:&Device,name:&'static str,width:u32,height:u32,format:F)->Self{
+   Self::with_usage(d,name,width,height,format,T::empty())
+ }
+ pub fn with_usage(d:&Device,name:&'static str,width:u32,height:u32,format:F,extra:T)->Self{
+   let usage=extra|if format==F::R32Float{T::STORAGE_BINDING|T::TEXTURE_BINDING}else{T::TEXTURE_BINDING|T::RENDER_ATTACHMENT|T::COPY_SRC};
+   let texture=d.create_texture(&w::TextureDescriptor{label:Some(name),
+      size:w::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,
+      format,usage,view_formats:&[],texture_binding_view_dimension:None});
+   let view=texture.create_view(&Default::default());
+   Self{texture,view,bytes:(width*height*if format==HDR{8}else{4})as usize,name,width,height}
+ }
+}
+pub fn grain_map(d:&Device,queue:&w::Queue)->TextureView{
+    let n=256;
+    let texture=d.create_texture(&w::TextureDescriptor{label:Some("tiling material noise"),
+      size:w::Extent3d{width:n,height:n,depth_or_array_layers:1},mip_level_count:9,sample_count:1,dimension:w::TextureDimension::D2,
+      format:F::Rgba8Unorm,usage:T::COPY_DST|T::TEXTURE_BINDING,view_formats:&[],texture_binding_view_dimension:None});
+    let mut pixels=vec![0u8;(n*n*4)as usize];
+    let wrap=|x:i32,y:i32,freq:i32,seed:i32|{
+       let a=x.rem_euclid(freq);let b=y.rem_euclid(freq);(world::mix((seed*231741+a*9731+b*974371)as u32)>>24)as f32
+    };
+    for z in 0..n{for x in 0..n{
+       let noise=|freq:i32,seed:i32|{
+          let u=x as f32*freq as f32/n as f32;let v=z as f32*freq as f32/n as f32;
+          let i=u as i32;let j=v as i32;
+          let a=art::landscape::smooth(0.,1.,u.fract());let b=art::landscape::smooth(0.,1.,v.fract());
+          let p=|dx,dy|wrap(i+dx,j+dy,freq,seed);
+          (p(0,0)*(1.-a)+p(1,0)*a)*(1.-b)+(p(0,1)*(1.-a)+p(1,1)*a)*b
+       };
+       let start=((x+n*z)*4)as usize;
+       for k in 0..4{
+          let shift=k*17;
+          let c=match k{
+             0|1=>noise(31,shift)*0.46+noise(84,shift+1)*0.35+noise(256,shift+2)*0.19,
+             2=>noise(8,shift)*0.48+noise(23,shift+1)*0.27+noise(71,shift+2)*0.16+noise(175,shift+3)*0.09,
+             _=>noise(176,89)*0.42+noise(253,96)*0.58
+          };
+          pixels[start+k as usize]=((c-127.)*1.26+127.)as u8;
+       }
+    }}
+    for mip in 0..9{
+       let size=n>>mip;
+       queue.write_texture(w::TexelCopyTextureInfo{texture:&texture,mip_level:mip,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},
+         &pixels[..(size*size*4)as usize],w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(size*4),rows_per_image:Some(size)},
+         w::Extent3d{width:size,height:size,depth_or_array_layers:1});
+       for y in 0..size/2{for x in 0..size/2{
+          for k in 0..4{
+             let i=((x+y*size)*8+k)as usize;
+             pixels[((x+y*size/2)*4+k)as usize]=((pixels[i]as u32+pixels[i+4]as u32+pixels[i+size as usize*4]as u32+pixels[i+size as usize*4+4]as u32)/4)as u8
+          }
+       }}
+    }
+    texture.create_view(&Default::default())
+}
+#[path="shader_source.rs"] pub(crate) mod shader_source;
+pub fn shader(d:&Device,name:&str,src:&str,lighting:bool)->ShaderModule{
+ let code=shader_source::link(src,lighting);
+ d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(Cow::Owned(code))})
+}
+pub fn cs(d:&Device,shader:&ShaderModule,entry:&str)->w::ComputePipeline{
+ d.create_compute_pipeline(&w::ComputePipelineDescriptor{label:Some(entry),layout:None,module:shader,entry_point:Some(entry),compilation_options:Default::default(),cache:None})
+}
+const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint8x4,4=>Unorm16x2,5=>Uint32];
+const OBJECT:[w::VertexAttribute;5]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
+const MODEL_VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Unorm8x4];
+const MODEL_OBJECT:[w::VertexAttribute;10]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4,11=>Float32x4,12=>Float32x4,13=>Float32x4,14=>Float32x4,15=>Uint32x4];
+pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->w::RenderPipeline{
+ raster_with_constants(d,module,vs,fs,formats,depth,&[])
+}
+pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
+ raster_with_constants(d,module,vs,Some(fs),formats,true,&features.constants())
+}
+fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
+ let shadow=fs.is_none()||fs==Some("cutout")||fs==Some("visual_cutout");let sky=fs==Some("sky");
+ let particles=fs==Some("dust");
+ let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"));let transparent=fs==Some("transparent");
+ let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
+    Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
+ let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
+ let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
+     let blend=slot<2&&(particles||transparent);
+     // Optional tags follow exact coverage. Opaque surfaces write shading
+     // normals. Transparency cannot blend over or replace either signal.
+     let writes=if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
+     Some(w::ColorTargetState{format,blend:blend.then_some(w::BlendState::ALPHA_BLENDING),
+        write_mask:if !writes{w::ColorWrites::empty()}else if blend{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
+ }).collect();
+ d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
+   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs.starts_with("visual"){&model}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
+   primitive:w::PrimitiveState{topology:if fs==Some("diagnostic_wire"){w::PrimitiveTopology::LineList}else{w::PrimitiveTopology::TriangleList},cull_mode:None,..Default::default()},
+   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(!sky&&!shaded&&!transparent),depth_compare:Some(if shaded{w::CompareFunction::Equal}else{w::CompareFunction::LessEqual}),stencil:Default::default(),
+     bias:if shadow{w::DepthBiasState{constant:2,slope_scale:1.1,clamp:0.}}else{Default::default()}}),
+   multisample:Default::default(),fragment:fs.map(|name|w::FragmentState{module,entry_point:Some(name),compilation_options:w::PipelineCompilationOptions{constants,..Default::default()},targets:&targets}),
+   multiview_mask:None,cache:None
+ })
+}
+pub fn screen(d:&Device,m:&ShaderModule,name:&str,fmt:F)->w::RenderPipeline{raster(d,m,"fullscreen",Some(name),&[fmt],false)}
+
+pub trait Bind{fn layout(&self)->w::BindGroupLayout;}
+impl Bind for w::RenderPipeline{fn layout(&self)->w::BindGroupLayout{self.get_bind_group_layout(0)}}
+impl Bind for w::ComputePipeline{fn layout(&self)->w::BindGroupLayout{self.get_bind_group_layout(0)}}
+pub fn group(d:&Device,p:&impl Bind,entries:&[w::BindGroupEntry<'_>])->w::BindGroup{
+    d.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&p.layout(),entries})
+}
+pub fn buf(binding:u32,v:&Buffer)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:v.as_entire_binding()}}
+pub fn tex(binding:u32,v:&TextureView)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:w::BindingResource::TextureView(v)}}
+pub fn sample(binding:u32,v:&w::Sampler)->w::BindGroupEntry<'_>{w::BindGroupEntry{binding,resource:w::BindingResource::Sampler(v)}}
+
+pub fn attach(view:&TextureView,load:bool)->Option<w::RenderPassColorAttachment<'_>>{
+ Some(w::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,ops:w::Operations{load:if load{w::LoadOp::Load}else{w::LoadOp::Clear(w::Color::BLACK)},store:w::StoreOp::Store}})
+}
+pub fn z_attach(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
+ Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Clear(1.),store:w::StoreOp::Store}),stencil_ops:None})
+}
+pub fn dispatch(e:&mut w::CommandEncoder,name:&str,p:&w::ComputePipeline,bindings:&w::BindGroup,x:u32,y:u32,timestamp_writes:Option<w::ComputePassTimestampWrites<'_>>){
+ let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some(name),timestamp_writes});
+ pass.set_pipeline(p);pass.set_bind_group(0,bindings,&[]);if x!=0&&y!=0{pass.dispatch_workgroups(x,y,1)}
+}
+pub fn quad(e:&mut w::CommandEncoder,name:&str,p:&w::RenderPipeline,bindings:&w::BindGroup,view:&TextureView,timestamp_writes:Option<w::RenderPassTimestampWrites<'_>>){
+ let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(name),timestamp_writes,color_attachments:&[attach(view,false)],..Default::default()});
+ pass.set_pipeline(p);pass.set_bind_group(0,bindings,&[]);pass.draw(0..3,0..1)
+}

@@ -1,0 +1,63 @@
+# Building the native CLI on a Mac
+
+Use `scripts/cross_build.py` as a child of the release workflow or for a single local binary. It builds one architecture at a time and accepts a destination file. Packaging, signing identities, publishing and the browser player are separate steps.
+
+| `--target` | Rust target | Toolchain | Output name |
+| --- | --- | --- | --- |
+| `macos-arm64` | `aarch64-apple-darwin` | Xcode | `pe` |
+| `macos-x64` | `x86_64-apple-darwin` | Xcode | `pe` |
+| `linux-x64` | `x86_64-unknown-linux-musl` | Zig | `pe` |
+| `windows-x64` | `x86_64-pc-windows-gnu` | Zig | `pe.exe` |
+
+Start with a stable rustup Rust toolchain, Cargo, Python 3.9 or later and the Mac SDK. Put Zig on `PATH` for Linux or Windows. Keep the lockfile and project registry available. Use `scripts/with-env` to select the workspace tools when needed.
+
+## Inspect and prepare
+
+Run from the engine workspace. Inspect the plan first to see the resolved Rust revision, SDK, target, destination and standard library state.
+
+```sh
+python3 -B scripts/cross_build.py \
+  --target windows-x64 --output target/windows-x64/pe.exe --dry-run
+python3 -B scripts/cross_build.py \
+  --target windows-x64 --output target/windows-x64/pe.exe --bootstrap --prepare-only
+```
+
+`--dry-run` checks tool versions and reads the local rustup component manifest without creating files. It takes precedence over `--bootstrap`. `--prepare-only` stages tools and dependencies without compiling. Use `--bootstrap` to permit a missing Rust standard library download. For a first build you can also pass `--bootstrap` directly with the build command.
+
+The child prefers a matching installed target. Otherwise it reads the precise dated `rust-std` archive URL and SHA-256 from the compiler's own rustup manifest. Only `static.rust-lang.org` component URLs matching that release and target are eligible. The downloader verifies the archive before copying regular files out of its target library directory. It does not run an installer. The private sysroot is keyed by compiler commit. Once prepared, a build needs no network.
+
+All Cargo builds use `--locked --offline`. Populate the project registry for the current `Cargo.lock` before using the child. `scripts/with-env` can find a checked-out workspace cache. The child copies the sparse metadata and checksum-verified archives it needs into its own Cargo home. It excludes user configuration and credentials. A missing or modified dependency stops preparation. Changing the lockfile during a build stops delivery.
+
+## Build a target
+
+```sh
+python3 -B scripts/cross_build.py \
+  --target linux-x64 --output target/linux-x64/pe --jobs 1 --bootstrap
+```
+
+The existing workspace package and internal executable are named `engine`. The requested file is the distributable CLI. Use a fresh destination or explicitly pass `--replace` to replace an existing binary after a successful build and validation. The child stages a complete file next to its destination before the final operation. A failed compile leaves the previous destination intact.
+
+The default is one Cargo job. `--jobs 2` is available for a quiet machine. The child limits Rust code generation units and Rayon workers to the same count. Zig can launch its own workers on a cold cache while building target runtime libraries. A file lock rejects a second build using the same lab. Use one target at a time. Cached Rust libraries and tools, Cargo registry data, target object files and Zig caches live in `target/cross-lab`. Neither `target/release` nor `target/client` serves as a compilation directory.
+
+On success, stdout is a single JSON object. Compiler output goes to stderr. A nonzero exit means there is no accepted result. For portable receipts, retain `target`, `triple`, `format`, `bytes`, `sha256` and `lockSha256`. Keep the full plan local because the diagnostic fields include absolute tool and workspace paths.
+
+The Mac builds use Xcode's compiler and linker, with an 11.0 minimum target by default. Set `MACOSX_DEPLOYMENT_TARGET` to override it. The Zig wrappers select the target for C, C++, archives and the Rust linker. Zig supplies the target C startup objects and C++ runtime. The Windows wrapper also supplies `dlltool` and maps the MinGW runtime library names to their Zig equivalents. Release path remapping uses the workspace helper. The child checks each executable's architecture, checks the Linux image has no interpreter or `DT_NEEDED` dependencies, then scans for leaked build roots.
+
+## Tests
+
+```sh
+python3 -B tests/cross_build.py -v
+```
+
+These tests run offline without compiling. They cover plan isolation, toolchain provenance, archive paths and checksums, dependency cache integrity, compiler argument translation, architecture checks, cache locking and atomic publication. They also check that a failed compile cannot replace an existing binary.
+
+After preparing a target, use the optional link probe to compile a tiny Rust executable that calls C and C++ through the same wrappers. It runs the resulting program only if the target matches the host. The inspection command reads the full binary without running it.
+
+```sh
+python3 -B tests/cross_build.py --probe linux-x64
+python3 -B tests/cross_build.py --inspect linux-x64 target/linux-x64/pe
+```
+
+Inspection reports SHA-256, byte count and linkage. On the Mac it checks for system libraries using `otool`. On Linux it checks the ELF program headers and dynamic table. On Windows it reads the PE import table, rejects common external compiler runtime DLLs and checks for high-entropy ASLR, dynamic base and NX compatibility. The Windows linker may warn about an ignored auto-image-base option. Verify the actual flags with `--inspect`.
+
+Run the native binary with `ENGINE_HOME="$PWD" target/macos-arm64/pe --version` on an Apple Silicon development host. A standalone installation also needs the corresponding runtime bundle. Validate the application on its destination OS before claiming runtime compatibility.

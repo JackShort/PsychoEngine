@@ -1,0 +1,288 @@
+# Local multiplayer
+
+The Rust authority advances the same fixed-step world as local play. Every native client has a confirmed world and a separate speculative world. Browser players can join an exported local game with its sealed WebAssembly simulation, WebGPU renderer, compiled interface, audio and controls. The host supports replaceable transports. The built-in choices are loopback HTTP and message-only TCP. Only the server commits input.
+
+The host can step explicitly or grant a local listener a bounded interval of real-time play. This release targets local game development and deterministic tests. It has no hosted matchmaking, public relay or account service. Standalone single-player exports contain no listening endpoint.
+
+See [verification against P0-07 and chapter 18](#verification-against-p0-07-and-chapter-18) for measured results and open deployment requirements.
+
+## Export and play a local game
+
+Use [network-game.psy](../examples/programs/network-game.psy) with a sealed build. The same program works with different games and rosters. For example, save the following input for a Periastron build. Replace the build ID with the one returned by `job.wait`.
+
+```json
+{
+  "build": "<build ID>",
+  "path": "dist/local-flight",
+  "players": [{ "client": "pilot" }, { "client": "systems" }],
+  "seats": [
+    { "axes": ["moveX", "moveY", "lookX", "lookY", "boost", "lift"], "entities": ["flight"] },
+    { "axes": ["track", "fire"] }
+  ],
+  "effects": { "game.down": { "label": "Relay clear", "durationMs": 1700 } },
+  "ttlSeconds": 300
+}
+```
+
+Run the program with a private session for that project. The result contains per-player invitations. Keep it private.
+
+```sh
+target/release/engine --session "$SESSION" script.run examples/programs/network-game.psy \
+  --key flight/launch --input "$(cat local-flight.json)"
+```
+
+1. Open `result.host.url` in two local browser windows. Enter the corresponding value from `result.host.invitations` in each window. Give players only their own invitation. The loopback address works on the host machine.
+2. After each player sees the game, use the returned `result.network` and `result.host.listener` to start the clock. The following grant runs for 30 simulation seconds.
+3. The pilot can move with WASD. The systems operator can hold F and Space together. Press F2 or open **Session** to see your controls, change game audio or disconnect. The host clock continues while the panel is open.
+4. Select **Reconnect** in the same tab before the reservation expires. The client restores the same seat with a new generation. The previous invitation expires. If the tab was lost, the host can use `network.reconnect` for a disconnected seat and issue a fresh invitation with `network.listen`.
+5. Pause the host clock with `network.pause`, schedule another interval with a fresh request key or end the room with `network.close`. Session and listener expiry also stop local access.
+
+```sh
+target/release/engine --session "$SESSION" network.play --network "$NETWORK" \
+  --listener "$LISTENER" --ticks 1800 --key flight/play
+```
+
+For After Hours, choose a different build and path. Assign `["moveX", "moveY"]` to one seat and `["shoot"]` to another. Hold Space or the primary pointer button to charge, then release in the green zone. For an army game, omit `seats` and specify the zero-based army index in each player's `seat`. A player can also have `link` and `interest` settings. Use a build whose player supports the current portable interface and seat ownership.
+
+For games that initialize local controls through menus, pass `seatMenus` as a list of semantic node IDs per seat. For Four Banners use `[["choose-oak","begin"],["choose-sun","begin"],["choose-river","begin"],["choose-thorn","begin"]]`. The browser follows this authored path before play and accepts local camera and selection changes. The authority has already committed the seat. No menu command can restart it or load a save.
+
+### Game package and runtime
+
+`network.export` writes an opt-in local network package under a fresh `dist/` directory. It pins the source build and seat layout, adds the browser runtime and copies the cooked player, world, bytecode, renderer assets, portable interface, audio and credits. It excludes authoring credentials, invitations, project source and the host executable. `network.verify` checks the manifest against its local export receipt and checks the listed file digests. Reuse the package with another compatible room by passing its project-relative path to `network.listen` as `package`. A different build, seat layout or shell needs a separate directory. Serve this package through the local host. The ordinary static export remains independent.
+
+The packaged browser uses the game's compiled HUD, camera and checked action bindings. It accepts keyboard, pointer and mapped gamepad input. Authored touch controls use the same interface command path. Only a seat with `ui: true` can send interface events. The portable model exposes `seat`, `client`, `slot`, `generation`, `status`, `confirmed`, `serverTick`, `caption` and a small recent event list under `network`. The browser also announces committed captions in an accessible live region. Session actions affect the local view. The client cannot load an arbitrary save, restart the room or change the host clock.
+
+Committed events have stable IDs. Each newly verified event is delivered through the document's `network-event` custom event once, even if prediction is corrected. Its detail includes the game event, ID and recovery indicator. The ordinary mixer plays the game's audio cues. The optional `effects` map adds a caption or a game cue to a named event. Use the exact committed kind. For example, a game script that emits `release` produces `game.release` on the wire. Labels accept `durationMs` from 250 to 5,000. The audio mixer and captions skip transients more than 12 ticks old. A returning client still receives their committed event IDs. New players start at the current baseline without replaying historical sounds.
+
+Import `inspect` from `./network-session.mjs` for a read-only browser report. It includes controls, interface semantics, clock, acknowledgment, speculative and confirmed ticks, renderer metrics, event counts, recovery, audio scheduling and errors. It excludes invitations. When a client outpaces its prediction allowance the status bar displays **Catching up**. A failed exchange offers a retry. A disconnected player sees the reservation deadline in host ticks.
+
+## Optional host services
+
+[Local service contracts and measured results](network-services.md) cover identities, lobbies, release channels, leaderboards, save conflicts and the durable write queue. The game host opts in through `network.enqueue`, `network.flush`, `network.cancel` and `network.services`. Single-player and local multiplayer both work with these services disabled.
+
+## Reproduce the diagnostic check
+
+Build Periastron, then start a private session. The Psychoscript example takes the sealed build ID returned by `job.wait`.
+
+```sh
+target/release/engine session.open --project "$PWD/examples/periastron" --key demo/open
+target/release/engine --session "$SESSION" build.create --key demo/build
+target/release/engine --session "$SESSION" job.wait --job "$JOB"
+target/release/engine --session "$SESSION" script.run examples/programs/network-check.psy \
+  --key demo/network --input "{\"build\":\"$BUILD\"}"
+```
+
+The example assigns movement to a pilot and the other controls to a systems operator. Each client runs the entire game. The two players share the existing ship. It checks a delayed input, correction to the server history and convergence before any intervention. Next it offsets one replica's `flight` presentation pose by 0.125 m at tick 18. The engine compares committed state before repair, locates the differing field and rebuilds that replica. The example verifies replay and event digests after repair. The server and original project never receive the transform change.
+
+Run `node tests/network.mjs --browser --armies` for CLI, Psychoscript, MCP, two browser contexts and four independent army seats. Set `ENGINE_BIN`, `NETWORK_BUILD` and `NETWORK_BATTLE_BUILD` to reuse local binaries and builds. Otherwise the test uses the release CLI and creates builds from the example projects. `NETWORK_REPORT` selects an optional local result file. Use `--render` in place of `--browser` to also draw each peer through the game renderer, check that rendering leaves the world digest unchanged and save the predicted and corrected screenshots alongside `NETWORK_REPORT`. Add `--realtime` to run a local clock, submit browser inputs while it advances, pause in flight and resume. To test four independent browser armies, add `--battle-peers` and select a Four Banners build with multiplayer support. It checks ownership, simultaneous input, reconnection using a fresh baseline and identical replay integrity across all four peers. Browser tests use the same Playwright setup as the game harness.
+
+Add `--traffic` for a longer transport check. Two independent browser clients submit controls during 600 host ticks with seeded latency, jitter and 15% simulated loss in both directions. It checks per-peer event uniqueness, corrections from local checkpoints, acknowledged sequences, clock completion, identical recorded inputs and final convergence. Timings include the browser's sync, optional submission and prediction. They exclude the wait between polls. The actual wall clock determines which tick receives a live action. Repeatability is checked against the resulting recording.
+
+## Author through the registry
+
+Use the same names in the CLI, Psychoscript `call` and the MCP `call` tool. Load the `network` domain to expose the corresponding direct MCP tools such as `network_inspect`. The whole domain requires the session's `execute` grant. Every mutation needs a request key. Retry with the same key and arguments for the same intent. Use a new key for a new operation. A room belongs only to the creating session.
+
+```js
+const opened = await call("network.open", {
+  build: ctx.input.build,
+  seats: [
+    { axes: ["moveX", "moveY"], entities: ["pilot"] },
+    { axes: ["otherX", "otherY"], entities: ["copilot"] }
+  ],
+  snapshotTicks: 3, maxPrediction: 12, lagTicks: 24,
+  requestKey: ctx.task + "/new"
+})
+const network = opened.network
+for (const [seat, client] of ["one", "two"].entries()) {
+  await call("network.join", {
+    network, client, seat, handshake: opened.handshake,
+    link: { seed: 14 + seat, latency: 2, jitter: 1, retry: 5, loss: 0.08 },
+    requestKey: ctx.task + "/join-" + seat
+  })
+}
+await call("network.input", {
+  network, client: "one", sequence: 1, tick: 1, input: { moveX: 1 },
+  requestKey: ctx.task + "/move"
+})
+const result = await call("network.advance", {
+  network, ticks: 20, settle: true, requestKey: ctx.task + "/step"
+})
+return { network, result }
+```
+
+Use actor names and axis names from the project. The example above assumes two scripted characters. Projects can expose independent characters by reading different named axes, or assign subsets of a shared control surface. Each seat owns a disjoint list of axes, up to 48 fields in total. One seat may opt into interface events with `ui:true`. An input replaces only the sender's held axes. An empty object releases that seat's controls. The server merges the resulting controls once per tick and validates them with the same game logic as local input. A client cannot supply entity state, choose another seat's axes or generate seat-assignment commands.
+
+With no seat declaration a scripted game gets one seat using its declared controls. A journey has one walker. An army world uses each authored army's original ownership. A human seat suspends automatic orders for that army. A server-generated `take_seat` command records changes to the human seat set. The optional `controlledSeats` list is absent from single-player recordings. For a multi-army browser replay, build the player with current multiplayer support.
+
+## Clocks, correction and diagnostics
+
+| Operation | Contract |
+|---|---|
+| `network.open` | Pin simulation, build revision, manifest digest and seed. An omitted seed uses the game seed. Snapshot spacing defaults to 3 ticks, speculation to 12 ticks, reconnect grace to 180 ticks and historical queries to 24 ticks. |
+| `network.join` | Reserve one zero-based seat for a stable client ID. A repeated claim fails. Pass the handshake to reject a different build or protocol. Late joins reconstruct a checked baseline at the current tick. |
+| `network.input` | Pass `input` for a control map or `command` for an order. Sequence numbers start at 1 and increase by one. Send at most one request per future tick in increasing order. Optionally add `delayTicks` to this message only. Late input takes the next available tick. |
+| `network.advance` | Step up to 3,600 ticks per request at 60 Hz. `settle:true` also gives reliable channels up to 600 transport ticks to finish delivery while simulation time is held fixed. Inspect `pending`, `converged` and `confirmedTick`. Future commands stay pending. |
+| `network.play`, `network.pause` | Start a bounded interval on a live local listener, or stop the current interval at its next committed batch. See the clock section below. |
+| `network.link` | Replace a client's transport settings. `latency`, `jitter` and `retry` are integer transport ticks. `loss` is a probability between 0 and 1. A fixed seed reproduces the same per-direction attempts, delays and drops for the same request sequence. |
+| `network.inspect` | Inspect the server, or a client's `confirmed` or `predicted` world. Supply up to 64 JSON pointers in `fields`. Missing fields have explicit status. Larger values return a digest. |
+| `network.actors` | Read paginated transforms. Set a client, `view:"replicated"` and `alpha` in [0,1] to interpolate the previous and current visible actor sets. |
+| `network.history` | Select a client, a half-open tick range and a kind such as `traffic`, `replication`, `input`, `decision`, `prediction`, `rollback`, `divergence` or `repair`. Returns a cursor and a count of discarded rows. The latest 8,192 rows are kept. |
+| `network.compare` | Find the earliest differing committed field before repair. Predicted differences have their own history. A repaired mismatch remains inspectable even when the clients have converged. |
+| `network.inject` | Mark one future private replica tick as a diagnostic experiment. Add a finite offset to `translation.x`, `translation.y` or `translation.z` on a scripted actor, or X/Z of a formation. Up to 128 interventions. |
+| `network.query` | Resolve a scripted physics query against a past authoritative tick in the lag window. Return the sample tick, age and digest, leaving current state untouched. |
+| `network.disconnect`, `network.reconnect` | Release controls, reserve the seat through the grace interval, then restore a fresh confirmed baseline with a new invitation generation. In-flight proposals are discarded and acknowledged inputs never run twice. |
+| `network.recording` | Return the committed input record and event digest from an authority or confirmed client. Pass this recording and the same build to `sequence.validate` or `film.plan`. Request `lossless: true` for exact `recordingText` when crossing a JavaScript boundary. |
+| `network.export`, `network.verify` | Export or check a local game with `network` and `path`. Export accepts optional `effects` and `seatMenus`. Verification returns the manifest SHA-256 and file count. |
+| `network.listen`, `network.close` | Listen for selected `clients` with an optional `ttlSeconds`. Choose `transport` as `http` or `tcp-json`. HTTP accepts a verified `package` for a playable game, or `presentation:true` for an SDK renderer. Close ends the room and leaves its diagnostics in the session. |
+
+## What crosses the wire
+
+Each recorded proposal names a sequence number and intended simulation tick. Omit the tick on submission for the next available slot after both the current server tick and the seat’s last request. Server rules decide acceptance. Snapshots acknowledge the last processed proposal. The receiver advances an independent confirmed simulation through the contiguous commands in each delta and checks both the state digest and event IDs for each tick. On a prediction error it restores the confirmed state, discards the speculative suffix and reapplies unresolved inputs. Each client publishes a committed event ID once. Under high latency it retains the last confirmed state and stops predicting at the configured bound.
+
+A mismatch reports the first differing committed tick, system, entity and component. Use `first.path` in the `fields` array of `network.inspect`. It is a JSON pointer. The historical record preserves `expected` and `actual` from before correction. The flags `expectedPresent` and `actualPresent` distinguish a missing key from an explicit null. In a gameplay SDK world, a component change identifies its authored component name. A behavior change can also identify `generation`, `module`, `binding` and `timer`. For example, a timer for binding `echo` on actor `pilot` uses a pointer such as `/play/sdk/timers/pilot~1echo~1wait/due`.
+
+Reported traffic counts serialized application bytes in each direction, including retry attempts. They exclude TCP and browser overhead. The deterministic loopback transport forces reliable ordering even when jitter reorders packet arrivals. A 100% loss setting leaves the channel stalled until a link change or reconnect. Diagnostics compare actual replica states at the same committed tick. They distinguish a speculation error from an intervention or implementation divergence.
+
+At join time, `interest:{entity:"pilot",radius:20}` follows a moving anchor in world metres. A constant `center:[x,y,z]` works as well. Supply `ids` for an explicit filter. The server sends changed poses and removals and always includes a seat's own visible entities. Interest reduces presentation traffic. The deterministic clients still need the simulation and its command stream, so this design should not be used to hide secret game state.
+
+A proposal can include `condition:{tick:52,observer:"pilot",target:"beacon",meters:4}`. On arrival the server reconstructs that tick from its own confirmed history and checks the distance in metres from an entity owned by the seat. A missing subject, stale observation or failed check rejects the proposal. A passing check still goes through the usual game rules. This can compensate for latency in a range-gated interaction while preserving all previously committed ticks.
+
+### Replace the host transport
+
+The [public Rust host contract](../crates/engine/src/network/host.rs) exposes `engine::network::{HostTransport, HostRequest, HostReply, run_local_host}`. An adapter declares an opaque `Ticket`, `name()` and local `address()`. Its `receive(wait)` returns an optional ticket and request within the time budget. Its `respond(ticket,reply)` queues the reply without blocking the clock. Keep both queues bounded. The request variants represent an invited JSON message, a request for a cooked file, or invalid framing. A reply has status, media type and immutable bytes. The adapter receives no session object.
+
+A Rust host calls `run_local_host(db, session, args, adapter, ready)` with the same arguments as `network.listen`. The ready callback receives private listener information once. The runtime retains invitation checks, seat generations, the 32 KiB message bound, game logic, replay, pacing, package checks and expiry. The [HTTP adapter](../crates/engine/src/network/http.rs) and [TCP adapter](../crates/engine/src/network/tcp.rs) both use this contract.
+
+With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON, such as `{"invitation":"<private>","message":{"op":"sync","handshake":{...}}}`, followed by a newline. The response contains `status` and `body`, followed by a newline and connection close. TCP mode serves messages only. For a reconnect send `disconnect`, then `rejoin` with the handshake and a new random `attempt` string. If that reply is lost, repeat the exact request with the original attempt ID to recover the rotated invitation. All supplied listeners bind to loopback. Public hosting and wide-area latency remain unqualified.
+
+## Browser transport
+
+`network.listen` takes an existing room, a `clients` array and optional `ttlSeconds` from 5 to 900. Open its local URL separately for each browser peer. Give each page only that client's invitation and the returned handshake. The host retains control of `network.advance`. An invitation expires when the room closes, the session ends, the client reconnects with a new generation, or the listener reaches its deadline.
+
+```js
+const { NetworkPeer } = await import("./network.mjs")
+const peer = await NetworkPeer.connect(invitation, handshake)
+await peer.send({ moveX: 0.8 })
+peer.predict(peer.serverTick + 3)
+const ack = await peer.sync()
+const pose = peer.actor("copilot", 0.5)
+peer.close()
+```
+
+The browser SDK also accepts a transport object with an asynchronous `exchange(message)` method instead of an invitation. The provided adapter posts JSON to the same origin. The local HTTP service exposes the player simulation, its sealed world and bytecode, and the peer protocol. It accepts `input`, `sync`, `disconnect` and `rejoin`. Implement `media(name)` for a custom renderer source and `authorize(invitation)` for credential rotation. Call `await peer.disconnect()` to reserve a seat and `await peer.reconnect()` before expiry. It cannot modify source, deliver arbitrary files, set the server clock or run authoring commands. The SDK starts with rendering disabled. A verified package enables rendering automatically.
+
+Calls to `send` and `sync` on one peer execute in order, including concurrent submissions from different UI callbacks. A rejected submission leaves its sequence available to the next proposal. New input within an existing prediction recomputes that suffix. If a reply is lost, the browser repeats the identical message once, holding later inputs in order. The authority returns its original receipt even if the input already ran. `peer.retries` counts these attempts separately from the simulated packet losses. A replaceable transport can signal this condition by throwing an error with `retryable: true`. Input validation errors do not trigger a retry. After a prolonged connection drop, sync before making another proposal to pick up the server's sequence watermark. `peer.recording()` always returns the verified command history, even with speculative frames on screen. `peer.recordingText()` retains the exact serialized numbers for replay through another tool.
+
+`peer.reconciliation` counts received baselines and verified delta commits. When the server moves beyond an intact prediction, the peer applies the extra commands directly to its visible game. `forwardTicks` counts those steps. The renderer can retain GI history in this case. `restores` counts full rebuilds from a confirmed recording and `restoreTicks` sums the replayed lengths. For scripted games, an ordinary correction seeks the last confirmed checkpoint, discards speculative controls and replays just the verified suffix plus pending input. `branches` counts successful local corrections. `rewindTicks` measures the speculative interval removed and `correctionTicks` counts reapplied server ticks. A missing checkpoint, incompatible player or changed digest triggers a full recording restore and increments `branchFallbacks`. Army and walker corrections use the verified recording. Use these counters together with `peer.corrections` when measuring a long session.
+
+A gap longer than 180 confirmed ticks triggers a fresh baseline on sync. A returning peer receives up to 4,096 missed committed event IDs with `recovered: true` on each restored event. The cumulative `peer.eventGap` counts older IDs skipped by this limit. A late join begins at the current tick. `peer.eventOrigin` counts events that were already part of its initial baseline.
+
+### Host a real-time interval
+
+The host keeps the session and listener ID. Give the browser peers time to connect and load media, then issue the following through Psychoscript or the equivalent CLI or MCP calls.
+
+```js
+const started = await call("network.play", {
+  network, listener: opened.listener, ticks: 600, requestKey: ctx.task + "/play"
+})
+return started.clock
+```
+
+Here `opened` is the result of `network.listen`. The call queues ten seconds of 60 Hz simulation and returns immediately. Choose 1 to 3,600 ticks within the remaining game and listener lifetime. `network.inspect` and browser `peer.sync()` expose `clock` with its ID, start, target, last committed tick, state and maximum scheduling lag in ticks. On the local server a monotonic clock schedules batches of three fixed steps, or up to six to catch up. The last batch drains replication. A slow device can extend wall time. The server executes every step in order, and ordinary recordings require no clock when replayed.
+
+Stop early with `network.pause` and the room ID. Pass `clock: started.clock.id` to protect a newer interval from a stale stop. At most one clock can advance a room. Use `network.advance` while paused or after completion. `network.close` stops the room and listener. A crashed listener's lease can expire or the host can pause it. For reproducibility under simulated loss and jitter use explicit ticks. Wall-time arrivals can vary between live sessions.
+
+Each browser can independently call `peer.sync()` and `peer.predict(peer.serverTick + 2)`. Use `peer.send(action)` to assign the next free input tick on arrival. The host alone starts and stops the clock. Peer submissions cannot request more simulation time.
+
+### View a predicted game
+
+Set `presentation: true` when calling `network.listen`. The listener then permits invited peers to read the build's cooked sky, materials, actors and geometry. It checks each file against the pinned manifest. Present the predicted state on a fresh HTML canvas or OffscreenCanvas.
+
+```js
+const view = await peer.attach(canvas, { width: 960, height: 540, compact: true })
+peer.predict(peer.serverTick + 2)
+view.draw()
+const before = view.report()
+await peer.sync()
+view.draw({ alpha: 1 })
+const after = view.report()
+view.close()
+```
+
+Use `draw({camera,alpha,cut})` to override the game camera, set sub-tick interpolation from 0 to 1, or signal a discontinuity. Correction invalidates previous image history. The view never advances time or emits game commands. Read `displayed`, `confirmed`, `predicted`, `corrections` and the renderer statistics from `view.report()`. Use `view.resize(width,height,scale)` to set dimensions from 64 to 4096 and internal scale from 0.5 to 1. `compact` defaults to true and uses 256-pixel material tiles. Standard loads 512 first and can then stream [optional 1K or 2K material pairs](material-detail.md).
+
+The view loads the active level before its first draw. This traffic appears in `peer.traffic.mediaBytes`. On a level change, `view.ready()` returns false while the renderer prepares the destination using a private simulation copy. The last complete image stays visible. Read `view.level` for the resident scene. A packaged game requests `portable:true` and uses the compiled interface. The bare SDK leaves input, interface, audio and presentation pacing to its caller. Use a fresh canvas when reattaching after closing a view.
+
+For an army game, `peer.attach(canvas,{clearance:true})` enables the exported [CameraClearance helper](../web/network-render.mjs). It samples the near view ray against terrain and approximate upright actor bounds, lifts the eye by up to 5.5 metres and eases it down in simulation time. It leaves the target and world intact. It does not test arbitrary scenery triangles. The packaged browser enables this helper for formations.
+
+## Persistence and limits
+
+The room stores a versioned operation journal under the session's project database. Reopening the CLI reconstructs the worlds and verifies the authority digest. The server bounds the journal at 10,000 operations and 8 MiB. A room supports up to eight active clients and 32 historical client IDs. A new client receives a verified input baseline. Incremental packets carry a contiguous tick interval, state digests, pose deltas, event IDs and acknowledgments. Recovery does not accept saved world objects from the client.
+
+This approach favors repeatability for local tests. Long histories increase reconstruction time. Large-scale internet operation, real-time scheduling guarantees and secret-state replication have not been qualified. The `network.recording` result pins the simulation bytes of the sealed build. Recompiling a historical source revision with a changed Psychoscript compiler can produce a different fingerprint. Always use the original build to validate an archived take.
+
+## Verification against P0-07 and chapter 18
+
+**P0-07 is verified on the local Rust authority and independent local clients.** The [portable evidence](evidence/network.json) records the experiment, trigger, observed field values, server and client digests, correction counts, transport statistics and screenshot checksums. The broader chapter 18 deployment and service requirements remain partial. This assessment covers the December 16, 2026 run.
+
+### Diagnostic gate
+
+| Required check | Evidence |
+| --- | --- |
+| Independent worlds and ownership | The pilot and systems operator ran separate copies of Periastron build `2717501c74fa07d693db`. Both inspected the same seat assignments. The pilot's speculative tick 1 included `moveX = 900` in fixed-point controls. The field was absent on the authority. |
+| Prediction and reconciliation | The pilot's first input was delayed nine transport ticks. The native client recorded four corrections and a maximum position error of 0.538 m. Both clients matched the server at confirmed tick 16 before any injected fault. |
+| Earliest committed difference | [The Psychoscript check](../examples/programs/network-check.psy) shifted one private replica by 0.125 m at tick 18. The engine identified system `presentation`, entity `flight`, component `Transform`, field `translation.x` and pointer `/play/poses/flight/translation/0`. It retained the pre-repair evidence. All three worlds agreed again at tick 28, including the command and event ledgers. Repeating the same requests reproduced the result. |
+| Late arrival and interpolation | [The independent diagnostics check](../tests/network-diagnostics.mjs) used build `8073bb80a8873e974601`. One mismatch occurred at tick 5 and was observed first. Another occurred at tick 3 and arrived at tick 11. Comparison correctly chose tick 3. Both clients converged at tick 20. The measured midpoint of a remote pose was within 0.00000003 m of the arithmetic midpoint. |
+| Seeded impairment and traffic | [The 600-tick test](../tests/network-traffic.mjs) applied three ticks of latency, two of jitter and 15% loss in both directions. Browser clients submitted 34 and 25 actions. Their simulated links dropped 48 and 35 state packets. Clients recorded 54 and 47 corrections with zero full-recording fallbacks during ordinary checkpoint repairs. Both reached the same server digest and recording. |
+| Browser replicas | Two independent Chromium 147.0.7727.15 contexts lost and retried one reply, recovered after a 186-tick gap and matched at tick 346. Repeated sync delivered no duplicate events. Their verified recording drove a three-frame film preview. Inspect [prediction](evidence/network-pilot-predicted.png), [pilot after correction](evidence/network-pilot-confirmed.png) and [systems after correction](evidence/network-systems-confirmed.png). |
+| Army seats | Four independent browser clients controlled Four Banners build `e56d81e897269b7c99b7`. One reconnected with generation 2. Five orders were confirmed through tick 48 with matching recording integrity. The [read-only peer view](evidence/network-four-seats.png) retained the full scene. |
+
+The reported traffic separates simulated packet sizes from actual HTTP application bytes. Clock-driven tests measure a local run. The 95th-percentile client update took 15.1 ms on each peer in this sample, excluding the wait between polls. The deterministic check repeats an explicit input schedule. The timing of live browser submissions depends on the local machine.
+
+### Exported multiplayer games
+
+On December 16, 2026, the [public game test](../tests/network-games.mjs) ran the same [Psychoscript launch program](../examples/programs/network-game.psy) for five projects. It used the CLI and the direct MCP `network_verify` tool, loaded each resulting package in independent Chromium 147.0.7727.15 contexts and played through the shipped controls. The [portable report](evidence/network-games/network-games.json) records all five package, build and player hashes, event summaries, client digests, shell sources and 14 capture checksums. The host was release 148, SHA-256 `894ea5076e604f5ccaaa0540bd31fdceaac05f4281c1865c08faeae439273588`. Each sealed source included the Web146 player, SHA-256 `a9595d44de737245bb0c8541b20ead05e98e3d9e95b14a0e0ef665c500a798db`.
+
+| Game and build | Browser evidence |
+| --- | --- |
+| [Periastron](evidence/network-games/network-periastron.png) `9923e2bd4bf64b725a5b` | Keyboard pilot and systems operator shared one ship. Each predicted separately before confirmation. With complete simulated link loss, one client held tick 118 while the host reached 134 and the player saw **Catching up**. A separate HTTP outage displayed [Try again](evidence/network-games/network-retry.png). Both peers matched at 138. |
+| [After Hours](evidence/network-games/network-after-hours-charge.png) `d31ffaf2a1e5934297a7` | A keyboard guard moved while a pointer user charged and [released](evidence/network-games/network-caption.png) the shot. The guard disconnected for 188 ticks. [On rejoin](evidence/network-games/network-after-hours.png) the guard had recovered eight event IDs, including one basket. Earlier audio did not repeat. Both peers matched at 337. |
+| [Four Banners](evidence/network-games/network-four-banners.png) `3f3a5f00476e38e12712` | Four players selected formations 0, 6, 12 and 18 and issued independent orders. River used the [follow camera](evidence/network-games/network-four-banners-follow.png) and resumed the same army at generation 2. Four clients then advanced the [battle](evidence/network-games/network-four-banners-contest.png) to tick 980 on a live host clock. Each observed 135 committed events, including 74 morale events from tick 300 onward. |
+| [Witchlight](evidence/network-games/network-wood.png) `0b51737c94ea36e7d00f` | Three players split movement, casting and sprinting. The caster used a virtual gamepad. All three switched from the wood to the [summit](evidence/network-games/network-summit.png), received two kindling events and matched at 539. |
+| [Low Signal](evidence/network-games/network-low-signal.png) `eec1d845baaa23578c07` | A keyboard scout moved while an operator used emulated touch. They restored two breakers, repelled one encounter and triggered one escape. The pair matched at 472. |
+
+All 13 clients converged with zero committed mismatches and zero duplicate audio events. Audio checks cover the running audio contexts, event delivery, scheduling and suppression of stale transients. They do not measure physical speakers. Controller and touch checks used Chromium emulation. All five independent single-player manifests excluded the network shell. Each temporary multiplayer package rejected a changed file before the test restored it. The captures include the [join screen](evidence/network-games/network-join.png), [session controls](evidence/network-games/network-controls.png) and [seat reservation](evidence/network-games/network-reserved.png).
+
+A separate native transport trial confirmed two inputs through tick 25. Repeated input, disconnect and rejoin requests returned their original receipts. Reconnection invalidated the previous invitation. Across 24 local TCP exchanges the client sent 7,293 JSON bytes and received 30,521 bytes. Wall time from request setup to connection end measured 0.736 ms median and 2.945 ms at the 95th percentile. These local observations do not predict internet latency.
+
+The game tests also exposed a pre-existing single-player HUD defect. An absolutely positioned text sibling of a top-level screen occupied the viewport. The interface now measures that text at its intrinsic size. The [single-player regression](../tests/network-caption.mjs) loaded a fresh, separate After Hours build `5fa58aa9842fb082eabb` using Web150. It delivered the same synthetic audio event twice through the ordinary mixer. One caption appeared in a [136 × 33 box](evidence/network-games/network-single-caption.png) inside the game's 800 × 454 viewport. The [single-player record](evidence/network-games/network-single-caption.json) pins the compiled HUD and player. Earlier sealed games retain their earlier UI runtime until rebuilt. The opt-in network player renders its own accessible caption region.
+
+Run the following from the engine root. The first check needs Node only. Pass `--source` to additionally compare the network shell with the captured revision. The live test accepts `NETWORK_BUILD`, `NETWORK_SECOND_BUILD`, `NETWORK_BATTLE_BUILD`, `NETWORK_QUEST_BUILD` and `NETWORK_HORROR_BUILD` to pin the five builds in table order. With no overrides, it builds current projects. The test removes only its own temporary packages.
+
+```sh
+node tests/network-games-record.mjs
+NETWORK_GAMES_REPORT=target/network-games/report.json node tests/network-games.mjs --all --morale
+node tests/network-caption.mjs "$AFTER_HOURS_BUILD"
+```
+
+### Broader scope and remaining work
+
+| Requirement | Status | Implemented boundary and remaining work |
+| --- | --- | --- |
+| Rust authority, input ownership and tick ordering | Verified locally | The server assigns seats, checks the handshake, sequences commands and applies the same authored transition logic as single-player. Tests reject a duplicate seat, stale invitation, unowned control or formation, invalid axis value, repeated tick, wrong sequence, incompatible simulation and mismatched manifest. The browser has no authoring authority. |
+| Join, disconnect and reconnect | Verified locally | A late peer joined at tick 4. A disconnected seat stayed reserved during its grace interval. Reconnection replaced the invitation and transferred the sequence watermark. A stale invitation failed. A replacement could join after expiry. |
+| Replication, interest and interpolation | Verified locally | Baselines use verified recordings. Deltas carry committed commands, digests, acknowledgment, events and changed or removed poses. Explicit actor lists and a radius around an anchor filter presentation updates. Browser and native clients can interpolate remote poses. Each client still simulates the full game. Secret-state filtering and selective world streaming are unavailable. |
+| Prediction, reconciliation and rollback | Verified locally | Scripted browsers rewind to a local checkpoint and reapply confirmed commands and pending input. Army and walker recovery uses the verified recording. A stalled client retains its last acknowledgment, stops at the configured prediction bound and reports `degraded`. The packaged player displays **Catching up**. The server never rewrites committed history. |
+| Event delivery | Verified locally in five games | The client deduplicates by committed event ID. A resync can recover up to 4,096 missed IDs and reports a gap beyond that limit. The package tests checked Web Audio scheduling, basketball goals, army morale and the absence of repeat events after corrections. |
+| Lag compensation | Verified for historical queries and range checks | The authority reconstructs a tick in its configured window. It accepted a valid historical check and rejected a stale observation, an out-of-range target and an unowned observer. A caller can add a range condition. The game must define its own mandatory resource costs, distance limits and legal actions on the server. |
+| Replaceable transport | Verified locally | The host contract runs both bundled HTTP and TCP adapters. The simulated loopback, browser replacement exchange and reconnect retries are tested. Internet hosting remains outside this test. |
+| Diagnostic scope | Verified locally | `network.inspect`, `network.history`, `network.compare` and `network.recording` expose each world, errors, bytes, corrections and authority history. Fault injection runs in a private native replica. The browser independently checks each digest and stops on an unexpected committed mismatch. It does not upload field-level browser state. Historical comparison retains up to 512 divergences. The general history retains 8,192 rows. |
+| Independent single-player and network exports | Verified locally | Five standalone games omit the network runtime. The optional browser packages reuse their cooked assets, interface and audio. Local multiplayer requires a separate active host. No public service or host credential ships in a game. |
+| Optional services | Verified with [local adapters](network-services.md) | Identity labels, occupied lobby seats, scores, verified content delivery, a persistent queue and divergent saves from two local device IDs are covered. Public identity, cloud infrastructure, distributed trust and external recording delivery remain unavailable. |
+
+Use `node tests/network-record.mjs` to check the archived results and all four screenshot checksums using Node alone. The [public integration suite](../tests/network.mjs) covers the CLI, Psychoscript, MCP and browser peer protocol. Run the CPU subset with no flags. For the full local test, use a compatible game build and browser player.
+
+```sh
+NETWORK_REPORT=target/network-check.json \
+  node tests/network.mjs --render --realtime --battle-peers --traffic
+```

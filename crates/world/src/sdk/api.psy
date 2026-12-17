@@ -1,0 +1,288 @@
+// This library executes inside the deterministic VM. Rust validates the returned
+// intents against the manifest that scheduled this invocation.
+function runFrame(frame) {
+  const {actors,free,rows,mode}=frame
+  const batch=frame.module?loadBehavior(frame.module):loadGame()
+  const at=ref=>actors[typeof ref==="string"?ref:ref.id]
+  const same=(h,ref)=>!!h&&typeof h.id==="string"&&h.id===ref.id&&
+      h.world===ref.world&&h.generation===ref.generation
+  const valid=ref=>{
+    if(!ref)return false
+    const h=at(ref)?.handle
+    return typeof ref==="string"?h?.id===ref:same(h,ref)
+  }
+  function scene(input){
+    function live(ref){
+      if(!valid(ref))throw new Error("stale_reference "+ref.id)
+      return ref.id
+    }
+    function item(q){
+      const actor=q?.actor,ignore=q?.filter?.ignore
+      if(actor && typeof actor==="object")q={...q,actor:live(actor)}
+      if(ignore && typeof ignore==="object")q={...q,filter:{...q.filter,ignore:live(ignore)}}
+      return q
+    }
+    return __engineScene(Array.isArray(input)?input.map(item):item(input))
+  }
+  let visits=0,matched=0
+  function query(q={}){
+    const bad=why=>{throw new Error("invalid_query "+why)}
+    if(!q||typeof q!=="object"||Array.isArray(q))bad("expected a filter object")
+    const keys=["limit","tag","near","min","max","layer","has","columns","radius","aggregate"]
+    for(const key of Object.keys(q))if(!keys.includes(key))bad("unknown filter "+key)
+    const limit=q.limit??64, near=q.near
+    if(!Number.isInteger(limit)||limit<0||limit>256)bad("limit must be 0..256")
+    if(q.layer!==undefined&&(!Number.isInteger(q.layer)||q.layer<0||q.layer>4294967295))bad("layer mask")
+    if(q.tag!==undefined&&(typeof q.tag!=="string"||!q.tag.length))bad("tag")
+    const readable=k=>{if(!frame.readable.includes(k))bad("undeclared read "+k)}
+    for(const k of ["has","columns"]){
+      if(q[k]===undefined)continue
+      if(!Array.isArray(q[k])||q[k].length>32)bad(k+" expects up to 32 component IDs")
+      for(const field of q[k]){
+        readable(field)
+        if(k==="columns"&&["ref","id","distance"].includes(field))bad("reserved column "+field)
+      }
+    }
+    for(const v of [near,q.min,q.max])if(v!==undefined){
+      readable("Transform")
+      if(!Array.isArray(v)||v.length!==3||v.some(x=>!Number.isFinite(x)))bad("expected a finite three-vector")
+    }
+    if(q.min&&q.max&&q.min.some((v,i)=>v>q.max[i]))bad("empty bounds")
+    if(q.radius!==undefined&&(!near||!Number.isFinite(q.radius)||q.radius<0))bad("radius needs a center and nonnegative distance")
+    const fields=q.aggregate??{}
+    if(typeof fields!=="object"||Array.isArray(fields))bad("aggregate expects a map")
+    const names=Object.keys(fields)
+    if(names.length>8)bad("at most eight numeric aggregates")
+    const metrics={}
+    for(const name of names){
+      const path=fields[name]
+      if(!name.length||name.length>64||name[0]==="_")bad("aggregate name")
+      if(!Array.isArray(path)||!path.length||path.length>8)bad("aggregate needs a component path")
+      readable(path[0])
+      for(const k of path)if(!(typeof k==="string"&&k.length>0&&k.length<=96||Number.isInteger(k)&&k>=0))bad("aggregate path")
+      metrics[name]={samples:0,missing:0,sum:0,min:null,max:null,mean:null}
+    }
+    const found=[]
+    for(const key of Object.keys(actors)){
+      if(++visits>16384)throw new Error("query visit budget")
+      const actor=actors[key],p=actor.translation
+      if(q.tag&&!actor.tags.includes(q.tag))continue
+      if(q.layer!==undefined&&(q.layer&actor.layer)===0)continue
+      if(q.has&&!q.has.every(k=>actor.components[k]!==undefined))continue
+      if(q.min&&p.some((v,i)=>v<q.min[i]))continue
+      if(q.max&&p.some((v,i)=>v>q.max[i]))continue
+      let distance=0
+      if(near){
+        distance=Math.sqrt((p[0]-near[0])**2+(p[1]-near[1])**2+(p[2]-near[2])**2)
+        if(q.radius!==undefined&&distance>q.radius)continue
+      }
+      for(const name of names){
+        const m=metrics[name]
+        let x=actor.components
+        for(const k of fields[name]){
+          if(x==null||typeof x!=="object"||!Object.hasOwn(x,k)){x=null;break}
+          x=x[k]
+        }
+        if(x==null){m.missing++;continue}
+        if(!Number.isFinite(x)||!Number.isFinite(m.sum+x))bad(name+" requires finite numbers")
+        if(!m.samples||x<m.min)m.min=x
+        if(!m.samples||x>m.max)m.max=x
+        m.samples++;m.sum+=x
+      }
+      const entry={id:key,ref:actor.handle,distance}
+      if(q.columns)for(const field of q.columns)entry[field]=actor.components[field]??null
+      found.push(entry)
+    }
+    if(near)found.sort((a,b)=>a.distance-b.distance||(a.id<b.id?-1:a.id>b.id?1:0))
+    matched+=found.length
+    const result={count:found.length,truncated:found.length>limit,rows:structuredClone(found.slice(0,limit))}
+    if(names.length){
+      for(const name of names){
+        const m=metrics[name]
+        if(m.samples)m.mean=m.sum/m.samples
+        else m.sum=null
+      }
+      result.aggregate=metrics
+    }
+    return result
+  }
+  const cursors=frame.soundCursors||{}
+  delete frame.soundCursors
+  const soundParameters=frame.soundParameters||{}
+  delete frame.soundParameters
+  function instruments(owner){
+    return {
+      soundClock:()=>({tick:frame.tick,sample:frame.tick*800,samplesPerTick:800,rate:48000}),
+      soundValue:name=>typeof name==="string"&&typeof soundParameters[name]==="number"?soundParameters[name]:null,
+      soundCursor:id=>typeof id==="string"&&cursors[id]?.instance===id?structuredClone(cursors[id]):null,
+      span:(name,work)=>{
+        __engineTelemetry("begin",name,owner)
+        try{return work()}finally{__engineTelemetry("end",name,owner)}
+      },
+      counter:(name,delta=1,unit="count")=>__engineTelemetry("counter",name,owner,delta,unit),
+      gauge:(name,value,unit="")=>__engineTelemetry("gauge",name,owner,value,unit),
+      track:(name,value,unit="")=>__engineTelemetry("track",name,owner,value,unit)
+    }
+  }
+  function make(row){
+    // Provisional IDs are scoped to one owner inside a shared VM call.
+    // Keep original tuples private and detach every captured target.
+    let made
+    function handle(ref){
+      if(typeof ref==="string"){
+        if(!valid(ref))throw new Error("unknown_actor "+ref)
+        return {...actors[ref].handle}
+      }
+      if(!ref||(!valid(ref)&&!same(made?.[ref.id],ref)))throw new Error("stale_reference "+(ref&&ref.id))
+      return {world:ref.world,id:ref.id,generation:ref.generation}
+    }
+    const commands=[]
+    const streams=row.streams
+    const ref=row.me
+    function command(op,fields){
+      if(commands.length>=256)throw new Error("intent budget")
+      commands.push({op,...fields})
+    }
+    function draw(name="main"){
+      let v=streams[name]
+      if(v===undefined){
+        v=row.entropy
+        for(let i=0;i<name.length;i++)v=(v*257+name.charCodeAt(i))%2147483647
+      }
+      v=((v||1)*48271)%2147483647
+      streams[name]=v
+      return v/2147483647
+    }
+    function read(id,key){
+      const actor=at(handle(id))
+      if(!actor)return null
+      return structuredClone(key?actor.components[key]??null:actor)
+    }
+    const ctx={
+      ...row,...instruments(row.owner),tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,
+      input:{...frame.input},pressed:{...frame.pressed},released:{...frame.released},weather:structuredClone(frame.weather),
+      draw,valid,ref:handle,read,query,scene,readMany:(ids,key)=>ids.map(id=>read(id,key)),
+      write:(target,key,value)=>command("write",{target:handle(target),key,value}),
+      add:(target,key,value)=>command("add",{target:handle(target),key,value}),
+      remove:(target,key)=>command("remove",{target:handle(target),key}),
+      change:(target,value)=>command("change",{target:handle(target),value}),
+      spawn:(pool,value={},components={})=>{
+        const slot=free[pool]?.shift()
+        if(!slot)throw new Error("pool_exhausted "+pool)
+        if(!made)made={}
+        made[slot.id]=slot
+        command("spawn",{target:slot,pool,value,components})
+        return {...slot}
+      },
+      destroy:(target=ref)=>command("destroy",{target:handle(target)}),
+      enable:(target,key,value=true)=>command("enable",{target:handle(target),key,value}),
+      schedule:(key,delay,data=null,interval=0)=>command("schedule",{key,delay,interval,data}),
+      cancel:key=>command("cancel",{key}),
+      emit:(key,data=null)=>command("emit",{key,data}),
+      send:(target,key,data=null,binding="")=>command("send",{target:target==="world"?null:handle(target),binding,key,data}),
+      request:(key,value)=>command("request",{key,value}),
+      remember:(key,value,options={})=>command("npc",{field:"write",value:{...options,key,value}}),
+      forget:key=>command("npc",{field:"forget",value:{key}}),
+      shareFact:(key,to)=>command("npc",{field:"share",value:{key,to}}),
+      decide:(selected,options={})=>command("npc",{field:"decisions",value:{...options,selected}}),
+      emitSound:(category,intensity=1,options={})=>command("npc",{field:"sounds",value:{...options,category,intensity}}),
+      sound:(cue,options={})=>command("sound",{value:{cue,...options}}),
+      soundEvent:(event,options={})=>command("sound",{value:{...options,event}}),
+      soundParameter:(parameter,value,offsetSamples=0)=>command("sound",{value:{parameter,value,offsetSamples}}),
+      stopSound:(stop,offsetSamples=0)=>command("sound",{value:{stop,offsetSamples}}),
+      soundControl:(instance,action,options={})=>command("sound",{value:{...options,instance,action}}),
+      event:(kind,detail=null)=>command("event",{value:{kind,detail}}),
+      finish:(win,reason)=>command("finish",{value:{win,reason}})
+    }
+    return {ctx,report:()=>({owner:row.owner,state:ctx.state,commands,streams})}
+  }
+  const tasks=rows.map(make)
+  const list=tasks.map(t=>t.ctx)
+  let output={}
+  if(!frame.module){
+    const root=list[0]
+    if(mode==="reload"){
+      if(batch.migrate){frame.__handler="migrate";root.state=batch.migrate(root.state,root.fromVersion,root.version)}
+      if(batch.onReload){frame.__handler="onReload";batch.onReload(root)}
+    }else{
+      for(const timer of root.due)if(batch.onTimer){frame.__handler="onTimer";batch.onTimer(root,timer)}
+      for(const event of root.messages)if(batch.onMessage){frame.__handler="onMessage";batch.onMessage(root,event)}
+      const view={...frame,...root}
+      delete view.__handler
+      frame.__handler="step"
+      output=batch.step(view)||{}
+      root.state=output.state??view.state
+      delete output.state
+    }
+  }else{
+    const hooks=frame.hooks
+    const accepts=key=>!hooks.length||hooks.includes(key)
+    function invoke(key,c,arg){
+      if(accepts(key)&&typeof batch[key]==="function"){
+        frame.__handler=key
+        frame.__binding=c.owner
+        batch[key](c,arg)
+      }
+    }
+    if(mode==="reload"){
+      for(const c of list){
+        if(accepts("migrate")&&batch.migrate){
+          frame.__handler="migrate"
+          frame.__binding=c.owner
+          c.state=batch.migrate(c.state,c.fromVersion,c.version)
+        }
+        invoke("onReload",c)
+      }
+    }else if(mode==="destroy"){
+      // The regular dispatch has already applied the transition from the
+      // previous active bit to the enabled bit at this read barrier.
+      for(const c of list)if(c.enabled)invoke("onDisable",c)
+      for(const c of list)invoke("onDestroy",c)
+    }else{
+      function runGroup(group){
+        for(const c of group)if(!c.started)invoke("onSpawn",c)
+        for(const c of group)if(!c.started)invoke("onStart",c)
+        for(const c of group)if(c.enabled!==c.active)invoke(c.enabled?"onEnable":"onDisable",c)
+        for(const c of group)if(c.enabled){
+          for(const timer of c.due)invoke("onTimer",c,timer)
+          for(const e of c.messages)invoke("onMessage",c,e)
+          for(const e of c.contacts)invoke(e.sensor?"onTrigger":"onContact",c,e)
+          for(const e of c.markers)invoke("onMarker",c,e)
+        }
+        const thinking=group.filter(c=>c.enabled&&c.npc?.decide)
+        if(thinking.length&&frame.batch&&accepts("onDecideBatch")&&typeof batch.onDecideBatch==="function"){
+          invoke("onDecideBatch",{tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,input:{...frame.input},query,scene,...instruments("batch")},thinking)
+        }else for(const c of thinking)invoke("onDecide",c)
+        const due=group.filter(c=>c.enabled&&c.scheduled)
+        if(due.length&&frame.batch){
+          invoke("onBatch",{tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,input:{...frame.input},query,scene,...instruments("batch")},due)
+        }else for(const c of due)invoke("onTick",c)
+      }
+      if(!frame.batch||list.length<2||!Object.keys(free).length){
+        runGroup(list)
+      }else{
+        // A later owner's callback must never consume an earlier owner's
+        // provisional ID. End a contiguous run before any pre-update hook
+        // that can execute. Keep tick-only runs together in one VM call.
+        const has=k=>accepts(k)&&typeof batch[k]==="function"
+        const birth=has("onSpawn")||has("onStart")
+        const decision=has("onDecide")||has("onDecideBatch")
+        function precedesTick(c){
+          if(!c.started&&birth)return true
+          if(c.enabled!==c.active&&has(c.enabled?"onEnable":"onDisable"))return true
+          return c.enabled&&(c.due.length&&has("onTimer")||
+              c.messages.length&&has("onMessage")||
+              c.contacts.length&&(has("onTrigger")||has("onContact"))||
+              c.markers.length&&has("onMarker")||c.npc?.decide&&decision)
+        }
+        let start=0
+        for(let i=1;i<list.length;i++)if(precedesTick(list[i])){
+          runGroup(list.slice(start,i))
+          start=i
+        }
+        runGroup(start?list.slice(start):list)
+      }
+    }
+  }
+  return {output,results:tasks.map(t=>t.report()),visits,matched}
+}

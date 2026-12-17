@@ -1,0 +1,632 @@
+//! CSS authoring subset. Parsing and cascade run without any browser APIs.
+use super::{Color, Fields, Map, Result, Viewport};
+use serde::{Deserialize, Serialize};
+pub const PROPERTIES: &str = "display visibility position top right bottom left inset width min-width max-width height min-height max-height aspect-ratio padding margin padding-left padding-right padding-top padding-bottom margin-left margin-right margin-top margin-bottom gap row-gap column-gap flex-direction flex-wrap flex flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items justify-self grid-template-columns grid-template-rows grid-column grid-row overflow pointer-events z-index background background-color color border border-radius border-width border-color opacity font-size font-family font-weight line-height letter-spacing text-align white-space direction text-transform text-shadow transform transform-origin transition animation";
+pub fn property(name: &str) -> bool {
+    name.starts_with("--") || PROPERTIES.split_whitespace().any(|p| p == name)
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Sheet {
+    rules: Vec<Rule>,
+    frames: Map<String, Vec<(f32, Fields)>>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Rule {
+    selector: Vec<String>,
+    priority: usize,
+    min: f32,
+    max: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<[f32; 2]>,
+    props: Fields,
+    line: usize,
+}
+#[derive(Clone, Default, Debug)]
+pub struct Target {
+    pub tag: String,
+    pub id: String,
+    pub class: String,
+    pub active: bool,
+    pub focus: bool,
+    pub hover: bool,
+    pub disabled: bool,
+    pub selected: bool,
+}
+fn identifier(x: &str) -> bool {
+    !x.is_empty()
+        && x.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+fn simple(sel: &str, t: &Target, root: bool) -> bool {
+    let mut pos = 0;
+    while pos < sel.len() {
+        let seg = &sel[pos..];
+        let symbol = seg.as_bytes()[0];
+        let start = usize::from(matches!(symbol, b'.' | b'#' | b':'));
+        let n = seg[start..]
+            .find(['.', '#', ':'])
+            .map(|i| i + start)
+            .unwrap_or(seg.len());
+        if n == 0 {
+            return false;
+        }
+        let val = &seg[start..n];
+        let hit = match symbol {
+            b'.' => t.class.split_whitespace().any(|word| word == val),
+            b'#' => t.id == val,
+            b':' => match val {
+                "root" => root,
+                "hover" => t.hover,
+                "focus" => t.focus,
+                "disabled" => t.disabled,
+                "active" => t.active,
+                "selected" => t.selected,
+                _ => false,
+            },
+            _ => val == "*" || val == t.tag,
+        };
+        if !hit {
+            return false;
+        }
+        pos += n;
+    }
+    true
+}
+impl Rule {
+    fn matches(&self, t: &Target, ancestors: &[Target], [width, height]: [f32; 2]) -> bool {
+        if self
+            .height
+            .is_some_and(|[lo, hi]| height < lo || height > hi)
+            || width < self.min
+            || width > self.max
+            || !simple(self.selector.last().unwrap(), t, ancestors.is_empty())
+        {
+            return false;
+        }
+        let mut i = ancestors.len();
+        for part in self.selector.iter().rev().skip(1) {
+            loop {
+                if i == 0 {
+                    return false;
+                }
+                i -= 1;
+                if simple(part, &ancestors[i], i == 0) {
+                    break;
+                }
+            }
+        }
+        true
+    }
+}
+fn uncomment(s: &str) -> Result<String> {
+    let mut start = 0;
+    let mut out = String::new();
+    while let Some(i) = s[start..].find("/*") {
+        let i = start + i;
+        out.push_str(&s[start..i]);
+        let end = i + 2 + s[i + 2..].find("*/").ok_or("unterminated comment")? + 2;
+        for b in s[i..end].bytes() {
+            out.push(if b == b'\n' { '\n' } else { ' ' })
+        }
+        start = end;
+    }
+    out.push_str(&s[start..]);
+    Ok(out)
+}
+fn blocks(mut src: &str, base: usize) -> Result<Vec<(String, &str, usize, usize)>> {
+    let mut items = vec![];
+    let mut line = base;
+    while !src.trim().is_empty() {
+        let Some(i) = src.find('{') else {
+            return Err(format!("line {line} expected a block"));
+        };
+        let header = src[..i].trim().to_string();
+        let at = line
+            + src[..i]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .filter(|c| *c == '\n')
+                .count();
+        line += src[..i + 1].matches('\n').count();
+        src = &src[i + 1..];
+        let mut depth = 1i32;
+        let end = src
+            .bytes()
+            .position(|b| {
+                depth += i32::from(b == b'{') - i32::from(b == b'}');
+                depth == 0
+            })
+            .ok_or_else(|| format!("line {at} unclosed {header}"))?;
+        items.push((header, &src[..end], at, line));
+        line += src[..end].matches('\n').count();
+        src = &src[end + 1..];
+    }
+    Ok(items)
+}
+pub fn declarations(text: &str, mut line: usize) -> Result<Fields> {
+    let mut result = Fields::new();
+    for item in text.split(';') {
+        let at = line
+            + item
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .filter(|c| *c == '\n')
+                .count();
+        line += item.matches('\n').count();
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (key, val) = item
+            .split_once(':')
+            .ok_or_else(|| format!("line {at} expected a declaration"))?;
+        let (key, val) = (key.trim(), val.trim());
+        if !identifier(key)
+            || !property(key)
+            || val.is_empty()
+            || val.len() > 2048
+            || val.contains(['{', '}', '!'])
+            || val.contains("url(")
+        {
+            return Err(format!("line {at} unsupported or invalid {key}"));
+        }
+        if val.matches('(').count() != val.matches(')').count() {
+            return Err(format!("line {at} unmatched parentheses in {key}"));
+        }
+        result.insert(key.into(), val.into());
+    }
+    Ok(result)
+}
+impl Sheet {
+    pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > 64 * 1024 {
+            return Err("ui/game.css exceeds 64 KiB".into());
+        }
+        let mut sheet = Self::default();
+        let text = uncomment(text)?;
+        sheet
+            .parse_at(&text, 1, 0., 1e6, None, 0)
+            .map_err(|e| format!("ui/game.css {e}"))?;
+        if sheet.rules.len() > 512 || sheet.frames.len() > 64 {
+            return Err("excessive rules or animations".into());
+        }
+        sheet.rules.sort_by_key(|r| r.priority);
+        Ok(sheet)
+    }
+    fn parse_at(
+        &mut self,
+        text: &str,
+        base: usize,
+        min: f32,
+        max: f32,
+        height: Option<[f32; 2]>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 3 {
+            return Err("media nesting exceeds three levels".into());
+        }
+        for (header, src, line, first) in blocks(text, base)? {
+            if let Some(s) = header.strip_prefix("@media") {
+                let s = s
+                    .trim()
+                    .strip_prefix('(')
+                    .and_then(|v| v.strip_suffix(')'))
+                    .ok_or_else(|| format!("line {line} expected media query"))?;
+                let (mut lo, mut hi, mut range) = (min, max, height);
+                for clause in s.split(") and (") {
+                    let (k, v) = clause
+                        .split_once(':')
+                        .ok_or("expected viewport constraint")?;
+                    let n = number(v.trim().trim_end_matches("px"))?;
+                    let [low, high] = range.unwrap_or([0., 1e6]);
+                    match k.trim() {
+                        "max-width" => hi = hi.min(n),
+                        "min-width" => lo = lo.max(n),
+                        "max-height" => range = Some([low, high.min(n)]),
+                        "min-height" => range = Some([low.max(n), high]),
+                        _ => return Err(format!("line {line} expected min/max width or height")),
+                    }
+                }
+                self.parse_at(src, first, lo, hi, range, depth + 1)?;
+            } else if let Some(s) = header.strip_prefix("@keyframes ") {
+                let mut frames = vec![];
+                for (name, field, row, begin) in blocks(src, first)? {
+                    let part = match name.as_str() {
+                        "from" => 0.,
+                        "to" => 1.,
+                        s => {
+                            number(
+                                s.strip_suffix('%')
+                                    .ok_or_else(|| format!("line {row} keyframe needs %"))?,
+                            )? / 100.
+                        }
+                    };
+                    if !(0.0..=1.0).contains(&part) {
+                        return Err(format!("line {row} invalid frame time"));
+                    }
+                    frames.push((part, declarations(field, begin)?));
+                }
+                frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if frames.len() < 2 || frames.len() > 64 || !identifier(s.trim()) {
+                    return Err(format!("line {line} invalid animation"));
+                }
+                self.frames.insert(s.trim().into(), frames);
+            } else {
+                let props = declarations(src, first)?;
+                for raw in header.split(',') {
+                    let selector = raw.split_whitespace().map(String::from).collect::<Vec<_>>();
+                    if selector.is_empty()
+                        || selector.len() > 8
+                        || !raw.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || c.is_whitespace() || "#.-_:*".contains(c)
+                        })
+                    {
+                        return Err(format!("line {line} unsupported selector {raw}"));
+                    }
+                    for v in raw.split(':').skip(1) {
+                        if !matches!(
+                            v.split(['.', '#', ' ', ':', '\n', '\t']).next(),
+                            Some("hover" | "root" | "active" | "focus" | "selected" | "disabled")
+                        ) {
+                            return Err(format!("line {line} unknown state in selector {raw}"));
+                        }
+                    }
+                    let priority = raw.matches('#').count() * 10000
+                        + raw.matches(['.', ':']).count() * 100
+                        + selector
+                            .iter()
+                            .filter(|v| !v.starts_with(['.', ':', '#', '*']))
+                            .count();
+                    self.rules.push(Rule {
+                        selector,
+                        priority,
+                        min,
+                        max,
+                        height,
+                        props: props.clone(),
+                        line,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+    pub fn resolve(
+        &self,
+        t: &Target,
+        parents: &[Target],
+        parent: &Fields,
+        inline: &Fields,
+        view: &Viewport,
+    ) -> Result<Fields> {
+        let mut out = Fields::new();
+        for (k, v) in parent {
+            if k.starts_with("--")
+                || matches!(
+                    k.as_str(),
+                    "font-size"
+                        | "line-height"
+                        | "color"
+                        | "font-family"
+                        | "font-weight"
+                        | "letter-spacing"
+                        | "text-align"
+                        | "direction"
+                        | "white-space"
+                        | "text-transform"
+                        | "visibility"
+                )
+            {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        for rule in &self.rules {
+            if rule.matches(t, parents, view.logical()) {
+                out.extend(rule.props.clone());
+            }
+        }
+        out.extend(inline.clone());
+        out.extend(view.variables.clone());
+        if out.values().any(|v| v.contains("var(")) {
+            let original = out.clone();
+            for (k, v) in &mut out {
+                if k.starts_with("--") {
+                    continue;
+                }
+                for _ in 0..12 {
+                    let Some(i) = v.find("var(") else { break };
+                    let end = i + 4 + v[i + 4..].find(')').ok_or("unterminated var")?;
+                    let key = &v[i + 4..end];
+                    let (key, fallback) = key
+                        .split_once(',')
+                        .map_or((key, None), |(a, b)| (a, Some(b.trim())));
+                    let content = original
+                        .get(key.trim())
+                        .map(String::as_str)
+                        .or(fallback)
+                        .ok_or_else(|| format!("unbound CSS variable {key}"))?
+                        .to_string();
+                    v.replace_range(i..=end, &content);
+                    if v.len() > 4096 {
+                        return Err("CSS expansion limit".into());
+                    }
+                }
+                if v.contains("var(") {
+                    return Err("cyclic CSS variable".into());
+                }
+            }
+        }
+        Ok(out)
+    }
+    // Animations use the presentation clock. A deterministic capture supplies it explicitly.
+    pub fn animate(&self, props: &mut Fields, elapsed: f32, reduce: bool) -> Result<()> {
+        let Some(value) = props.get("animation").cloned() else {
+            return Ok(());
+        };
+        if value == "none" || reduce {
+            return Ok(());
+        }
+        let mut words = value.split_whitespace();
+        let name = words.next().ok_or("missing animation name")?;
+        let frames = self
+            .frames
+            .get(name)
+            .ok_or_else(|| format!("unknown animation {name}"))?;
+        let duration = time(words.next().ok_or("missing duration")?)?;
+        let mut infinite = false;
+        let mut delay = 0.;
+        let mut alternate = false;
+        let mut easing = "linear";
+        let mut hold = false;
+        for w in words {
+            match w {
+                "infinite" => infinite = true,
+                "alternate" => alternate = true,
+                "ease" | "ease-in" | "ease-out" | "ease-in-out" | "linear" => easing = w,
+                "forwards" | "both" => hold = true,
+                _ => delay = time(w)?,
+            }
+        }
+        let age = (elapsed - delay).max(0.) / duration.max(0.001);
+        if !infinite && age > 1. && !hold {
+            return Ok(());
+        }
+        let t = if infinite {
+            if alternate && age.floor() as i32 % 2 == 1 {
+                1. - age.fract()
+            } else {
+                age.fract()
+            }
+        } else {
+            age.min(1.)
+        };
+        let pair = frames
+            .partition_point(|(key, _)| *key < t)
+            .clamp(1, frames.len() - 1);
+        let ((a, from), (b, to)) = (&frames[pair - 1], &frames[pair]);
+        let t = ease(easing, ((t - a) / (b - a).max(0.00001)).clamp(0., 1.));
+        let base = props.clone();
+        for k in from.keys().chain(to.keys()) {
+            match (
+                from.get(k).or_else(|| base.get(k)),
+                to.get(k).or_else(|| base.get(k)),
+            ) {
+                (Some(x), Some(y)) => {
+                    props.insert(k.to_string(), mix(x, y, t));
+                }
+                _ => return Err(format!("keyframe requires a value for {k}")),
+            }
+        }
+        Ok(())
+    }
+}
+pub fn time(s: &str) -> Result<f32> {
+    if let Some(n) = s.strip_suffix("ms") {
+        return Ok(number(n)?.max(0.));
+    }
+    if let Some(n) = s.strip_suffix('s') {
+        return Ok(1000. * number(n)?.max(0.));
+    }
+    Err(format!("expected a CSS duration, got {s}"))
+}
+fn ease(name: &str, x: f32) -> f32 {
+    match name {
+        "linear" => x,
+        "ease-out" => 1. - (1. - x) * (1. - x),
+        "ease-in" => x * x,
+        _ => x * x * (3. - 2. * x),
+    }
+}
+pub fn number(n: &str) -> Result<f32> {
+    n.parse::<f32>()
+        .ok()
+        .filter(|v| v.abs() <= 100000.)
+        .ok_or_else(|| format!("expected a finite CSS number, got {n}"))
+}
+pub fn color(v: &str) -> Result<Color> {
+    let hex = match v.trim() {
+        "white" => "ffffff",
+        "black" => "000000",
+        "transparent" | "none" => "00000000",
+        h => h
+            .strip_prefix('#')
+            .ok_or_else(|| format!("expected a hex color, got {h}"))?,
+    };
+    if !matches!(hex.len(), 3 | 4 | 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid sRGB color {v}"));
+    }
+    let digits = if hex.len() <= 4 { 1 } else { 2 };
+    let mut rgba = [1.; 4];
+    for (i, c) in hex.as_bytes().chunks(digits).enumerate() {
+        rgba[i] = u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap() as f32
+            / if digits == 1 { 15. } else { 255. };
+    }
+    Ok(rgba)
+}
+fn parts(v: &str) -> Option<(Vec<&str>, Vec<f32>)> {
+    let mut nums = vec![];
+    let mut gaps = vec![];
+    let mut start = 0;
+    let mut i = 0;
+    let bytes = v.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || b"-.".contains(&bytes[i]) {
+            gaps.push(&v[start..i]);
+            start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1
+            }
+            nums.push(number(&v[start..i]).ok()?);
+            start = i;
+        } else {
+            i += 1
+        }
+    }
+    gaps.push(&v[start..]);
+    Some((gaps, nums))
+}
+fn mix(a: &str, b: &str, t: f32) -> String {
+    if a == b || t >= 1. {
+        return b.to_string();
+    }
+    if let (Ok(a), Ok(b)) = (color(a), color(b)) {
+        let mut result = "#".to_string();
+        for (x, y) in a.into_iter().zip(b) {
+            result += &format!("{:02x}", ((x + (y - x) * t) * 255.).round() as u8);
+        }
+        return result;
+    }
+    if let (Some((strs, x)), Some((keys, y))) = (parts(a), parts(b))
+        && strs == keys
+    {
+        let mut result = strs[0].to_owned();
+        for (i, (x, y)) in x.into_iter().zip(y).enumerate() {
+            result.push_str(&(x + (y - x) * t).to_string());
+            result += strs[i + 1];
+        }
+        return result;
+    }
+    if t < 0.5 { a } else { b }.into()
+}
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    born: f32,
+    from: Fields,
+    previous: Fields,
+    started: f32,
+    last: Fields,
+}
+impl Motion {
+    pub fn new(now: f32) -> Self {
+        Self {
+            born: now,
+            ..Self::default()
+        }
+    }
+    pub fn sample(
+        &mut self,
+        sheet: &Sheet,
+        values: Fields,
+        now: f32,
+        reduced: bool,
+    ) -> Result<Fields> {
+        if self.previous != values {
+            self.from = self.last.clone();
+            self.started = now;
+            self.previous = values.clone()
+        }
+        let mut paint = values.clone();
+        if let Some(val) = values.get("transition").filter(|v| *v != "none")
+            && !reduced
+            && !self.from.is_empty()
+        {
+            for item in val.split(',') {
+                let mut args = item.split_whitespace();
+                let k = args.next().ok_or("transition needs a property")?;
+                if k != "all" && !property(k) {
+                    return Err(format!("unknown transition property {k}"));
+                }
+                let duration = time(args.next().ok_or("transition needs a duration")?)?;
+                let ease_name = args.next().unwrap_or("ease");
+                let delay = args.next().map(time).transpose()?.unwrap_or(0.);
+                let t = ease(
+                    ease_name,
+                    ((now - self.started - delay) / duration.max(0.001)).clamp(0., 1.),
+                );
+                if t < 1. {
+                    for (prop, x) in &self.from {
+                        if (k == "all" || prop == k)
+                            && let Some(y) = values.get(prop)
+                        {
+                            paint.insert(prop.clone(), mix(x, y, t));
+                        }
+                    }
+                }
+            }
+        }
+        self.last = paint.clone();
+        sheet.animate(&mut paint, (now - self.born).max(0.), reduced)?;
+        Ok(paint)
+    }
+}
+#[test]
+fn cascade() {
+    let css=Sheet::parse(":root{--tone:#ff0;} button{color:var(--tone);opacity:1;transition:opacity 100ms linear} button:hover{opacity:0} @media(max-width:600px){button{display:none}} @keyframes intro {from{opacity:0}to{opacity:1}}").unwrap();
+    let t = Target {
+        tag: "button".into(),
+        ..Default::default()
+    };
+    let state = |target: &Target| {
+        css.resolve(
+            target,
+            &[],
+            &Fields::new(),
+            &Fields::new(),
+            &Viewport::default(),
+        )
+        .unwrap()
+    };
+    let mut m = Motion::new(0.);
+    let base = state(&t);
+    assert_eq!(base["color"], "#ff0");
+    assert!(!base.contains_key("display"));
+    m.sample(&css, base, 0., false).unwrap();
+    let over = state(&Target { hover: true, ..t });
+    m.sample(&css, over.clone(), 20., false).unwrap();
+    assert_eq!(m.sample(&css, over, 70., false).unwrap()["opacity"], "0.5");
+    assert!(
+        Sheet::parse("p {\n unknown: x;}")
+            .unwrap_err()
+            .contains("line 2")
+    );
+}
+#[test]
+fn viewport_height() {
+    let css = Sheet::parse("@media(max-height:650px) and (min-width:700px){@media(min-height:480px){button{display:none}}}").unwrap();
+    let t = Target {
+        tag: "button".into(),
+        ..Default::default()
+    };
+    for (size, active) in [
+        ([800., 640.], true),
+        ([700., 650.], true),
+        ([800., 710.], false),
+        ([637., 600.], false),
+        ([800., 479.], false),
+    ] {
+        let view = Viewport {
+            size,
+            ..Default::default()
+        };
+        assert_eq!(
+            css.resolve(&t, &[], &Fields::new(), &Fields::new(), &view)
+                .unwrap()
+                .contains_key("display"),
+            active
+        );
+    }
+}

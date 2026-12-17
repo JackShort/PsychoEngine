@@ -1,0 +1,83 @@
+//! Polyphase, windowed-sinc interpolation for fractional pitch. Use a
+//! narrower passband when advancing more than one source sample per frame.
+use super::*;
+use std::sync::OnceLock;
+
+const PHASES: usize = 128;
+const TAPS: usize = 12;
+const RATES: [f32; 8] = [1., 1.125, 1.25, 1.5, 1.75, 2., 3., 4.];
+type Weights = [f32; TAPS];
+static TABLES: [OnceLock<Vec<Weights>>; 8] = [const { OnceLock::new() }; 8];
+
+fn table(bucket: usize) -> &'static [Weights] {
+    TABLES[bucket].get_or_init(|| {
+        let cutoff = 0.98 / RATES[bucket];
+        (0..PHASES)
+            .map(|phase| {
+                let shift = phase as f32 / PHASES as f32;
+                let mut row = [0.; TAPS];
+                let mut sum = 0.;
+                for (i, c) in row.iter_mut().enumerate() {
+                    let x = (i as f32 - 5. - shift) * std::f32::consts::PI;
+                    let sinc = if x == 0. {
+                        cutoff
+                    } else {
+                        Vec2::from_angle(x * cutoff).y / x
+                    };
+                    let window = 0.5 + 0.5 * Vec2::from_angle(x / 6.).x;
+                    *c = sinc * window;
+                    sum += *c;
+                }
+                row.map(|w| w / sum)
+            })
+            .collect()
+    })
+}
+
+pub(super) struct Reader {
+    weights: Option<&'static [Weights]>,
+    speed: f64,
+    offset: f64,
+    looping: bool,
+}
+impl Reader {
+    pub fn interpolated(&self) -> bool {
+        self.weights.is_some()
+    }
+    pub fn new(speed: f64, looping: bool, offset: f64) -> Self {
+        let weights = (speed != 1. || offset.fract() != 0.).then(|| {
+            table(
+                RATES
+                    .iter()
+                    .position(|s| f64::from(*s) >= speed)
+                    .unwrap_or(7),
+            )
+        });
+        Self {
+            weights,
+            speed,
+            offset,
+            looping,
+        }
+    }
+    pub fn sample(&self, clip: &Clip, frame: u32) -> Vec2 {
+        let data = &clip.samples;
+        let Some(t) = self.weights else {
+            return data[(frame as usize + self.offset as usize) % data.len()];
+        };
+        let x = f64::from(frame) * self.speed + self.offset;
+        let ix = x as i32;
+        let phase = ((x - f64::from(ix)) * (PHASES as f64)) as usize;
+        let n = data.len() as i32;
+        let mut sum = Vec2::ZERO;
+        for (j, &w) in t[phase].iter().enumerate() {
+            let index = ix + j as i32 - 5;
+            if self.looping {
+                sum += data[index.rem_euclid(n) as usize] * w
+            } else if (0..n).contains(&index) {
+                sum += data[index as usize] * w
+            }
+        }
+        sum
+    }
+}

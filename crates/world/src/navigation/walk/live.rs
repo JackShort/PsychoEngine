@@ -1,0 +1,274 @@
+//! A query-local overlay never alters the immutable polygon bake. Rechecking
+//! a ticket tests only its remaining corridor, so an obstacle elsewhere can
+//! change the world revision without discarding a valid route.
+use super::*;
+use bake::Layer;
+use graph::Edge;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Block {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+impl Block {
+    pub fn new(reason: &str, body: Option<&str>, link: Option<&Link>) -> Self {
+        Self {
+            reason: reason.into(),
+            body: body.map(str::to_string),
+            link: link.map(|l| l.id.clone()),
+        }
+    }
+}
+
+pub(super) struct View<'a> {
+    pub mesh: &'a Mesh,
+    pub terrain: &'a Terrain,
+    pub physics: &'a Physics,
+    pub layer: &'a Layer,
+    pub actor: Option<String>,
+    pub revision: String,
+    pub moved: Vec<String>,
+    index: QueryIndex<'a>,
+    empty: bool,
+}
+impl<'a> View<'a> {
+    pub fn new(
+        mesh: &'a Mesh,
+        t: &'a Terrain,
+        physics: &'a Physics,
+        name: &str,
+        actor: Option<&str>,
+    ) -> Result<Self> {
+        let layer = mesh.layer(name)?;
+        let profile = &layer.profile;
+        if let Some(id) = actor {
+            profile.check_actor(physics, id)?;
+        }
+        Self::validate_static(mesh, physics)?;
+        let include = |id: &str, b: &crate::Body, _: &crate::physics::Pose| {
+            !mesh.fixed.contains_key(id)
+                && Some(id) != actor
+                && !b.sensor
+                && b.mask & profile.layer != 0
+                && b.layer & profile.mask != 0
+        };
+        let mut live = vec![];
+        for (id, p) in physics.poses() {
+            let body = physics.body(id).unwrap();
+            if include(id, body, p) && p.enabled {
+                live.push((id, p.translation, p.rotation))
+            }
+        }
+        let revision = crate::fingerprint(&(&mesh.revision, name, actor, &live));
+        let empty = live.is_empty();
+        let moved = live.into_iter().map(|(id, _, _)| id.to_string()).collect();
+        let index = physics.query_index_where(include);
+        Ok(Self {
+            mesh,
+            layer,
+            physics,
+            terrain: t,
+            index,
+            revision,
+            actor: actor.map(str::to_string),
+            empty,
+            moved,
+        })
+    }
+    pub(super) fn validate_static(mesh: &Mesh, physics: &Physics) -> Result<()> {
+        for (id, (p, q)) in &mesh.fixed {
+            if physics
+                .pose(id)
+                .is_none_or(|v| !v.enabled || v.translation != *p || v.rotation != *q)
+            {
+                return Err(format!(
+                    "static navigation input {id} changed. Declare it in navigation.blockers or use a kinematic body"
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn at(&self, n: Cell) -> Point {
+        self.layer.spans[n as usize].at
+    }
+    pub fn profile(&self) -> &Profile {
+        &self.layer.profile
+    }
+    pub fn blocked(&self, from: Point, to: Point, link: Option<&Link>) -> Result<Option<Block>> {
+        if self.empty {
+            return Ok(None);
+        }
+        let hit = bake::blocked(&self.index, self.terrain, self.profile(), from, to, None)?;
+        Ok(hit.map(|h| {
+            let door = link.is_some_and(|l| l.kind == Kind::Door && l.body.as_ref() == Some(&h.id));
+            Block::new(
+                if door { "doorClosed" } else { "obstacle" },
+                Some(&h.id),
+                link,
+            )
+        }))
+    }
+    pub fn dock(&self, link: &Link, at: Point, tolerance: f32) -> Result<bool> {
+        let hit = bake::support(
+            &self.index,
+            self.terrain,
+            self.profile(),
+            at,
+            tolerance,
+            None,
+        )?;
+        Ok(hit.is_some_and(|h| Some(h.id.as_str()) == link.body.as_deref()))
+    }
+    pub fn link(&self, id: u8) -> Result<Option<Block>> {
+        let l = &self.mesh.config.links[id as usize];
+        let [a, b] = match &self.layer.links[id as usize] {
+            Ok(v) => *v,
+            Err(e) => return Ok(Some(Block::new(e, None, Some(l)))),
+        };
+        let (a, b) = (self.at(a), self.at(b));
+        if l.kind == Kind::Platform {
+            let body = l.body.as_deref().unwrap();
+            if self.physics.pose(body).is_none_or(|p| !p.enabled)
+                || !self.moved.iter().any(|name| name == body)
+            {
+                return Ok(Some(Block::new("platformDisabled", Some(body), Some(l))));
+            }
+            if let Some(ride) = &l.ride {
+                if let Some(hit) = self.blocked(a, ride.board, Some(l))? {
+                    return Ok(Some(hit));
+                }
+                return self.blocked(ride.exit, b, Some(l));
+            }
+            let n = (dist(a, b) / 0.18).ceil().clamp(2., 192.) as usize;
+            // Check the span between the two approach cells. Moving bridges
+            // must still provide support halfway across their aperture.
+            let depth = self.profile().step_height.max(0.05) + 0.035;
+            let mid = Vec3::from(a).lerp(Vec3::from(b), 0.5).to_array();
+            if !self.dock(l, mid, depth)? {
+                return Ok(Some(Block::new("platformAway", Some(body), Some(l))));
+            }
+            for i in 1..n {
+                let q = Vec3::from(a)
+                    .lerp(Vec3::from(b), i as f32 / n as f32)
+                    .to_array();
+                if self.dock(l, q, depth)? {
+                    continue;
+                }
+                if self.layer.pick(q).is_none() {
+                    return Ok(Some(Block::new("platformGap", Some(body), Some(l))));
+                }
+            }
+        }
+        self.blocked(a, b, Some(l))
+    }
+    pub fn edge(&self, n: Cell, e: &Edge) -> Result<Option<Block>> {
+        if let Some(l) = e.link {
+            return self.link(l);
+        }
+        if self.empty {
+            return Ok(None);
+        }
+        if let Some(sides) = e.sides {
+            for k in sides {
+                if let Some(hit) = self.blocked(self.at(k), self.at(k), None)? {
+                    return Ok(Some(hit));
+                }
+            }
+        }
+        self.blocked(self.at(n), self.at(e.to), None)
+    }
+    pub fn links(&self) -> Result<Vec<Value>> {
+        self.mesh.config.links.iter().enumerate().map(|(i,l)|{
+            let hit=self.link(i as u8)?;
+            let mut row=json!({"id":l.id,"kind":l.kind,"body":l.body,"from":l.from,"to":l.to,
+                "bidirectional":l.bidirectional,"open":hit.is_none(),"blocked":hit,
+                "cells":self.layer.links[i].as_ref().ok(),"width":l.width,"extraCost":l.extra_cost});
+            if let Some(r)=&l.ride{
+                row["ride"]=json!(r);
+                row["dockedAtFrom"]=json!(self.dock(l,r.board,r.tolerance)?);
+                row["dockedAtTo"]=json!(self.dock(l,r.exit,r.tolerance)?)
+            }
+            Ok(row)
+        }).collect()
+    }
+}
+
+impl Mesh {
+    pub fn inspect(
+        &self,
+        t: &Terrain,
+        p: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        source: bool,
+    ) -> Result<Value> {
+        let v = View::new(self, t, p, profile, actor)?;
+        let l = v.layer;
+        let mut out = json!({"configured":true,"meshRevision":self.revision,"navigationRevision":v.revision,
+            "profile":profile,"agent":l.profile,"actor":actor,"grid":l.grid,
+            "profiles":self.config.profiles.keys().collect::<Vec<_>>(),
+            "stats":l.stats,"polygons":l.polygons.len(),"staticBodies":self.fixed.len(),
+            "blockerCount":v.moved.len(),"links":v.links()?,
+            "limits":{"expansionsPerTick":self.config.expansions_per_tick,"maxExpansions":MAX_EXPANSIONS,
+            "followers":MAX_FOLLOWERS,"followerSearch":MAX_SEARCH,"routeCells":MAX_ROUTE}});
+        if source {
+            out["source"] = json!(self.config)
+        }
+        Ok(out)
+    }
+    pub fn page(
+        &self,
+        t: &Terrain,
+        p: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        table: &str,
+        (offset, limit): (usize, usize),
+    ) -> Result<Value> {
+        if !(1..=256).contains(&limit) {
+            return Err("navigation page limit 1–256".into());
+        }
+        let v = View::new(self, t, p, profile, actor)?;
+        let l = v.layer;
+        let total = match table {
+            "polygons" => l.polygons.len(),
+            "cells" => l.spans.len(),
+            "portals" => l.portals.len(),
+            "blockers" => v.moved.len(),
+            _ => {
+                return Err("navigation table must be polygons, cells, portals or blockers".into());
+            }
+        };
+        if offset > total {
+            return Err("navigation offset beyond end".into());
+        }
+        let end = (offset + limit).min(total);
+        let mut rows = vec![];
+        for k in offset..end {
+            rows.push(match table {
+                "polygons" => json!(l.polygons[k]),
+                "portals" => json!(l.portals[k]),
+                "blockers" => {
+                    let id = &v.moved[k];
+                    let b = p.body(id).unwrap();
+                    let s = p.pose(id).unwrap();
+                    json!({"id":id,"kind":b.kind,"translation":s.translation,"rotation":s.rotation,
+                    "velocity":s.velocity,"layer":b.layer,"mask":b.mask})
+                }
+                _ => {
+                    let cell = &l.spans[k];
+                    json!({"id":k,"polygon":cell.poly,"foot":cell.at,"normal":cell.normal,
+                       "support":cell.support,"blocked":v.blocked(cell.at,cell.at,None)?,
+                       "edges":cell.edges})
+                }
+            })
+        }
+        Ok(json!({"table":table,"profile":profile,"actor":actor,
+         "meshRevision":self.revision,"navigationRevision":v.revision,
+         "total":total,"rows":rows,"offset":offset,"next":(end<total).then_some(end)}))
+    }
+}

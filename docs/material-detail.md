@@ -1,0 +1,93 @@
+# Optional 1K and 2K material streaming
+
+Use `settings.textureEdge` to keep the source detail of a hero model, one named material, or a terrain surface. This is a cooking option on the material source. Multiple scene instances share the result. Previously cooked assets continue loading as before. Reimport an existing authorized local source to add detail.
+
+## Authoring
+
+For a licensed model already present in the project's Fab cache, pass the original digest and preserve the import settings that establish its scale, pivot and animation. A minimal `fab.import` example follows. Supply a fresh request key and current revision.
+
+```json
+{
+  "kind": "model",
+  "id": "cliff",
+  "digest": "<existing local Fab source digest>",
+  "base": "<revision>",
+  "requestKey": "cliff-detail-v1",
+  "settings": {
+    "fitWidth": 24,
+    "pivot": "center",
+    "triangles": 9000,
+    "coarseTriangles": 1080,
+    "mergeStatic": true,
+    "textureEdge": 1024
+  }
+}
+```
+
+For a multi-material FBX, glTF or GLB, prefer individual overrides keyed by the exact imported material name from the import report. For example, to stream only the leaf map for close branch shots, include these settings in the model import.
+
+```json
+{
+  "textureEdge": 512,
+  "materials": {
+    "_Beech_Leaves_": {"textureEdge": 2048}
+  }
+}
+```
+
+Named overrides take precedence. Allowed edges are 512 (default), 1024 and 2048. A map pair takes the largest supported edge no greater than the requested size and the largest source image dimension in that pair. A 1K source therefore tops out at 1K. Smaller maps can still be resampled to match a paired map. Each separate emissive texture counts as another pair. Inspect `details.report.textureDetail.layers` to see the local layer index, selected edge, encoded bytes and GPU storage. The field is absent when a model has no optional layers.
+
+## Streaming and memory
+
+The startup map remains 64 pixels, or 256 for priority costume and vegetation maps. The conventional 256 and 512 packets remain in the build. An upgraded slot adds one independent `materials/<slot>-<edge>.mat` file sealed by the build manifest. The profile controls the request path.
+
+* Compact stays on the conventional path. The browser requests no high packets and allocates no high-resolution textures.
+* Standard starts with the normal arrays. The worker requests each optional map after its normal material queue, checks the manifest length and SHA-256, decodes a complete mip pyramid and uploads one large packet at a time. A failed transfer keeps the current maps. Current-level candidates are ordered by slot priority for normal detail, followed by the high packets in level order. This policy streams the level's declared materials independent of camera visibility.
+* Offline frames load the highest declared Standard packet before accumulation. The worker fingerprint is part of the plan. Repeat a film using its sealed build and matching worker files.
+
+Each edge has its own lazily allocated array. An array uses two RGBA8 slices per declared pair for color with opacity and tangent normals with roughness and metalness. Allocation occurs on the first valid upload at that edge. Small slots consume no space in these arrays. The existing base arrays remain resident. A level may add up to 64 MiB of texture storage.
+
+| Edge | One pair with all mips | Examples that fit in the detail budget |
+| --- | ---: | --- |
+| 1024 | 11,184,808 bytes | Six 1K pairs |
+| 2048 | 44,739,240 bytes | One 2K pair plus two 1K pairs |
+
+The limit applies to texture residency beyond the ordinary maps. It excludes compressed downloads, decoder memory, transient upload buffers and overlap between worlds during a transition. To avoid double counting use `Renderer.report().materialBytes` for the total. `materialDetail` breaks out planned and allocated bytes plus slots and resident count per edge. `materials[slot]` reports the currently sampled resolution.
+
+The ordinary forward shader uses eight sampled textures. The opt-in shader uses ten. The current shader test checks every material-reading entry point, including shadow and diagnostic variants, against the WebGPU baseline of sixteen sampled textures per stage. The additional arrays need no block compression, texture binding arrays, custom sampler or nonstandard limits. Compact uses the ordinary shader even with optional packets in the manifest. After a Standard scene activates the extra bindings, a subsequent scene can keep the compiled programs while releasing the large arrays.
+
+Levels can reuse a complete pyramid at another slot. The transfer requires matching cooked digest and flags, and a destination with the right profile and edge. This includes both physical slices and all lower mips. Layers without a digest stream normally. Changing a resolution, even while preserving low pixels, changes the stack digest. `inheritedMaterials` lists the source slot, new slot and retained edge.
+
+## Measured behavior
+
+The private December 16 glen test used existing licensed Fab originals in a scratch project. It rebuilt the cliff in two sealed exports with the same importer, mesh, camera, VFX package, lighting and player. The cliff is the tier 3 Quixel Massive Nordic Coastal Cliff with 3,100 input triangles. The image headers contain 1024-pixel source maps. The 24 m fitted model has roughly 730 m² of surface and summed UV triangle area 0.721. The area-based average is about 16 texels per meter at 512 and 32 at 1024, before instance scale. Local density varies with UV distortion and placement.
+
+* The cliff's extra packet was 1,541,150 bytes. Its startup and 256 and 512 packets were byte-identical. In the browser the Standard player reported 67,110,848 bytes of material residency for the whole scene at 512 and 78,295,656 after the upgrade. A held download left the scene drawable at 512. A second test supplied two truncated responses. The player reported the failed transfer and kept 512.
+* The four matched viewpoints used the same simulation digest at tick 183. The left cliff cracks and the close right bank resolved more grain. Mean luminance gradient magnitude in the 960×540 opening view's left bank rectangle (162,175) to (236,356) rose from 12.30 to 17.45 on the 8-bit image, measured using opposite neighbors. This describes local contrast. Resolution alone cannot correct stretched UVs, a faceted silhouette or missing source detail.
+* Compact used 16,779,200 material bytes in both builds, requested no optional packet and allocated no extra array. Four matched frames differed by at most one RGB unit. Tests ran in Chromium 147 with BrowserWebGpu on Apple Metal, including the Compact profile with a touch viewport. Performance on a physical phone remains unmeasured.
+* The offline comparison used the same 1280×720 lens, three temporal samples, two spatial samples and two warm-up frames. Both sealed recordings matched replay and frame schedules. The worker SHA-256 was `5bd1ce8bbd81dc6e9eb00341dda009df989e824be9314f47972611fa158bddf2`. The conventional plan was `film_9e618597cf24ef03126a82a1e6834119db3baf561be5bdaa38a6d1c29d3b6c1b`, and the upgraded plan was `film_b7577b6a9eac7f059a37d7f7db5e741cdce3e751ed41b4d1cb8ad000101ea1ff`.
+* Adding a separate 1K stone texture and the 2K masked beech leaves reached 67,108,856 optional bytes. The cliff and stone benefit was substantial in the opening shot. The leaves carried little extra detail at that distance. A three-scene test entered the fully populated scene on tick 6, copied all three pairs to shifted slots at tick 16 without another download, and returned to zero extra allocation on tick 27. Compact used 256 throughout.
+
+### GPU frame measurements
+
+The same view was rendered in the order conventional, upgraded, upgraded, conventional. Each session warmed for 32 frames, then collected 128 WebGPU timestamp rows. The Compact check also ran the reversed order. Results below pool all samples. A host compilation was running in parallel, so treat small differences as noise.
+
+| Profile and rendered size | Build | GPU samples | Median frame | P95 frame | Median sky and forward pass |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Standard 960×540 | Conventional | 256 | 8.65 ms | 12.22 ms | 2.73 ms |
+| Standard 960×540 | Upgraded | 256 | 8.57 ms | 11.84 ms | 2.78 ms |
+| Compact 640×360 | Conventional | 512 | 6.08 ms | 7.02 ms | 1.94 ms |
+| Compact 640×360 | Upgraded | 512 | 6.25 ms | 9.18 ms | 1.97 ms |
+
+Both Compact runs used the same shader, memory and texture resolutions. Compact's first pass was noisier than its reverse. These figures measure GPU work on resident assets, excluding app startup, transfer time, CPU simulation, decoder costs and first-use shader compilation.
+
+### Regression tests
+
+```sh
+cargo test -p art material::detail
+cargo test -p engine texture_detail
+cargo test -p player --lib materials::retain
+cargo test -p player --test material_detail
+```
+
+The tests check slot layouts and byte caps, source resolution overrides, unchanged fallback tiles, masked mip preparation, transfer compatibility and sampled texture counts. The authorized glen sources and rendered evidence stay outside the source tree.

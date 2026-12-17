@@ -1,0 +1,234 @@
+//! Import data-only sky, UI and sound sources with no network access at cook time.
+//! Archive members are selected explicitly, read into bounded buffers and never executed.
+use anyhow::{Context,Result,ensure};
+use crate::{error::{Args,id},surfaces};
+use serde_json::{json,Value};
+use std::{io::{Cursor,Read},path::Path};
+use world::Project;
+
+const SOUND:&[&str]=&["wav","flac","ogg","mp3"];
+const FONT:&[&str]=&["ttf","otf"];
+const UI_IMAGE:&[&str]=&["svg","png"];
+const SKY:&[&str]=&["exr","hdr","jpg","jpeg","png"];
+fn ext(s:&str)->String{s.rsplit('.').next().unwrap_or("").to_ascii_lowercase()}
+fn safe(name:&str)->bool{
+    name.len()<=512&&!name.starts_with('/')&&!name.contains('\\')&&!name.split('/').any(|c|c==".."||c.starts_with("__MACOSX")||c.starts_with("._"))
+}
+pub fn contents(raw:&[u8])->Result<Vec<Value>>{
+    let mut z=zip::ZipArchive::new(Cursor::new(raw))?;
+    ensure!(z.len()<=4096,"archive exceeds file count");
+    let mut info=vec![];
+    for i in 0..z.len(){
+        let f=z.by_index(i)?;
+        let name=f.name();let e=ext(name);
+        if !f.is_file()||f.is_symlink()||!safe(name)||f.enclosed_name().is_none(){continue}
+        let kind=if SOUND.contains(&e.as_str()){"audio"}else if SKY.contains(&e.as_str()){"sky"}else if FONT.contains(&e.as_str()){"font"}else if e=="svg"{"image"}else{continue};
+        let mut kinds=vec![kind];
+        if e=="png"{kinds.push("image")}
+        info.push(json!({"file":name,"bytes":f.size(),"kind":kind,"kinds":kinds}));
+    }
+    Ok(info)
+}
+fn extract(raw:Vec<u8>,source:&str,choice:Option<&str>,extensions:&[&str])->Result<(String,Vec<u8>)>{
+    if !raw.starts_with(b"PK"){
+        ensure!(extensions.contains(&ext(source).as_str())&&choice.is_none_or(|name|name==source),"unsupported media file");
+        return Ok((source.to_string(),raw))
+    }
+    let mut z=zip::ZipArchive::new(Cursor::new(raw))?;
+    ensure!(z.len()<=4096,"too many members");
+    let mut selected=None;
+    for i in 0..z.len(){
+        let f=z.by_index(i)?;
+        if !extensions.contains(&ext(f.name()).as_str())||f.is_dir()||!safe(f.name())||!choice.is_none_or(|name|name==f.name()){continue}
+        ensure!(selected.is_none(),"multiple compatible files, specify settings.file");
+        ensure!(f.enclosed_name().is_some()&&!f.is_symlink()&&f.size()<=512*1024*1024,"invalid or oversized media entry");
+        selected=Some(i);
+    }
+    let i=selected.context("no matching image or audio data in source")?;
+    let f=z.by_index(i)?;
+    let n=f.size();let name=f.name().to_string();
+    let mut bytes=Vec::with_capacity(n as usize);
+    f.take(n+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len()as u64==n,"media length mismatch");
+    Ok((name,bytes))
+}
+pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
+    let key=id(a.text("id")?)?;
+    let kind=a.text("kind")?;
+    let (meta,raw)=surfaces::local_source(root,a.text("digest")?)?;
+    let mut s=a.get("settings").cloned().unwrap_or_else(||json!({}));
+    ensure!(s.is_object(),"expected settings object");
+    let extensions=match kind{"sky"=>SKY,"font"=>FONT,"image"=>UI_IMAGE,"audio"=>SOUND,_=>anyhow::bail!("unsupported media kind")};
+    let (name,bytes)=extract(raw,meta.text("file")?,s.opt("file"),extensions)?;
+    s["file"]=json!(&name);
+    let (format,content)=if kind=="font"{
+        let em=s.int("pixelsPerEm",96)?;
+        ensure!((32..=192).contains(&em),"pixelsPerEm must be within 32..192");
+        let packed=interface::text::bake(&bytes,em as u16).map_err(anyhow::Error::msg)?;
+        s["report"]=crate::ui::describe_asset("glyphs",&packed)?;
+        s["report"]["pixelsPerEm"]=json!(em);
+        s["report"]["outlines"]=json!(false);
+        s["interface"]=json!(true);
+        ("glyphs",packed)
+    }else if kind=="image"{
+        let format=if ext(&name)=="png"{"png"}else{"svg"};
+        s["report"]=crate::ui::describe_asset(format,&bytes)?;
+        s["interface"]=json!(true);
+        (format,bytes)
+    }else if kind=="sky"{
+        let gain=s.get("exposure").and_then(Value::as_f64).unwrap_or(0.);
+        ensure!((-16.0..=16.).contains(&gain),"sky exposure in EV must lie in ±16");
+        let field=Dome::read(&bytes,&name)?;
+        s["sourceDimensions"]=json!([field.src_w,field.src_h]);
+        let data=field.encode(2f32.powf(gain as f32))?;
+        s["projection"]=json!("equirectangular");
+        ("sky",data)
+    }else{
+        let (wav,report)=audio(bytes,&name,&s)?;
+        if s.get("cue").is_none(){s["cue"]=json!(key)}
+        s["audio"]=report;
+        ("wav",wav)
+    };
+    surfaces::stage(root,p,key,&meta,format,&content,&s,a.flag("dryRun"))
+}
+
+const W:usize=2048;
+const H:usize=W/2;
+struct Dome{
+    src_w:usize,src_h:usize,
+    data:Vec<[f32;4]>
+}
+impl Dome{
+    fn new(w:usize,h:usize)->Self{
+        Self{src_w:w,src_h:h,data:vec![[0.;4];W*H]}
+    }
+    fn push(&mut self,x:usize,y:usize,r:f32,g:f32,b:f32){
+        let idx=(y*H/self.src_h)*W+x*W/self.src_w;
+        let dst=&mut self.data[idx];
+        for i in 0..3{
+            let v=[r,g,b][i];
+            if v.is_finite(){dst[i]+=v.clamp(0.,65504.)}
+        }
+        dst[3]+=1.;
+    }
+    fn read(b:&[u8],name:&str)->Result<Self>{
+        let (w,h)=image::ImageReader::new(Cursor::new(b)).with_guessed_format()?.into_dimensions()?;
+        ensure!((128..=16384).contains(&w)&&(64..=8192).contains(&h)&&w.abs_diff(h*2)<=(h/100).max(2),"expected a 2:1 lat-long sky, found {w}×{h}");
+        if ext(name)=="exr"{
+            use exr::prelude::*;
+            let img=read().no_deep_data().largest_resolution_level()
+                .rgba_channels(|size,_|Self::new(size.width(),size.height()),
+                    |dome,pos,(r,g,b,_):(f32,f32,f32,f32)|dome.push(pos.x(),pos.y(),r,g,b))
+                .first_valid_layer().all_attributes().from_buffered(Cursor::new(b))?;
+            let data=img.layer_data.channel_data.pixels;
+            ensure!(data.src_w==w as usize&&data.src_h==h as usize,"inconsistent EXR layer size");
+            Ok(data)
+        }else{
+            ensure!(w<=8192,"non-EXR maps must be at most 8192 pixels wide");
+            let pixels=image::load_from_memory(b)?.into_rgb32f();
+            let mut dome=Dome::new(w as usize,h as usize);
+            let hdr=ext(name)=="hdr";
+            let channel=|v:f32|if hdr{v}else{v.powf(2.2)};
+            for (x,y,p) in pixels.enumerate_pixels(){dome.push(x as usize,y as usize,channel(p[0]),channel(p[1]),channel(p[2]))}
+            Ok(dome)
+        }
+    }
+/// Store a mip pyramid in a perceptual log encoding. Filter irradiance in
+    /// linear light before quantizing, including the narrow highlights.
+    fn encode(mut self,gain:f32)->Result<Vec<u8>>{
+        use image::{ExtendedColorType,codecs::jpeg::JpegEncoder};
+        let mut file=Vec::from(&b"DME1"[..]);
+        let power=|v:f32|(((1.+v.max(0.)*512.).log2()/15.).clamp(0.,1.)*255.).round()as u8;
+        let (w,h)=(self.src_w,self.src_h);
+        if w<W||h<H{
+            for y in 0..H{
+                for x in 0..W{
+                    if self.data[y*W+x][3]==0.{
+                        let i=(y*h/H)*H/h;let j=(x*w/W)*W/w;
+                        self.data[y*W+x]=self.data[i*W+j]
+                    }
+                }
+            }
+        }
+        for p in &mut self.data{
+            let n=p[3].max(1.);
+            for v in &mut p[..3]{*v=(*v*gain/n).min(63.)}
+        }
+        let mut n=W;
+        while n>=32{
+            let mut rgb=Vec::with_capacity(n*n*3/2);
+            for p in &self.data[..n*n/2]{rgb.extend(p[..3].iter().copied().map(power))}
+            let mut part=Vec::new();
+            JpegEncoder::new_with_quality(&mut part,96).encode(&rgb,n as u32,n as u32/2,ExtendedColorType::Rgb8)?;
+            file.extend((part.len()as u32).to_le_bytes());
+            file.extend(part);
+            for y in 0..n/4{
+                for x in 0..n/2{
+                    let i=y*2*n+x*2;
+                    for k in 0..3{
+                        self.data[y*n/2+x][k]=(self.data[i][k]+self.data[i+1][k]+self.data[i+n][k]+self.data[i+n+1][k])*0.25;
+                    }
+                }
+            }
+            n/=2;
+        }
+        Ok(file)
+    }
+}
+
+fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
+    use symphonia::core::{io::MediaSourceStream,probe::Hint,audio::SampleBuffer,errors::Error};
+    let start=s.get("start").and_then(Value::as_f64).unwrap_or(0.);
+    let seconds=s.get("seconds").and_then(Value::as_f64).unwrap_or(10.);
+    let gain=s.get("gain").and_then(Value::as_f64).unwrap_or(1.)as f32;
+    let fade=s.get("fade").and_then(Value::as_f64).unwrap_or(0.006);
+    ensure!((0.0..=300.).contains(&start)&&(0.01..=90.).contains(&seconds)&&(0.0..=8.).contains(&gain)&&(0.0..=3.).contains(&fade),"invalid audio edit");
+    let mut hint=Hint::new();hint.with_extension(&ext(name));
+    let stream=MediaSourceStream::new(Box::new(Cursor::new(raw)),Default::default());
+    let mut format=symphonia::default::get_probe().format(&hint,stream,&Default::default(),&Default::default())?.format;
+    let track=format.default_track().context("no audio track")?;
+    let id=track.id;
+    let mut decoder=symphonia::default::get_codecs().make(&track.codec_params,&Default::default())?;
+    let mut spec=None;
+    let mut offset=0usize;
+    let mut pcm=Vec::new();
+    for _ in 0..100_000{
+        let packet=match format.next_packet(){
+            Ok(packet)=>packet,Err(Error::IoError(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof=>break,Err(e)=>return Err(e.into())
+        };
+        if packet.track_id()!=id{continue}
+        let data=decoder.decode(&packet)?;
+        let cfg=*data.spec();
+        ensure!(spec.is_none_or(|old|old==cfg),"sample rate changed within track");
+        let ch=cfg.channels.count();let rate=cfg.rate as f64;
+        ensure!((1..=2).contains(&ch)&&(8000.0..=96000.).contains(&rate)&&data.capacity()<=1_048_576,"unsupported recording format");
+        spec=Some(cfg);
+        let mut buf=SampleBuffer::<f32>::new(data.capacity()as u64,cfg);
+        buf.copy_interleaved_ref(data);
+        let a=((start*rate).round()as usize*ch).saturating_sub(offset);
+        let b=(((start+seconds)*rate).round()as usize*ch).saturating_sub(offset);
+        let len=buf.samples().len();
+        if a<len{pcm.extend_from_slice(&buf.samples()[a..b.min(len)])}
+        offset+=len;
+        if b<=len{break}
+    }
+    let cfg=spec.context("empty recording")?;
+    let ch=cfg.channels.count()as u16;
+    let size=pcm.len()*2;
+    ensure!(size>0&&size<=23*1024*1024,"audio selection empty or larger than 23 MiB");
+    let mut bytes=vec![];
+    bytes.extend(b"RIFF");bytes.extend((36+size as u32).to_le_bytes());bytes.extend(b"WAVEfmt ");bytes.extend(16u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());bytes.extend(ch.to_le_bytes());bytes.extend(cfg.rate.to_le_bytes());bytes.extend((cfg.rate*ch as u32*2).to_le_bytes());
+    bytes.extend((ch*2).to_le_bytes());bytes.extend(16u16.to_le_bytes());bytes.extend(b"data");bytes.extend((size as u32).to_le_bytes());
+    let frames=pcm.len()/ch as usize;
+    let ramp=(fade*cfg.rate as f64)as usize;
+    let mut peak=0f32;
+    for (i,sample) in pcm.into_iter().enumerate(){
+        let at=i/ch as usize;
+        let fade=if ramp==0{1.}else{at.min(frames-1-at).min(ramp) as f32/ramp as f32};
+        let v=sample*gain*fade;
+        ensure!(v.is_finite(),"non-finite audio sample");peak=peak.max(v.abs());
+        bytes.extend(((v.clamp(-1.,1.)*32767.).round()as i16).to_le_bytes())
+    }
+    Ok((bytes,json!({"channels":ch,"rate":cfg.rate,"frames":frames,"peakBeforeClipping":peak})))
+}

@@ -1,0 +1,63 @@
+# Deliver a web player
+
+A static export is a self-contained game directory. The entry point is `index.html`. `manifest.json` identifies a versioned `app-BUILD/` directory with the Wasm player, scripts, interface, world, compiled Psychoscript, scene pages and prepared assets. Standalone games have no path to the authoring service. Networked players are an explicit separate [export](network.md).
+
+Choose an unused location beneath the project's `dist/`. In an agent session call `build.create`, wait for a successful `job.wait`, check `build.verify` and call `export.web` with that build ID. The [example authoring client](../scripts/author.py) does this with `--browser` and retains an `author.json` receipt after each stage. A preview is deliberately distinguishable from an exported player.
+
+```sh
+./engine verify /absolute/path/to/game/dist/web
+./engine serve /absolute/path/to/game/dist/web --port 4178
+```
+
+Use an HTTP server on loopback, or HTTPS when hosting elsewhere. Ordinary file URLs cannot supply the worker and module environment. Put the root at a URL ending in a slash. A plain static host can deliver the uncompressed paths. To use precompressed copies on a host with content negotiation, preserve the original content types, serve `.gz` with `Content-Encoding: gzip` and `.br` with `Content-Encoding: br`, and vary responses by `Accept-Encoding`. Use `application/wasm` for Wasm and `text/javascript` for modules. Allow caching for versioned application paths. Revalidate the top-level index and manifest.
+
+## Incremental packaging
+
+A queued `build.create` can reuse unchanged encoded payloads from the most recent sealed build of that project. The engine still checks asset permissions, cooks the current project, hashes its current data and verifies the final export. It checks the earlier manifest against its stored seal and requires the same wire format, logical path, source digest, size, media type and startup policy. It compares copied files to the sealed digests before installing them. Missing or corrupt copies fall back to normal encoding. Older exports remain readable and cannot supply unverified compressed content to this path.
+
+The optimization applies to files at least 32 KiB in size. The copy may use filesystem cloning when available. An exported game stays independent of the original directory. Replacing or editing one copy leaves the others intact. Disk savings depend on the filesystem.
+
+Inspect `job.wait` at `result.reuse`. The build ID under `source` names the prior manifest, `files` counts logical files, `inputBytes` counts matching uncompressed bytes and `outputBytes` includes the copies in each encoding. `failedCopies` counts fallback attempts after a match. The [rebuild check](../tests/build-reuse.py) compares two unchanged builds, a private scene change and a rebuild of the original revision. The [native test](../crates/engine/src/pack_reuse.rs) also changes individual raw, gzip and Brotli bytes and checks recovery.
+
+## Collect multiple independent exports
+
+Use the same player binary and scripts for a collection. The optional [collection specification](../examples/collection.json) supplies title, category, control text and the name of an in-play screenshot for each game. Provide one `author.json` folder per project and its matching `-device` folder. A [device test](../tests/device.mjs) logs actual player actions and captures. A screenshot may be taken between two worker results, so the test records the tick and frame numbers on both sides of the screenshot. Use [live capture](live.md) when you need the GPU frame paired with one exact simulation observation.
+
+```sh
+./scripts/with-env python3 scripts/author.py examples/programs/periastron.psy \
+  --session SESSION --out target/flight --browser
+REPORT=target/flight ./scripts/with-env node tests/periastron.mjs
+```
+
+That example assumes a session on the local project with its licensed assets available. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
+
+```sh
+set -- target/four-banners12 target/periastron16 target/after-hours10 target/witchlight08 target/low-signal06
+out="target/review-games"
+python3 scripts/collection.py --spec examples/collection.json --out "$out" "$@"
+./engine verify "$out"
+./scripts/with-env node tests/delivery.mjs "$out" target/review-launch
+python3 scripts/catalog.py --fab-only --out target/review-sources "$@"
+```
+
+For each player run `./scripts/with-env node tests/shipping.mjs "$out/games/ID" target/RECEIPT/shipping.json`. Then correlate all results.
+
+```sh
+python3 scripts/release.py --collection "$out" --browser target/review-launch/delivery.json \
+  --provenance target/review-sources.json --out target/review-tests.json "$@"
+```
+
+The collection builder checks source build IDs, native and browser route verdicts, capture digests, recorded actions, engine manifests and compressed files. It copies only the current game's versioned paths. The launcher is a static page of links. Each game opens independently and uses its own portable interface. `engine verify` checks the collection index, covers, both manifests for each player, bytes, SHA-256 hashes and decompressed streams. Checksums detect mismatches. They do not establish the identity of a publisher.
+
+The delivery test launches the actual CLI server, measures overflow at three viewport sizes, checks keyboard navigation and credits and starts each player. It checks that simulation advances and standalone pages and workers have no development hooks. The shipping check exercises missing resources, unavailable WebGPU, WebGPU device replacement, interrupted persistence, file recovery and incompatible recordings. `scripts/release.py` also compares the original sealed native and browser recordings, receipts, assertions and end states. Keep these private test files outside the public web directory.
+
+## Test a change without editing the working checkout
+
+`tests/variant.py` creates a private project branch at the supplied receipt, applies a Psychoscript patch and exports a new build. It checks that the original revision remains current, tracks matching files and closes its own session. The following example makes a very short match where all four rosters are still equal when time expires. Its result is fixture evidence. It never changes the normal time limit.
+
+```sh
+python3 tests/variant.py target/four-banners12 target/early-draw \
+  '[{"op":"game.set","field":"tickLimit","value":90}]'
+DRAW=1 REPORT=target/early-draw ./scripts/with-env node tests/seats.mjs
+REPORT=target/four-banners12 FRAMES=target/ordinary-match ./scripts/with-env node tests/seats.mjs
+```

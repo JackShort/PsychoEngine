@@ -1,0 +1,138 @@
+# Visual and spatial diagnostics
+
+Use `view.diagnose` to inspect one committed tick of a sealed build in a private WebGPU player. Select an entity to see it alone and in its scene. The renderer holds one pose, camera, light field, shadow maps, material set and submitted geometry across both observations. The player leaves the authored camera, source run and project revision untouched.
+
+The CLI, Psychoscript and MCP use the same registry. Run `engine describe '{"name":"view.diagnose"}'` for current options, units and an example. Use `engine mcp --tools view` to expose names such as `view_diagnose` and `view_buffer`. The CLI and MCP take a session ID on project operations. Psychoscript binds the session. Captures and contact sheets require the execute grant and a stable `requestKey`. Buffer queries, report tables, image comparisons and artifact reads require read access.
+
+For an imported static scene, inspect [cluster selection and streaming](clustered-geometry.md). Set `delayPages` to simulate unloaded detail, then read `pages` and `clusters` in `view.records`. Use `geometry.residency` for the parent, partial and fully loaded comparisons.
+
+## Find an obstruction
+
+Supply a build, an ordinary recorded run and an entity ID in `ctx.input` to this `script.run` body. The optional camera is a temporary inspection position in world metres. Choose coordinates that frame the subject.
+
+```js
+const sample = await call("view.diagnose", {
+  build:ctx.input.build, run:ctx.input.run, entity:ctx.input.entity,
+  camera:{eye:[0.85,1.61,4.34],target:[0,1.078,0],fov:32},
+  passes:["color","ids","depth","normals","material","wireframe","cost"],
+  overlays:["bounds","colliders","skeleton","joints","navigation"],
+  navigation:{center:[0,0],size:[5,4],samples:[33,25],radius:0.22},
+  requestKey:ctx.task+"/paired"
+})
+if (sample.verdict !== "pass") return sample
+const joints = await call("view.records", {
+  evidence:sample.evidence, table:"joints", limit:16
+})
+const comparison = await call("view.compare", {
+  left:sample.captures["context-color"],
+  right:sample.captures["isolated-color"], threshold:0
+})
+const point = sample.visibility.firstHiddenPixel
+const blocker = point ? await call("view.buffer", {
+  artifact:sample.buffers.context.sight, points:[point]
+}) : null
+return {frame:sample.frameStamp, coverage:sample.visibility,
+  blockers:sample.occluders, blocker, joints,
+  gap:sample.groundGap, matched:comparison.conditionsMatch,
+  presentation:sample.captures.presented, evidence:sample.evidence}
+```
+
+`visibility.projected` counts pixels covered by the subject in isolation. `visible` counts those pixels where the same tag is frontmost in context. Both `visibleFraction` and each occluder's `coveredFraction` use the projected count as denominator. An entirely obscured subject with projected coverage has a measured fraction of zero. A subject without projected coverage returns a null fraction and an unavailable reason. A positive `minimum` optionally turns insufficient visibility into a failed check. The top 16 blockers appear in the summary. Page the full `occluders` table for all tags.
+
+The engine observes submitted geometry after normal visibility and LOD selection. Isolation filters the submitted fragments and preserves environmental shading. It cannot recover a hidden or unsubmitted mesh. Inspect `visuals`, `actors`, `coverage` and `conditions` to distinguish a missing submission from a behind-camera or offscreen subject.
+
+## Pin a frame
+
+| Input | Meaning |
+|---|---|
+| `build`, optional `revision` | Restore the verified web export and pin its project revision. Use a build compiled with `diagnosticFrame`. |
+| `run` or `recording` | Restore ordinary inputs up to the chosen tick. An existing run must match the build or its immutable revision. Experiments and recordings with module changes require separate inspection. Omit both for the build's initial simulation and default controls. |
+| `tick` | Committed tick at 60 Hz. Defaults to recording end, then a named shot's tick, then zero. Requests past the recording horizon are rejected. An early run end is reported. |
+| `shot` | Named scene camera, named harness shot or `$game`. By default use the game camera, first authored camera or fallback overview in that order. |
+| `camera` | Temporary `eye`, `target`, vertical `fov` in degrees, `roll` in radians, `focus`, interpolation `alpha` from 0 to 1, `seconds` for presentation. Y up. Supports `sun`, `strength`, `rain`, `wind`, `fog`, `exposure`, `effects`, `gi`, `rays` and up to 64 `lights` with `pos_radius:[x,y,z,radius]` and `color_watts:[r,g,b,power]`. |
+| `profile`, `width`, `height`, `warmup` | Standard by default, or compact. Defaults to 640×360, scale 1, zero jitter and eight warmup frames. Dimensions 64–2048. Warmup 1–120. The final step gives velocity a one-tick interval except at tick zero and level cuts. |
+| `entity`, `part` | Use the stable entity name or a decimal render tag. A compound Visual shares one pick ID. The cast adapter also accepts member, mount and formation IDs. Use `body` or `mount` on an actor. Use `banner`, `vehicle`, `members` or `mounts` on a formation. |
+| `isolate` | Enabled by default with a selected subject. Set false for context-only observations. Bounds, skeleton and ground gap can still be measured. |
+| `groundY` | Optional horizontal reference in metres. Otherwise sample terrain at each submitted vertex. Worlds without a terrain need a reference plane to measure this gap. |
+| `depthRange` | Shared near and far display distance, in axial metres. Defaults to the covered context interval padded by 2%. The raw buffer always retains the original depth. |
+
+The summary includes `frameStamp` with revision, build, source run if supplied, inspection replay ID, recording hash, state digest, committed tick, presented frame, active scene, interpolation, viewport and profile. `unchanged` checks tick, digest, recording, camera, authored camera components, level and renderer report before and after observation. The `conditions` table retains camera matrices, previous sample, adapter, browser, exposure, sun, shader module and stream residency. A warmed inspection replay can have a different temporal history from an interactive session. Use `runtime.capture` to observe the live player's current presentation.
+
+## Read images and numeric data
+
+`captures.presented` is the real WebGPU output captured by the browser without the UI. Names like `context-color` and `isolated-color` are matched nearest-surface PNGs. They use the player's shading and exposure curve with transparent uncovered pixels. Sky, particles, screen reflections, temporal accumulation and final display effects appear in the presented image. Nearest-surface passes use the same geometric coverage test for cutouts and transparent surfaces that survive the shader threshold. A translucent front surface therefore counts as one occluder, regardless of its optical opacity.
+
+`buffers.context` and `buffers.isolated` contain lossless artifacts. Request `passes` by name. The default list is `color`, `ids`, `depth`, `normals`, `albedo`, `material` and `cost`. An empty list still captures the shared numeric sight buffer and presentation.
+
+| Channel | Measurement |
+|---|---|
+| `sight`, `ids`, `materialIds`, `depth`, `deviceDepth` | Shared 16 bytes per pixel. Unsigned 32-bit object tag and surface kind plus one, then float32 axial distance in metres and WebGPU device depth. A zero kind-plus-one means no geometry. `view.buffer` supplies the decoded material and reconstructs world position from the inverse camera matrix. The two ID previews use stable palettes. Match exact IDs using the integer buffer. |
+| `color`, `albedo` | Scene-linear nearest shaded RGB and evaluated base color. Four half floats per pixel. The fourth channel marks coverage. |
+| `normals`, `material` | World XYZ after normal mapping, or roughness, metallic and ambient occlusion. Includes material and weather evaluation. |
+| `airVisibility` | Linear fractions on visible surfaces. Red carries the shadow atlas result, green the primary light's cloud transmission and blue the [clear-path transmission](atmosphere.md) from eye to surface. Finite volumes are composited later. |
+| `direct`, `indirect`, `specular`, [`localRadiance`](environment.md#box-projected-local-reflections), `bounce`, `emission`, `fog`, `shadow` | Individual surface shader terms. Shadow carries direct-light visibility. The bounce field precedes diffuse reflectance. The final image also uses other effects, so these previews need not sum to its display values. |
+| `velocity` | Current minus previous projected pixel location, positive X right and Y down. The preview is gray at rest. Red, green, cyan and violet indicate right, down, left and up. Preview intensity follows `log2(1 + 4 × pixel magnitude) / 5`, clamped to one. |
+| `cost` | Four uint32 atomics per pixel. `raster` before alpha rejection, `covered` after rejection, `front` within two depth ULPs of the independently observed front and `mapped` covered samples with a mapped surface kind. Counts measure diagnostic raster work with depth rejection disabled. The heatmap uses log2(1 + raster) / 5. Use performance traces for elapsed GPU time. |
+| `wireframe` | Actual triangle indices expanded on the GPU and drawn as hardware lines. The overlay allows a small hidden-line depth tolerance. Raw strokes are RGBA8. |
+
+The readback budget per request is 96 MiB across both scopes. Each scope needs 16 bytes per pixel for sight, plus 8 for each shading term, 16 for cost and 4 for wireframe. Each requested context overlay adds 4 bytes per pixel. Ask for fewer channels or reduce dimensions when needed.
+
+Use `view.buffer` with an `artifact`, optional `region:[x,y,width,height]` and `points:[[x,y],…]`. Coordinates are integer pixels with a top-left origin. `selection` accepts `covered`, `subject` or `all`. The default is covered pixels for surfaces, strokes for overlays and all pixels for cost. Optional `tag` limits statistics to a frontmost object. A subject filter on a cost buffer measures all fragments at that subject's visible pixels. Use the isolated cost buffer for work from that subject alone.
+
+Statistics report selected count, invalid count, min, max, sum, mean and population standard deviation. Empty sets have null aggregates. Explicit point queries keep their input order, duplicates and selection flags. Set `samples:true` to page matching pixels in row-major order. Use the returned `cursor` with identical filters. Request up to 96 pixel rows or 250 report rows per page.
+
+`artifact.read` reads private retained images and reports. For binary artifacts, start with `offset:0,bytes:262144`, decode each base64 page and continue at `next` until null. Numeric payloads use zlib with tightly packed little-endian rows. Metadata records the stride, layout, pixel format, channels and uncompressed size. A sight pixel can be decoded with Python's `struct.unpack_from("<IIff", raw, 16*(y*width+x))` after decompression. Reports over 512 KiB also use binary paging.
+
+## Overlay and table references
+
+For paired characters and streaming, read `rosterSummary` and use `view.records` with `roster`, `contacts`, `batches` or `regions`. These expose stable identities, submitted palettes, seat and stirrup error, grounded pivots, geometry counts and page ranges. The [geometry and motion sweep](motion-sweep.md) explains how to measure them. On a scripted imported character use `visuals` to inspect the [selected phase and solved feet](locomotion.md).
+
+Choose `overlays` from the table. A selected subject defaults to bounds, skeleton and joints. The context PNG composites strokes over a dimmed presentation. Hidden lines are faint and dashed. Set `xray:true` for full-strength strokes and hidden wireframe edges. Empty layers return an explicit availability reason. Each overlay has a 65,536-stroke limit and reports omissions.
+
+| Overlay | Data to inspect with `view.records` |
+|---|---|
+| `bounds` | World AABBs, submitted LOD, sampled vertex count and signed minimum gap for each selected tag. The gap uses submitted indexed vertices, current blend shape offsets, matrices and skin weights before shader wind and opacity. Negative means penetration. `rigidSupportRay` separately reports a single nearby rigid surface beneath the lowest vertex when available. |
+| `skeleton` and `joints` | `joints` lists named hierarchical pivots with world and projected coordinates, parent links and segment lengths. `front` samples the nearest surface at the projected joint. Internal pivots often sit behind the object's own skin. `constraints` lists physics anchors and separation. |
+| `colliders` | Current enabled and disabled rigid shapes, submission flags and navigation discs. Cyan marks fixed shapes, green moving shapes and orange sensors. Mesh outlines cap at 32,768 triangles. |
+| `navigation` | Samples the engine's terrain navigation grid and links. Use `navigation:{center:[x,z],size:[w,d],samples:[nx,nz],radius:r,path:[[x,z],[x,z]]}`. The default is 25×25 samples over 12×12 m with 0.35 m clearance. The `navigation` table uses 1 for walkable, 0 blocked and a dash outside. The `path` table lists lifted path points. A void terrain has no navigation surface. |
+
+Pose observations cap at 96 MiB of GPU geometry readback, 2.4 million posed vertex samples and 4,096 joint records. An exceeded geometry budget returns an unavailable reason instead of partial extents. Limits and omitted counts accompany the report. The committed physics state is sampled at the tick. A display `alpha` below one can interpolate the visual between ticks.
+
+Additional tables include `labels`, `coverage`, `materials`, `assets`, `actors`, `visuals`, `conditions`, `draws` and `submissions`. Draw groups count geometry calls, instances and indexed triangles including indirect terrain. The first 8,192 submission rows contain index and instance spans. Isolation changes fragment selection only, so draw calls are shared across scopes. Use the raw cost channels for spatial workloads. A `tag` filter selects rows with that integer object ID. `query` filters row content by substring.
+
+## Compare materials and lighting
+
+`material.measure` gives display RGB, luma, contrast and clipping for any retained PNG region. `measurements.context.tone` and `measurements.isolated.tone` use visible subject pixels in the color previews. For linear physical references, query `albedo` and `material` buffers.
+
+The reusable [diagnostics library](../examples/programs/lib/diagnostics.psy) supplies `checkMaterialReference` and `previewLights`. Prepend it to a `script.run` body, or start an authoring program with `// @use diagnostics` when using `scripts/author.py`. Supply your own reference values and tolerances.
+
+```js
+return await previewLights({
+  build:ctx.input.build, run:ctx.input.run, entity:ctx.input.entity,
+  camera:ctx.input.camera
+}, [
+  {label:"Morning",sun:[-0.7,1,0.9],strength:3.5},
+  {label:"Rim",sun:[0.8,0.4,-0.6],strength:5,
+    lights:[{pos_radius:[-1.5,1.7,1,5],color_watts:[1,0.21,0.06,30]}]}
+], {
+  columns:["color","direct","indirect","specular"],
+  reference:{tests:[
+    {buffer:"material",channel:"roughness",minimum:0.15,maximum:0.5},
+    {buffer:"material",channel:"metallic",target:0.2,tolerance:0.08}
+  ]}
+})
+```
+
+`view.sheet` accepts up to 36 `{artifact,label}` PNG tiles and preserves source handles, frame keys and rectangles. `view.compare` compares same-sized PNGs, optionally within a region. The default threshold is two display codes per channel. It reports mismatch fields for camera, replay, pose, input, hardware, build, profile and sample conditions. Isolation is an intentional paired scope difference. A paired result can have matched conditions and different pixels. Diagnostic comparisons include alpha in the changed count and report separate RGB and alpha means. Changing the light setup deliberately changes capture conditions.
+
+## Reproduce the check
+
+Use a matching browser player and CLI build. The browser harness needs Node, Playwright and WebGPU. Run from the engine workspace.
+
+```sh
+cargo test --locked -p engine diagnostics
+cargo test --locked -p player --test diagnostics
+python3 tests/visual_diagnostics.py --engine target/debug/engine --out target/inspection-check
+```
+
+The test authors and animates a skinned character behind a foreground screen in a new blank project. It verifies the occluder and projected denominator with raw depth and ID samples, audits joint positions and navigation, checks an authored ground gap, tests mismatched ticks, and compares the retained state and camera before and after capture. It exercises MCP pixel reads and a Psychoscript light study with passing and deliberately failing material references. Review `proof.json`, `sheet.png` and `lights.png` in the chosen output directory. These are private evidence and stay outside the exported game.

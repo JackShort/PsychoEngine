@@ -1,0 +1,279 @@
+//! Agent-visible authoring, deterministic input replay and live UI replacement.
+use crate::{
+    assets,
+    error::Args,
+    pack, project,
+    store::{Db, Session},
+};
+use anyhow::{Context, Result, bail, ensure};
+use interface::{
+    Surface, Viewport,
+    package::{Image, compiler},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+use world::Project;
+fn convert<T>(r: interface::Result<T>) -> Result<T> {
+    r.map_err(anyhow::Error::msg)
+}
+fn picture(format: &str, raw: &[u8]) -> Result<Image> {
+    match format {
+        "png" => {
+            let img = crate::image::Image::decode(raw)?;
+            ensure!(
+                img.w <= 2046 && img.h <= 2046,
+                "interface image cannot exceed 2046 pixels on an edge"
+            );
+            Ok(Image {
+                size: [img.w, img.h],
+                pixels: img.pixels.into_flattened(),
+            })
+        }
+        "svg" => convert(compiler::svg(raw)),
+        _ => bail!("UI images require an SVG or PNG"),
+    }
+}
+pub fn describe_asset(format: &str, raw: &[u8]) -> Result<Value> {
+    if matches!(format, "ttf" | "otf" | "glyphs") {
+        let mut fonts = interface::text::Fonts::default();
+        convert(fonts.add("face", raw.to_vec()))?;
+        Ok(json!({"kind":"font","glyphs":fonts.faces[0].raster.glyph_count(),"bytes":raw.len()}))
+    } else {
+        let img = picture(format, raw)?;
+        Ok(json!({"kind":"image","size":img.size,"bytes":raw.len()}))
+    }
+}
+pub fn validate(p: &Project) -> Result<Value> {
+    let (config, sheet, code) = convert(compiler::compile(&p.ui))?;
+    convert(interface::controls::resolve(interface::controls::source(p),&Value::Null))?;
+    if let Some(plane)=&config.plane{convert(plane.check_project(p))?;}
+    if !config.presentation.is_null(){
+        let settings=config.presentation.as_object().context("presentation must be an object")?;
+        ensure!(settings.keys().all(|k|matches!(k.as_str(),"openingCamera"|"camera"|"audio"|"controls"|"workload"))&&config.presentation.to_string().len()<32768,
+            "presentation accepts openingCamera, camera, audio, controls, workload and up to 32 KiB");
+        for name in ["openingCamera","camera"]{
+            if let Some(value)=settings.get(name){
+                ensure!(p.scene.entities.iter().any(|e|value==&e.id&&e.components.camera.is_some()),"no {name} entity named {value}");
+            }
+        }
+        if let Some(plan)=settings.get("workload"){
+            let members=plan.as_object().context("presentation.workload needs a profile schedule")?;
+            ensure!(members.keys().all(|k|matches!(k.as_str(),"name"|"expect"|"start"|"actions")),"expected name, expect, start or actions");
+            ensure!(members.get("expect").is_none_or(Value::is_object),"workload.expect needs count expectations");
+            crate::evidence::validate_workload(plan)?;
+        }
+        for name in ["audio","controls"]{
+            ensure!(settings.get(name).is_none_or(Value::is_object),"presentation.{name} must be an object");
+        }
+    }
+    for key in config.fonts.values().filter(|x| *x != "builtin:mono") {
+        ensure!(
+            p.assets
+                .get(key)
+                .is_some_and(|asset| matches!(asset.format.as_str(), "ttf" | "otf" | "glyphs")),
+            "missing UI font {key}"
+        );
+    }
+    for key in config.images.values() {
+        ensure!(
+            p.assets
+                .get(key)
+                .is_some_and(|asset| matches!(asset.format.as_str(), "png" | "svg")),
+            "missing UI image {key}"
+        );
+    }
+    Ok(
+        json!({"styles":sheet.len(),"fonts":config.fonts.len()+usize::from(!config.fonts.contains_key("system")),"images":config.images.len(),"version":config.version,"module":world::digest(&code),"bytecode":code.len()}),
+    )
+}
+pub fn set(p: &mut Project, a: &Value) -> Result<Value> {
+    let source = a["source"].as_object().context("UI needs source")?;
+    if source.is_empty() {
+        p.ui = Value::Null;
+        return Ok(json!({"cleared":true}));
+    }
+    p.ui = a["source"].clone();
+    validate(p)
+}
+pub fn cook(p: &Project, root: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        !p.ui.is_null(),
+        "No portable UI in this revision. Author one with ui.set"
+    );
+    validate(p)?;
+    convert(compiler::build(
+        &p.ui,
+        |key| assets::bytes(root, &p.assets[key]).map_err(|e| e.to_string()),
+        |key| {
+            let asset = &p.assets[key];
+            let bytes = assets::bytes(root, asset).map_err(|e| e.to_string())?;
+            picture(&asset.format, &bytes).map_err(|e| e.to_string())
+        },
+    ))
+}
+fn schema() -> Value {
+    json!({"properties":interface::css::PROPERTIES.split_whitespace().collect::<Vec<_>>(),"lengths":["px","em","rem","vw","vh","%","auto"],
+    "plane":{"axis":"xy or xz","height":18,"center":[0,0],"follow":"optional root id","clear":"#10141c","snap":true,"sortY":true,"nearest":true,"sprites":{"entityId":{"image":"alias in images","layer":1,"anchor":[0.5,1],"size":[2,2],"region":[0,0,16,16],"frames":2,"fps":8}},"tiles":[{"image":"sheet","origin":[-2,0],"cell":[16,16],"size":[1,1],"columns":4,"cells":[1,0,1,2]}]},
+    "selectors":["element","#id",".class","descendant",":root",":selected",":hover",":focus",":active",":disabled"],
+    "cursor":{"field":"controls.cursor","default":"visible","modes":["visible","hidden","captured"],
+        "command":"command('cursor',{mode:'captured',persist:false})","reset":"default",
+        "observe":"ui.game.cursor or runtime.query input.cursor",
+        "capture":"Uses a player gesture for relative look. A denied request hides the cursor in play. Pause and modal screens restore it."},
+    "types":interface::jsx::TYPES,"transform":"ui.transform",
+    "helpers":["view(ui)","handle(event,state,ui)","t(key, fallback)","local(key, initial)","emit(action, value)","send(event)","command(name, data)","virtualize(id, items, rowHeight, visibleCount, renderItem, overscan, keyOf)"],
+    "events":["key","keydown","pointerdown","pointermove","pointerup","pointercancel","touchstart","touchmove","touchend","touchcancel","gamepad","wheel","text","selection","composition","compositionend","tab","focus","activate","scroll","reveal","push","pop","cancel"],
+    "routing":["onPress","onDrag","onDrop","onInput","onSelect","onChange","onFocus","onBlur","onKey","onSubmit","onScroll","onWheel","onComposition","onCancel","onPointerDown","onPointerUp","onHover"],
+    "textField":{"unit":"extended grapheme clusters","limitBytes":4096,
+        "replace":[{"type":"focus","node":"visitor"},{"type":"selection","anchor":0,"caret":2},{"type":"text","text":"Hi"}],
+        "selection":"Directed anchor/caret offsets in the committed value. Inspect row.selection, caretBounds and highlights.",
+        "keys":"ArrowLeft/Right, Home/End, Shift extends, Control+KeyA selects all, Backspace/Delete remove whole graphemes."},
+    "item":{"query":{"list":"books","key":"atlas"},"reveal":{"type":"reveal","node":"books","key":"atlas"}},
+    "surface":{"origin":[-1,1,-3],"right":[2,0,0],"down":[0,-1,0],"twoSided":false},
+    "source":{"jsx":"function view(u){return <screen><button id='begin' onPress='start'>Play</button></screen>} function handle(e){if(e.action==='start')command('start')}","css":"screen { align-items:center; justify-content:center } button { background:#e5cd97; padding:20px; color:#12161c }"},
+    "files":["ui/game.jsx","ui/game.css","ui/config.json"],"renderer":"wgpu","layout":"Taffy","shaping":"rustybuzz"})
+}
+pub fn inspect(db: &Db, p: &Project, rev: &str, op: &str, a: &Value, mut run:Option<world::Run>) -> Result<Value> {
+    if op == "ui.schema" {
+        return Ok(schema());
+    }
+    if op == "ui.transform" {
+        let jsx=a.opt("jsx").or_else(||p.ui["jsx"].as_str()).context("supply jsx or author a portable interface")?;
+        return Ok(json!({"revision":rev,"transformed":convert(interface::jsx::transform(jsx))?,"types":interface::jsx::TYPES}));
+    }
+    if op == "ui.bindings" {
+        let controls=a.get("controls").unwrap_or_else(||interface::controls::source(p));
+        return convert(interface::controls::resolve(controls,&a["remap"]));
+    }
+    if op == "ui.read" {
+        return Ok(json!({"revision":rev,"source":if p.ui.is_null(){json!({})}else{p.ui.clone()}}));
+    }
+    ensure!(op == "ui.test", "unknown UI operation");
+    let mut trial = p.clone();
+    if a.get("source").is_some() {
+        set(&mut trial, a)?;
+    }
+    let packed = cook(&trial, &db.root)?;
+    let mut surface = convert(Surface::load(&packed))?;
+    let mut view: Viewport =
+        serde_json::from_value(a.get("viewport").cloned().unwrap_or(json!({})))?;
+    let mut model=a.get("model").cloned().unwrap_or_else(||json!({"phase":"menu","tick":0,"state":p.game.play.as_ref().map(|v|&v.state),"title":p.game.name}));
+    if let Some(obj)=model.as_object_mut(){
+        obj.entry("input").or_insert(convert(interface::controls::resolve(interface::controls::source(&trial),&Value::Null))?);
+    }
+    let mut projection = serde_json::from_value(a["projection"].clone())?;
+    let alpha=a["alpha"].as_f64().unwrap_or(1.) as f32;
+    ensure!((0.0..=1.).contains(&alpha),"alpha must be in [0,1]");
+    let plane=surface.package.config.plane.clone();
+    if plane.is_some(){
+        ensure!(a.get("projection").is_none(),"plane already provides a projection");
+        if run.is_none(){
+            run=Some(project::run(&trial,&project::compile(&trial)?,p.game.seed,0)?);
+        }
+    }
+    let mut ms = a["timeMs"].as_f64().unwrap_or(0.) as f32;
+    if let Some(save) = a.get("snapshot") {
+        convert(surface.restore(save))?;
+        if !a["model"].is_object() {
+            model = save["model"].clone()
+        }
+        if !a["viewport"].is_object() {
+            view = serde_json::from_value(save["view"].clone())?
+        }
+        if a.get("projection").is_none() {
+            projection = serde_json::from_value(save["projection"].clone())?
+        }
+        if a.get("timeMs").is_none() {
+            ms = save["timeMs"].as_f64().unwrap_or(0.) as f32
+        }
+    }
+    if let Some(active)=&run{
+        ensure!(model.is_object(),"UI model needs to be an object");
+        interface::bind_world(&mut model,active);
+    }
+    if let Some(obj)=model.as_object_mut(){
+        obj.entry("selected").or_insert(json!([]));
+        obj.entry("teams").or_insert(json!(p.game.armies));
+        obj.entry("settings").or_insert(json!({"sound":true}));
+        obj.entry("description").or_insert(json!(p.game.description));
+        obj.entry("title").or_insert(json!(p.game.name));
+        if !obj.contains_key("hud")&&!p.game.armies.is_empty(){
+            let opening=project::run(&trial,&project::compile(&trial)?,p.game.seed,0)?;
+            obj.insert("hud".into(),opening.hud());
+        }
+    }
+    let sample=|surface:&Surface,view:&Viewport|->Result<_>{
+        plane.as_ref().zip(run.as_ref()).map(|(q,r)|convert(q.sample(&trial,&r.state,alpha,view,&surface.package.images))).transpose()
+    };
+    let mut batch=sample(&surface,&view)?;
+    if let Some(layer)=&batch{projection=Some(layer.clip)}
+    convert(surface.update(&model, view.clone(), ms, projection))?;
+    let mut timeline = vec![];
+    let mut commands = surface.take_commands();
+    if let Some(inputs) = a["inputs"].as_array() {
+        ensure!(inputs.len() <= 512, "ui.test exceeds 512 input frames");
+        for (i, e) in inputs.iter().enumerate() {
+            let at = e["atMs"].as_f64().unwrap_or(ms as f64 + 1000. / 60.) as f32;
+            ensure!(at >= ms && at < 1e8, "input times must be ordered");
+            ms = at;
+            let mut event = e.clone();
+            event["source"] = json!(match e.opt("type") {
+                Some("focus" | "activate" | "push" | "pop" | "model" | "viewport" | "reveal") => "direct experiment",
+                _ => "recorded device",
+            });
+            let consumed = match e.text("type")? {
+                "wait" => false,
+                "model" => {
+                    model = e["model"].clone();
+                    ensure!(model.is_object(),"UI model needs to be an object");
+                    if let Some(active)=&run{interface::bind_world(&mut model,active)}
+                    false
+                }
+                "viewport" => {
+                    view = serde_json::from_value(e["viewport"].clone())?;
+                    batch=sample(&surface,&view)?;
+                    if let Some(layer)=&batch{projection=Some(layer.clip)}
+                    false
+                }
+                _ => convert(surface.event_in_scene(&event,p.game.terrain(),
+                    run.as_ref().and_then(|r|r.state.play.as_ref().map(|play|&play.physics))))
+                    .with_context(|| format!("input {i}"))?,
+            };
+            convert(surface.update(&model, view.clone(), ms, projection))
+                .with_context(|| format!("UI frame {i}"))?;
+            let emitted = surface.take_commands();
+            commands.extend(emitted.clone());
+            timeline.push(json!({"index":i,"timeMs":ms,"source":event["source"],"type":event["type"],"digest":surface.digest(),"focus":surface.router.input.focus,"consumed":consumed,"commands":emitted}));
+        }
+    }
+    let mut atlas = interface::draw::Atlas::default();
+    convert(atlas.prepare(&surface))?;
+    if let Some(layer)=&batch{convert(atlas.composite_plane(layer))?}
+    let mut ui = surface.inspect(
+        a.int("start", 0)? as usize,
+        a.int("limit", 64)? as usize,
+        a.flag("hidden"),
+    );
+    if let Some(query)=a.get("item"){ui["item"]=convert(surface.item(query))?}
+    Ok(
+        json!({"revision":rev,"ui":ui,"timeline":timeline,"commands":commands,"snapshot":surface.snapshot(),
+    "plane":batch.as_ref().map(|b|b.report()),"sample":run.as_ref().map(|r|json!({"tick":r.state.tick,"digest":r.state.digest(),"alpha":alpha,"run":a["run"]})),"draw":atlas.report(),"semantics":surface.tree.semantics(),"source":"engine layout and draw commands","gpu":{"unavailable":"Headless UI run"}}),
+    )
+}
+pub fn reload(db: &Db, s: &Session, a: &Value) -> Result<Value> {
+    let build = a.text("build")?;
+    let root = crate::jobs::locate(db, build)?;
+    let manifest: Value = project::json_file(root.join("manifest.json"))?;
+    let asset = &manifest["files"]["interface.pui"];
+    let path = project::local(&root, asset.text("path")?)?;
+    ensure!(
+        pack::sha(&fs::read(&path)?) == asset["sha256"],
+        "replacement UI differs from build manifest"
+    );
+    crate::live::intervene(
+        db,
+        s,
+        "uiSwap",
+        a,
+        &json!({"path":path,"digest":asset["sha256"],"sourceBuild":build}),
+    )
+}

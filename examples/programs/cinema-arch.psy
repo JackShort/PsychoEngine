@@ -1,0 +1,63 @@
+// Under the Arch. Run in a private Four Banners session with input.build.
+// This records public player orders and authors cameras. It never edits the world.
+const build=ctx.input.build
+const sequence=ctx.input.sequence||"valley"
+const take=ctx.input.take||"oak-run"
+const commands=[[-2000,500],[-2200,-2100],[-2600,-3200]].map((point,i)=>({
+  id:"rail-"+i,seat:0,groups:[3],action:"move",tick:260+i,append:i>0,point
+}))
+const route=await call("scene.patch",{base:ctx.revision,requestKey:ctx.task+"/take",
+  ops:[{op:"route.set",id:take,route:{seed:41,seat:0,ticks:1440,commands}}]})
+function curve(points){
+  return {interpolation:"cubic",keys:points.map(p=>({frame:p[0],value:p[1]}))}
+}
+const light={sun:[-.66,.38,-.53],strength:4.25,exposure:1.56,wind:1.7,fog:.85}
+const timeline={
+  version:1,title:"Under the Arch",sensorMm:36,aspect:[16,9],fps:[24,1],shutter:180,
+  bindings:{
+    "oak-rider":{entity:"oak_riders-06",socket:"eyes",screen:[.5,.36]},
+    "oak-companion":{entity:"oak_riders-05",socket:"eyes",screen:[.3,.36]},
+    "oak-banner":{entity:"oak_riders",socket:"top"}
+  },
+  shots:[
+    {id:"valley",range:[0,144],tracks:{...light,focalMm:24,aperture:5.6,
+      eye:curve([[0,[-20,105,47]],[144,[-13,29,52]]]),
+      target:curve([[0,[0,1,0]],[144,[-7,1.5,16]]]),"gain.master":curve([[0,.3],[32,.84]])}},
+    {id:"rail",range:[144,336],follow:"oak-rider",lookAt:"oak-rider",focusOn:"oak-rider",dampingFrames:4,
+      tracks:{...light,focalMm:50,aperture:1.8,exposure:1.83,
+        eye:curve([[144,[3.8,1.77,4.36]],[190,[5.1,1.74,1.59]],[245,[4.65,2.41,-2.37]],[274,[5.35,2.2,1.44]],[329,[.08,.48,6.39]]]),
+        target:curve([[144,[0,-.43,-.24]],[274,[0,-.35,-.28]],[335,[0,-.15,-.33]]]),"gain.ambient":.76}},
+    {id:"arch",range:[336,480],lookAt:"oak-rider",focusFrom:"oak-banner",focusOn:"oak-rider",dampingFrames:4,
+      tracks:{...light,focalMm:85,aperture:1,
+        exposure:curve([[336,1.77],[394,1.83],[435,2.11],[479,1.87]]),
+        eye:curve([[336,[-22.2,8.55,-40.55]],[364,[-21.85,10.66,-34.8]],[425,[-23.9,7.4,-36.9]],[480,[-25.4,6.75,-38.3]]]),
+        target:curve([[336,[1.24,2.12,.03]],[341,[1.19,2.12,.02]],[364,[0,-.54,-.05]],[415,[0,-.31,-.15]],[480,[0,-.34,-.35]]]),
+        focusMix:curve([[336,0],[343,0],[364,1]]),"gain.ambient":.58,"gain.music":.84}},
+    {id:"rise",range:[480,576],tracks:{...light,focalMm:35,aperture:4.5,
+      eye:curve([[480,[-31.5,13.8,-38.9]],[576,[-53,52,-76]]]),
+      target:curve([[480,[-26.8,1.7,-31.2]],[576,[-12,1.2,-12]]]),
+      "gain.ambient":curve([[480,.64],[536,1.4]]),"gain.master":curve([[480,.86],[552,.9],[576,0]])}}
+  ],
+  markers:[{frame:144,label:"Oak rail"},{frame:336,label:"Under the arch"},{frame:364,label:"Focus lands"},{frame:480,label:"Rise"}],
+  audio:{
+    music:{preset:"cinematic",gain:.63},
+    ambient:[{preset:"wind",gain:.47},{preset:"crowd",gain:.23,rise:1.35}],
+    footsteps:{mount:"hoof",voices:2,range:25},
+    cues:{hoof:{gain:.68,range:24,layers:[
+      {wave:"sine",hz:135,end:52,duration:.172,gain:.31,attack:.002},
+      {wave:"noise",hz:670,end:224,duration:.143,gain:.45,attack:.001},
+      {wave:"noise",hz:2130,end:721,duration:.083,gain:.26,start:.018,attack:.003}
+    ]}}
+  },
+  cues:[{frame:1,cue:"rumble",gain:.68},{frame:142,cue:"whoosh",gain:.24},{frame:478,cue:"rustle",gain:.45}]
+}
+const edit=await call(ctx.input.replace?"sequence.patch":"sequence.create",
+  {base:route.revision,sequence,timeline,requestKey:ctx.task+"/sequence"})
+const source={sequence,take,build,revision:edit.revision}
+const valid=await call("sequence.validate",source)
+const seek=await call("sequence.sample",{...source,frames:[364,143,364],width:640,height:360,subjects:["oak-rider","oak-companion"]})
+const hit=seek.rows[0].views[0].subjects[0]
+if(!valid.valid||seek.rows[0].views[0].state!==seek.rows[2].views[0].state||
+   hit.entity!=="oak_riders-06"||hit.status==="missing"||Math.abs(hit.position[0]+22)>2.4||Math.abs(hit.position[2]+21)>2.4)
+  throw new Error("The supplied build or take does not place the named rider under the arch at frame 364")
+return {source,valid,rider:{entity:hit.entity,position:hit.position,focusErrorMeters:hit.focusErrorMeters},seeks:seek.artifact}

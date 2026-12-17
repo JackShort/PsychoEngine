@@ -1,0 +1,652 @@
+// Browser adapters only. The portable engine tree owns focus, hit testing,
+// layout, typography, animation, semantic actions and all visible game UI.
+import {PadAdapter,ActionQueue,PlayCursor} from './input.mjs'
+import {Mixer,audioConfig} from './audio.mjs'
+import {Saves} from './storage.mjs'
+import {Resolution,Cadence} from './resolution.mjs'
+const byId=s=>document.getElementById(s)
+const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
+const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
+const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true}
+function preference(key){
+  try{return localStorage.getItem(key)}catch{return null}
+}
+const preferred=preference('game.renderer.profile')
+const profile=['compact','standard'].includes(preferred)?preferred:innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
+const currentFrame=()=>presented.at(-1)?.frame??0
+const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
+function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
+let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
+let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
+let saves,persistence={mode:"none"},recoveries=[],recovering=false
+let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
+let pending={},pendingCount=0,speed=1,aim=[0,0],pointer,selection=[],nextId=1
+let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches}
+let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
+const input=new ActionQueue((source,binding,down,value)=>{
+  device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
+}),padAdapter=new PadAdapter(),levelMetrics=[]
+let bindingState={mode:'default'},focused=true
+const actionTrace=[],deviceTrace=[]
+let sentControls='',cursorDefault='visible',cursorPreference
+let releasedAt=-Infinity
+const cursor=new PlayCursor(surface,{
+  lost(){
+    releasedAt=performance.now()
+    if(phase==='playing'){events.length=0;change('paused')}
+  },
+  report:state=>device({source:'mouse',kind:'cursor',owner:'platform',...state})
+})
+function inGame(){return ready&&phase==='playing'&&focused&&!document.hidden&&!restoring&&!feedback.modal&&!feedback.editing&&!bindingState.listening}
+function cursorSync(){cursor.sync(inGame())}
+const now=()=>performance.now()
+const send=(op,fields={},buffers)=>worker.postMessage({op,...fields},buffers||[])
+// Keep only the last batch in the Performance timeline. A passive observer
+// can collect longer traces without a development endpoint or a readback.
+let timings=[],lastDisplay=0,firstMenuAt
+function mark(name,detail){
+  performance.clearMarks(name)
+  performance.mark(name,{detail})
+}
+const sample=(a,v,limit=120)=>{a.push(v);if(a.length>limit)a.shift()}
+function device(event){
+  sample(deviceTrace,{frame:currentFrame(),tick,phase,focus:feedback.focus,...event},64)
+}
+function fatal(message){
+  cursor.release();ready=false;phase='failure';lastError=String(message)
+  document.body.dataset.phase=phase;startup.hidden=false;startup.textContent=lastError
+  const line=document.createElement('div')
+  line.textContent='Build '+build
+  const restart=document.createElement('button')
+  restart.textContent='Try again';restart.onclick=()=>location.reload()
+  startup.append(line,restart)
+  if(saves?.open('recovery')){
+     const recover=document.createElement('button')
+     recover.textContent='Download recording';recover.onclick=()=>download('recovery')
+     startup.append(recover)
+  }
+  console.error(lastError)
+}
+function size(){
+  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile==='compact'
+  const ratio=Math.min(devicePixelRatio||1,(low?1280:1920)/w,(low?960:1200)/h)
+  const css=getComputedStyle(byId('platform'))
+  const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
+  return {width:Math.round(w*ratio),height:Math.round(h*ratio),scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
+}
+function resetInput(){input.clear();aim=[0,0];pending={};pendingCount=0;padAdapter.reset();sentControls=''}
+function bind(mapping){
+   controls=mapping;axes=controls.bindings;resetInput()
+}
+function route(event){
+  if(!ready)return
+  if(events.length>=100){if(event.type==='pointermove')return;events.shift()}
+  if(event.type==='pointermove'&&events.at(-1)?.type==='pointermove'&&events.at(-1).id===event.id)events.pop()
+  events.push({source:'device',...event})
+}
+function change(next){
+  if(phase!==next){if(next!=='playing')cursor.release()
+    resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick);resetInput();cut=true;previous=0}
+}
+// Audio initialization can take hundreds of milliseconds on the first click.
+// Where supported, prepare a silent context during renderer creation. No
+// output sink or mixer is attached until a keyboard, pointer or UI gesture.
+let quietOutput,quieting,activatingOutput
+function closeQuietOutput(){
+  const ctx=quietOutput;quietOutput=undefined;quieting=undefined
+  if(ctx&&ctx.state!=='closed')ctx.close().catch(()=>{})
+}
+function prepareOutput(){
+  if(!prefs.sound||document.hidden||!globalThis.AudioContext?.prototype.setSinkId)return
+  closeQuietOutput()
+  try{
+    const ctx=quietOutput=new AudioContext({latencyHint:'interactive',sinkId:{type:'none'}})
+    if(ctx.sinkId?.type!=='none'){closeQuietOutput();return}
+    if(ctx.state==='running')quieting=ctx.suspend().catch(()=>{if(quietOutput===ctx)closeQuietOutput()})
+  }catch{closeQuietOutput()} // Some devices require activation before creation.
+}
+function sound(){
+  if(!audio||!prefs.sound||document.hidden||activatingOutput||audio.ctx?.state==='running')return
+  if(quietOutput&&!audio.ctx){
+    const ctx=quietOutput
+    try{
+      audio.install(ctx)
+      // Finish switching the silent sink before resuming. Chromium can
+      // report "running" with a stalled output clock when both overlap.
+      const ready=quieting
+      quietOutput=quieting=undefined
+      activatingOutput=ctx
+      Promise.resolve(ready).then(()=>ctx.setSinkId('')).catch(()=>{
+        if(audio.ctx!==ctx)return
+        audio.stop();audio.ctx=null
+        ctx.close().catch(()=>{})
+      }).finally(()=>{
+        if(activatingOutput!==ctx)return
+        activatingOutput=undefined
+        audio.unlock() // Also handles a failed switch via the default device.
+      })
+      return
+    }
+    catch{audio.ctx=null;closeQuietOutput()}
+  }
+  audio.unlock()
+}
+let composing=false,justCommitted=null,lastEditor=''
+function aria(el,name,value){
+  if(value==null||value==='')el.removeAttribute('aria-'+name)
+  else if(el.getAttribute('aria-'+name)!==String(value))el.setAttribute('aria-'+name,String(value))
+}
+function accessibility(packet){
+  if(packet.locale&&document.documentElement.lang!==packet.locale)document.documentElement.lang=packet.locale
+  if(packet.semantics){
+    semantics=packet.semantics
+    const existing=new Map([...mirror.children].map(node=>[node.dataset.node,node]))
+    const next=[]
+    for(const n of semantics){
+       let el=existing.get(n.id)
+       if(!el||(el.tagName==='BUTTON')!==!!n.interactive){
+         el=document.createElement(n.interactive?'button':'div')
+         el.id='a11y-'+encodeURIComponent(n.id)
+         el.dataset.node=n.id
+         if(n.interactive){
+           el.tabIndex=-1
+           el.type='button'
+           el.addEventListener('click',()=>{if(!el.disabled){sound();route({type:'activate',node:n.id,source:'accessibility'})}})
+         }
+       }
+       const role=['text','label'].includes(n.role)?'group':n.role
+       el.setAttribute('role',role)
+       el.dir=n.rtl?'rtl':'ltr'
+       el.hidden=!!packet.editing&&n.id===packet.focus
+       if(n.interactive)el.disabled=!!n.disabled
+       aria(el,'live',n.live)
+       aria(el,'label',n.name)
+       aria(el,'description',n.description)
+       aria(el,'disabled',n.disabled||n.interactive?!!n.disabled:null)
+       aria(el,'checked',n.checked)
+       aria(el,'pressed',n.pressed)
+       aria(el,'expanded',n.expanded)
+       aria(el,'selected',['option','tab','row','treeitem','gridcell'].includes(role)?!!n.selected:null)
+       aria(el,'modal',n.modal)
+       aria(el,'level',n.level)
+       aria(el,'posinset',n.position)
+       aria(el,'setsize',n.setSize)
+       aria(el,'valuemin',n.min)
+       aria(el,'valuemax',n.max)
+       aria(el,'valuenow',typeof n.value==='number'?n.value:null)
+       aria(el,'valuetext',n.valueText)
+       aria(el,'orientation',n.orientation)
+       if(el.textContent!==n.name)el.textContent=n.name
+       next.push(el)
+    }
+    if(next.length!==mirror.children.length||next.some((e,i)=>mirror.children[i]!==e))mirror.replaceChildren(...next)
+  }
+  const target=semantics.find(n=>n.id===packet.focus)
+  aria(surface,'activedescendant',target&&!packet.editing?'a11y-'+encodeURIComponent(target.id):null)
+  const editor=packet.editing&&target?target.id:''
+  if(editor!==lastEditor){composing=false;justCommitted=null;entry.value='';lastEditor=editor}
+  if(editor){
+    entry.hidden=false
+    entry.dir=target.rtl?'rtl':'ltr'
+    aria(entry,'label',target.name||'Text entry')
+    aria(entry,'description',target.description)
+    aria(entry,'multiline',false)
+    if(!composing&&entry.value!==(target.value??''))entry.value=target.value??''
+    if(focused&&document.activeElement!==entry)entry.focus({preventScroll:true})
+    // Rust owns grapheme navigation. The IME and accessibility adapter
+    // mirror the same directed range in the platform's UTF-16 units.
+    const range=target.selection?.utf16
+    if(!composing&&range){
+      const lo=Math.min(range.anchor,range.caret),hi=Math.max(range.anchor,range.caret)
+      const direction=range.caret<range.anchor?'backward':'forward'
+      if(entry.selectionStart!==lo||entry.selectionEnd!==hi||(lo!==hi&&entry.selectionDirection!==direction))
+        entry.setSelectionRange(lo,hi,direction)
+    }
+  }else{
+    if(document.activeElement===entry)surface.focus({preventScroll:true})
+    entry.hidden=true
+  }
+}
+function storageKey(name){return 'game.'+game.id+'.'+(name||'local')}
+function download(name){
+  try{
+    const data=saves.recording(name)
+    const a=document.createElement('a')
+    a.download=game.id+'-'+JSON.parse(data).ticks+'.recording.json'
+    a.href=URL.createObjectURL(new Blob([data],{type:'application/json'}))
+    a.click()
+    setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+  }catch(e){persistence={...persistence,error:e.message}}
+}
+function restore(item,mode,external=false){
+  if(!item||restoring)return
+  restoring=true
+  // A load initiated in the menu may still carry its trusted click. An
+  // active surface must relinquish ownership before replacing the world.
+  if(mode!=='load'||cursor.active)cursor.release()
+  persistence.error=null
+  const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,
+    selection:mode==='load'?item.selection:[],external}
+  send('restore',{id:mode,record:item.record,rewind:mode==='replay',restoredView,
+    interface:mode==='load'&&item.build===build?item.interface:undefined})
+}
+function importRecording(replay){
+  const picker=document.createElement('input')
+  picker.type='file';picker.accept='application/json,.json'
+  picker.onchange=async()=>{
+    const file=picker.files[0]
+    if(!file)return
+    try{
+       if(file.size>16*1024*1024)throw Error('Recording must be under 16 MiB.')
+       restore(saves.importRecording(await file.text()),replay?'replay':'load',true)
+    }catch(e){persistence={...persistence,error:e.message}}
+  }
+  picker.click()
+}
+function command(c){
+  if(c.kind==='input'){pending[c.name]=c.value;pendingCount++;return}
+  if(c.kind==='event'){(pending.uiEvents||=[]).push(c.event);pendingCount++;return}
+  if(c.kind!=='platform')return
+  const d=c.data||{}
+  switch(c.name){
+    case 'start':case 'restart':
+      cursor.set(cursorPreference||cursorDefault)
+      resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
+      send('reset',{id:'start',seed:d.seed??game.seed,seat:d.seat??(c.name==='restart'?hud.seat:0)});break
+    case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
+    case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
+    case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
+    case 'speed':speed=Math.min(2,Math.max(.1,+d.rate||1));break
+    case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();break
+    case 'frameLimit':
+      if(cadence.configure(d.hz,currentFrame())){
+        try{localStorage.setItem('game.renderer.cadence',String(d.hz))}catch{}
+      }else sample(errors,'Expected frame limit auto, 30, 40, 60, 90 or 120',24)
+      break
+    case 'resolution':
+      if(resolution.configure(d.scale,currentFrame())){
+        view.scale=resolution.scale
+        try{localStorage.setItem('game.renderer.resolution',String(d.scale))}catch{}
+      }
+      break
+    case 'cursor':{
+      const mode=d.mode==='default'?cursorDefault:d.mode
+      const leavingLock=cursor.locked&&mode!=='captured'
+      if(!cursor.set(mode)){sample(errors,'Expected visible, hidden, captured or default cursor',24);break}
+      if(leavingLock)resetInput()
+      if(d.persist===true){
+        cursorPreference=d.mode==='default'?null:mode
+        try{if(cursorPreference)localStorage.setItem(storageKey('cursor-v1'),cursorPreference)
+          else localStorage.removeItem(storageKey('cursor-v1'))}catch{}
+      }
+      break
+    }
+    case 'settings':settings={...settings,...d};view=size();break
+    case 'sound':audio?.play(d.cue,d);break
+    case 'save':send('save',{id:d.slot||'local'});break
+    case 'load':case 'replay':restore(saves.open(d.slot||'local'),c.name);break
+    case 'exportRecording':download(d.slot||'local');break
+    case 'importRecording':importRecording(d.replay===true);break
+    case 'seek':send('seek',{tick:d.tick,id:'seek'});break
+    case 'rebind':
+      if(d.listen&&axes.some(b=>b.ref===d.ref)){
+         bindingState={...bindingState,listening:d.ref,error:null};break
+      }
+      bindingState.listening=null
+      if(d.reset||d.remap||(d.ref&&d.key!==undefined))send('rebind',{reset:d.reset,remap:d.remap,ref:d.ref,key:d.key})
+      else bindingState={...bindingState,error:'Expected a binding reference and key'}
+      break
+    case 'axis':{
+       if(!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(d.name))break
+       const level=Math.max(-1,Math.min(1,+d.value||0))
+       const id='ui'+d.name,prev=input.sources.get(id)
+       if(prev&&prev.sign!==level)input.set(id,prev,false)
+       if(level)input.set(id,{id:d.name,sign:level,action:axes.some(k=>k.id===d.name&&k.action)},true)
+       break
+    }
+    case 'camera':{
+       const lens=d.id?cameras[d.id]:d.lens
+       if(lens){
+          if(![lens.eye,lens.target].every(a=>Array.isArray(a)&&a.length===3&&a.every(Number.isFinite))||
+             Math.hypot(...lens.target.map((x,i)=>x-lens.eye[i]))<1e-4||!(lens.fov>=5&&lens.fov<=155)){
+             sample(errors,'Invalid camera lens',24);break
+          }
+          const {eye,target,fov,focus=0,roll=0,grade,optics}=lens
+          camera={eye,target,fov,focus,roll,grade,optics}
+       }else camera=baseCamera
+       cut=!!d.cut;break
+    }
+    case 'select':selection=(d.ids||[]).filter(x=>Number.isInteger(x)&&x>=0).slice(0,256);break
+    case 'order':
+       if(phase==='playing'){const id=nextId++;send('order',{id,command:{seat:hud.seat,id:'action-'+id,...d}})}
+       break
+    default:sample(errors,'Unknown platform command '+c.name,24)
+  }
+}
+function pollDevices(){
+   let pad
+   if(focused)try{pad=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected)}catch{}
+   const menu=phase!=='playing'||feedback.modal||feedback.editing
+   const analog=padAdapter.poll(pad,controls,!!menu,input,route)
+   if(!cursor.locked&&(aim[0]||aim[1])){analog.lookX=aim[0];analog.lookY=aim[1]}
+   return menu||!focused?{}:input.sample(analog)
+}
+function actions(){
+  addEventListener('keydown',e=>{
+     sound()
+     if(e.isComposing||composing||!ready)return
+     if(feedback.editing&&lastEditor&&!bindingState.listening&&!e.altKey){
+       const select=(e.metaKey||e.ctrlKey)&&e.code==='KeyA'
+       const movement=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Backspace','Delete'].includes(e.code)
+       if(select||movement){
+         e.preventDefault()
+         const key=e.metaKey&&e.code==='ArrowLeft'?'Home':e.metaKey&&e.code==='ArrowRight'?'End':e.code
+         route({type:'key',key,node:lastEditor,shift:e.shiftKey,control:e.ctrlKey||e.metaKey})
+         return
+       }
+     }
+     if(e.metaKey||e.ctrlKey||e.altKey)return
+     if(e.code==='Escape'&&cursor.locked){
+       e.preventDefault();events.length=0;change('paused');return
+     }
+     if(e.code==='Escape'&&now()-releasedAt<150)return
+     if(!feedback.editing)cursor.arm(e)
+     if(bindingState.listening){
+        e.preventDefault()
+        if(e.repeat)return
+        const ref=bindingState.listening
+        bindingState.listening=null
+        if(e.code!=='Escape')send('rebind',{ref,key:e.code==='Backspace'?null:e.code})
+        return
+     }
+     if(feedback.editing&&e.key.length===1)return
+     if(e.code==='Tab'||e.code==='Space'||e.code.startsWith('Arrow')||e.code==='Enter'||e.code==='Backspace')e.preventDefault()
+     if(e.repeat)return
+     const mapped=axes.find(b=>b.keys.includes(e.code))
+     if(phase==='playing'&&!feedback.modal&&!feedback.editing&&mapped)input.set('key'+e.code,mapped,true)
+     else route({type:'key',key:e.code,shift:e.shiftKey})
+  })
+  addEventListener('keyup',e=>{
+     const mapped=axes.find(b=>b.keys.includes(e.code))
+     if(mapped)input.set('key'+e.code,mapped,false)
+  })
+  entry.addEventListener('input',e=>{
+    if(e.isComposing||composing||!lastEditor)return
+    if(justCommitted!==null&&e.data===justCommitted){justCommitted=null;return}
+    if(e.inputType==='deleteContentBackward')route({type:'key',key:'Backspace',node:lastEditor})
+    else if(e.inputType==='deleteContentForward'||e.inputType==='deleteByCut')route({type:'key',key:'Delete',node:lastEditor})
+    else if(e.inputType==='insertLineBreak')route({type:'key',key:'Enter',node:lastEditor})
+    else if(e.data)route({type:'text',text:e.data,node:lastEditor})
+  })
+  entry.addEventListener('compositionstart',()=>{composing=!!lastEditor;justCommitted=null})
+  entry.addEventListener('compositionupdate',e=>{
+    if(composing)route({type:'composition',text:e.data,node:lastEditor})
+  })
+  entry.addEventListener('compositionend',e=>{
+    if(!composing)return
+    composing=false;justCommitted=e.data
+    route({type:'compositionend',text:e.data,node:lastEditor})
+    setTimeout(()=>{justCommitted=null},0)
+  })
+  surface.addEventListener('contextmenu',e=>e.preventDefault())
+  surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY})},{passive:false})
+  function look(e,touch=false){
+     const factor=(touch?.059:.034)*controls.sensitivity
+     const limit=cursor.locked?4:1
+     aim[0]=Math.min(limit,Math.max(-limit,aim[0]+e.movementX*factor))
+     aim[1]=Math.min(limit,Math.max(-limit,aim[1]+e.movementY*factor*(controls.invertY?1:-1)))
+  }
+  // Pointer lock delivers mouse deltas even at a display boundary. Raw
+  // mouse events also include every button in a chord. Never route the
+  // frozen screen position into the active UI under the cursor.
+  document.addEventListener('mousemove',e=>{
+    if(cursor.locked&&inGame()&&controls.look)look(e)
+  })
+  for(const name of ['mousedown','mouseup'])document.addEventListener(name,e=>{
+    if(!cursor.locked||!inGame())return
+    if(name==='mousedown')sound()
+    const b=axes.find(b=>b.mouse===e.button)
+    if(b)input.set('mouse'+e.button,b,name==='mousedown')
+  })
+  function point(e){
+     const {clientX:x,clientY:y,button,pointerType:device,type}=e
+     if(device==='mouse'&&cursor.locked)return
+     if(type==='pointerdown'){
+       cursor.arm(e)
+       try{surface.setPointerCapture(e.pointerId)}catch{}
+       pointer={x,y,id:e.pointerId}
+       sound()
+     }
+     if(type==='pointermove'&&inGame()&&controls.look)look(e,device==='touch')
+     if(type==='pointercancel')resetInput()
+     if(type==='pointerup'||type==='pointercancel')pointer=null
+     route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey})
+  }
+  for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
+  addEventListener('blur',()=>{
+    composing=false;justCommitted=null
+    if(phase==='playing'&&(cursor.locked||cursor.pending))change('paused')
+    cursor.release();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
+  addEventListener('focus',()=>{focused=true})
+  addEventListener('gamepaddisconnected',()=>{device({kind:'disconnect',source:'pad',owner:'platform'});padAdapter.detach(input)})
+  addEventListener('resize',()=>{resetPresentation();view=size()})
+  addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
+  document.addEventListener('visibilitychange',()=>{
+     previous=0
+     if(document.hidden){cursor.release();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
+  })
+}
+function feedbackReceived(packet,list){
+   if(!packet)return
+   const priorFocus=feedback.focus
+   if((packet.modal&&!feedback.modal)||(packet.editing&&!feedback.editing))resetInput()
+   feedback=packet
+   for(const reason of packet.errors||[])sample(errors,reason,24)
+   for(const [i,e] of list.entries()){
+      if(e.type==='pointermove'||e.type==='composition')continue
+      device({source:e.device||e.source||'device',kind:e.type,key:e.key,button:e.button,pointer:e.id,
+        focus:priorFocus,nextFocus:packet.focus,
+        consumed:!!packet.input?.[i],owner:packet.input?.[i]?'interface':'unclaimed'})
+   }
+   accessibility(packet)
+   if(phase==='playing'&&!feedback.modal){
+     for(const [i,event] of list.entries()){
+       if(event.type!=='pointerdown'&&event.type!=='pointerup')continue
+       const b=axes.find(b=>b.mouse===event.button)
+       if(!b)continue
+       const key=event.device==='mouse'?'mouse'+event.button:'point'+event.id+'-'+event.button
+       if(event.type==='pointerup'||!packet.input?.[i])input.set(key,b,event.type==='pointerdown')
+     }
+   }
+   for(const c of packet.commands||[])command(c)
+   cursorSync()
+}
+function receive({data:d}){
+ switch(d.type){
+   case 'world':{
+      game=d.game;hud=d.initial
+      presentation=d.presentation||{}
+      bind(d.mapping)
+      cursorDefault=controls.cursor||'visible'
+      cursorPreference=preference(storageKey('cursor-v1'))
+      if(!cursor.set(cursorPreference||cursorDefault))cursor.set(cursorDefault)
+      const stored=preference(storageKey('bindings-v1'))
+      if(stored){
+        try{send('rebind',{remap:JSON.parse(stored),loading:true})}
+        catch{bindingState={mode:'default',error:'Saved controls could not be read'}}
+      }
+      for(const {id,components:c} of d.landmarks)if(c.Camera)cameras[id]={eye:c.Transform.translation,...c.Camera}
+      menuCamera=cameras[presentation.openingCamera]||Object.values(cameras)[0]
+      camera=baseCamera=cameras[presentation.camera]
+      saves=new Saves(game.id,build,d.simulation)
+      const storedSave=saves.open('local')
+      slotAvailable=!!storedSave
+      if(storedSave){
+        persistence={mode:'persistent',slot:'local',tick:storedSave.tick,generation:storedSave.generation,
+          recovered:!!storedSave.recovered,legacy:!!storedSave.legacy}
+        lastSaved=storedSave.tick
+      }
+      audio=new Mixer(audioConfig(game.play?.audio,presentation.audio),prefs,build,(str,ms)=>{caption=str;captionUntil=now()+(ms||2000)},d.audioModule,game.play?.plugins)
+      prepareOutput()
+      break
+   }
+   case 'bindings':{
+      bind(d.mapping)
+      cursorDefault=controls.cursor||'visible'
+      cursorPreference=preference(storageKey('cursor-v1'))
+      if(!cursor.set(cursorPreference||cursorDefault))cursor.set(cursorDefault)
+      try{
+        if(!d.loading)localStorage.setItem(storageKey('bindings-v1'),JSON.stringify(d.remap))
+        bindingState={mode:'persistent',remap:d.remap}
+      }catch{bindingState={mode:'memory',remap:d.remap}}
+      break
+   }
+   case 'bindingError':bindingState={...bindingState,error:d.reason};break
+   case 'ready':ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed});break
+   case 'recovered':
+      if(recovering)sample(recoveries,{event:'recovered',tick:d.tick,frame:sequence,quality:d.quality},8)
+      resetPresentation(0);recovering=false;ready=true;busy=false;cut=true;previous=0;break
+   case 'recovering':
+      recovering=true;sample(recoveries,{event:'lost',tick:d.tick,frame:sequence},8)
+      cursor.release();resetInput();ready=false;busy=false;break
+   case 'error':fatal(d.reason);break
+   case 'level':sample(levelMetrics,d,48);break
+   case 'levelCameras':{
+      const followDefault=!camera||camera===baseCamera
+      cameras=Object.fromEntries(d.cameras.map(({id,...lens})=>[id,lens]))
+      baseCamera=cameras[presentation.camera]
+      if(followDefault)camera=baseCamera
+      cut=true
+      break
+   }
+   case 'notice':sample(errors,d.reason||d.text);break
+   case 'state':hud=d.hud;audio?.update(hud.tick,hud.play||{});audio?.events(d.events||[],hud.tick);break
+   case 'statistics':{
+      if(phase==='playing'||phase==='replay'){
+         const pace=cadence.feedback(d)
+         if(pace)mark('game-cadence',pace)
+         const change=resolution.update(d)
+         if(change){view.scale=resolution.scale;mark('game-resolution',change)}
+      }
+      mark('game-passes',d);telemetry={level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+   }
+   case 'snapshot':{
+      d.tick??=d.hud.tick;d.selection=selection;d.camera=camera;d.nextId=nextId
+      try{
+        const status=saves.commit(d.id,d)
+        if(d.id==='local'){slotAvailable=true;lastSaved=d.tick;persistence=status}
+      }catch(e){persistence={...persistence,error:e.message}}
+      break
+   }
+   case 'reset':case 'restored':
+      sentControls='';actionTrace.length=0;deviceTrace.length=0
+      if(d.restoredView){
+        restoring=false
+        replayUntil=d.restoredView.until
+        camera=d.restoredView.camera||baseCamera
+        selection=d.restoredView.selection||[]
+        nextId=d.restoredView.nextId||d.nextId||nextId
+        speed=1
+        resetInput()
+      }
+      tick=hud.tick;previous=0;cut=true
+      change(d.id==='menu'?'menu':d.id==='replay'?'replay':'playing')
+      break
+   case 'invalid':case 'rejected':
+      if(d.id==='load'||d.id==='replay'){
+        restoring=false;previous=0;persistence={...persistence,error:d.reason}
+      }else sample(errors,d.reason)
+      break
+   case 'skip':busy=false;break
+   case 'frame':{
+      busy=false
+      if(!frame||d.sequence!==frame.sequence)break
+      const arrival=now()
+      tick=d.tick
+      if(frame.phase===phase&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
+      if(tick>frame.tick&&frame.phase==='playing'){
+        const signature=JSON.stringify(frame.values)
+        if(frame.pulse||signature!==sentControls){
+          sample(actionTrace,{tick:frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
+          sentControls=frame.pulse?'':signature
+        }
+        input.commit()
+        if(frame.movement&&aim===frame.buffer)for(let i=0;i<2;i++)aim[i]-=frame.movement[i]
+        if(frame.pulse){pending={};pendingCount=0}
+      }
+      if(frame.phase===phase)feedbackReceived(d.interface,frame.events)
+      if(hud?.outcome&&(phase==='playing'||phase==='replay'))change('result')
+      if(phase==='replay'&&tick>=replayUntil)change('paused')
+      if(startup.hidden!==true){
+        firstMenuAt??=arrival
+        // Keep the initial loading indicator until animated autofocus can
+        // receive the first key. An invisible button cannot strand a player.
+        if(!d.interface?.autofocusPending||frame.phase!=='menu'||arrival-firstMenuAt>=1500){
+          startup.hidden=true;surface.focus({preventScroll:true})
+          mark('first-playable',{tick,frame:d.frame,waitingForFocus:!!d.interface?.autofocusPending})
+          audio?.preload().catch(e=>sample(errors,e.message))
+        }
+      }
+      if(startup.hidden)document.body.dataset.phase=frame.phase
+      sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode},120)
+      timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
+        d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence])
+      if(timings.length===16){mark('game-frames',timings);timings=[]}
+      break
+   }
+ }
+}
+function loop(time){
+ requestAnimationFrame(loop)
+ const scan=time-lastDisplay;lastDisplay=time
+ cadence.callback(scan)
+ if(!ready||busy||restoring||document.hidden)return
+ const active=phase==='playing'||phase==='replay'
+ if(!cadence.due(time,active,events.length>0))return
+ const ms=previous?time-previous:0
+ if(previous&&active)sample(intervals,ms,180)
+ previous=time
+ const values=pollDevices(),ui=events
+ events=[];busy=true;lastInput=values
+ // Look deltas are displacements. Apply each to one simulation step and
+ // only retire it when that step commits, including at high refresh rates.
+ let pulse=pendingCount>0&&phase==='playing'?pending:undefined
+ let movement
+ if(cursor.locked&&inGame()&&(aim[0]||aim[1])){
+   movement=aim.map(x=>Math.max(-1,Math.min(1,x)))
+   pulse={...pulse}
+   for(const [i,name] of ['lookX','lookY'].entries()){
+     if(movement[i])pulse[name]=Math.round(1000*Math.max(-1,Math.min(1,(values[name]||0)+movement[i])))/1000
+   }
+ }else aim=[0,0]
+ frame={sequence:++sequence,tick,phase,events:ui,pulse,values,movement,buffer:aim,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0}
+ const activeInput=phase==='playing'?values:undefined
+ const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
+    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+ const args={width:view.width,height:view.height,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
+    speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
+    interface:{model,viewport:view.viewport,timeMs:time,events:ui},
+    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion}
+ send('frame',args);cut=false
+}
+export function inspect(){
+ const frames=intervals.slice().sort((a,b)=>a-b)
+ const pct=p=>frames[Math.floor(p*frames.length)]||0
+ return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
+    persistence,metrics:{load:latestMetrics,resolution:resolution.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
+    camera:phase==='menu'?menuCamera:camera||hud?.play?.camera,
+    ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
+    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:padAdapter.id!==null,trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
+}
+try{
+ if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('This game requires WebGPU on a secure connection or localhost.')
+ view=size()
+ const canvas=surface.transferControlToOffscreen()
+ worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
+ worker.addEventListener('message',receive)
+ worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
+ actions()
+ send('init',{canvas,build,width:view.width,height:view.height,quality:profile,scale:view.scale},[canvas])
+ requestAnimationFrame(loop)
+}catch(e){fatal(e.message)}

@@ -1,0 +1,502 @@
+//! Local-space models shared by the native cooker and the WebGPU player.
+//! Geometry and animation keys are binary payloads in the verified foundation
+//! page. The manifest carries topology, material parameters and clip ranges.
+use crate::*;
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
+
+pub use world::visual::evaluator::*;
+mod address;
+mod validation;
+const MAX_PROXY_BOXES: usize = 24;
+#[cfg(feature = "cook")]
+mod identity;
+mod morph;
+pub use morph::*;
+#[cfg(feature = "cook")]
+mod shape;
+#[cfg(feature = "cook")]
+pub use shape::build as primitive;
+#[cfg(feature = "cook")]
+mod cook;
+#[cfg(feature = "cook")]
+mod proxy;
+#[cfg(feature = "cook")]
+mod soles;
+#[cfg(feature = "cook")]
+pub use soles::{SoleProbe, SoleSurface};
+#[cfg(feature = "cook")]
+pub use cook::compile;
+
+pub const MAX_PARTS: usize = 65_536;
+const MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
+const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ2");
+
+/// Distinct from the older scenery format. Float UVs preserve repeat and
+/// mirrored islands. Normalized weights sum to 255, including rigid vertices.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct ModelVertex {
+    pub pos: [f32; 3],
+    pub normal: [i8; 4],
+    pub color: [u8; 4],
+    pub joints: [u16; 4],
+    pub uv: [f32; 2],
+    pub weights: [u8; 4],
+}
+impl ModelVertex {
+    pub fn new(p: Vec3, n: Vec3, uv: Vec2) -> Self {
+        Self {
+            pos: p.to_array(),
+            normal: n
+                .normalize_or(Vec3::Y)
+                .extend(0.)
+                .to_array()
+                .map(|v| (v * 127.).round() as i8),
+            color: [255; 4],
+            joints: [0; 4],
+            uv: uv.to_array(),
+            weights: [255, 0, 0, 0],
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Stream {
+    pub vertices: Vec<ModelVertex>,
+    pub indices: Vec<u32>,
+    pub keys: Vec<Key>,
+    pub deltas: Vec<MorphDelta>,
+}
+impl Stream {
+    pub fn byte_len(&self) -> usize {
+        if self.vertices.is_empty() {
+            return 0;
+        }
+        16 + self.vertices.len() * std::mem::size_of::<ModelVertex>()
+            + self.indices.len() * 4
+            + self.keys.len() * std::mem::size_of::<Key>()
+            + if self.deltas.is_empty() {
+                0
+            } else {
+                4 + self.deltas.len() * std::mem::size_of::<MorphDelta>()
+            }
+    }
+    pub fn write(&self, out: &mut Vec<u8>) {
+        if self.vertices.is_empty() {
+            return;
+        }
+        let header = [
+            if self.deltas.is_empty() {
+                MAGIC
+            } else {
+                MORPH_MAGIC
+            },
+            self.vertices.len() as u32,
+            self.indices.len() as u32,
+            self.keys.len() as u32,
+        ];
+        out.extend_from_slice(bytemuck::cast_slice(&header));
+        out.extend_from_slice(bytemuck::cast_slice(&self.vertices));
+        out.extend_from_slice(bytemuck::cast_slice(&self.indices));
+        out.extend_from_slice(bytemuck::cast_slice(&self.keys));
+        if !self.deltas.is_empty() {
+            out.extend_from_slice(&(self.deltas.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&self.deltas));
+        }
+    }
+    pub fn read(mut bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        fn read<T: Pod>(bytes: &mut &[u8], count: usize) -> Result<Vec<T>, String> {
+            let size = count
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or("model data overflow")?;
+            let (source, tail) = bytes
+                .split_at_checked(size)
+                .ok_or("truncated model stream")?;
+            let mut items = vec![T::zeroed(); count];
+            bytemuck::cast_slice_mut(&mut items).copy_from_slice(source);
+            *bytes = tail;
+            Ok(items)
+        }
+        let h = read::<u32>(&mut bytes, 4)?;
+        if !matches!(h[0], MAGIC | MORPH_MAGIC)
+            || h[1] as usize > scene::MAX_VERTICES
+            || h[2] as usize > scene::MAX_INDICES
+            || h[3] as usize > MAX_KEYS
+            || h[1] == 0
+            || h[2] == 0
+            || h[2] % 3 != 0
+        {
+            return Err("invalid visual stream header".into());
+        }
+        let stream = Self {
+            vertices: read(&mut bytes, h[1] as usize)?,
+            indices: read(&mut bytes, h[2] as usize)?,
+            keys: read(&mut bytes, h[3] as usize)?,
+            deltas: if h[0] == MORPH_MAGIC {
+                let count = read::<u32>(&mut bytes, 1)?[0] as usize;
+                if !(1..=MAX_MORPH_DELTAS).contains(&count) {
+                    return Err("invalid morph delta count".into());
+                }
+                read(&mut bytes, count)?
+            } else {
+                vec![]
+            },
+        };
+        if !bytes.is_empty() {
+            return Err("trailing visual bytes".into());
+        }
+        stream.validate()?;
+        Ok(stream)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.vertices.len() > scene::MAX_VERTICES
+            || self.indices.len() > scene::MAX_INDICES
+            || self.keys.len() > MAX_KEYS
+            || self.deltas.len() > MAX_MORPH_DELTAS
+            || self.indices.len() % 3 != 0
+            || self
+                .indices
+                .iter()
+                .any(|&i| i as usize >= self.vertices.len())
+        {
+            return Err("invalid visual geometry range".into());
+        }
+        if self.vertices.iter().any(|v| {
+            v.pos.iter().chain(&v.uv).any(|x| !x.is_finite())
+                || v.normal[..3] == [0, 0, 0]
+                || v.weights.iter().map(|&w| w as u16).sum::<u16>() != 255
+        }) || self
+            .keys
+            .iter()
+            .any(|k| !k.time.is_finite() || k.value.iter().any(|x| !x.is_finite()))
+        {
+            return Err("invalid visual vertex or animation key".into());
+        }
+        Ok(())
+    }
+}
+
+/// A visual's preorder sequence of non-group parts resolves to this sequence
+/// of model slots. Entity IDs and hierarchy remain in the world for inspection.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Catalog {
+    pub models: Vec<Model>,
+    pub slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hierarchy: Vec<crate::refinement::Group>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub conventional: std::collections::BTreeMap<u32,String>,
+}
+impl Catalog {
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.models.is_empty() && self.hierarchy.is_empty()
+    }
+    pub fn validate(&self, stream: &Stream) -> Result<(), String> {
+        if self.slots.len() > MAX_PARTS
+            || self.models.len() > MAX_PARTS
+            || self.slots.iter().any(|&i| i as usize >= self.models.len())
+        {
+            return Err("invalid visual model slot".into());
+        }
+        let mut indices = 0usize;
+        let mut deltas = 0usize;
+        let support = self.hierarchy.iter().map(|g|((g.slot,g.piece),g.support_indices()))
+            .collect::<std::collections::BTreeMap<_,_>>();
+        for (slot,model) in self.models.iter().enumerate() {
+            for (part,piece) in model.pieces.iter().enumerate() {
+                if let Some(span) = &piece.morph {
+                    if span.first as usize != deltas {
+                        return Err(model.issue(part,"overlapping blend shapes"));
+                    }
+                    deltas = deltas.saturating_add(span.count());
+                }
+                if piece.first as usize != indices {
+                    return Err(model.issue(part,format_args!("overlapping visual geometry at first {}, expected {indices}",piece.first)));
+                }
+                indices = indices
+                    .checked_add(piece.count as usize)
+                    .and_then(|n|n.checked_add(support.get(&(slot as u32,part as u32)).copied().unwrap_or(0) as usize))
+                    .filter(|&n| n <= stream.indices.len())
+                    .ok_or_else(|| model.issue(part,"excess visual geometry in index range or support"))?;
+            }
+            model.validate(stream)?;
+        }
+        if indices != stream.indices.len() {
+            return Err("missing visual geometry".into());
+        }
+        self.validate_addresses(stream)?;
+        if deltas != stream.deltas.len()
+            || deltas.saturating_add(self.detail_deltas()) > MAX_MORPH_DELTAS
+        {
+            return Err("missing or excessive blend shape geometry".into());
+        }
+        let mut morph_rows = 0usize;
+        let mut parts = 0usize;
+        let mut joints = 0usize;
+        let mut nodes = 0usize;
+        for &slot in &self.slots {
+            let model = &self.models[slot as usize];
+            parts += model.pieces.len();
+            joints += model.rig.joint_count();
+            nodes += model.rig.nodes.len();
+            morph_rows += model.morph_rows();
+            if morph_rows > MAX_MORPH_ROWS {
+                return Err("placed morph targets exceed scene capacity".into());
+            }
+            if parts > MAX_PARTS || joints > MAX_PALETTE || nodes > MAX_PALETTE {
+                return Err("placed visual parts or poses exceed scene capacity".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Model {
+    pub source: String,
+    /// Immutable asset-local binding before atlas, cluster or catalog remap.
+    /// Cluster hierarchies replace the source topology and must be excluded
+    /// when resolving a writable vertex address by this ID.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mesh_id: String,
+    #[serde(default, skip_serializing_if = "address::zero")]
+    pub vertex_base: u32,
+    #[serde(default, skip_serializing_if = "address::zero")]
+    pub vertex_count: u32,
+    /// Fine streams start at vertex zero within their own page.
+    #[serde(default, skip_serializing_if = "address::zero")]
+    pub detail_vertex_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
+    pub pieces: Vec<Piece>,
+    #[serde(default, skip_serializing_if = "Rig::is_empty")]
+    pub rig: Rig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<[f32; 16]>,
+}
+impl Model {
+    pub fn validate_detail(&self, stream: &Stream) -> Result<(), String> {
+        if !self.mesh_id.is_empty() && self.detail_vertex_count as usize != stream.vertices.len() {
+            return Err("visual detail vertex count mismatch".into());
+        }
+        let Some(detail) = &self.detail else {
+            if !stream.vertices.is_empty() {
+                return Err("unbound detail data".into());
+            }
+            return Ok(());
+        };
+        if detail.ranges.len() != self.pieces.len() || !stream.keys.is_empty() {
+            return Err("detail coverage mismatch".into());
+        }
+        let mut next = 0usize;
+        let mut deltas = 0usize;
+        for (part, (piece, &[start, count])) in self.pieces.iter().zip(&detail.ranges).enumerate() {
+            if start as usize != next || count == 0 || count % 3 != 0 {
+                return Err(self.issue(part,format_args!("invalid detail range with first {start}, count {count}, expected first {next} and complete triangles")));
+            }
+            next = next
+                .checked_add(count as usize)
+                .filter(|&end| end <= stream.indices.len())
+                .ok_or_else(|| self.issue(part,"detail range overflow"))?;
+            piece.validate_morph(
+                stream,
+                true,
+                &stream.indices[start as usize..next],
+                &self.rig,
+            ).map_err(|error|self.issue(part,error))?;
+            if let Some(span) = &piece.detail_morph {
+                if span.first as usize != deltas {
+                    return Err(self.issue(part,"overlapping detail morphs"));
+                }
+                deltas += span.count();
+            }
+            if let Some(i) = piece.skin {
+                let n = self.rig.skins.get(i).ok_or_else(|| self.issue(part,"invalid detail skin"))?.joints.len();
+                if stream.indices[start as usize..next].iter().any(|&k| {
+                    stream
+                        .vertices
+                        .get(k as usize)
+                        .is_none_or(|v| v.joints.iter().any(|&j| j as usize >= n))
+                }) {
+                    return Err(self.issue(part,"invalid detail joint"));
+                }
+            }
+        }
+        if next != stream.indices.len() || deltas != stream.deltas.len() {
+            return Err("incomplete detail model".into());
+        }
+        Ok(())
+    }
+    pub fn validate(&self, stream: &Stream) -> Result<(), String> {
+        self.validate_address(stream)?;
+        if self.pieces.is_empty()
+            || self.pieces.len() > MAX_PARTS
+            || self
+                .correction
+                .as_ref()
+                .is_some_and(|v| !Mat4::from_cols_array(v).is_finite())
+        {
+            return Err("invalid model geometry or coordinate transform".into());
+        }
+        self.rig.validate(&stream.keys)?;
+        if !self.rig.morphs.is_empty() {
+            let bound = self
+                .pieces
+                .iter()
+                .filter(|p| p.morph.is_some())
+                .filter_map(|p| p.node)
+                .collect::<std::collections::BTreeSet<_>>();
+            if self.rig.morphs.keys().any(|n| !bound.contains(n)) {
+                return Err("unbound blend shape set".into());
+            }
+        }
+        if let Some(detail) = &self.detail {
+            if detail.ranges.len() != self.pieces.len()
+                || !(1.0..=8192.).contains(&detail.threshold)
+            {
+                return Err("invalid detail model ranges".into());
+            }
+        }
+        for (part,piece) in self.pieces.iter().enumerate() {
+            let end = self.checked_end(part,piece,stream.indices.len())?;
+            piece.validate_morph(
+                stream,
+                false,
+                &stream.indices[piece.first as usize..end],
+                &self.rig,
+            ).map_err(|error|self.issue(part,error))?;
+            if self.detail.is_some() && piece.morph.is_some() != piece.detail_morph.is_some()
+                || self.detail.is_none() && piece.detail_morph.is_some()
+            {
+                return Err(self.issue(part,"detail morph metadata mismatch"));
+            }
+            if let Some(skin) = piece.skin {
+                let count = self.rig.skins[skin].joints.len();
+                if stream.indices[piece.first as usize..end].iter().any(|&i| {
+                    stream
+                        .vertices
+                        .get(i as usize)
+                        .is_none_or(|v| v.joints.iter().any(|&j| j as usize >= count))
+                }) {
+                    return Err(self.issue(part,"model references a missing joint"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Detail {
+    pub page: u32,
+    pub threshold: f32,
+    pub ranges: Vec<[u32; 2]>,
+}
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Piece {
+    pub first: u32,
+    pub count: u32,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<[[f32; 3]; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph: Option<MorphSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_morph: Option<MorphSpan>,
+    #[serde(default, skip_serializing_if = "Finish::is_default")]
+    pub material: Finish,
+}
+impl Piece {
+    pub fn measure(stream: &Stream, first: usize) -> Result<Self, String> {
+        let indices = stream
+            .indices
+            .get(first..)
+            .filter(|i| !i.is_empty())
+            .ok_or("model has no triangles")?;
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = -lo;
+        for &i in indices {
+            let pos = Vec3::from_array(
+                stream
+                    .vertices
+                    .get(i as usize)
+                    .ok_or("model index out of range")?
+                    .pos,
+            );
+            lo = lo.min(pos);
+            hi = hi.max(pos);
+        }
+        Ok(Self {
+            first: first as u32,
+            count: indices.len() as u32,
+            min: lo.to_array(),
+            max: hi.to_array(),
+            ..Default::default()
+        })
+    }
+}
+
+/// All factors are linear. Texture indices refer to the streamed material table.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Finish {
+    pub color: [f32; 4],
+    pub roughness: f32,
+    pub metallic: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shading: Option<world::shading::Shading>,
+    pub glow: [f32; 3],
+    pub texture: Option<u32>,
+    pub emissive_map: Option<u32>,
+    /// Linear mean radiance multiplier. Older packages can recover this from
+    /// the base tile when loading a model with a mapped emissive channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emissive_average: Option<[f32; 3]>,
+    pub cutoff: f32,
+    pub blend: bool,
+    pub repeat: f32,
+    pub average: [f32; 3],
+}
+impl Default for Finish {
+    fn default() -> Self {
+        Self {
+            color: [1.; 4],
+            roughness: 0.55,
+            metallic: 0.,
+            shading: None,
+            glow: [0.; 3],
+            texture: None,
+            emissive_map: None,
+            emissive_average: None,
+            cutoff: 0.,
+            blend: false,
+            repeat: 1.,
+            average: [1.; 3],
+        }
+    }
+}
+impl Finish {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[cfg(feature = "cook")]
+#[derive(Default, Debug)]
+pub struct Imported {
+    pub model: Model,
+    pub stream: Stream,
+    pub detail: Stream,
+}
+
+#[cfg(all(test, feature = "cook"))]
+mod tests;

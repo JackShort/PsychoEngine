@@ -1,0 +1,576 @@
+use super::*;
+use world::Presentation;
+
+fn project(entities: Value) -> Project {
+    let mut p = world::fixtures::example();
+    p.game.terrain = Some(world::Terrain::default());
+    p.scene.entities = serde_json::from_value(entities).unwrap();
+    p
+}
+fn camera() -> View {
+    View {
+        eye: vec3(0., 0., 10.),
+        clip: Mat4::from_scale(Vec3::splat(0.05)),
+        px: 700.,
+        compact: false,
+    }
+}
+fn triangle(manifest: &mut Manifest, stream: &mut Stream, name: &str) {
+    let first = stream.indices.len();
+    for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+        stream.indices.push(stream.vertices.len() as u32);
+        stream
+            .vertices
+            .push(ModelVertex::new(pos, Vec3::Z, Vec2::ZERO));
+    }
+    manifest.visuals.models.push(Model {
+        source: name.into(),
+        pieces: vec![Piece::measure(stream, first).unwrap()],
+        ..Default::default()
+    });
+}
+
+#[test]
+fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
+    let p = project(
+        json!([{"id":"shape","name":"Shape","components":{"Driver":{},"Visual":{"kind":"model","asset":"shape"}}}]),
+    );
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "shape");
+    m.visuals.slots = vec![0];
+    let model = &mut m.visuals.models[0];
+    model.rig.nodes.push(Node {
+        name: "face".into(),
+        ..Default::default()
+    });
+    model.rig.morphs.insert(
+        0,
+        vec![MorphTarget {
+            name: "up".into(),
+            weight: 0.,
+        }],
+    );
+    model.pieces[0].node = Some(0);
+    model.pieces[0].morph = Some(MorphSpan {
+        vertex: 0,
+        vertices: 3,
+        first: 0,
+        scales: vec![2.],
+    });
+    g.deltas = vec![MorphDelta::pack(Vec3::Y * 2., Vec3::ZERO, 2.); 3];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    for (reset, now, old) in [
+        (true, 0.5f32, 0.5f32),
+        (false, -0.5, 0.5),
+        (false, 0., -0.5),
+        (false, 0., 0.),
+        (true, 1., 1.),
+    ] {
+        let actor = Presentation {
+            animation: Some(
+                serde_json::from_value(
+                    json!({"morphs":[{"node":"face","target":"up","weight":now}]}),
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        plan.extract(&m.visuals, &camera(), 0., reset, true, 16, None, |_| {
+            Some(actor.clone())
+        });
+        assert_eq!(plan.stats.morph_controls, 1);
+        assert_eq!(plan.instances.len(), 2);
+        assert_eq!(plan.instances[0].meta, plan.instances[1].meta);
+        assert_eq!(plan.instances[0].meta[3] & 255, NO_LAYER);
+        assert!((plan.proxies[0].min[1] - 2. * now).abs() < 0.03);
+        let active = now != 0. || old != 0.;
+        assert_eq!(plan.instances[0].meta[3] >> 8, active as u32);
+        if active {
+            assert_eq!(plan.morphs.rows[0], [0, 1, 3, 0]);
+            assert_eq!(
+                plan.morphs.rows[1],
+                [8, 2f32.to_bits(), now.to_bits(), old.to_bits()]
+            );
+        } else {
+            assert!(plan.morphs.rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn child_follows_driver_through_static_ancestors_and_resets_motion_after_hide() {
+    let p = project(json!([
+        {"id":"root","name":"root","components":{"Driver":{}}},
+        {"id":"link","name":"link","parent":"root","components":{"Transform":{"translation":[1,0,0]}}},
+        {"id":"tip","name":"tip","parent":"link","components":{
+            "Transform":{"translation":[0,2,0]},"Visual":{"translation":[0,1,0],"parts":[
+                {"kind":"box","translation":[0,0,3],"emission":2},{"kind":"box","visible":false}
+            ]}
+        }}
+    ]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "box");
+    manifest.visuals.slots = vec![0, 0];
+    let mut planner = Planner::new(&p, &manifest, &mut stream).unwrap();
+    let mut pose = Presentation {
+        rotation: Quat::from_rotation_y(FRAC_PI_2).to_array(),
+        scale: [2.; 3],
+        translation: [2., 0., 0.],
+        ..Default::default()
+    };
+    planner.extract(&manifest.visuals, &camera(), 0., true, true, 128, None, |id| {
+        assert_eq!(id, "root");
+        Some(pose.clone())
+    });
+    assert_eq!(planner.stats.submitted, 1);
+    assert_eq!(planner.stats.shadow, 1);
+    assert_eq!(planner.marks[0]["controller"], "root");
+    let frame = planner.instances[0];
+    assert_eq!(frame.meta[0], 2002);
+    assert_eq!(frame.previous, frame.current);
+    let origin = Vec3::from_array(frame.current.map(|v| v.w));
+    assert!(origin.abs_diff_eq(vec3(8., 6., -2.), 0.0001));
+    assert_eq!(planner.proxies[0].max[3], 2.);
+    pose.translation[0] = 3.;
+    planner.extract(&manifest.visuals, &camera(), 0., false, false, 128, None, |_| {
+        Some(pose.clone())
+    });
+    assert_eq!(planner.instances[0].previous, frame.current);
+    assert!((planner.instances[0].current[0].w - 9.).abs() < 0.0001);
+    pose.visible = false;
+    planner.extract(&manifest.visuals, &camera(), 0., false, false, 128, None, |_| {
+        Some(pose.clone())
+    });
+    assert!(planner.instances.is_empty() && planner.proxies.is_empty());
+    assert_eq!(planner.stats.hidden, 1);
+    pose.visible = true;
+    pose.translation[0] = 4.;
+    planner.extract(&manifest.visuals, &camera(), 0., false, false, 128, None, |_| {
+        Some(pose.clone())
+    });
+    assert_eq!(planner.instances[0].previous, planner.instances[0].current);
+}
+
+#[test]
+fn translucency_sorts_back_to_front_and_proxy_overflow_prioritizes_emission() {
+    let p = project(
+        json!([{"id":"test","name":"test","components":{"Visual":{"parts":[
+            {"kind":"box","opacity":0.72,"translation":[0,0,3],"castsShadow":false},
+            {"kind":"box","opacity":0.68,"translation":[0,0,-2],"emission":80},
+            {"kind":"box","opacity":0.21,"translation":[0,0,1]}
+        ]}}}]),
+    );
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "box");
+    manifest.visuals.slots = vec![0, 0, 0];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &camera(), 0., true, false, 1, None, |_| None);
+    assert!(plan.opaque.draws.is_empty());
+    assert_eq!(plan.transparent.draws.len(), 1);
+    assert_eq!(plan.transparent.draws[0].instances, 0..3);
+    assert_eq!(plan.stats.transparent, 3);
+    assert_eq!(
+        plan.instances
+            .iter()
+            .take(3)
+            .map(|v| v.current[2].w)
+            .collect::<Vec<_>>(),
+        [-2., 1., 3.]
+    );
+    assert_eq!(plan.stats.shadow, 2);
+    assert_eq!(plan.proxies.len(), 1);
+    assert_eq!(plan.stats.omitted_proxies, 1);
+    assert_eq!(plan.proxies[0].max[3], 80.);
+}
+
+#[test]
+fn animation_previous_pose_script_override_detail_and_camera_seek() {
+    let p = project(
+        json!([{"id":"rig","name":"Rig","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"move"}}}]),
+    );
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "rig");
+    manifest.visuals.slots = vec![0];
+    manifest.pages.push(scene::Page {
+        id: 32,
+        visual_vertices: 3,
+        visual_indices: 3,
+        ..Default::default()
+    });
+    let model = &mut manifest.visuals.models[0];
+    model.detail = Some(Detail {
+        page: 32,
+        threshold: 95.,
+        ranges: vec![[0, 3]],
+    });
+    model.pieces[0].skin = Some(0);
+    model.rig.nodes.push(Node::default());
+    model.rig.skins.push(Skin {
+        joints: vec![0],
+        inverse: vec![Mat4::IDENTITY.to_cols_array()],
+    });
+    model.rig.clips.push(Clip {
+        name: "move".into(),
+        length: 1.,
+        channels: vec![Channel {
+            node: 0,
+            path: Path::Translation,
+            curve: Curve::Linear,
+            first: 0,
+            count: 2,
+        }],
+    });
+    stream.keys = vec![
+        Key {
+            time: 0.,
+            value: [0.; 4],
+        },
+        Key {
+            time: 1.,
+            value: [2., 0., 0., 0.],
+        },
+    ];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    let mut state = Presentation {
+        clip: Some("move".into()),
+        seconds: 0.25,
+        ..Default::default()
+    };
+    plan.extract(&manifest.visuals, &camera(), 0., true, true, 32, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.requests, BTreeSet::from([32]));
+    assert_eq!(plan.stats.skinned, 1);
+    assert_eq!(plan.instances[0].meta[1], 1);
+    assert_eq!(plan.joints[0].current.w_axis.x, 0.5);
+    assert_eq!(plan.joints[0].previous, plan.joints[0].current);
+    plan.models[0].loaded = Some(3);
+    state.seconds = 0.75;
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 32, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.joints[0].previous.w_axis.x, 0.5);
+    assert_eq!(plan.joints[0].current.w_axis.x, 1.5);
+    assert_eq!(plan.stats.high, 1);
+    assert_eq!(plan.opaque.draws[0].indices, 3..6);
+    state.seconds = 0.12;
+    plan.extract(&manifest.visuals, &camera(), 0., true, false, 32, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.joints[0].previous, plan.joints[0].current);
+    state.clip = None;
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 32, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.joints[0].current, Mat4::IDENTITY);
+    state.clip = Some("absent".into());
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 32, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.stats.missing_clips, 1);
+    assert!(plan.requests.is_empty());
+}
+
+#[test]
+fn many_textured_models_batch_by_geometry_and_keep_stable_instance_ids() {
+    assert_eq!(std::mem::size_of::<Object>(), 160);
+    assert_eq!(std::mem::size_of::<Joint>(), 128);
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    let mut entities = vec![];
+    for id in 0..40u32 {
+        let model = format!("model-{id}");
+        triangle(&mut manifest, &mut stream, &model);
+        manifest.visuals.models[id as usize].pieces[0]
+            .material
+            .texture = Some(50 + id);
+        manifest.materials.push(material::Layer {
+            digest: None,
+            detail_edge: None,
+            id: model.clone(),
+            slot: 50 + id,
+            flags: material::MODEL,
+            average: None,
+            coverage: None,
+        });
+        for k in 0..3 {
+            manifest.visuals.slots.push(id);
+            entities.push(json!({"id":format!("e-{id}-{k}"),"name":model,"components":{"Visual":{"kind":"model","asset":model,"translation":[k,0,0]}}}));
+        }
+    }
+    let mut plan = Planner::new(&project(Value::Array(entities)), &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &camera(), 0., true, false, 128, None, |_| None);
+    assert_eq!(plan.stats.submitted, 120);
+    assert_eq!(plan.opaque.draws.len(), 40);
+    assert_eq!(plan.shadow.draws.len(), 40);
+    let mut seen = BTreeSet::new();
+    for instance in plan.instances.iter().take(120) {
+        assert!(seen.insert(instance.meta[0]));
+        assert_eq!(instance.meta[2], 50 + (instance.meta[0] - 2000) / 3);
+    }
+}
+
+#[test]
+fn named_surface_albedo_reaches_primitive_and_model_proxies() {
+    let p = project(
+        json!([{"id":"pair","name":"Pair","components":{"Visual":{"parts":[
+            {"kind":"box","material":"tile"},
+            {"kind":"model","asset":"ornament","material":"tile"}
+        ]}}}]),
+    );
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "box");
+    triangle(&mut manifest, &mut stream, "ornament");
+    manifest.visuals.slots = vec![0, 1];
+    manifest.visuals.models[1].pieces[0].material.average = [1., 0., 1.];
+    manifest.materials.push(material::Layer {
+        digest: None,
+        detail_edge: None,
+        id: "tile".into(),
+        slot: 12,
+        flags: 0,
+        average: Some([0.5, 0.25, 0.125]),
+        coverage: None,
+    });
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| None);
+    assert_eq!(plan.proxies.len(), 2);
+    for b in &plan.proxies {
+        assert_eq!(b.albedo, [0.375, 0.1875, 0.09375, 0.]);
+    }
+}
+
+#[test]
+fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
+    let p = project(json!([{"id":"rig","name":"Rig","components":{
+        "Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"lift"}
+    }}]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "rig");
+    manifest.visuals.slots = vec![0];
+    manifest.materials.push(material::Layer {
+        digest: None,
+        detail_edge: None,
+        id: "emission".into(),
+        slot: 3,
+        flags: material::MODEL,
+        average: None,
+        coverage: None,
+    });
+    for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+        stream.indices.push(stream.vertices.len() as u32);
+        let mut vertex = ModelVertex::new(pos + Vec3::Y * 2., Vec3::Z, Vec2::ZERO);
+        vertex.joints[0] = 1;
+        stream.vertices.push(vertex);
+    }
+    let model = &mut manifest.visuals.models[0];
+    let mut piece = Piece::measure(&stream, 0).unwrap();
+    piece.skin = Some(0);
+    piece.material.glow = [8., 4., 2.];
+    piece.material.emissive_map = Some(3);
+    piece.material.emissive_average = Some([0.05, 0.5, 0.3]);
+    model.pieces[0] = piece;
+    model.rig.nodes = vec![Node::default(), Node::default()];
+    model.rig.skins.push(Skin {
+        joints: vec![0, 1],
+        inverse: vec![Mat4::IDENTITY.to_cols_array(); 2],
+    });
+    model.rig.clips.push(Clip {
+        name: "lift".into(),
+        length: 1.,
+        channels: vec![Channel {
+            node: 1,
+            path: Path::Translation,
+            curve: Curve::Linear,
+            first: 0,
+            count: 2,
+        }],
+    });
+    stream.keys = vec![
+        Key {
+            time: 0.,
+            value: [0.; 4],
+        },
+        Key {
+            time: 1.,
+            value: [0., 4., 0., 0.],
+        },
+    ];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    let state = Presentation {
+        clip: Some("lift".into()),
+        seconds: 0.5,
+        ..Default::default()
+    };
+    plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.proxies.len(), 2);
+    assert_eq!(plan.proxies[0].max[1], 1.);
+    assert_eq!(plan.proxies[1].min[1], 4.);
+    assert_eq!(plan.proxies[1].max[3], 2.);
+    // The triangle covers half the envelope. Its emitted power is independent.
+    assert_eq!(plan.proxies[1].albedo, [0.2, 1., 0.3, -0.5]);
+    assert_eq!(plan.instances[0].glow.truncate(), vec3(8., 4., 2.));
+    let bright = plan.proxies[1].albedo;
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 10, None, |_| {
+        Some(Presentation {
+            emission: 0.5,
+            ..state.clone()
+        })
+    });
+    assert_eq!(plan.proxies[1].albedo[..3], bright[..3]);
+    assert_eq!(plan.proxies[1].albedo, bright);
+    assert_eq!(plan.proxies[1].max[3], 1.);
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 1, None, |_| {
+        Some(state.clone())
+    });
+    assert_eq!(plan.proxies.len(), 1);
+    assert_eq!(plan.proxies[0].min[1], 0.);
+    assert_eq!(plan.proxies[0].max[1], 5.);
+    assert!((plan.proxies[0].albedo[3] + 1. / 3.).abs() < 1e-6);
+}
+
+#[test]
+fn cutout_threshold_and_actor_fade_are_independent() {
+    let p = project(json!([{"id":"cutout","name":"Cutout","components":{
+        "Driver":{},"Visual":{"kind":"model","asset":"leaf"}
+    }}]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "leaf");
+    manifest.visuals.slots = vec![0];
+    let finish = &mut manifest.visuals.models[0].pieces[0].material;
+    finish.cutoff = 0.3;
+    finish.color[3] = 0.5;
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| {
+        Some(Presentation::default())
+    });
+    assert_eq!(plan.stats.submitted, 1);
+    assert_eq!(plan.stats.transparent, 0);
+    assert_eq!(plan.instances[0].glow.w, 0.6);
+    assert_eq!(plan.instances[0].tint.w, 1.);
+    let fade = Presentation {
+        opacity: 0.75,
+        ..Default::default()
+    };
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 10, None, |_| {
+        Some(fade.clone())
+    });
+    assert_eq!(plan.stats.transparent, 1);
+    assert_eq!(plan.instances[0].glow.w, 0.6);
+    assert_eq!(plan.instances[0].tint.w, 0.75);
+    manifest.visuals.models[0].pieces[0].material.cutoff = 0.7;
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 10, None, |_| {
+        Some(fade.clone())
+    });
+    assert_eq!(plan.stats.submitted, 0);
+    assert!(plan.proxies.is_empty() && plan.instances.is_empty());
+}
+#[test]
+fn coating_and_pane_keep_layer_references_and_gi_visibility() {
+    let p = project(
+        json!([{"id":"facade","name":"Facade","components":{"Visual":{"parts":[
+            {"kind":"model","asset":"panel"},
+            {"kind":"model","asset":"panel","shading":{"family":"clearcoat","roughness":0.2}},
+            {"kind":"model","asset":"panel","shading":{"family":"standard"}}
+        ]}}}]),
+    );
+    let mut m = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut m, &mut stream, "panel");
+    m.visuals.slots = vec![0, 0, 0];
+    m.visuals.models[0].pieces[0].material.shading = Some(world::shading::Shading {
+        family: world::shading::Family::Glass,
+        ..Default::default()
+    });
+    let mut plan = Planner::new(&p, &m, &mut stream).unwrap();
+    plan.extract(&m.visuals, &camera(), 0., true, false, 12, None, |_| None);
+    assert_eq!(plan.stats.transparent, 1);
+    assert_eq!(plan.stats.families, [1, 1, 1, 0, 0, 0, 0]);
+    assert!(
+        plan.instances
+            .iter()
+            .all(|v| v.meta[2] & 255 == NO_LAYER && v.meta[3] == NO_LAYER)
+    );
+    assert_eq!(
+        plan.instances[plan.transparent.draws[0].instances.start as usize].meta[2] >> 8 & 7,
+        2
+    );
+    assert_eq!(
+        plan.proxies
+            .iter()
+            .filter(|b| b.albedo[3] < 0. && b.albedo[3] > -0.22)
+            .count(),
+        1
+    );
+}
+
+#[path="visual_clock_tests.rs"]
+mod shared_clocks;
+#[test]
+fn skin_region_preserves_solid_walls_but_does_not_fill_empty_space() {
+    let quad = |region: &mut SkinRegion, p: Vec3, a: Vec3, b: Vec3| {
+        region.add(p, p + a, p + b);
+        region.add(p + b, p + a, p + a + b);
+    };
+    for scale in [0.125, 1., 32.] {
+        let mut patch = SkinRegion::default();
+        let dx = vec3(2. * scale, 0., 0.);
+        let dy = vec3(0., 3. * scale, 0.);
+        let dz = vec3(0., 0., scale);
+        quad(&mut patch, Vec3::ZERO, dx, dy);
+        assert_eq!(patch.coverage(), 1.);
+        for (a, b, c) in [(dx, dy, dz), (dx, dz, dy), (dy, dz, dx)] {
+            quad(&mut patch, c, b, a);
+            quad(&mut patch, Vec3::ZERO, a, b);
+        }
+        assert_eq!(patch.coverage(), 1.);
+        let mut pair = SkinRegion::default();
+        quad(&mut pair, Vec3::ZERO, dx, dy);
+        quad(&mut pair, 15. * dx, dx, -dy);
+        assert_eq!(pair.coverage(), 1. / 16.);
+        let mut empty = SkinRegion::default();
+        empty.add(Vec3::ZERO, dx, dx);
+        assert_eq!(empty.coverage(), 0.);
+    }
+}
+
+#[test]
+fn skinned_proxy_coverage_tracks_detail_without_losing_coarse_culling_bounds() {
+    let mut m = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut m, &mut stream, "beam");
+    let model = &mut m.visuals.models[0];
+    model.rig.nodes = vec![Node::default()];
+    model.rig.skins.push(Skin {
+        joints: vec![0],
+        inverse: vec![Mat4::IDENTITY.to_cols_array()],
+    });
+    model.pieces[0].skin = Some(0);
+    let piece = &model.pieces[0];
+    let mut volume = Volume::new(piece, &stream, model);
+    assert_eq!(volume.coverage, 0.5);
+    let previous = volume.bones[0].1;
+    for x in [0., 15.] {
+        for pos in [Vec3::ZERO, Vec3::X, Vec3::Y] {
+            stream.indices.push(stream.vertices.len() as u32);
+            stream.vertices.push(ModelVertex::new(
+                pos + x * Vec3::X, Vec3::Z, Vec2::ZERO
+            ));
+        }
+    }
+    volume.include_skin(piece, &stream, model, [3, 6]);
+    assert_eq!(volume.coverage, 1. / 16.);
+    assert_eq!(volume.occluders.len(), 1);
+    assert_eq!(volume.occluders[0].2, volume.coverage);
+    assert_eq!(volume.bones[0].1.lo, previous.lo);
+    assert_eq!(volume.bones[0].1.hi, vec3(16., 1., 0.));
+}

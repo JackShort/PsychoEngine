@@ -1,0 +1,116 @@
+# Authoring gameplay with Psychoscript
+
+A project defines its controls, components, events, behavior bindings and visual interface. The Rust runtime validates write requests and advances fixed ticks at 60 Hz. The authoring VM submits async tool calls. A gameplay module returns synchronous handlers. Its only persistent data is engine-owned state, references, timers, inputs, messages, components and random streams.
+
+See [shared libraries](libraries.md) for reusable gameplay functions and the inventory, ability, dialogue and quest kit.
+
+## Build a working example
+
+Run these from the engine directory after building the CLI and Wasm player. Choose an unused output directory. The Python client sends the same operations exposed over MCP. `scripts/author.py` expands shared project files, calls `project.create` with the blank template, submits a Psychoscript program to `script.run`, installs UI via `ui.set`, syncs the workspace, builds, verifies, exports and plays the project's routes.
+
+```sh
+python3 scripts/author.py tests/fixtures/echo.psy --out target/example-echo --browser
+python3 tests/sdk.py --folder target/gate-12
+```
+
+The [project](../tests/fixtures/echo.psy) binds one pressure-plate behavior to two pads. Its [game script](../tests/fixtures/echo.game.psy) records motion, allocates a copy and sends it the path. A [rewind behavior](../tests/fixtures/echo.modules/rewind.psy) consumes positions in reverse, holds for a configurable duration and expires. The [interface](../tests/fixtures/echo.ui/game.jsx) shows the remaining time and the state of each pad. The project's scripts own the rule for opening the gate. Hold Space, move right with D, stop on the far switch and release Space.
+
+The full test copies one host and player into a temporary directory to keep its two exports on the same inputs. It compares the SHA-256 hashes of the CLI, Wasm module, browser scripts and supporting files before and after the test. See `sdk-proof.json`, `wasm.json`, `evidence.json` and `controls/` under your chosen folder. `--native` skips the browser portions.
+
+## Install rules and behaviors
+
+Store a world script with `script.set`. The game’s `rules` field selects it. Install a typed configuration at `game.play.sdk`, with a positive version, optional `stateSchema`, and maps of `components`, `events` and `behaviors`. The example uses object, array, boolean, number, integer, reference and vector schemas. Defaults initialize omitted fields. An invalid value aborts the tick. Omit absent properties or use an allowed null. `undefined` is not a serializable value.
+
+Each behavior maps a module name to an installed script and declares the callbacks, params, private state, component read/write lists, event publish/subscribe lists, update interval, priority, batch mode and work limit. A Driver attaches a named binding to an actor, with a module and its params. Multiple actors can share one module. See [plate.psy](../tests/fixtures/echo.modules/plate.psy) for a batched example.
+
+```js
+function onTrigger(c, hit) {
+  if (hit.otherId === "player") c.state.down = hit.phase !== "end"
+}
+function onBatch(frame, rows) {
+  for (const c of rows) c.write(c.me, "Plate", { player:c.state.down, copy:false })
+}
+return { onTrigger, onBatch }
+```
+
+Declare the boolean field `down` with default false and write access to `Plate` when adapting this fragment. The runnable project uses both actor roles and suppresses redundant changes.
+
+## Preserve binary32 values
+
+Set `game.play.sdk.preserveF32` to `true` for scripts that exchange small offsets, weights, velocities or other binary32 values with simulation plugins. The option applies to gameplay replies, behavior state and synchronous scene requests in the same invocation. It is a project setting. A script cannot change the conversion policy in the middle of a step.
+
+By default the engine rounds ordinary fractional results to eight decimal places to suppress last-digit arithmetic differences. With the option enabled it preserves an exact binary32 input. When decimal rounding would give a different binary32 number it uses the nearest binary32 value. Other results keep the original normalization. Integer identity, finite checks, number bounds and input budgets stay unchanged. For example `-0.01158689334988594` keeps its original binary32 bits across a component write and read. A true zero and a small nonzero signal such as `1e-10` remain distinct. The option is absent from serialized configurations when disabled, so an unchanged game keeps its previous behavior.
+
+## Choose the world actor view
+
+By default `step(f)` gets the full snapshot for receiving actors. Set `game.play.sdk.actorView` to request a narrower view. This can reduce input conversion when a world script drives many characters.
+
+| Selection | What `f.actors` contains |
+|---|---|
+| `"none"` | An empty object. The world can still write actors by known ID and invoke installed extensions with their authorized targets. Use this mode for clocks and orchestration that need no actor reads. |
+| `"handles"` | Handle, tags, layer and an empty component map. Allows identity and tag queries. |
+| `{"fields":["translation","clip"],"components":[]}` | The same identity information plus selected top-level fields when available. |
+| `{"fields":["velocity","worldCenterOfMass"],"components":["Transform","Vitals"]}` | Fields from the body, a built-in component and a declared game component. Requesting `Transform` also supplies translation for spatial queries. |
+
+A missing field stays absent. `read` returns null for a component left out of the view. Behaviors retain their own declared reads. The projection changes neither permissions nor the 512 receiving actor limit. It never reduces the authoritative data available to `play.actors`. The ABI still applies its byte budget to each script frame.
+
+Pose fields are `translation`, `rotation`, `scale`, `visible`, `clip`, `seconds`, `tint`, `emission`, `opacity` and `data`. The engine skips the full physics and animation snapshot for roots using only these fields and no behaviors. Other supported fields include `animation`, `clipDuration`, `clipTime`, `clipEnded`, `markers`, `rootDelta`, `light`, `emitter`, `velocity`, `angularVelocity`, `mass`, `inertia`, `centerOfMass`, `worldCenterOfMass`, `autoInertia`, `grounded`, `enabled`, `movement`, `support`, `sleeping`, `wheels` and `navigation`. Complex projections still prepare the relevant complete snapshot before filtering.
+
+Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. The [240-actor comparison](evidence/host177/README.md) shows the effect on one workload. Omit the setting for existing games. The field was added after Core 176.
+
+## Execution contract
+
+- The world entry is `step(f)`. Read `f.tick`, `dt`, `input`, `pressed`, `released`, `uiEvents`, `weather` and `state`. Analog actions use normalized values. A returned object can include `actors`, `ui`, `camera`, `weather`, `sounds`, `events` and `finish`. Start with [scene.psy](../examples/programs/lib/scene.psy) for authoring helpers.
+- Entity callbacks include `onSpawn`, `onStart`, `onEnable`, `onDisable`, `onDestroy`, `onTick`, `onBatch`, `onMessage`, `onTimer`, `onContact`, `onTrigger`, `onMarker`, `onDecide` and `onDecideBatch`. Decision cadence can differ from ordinary updates. Contacts come from committed physics. Each context exposes private `state`, `params`, `me` and the tick's inputs.
+- Read a component with `c.read(handle, name)` or `c.readMany(handles, name)`. Use `c.query({near:[0,0,0], radius:5, columns:["Transform"], limit:12})` for distance-ordered rows with deterministic ID tie breaks. Query results describe a frozen world. Apply changes through `write`, `add`, `remove`, `change` and `enable`. The host checks declared access, schema and target generation.
+- A prefab pool reserves a bounded number of slots in the build. Slots are sorted by ID. A request consumes its slot for the remainder of that staged tick, including other modules and later batches. A failed tick releases every reservation. `c.spawn(pool, pose, components)` returns a generational reference and `c.destroy()` retires its owner. Check `c.valid(ref)` before using old references. Exhaustion aborts the tick. Spawned actors need a declared pool, so an unbounded runtime object store is unavailable.
+- Use `c.emit(name, data)` for subscribers, `c.send(target, name, data, binding)` for one binding and `c.send("world", name, data)` for the game. Schedule by tick with `c.schedule(key, delay, data, interval)`. Use `c.cancel(key)` and `onTimer` for cancellation and delivery. `c.draw(stream)` advances one saved random stream.
+- Change an actor's animation through the Animation or presentation data, respond to markers, and use `c.sound(cue, options)` for timestamped playback. `c.emitSound` supplies NPC hearing. The simulation never needs permission to open an audio device.
+- A reload may supply `migrate(state, fromVersion, version)` and `onReload(c)`. Migrations must be pure. A failed migration leaves the active simulation and input ledger in place. Keep both module revisions when replaying an epoch change.
+
+### Spawning in a batch
+
+The engine processes owners in stable order. A later owner's lifecycle hooks, timers, messages, contacts, animation markers or decisions can consume a pool slot before its update. When a module can spawn, the scheduler can therefore split `onBatch` at these boundaries. Iterate over every supplied row in order. Tick-only rows can run together. Do not derive identity from the number of callbacks or the size of a batch.
+
+```js
+function start(c) {
+  const child = c.spawn("spark", {translation:[1,2,3]})
+  c.write({...child}, "Heat", {amount:42})
+  c.send(child, "ignite", 42, "burn")
+  c.state.latest = child
+}
+return {onStart:start}
+```
+
+Declare `spark` as a pool, give its prefab a `Heat` component and a `burn` binding subscribed to `ignite`, and declare the creator's spawn, write, publish and state schemas. An entity handle is a tuple of world, ID and generation. A copy preserves identity. Editing a copy cannot redirect an already submitted command.
+
+Within the spawning tick only the creating context may address the new generation. It may submit authorized writes, send a message, or retire that generation. Reads still describe the last commit. In that view `valid(child)` is false and `read(child,"Heat")` is null. After commit the ordinary controls and component grants apply, including for the creator.
+
+An entity created and retired in the same tick never enters a committed view. It consumes its generation and reservation, receives no lifecycle callbacks, and leaves no pending deliveries. Duplicate retirement aborts the whole tick. See the [serial and batch checks](../crates/world/src/sdk/lifecycle_tests.rs).
+
+## Query a committed view
+
+A behavior declares each readable component. Spatial filters also require `Transform`. `read`, `readMany` and selection results are detached. Editing a returned object does not affect a later query in the same batch. Use `write` to stage a validated change. Spawned handles become readable in the next committed view.
+
+```js
+const group = c.query({
+  tag:"runner", near:[1,0,-4], radius:12,
+  has:["Transform"], columns:["Transform"], limit:3,
+  aggregate:{
+    height:["Transform","translation",1],
+    speedY:["Body","velocity",1]
+  }
+})
+const nearest = group.rows[0]?.ref
+const averageHeight = group.aggregate.height.mean
+```
+
+This query reads `Transform` and `Body`. `count` covers all matches. `rows` returns up to three, with distance in metres and ties broken by ID. `truncated` reports whether more rows exist. `limit:0` requests only the summary. Aggregates run over the entire selection before pagination. They report `samples`, `missing`, `sum`, `min`, `max` and `mean`. An empty aggregate has null statistics. A measured zero is retained. A component that is absent on a particular actor adds to `missing`. An unreadable component, non-numeric present value, malformed bound or unknown filter fails the tick with `invalid_query`.
+
+Use at most eight named aggregate paths with eight segments each, 32 component columns, a row limit from 0 to 256 and no more than 16,384 visits per invocation. Omitted limit is 64. The engine also bounds work and result bytes. Use `c.request` and read `c.results` on the next tick for host physics, terrain, water and navigation queries.
+
+## Debug and verify
+
+Use `search`, `describe`, `guide` and `sdk.types` from the current engine. Inspect a particular tick with `play.inspect`, `play.actors`, `play.bindings`, `run.events` and `run.profile`. Mark workload regions with `c.span("movement", work)`, `gauge`, `track` and `counter`. Native replay profiles attribute VM time, call counts, transferred bytes, commands, heap growth and query visits to modules. The instruction budget is a configured limit. The VM does not supply an exact retired-instruction count.
+
+Use `run.snapshot`, `run.restore`, `run.seek`, `run.fork` and `run.reload` at committed boundaries. Send the observed `expectedTick` with each mutation and a unique `requestKey`. Replay the identical key and arguments after an uncertain response. Branch before applying a different input. Keep invocations synchronous and bounded. The per-behavior VM limit ranges from 64 to 250,000 steps per dispatch, including a batch. The world host also limits reserved work, serialized data, query visits and result counts. A failing callback pauses at the previous committed tick. Its partial component writes, audio requests and events do not enter the ledger.

@@ -1,0 +1,151 @@
+// @use walk in any gameplay module. Persist 'motion' in the caller's state.
+// The target actor is a kinematic capsule centered at torso height.
+function walk(f,motion,actor,options){
+ const o=options||{},id=actor||"player",a=f.actors[id],p=a.translation
+ const k=f.input,dt=f.dt,s=motion
+ const clamp=(x,lo,hi)=>Math.max(lo,Math.min(x,hi))
+ const up=o.height||.86
+ const eye=o.eyeHeight||1.62
+ s.yaw=(s.yaw||0)+(k.lookX||0)*dt*(o.lookSpeed||2.25)
+ s.pitch=clamp((s.pitch||0)+(k.lookY||0)*dt*1.33,-1.19,1.14)
+ const dx=k.moveX||0,dz=k.moveY||0
+ const sin=Math.sin(s.yaw),cos=Math.cos(s.yaw)
+ const length=Math.max(1,Math.sqrt(dx*dx+dz*dz))
+ const gain=o.locked?0:(o.speed||3.9)/length
+ const approach=1-Math.exp(-(o.response||19)*dt)
+ s.vx=(s.vx||0)*(1-approach)+(cos*dx+sin*dz)*gain*approach
+ s.vz=(s.vz||0)*(1-approach)+(sin*dx-cos*dz)*gain*approach
+ const speed=Math.sqrt(s.vx*s.vx+s.vz*s.vz)
+ if(speed<.008){s.vx=0;s.vz=0}
+ s.vy=a.grounded?0:Math.max(-19,(s.vy||0)-dt*19)
+ if(o.jump&&a.grounded&&!o.locked)s.vy=o.jump
+ const displacement=[s.vx*dt,s.vy*dt,s.vz*dt]
+ const actions=[{type:"moveAndSlide",value:{displacement,stepHeight:o.step??.23,snapDistance:.12}}]
+ if(speed>.12)s.heading=Math.atan2(s.vx,-s.vz)
+ const angle=o.faceMotion?(s.heading??s.yaw):s.yaw
+ let d=angle-(s.facing??angle)
+ d=Math.atan2(Math.sin(d),Math.cos(d))
+ s.facing=(s.facing??angle)+d*Math.min(1,dt*16)
+ const rotation=[0,-Math.sin(s.facing*.5),0,Math.cos(s.facing*.5)]
+ const actual=s.last?Math.sqrt((s.last[0]-p[0])**2+(s.last[1]-p[2])**2):0
+ s.last=[p[0],p[2]]
+ const stride=o.stride||1.65
+ const phase=s.phase||0
+ s.phase=phase+actual/stride
+ const footstep=Math.floor(phase*2)!==Math.floor(s.phase*2)&&a.grounded
+ const sway=Math.sin(6.283185*s.phase)*Math.min(speed,1)*(o.sway??.014)
+ const h=p[1]+eye-up
+ const facing=[sin*Math.cos(s.pitch),Math.sin(s.pitch),-cos*Math.cos(s.pitch)]
+ const queries={}
+ let camera
+ if(o.distance){
+    const offset=o.shoulder||0
+    const pivot=[p[0]+cos*offset,p[1]+(o.pivot||1.22)-up,p[2]+sin*offset]
+    const arm=[-facing[0]*o.distance,(o.lift??.72)-facing[1]*o.distance,-facing[2]*o.distance]
+    queries.boom={type:"sweep",shape:{type:"sphere",radius:.175},translation:pivot,displacement:arm,filter:{ignore:id,limit:1}}
+    const hit=f.hits?.boom?.[0],limit=hit?Math.max(.036,hit.fraction-.012):1
+    const prev=s.arm??1
+    s.arm=Math.min(limit,prev+(1-prev)*dt*9)
+    camera={eye:[pivot[0]+arm[0]*s.arm,pivot[1]+arm[1]*s.arm,pivot[2]+arm[2]*s.arm],
+      target:[pivot[0]+facing[0]*1.4,pivot[1]+facing[1]*1.4,pivot[2]+facing[2]*1.4],
+      fov:o.fov||51,cut:f.tick===1||prev-s.arm>.5}
+ }else{
+    const pos=[p[0]+sway*cos,h+Math.abs(sway)*1.55,p[2]+sway*sin]
+    camera={eye:pos,target:[pos[0]+3*facing[0],pos[1]+3*facing[1],pos[2]+3*facing[2]],fov:o.fov||68,cut:f.tick===1}
+ }
+ return {camera,queries,commands:{actions,rotation},speed:actual/dt,
+         footstep,feet:[p[0],p[1]-up,p[2]],heading:s.facing,forward:facing}
+}
+
+// @use walk
+function step(f){
+ const s=f.state,k=f.input,dt=f.dt,t=f.tick,sounds=[],npc={sounds:[]}
+ const link=s.links,goal=link===0?[1.79,1.97,4]:link===1?[-1.79,1.97,-6]:[0,1.8,-16.1]
+ const p=f.actors.player.translation,a=f.actors.wraith.translation
+ const dist=(x,z)=>Math.sqrt(x*x+z*z)
+ const range=dist(goal[0]-p[0],goal[2]-p[2])
+ const near=range<(link<2?2.65:2.46)
+ const w=walk(f,s.motion,"player",{speed:k.quiet?1.78:3.84,stride:1.77,fov:66,locked:s.door>0,sway:.012})
+ const eye=w.camera.eye,dir=w.forward
+ const dx=a[0]-p[0],dz=a[2]-p[2],d=dist(dx,dz)
+ const aiming=(dx*dir[0]+dz*dir[2])/Math.max(.01,d)>.81
+ const boost=!!(k.boost&&s.energy>.006&&!s.door)
+ s.energy=Math.max(0,Math.min(1,s.energy+dt*(boost?-.325:k.boost?0:.229)))
+ const spot={direction:dir,inner:boost?12:9,outer:boost?26:31}
+ const actors={player:w.commands,lamp:{translation:[eye[0]+.17*Math.cos(s.motion.yaw),eye[1]-.183,eye[2]+.17*Math.sin(s.motion.yaw)],
+    light:{spot,lumens:boost?196:78}}}
+ if(w.footstep&&!k.quiet)npc.sounds.push({source:"player",category:"step",intensity:.78})
+ if(near&&k.use&&!s.door){
+    if(link<2){
+      s.links++;sounds.push({cue:"power",at:goal})
+      npc.sounds.push({source:"player",category:"power",intensity:1.7})
+      f.event("breaker",{index:link})
+      actors["fuse"+link]={light:{color:"#69ffca",lumens:83}}
+      actors["fault"+link]={emitter:{rate:0}}
+      if(link===1)actors.exit={light:{color:"#89ffdd",lumens:228}}
+      s.notice=38
+    }else{
+      sounds.push("ring")
+      s.door=1
+      f.event("escape",{distance:range})
+    }
+ }
+ const observer=f.npc.agents.wraith,visible=observer.visible[0],noise=observer.heard[0],memory=observer.facts.prey
+ if(s.banish>0)s.banish--
+ if(s.shock>0)s.shock--
+ if(s.notice>0)s.notice--
+ const tracking=visible?.position||noise?.origin||memory?.value
+ if(observer.decide){
+    if(visible)s.seen++
+    if(noise)s.heard++
+    const hiding=s.banish>0||s.door>0
+    s.stage=hiding?"retreat":visible?"pursue":noise?"investigate":memory?"recall":"listen"
+    npc.decisions=[{agent:"wraith",selected:s.stage,conditions:[
+      {name:"sight",passed:!!visible},{name:"hearing",passed:!!noise},{name:"recoil",passed:hiding}],
+      inputs:{distance:d,energy:s.energy},rejected:hiding?[{name:"pursue",reason:"exposed"}]:[]}]
+    if(visible||noise)npc.write=[{agent:"wraith",key:"prey",value:tracking,subject:"player",confidence:visible?1:.6}]
+ }
+ if(!s.door&&boost&&aiming&&d<8.2&&!s.banish){
+    s.contact++
+    if(s.contact===18){
+      s.banish=274;s.contact=0;s.shock=16;s.repelled++
+      f.event("drivenOff",{distance:d})
+      sounds.push({cue:"fear",at:a,pitch:.78})
+    }
+ }else s.contact=Math.max(0,s.contact-1)
+ let x=a[0],z=a[2],turn=f.actors.wraith.rotation
+ if(!s.banish&&tracking&&!s.door){
+    const vx=tracking[0]-x,vz=tracking[2]-z,span=dist(vx,vz)
+    if(span>.18){
+       const speed=visible?1.83:1.02
+       x+=vx*dt*speed/span;z+=vz*dt*speed/span
+       const angle=Math.atan2(vx,vz)
+       turn=[0,Math.sin(angle*.5),0,Math.cos(angle*.5)]
+    }
+ }
+ s.z=p[2];s.distance=d
+ if(!s.door&&!s.banish&&d<6.42&&t-s.soundAt>146){
+    sounds.push({cue:"fear",at:a});s.soundAt=t
+ }
+ const opacity=s.banish>0?Math.max(0,(s.banish-255)/19):1
+ actors.wraith={translation:[x,.018+Math.max(0,s.banish-243)*.017,z],rotation:turn,visible:opacity>.001,opacity,
+   clip:visible?"look":"idle_up_down",animation:{fade:.3},emission:1+s.contact*.37}
+ if(t%4===1){
+   const i=Math.floor(t/4)%6
+   actors["bulb"+i]={light:{lumens:(i===3&&s.links<2&&f.noise<.5?2:161+f.noise*11)}}
+ }
+ let finish=null
+ if(s.door){
+    s.door++
+    actors.gate={translation:[0,Math.min(3.2,s.door*.048),-16.54]}
+    actors.exit={light:{lumens:191+s.door*2.4}}
+    if(s.door===64)finish={win:true,reason:"You got the flood door open. Outside, the radio picks up a voice."}
+ }else if(!s.banish&&d<.89)finish={win:false,reason:"It found you. Hold the beam on it before it reaches you. Move quietly to draw less attention."}
+ const danger=!s.door&&!s.banish&&d<7.6
+ const task=s.door?"Evacuating":s.notice?"Circuit restored":link<2?"Reset both breakers":"Open the flood door"
+ const prompt=near&&!s.door&&!s.notice?(link<2?"Reset breaker":"Open door"):null
+ f.gauge("range",d,"m")
+ return {state:s,camera:w.camera,actors,npc,sounds,finish,ui:{task,prompt,goal,near,danger,aiming,boost,
+    distance:Math.round(range),signal:Math.round(s.energy*100),escape:!!s.door,footsteps:!k.quiet&&w.speed>.3}}
+}
+return {step}

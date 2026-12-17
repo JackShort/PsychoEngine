@@ -1,0 +1,312 @@
+mod timing;
+pub use timing::ScriptTiming;
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use psychoscript::{HostCtx, CompiledModule, DisabledClock, DisabledRandom, LiveSession, ProgramOptions, Limits, Root, Runtime, Val};
+
+#[derive(Clone,Debug,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Intent<'a>{
+    pub id:usize,pub seat:u8,pub owner:u8,pub active:bool,pub valid_goal:bool,
+    pub action:&'a str,pub formation:&'a str,pub cooldown:u32,pub queue_size:usize,
+    pub append:bool,pub tick:u32,pub morale:u8,
+    pub components:&'a std::collections::BTreeMap<String,serde_json::Value>
+}
+#[derive(Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verdict { pub id:usize,pub result:String }
+pub struct Rules {
+    vm:Option<LiveSession>,
+    entry:Root,
+    pub invocations:u64,
+    pub evaluated:u64
+}
+fn error(d:psychoscript::Diagnostic)->String{
+    let at=d.location.map_or_else(String::new,|(line,column)|format!(" at {line}:{column}"));
+    format!("{}{at}: {}",d.kind,d.message_lossy())
+}
+fn limits()->Limits {Limits{max_output_bytes:Some(4096),max_result_bytes:Some(256*1024),max_heap_bytes:Some(8*1024*1024),max_steps:Some(100_000),max_source_bytes:Some(65536),max_value_depth:Some(64),..Default::default()}}
+fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
+
+#[cfg(any(feature="compiler",test))]
+pub fn cook_rules(text:&str)->Result<Vec<u8>>{
+    if text.len()>60*1024{return Err("gameplay script exceeds 60 KiB".into())}
+    // One new lexical scope per call. No persistent private closure state across ticks.
+    let forbidden=["Date","crypto","random","globalThis","eval","Function","constructor","prototype","__proto__","import","export","console","Promise","async","await","RegExp","Atomics","WebAssembly","SharedArrayBuffer","setTimeout"];
+    for word in text.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_'){
+        if forbidden.contains(&word){return Err(format!("unsupported gameplay identifier {word}"))}
+    }
+    let wrapped=format!(r#"return function(input, frame) {{
+      const api = (() => {{
+{text}
+      }})();
+      if (frame) {{
+        if (!input.rows) {{
+          const cursors=input.soundCursors||{{}};
+          delete input.soundCursors;
+          input.soundCursor=id=>typeof id==="string"&&cursors[id]?.instance===id?structuredClone(cursors[id]):null;
+        }}
+        return api.step(input);
+      }}
+      if (typeof api.orders === "function") return api.orders(input);
+      if (typeof api.step !== "function") throw new Error("Provide orders or step");
+      return input.map(x => ({{ id:x.id, result:"accept" }}));
+    }}"#);
+    let module=runtime().compile_module(&wrapped,"orders.psy").map_err(error)?;
+    let bytes=module.to_bytes_stripped();
+    let mut host=Rules::new(&bytes)?;
+    host.preflight()?;
+    Ok(bytes)
+}
+impl Rules{
+    pub fn new(code:&[u8])->Result<Self>{
+        let m=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
+        let mut vm=LiveSession::start_boot_only(&runtime(),&ProgramOptions::new()).map_err(error)?;
+        let entry=vm.enter(|ctx|{
+            let value=ctx.eval_compiled(&m).map_err(|e|ctx.format_val(e))?;
+            ctx.root(value).ok_or_else(||"failed to pin gameplay entry point".to_string())
+        }).map_err(error)??;
+        Ok(Self{vm:Some(vm),entry,invocations:0,evaluated:0})
+    }
+    /// Prime bytecode and lazy host-call stubs outside the first frame. Use the same
+    /// tick-zero preflight accepted by the compiler, with no game or order handles.
+    pub fn preflight(&mut self)->Result<()>{
+        self.decide(&[Intent{id:0,seat:0,owner:0,active:true,valid_goal:true,action:"move",formation:"fixture",cooldown:0,queue_size:0,append:false,tick:0,morale:100,components:&Default::default()}])?;
+        self.vm.as_mut().ok_or("invalidated gameplay VM")?.collect_garbage();
+        self.invocations=0;self.evaluated=0;Ok(())
+    }
+    pub fn heap_bytes(&self)->usize{self.vm.as_ref().map_or(0,LiveSession::heap_bytes)}
+    /// Shared VM snapshot for developer tools. The runtime estimates live
+    /// reachability and backing capacity using different memory models.
+    pub fn memory_estimate(&self)->Option<serde_json::Value>{
+        let vm=self.vm.as_ref()?;
+        let b=vm.allocated_bytes();
+        Some(serde_json::json!({
+            "shared":true,"estimated":true,"unit":"bytes","retained":vm.heap_bytes(),
+            "allocated":b.total(),"categories":{
+                "heapChunks":b.heap_chunks,"heapPayload":b.heap_payload,
+                "prototypesOwned":b.protos_owned,"prototypesShared":b.protos_shared,
+                "atoms":b.atoms,"tables":b.vm_tables,"host":b.host
+            },
+            "scope":"VM at the committed cursor. Allocated includes backing capacity. Retained uses the heap-limit model. Do not sum the two."
+        }))
+    }
+    pub(crate) fn invalidate(&mut self){self.vm=None;}
+    // A thrown exception and a hard interpreter limit must both retire the
+    // session. Only replay or reset may create a successor from trusted code.
+    fn enter<T>(&mut self,limits:&Limits,f:impl FnOnce(&mut HostCtx<'_>,Root)->Result<T>)->Result<T>{
+        let vm=self.vm.as_mut().ok_or("invalidated gameplay VM, restore a committed checkpoint")?;
+        let result=vm.enter_with(limits,|c|f(c,self.entry)).map_err(error).and_then(|r|r);
+        if result.is_err(){self.invalidate()}
+        result
+    }
+}
+/// Common boundary for the real rule module and a native reference implementation in tests.
+pub trait OrderPolicy{
+    fn retained(&self)->usize{0}
+    fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,_clock:fn()->f64,_sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        self.bounded(view,budget)
+    }
+    fn bounded(&mut self,view:&serde_json::Value,_budget:u32)->Result<serde_json::Value>{self.frame(view)}
+    fn frame(&mut self,_frame:&serde_json::Value)->Result<serde_json::Value>{Err("no gameplay runner".into())}
+    fn decide(&mut self,batch:&[Intent])->Result<Vec<Verdict>>;
+}
+fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
+    c.set(o,key,v).map_err(|e|c.format_val(e))
+}
+pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Result<Val<'a>>{
+    if depth>32{return Err("component input exceeds script nesting limit".into())}
+    use serde_json::Value;
+    Ok(match value{
+        Value::Null=>Val::null(),Value::Bool(b)=>Val::bool(*b),
+        Value::Number(n)=>Val::num(n.as_f64().ok_or("component number out of range")?),
+        Value::String(s)=>c.string(s),
+        Value::Array(list)=>{
+           let items=list.iter().map(|v|component(c,v,depth+1)).collect::<Result<Vec<_>>>()?;
+           c.array(&items)
+        }
+        Value::Object(fields)=>{
+           let obj=c.object_with_capacity(fields.len());
+           for (key,value) in fields{
+               if key=="__proto__"{return Err("invalid component key".into())}
+               let v=component(c,value,depth+1)?;
+               set(c,obj,key,v)?;
+           }
+           obj
+        }
+    })
+}
+/// Allocate a detached value graph in this invocation. A script never receives a host reference.
+fn marshal<'a>(c:&mut HostCtx<'a>,item:&Intent)->Result<Val<'a>>{
+    let o=c.object_with_capacity(13);
+    for (key,number) in [
+        ("id",item.id as f64),("seat",item.seat as f64),("owner",item.owner as f64),
+        ("cooldown",item.cooldown as f64),("queueSize",item.queue_size as f64),
+        ("tick",item.tick as f64),("morale",item.morale as f64)
+    ]{set(c,o,key,Val::num(number))?}
+    for (key,flag) in [("active",item.active),("validGoal",item.valid_goal),("append",item.append)]{
+        set(c,o,key,Val::bool(flag))?
+    }
+    let action=c.string(item.action);
+    let formation=c.string(item.formation);
+    set(c,o,"action",action)?;
+    set(c,o,"formation",formation)?;
+    let extension=c.object_with_capacity(item.components.len());
+    for (key,value) in item.components{
+        if key=="__proto__"{return Err("invalid extension key".into())}
+        let v=component(c,value,0)?;
+        set(c,extension,key,v)?;
+    }
+    set(c,o,"components",extension)?;
+    Ok(o)
+}
+impl OrderPolicy for Rules{
+    fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
+    fn retained(&self)->usize{self.heap_bytes()}
+    fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        self.transfer(view,budget,Some(clock),sample)
+    }
+    fn bounded(&mut self,view:&serde_json::Value,budget:u32)->Result<serde_json::Value>{self.update(view,budget)}
+    fn decide(&mut self,batch:&[Intent])->Result<Vec<Verdict>>{
+        if batch.is_empty(){return Ok(Vec::new())}
+        if batch.len()>crate::MAX_SOLDIERS{return Err("order batch limit exceeded".into())}
+        let answers=self.enter(&limits(),|c,entry|->Result<Vec<Verdict>>{
+            let f=c.get_root(entry).ok_or("missing rule module")?;
+            let items=batch.iter().map(|item|marshal(c,item)).collect::<Result<Vec<_>>>()?;
+            let input=c.array(&items);
+            let reply=c.call(f,Val::undefined(),&[input]).map_err(|e|c.format_val(e))?;
+            if c.array_len(reply)!=Some(batch.len()){
+                return Err("rules must return one verdict per request".into())
+            }
+            let mut results=Vec::with_capacity(batch.len());
+            for (i,want) in batch.iter().enumerate(){
+                let row=c.get_index(reply,i as u32).map_err(|e|c.format_val(e))?;
+                if c.keys(row).len()!=2{return Err("expected a verdict with id and result".into())}
+                let id=c.get(row,"id").map_err(|e|c.format_val(e))?.as_f64();
+                let result=c.get(row,"result").map_err(|e|c.format_val(e))?;
+                let text=c.text(result).ok_or("rule verdict is not a string")?;
+                if id!=Some(want.id as f64)||!crate::valid_id(&text){
+                    return Err("rules must return valid verdicts in request order".into())
+                }
+                results.push(Verdict{id:want.id,result:text.into_owned()});
+            }
+            Ok(results)
+        }).map_err(|e|format!("orders handler ({} items, budget 100000): {e}",batch.len()))?;
+        self.invocations+=1;self.evaluated+=batch.len() as u64;
+        Ok(answers)
+    }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test] fn compiled_module_bounded(){
+  let code=cook_rules(include_str!("../../../examples/four-banners/scripts/orders.psy")).unwrap();
+  let mut rules=Rules::new(&code).unwrap();
+  let item=Intent{id:0,seat:2,owner:0,active:true,valid_goal:true,action:"move",formation:"oak",cooldown:0,queue_size:0,append:false,tick:0,morale:90,components:&Default::default()};
+  let batch=vec![item.clone(),Intent{id:1,owner:2,..item}];
+  for _ in 0..120{let v=rules.decide(&batch).unwrap();assert_eq!(v[0].result,"foreign");assert_eq!(v[1].result,"accept")}
+  assert!(cook_rules("return {orders() {while (true) {} }}").is_err());
+  assert!(cook_rules("return Date.now()").is_err())
+ }
+}
+/// Bound both the result size and nesting depth. Quantization strips the
+/// last platform-dependent digits of script trigonometric functions.
+pub(crate) fn detached<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str)->Result<serde_json::Value>{
+    detached_value(c,v,allowance,depth,limit,crate::sdk::scene::preserve_f32())
+}
+
+// Retain the existing decimal normalization for ordinary arithmetic. When
+// requested, preserve an exact f32 or use its nearest f32 if rounding at
+// eight places would change the value a typed component receives.
+fn canonical_number(x:f64,preserve_f32:bool)->f64{
+    if x.abs()>1e7 || x.fract()==0.{return x}
+    let decimal=(x*1e8).round()/1e8;
+    if preserve_f32{
+        let single=x as f32;
+        if f64::from(single)==x || decimal as f32!=single{return f64::from(single)}
+    }
+    decimal
+}
+
+fn detached_value<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str,preserve_f32:bool)->Result<serde_json::Value>{
+    use serde_json::Value;
+    let charge=|remaining:&mut usize,size:usize|->Result<()>{
+        *remaining=remaining.checked_sub(size).ok_or(limit)?;Ok(())
+    };
+    charge(allowance,8)?;
+    if depth>32{return Err("cyclic or excessively nested gameplay result".into())}
+    if let Some(x)=v.as_f64(){
+        if !x.is_finite()||x.abs()>9.007199254740991e15{return Err("invalid gameplay number".into())}
+        let y=canonical_number(x,preserve_f32);
+        return Ok(if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)})
+    }
+    if let Some(b)=v.as_bool(){return Ok(Value::Bool(b))}
+    if v.is_null(){return Ok(Value::Null)}
+    if let Some(s)=c.text(v){charge(allowance,s.len())?;return Ok(Value::String(s.into_owned()))}
+    if let Some(n)=c.array_len(v){
+        if n>8192{return Err("oversized gameplay list".into())}
+        let mut out=Vec::with_capacity(n);
+        for i in 0..n{
+            let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
+            out.push(detached_value(c,field,allowance,depth+1,limit,preserve_f32)?)
+        }
+        return Ok(Value::Array(out))
+    }
+    if c.type_of(v)!="object"{return Err(format!("gameplay output contains {}",c.type_of(v)))}
+    let keys=c.keys(v);
+    if keys.len()>4096{return Err("oversized gameplay record".into())}
+    let mut out=serde_json::Map::new();
+    for k in keys{
+        let key=c.text(k).ok_or("invalid gameplay key")?.into_owned();
+        if key=="__proto__"||key.len()>128{return Err("invalid result field name".into())}
+        charge(allowance,key.len())?;
+        let field=c.get(v,&key).map_err(|e|c.format_val(e))?;
+        out.insert(key,detached_value(c,field,allowance,depth+1,limit,preserve_f32)?);
+    }
+    Ok(Value::Object(out))
+}
+// The linked SDK marks the active callback on its private call object.
+// Consult it only on failure and trust only declared handlers and owners
+// from this invocation. No game or script state is taken from the marker.
+fn failed_hook<'a>(c:&mut HostCtx<'a>,arg:Val<'a>,frame:&serde_json::Value)->Option<String>{
+    let rows=frame["rows"].as_array()?;
+    let value=c.get(arg,"__handler").ok()?;
+    let hook=c.text(value)?.into_owned();
+    if hook!="step"&&!crate::sdk::HOOKS.contains(&hook.as_str()){return None}
+    let binding=c.get(arg,"__binding").ok().and_then(|v|c.text(v).map(|s|s.into_owned()));
+    let owner=binding.filter(|id|rows.iter().any(|r|r["owner"]==*id));
+    Some(match owner{
+        Some(id) if rows.len()>1=>format!("handler {hook}, binding {id}"),
+        _=>format!("handler {hook}"),
+    })
+}
+impl Rules{
+    fn update(&mut self,frame:&serde_json::Value,budget:u32)->Result<serde_json::Value>{
+        self.transfer(frame,budget,None,&mut None)
+    }
+    fn transfer(&mut self,frame:&serde_json::Value,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        let mut l=limits();l.max_steps=Some(budget as u64);
+        let mut hook=None;
+        let mut stamps=[0.;6];
+        let mut mark=|i:usize|if let Some(now)=clock{stamps[i]=now()};
+        mark(0);
+        let answer=self.enter(&l,|c,entry|->Result<_>{
+            let f=c.get_root(entry).ok_or("missing gameplay module")?;
+            mark(1);
+            let arg=component(c,frame,0)?;
+            mark(2);
+            let reply=c.call(f,Val::undefined(),&[arg,Val::bool(true)]).map_err(|e|{
+                hook=failed_hook(c,arg,frame);
+                c.format_val(e)
+            })?;
+            mark(3);
+            let value=detached(c,reply,&mut (256*1024),0,"gameplay result exceeds 256 KiB")?;
+            mark(4);
+            Ok(value)
+        }).map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;
+        mark(5);
+        if clock.is_some(){*sample=Some(ScriptTiming::record(stamps))}
+        self.invocations+=1;self.evaluated+=1;
+        Ok(answer)
+    }
+}

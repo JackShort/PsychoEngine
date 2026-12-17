@@ -1,0 +1,42 @@
+// Compare retained private candidates, including the clocks and camera.
+// Set input.capture to shared preview settings. Only input.left/right vary.
+const session=studio()
+const {methods:fx}=await session.plugin("vfx")
+const {left,right,capture={},limits={}}=ctx.input
+const documents=(await call("plugin.documents",{id:"vfx"})).rows
+async function sample(spec) {
+    const {files=[],...settings}=spec
+    const plan=await fx.sheet({...capture,...settings},files)
+    const packet=plan.report.preview
+    const previous=documents.find(row=>row.document===plan.report.id)
+    const binding={id:"vfx",document:plan.report.id,invocation:plan.invocation.id,config:plan.files.config.id,source:plan.files.source.id}
+    if(previous)binding.expected=previous.digest
+    for(const [id,info] of Object.entries(plan.report.graphics||{})){
+        if(!binding.buffers)binding.buffers={}
+        binding.buffers[id]=plan.files[info.product].id
+    }
+    const game="return {step(f){if(f.tick===1){const m=f.extension('vfx').methods;const q=f.state.launch;if(q.effect)m.startSet('launched',q);else m.playSet('launched',q)} if(f.tick===2 && f.results.launched.status!==1)throw Error('Effect start rejected')}}"
+    const shot=await session.render.sweep({...packet,candidate:{...packet.candidate,bindings:[binding],scripts:{game}}})
+    return {digest:plan.report.digest,build:shot.build,candidate:shot.candidate.id,device:shot.device,
+        sheet:shot.image.id,profile:shot.profile,exposure:shot.exposure,
+        tiles:shot.tiles.map(t=>({image:t.image,tick:t.tick,frame:t.frame,sha256:t.sha256,label:t.label,
+            live:t.checks[0].words[2],zeroOpacity:t.checks[0].words[8]}))}
+}
+const {threshold=0,maxMean=0,maxFraction=0}=limits
+for(const [v,maximum] of [[threshold,255],[maxMean,255],[maxFraction,1]]) {
+    if(typeof v!=="number"||v<0||v>maximum)throw Error("Invalid image comparison limits")
+}
+const a=await sample(left)
+const b=await sample(right)
+if(a.tiles.length!==b.tiles.length)throw Error("Expected equal capture counts")
+const pairs=[]
+for(let i=0;i<a.tiles.length;i++){
+    const x=a.tiles[i],y=b.tiles[i]
+    const test=await call("view.compare",{left:x.image,right:y.image,threshold})
+    const comparable=test.conditionsMatch&&test.sweep.matched&&x.label===y.label
+    const pass=comparable&&test.difference.meanAbsolute<=maxMean&&test.difference.fraction<=maxFraction
+    pairs.push({label:x.label,comparable,pass,mismatches:test.mismatches,
+        difference:test.difference,source:test.sweep})
+}
+return {revision:ctx.revision,pass:pairs.every(p=>p.pass),comparable:pairs.every(p=>p.comparable),
+    left:a,right:b,limits:{threshold,maxMean,maxFraction},pairs}

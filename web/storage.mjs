@@ -1,0 +1,98 @@
+// Local platform adapter. A slot has two journal generations scoped to the
+// simulation, so a patched game cannot silently consume a different replay.
+// This checksum catches storage damage. The Rust recorder independently
+// validates version, input integrity and replayed state before committing.
+const validSlot=name=>typeof name==='string'&&/^[a-z0-9][a-z0-9._-]{0,95}$/i.test(name)
+const limit=16*1024*1024
+function checksum(text){
+   let h=2166136261
+   for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619)
+   return (h>>>0).toString(16).padStart(8,'0')
+}
+function parse(raw){
+   try{return typeof raw==='string'&&raw.length<limit?JSON.parse(raw):null}catch{return null}
+}
+export class Saves {
+  constructor(game,build,simulation,disk=()=>globalThis.localStorage){
+    this.game=game;this.build=build;this.simulation=simulation
+    this.prefix='game.'+game+'.save-v1.'+simulation+'.'
+    this.disk=disk;this.memory=new Map()
+  }
+  usable(item){
+    if(!item||item.schema!==1||item.game!==this.game||typeof item.record!=='string')return false
+    const r=parse(item.record)
+    return !!r&&r.simulation===this.simulation&&Number.isInteger(r.ticks)&&r.ticks>=0&&r.ticks===item.tick&&
+       Array.isArray(r.inputs)&&typeof r.integrity==='string'&&(!item.interface||typeof item.interface==='string')
+  }
+  read(index,name){
+    if(![0,1].includes(index))return null
+    const packet=parse(this.disk().getItem(this.prefix+index+'.'+name))
+    if(!packet||packet.index!==index||!Number.isSafeInteger(packet.generation))return null
+    const {hash,...item}=packet
+    if(checksum(JSON.stringify(item))!==hash||!this.usable(item))return null
+    return packet
+  }
+  open(name){
+    if(!validSlot(name))return null
+    if(this.memory.has(name))return this.memory.get(name)
+    try{
+      const head=parse(this.disk().getItem(this.prefix+'head.'+name))
+      if(head&&[0,1].includes(head.index)){
+        const current=this.read(head.index,name)
+        if(current&&current.hash===head.hash&&current.generation===head.generation)return current
+        const prior=this.read(1-head.index,name)
+        if(prior&&prior.generation<head.generation)return {...prior,recovered:true}
+      }
+      const legacy=parse(this.disk().getItem('game.'+this.game+'.'+name))
+      if(legacy){
+         const migrated={...legacy,schema:1,game:this.game,tick:parse(legacy.record)?.ticks}
+         if(this.usable(migrated))return {...migrated,legacy:true}
+      }
+    }catch{}
+    return null
+  }
+  commit(name,data){
+    if(!validSlot(name))throw Error('Invalid save slot name')
+    const previous=this.open(name)
+    const {tick,record,selection,camera,nextId,interface:ui}=data
+    const item={schema:1,game:this.game,build:this.build,tick,record,selection,camera,nextId,interface:ui}
+    if(!this.usable(item))throw Error('This recording does not match the game')
+    let generation=0,index
+    try{
+      const storage=this.disk(),pointer=this.prefix+'head.'+name
+      const head=parse(storage.getItem(pointer))
+      const active=previous?.recovered?previous.index:head?.index
+      index=active===0?1:0
+      generation=Math.max(previous?.generation||0,Number.isSafeInteger(head?.generation)?head.generation:0)+1
+      const slot=this.prefix+index+'.'+name
+      const body={...item,index,generation}
+      const hash=checksum(JSON.stringify(body))
+      const text=JSON.stringify({...body,hash})
+      if(text.length>=limit)throw Error('Maximum save size exceeded')
+      storage.setItem(slot,text)
+      const stored=this.read(index,name)
+      if(stored?.hash!==hash||stored.generation!==generation)throw Error('Incomplete save')
+      storage.setItem(pointer,JSON.stringify({index,generation,hash}))
+      this.memory.delete(name)
+      return {mode:'persistent',slot:name,tick,generation}
+    }catch{
+      // Keep the last committed disk generation readable after a quota
+      // failure or interruption, with the new value available in this tab.
+      this.memory.set(name,item)
+      return {mode:'memory',slot:name,tick,reason:'Save available in this tab only'}
+    }
+  }
+  recording(name){
+    const item=this.open(name)
+    if(!item)throw Error('No recording in this slot')
+    return item.record
+  }
+  importRecording(text){
+    const r=parse(text)
+    const item={schema:1,game:this.game,tick:r?.ticks,record:text}
+    if(!this.usable(item))throw Error('Choose a compatible recording from this game.')
+    // A shared recording contains only deterministic inputs. UI state,
+    // display settings, camera and local storage never cross this boundary.
+    return item
+  }
+}

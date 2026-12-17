@@ -1,0 +1,863 @@
+//! Shared narrow phase for dynamics, sensors and agent queries. A contact's
+//! signed gap is positive when separated. Its normal points from b to a, its
+//! point is halfway between the two witness points.
+use super::*;
+
+#[path = "planar/geometry.rs"]
+mod flat;
+#[path = "polygons.rs"]
+mod polygons;
+#[path = "solid.rs"]
+mod solid;
+#[path = "compound.rs"]
+mod compound;
+pub(super) use solid::part_gap;
+#[path = "surface.rs"]
+pub(super) mod surface;
+use polygons::{Obb, Poly};
+
+const EPS: f64 = 1e-10;
+pub(super) const CAST_EPS: f64 = 1e-7;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Bounds {
+    pub min: V,
+    pub max: V,
+}
+
+impl Bounds {
+    fn point(p: V) -> Self {
+        Self { min: p, max: p }
+    }
+    fn with(mut self, p: V) -> Self {
+        self.min = self.min.min(p);
+        self.max = self.max.max(p);
+        self
+    }
+    fn transform(self, q: Q, position: V) -> Self {
+        let center = position + q * ((self.min + self.max) * 0.5);
+        let half = (self.max - self.min) * 0.5;
+        let extent =
+            (q * V::X).abs() * half.x + (q * V::Y).abs() * half.y + (q * V::Z).abs() * half.z;
+        Self {
+            min: center - extent,
+            max: center + extent,
+        }
+    }
+    pub fn translated(self, d: V) -> Self {
+        Self {
+            min: self.min + d,
+            max: self.max + d,
+        }
+    }
+    pub fn union(self, other: Self) -> Self {
+        self.with(other.min).with(other.max)
+    }
+    pub fn grow(self, pad: f64) -> Self {
+        Self {
+            min: self.min - V::splat(pad),
+            max: self.max + V::splat(pad),
+        }
+    }
+    pub fn intersects(self, other: Self) -> bool {
+        self.min.cmple(other.max).all() && self.max.cmpge(other.min).all()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Collider<'a> {
+    pub shape: &'a Shape,
+    pub tree: Option<&'a mesh::MeshTree>,
+    pub hull: Option<&'a convex::Hull>,
+    pub p: V,
+    pub q: Q,
+}
+
+impl<'a> Collider<'a> {
+    pub fn from_entry(e: &'a Entry) -> Self {
+        Self {
+            shape: &e.body.shape,
+            tree: e.body.tree(),
+            hull: e.body.hull(),
+            p: vec(e.pose.translation),
+            q: quat(e.pose.rotation),
+        }
+    }
+    pub fn bounds_in(self, plane: Option<Plane>) -> Bounds {
+        match plane {
+            Some(p) => flat::bounds(self, p),
+            None => self.bounds(),
+        }
+    }
+    pub fn bounds(self) -> Bounds {
+        match self.shape {
+            Shape::Compound { .. } => {
+                let mut points=self.shape.indexed_parts().flat_map(|(v,_)|v).map(|&p|self.p+self.q*vec(p));
+                let first=points.next().expect("validated compound points");
+                points.fold(Bounds::point(first),Bounds::with)
+            }
+            Shape::Convex { vertices, .. } => {
+                let transform = |v| self.p + self.q * vec(v);
+                vertices[1..].iter().fold(Bounds::point(transform(vertices[0])), |b,&v| b.with(transform(v)))
+            }
+            Shape::Mesh { .. } => self
+                .tree
+                .expect("validated mesh index")
+                .bounds
+                .transform(self.q, self.p),
+            Shape::Sphere { radius } => Bounds::point(self.p).grow(f64::from(*radius)),
+            Shape::Capsule {
+                radius,
+                half_height,
+            } => {
+                let v = self.q * V::Y * f64::from(*half_height);
+                Bounds::point(self.p - v)
+                    .with(self.p + v)
+                    .grow(f64::from(*radius))
+            }
+            Shape::Box { half_extents } => {
+                let h = vec(*half_extents);
+                let extent = (self.q * V::X).abs() * h.x
+                    + (self.q * V::Y).abs() * h.y
+                    + (self.q * V::Z).abs() * h.z;
+                Bounds {
+                    min: self.p - extent,
+                    max: self.p + extent,
+                }
+            }
+        }
+    }
+    fn angular_radius(self) -> f64 {
+        match self.shape {
+            Shape::Compound { .. } => self.shape.indexed_parts().flat_map(|(v,_)|v)
+                .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),
+            Shape::Convex { vertices,.. } => vertices.iter().map(|&v|vec(v).length_squared()).fold(0.,f64::max).sqrt(),
+            Shape::Box { half_extents } => vec(*half_extents).length(),
+            Shape::Capsule { half_height, .. } => f64::from(*half_height),
+            _ => 0.,
+        }
+    }
+    /// Bound how far the extreme points can travel under the given rotation.
+    /// Pure axial spin does not move the spine of a capsule.
+    fn angular_travel(self, w: V) -> f64 {
+        if w == V::ZERO {
+            return 0.;
+        }
+        match self.shape {
+            Shape::Compound { .. } => {
+                let axis=self.q.conjugate()*w;
+                self.shape.indexed_parts().flat_map(|(v,_)|v)
+                    .map(|&p|axis.cross(vec(p)).length_squared()).fold(0.,f64::max).sqrt()
+            }
+            Shape::Convex {vertices,..} => {
+                let axis=self.q.conjugate()*w;
+                vertices.iter().map(|&v|axis.cross(vec(v)).length_squared()).fold(0.,f64::max).sqrt()
+            }
+            Shape::Capsule { half_height, .. } => {
+                f64::from(*half_height) * w.cross(self.q * V::Y).length()
+            }
+            Shape::Box { half_extents } => {
+                let h = vec(*half_extents);
+                let axis = self.q.conjugate() * w;
+                let mut speed2 = 0f64;
+                for y in [h.y, -h.y] {
+                    for z in [h.z, -h.z] {
+                        speed2 = speed2.max(axis.cross(dvec3(h.x, y, z)).length_squared());
+                    }
+                }
+                speed2.sqrt()
+            }
+            _ => 0.,
+        }
+    }
+    pub fn moved(self, d: V, w: V, t: f64) -> Self {
+        let q = if w == V::ZERO {
+            self.q
+        } else {
+            (Q::from_scaled_axis(w * t) * self.q).normalize()
+        };
+        Self {
+            p: self.p + d * t,
+            q,
+            ..self
+        }
+    }
+    pub fn swept_bounds(self, d: V, w: V) -> Bounds {
+        let b = self.bounds();
+        let swept = b.union(b.translated(d));
+        if w == V::ZERO {
+            swept
+        } else {
+            swept.grow(self.angular_travel(w).min(2. * self.angular_radius()))
+        }
+    }
+    fn primitive(self) -> Primitive<'a> {
+        match self.shape {
+            Shape::Sphere { radius } => Primitive::Round(Round {
+                a: self.p,
+                b: self.p,
+                r: f64::from(*radius),
+            }),
+            Shape::Capsule {
+                radius,
+                half_height,
+            } => {
+                let h = self.q * V::Y * f64::from(*half_height);
+                Primitive::Round(Round {
+                    a: self.p - h,
+                    b: self.p + h,
+                    r: f64::from(*radius),
+                })
+            }
+            Shape::Box { half_extents } => {
+                Primitive::Poly(Poly::Box(Obb::new(self.p, self.q, vec(*half_extents))))
+            }
+            Shape::Convex { .. } => Primitive::Hull(self),
+            Shape::Compound { .. } => unreachable!("sets are split into convex parts"),
+            Shape::Mesh { .. } => unreachable!("meshes are split into triangles"),
+        }
+    }
+    /// All distinct support surfaces under a vertical line can belong to
+    /// one collision mesh or a stack of convex parts. Ordinary ray queries return only
+    /// the closest hit per body, so use the same triangle BVH for baking.
+    pub(super) fn vertical(self, bounds: Bounds, mut visit: impl FnMut(V, V)) {
+        if matches!(self.shape, Shape::Compound { .. }) {
+            return compound::vertical(self, bounds, visit);
+        }
+        let at = (bounds.min + bounds.max) * 0.5;
+        self.triangles(bounds, |primitive| {
+            let Primitive::Poly(Poly::Tri([a, b, c])) = primitive else {
+                return;
+            };
+            let u = b - a;
+            let v = c - a;
+            let n = u.cross(v);
+            if n.y.abs() < 1e-14 {
+                return;
+            }
+            let x = (at - a).cross(v).y / n.y;
+            let y = u.cross(at - a).y / n.y;
+            if x >= -EPS && y >= -EPS && x + y <= 1. + EPS {
+                let point = a + u * x + v * y;
+                visit(dvec3(at.x, point.y, at.z), (n * n.y.signum()).normalize())
+            }
+        })
+    }
+    fn triangles(self, filter: Bounds, mut visit: impl FnMut(Primitive)) {
+        if let Shape::Mesh {
+            vertices,
+            triangles,
+        } = self.shape
+        {
+            let inv = self.q.conjugate();
+            let local = filter.transform(inv, -(inv * self.p)).grow(CAST_EPS);
+            let tree = self.tree.expect("validated mesh index");
+            tree.visit(local, &mut |index| {
+                let p = triangles[index].map(|i| self.p + self.q * vec(vertices[usize::from(i)]));
+                if Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
+                    visit(Primitive::Poly(Poly::Tri(p)));
+                }
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Contact {
+    pub p: V,
+    pub n: V,
+    pub gap: f64,
+}
+impl Contact {
+    pub fn flipped(self) -> Self {
+        Self { n: -self.n, ..self }
+    }
+    pub fn on_b(self) -> V {
+        self.p - self.n * (0.5 * self.gap)
+    }
+}
+
+/// Keep non-redundant witnesses spanning the contact patch. In particular two
+/// triangles sharing an edge must not apply the same constraint twice.
+#[derive(Default)]
+pub(super) struct Patch {
+    data: [Contact; 4],
+    count: usize,
+}
+impl Patch {
+    pub fn contacts(&self) -> &[Contact] {
+        &self.data[..self.count]
+    }
+    pub fn deepest(&self) -> Option<Contact> {
+        self.contacts()
+            .iter()
+            .copied()
+            .min_by(|a, b| a.gap.total_cmp(&b.gap))
+    }
+    fn add(&mut self, c: Contact) {
+        for old in &mut self.data[..self.count] {
+            if old.p.distance_squared(c.p) < 1e-12 && old.n.dot(c.n) > 0.9999 {
+                if c.gap < old.gap {
+                    *old = c;
+                }
+                return;
+            }
+        }
+        if self.count < self.data.len() {
+            self.data[self.count] = c;
+            self.count += 1;
+            return;
+        }
+        // Preserve the deepest constraint, then maximize patch coverage.
+        let mut best = self.data;
+        let score = |pts: [Contact; 4]| {
+            let p = pts.map(|c| c.p);
+            let deepest = pts.iter().fold(f64::INFINITY, |d, c| d.min(c.gap));
+            let area = (p[1] - p[0]).cross(p[3] - p[2]).length_squared()
+                + (p[2] - p[0]).cross(p[3] - p[1]).length_squared()
+                + (p[3] - p[0]).cross(p[2] - p[1]).length_squared();
+            let spread = p
+                .iter()
+                .map(|&x| p.iter().map(|&y| x.distance_squared(y)).sum::<f64>())
+                .sum::<f64>();
+            (-deepest, area, spread)
+        };
+        let mut best_score = score(best);
+        for i in 0..4 {
+            let mut test = self.data;
+            test[i] = c;
+            let s = score(test);
+            if s > best_score {
+                best = test;
+                best_score = s;
+            }
+        }
+        self.data = best;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Primitive<'a> {
+    Hull(Collider<'a>),
+    Round(Round),
+    Poly(Poly),
+}
+
+#[derive(Clone, Copy)]
+struct Round {
+    a: V,
+    b: V,
+    r: f64,
+}
+
+/// Closest pair of points on finite segments, including either or both
+/// degenerating to a point. Parallel overlap is parameterized on segment a.
+fn segments(a: V, b: V, c: V, d: V) -> (V, V) {
+    let u = b - a;
+    let v = d - c;
+    let r = a - c;
+    let uu = u.length_squared();
+    let vv = v.length_squared();
+    let uv = u.dot(v);
+    let ur = u.dot(r);
+    let vr = v.dot(r);
+    if uu < EPS * EPS && vv < EPS * EPS {
+        return (a, c);
+    }
+    if uu < EPS * EPS {
+        return (a, c + v * (vr / vv).clamp(0., 1.));
+    }
+    if vv < EPS * EPS {
+        return (a + u * (-ur / uu).clamp(0., 1.), c);
+    }
+    let det = uu * vv - uv * uv;
+    let mut s = if det > 1e-14 * uu * vv {
+        ((uv * vr - ur * vv) / det).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let t = ((uv * s + vr) / vv).clamp(0., 1.);
+    s = ((t * uv - ur) / uu).clamp(0., 1.);
+    (a + u * s, c + v * t)
+}
+
+fn round_round(a: Round, b: Round) -> Contact {
+    let (u, v) = segments(a.a, a.b, b.a, b.b);
+    let d = u - v;
+    let len = d.length();
+    let n = if len > EPS {
+        d / len
+    } else {
+        let axis = a.b - a.a;
+        let edge = b.b - b.a;
+        axis.cross(edge)
+            .try_normalize()
+            .or_else(|| {
+                axis.try_normalize()
+                    .or_else(|| edge.try_normalize())
+                    .map(|x| x.any_orthonormal_vector())
+            })
+            .unwrap_or(V::X)
+    };
+    Contact {
+        p: (u + v + n * (b.r - a.r)) * 0.5,
+        n,
+        gap: len - a.r - b.r,
+    }
+}
+
+/// Exact distance from a segment to a local AABB. Between consecutive slab
+/// crossings the squared distance is quadratic, so endpoints and its stationary
+/// point suffice. This avoids an iteration-count dependent grazing test.
+fn segment_box(a: V, b: V, h: V) -> (V, V) {
+    let u = b - a;
+    // Squared distance to a convex box is convex along the segment.
+    // If already increasing at the first endpoint, that is the nearest
+    // point. A sphere's zero-length spine needs no cuts or sort either.
+    let clamped = a.clamp(-h, h);
+    if a == b || a == clamped || u.dot(a - clamped) > EPS {
+        return (a, clamped);
+    }
+    let mut cuts = [0.; 8];
+    cuts[1] = 1.;
+    let mut count = 2;
+    for i in 0..3 {
+        if u[i].abs() > EPS {
+            for edge in [-h[i], h[i]] {
+                let t = (edge - a[i]) / u[i];
+                if t > 0. && t < 1. {
+                    cuts[count] = t;
+                    count += 1;
+                }
+            }
+        }
+    }
+    cuts[..count].sort_unstable_by(f64::total_cmp);
+    let mut best = (a, clamped);
+    let mut d2 = best.0.distance_squared(best.1);
+    for range in cuts[..count].windows(2) {
+        let (lo, hi) = (range[0], range[1]);
+        let mid = (lo + hi) * 0.5;
+        let m = a + u * mid;
+        let mut linear = 0.;
+        let mut quadratic = 0.;
+        for i in 0..3 {
+            if m[i].abs() > h[i] {
+                linear += u[i] * (a[i] - m[i].signum() * h[i]);
+                quadratic += u[i] * u[i];
+            }
+        }
+        let t = if quadratic > EPS * EPS {
+            (-linear / quadratic).clamp(lo, hi)
+        } else {
+            mid
+        };
+        let p = a + u * t;
+        let q = p.clamp(-h, h);
+        let dist = p.distance_squared(q);
+        if dist < d2 {
+            d2 = dist;
+            best = (p, q);
+        }
+    }
+    best
+}
+
+fn round_box(round: Round, obb: Obb) -> Contact {
+    let a = obb.local(round.a);
+    let b = if round.a == round.b { a } else { obb.local(round.b) };
+    let h = obb.half;
+    let (u, v) = segment_box(a, b, h);
+    let d = u - v;
+    let len = d.length();
+    let (n, gap, point) = if len > EPS {
+        let n = d / len;
+        (n, len - round.r, (u + v - n * round.r) * 0.5)
+    } else {
+        // The segment itself enters the box. The minimum translation axis is
+        // a box face normal or the cross product of the segment and an edge.
+        let delta = b - a;
+        let mut axis = V::X;
+        let mut gap = f64::NEG_INFINITY;
+        for base in [V::X, V::Y, V::Z] {
+            for n in [base, base.cross(delta)] {
+                if n.length_squared() < EPS * EPS {
+                    continue;
+                }
+                let n = n.normalize();
+                let n = if n.dot(a + b) < 0. { -n } else { n };
+                let separation = n.dot(a).min(n.dot(b)) - h.dot(n.abs()) - round.r;
+                if separation > gap {
+                    gap = separation;
+                    axis = n;
+                }
+            }
+        }
+        // Translate out along the chosen axis to recover the face witness.
+        let offset = axis * (-gap + CAST_EPS);
+        let (u, v) = segment_box(a + offset, b + offset, h);
+        (axis, gap, (u - offset + v - axis * round.r) * 0.5)
+    };
+    Contact {
+        p: obb.world(point),
+        n: obb.vector(n),
+        gap,
+    }
+}
+
+fn round_triangle(round: Round, tri: [V; 3]) -> Contact {
+    let [a, b, c] = tri;
+    let plane = (b - a).cross(c - a).normalize();
+    let d0 = plane.dot(round.a - a);
+    let d1 = plane.dot(round.b - a);
+    let mut pair = (round.a, a);
+    let mut d2 = f64::INFINITY;
+    let edges = [(a, b), (b, c), (c, a)];
+    let mut test = |p: V, q: V| {
+        let dist = p.distance_squared(q);
+        if dist < d2 {
+            pair = (p, q);
+            d2 = dist;
+        }
+    };
+    for (p, q) in edges {
+        let (u, v) = segments(round.a, round.b, p, q);
+        test(u, v)
+    }
+    let inside = |v: V| {
+        edges
+            .iter()
+            .all(|&(p, q)| (q - p).cross(v - p).dot(plane) >= -EPS)
+    };
+    for (u, d) in [(round.a, d0), (round.b, d1)] {
+        let v = u - plane * d;
+        if inside(v) {
+            test(u, v);
+        }
+    }
+    if d0 * d1 < 0. {
+        let p = round.a + (round.b - round.a) * (d0 / (d0 - d1));
+        if inside(p) {
+            test(p, p);
+        }
+    }
+    if d2 > EPS * EPS {
+        let len = d2.sqrt();
+        let n = (pair.0 - pair.1) / len;
+        Contact {
+            n,
+            gap: len - round.r,
+            p: (pair.0 + pair.1 - n * round.r) * 0.5,
+        }
+    } else {
+        let n = if d0 + d1 < 0. { -plane } else { plane };
+        let gap = n.dot(round.a - a).min(n.dot(round.b - a)) - round.r;
+        Contact {
+            n,
+            p: pair.1 + n * (gap * 0.5),
+            gap,
+        }
+    }
+}
+
+fn round_poly(a: Round, b: Poly) -> Contact {
+    match b {
+        Poly::Box(obb) => round_box(a, obb),
+        Poly::Tri(tri) => round_triangle(a, tri),
+    }
+}
+
+fn separation(a: Primitive, b: Primitive) -> Contact {
+    match (a, b) {
+        (Primitive::Round(a), Primitive::Round(b)) => round_round(a, b),
+        (Primitive::Round(a), Primitive::Poly(b)) => round_poly(a, b),
+        (Primitive::Poly(a), Primitive::Round(b)) => round_poly(b, a).flipped(),
+        (Primitive::Poly(a), Primitive::Poly(b)) => polygons::separate(a, b, None),
+        (Primitive::Round(r), Primitive::Hull(c)) => solid::round(r,c),
+        (Primitive::Hull(c), Primitive::Round(r)) => solid::round(r,c).flipped(),
+        _ => solid::poly(a,b,None),
+    }
+}
+
+fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: bool) {
+    if matches!((a,b), (Primitive::Hull(_), Primitive::Hull(_) | Primitive::Poly(_)) | (Primitive::Poly(_), Primitive::Hull(_))) {
+        solid::poly(a,b,Some(&mut |c:Contact| {
+            if c.gap<=margin {out.add(if flip{c.flipped()}else{c})}
+        }));
+        return;
+    }
+    let c = separation(a, b);
+    if c.gap > margin {
+        return;
+    }
+    let mut add = |candidate: Contact| {
+        if candidate.gap <= margin && candidate.n.dot(c.n) > 0.9999 {
+            out.add(if flip { candidate.flipped() } else { candidate });
+        }
+    };
+    if let (Primitive::Poly(a), Primitive::Poly(b)) = (a, b) {
+        polygons::separate(a, b, Some(&mut add));
+        return;
+    }
+    add(c);
+    // A capsule lying parallel to a face or another capsule needs a second
+    // witness to resist torque. Point contacts at either end are sufficient.
+    if let Primitive::Round(r) = a
+        && r.a != r.b
+    {
+        for p in [r.a, r.b] {
+            add(separation(Primitive::Round(Round { a: p, b: p, ..r }), b));
+        }
+    }
+    if let Primitive::Round(r) = b
+        && r.a != r.b
+    {
+        for p in [r.a, r.b] {
+            add(separation(a, Primitive::Round(Round { a: p, b: p, ..r })));
+        }
+    }
+}
+
+pub(super) fn contacts_in(a: Collider, b: Collider, margin: f64, plane: Option<Plane>) -> Patch {
+    match plane {
+        Some(p) => flat::contacts(a, b, p, margin),
+        None => contacts(a, b, margin),
+    }
+}
+pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
+    let mut patch = Patch::default();
+    match (a.shape, b.shape) {
+        (Shape::Compound { .. },_)|(_, Shape::Compound { .. }) => return compound::contacts(a,b,margin),
+        (Shape::Mesh { .. }, Shape::Mesh { .. }) => {}
+        (Shape::Mesh { .. }, _) => {
+            let p = b.primitive();
+            a.triangles(b.bounds().grow(margin), |t| {
+                gather_pair(p, t, margin, &mut patch, true)
+            });
+        }
+        (_, Shape::Mesh { .. }) => {
+            let p = a.primitive();
+            b.triangles(a.bounds().grow(margin), |t| {
+                gather_pair(p, t, margin, &mut patch, false)
+            });
+        }
+        _ => gather_pair(a.primitive(), b.primitive(), margin, &mut patch, false),
+    }
+    patch
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cast {
+    pub fraction: f64,
+    pub contact: Contact,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Motion<'a> {
+    pub collider: Collider<'a>,
+    pub travel: V,
+    pub spin: V,
+    /// Local offset of the rotation pivot from the collider origin.
+    pub center: V,
+}
+impl<'a> Motion<'a> {
+    pub fn still(collider: Collider<'a>) -> Self {
+        Self {
+            collider,
+            travel: V::ZERO,
+            spin: V::ZERO,
+            center: V::ZERO,
+        }
+    }
+    pub fn at(self, t: f64) -> Collider<'a> {
+        let mut next=self.collider.moved(self.travel, self.spin, t);
+        if self.center!=V::ZERO {next.p += self.collider.q*self.center-next.q*self.center;}
+        next
+    }
+    fn pivot(self)->V {self.collider.p+self.collider.q*self.center}
+    fn radius(self)->f64 {self.collider.angular_radius()+self.center.length()
+    }
+    pub fn bounds_in(self, plane: Option<Plane>) -> Bounds {
+        match plane {
+            Some(p) => flat::envelope(self, p),
+            None => self.bounds(),
+        }
+    }
+    pub fn bounds(self) -> Bounds {
+        let swept = self.collider.swept_bounds(self.travel, self.spin);
+        if self.center == V::ZERO || self.spin == V::ZERO {
+            swept
+        } else {
+            swept.grow(self.spin.length().min(2.) * self.center.length())
+        }
+    }
+    fn angular_bound(self) -> f64 {
+        let travel = self.collider.angular_travel(self.spin);
+        if self.center == V::ZERO || self.spin == V::ZERO {
+            travel
+        } else {
+            travel + self.spin.cross(self.collider.q * self.center).length()
+        }
+    }
+    // Motion parallel to a separating plane cannot close its gap. In
+    // particular a box turning about the normal cannot hit the plane.
+    fn projected(self, angular: f64, n: V) -> f64 {
+        if angular == 0. {
+            return 0.;
+        }
+        angular.min(self.spin.cross(n).length() * self.radius())
+    }
+    /// Bound relative motion in a frame turning with this shape. A long bar's
+    /// tip speed says little about the time to a contact near the hub. In the
+    /// rotating frame the bar is fixed. Bound motion of the other centre by
+    /// linear travel plus its current orbit speed, then add relative spin.
+    fn orbit(self, other: Self, fraction: f64, triangle: Option<Primitive>) -> f64 {
+        let center = self.pivot() + self.travel * fraction;
+        let relative = (self.travel - other.travel).length();
+        if let Some(Primitive::Poly(Poly::Tri(points))) = triangle {
+            let speed = points
+                .into_iter()
+                .map(|p| self.spin.cross(p - center).length_squared())
+                .fold(0., f64::max);
+            return relative + speed.sqrt();
+        }
+        let offset = other.pivot() + other.travel * fraction - center;
+        relative
+            + self.spin.cross(offset).length()
+            + (self.spin - other.spin).length() * other.radius()
+    }
+}
+
+/// Conservative advancement on the separating axis, including a bound for
+/// angular travel. No fixed number of discrete samples is used for convex casts.
+fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast> {
+    let relative = a.travel - b.travel;
+    let spin_a = a.angular_bound();
+    let spin_b = b.angular_bound();
+    let mut fraction = 0.;
+    let rotating_solid = (spin_a > 0. || spin_b > 0.)
+        && (a.collider.hull.is_some() || b.collider.hull.is_some());
+    // Only rotating polyhedra can require the extra grazing iterations.
+    let iterations = if rotating_solid { 128 } else { 48 };
+    for iteration in 0..iterations {
+        let pa = a.at(fraction).primitive();
+        let pb = triangle.unwrap_or_else(|| b.at(fraction).primitive());
+        let mut c = separation(pa, pb);
+        if c.gap <= CAST_EPS {
+            // A zero-radius ray can land exactly in the triangle plane. At
+            // that point the winding alone cannot identify the incident side.
+            if triangle.is_some() && fraction > 0. && c.n.dot(relative) > 0. {
+                c.n = -c.n;
+            }
+            return Some(Cast {
+                contact: c,
+                fraction,
+            });
+        }
+        let mut approach = -c.n.dot(relative) + a.projected(spin_a, c.n) + b.projected(spin_b, c.n);
+        if spin_a > 0. {
+            approach = approach.min(a.orbit(b, fraction, triangle));
+        }
+        if spin_b > 0. {
+            approach = approach.min(b.orbit(a, fraction, None));
+        }
+        if approach < EPS {
+            return None;
+        }
+        let mut step = c.gap / approach;
+        if rotating_solid && iteration >= 2 && step < 1. - fraction {
+            step = solid::advance(a, b, fraction, c, step, [spin_a,spin_b]);
+        }
+        let next = fraction + step;
+        if next > 1. + EPS {
+            return None;
+        }
+        fraction = next.min(1.);
+    }
+    None
+}
+
+fn cast_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+    let mut best: Option<Cast> = None;
+    b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
+        if let Some(hit) = cast_convex(a, b, Some(triangle)) {
+            let hit = if flip {
+                Cast {
+                    contact: hit.contact.flipped(),
+                    ..hit
+                }
+            } else {
+                hit
+            };
+            if accept(hit)
+                && best.is_none_or(|old| {
+                    hit.fraction < old.fraction
+                        || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
+                })
+            {
+                best = Some(hit);
+            }
+        }
+    });
+    best
+}
+
+/// Filtering per triangle keeps a tangent floor hit from hiding a later wall
+/// hit on the same mesh. Convex pairs have only one entry along a linear path.
+pub(super) fn cast_in(
+    a: Motion,
+    b: Motion,
+    plane: Option<Plane>,
+    accept: impl Fn(Cast) -> bool,
+) -> Option<Cast> {
+    match plane {
+        Some(p) => flat::cast(a, b, p).filter(|h| accept(*h)),
+        None => cast(a, b, accept),
+    }
+}
+pub(super) fn cast(a: Motion, b: Motion, accept: impl Fn(Cast) -> bool) -> Option<Cast> {
+    if matches!(a.collider.shape, Shape::Compound { .. }) || matches!(b.collider.shape, Shape::Compound { .. }) {
+        return compound::cast(a,b,&accept);
+    }
+    cast_one(a,b,&accept)
+}
+fn cast_one(a:Motion,b:Motion,accept:&impl Fn(Cast)->bool)->Option<Cast> {
+    match (a.collider.shape, b.collider.shape) {
+        (Shape::Sphere { radius: 0. }, Shape::Convex { .. })
+            if a.spin == V::ZERO && b.spin == V::ZERO => solid::ray(a,b).filter(|h| accept(*h)),
+        (Shape::Mesh { .. }, Shape::Mesh { .. }) => None,
+        (Shape::Mesh { .. }, _) => cast_mesh(b, a, true, accept),
+        (_, Shape::Mesh { .. }) => cast_mesh(a, b, false, accept),
+        _ => cast_convex(a, b, None).filter(|h| accept(*h)),
+    }
+}
+
+/// Count narrow-phase casts using the same world bounds, triangle BVH,
+/// transform and triangle tests as a ray query. The compiler uses this for
+/// deterministic collision-fit diagnostics with terrain and sensors disabled.
+#[cfg(feature = "compiler")]
+impl Physics {
+    pub(crate) fn ray_candidates(&self, start: V, end: V) -> (usize, usize) {
+        let bounds = Bounds::point(start).with(end).grow(CAST_EPS);
+        let mut bodies = 0;
+        let mut count = 0;
+        for e in self.0.bodies.values() {
+            if !e.pose.enabled || e.body.sensor || e.body.layer == 0 || e.body.mask == 0 {
+                continue;
+            }
+            let collider = Collider::from_entry(e);
+            if !bounds.intersects(collider.bounds()) {
+                continue;
+            }
+            bodies += 1;
+            match collider.shape {
+                Shape::Mesh { .. } => collider.triangles(bounds, |_| count += 1),
+                Shape::Compound { .. } => {
+                    count += collider.members().filter(|p| p.bounds().intersects(bounds)).count();
+                }
+                _ => count += 1,
+            }
+        }
+        (bodies, count)
+    }
+}

@@ -1,0 +1,177 @@
+//! One source for search results, declarations, examples and rule recovery.
+use serde_json::{Value,json};
+use crate::{reference,registry};
+use anyhow::Result;
+use std::sync::LazyLock;
+const DOOR:&str=include_str!("recipes/door.psy");
+const CHECK:&str=include_str!("recipes/check-door.psy");
+type Symbol=(&'static str,&'static str,&'static str,&'static str);
+const SYMBOLS:&[Symbol]=&[
+ ("span","<T>(name: string, work: () => T): T","Measure a synchronous workload on the host. Returns the workload result. Names up to 48 characters. Spans nest to depth 12.","c.span('perception',()=>c.query({tag:'visible'}))"),
+ ("gauge","(name: string, value: number, unit?: string): void","Sample a numeric value on an instrumented invocation, with a stable unit. No observation is returned to gameplay.","c.gauge('pace',6,'m/s')"),
+ ("counter","(name: string, delta?: number, unit?: string): void","Report a counter delta. Defaults to one count. The harness accumulates deltas for the selected range.","c.counter('contacts',c.contacts.length,'pairs')"),
+ ("track","(name: string, value: string|number|boolean, unit?: string): void","Track a value or label of at most 96 bytes. Diagnostics are outside the save. Each invocation accepts 256 marks and 128 module/name pairs per recording window.","c.track('state',c.enabled)"),
+ ("valid","(ref: Target): boolean","Test whether an ID or generation-checked reference still resolves. Check after destruction or pooling.","if (c.valid(c.state.target)) c.read(c.state.target, 'Body')"),
+ ("ref","(target: Target): Handle","Resolve a live entity to an ID, world and generation. Stale references are rejected.","c.ref('traveler')"),
+ ("draw","(stream?: string): number","Next deterministic per-binding random value in [0,1). The default stream is main. The cursor survives save and rewind.","c.draw('idle')"),
+ ("read","<K extends string = string>(target: Target, component?: K): ComponentValue<K>","Read a component or actor from the committed input view. A missing or unreadable component gives null.","c.read(c.me, 'Transform')"),
+ ("readMany","<K extends string = string>(targets: Target[], component?: K): ComponentValue<K>[]","Read the same field on a batch of live targets in the supplied order.","c.readMany(['left','right'], 'Plate')"),
+ ("query","(filter?: Selection): SelectionResult","Select by component, tag, layer, bounds or distance in metres. Aggregate up to eight numeric paths before limiting the rows. A path like ['Body','velocity',1] selects Y velocity. Missing values have their own count. Default 64 rows, maximum 256, 16,384 visits per invocation.","c.query({near:[0,0,0], radius:4, has:['Transform'], aggregate:{height:['Transform','translation',1]}, limit:8})"),
+ ("write","(target: Target, key: string, value: unknown): void","Validate a write to a built-in field group or an existing typed component at commit. A second writer for the same field fails the tick.","c.write(c.me, 'Visual', {opacity:0.75})"),
+ ("add","(target: Target, key: string, value: unknown): void","Attach a custom component. Declare a schema and write permission. Fails if already present.","c.add(c.me, 'Charge', {value:1})"),
+ ("remove","(target: Target, key: string): void","Remove an existing custom component. Built-in components remain fixed.","c.remove(c.me, 'Charge')"),
+ ("change","(target: Target, patch: ActorChange): void","Set transform, visibility, animation, material parameters, light, emitter or body motion. Position is in metres, speed in m/s, rotation XYZW and animation time in seconds.","c.change(c.me,{translation:[0,1,0],clip:'idle',seconds:0})"),
+ ("spawn","(pool: string, pose?: ActorChange, components?: Data): Handle","Allocate a prepared prefab slot. Returns a handle for messaging this tick. Live reads start next tick. Check available capacity before spawning.","c.spawn('afterimage',{translation:[1,0,0]})"),
+ ("destroy","(target?: Target): void","Retire a controlled pool instance at commit. The default target is this behavior's owner. Old handles become stale.","c.destroy(c.me)"),
+ ("enable","(target: Target, binding: string, enabled?: boolean): void","Enable or disable a binding. The value defaults to true. Activation hooks run at dispatch.","c.enable(c.me,'walk',false)"),
+ ("schedule","(key: string, delayTicks: number, data?: unknown, intervalTicks?: number): void","Start or replace an owner-scoped timer. Delay 0–36,000 ticks at 60 Hz. Zero schedules the next tick. Interval defaults to zero for one shot. Payload up to 2 KiB, at most 1,024 timers.","c.schedule('close',120,{room:1})"),
+ ("cancel","(key: string): void","Cancel this owner's timer. A cancellation records whether a timer existed.","c.cancel('close')"),
+ ("send","(target: Target, name: string, data?: unknown, binding?: string): void","Send a schema-checked event to a binding or world for the next dispatch. Use a valid handle and matching publish and subscribe declarations.","c.send('world','weight',{player:true,copy:false})"),
+ ("emit","(name: string, data?: unknown): void","Broadcast an SDK message to declared subscribers. Data defaults to null.","c.emit('expired')"),
+ ("scene","<Q extends SceneQuery | readonly [SceneQuery, ...SceneQuery[]] | readonly SceneQuery[]>(query: Q): SceneReply<Q>","Read the committed physics and navigation view immediately. Use ray, sweep, overlap, terrain, water, atmosphere, controller previewMove, route or routeCheck. Batches preserve order. Behaviors need Transform and Body reads, except terrain and atmosphere samples which require only Transform. Up to 64 items per tick including request. Use change with navigate to follow a goal, then read Body.navigation for obstructions.","c.scene({type:'previewMove',actor:c.me,value:{displacement:[0.2,0,0]}})"),
+ ("extension","(id: string): SimulationExtension","Access an installed simulation-v2 plugin. Declare its ID in behavior.plugins. Read components with read or members and queue a validated patch with write. methods.name(args) reads the current tick. Command methods take (key,args) and return via results[key] on the next tick. Get declared names from plugin.inspect.","c.extension('fields').methods.sample({point:[2,3]})"),
+ ("request","(key: string, query: Data): void","Enqueue a physics, terrain, path, reachability or sight request. Points are metres. Up to 64 requests per tick including scene. Read c.results[key] next tick.","c.request('floor',{type:'terrain',point:[2,3]})"),
+ ("event","(kind: string, detail?: unknown): void","Append a game.* telemetry event. Limit 64 events per step and 1 KiB per payload.","c.event('opened',{entity:'door'})"),
+ ("sound","(cue: string, options?: Data): void","Schedule an audible cue. Limit 32 sounds per tick, 512 bytes each. This is separate from NPC hearing.","c.sound('footstep',{gain:0.7})"),
+ ("soundClock","(): { tick:number, sample:number, samplesPerTick:number, rate:number }","Return the simulation mix clock at the start of this tick. Schedule a cue or event with sample or offsetSamples.","const start=c.soundClock().sample"),
+ ("soundValue","(name:string): number | null","Read a declared, smoothed global audio parameter at tick start.","const speed=c.soundValue('speed')"),
+ ("soundParameter","(name:string, value:number, offsetSamples?:number): void","Set an audio parameter at a sample within this tick. A new ramp begins at the current smoothed value.","c.soundParameter('speed',0.75,110)"),
+ ("soundEvent","(event:string, options?:Data): void","Trigger a declared layered event. Select variations when each layer is due. The last 128 explicit IDs are deduplicated.","c.soundEvent('step',{sample:c.soundClock().sample+900})"),
+ ("stopSound","(instance:string, offsetSamples?:number): void","Stop a continuous graph instance at this sample offset. For a tracked finite clip use soundControl.","c.stopSound('motor',120)"),
+ ("soundCursor","(instance: string): SoundCursor | null","Read a named sound in original source sample frames at this tick. Returns a fresh snapshot or null. See docs/sound-cursors.md.","const cursor=c.soundCursor('narrator')"),
+ ("soundControl","(instance: string, action: 'pause'|'resume'|'stop'|'rate'|'seek', options?: Data): void","Control a tracked WAV or graph cue previously started by c.sound(cue,{instance}). Seek to a source sample frame or set a playback rate.","c.soundControl('narrator','seek',{sourceSample:22050})"),
+ ("finish","(win: boolean, reason: string): void","Finish once with a nonempty 1–256 byte reason and a win or loss.","c.finish(true,'Both signals aligned')"),
+ ("remember","(key: string, value: unknown, options?: Data): void","Store a typed NPC fact at the current committed tick under the declared expiry policy.","c.remember('lastSeen',[0,1,2])"),
+ ("forget","(key: string): void","Remove a remembered fact.","c.forget('lastSeen')"),
+ ("shareFact","(key: string, to: string): void","Share an existing fact subject to the NPC profile and permissions.","c.shareFact('lastSeen','watcher')"),
+ ("emitSound","(category: string, intensity?: number, options?: Data): void","Emit an inaudible gameplay stimulus for nearby listening agents. Intensity defaults to one.","c.emitSound('step',0.8)"),
+ ("decide","(selected: string, options?: Data): void","Record a behavior choice with named conditions and rejected alternatives.","c.decide('wait',{rejected:['follow']})"),
+];
+const RULES:&[(&str,&str,&str)]=&[
+ ("physics.invalid","Use a nonzero body layer and positive shape size. Sphere radius and box half extents must be 0.001–1000 metres. A collision mesh is static only.","component.Body"),
+ ("driver.data","Driver.data is a static JSON payload up to 4 KiB. Put changing values in typed state or components.","component.Driver"),
+ ("sdk.required","Enable game.play.sdk with version 1 before declaring behavior bindings, custom components or pools.","component.Driver"),
+ ("camera.bounds","Set a camera field of view of 10–100 degrees. Each authored target coordinate must have magnitude below 500 metres.","component.Camera"),
+ ("light.scattering","Use 0–4 to set a local lamp’s volumetric gain in authored mist or cloud volumes.","component.Light"),
+ ("light.spot","Choose a nonzero local direction and half angles 0 ≤ inner < outer ≤ 89 degrees with a gap of at least 0.1°. Omit spot for a point light.","component.Light"),
+ ("light.range","Set radius to 0.1–100 metres, lumens to 0–200,000 and use an sRGB hex triplet.","component.Light"),
+ ("environment.range","Check sun height, exposure 0.1–4, fog 0–4, cloud and rain fractions 0–1 and wind ±10.","guide"),
+ ("transform.bounds","Use translation ±2000 metres per axis, positive scales up to 200 and a normalized XYZW quaternion.","component.Transform"),
+ ("transform.parent_scale","Parent scale must be one on every axis. Bake mesh scale into geometry before parenting.","component.Transform"),
+ ("visual.invalid","Select a valid primitive or a known model ID. Verify the part ranges, colors and scales reported on the offending path.","component.Visual"),
+ ("emitter.capacity","Reserve at most 32768 slots across 128 configured emitters, up to 8192 each.","component.Emitter"),
+ ("emitter.simulation","Check lifetime, spread, collision and presentation bounds. A floor needs downward acceleration.","component.Emitter"),
+ ("terrain.surface","Import named surface tiles before setting terrain.surfaces. Cover requires an alpha atlas.","terrain.configure"),
+ ("emitter.bounds","Use a supported emitter kind and a rate of 0–500 particles per second.","component.Emitter"),
+ ("collider.radius","Set a positive collider radius of at most 40 metres.","component.Collider"),
+ ("prefab.binding","The named prefab and the scene instance must both exist.","scene.query"),
+ ("asset.reference","Import the source and assign an existing logical asset ID in the same revision.","asset.import"),
+ ("scene.capacity","Split or merge groups to stay within the format limits of 96 groups and 1,024 members.","scene.query"),
+];
+const ERRORS:&[(&str,&str)]=&[
+ ("validation_failed","Inspect issues[].rule and path, then describe rule.<code>. Preview a corrected scene.patch with dryRun."),
+ ("unknown_argument","Use describe with the dotted command name. Remove fields absent from its inputSchema."),
+ ("bad_type","Use the JSON value type shown under expected. Objects and arrays must be passed as JSON, not double encoded."),
+ ("request_key_mismatch","Reuse a requestKey only for a byte-equivalent intent after normalization. Choose a fresh key for a different intent."),
+ ("capability_denied","Check session.attach and the operation's required grant. Changing toolsets cannot grant privileges."),
+ ("tick_conflict","Read run.inspect, compare the current digest and tick, then rebase the action if still appropriate."),
+ ("fork_required","Call run.fork with experiment true and apply changes to the new run."),
+ ("experimental_run","Use run.snapshot for development experiments. Player proofs accept only ordinary recordings."),
+ ("conflicting_write","Resolve the competing owners of the same actor field. Each field has one writer per commit."),
+ ("stale_reference","Check a handle with valid before use. IDs can be reused with a new generation."),
+ ("pool_exhausted","Prepare more slots with prefab.pool or limit concurrent spawns."),
+ ("migration_rejected","Inspect the migration error and old schema. The previous state remains valid."),
+ ("restart_required","Topology or runtime contracts changed. Start a fresh run from the target revision."),
+];
+pub fn rule(key:&str)->Option<Value>{
+    RULES.iter().find(|(k,_,_)|*k==key).map(|(_,explanation,related)|json!({"rule":key,"explanation":explanation,"related":[related]}))
+}
+fn hook(name:&str)->(&'static str,&'static str){
+    match name{
+        "migrate"=>("(oldState: Data, fromVersion: number, version: number): Data","Return schema-compatible state during reload. A failed migration leaves the original run intact."),
+        "onBatch"|"onDecideBatch"=>("(frame: BatchFrame, due: BehaviorContext[]): void","Process stable ordered rows scheduled for this tick. Requires batch mode in the behavior definition."),
+        "onTick"=>("(c: BehaviorContext): void","Run a scheduled update at the behavior's tick interval."),
+        "onTimer"=>("(c: BehaviorContext, timer: TimerEvent): void","Receive a scheduled timer before the next update."),
+        "onContact"|"onTrigger"=>("(c: BehaviorContext, event: Contact): void","Receive committed physical or sensor overlaps. Check begin, stay and end before updating state."),
+        "onMessage"=>("(c: BehaviorContext, message: Message): void","Process a targeted or broadcast event from the previous commit."),
+        "onMarker"=>("(c: BehaviorContext, marker: string): void","Respond to a crossed animation marker by name."),
+        "onSpawn"=>("(c: BehaviorContext): void","Initialize the binding at first dispatch before onStart."),
+        "onStart"=>("(c: BehaviorContext): void","Start once after initialization."),
+        "onEnable"=>("(c: BehaviorContext): void","Run when a binding becomes active."),
+        "onDisable"=>("(c: BehaviorContext): void","Run when deactivated, including before destruction of an active binding."),
+        "onDestroy"=>("(c: BehaviorContext): void","Finalize before a pooled slot is retired."),
+        "onReload"=>("(c: BehaviorContext): void","Reconcile persistent state after a compatible module change."),
+        _=>("(c: BehaviorContext): void","Update the behavior on its scheduled decision tick.")
+    }
+}
+pub fn types()->String{
+   let mut d=include_str!("recipes/gameplay.d.ts").to_string();
+   d.push_str("\ndeclare function useLibrary<T = Record<string, (...args: any[]) => any>>(name: string): T\n");
+   d.push_str("\ninterface GameplayCalls {\n");
+   for &(name,sig,_,_) in SYMBOLS{d.push_str(&format!("  {name}{sig}\n"))}
+   d.push_str("}\ninterface BehaviorModule {\n");
+   for name in world::sdk::HOOKS{let (sig,_)=hook(name);d.push_str(&format!("  {name}?{sig}\n"))}
+   d.push_str("}\n");d
+}
+fn definition(kind:&str,name:&str,summary:&str)->Value{
+    json!({"name":format!("{kind}.{name}"),"kind":kind,"summary":summary,"version":1,"targets":["cli","mcp","psychoscript"]})
+}
+pub static INDEX: LazyLock<Vec<Value>>=LazyLock::new(||{
+    let mut entries=vec![];
+    for name in reference::COMPONENTS{
+        if let Ok(schema)=reference::component(name){
+            let mut row=definition("component",name,&format!("Author {} fields on an entity. Use component.set for the whole value or set for one property.",name));
+            row["inputSchema"]=schema["schema"].clone();
+            row["class"]=schema["class"].clone();
+            row["defaults"]=match *name{
+                "Body"=>json!(world::Body::default()),"Driver"=>json!(world::Driver::default()),
+                "Transform"=>json!(world::Transform::default()),_=>Value::Null
+            };
+            row["rules"]=json!(RULES.iter().filter(|(_,_,related)|row["name"]==*related).map(|(k,_,_)|format!("rule.{k}")).collect::<Vec<_>>());
+            entries.push(row);
+        }
+    }
+    let mut lib=definition("gameplay","useLibrary","Load a fresh instance of a registered helper module in the calling gameplay sandbox. Return JSON from methods exercised with sdk.invoke.");
+    lib["declaration"]=json!("useLibrary(name: string): Record<string, Function>");
+    lib["fragment"]=json!("const actions=useLibrary('actions.rules')");
+    lib["imports"]=json!(["Register a project script with play.sdk.libraries, or install an SDK kit with a libraries map."]);
+    entries.push(lib);
+    for &(name,sig,summary,example)in SYMBOLS{
+        let mut row=definition("gameplay",name,summary);
+        row["declaration"]=json!(format!("{}{}",name,sig));
+        row["fragment"]=json!(example);
+        row["imports"]=json!(["Enable game.play.sdk version 1. Access this method on the hook context. Declare component permissions in behaviors."]);
+        row["limits"]=json!({"intentsPerBinding":256,"commandsPerStep":2048,"updateHz":world::HZ});
+        entries.push(row);
+    }
+    for name in world::sdk::HOOKS{
+        let (sig,summary)=hook(name);
+        let mut row=definition("hook",name,summary);
+        row["declaration"]=json!(format!("{}{}",name,sig));
+        row["imports"]=json!(["Return the named function in the behavior module. Set hooks in the behavior definition or use the default hook set."]);
+        entries.push(row);
+    }
+    for &(name,summary,related)in RULES{
+        let mut row=definition("rule",name,summary);
+        row["related"]=json!([related]);
+        if name=="physics.invalid"{row["validFragment"]=json!({"kind":"static","sensor":true,"shape":{"type":"sphere","radius":0.25}})}
+        entries.push(row)
+    }
+    for (name,summary) in ERRORS{entries.push(definition("error",name,summary));}
+    let mut recipe=definition("recipe","trigger-door","Trigger a door when a player enters a sensor. Run this example in a blank project, then execute checkSource to measure the event and the opened door.");
+    recipe["requires"]=json!(["blank","read","stage","commit","execute"]);
+    recipe["run"]=json!({"operation":"script.run","arguments":{"source":DOOR,"requestKey":"door-1"}});
+    recipe["source"]=json!(DOOR);recipe["checkSource"]=json!(CHECK);
+    recipe["sourceDigest"]=json!(world::fingerprint(&(DOOR,CHECK)));
+    recipe["expected"]=json!({"pass":true,"tick":10,"reach":{"tick":10,"value":3}});
+    recipe["related"]=json!(["component.Body","hook.onTrigger","rule.physics.invalid","run.until","run.measure"]);
+    recipe["verification"]=json!({"suite":"tests/reference.py","recheck":"Run both sources on a fresh blank revision after a schema or runtime change."});
+    entries.push(recipe);
+    entries
+});
+pub fn describe(name:&str)->Result<Value>{
+    if let Some(item)=INDEX.iter().find(|d|d["name"]==name){
+        let mut item=item.clone();item["schemaDigest"]=json!(&*registry::DIGEST);return Ok(item)
+    }
+    registry::get(name).map(registry::Command::describe)
+}

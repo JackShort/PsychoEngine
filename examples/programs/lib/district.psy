@@ -1,0 +1,1226 @@
+// Public authoring library. Include once with // @use district.
+// Read and measure an immutable revision, then submit one checked transaction.
+async function district(request={}) {
+  const fail=message=>{throw new Error("district: "+message)}
+  const expect=(ok,message)=>{if(!ok) fail(message)}
+  const idOf=(s,what)=>{
+    expect(typeof s==="string"&&/^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(s),
+      "expected a short "+what+" ID")
+    return s
+  }
+  const range=(n,a,b,key)=>{
+    expect(Number.isFinite(n)&&n>=a&&n<=b,key+" must be in ["+a+","+b+"]")
+    return n
+  }
+  const count=(n,a,b,key)=>{
+    expect(Number.isInteger(n),key+" must be an integer")
+    return range(n,a,b,key)
+  }
+  const point=(p,key)=>{
+    expect(Array.isArray(p)&&p.length===2&&p.every(v=>Number.isFinite(v)&&Math.abs(v)<=1800),key+" needs metre [x,z] pairs")
+    return p
+  }
+  const boxOf=ring=>[Math.min(...ring.map(v=>v[0])),Math.min(...ring.map(v=>v[1])),
+                     Math.max(...ring.map(v=>v[0])),Math.max(...ring.map(v=>v[1]))]
+  const rect=(x,z,u,v)=>({outer:[[x,z],[u,z],[u,v],[x,v]]})
+  const region=(p,key)=>{
+    if(Array.isArray(p)&&p.length===4&&typeof p[0]==="number"){
+      expect(p[2]>p[0]&&p[3]>p[1],key+" expects ordered bounds")
+      point([p[0],p[1]],key)
+      point([p[2],p[3]],key)
+      return rect(...p)
+    }
+    const poly=Array.isArray(p)?{outer:p}:p
+    expect(poly&&Array.isArray(poly.outer)&&poly.outer.length>=3,key+" expects an XZ polygon or bounds")
+    for(const v of poly.outer) point(v,key)
+    return poly
+  }
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+  const index=(rows,key)=>{
+    expect(Array.isArray(rows),key+" must be a list")
+    const seen={}
+    for(const row of rows){
+      const id="$"+idOf(row.id,key)
+      expect(!seen[id],"duplicate "+key+" ID "+row.id)
+      seen[id]=true
+    }
+    return rows
+  }
+  const mode=request.mode??"preview"
+  expect(["preview","stage","apply","inspect"].includes(mode),"mode must be preview, stage, apply or inspect")
+  const ns=idOf(request.id??request.recipe?.id,"district")
+  const root="district."+ns+".", meta=root+"record-"
+  const base=ctx.revision
+  if(request.base!==undefined) expect(request.base===base,"base revision changed")
+  const project=await call("project.inspect",{revision:base})
+  const read=async(name,args)=>await call(name,{revision:base,...args})
+  const query=async(name,items,flags={})=>{
+    const out=[]
+    for(let i=0;i<items.length;i+=96){
+      const input={items:items.slice(i,i+96),limit:96,...flags}
+      let page
+      do{
+        page=await read("geometry."+name,input)
+        for(const row of page.rows) out.push(row)
+        if(page.cursor)input.cursor=page.cursor
+      }while(page.cursor)
+    }
+    return out
+  }
+  const survey=async(points)=>{
+    const batches=[]
+    for(let i=0;i<points.length;i+=512)batches.push({points:points.slice(i,i+512)})
+    const rows=await query("sample",batches)
+    const samples=rows.flatMap(r=>r.samples)
+    expect(samples.every(s=>s.height!==null),"the site needs terrain under every surveyed point")
+    return samples
+  }
+  const prefabs=project.prefabs.some(id=>id.startsWith(meta))?await read("prefab.list",{}):{prefabs:{},instances:[]}
+  const parts=Object.keys(prefabs.prefabs).filter(k=>k.startsWith(meta))
+  let old={outputs:[],layers:[],assets:[],trees:[]}
+  if(parts.length){
+    let data=""
+    for(let n=0;n<parts.length;n++){
+      const p=prefabs.prefabs[meta+n]?.Custom?.["optional.district"]
+      expect(p&&p.version===1&&p.id===ns&&p.count===parts.length&&p.index===n,
+        "invalid source record or unrelated prefab "+meta+n)
+      data+=p.json
+    }
+    expect(!prefabs.instances.some(i=>parts.includes(i.prefab)),"record prefabs cannot be placed in the scene")
+    old=JSON.parse(data)
+    expect(old.version===1&&old.recipe.id===ns,"unexpected source version")
+  }
+  const recipe=request.recipe??old.recipe
+  expect(recipe&&recipe.id===ns&&recipe.version===1,"supply a version:1 recipe on the first run")
+  const seed=count(recipe.seed,0,4294967295,"seed")
+  const seasons=["spring","summer","autumn","winter"]
+  const season=recipe.season??"summer"
+  expect(seasons.includes(season),"season must be spring, summer, autumn or winter")
+  const roads=index(recipe.roads||[],"road")
+  const junctions=index(recipe.junctions||[],"junction")
+  const zones=index(recipe.blocks||[],"block")
+  const walls=index(recipe.walls||[],"wall")
+  const biomes=index(recipe.biomes||[],"biome")
+  const keep=(recipe.keep||[]).map(r=>region(r,"keep"))
+  const protectedAreas=(recipe.blocked||[]).map(r=>region(r,"blocked"))
+  expect(Array.isArray(recipe.bounds)&&recipe.bounds.length===4,"provide district bounds")
+  const [x0,z0,x1,z1]=recipe.bounds
+  point([x0,z0],"bounds")
+  point([x1,z1],"bounds")
+  expect(x0<x1&&z0<z1,"bounds must be ordered")
+  const site=rect(x0,z0,x1,z1)
+  const inside=p=>p[0]>=x0-.001&&p[0]<=x1+.001&&p[1]>=z0-.001&&p[1]<=z1+.001
+  const rnd=(suffix,n)=>({state:{seed,stream:root+suffix},count:n,distribution:{type:"uniform",min:0,max:1}})
+  const xy=p=>[p[0],p[2]]
+  const dt=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1])
+  const mix=(a,b,t)=>a+(b-a)*t
+  const lerp=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t]
+  const add=(a,b)=>a.length===3?[a[0]+b[0],a[1]+b[1],a[2]+b[2]]:[a[0]+b[0],a[1]+b[1]]
+  const sub=(a,b)=>a.length===3?[a[0]-b[0],a[1]-b[1],a[2]-b[2]]:[a[0]-b[0],a[1]-b[1]]
+  const yaw=a=>[0,Math.sin(a/2),0,Math.cos(a/2)]
+  const pitch=a=>[Math.sin(a/2),0,0,Math.cos(a/2)]
+  const round=n=>Math.round(n*10000)/10000
+  const orient=(p,a)=>[p[0]*Math.cos(a)+p[1]*Math.sin(a),p[1]*Math.cos(a)-p[0]*Math.sin(a)]
+  const frame=(p,a)=>({point:v=>add(p,orient(v,a)),local:v=>orient(sub(v,p),-a)})
+  const aligned=(poly,f)=>({outer:poly.outer.map(f),holes:(poly.holes||[]).map(h=>h.map(f))})
+  const reject=[],warnings=[],overrides=[],suppressed=[],orphaned=[],stale=[]
+  const status={version:1,id:ns,mode,base,seed,season,bounds:recipe.bounds,rejected:reject,warnings,
+    overrides,suppressed,orphans:orphaned,stale,roads:[],junctions:[],bridges:[],walls:[],
+    blocks:[],lots:[],houses:[],biomes:[],trees:[],assets:[]}
+  const seen={},existing={}
+  for(const rec of old.outputs){
+    expect(typeof rec.id==="string"&&rec.id.startsWith(root)&&rec.id.length<=80,"invalid stored output ID")
+    const entity=rec.kind==="mesh"?rec.id:rec.id+"--0"
+    expect(entity===rec.entity,"invalid stored output")
+    existing[rec.id]=rec
+    if(!project.recipes.includes("geometry.output."+rec.id)){
+      fail("missing source for "+entity+". Restore the recipe or remove the whole district revision.")
+    }
+    const detail=await read("geometry.inspect",{id:rec.id})
+    const vanished=detail.suppressed===true||detail.suppressed?.count>0
+    const changed=detail.overrides.length>0
+    seen[entity]={rec,changed,vanished}
+    if(changed)overrides.push(entity)
+    if(vanished)suppressed.push(entity)
+  }
+  if(mode==="inspect"){
+    expect(parts.length>0,"no stored recipe for "+ns)
+    return {version:1,id:ns,base,source:old,overrides,suppressed}
+  }
+  expect(!project.game.play?.physics?.plane&&!project.game.play?.levels,
+    "generate this site in one 3D scene before partitioning into levels")
+  expect(project.game.terrain?.form!=="void","district requires a ground surface")
+  const ops=[],layers=[],outputs=[],registry={},trees=[]
+  const maxOutputs=68
+  const drawn={walls:[],spans:[]}
+  const layerRows=(await read("geometry.layers",{limit:256})).rows
+  const addLayer=(id,input)=>{
+    const before=layerRows.find(item=>item.id===id)
+    expect(!before||old.layers.includes(id),"an unrelated terrain layer owns "+id)
+    if(before?.overridden)warnings.push({id,reason:"manualLayer"})
+    if(before&&!before.active)warnings.push({id,reason:"inactiveLayer"})
+    layers.push(id)
+    ops.push({op:"geometry.layer",id,input})
+  }
+  const emit=(name,kind,body,tag)=>{
+    const id=root+name,entity=kind==="mesh"?id:id+"--0"
+    expect(!registry[id],"duplicate output "+id)
+    expect(existing[id]||!project.recipes.includes("geometry.output."+id),"unrelated recipe "+id)
+    const rec={id,kind,entity,tag}
+    registry[id]=rec
+    outputs.push(rec)
+    body.tags=["district",root+"site",tag,ns]
+    ops.push({op:kind==="mesh"?"geometry.generate":"geometry.instance",id,recipe:body})
+    return entity
+  }
+  const foreign=hits=>hits.find(h=>!seen[h.id]&&h.id!=="@terrain")
+  const intersect=async(a,b)=>{
+    if(!a.length||!b.length)return 0
+    return (await query("polygon",[{op:"intersect",regions:a,other:b}]))[0].area
+  }
+  const subtract=async(a,b)=>{
+    if(!a.length||!b.length)return a
+    return (await query("polygon",[{op:"subtract",regions:a,other:b}]))[0].regions
+  }
+  const expanded=async(polys,d)=>{
+    if(!polys.length||d===0)return polys
+    const rows=await query("polygon",polys.map(r=>({op:"offset",regions:[r],distance:d,join:"round"})))
+    return rows.flatMap(r=>r.regions)
+  }
+
+  // Measure the project's real model geometry, including its import transform.
+  // Panel and fixture models fit a socket. Trees preserve proportions.
+  const models=recipe.models||{}, materials=recipe.materials||{}, palette=recipe.colors||{}
+  const modelIDs=[], signatures=[], fitted={}
+  const register=id=>{
+    expect(typeof id==="string"&&project.assets.includes(id),"unknown asset "+id)
+    if(!modelIDs.includes(id))modelIDs.push(id)
+  }
+  for(const k of Object.keys(models)){
+    expect(["window","wall","roof","gatePost","post","plank","pier","panel","curb"].includes(k),"unknown model socket "+k)
+    register(models[k])
+  }
+  for(const b of biomes) for(const species of index(b.species||[],"species")){
+    for(const key of Object.keys(species.seasons||{}))expect(seasons.includes(key),"unknown season "+key)
+    for(const v of [species,...Object.values(species.seasons||{})]){
+      expect(!(v.asset&&v.variants),"choose one model asset or a variants list")
+      if(v.asset)register(v.asset)
+      if(v.variants){
+        expect(Array.isArray(v.variants)&&v.variants.length>=1&&v.variants.length<=12,"use 1–12 tree variants")
+        for(const id of v.variants)register(id)
+      }
+    }
+  }
+  const matIDs=[]
+  for(const k of Object.keys(materials)){
+    const id=materials[k]
+    expect(project.assets.includes(id),"unknown material "+id)
+    if(!matIDs.includes(id))matIDs.push(id)
+  }
+  const measurements=await query("collision",modelIDs.map(asset=>({asset,settings:{kind:"box"}})))
+  for(let i=0;i<modelIDs.length;i++){
+    const id=modelIDs[i], row=measurements[i], b=row.bounds
+    const size=sub(b.max,b.min)
+    expect(Math.min(...size)>.0001,"model "+id+" needs three nonzero dimensions")
+    const digest=row.source.assets.find(r=>r.id===id)?.digest||row.digest
+    fitted["$"+id]={size,center:lerp(b.min,b.max,.5)}
+    signatures.push([id,digest])
+    status.assets.push({id,digest,bounds:b,size,triangles:row.sourceTriangles})
+  }
+  if(matIDs.length){
+    const details=await read("asset.list",{limit:256})
+    for(const id of matIDs){
+      const v=details.rows.find(a=>a.id===id)||(await read("asset.inspect",{id})).asset
+      expect(v.format==="surface",id+" must be a surface material")
+      signatures.push([id,v.digest])
+      status.assets.push({id,digest:v.digest,kind:"surface"})
+    }
+  }
+  for(const [id,digest] of signatures){
+    const prior=old.assets.find(m=>m[0]===id)
+    if(prior&&prior[1]!==digest)warnings.push({id,reason:"changedAsset",prior:prior[1],digest})
+  }
+  const colors={road:"#907860",bridge:"#8F603D",stone:"#716A62",mortar:"#877A67",
+    lime:"#D9C395",timber:"#66452E",roof:"#903F29",slate:"#49545B",edge:"#40332A",
+    shutter:"#53665B",glass:"#875E39",metal:"#41444A",trunk:"#594537",plank:"#866345",...palette}
+  const finish=(channel,shade)=>{
+    const value={color:shade||colors[channel]||"#FFFFFF",roughness:.84}
+    if(materials[channel]){value.material=materials[channel];value.color=shade||"#FFFFFF"}
+    return value
+  }
+  for(const k of [...Object.keys(materials),...Object.keys(palette)]){
+    expect(["road","bridge","stone","mortar","lime","timber","roof","slate","edge","shutter",
+      "glass","metal","trunk","plank","leaves"].includes(k),"unknown material channel "+k)
+    if(palette[k]!==undefined)expect(/^#[0-9a-fA-F]{6}$/.test(palette[k]),"color "+k+" expects #RRGGBB")
+  }
+  const identity=[0,0,0,1]
+  const rotate=(p,q)=>{
+    const [x,y,z]=p,[i,j,k,w]=q
+    const u=2*(j*z-k*y),v=2*(k*x-i*z),s=2*(i*y-j*x)
+    return [x+w*u+j*s-k*v,y+w*v+k*u-i*s,z+w*s+i*v-j*u]
+  }
+  const along=(a,b)=>{
+    const [x,y,z]=sub(b,a),d=Math.hypot(x,y,z),f=Math.sqrt(2*d*(d+x))
+    return {d,q:f<.0000001?yaw(Math.PI):[0,-z/f,y/f,(d+x)/f],at:lerp(a,b,.5)}
+  }
+  const socket=(asset,at,size,q)=>{
+    const native=fitted["$"+asset]
+    const scale=size.map((n,i)=>n/native.size[i])
+    const offset=rotate(native.center.map((n,i)=>n*scale[i]),q)
+    return {kind:"model",asset,translation:sub(at,offset),scale,rotation:q}
+  }
+  const box=(at,size,channel,q=identity,key="",shade=null)=>{
+    if(key&&models[key])return socket(models[key],at,size,q)
+    const v={kind:"box",translation:at,size,...finish(channel,shade)}
+    if(q!==identity)v.rotation=q
+    if(materials[channel])v.uvMeters=[1.6,1.6]
+    return v
+  }
+  const beam=(a,b,h,w,channel,key="")=>{
+    const r=along(a,b)
+    return box(r.at,[r.d,h,w],channel,r.q,key)
+  }
+  const solid=()=>({parts:[],vertices:[],triangles:[]})
+  const corners=[[-1,-1,-1],[1,-1,-1],[1,-1,1],[-1,-1,1],[-1,1,-1],[1,1,-1],[1,1,1],[-1,1,1]]
+  const faces=[[0,1,2],[0,2,3],[4,6,5],[4,7,6],[0,4,5],[0,5,1],
+               [1,5,6],[1,6,2],[2,6,7],[2,7,3],[3,7,4],[3,4,0]]
+  const collider=(s,at,size,q=identity)=>{
+    const n=s.vertices.length
+    for(const v of corners){
+      const local=[v[0]*size[0]*.5,v[1]*size[1]*.5,v[2]*size[2]*.5]
+      s.vertices.push(add(at,q===identity?local:rotate(local,q)))
+    }
+    for(const t of faces)s.triangles.push([n+t[0],n+t[1],n+t[2]])
+  }
+  const block=(s,at,size,channel,q=identity,key="",shade=null)=>{
+    s.parts.push(box(at,size,channel,q,key,shade))
+    collider(s,at,size,q)
+  }
+  const group=(name,s,at,tag,angle=0)=>{
+    const template={transforms:[{translation:at,rotation:yaw(angle)}],visual:{kind:"group",parts:s.parts}}
+    if(s.triangles.length)template.body={kind:"static",terrain:false,
+      shape:{type:"mesh",vertices:s.vertices,triangles:s.triangles}}
+    return emit(name,"instance",template,tag)
+  }
+  const slab=(positions,indices,channel)=>({kind:"mesh",positions,indices,...finish(channel)})
+  const surface=(name,source,channel,category)=>emit(name,"mesh",
+    {...source,appearance:finish(channel),collision:true},category)
+  const overlaps=async(items)=>{
+    const results=await query("query",items.map(item=>({type:"overlap",...item,
+      filter:{terrain:false,limit:64}})))
+    return results.map(v=>foreign(v.hits))
+  }
+  const forbidden=[...keep,...protectedAreas]
+  const lanes=[],obstacles=[],yards=[]
+  const routes={}
+
+  // A native sweep supplies the XZ stations, variable widths and texture
+  // coordinates. Sample all three columns, so the two banks share exact
+  // profile rows with the bridge. Span cuts keep the original V coordinate.
+  const roadInputs=roads.map(r=>{
+    const w=range(r.width??3,1.4,18,"road width")
+    expect(Array.isArray(r.points)&&r.points.length>=2,"road "+r.id+" needs control points")
+    const curve={kind:r.kind||"catmullRom",points:r.points.map(p=>{
+      const [x,z]=point(p,"road "+r.id)
+      return [x,0,z]
+    })}
+    if(r.widths)curve.widths=r.widths
+    return {curve,profile:[[-w*.5,0],[0,0],[w*.5,0]],
+      segments:count(r.segments??40,4,120,"road segments"),uvMeters:[r.tile??2,r.tile??2]}
+  })
+  const sweeps=await query("sweep",roadInputs,{buffers:true})
+  const samples=await survey(sweeps.flatMap(s=>s.levels[0].mesh.positions.map(xy)))
+  const traffic=[],stops=[]
+  let surveyAt=0
+  for(let j=0;j<roads.length;j++){
+    const r=roads[j],data=sweeps[j],input=roadInputs[j],mesh=data.levels[0].mesh
+    const n=input.segments, rows=[], ground=[], id="road."+r.id
+    const lift=range(r.lift??.042,.008,.2,"road lift")
+    const crown=range(r.crown??.035,0,.14,"road crown")
+    for(let i=0;i<=n;i++){
+      const bank=samples.slice(surveyAt,surveyAt+3)
+      surveyAt+=3
+      ground.push(bank)
+      const row=mesh.positions.slice(3*i,3*i+3).map(([x,y,z],k)=>[x,bank[k].height+lift+(k===1?crown:0),z])
+      expect(row.every(p=>inside(xy(p))),"road "+r.id+" extends outside its site")
+      rows.push(row)
+    }
+    const lane={outer:rows.map(a=>xy(a[0])).concat(rows.map(a=>xy(a[2])).reverse())}
+    lanes.push(lane)
+    routes["$"+r.id]=rows
+    const pathLayer=root+"path."+r.id
+    addLayer(pathLayer,{type:"curvePath",value:{curve:input.curve,width:r.width??3,segments:n}})
+    const pieces=[],raised=[],edges=solid(),edging=range(r.curb??0,0,.4,"curb width")
+    function ribbon(a,b,suffix,channel,tag){
+      if(a>=b)return
+      const start=a*3,stop=(b+1)*3
+      const positions=rows.slice(a,b+1).flat()
+      const indices=mesh.indices.slice(a*12,b*12).map(v=>v-start)
+      const uv=mesh.uv.slice(start,stop)
+      const out=surface(id+"."+suffix,{mesh:{positions,indices,uv}},channel,tag)
+      pieces.push({entity:out,first:a,last:b,meters:[a*data.length/n,b*data.length/n],
+        startUV:uv[1],endUV:uv[uv.length-2],triangles:indices.length/3})
+      return out
+    }
+    let start=0,previous="start"
+    for(const span of index(r.bridges||[],"bridge")){
+      const [first,last]=span.range||[]
+      const a=Math.round(range(first,0,1,"start fraction")*n)
+      const b=Math.round(range(last,0,1,"end fraction")*n)
+      expect(a>start&&b<n&&b-a>=3,"bridge "+span.id+" needs ordered, separate banks with at least three intervals")
+      expect(ground[a].every(h=>h.waterDepth===0)&&ground[b].every(h=>h.waterDepth===0),
+        "bridge "+span.id+" needs dry abutments")
+      ribbon(start,a,"from-"+previous,"road","road")
+      const clearance=range(span.freeboard??.36,.04,10,"bridge freeboard")
+      const thick=.18
+      let rise=range(span.rise??.24,0,10,"bridge rise")
+      for(let i=a+1;i<b;i++){
+        const u=(i-a)/(b-a)
+        for(let k=0;k<3;k++){
+          const h=ground[i][k],baseY=mix(rows[a][k][1],rows[b][k][1],u)
+          const minY=h.waterDepth>0?Math.max(h.height+lift,h.waterLevel+clearance+thick):h.height+lift
+          rise=Math.max(rise,(minY-baseY)/(4*u*(1-u)))
+        }
+      }
+      let freeboard=null
+      for(let i=a;i<=b;i++){
+        const u=(i-a)/(b-a)
+        raised[i]=span
+        if(i!==a&&i!==b)for(let k=0;k<3;k++){
+          rows[i][k][1]=mix(rows[a][k][1],rows[b][k][1],u)+4*rise*u*(1-u)
+          const h=ground[i][k]
+          if(h.waterDepth>0)freeboard=Math.min(freeboard??10000,rows[i][k][1]-thick-h.waterLevel)
+        }
+      }
+      const deck=ribbon(a,b,"deck-"+span.id,"bridge","bridge")
+      const spanRows=rows.slice(a,b+1)
+      drawn.spans.push({outer:spanRows.map(r=>xy(r[0])).concat(spanRows.map(r=>xy(r[2])).reverse())})
+      const work=solid(), origin=rows[a][1], length=data.length*(b-a)/n
+      const pitchCount=Math.max(1,Math.round(n*1.65/data.length))
+      const posts=[]
+      for(let i=a;i<=b;i++){
+        const row=rows[i].map(p=>sub(p,origin))
+        if(i<b){
+          const faces=mesh.indices.slice(i*12,i*12+12).map(v=>v-i*3)
+          const at=u=>row.map((p,k)=>add(lerp(p,sub(rows[i+1][k],origin),u),[0,.009,0]))
+          // A narrow reveal separates boards above one continuous collision deck.
+          work.parts.push(slab(at(.019).concat(at(.981)),faces,"plank"))
+          const ends=[0,2].map(k=>lerp(row[k],sub(rows[i+1][k],origin),.5))
+          work.parts.push(beam(add(ends[0],[0,-.12,0]),add(ends[1],[0,-.12,0]),
+            .13,data.length/n+.004,"plank","plank"))
+        }
+        for(const k of [0,2]){
+          const p=lerp(row[k],row[1],.065)
+          if(i<b){
+            const next=sub(lerp(rows[i+1][k],rows[i+1][1],.065),origin)
+            const rim=along(p,next)
+            const cap=add(rim.at,[0,.88,0])
+            work.parts.push(box(cap,[rim.d+.024,.112,.145],"timber",rim.q))
+            work.parts.push(box(add(rim.at,[0,.43,0]),[rim.d+.02,.09,.082],"plank",rim.q))
+            work.parts.push(box(add(rim.at,[0,-.112,0]),[rim.d+.03,.268,.24],"edge",rim.q))
+            collider(work,add(rim.at,[0,.465,0]),[rim.d+.02,.93,.13],rim.q)
+          }
+          if(i===a||i===b||(i-a)%pitchCount===0){
+            work.parts.push(box(add(p,[0,.42,0]),[.19,1.18,.19],"timber",identity,"post"))
+            work.parts.push(box(add(p,[0,1.022,0]),[.238,.077,.238],"metal"))
+            posts.push({at:add(p,origin),i})
+          }
+        }
+      }
+      const beds=await survey(posts.map(p=>xy(p.at)))
+      let piers=0
+      for(let i=0;i<posts.length;i++){
+        const post=posts[i],h=post.at[1]-beds[i].height+.09
+        if(h>.44||post.i===a||post.i===b){
+          const height=Math.max(.4,h)
+          work.parts.push(box(add(sub(post.at,origin),[0,-height*.5-.105,0]),
+            [.32,height,.34],"stone",identity,"pier"))
+          piers++
+        }
+      }
+      const frameID=group(id+".rail-"+span.id,work,origin,"bridge-rail")
+      status.bridges.push({id:span.id,road:r.id,deck,rail:frameID,piers,
+        length,rise,freeboard,from:rows[a][1],to:rows[b][1],segments:[a,b]})
+      start=b
+      previous=span.id
+    }
+    ribbon(start,n,"from-"+previous,"road","road")
+    let grade=0,crossGrade=0,minLift=Infinity
+    const probes=[],tops=[]
+    const step=Math.max(1,Math.floor(2.4*n/data.length))
+    const zero=rows[0][1]
+    for(let i=0;i<n;i++){
+      const row=rows[i],next=rows[i+1],end=Math.min(n,i+step)
+      const span=raised[i]&&raised[i]===raised[i+1]?raised[i]:null
+      if(edging&&!span)for(const k of [0,2]){
+        const a=sub(row[k],zero),b=sub(next[k],zero)
+        const bar=along(a,b)
+        bar.at[1]+=.015
+        edges.parts.push(box(bar.at,[Math.max(.024,bar.d-.009),.066,edging],i%3===0?"stone":"mortar",bar.q,"curb"))
+      }
+      if(r.clearance!==false&&i%step===0){
+        traffic.push({type:"sweep",shape:{type:"capsule",radius:.34,halfHeight:.55},
+          translation:add(row[1],[0,.925,0]),displacement:sub(rows[end][1],row[1]),
+          filter:{sensors:false,terrain:false,limit:16}})
+        stops.push({id:r.id,segment:i})
+      }
+      // Mid-station cross checks catch crests and bank edges missed by the
+      // vertex survey. Test the diagonal shared by each triangle pair.
+      for(let k=0;k<2;k++){
+        const a=row[k+1],b=next[k]
+        probes.push([(a[0]+b[0])*.5,(a[2]+b[2])*.5])
+        tops.push({y:(a[1]+b[1])*.5,span})
+      }
+    }
+    const dense=await survey(probes)
+    for(let i=0;i<dense.length;i++){
+      const p=tops[i],h=dense[i],diff=p.y-h.height
+      minLift=Math.min(diff,minLift)
+      if(diff<.001)fail("road "+r.id+" cuts the terrain. Increase segments or lift, or grade the site")
+      if(h.waterDepth>.001){
+        if(!p.span)fail("road "+r.id+" crosses water outside a bridge")
+        const bridge=status.bridges.find(v=>v.road===r.id&&v.id===p.span.id)
+        const free=p.y-.18-h.waterLevel
+        bridge.freeboard=Math.min(bridge.freeboard??10000,free)
+        if(free<(p.span.freeboard??.36)-.001) fail("increase bridge "+p.span.id+" rise to clear the water")
+      }
+    }
+    const curb=edges.parts.length?group(id+".curb",edges,zero,"curb"):null
+    for(let i=0;i<=n;i++){
+      expect(raised[i]||ground[i].every(s=>s.waterDepth<=.001),"road "+r.id+" crosses water outside a bridge")
+      const row=rows[i]
+      for(let k=0;k<3;k++){
+        if(i>0){
+          const prev=rows[i-1][k]
+          grade=Math.max(grade,Math.abs(row[k][1]-prev[1])/dt(xy(row[k]),xy(prev)))
+        }
+        if(k)crossGrade=Math.max(crossGrade,Math.abs(row[k][1]-row[k-1][1])/dt(xy(row[k]),xy(row[k-1])))
+      }
+    }
+    expect(grade<=range(r.maxGrade??.28,.02,.65,"maximum road grade"),
+      "road "+r.id+" longitudinal grade "+round(grade)+" exceeds limit")
+    expect(crossGrade<=range(r.maxCrossGrade??.22,.02,.45,"maximum road crossfall"),
+      "road "+r.id+" crossfall "+round(crossGrade)+" exceeds limit")
+    status.roads.push({id:r.id,layer:pathLayer,grade,crossGrade,minLift,curb,length:data.length,pieces,
+      mouths:[rows[0],rows[n]],lane})
+  }
+  const conflicts=await query("query",traffic)
+  const reported={}
+  for(let i=0;i<conflicts.length;i++){
+    const stop=stops[i],other=foreign(conflicts[i].hits)
+    if(other&&!reported[stop.id+"."+other.id]){
+      reported[stop.id+"."+other.id]=true
+      expect(!recipe.requireClear,"road "+stop.id+" intersects "+other.id)
+      warnings.push({...stop,reason:"roadObstruction",entity:other.id})
+    }
+  }
+  const mouths={}
+  for(const j of junctions){
+    expect(Array.isArray(j.ends),"junction needs road ends")
+    const joins=j.ends.map(e=>{
+      const rows=routes["$"+e.road]
+      expect(rows&&["start","end"].includes(e.at),"junction "+j.id+" needs named road ends")
+      const key=e.road+"."+e.at
+      expect(!mouths[key],"two junctions share "+key)
+      mouths[key]=true
+      return rows[e.at==="start"?0:rows.length-1]
+    })
+    const source={junction:{mouths:joins,uvMeters:[2,2]}}
+    const raw=(await query("mesh",[source],{buffers:true}))[0].levels[0].mesh
+    const ring=raw.positions.slice(1).map(xy)
+    const y=raw.positions[0][1]
+    const here=(await survey([xy(raw.positions[0])]))[0]
+    expect(y>=here.height+.005&&y-here.height<=.25&&here.waterDepth===0,"junction "+j.id+" needs a graded site")
+    lanes.push({outer:ring})
+    const entity=surface("junction."+j.id,source,"road","junction")
+    status.junctions.push({id:j.id,entity,center:raw.positions[0],ends:j.ends,rim:ring})
+  }
+  if(lanes.length){
+    const contacts=[]
+    for(let i=0;i<roads.length;i++) for(let k=0;k<i;k++)
+      contacts.push({op:"intersect",regions:[lanes[i]],other:[lanes[k]]})
+    const conflict=await query("polygon",contacts)
+    expect(!conflict.some(v=>v.area>.001),"trim overlapping road ends and name a junction")
+    expect((await intersect(lanes,forbidden))<.001,"road intrudes on a protected area")
+  }
+
+  // Resolve gates before dividing a wall into bays. A gate's width is
+  // the free opening between posts, independent of the post thickness.
+  const wallPlans=[]
+  for(const wall of walls){
+    const path=wall.points.map(p=>point(p,"wall "+wall.id))
+    expect(path.length>=(wall.closed?3:2)&&path.every(inside),"invalid wall footprint "+wall.id)
+    if(wall.closed){
+      await query("polygon",[{op:"triangulate",regions:[{outer:path}]}])
+      path.push(path[0])
+    }
+    const h=range(wall.height??2.25,.6,12,"wall height")
+    const w=range(wall.thickness??.38,.12,1.6,"wall thickness")
+    const post=w*1.36+.06,bay=range(wall.bay??2.6,.5,6,"wall bay")
+    const gates=index(wall.gates||[],"gate")
+    for(const g of gates)count(g.edge,0,path.length-2,"gate edge index")
+    const items=[],columns=[],openings=[],stamps=[]
+    function pillar(p,a,gate){
+      columns.push({p,a,gate:!!gate})
+      stamps.push(aligned(rect(-post/2,-post/2,post/2,post/2),frame(p,a).point))
+    }
+    for(let k=0;k<path.length-1;k++){
+      const p=path[k],q=path[k+1],length=dt(p,q)
+      expect(length>=post*1.25,"wall corners too close on "+wall.id)
+      const a=Math.atan2(p[1]-q[1],q[0]-p[0]),f=frame(p,a)
+      const at=d=>f.point([d,0])
+      if(k===0)pillar(p,a,false)
+      let start=0
+      const segment=(u,v)=>{
+        expect(v-u>.12,"gate too close to a corner or another gate on "+wall.id)
+        const n=Math.ceil((v-u)/bay)
+        for(let i=0;i<n;i++){
+          const u0=mix(u,v,i/n),u1=mix(u,v,(i+1)/n)
+          const stamp=aligned(rect(u0,-w/2,u1,w/2),f.point)
+          items.push({p:at((u0+u1)*.5),a,d:u1-u0,stamp})
+          if(i>0)pillar(at(u0),a,false)
+        }
+        stamps.push(aligned(rect(u,-w/2,v,w/2),f.point))
+      }
+      for(const g of gates.filter(x=>x.edge===k).sort((a,b)=>a.at-b.at)){
+        const width=range(g.width,1,16,"gate width")
+        const center=range(g.at,.01,.99,"gate station")*length
+        const u=center-(width+post)/2,v=center+(width+post)/2
+        expect(u-start>=post&&length-v>=post,"gate "+g.id+" needs room for both posts")
+        segment(start,u)
+        pillar(at(u),a,true)
+        pillar(at(v),a,true)
+        openings.push({id:g.id,p:at(center),a,width,left:at(u),right:at(v),
+          clearance:range(g.clearance??3.1,2.1,12,"gate height")})
+        start=v
+      }
+      segment(start,length)
+      if(k<path.length-2||!wall.closed)pillar(q,a,false)
+    }
+    expect(items.length<96,"use at most 95 bays per wall")
+    const checks=!forbidden.length&&!lanes.length?[]:await query("polygon",stamps.map(s=>({op:"intersect",regions:[s],other:[...forbidden,...lanes]})))
+    expect(!checks.some(c=>c.area>.0001),"wall "+wall.id+" closes a road or intrudes on protected ground")
+    for(const s of stamps){
+      drawn.walls.push(s)
+      expect(s.outer.every(inside),"wall pier extends beyond district bounds")
+      obstacles.push(s)
+    }
+    wallPlans.push({id:wall.id,path,items,columns,openings,h,w,post})
+  }
+  for(const plan of wallPlans){
+    const {path,items,columns,openings,h,w,post}=plan
+    const places=[]
+    for(const row of items)places.push(row.p,...row.stamp.outer)
+    for(const p of columns)places.push(p.p)
+    for(const g of openings)places.push(g.p,g.left,g.right)
+    const heights=await survey(places)
+    expect(heights.every(s=>s.waterDepth<.025),"wall "+plan.id+" crosses open water")
+    const checks=[],s=solid(),gates=[],origin=[path[0][0],0,path[0][1]]
+    const local=(p,y)=>[p[0]-origin[0],y,p[1]-origin[2]]
+    let i=0
+    for(const r of items){
+      const y=heights.slice(i,i+5).map(c=>c.height)
+      i+=5
+      const top=Math.max(...y)+h, bottom=Math.min(...y)-.16
+      const a=yaw(r.a),length=r.d+.006,size=[length,top-bottom,w]
+      const center=local(r.p,(top+bottom)*.5)
+      expect(top-bottom-h<1.5,"wall grade too steep on "+plan.id)
+      block(s,center,size,"mortar",a,"panel")
+      checks.push({translation:add(center,origin),rotation:a,shape:{type:"box",halfExtents:size.map(x=>x*.5)}})
+      s.parts.push(box(local(r.p,top+.058),[length,.13,w+.085],"stone",a))
+      if(!models.panel){
+        const courses=Math.max(2,Math.min(6,Math.floor(h/.42)))
+        for(let k=1;k<courses;k++){
+          s.parts.push(box(local(r.p,top-k*h/courses),[length,.028,w+.013],"stone",a))
+        }
+      }
+    }
+    for(let k=0;k<openings.length;k++){
+      const g=openings[k],start=i+columns.length+3*k
+      g.ys=heights.slice(start,start+3).map(x=>x.height)
+      expect(Math.max(...g.ys)-Math.min(...g.ys)<.9,"gate "+g.id+" needs level foundations")
+      g.roof=Math.max(...g.ys)+g.clearance
+    }
+    for(const r of columns){
+      const base=heights[i++].height-.19
+      const gate=openings.find(g=>same(g.left,r.p)||same(g.right,r.p))
+      const top=Math.max(base+h+.49,gate?gate.roof+.27:-200)
+      const a=yaw(r.a)
+      const mid=local(r.p,(base+top)*.5)
+      block(s,mid,[post,top-base,post],"stone",a,gate?"gatePost":"post")
+      checks.push({translation:add(mid,origin),rotation:a,shape:{type:"box",halfExtents:[post*.5,(top-base)*.5,post*.5]}})
+      s.parts.push(box(local(r.p,top+.05),[post+.14,.145,post+.14],"timber",a))
+      s.parts.push(box(local(r.p,top+.16),[post*.93,.095,post*.93],"stone",a))
+    }
+    for(const r of openings){
+      const {ys,roof}=r,a=yaw(r.a)
+      checks.push({translation:add(local(r.p,roof+.103),origin),rotation:a,
+        shape:{type:"box",halfExtents:[r.width*.5,.103,post*.435]}})
+      block(s,local(r.p,roof+.103),[r.width+2*post,.206,post*.87],"timber",a)
+      s.parts.push(box(local(r.p,roof+.255),[r.width+2*post+.16,.11,post*1.3],"stone",a))
+      gates.push({id:r.id,at:[r.p[0],ys[0],r.p[1]],width:r.width,headroom:roof-ys[0],
+        yaw:r.a,normal:orient([0,1],r.a)})
+    }
+    const clashes=await overlaps(checks)
+    const obstruction=clashes.find(v=>!!v)
+    expect(!obstruction,"wall "+plan.id+" overlaps "+obstruction?.id)
+    const entity=group("wall."+plan.id,s,origin,"wall")
+    status.walls.push({id:plan.id,entity,gates,bays:items.length,posts:columns.length})
+  }
+
+  // Clip in each block's frontage coordinates. The accepted rectangle must
+  // fit in one region, including roof overhang and a clear entrance apron.
+  // Subtraction tests the whole footprint and keeps holes inside a parcel.
+  const degrees=Math.PI/180
+  const homeSites=[],lots=[],inputs=[],usable=[]
+  const zonesWorld=zones.map(b=>region(b.region,"block "+b.id))
+  const pairChecks=[]
+  for(let i=0;i<zones.length;i++)for(let k=0;k<i;k++)
+    pairChecks.push({op:"intersect",regions:[zonesWorld[i]],other:[zonesWorld[k]]})
+  if(pairChecks.length){
+    const collisions=await query("polygon",pairChecks)
+    expect(!collisions.some(r=>r.area>.001),"block interiors overlap")
+  }
+  const maxHouses=16
+  const zoneRand=await query("random",zones.map(b=>rnd("block."+b.id,maxHouses*5)))
+  const zoneClip=await query("polygon",zonesWorld.map(p=>({op:"intersect",regions:[p],other:[site]})))
+  const blocked=[...forbidden,...lanes,...obstacles]
+  for(let i=0;i<zones.length;i++){
+    const b=zones[i], f=frame([0,0],range(b.yaw??0,-360,360,"frontage yaw")*degrees)
+    const q=zoneClip[i],usableRegion=await subtract(q.regions,blocked)
+    if(!usableRegion.length){
+      reject.push({type:"block",id:b.id,reason:"noBuildableArea"})
+      continue
+    }
+    const local=usableRegion.map(poly=>aligned(poly,f.local))
+    const [u,v,r,s]=boxOf(zonesWorld[i].outer.map(f.local))
+    const n=count(b.lots??Math.max(1,Math.floor((r-u)/7.2)),1,maxHouses,"lot count")
+    const vars=zoneRand[i].values
+    const seam=range(b.variation??.16,0,.5,"parcel variation")
+    const weights=vars.slice(0,n).map(x=>1+(x-.5)*seam*2)
+    const total=weights.reduce((sum,x)=>sum+x,0)
+    const plot={id:b.id,area:q.area,buildable:usableRegion,slots:n,built:0}
+    status.blocks.push(plot)
+    let start=u
+    for(let j=0;j<n;j++){
+      const end=j===n-1?r:start+(r-u)*weights[j]/total
+      const key=b.id+"."+j
+      inputs.push({op:"clip",bounds:[start,v-.01,end,s+.01],regions:local})
+      lots.push({b,plot,f,key,start,end,random:vars.slice(maxHouses+4*j,maxHouses+4*j+4)})
+      start=end
+    }
+  }
+  expect(lots.length<=maxHouses,"use up to 16 lots per district")
+  const parcels=await query("polygon",inputs)
+  const candidates=[],fitTests=[]
+  for(let i=0;i<lots.length;i++){
+    const lot=lots[i],{b,random,key,f}=lot,p=parcels[i]
+    const record={id:key,area:p.area,frontage:lot.end-lot.start,regions:p.regions.map(r=>aligned(r,f.point))}
+    status.lots.push(record)
+    lot.record=record
+    const gap=range(b.setback??.43,.05,4,"setback")
+    const wMax=range(b.width??6.3,3.4,18,"building width")
+    const dMax=range(b.depth??6.4,3.4,20,"building depth")
+    for(const r of p.regions){
+      const [a,c,d,e]=boxOf(r.outer)
+      const maxW=Math.min(wMax*(.91+random[0]*.09),d-a-2*gap-.64)
+      const maxD=Math.min(dMax*(.9+random[1]*.1),e-c-2*gap-1.52)
+      for(const scale of [1,.85,.7]){
+        const width=maxW*scale,depth=maxD*scale
+        if(width<3.4||depth<3.4)continue
+        const hx=width*.5, hz=depth*.5
+        const edge=e-gap-hz-1.15
+        for(const [x,z] of [[(a+d)*.5,edge],[(a+d)*.5,(c+e)*.5-.4],
+                               [a+gap+hx+.32,edge],[d-gap-hx-.32,edge]]){
+          const apron=rect(x-hx-.31-gap,z-hz-.36-gap,x+hx+.31+gap,z+hz+1.14+gap)
+          candidates.push({i,x,z,width,depth})
+          fitTests.push({op:"subtract",regions:[apron],other:[r]})
+        }
+      }
+    }
+  }
+  const fits=await query("polygon",fitTests)
+  for(let i=0;i<fits.length;i++){
+    const q=candidates[i],lot=lots[q.i]
+    if(fits[i].area<=.00001&&(!lot.choice||q.width*q.depth>lot.choice.width*lot.choice.depth+.00001))
+      lot.choice=q
+  }
+  const probes=[],buildingChecks=[]
+  for(const lot of lots){
+    const {b,key,choice:c,f,random}=lot
+    if(!c){
+      reject.push({type:"lot",id:key,reason:"noRectangle"})
+      continue
+    }
+    const hx=c.width*.5,hz=c.depth*.5
+    const center=f.point([c.x,c.z]),a=(b.yaw??0)*degrees,local=frame(center,a)
+    const levels=b.storeys??[1,2]
+    count(levels[0],1,4,"minimum storeys")
+    count(levels[1],levels[0],4,"maximum storeys")
+    const storeyHeight=range(b.storeyHeight??2.8,2.65,5.8,"storey height")
+    const storeys=levels[0]+Math.floor(random[2]*(levels[1]-levels[0]+1))
+    const door=range(b.doorWidth??1.4,1.05,Math.min(c.width-1.8,2.6),"door width")
+    const span=door*.5+.13
+    const stamp=aligned(rect(-hx-.3,-hz-.33,hx+.3,hz+1.14),local.point)
+    const probe=probes.length
+    for(const x of [-hx,0,hx]) for(const z of [-hz,0,hz]) probes.push(local.point([x,z]))
+    for(const x of [-span,0,span])probes.push(local.point([x,hz+1.095]))
+    homeSites.push({center,a,local,storeys,storeyHeight,hx,hz,door,span,probe,stamp,lot})
+  }
+  const surveyHome=await survey(probes)
+  for(const h of homeSites){
+    const heights=surveyHome.slice(h.probe,h.probe+12)
+    const low=Math.min(...heights.map(p=>p.height))
+    const high=Math.max(...heights.map(p=>p.height))
+    h.floor=high+.082
+    h.base=low-.175
+    h.ramp=heights.slice(9).map(p=>p.height+.031-h.floor)
+    h.grade=-Math.min(...h.ramp)/1.095
+    const reason=heights.some(p=>p.waterDepth>.001)?"water":
+      high-low>range(h.lot.b.foundation??.68,.1,2,"foundation height")?"foundation":
+      h.grade>range(h.lot.b.maxRampGrade??.32,.05,.6,"entry grade")?"entryGrade":null
+    if(reason){
+      reject.push({type:"lot",id:h.lot.key,reason,grade:h.grade,span:high-low})
+      continue
+    }
+    const ceiling=h.floor+h.storeyHeight*h.storeys+h.hz*.73+.4
+    const c=h.local.point([0,.41])
+    buildingChecks.push({translation:[c[0],(h.base+ceiling)/2,c[1]],rotation:yaw(h.a),
+      shape:{type:"box",halfExtents:[h.hx+.3,(ceiling-h.base)/2,h.hz+.75]}})
+    usable.push(h)
+  }
+  const obstaclesAt=await overlaps(buildingChecks)
+  for(let n=0;n<usable.length;n++){
+    const h=usable[n],{lot,local,floor,base,hx,hz,storeys,door,span}=h
+    if(obstaclesAt[n]){
+      reject.push({type:"lot",id:lot.key,reason:"occupied",body:obstaclesAt[n].id})
+      continue
+    }
+    const s=solid(), course=h.storeyHeight,height=course*storeys,thickness=.185,opening=2.26
+    const width=2*hx,depth=2*hz, trim=lot.random[3]>.53?"roof":"slate"
+    const coat=lot.b.color??null
+    const depthBase=floor-base
+    block(s,[0,-depthBase*.5,0],[width,depthBase,depth],"stone")
+    for(const side of [-1,1]){
+      block(s,[side*(hx-thickness*.5),height*.5,0],[thickness,height,depth],"lime",identity,"wall",coat)
+    }
+    block(s,[0,height*.5,-hz+thickness*.5],[width-2*thickness,height,thickness],"lime",identity,"wall",coat)
+    const jamb=hx-thickness-door*.5
+    for(const side of [-1,1]){
+      block(s,[side*(door*.5+jamb*.5),height*.5,hz-thickness*.5],
+              [jamb,height,thickness],"lime",identity,"wall",coat)
+    }
+    block(s,[0,(height+opening)*.5,hz-thickness*.5],[door,height-opening,thickness],"lime",identity,"wall",coat)
+    // Leave a true open portal. Visual trim lies outside the clear width.
+    for(const side of [-1,1]){
+      s.parts.push(box([side*(door*.5+.072),opening*.5,hz+.035],[.144,opening,.15],"timber"))
+    }
+    s.parts.push(box([0,opening+.10,hz+.044],[door+.46,.20,.19],"timber"))
+    const ramp=[[-span,0,hz],[0,0,hz],[span,0,hz],
+                [-span,h.ramp[0],hz+1.095],[0,h.ramp[1],hz+1.095],[span,h.ramp[2],hz+1.095]]
+    const foot=[0,3,1,1,3,4,1,4,2,2,4,5]
+    s.parts.push(slab(ramp,foot,"stone"))
+    const first=s.vertices.length
+    s.vertices.push(...ramp)
+    for(let k=0;k<foot.length;k+=3)s.triangles.push(foot.slice(k,k+3).map(v=>v+first))
+    for(const x of [-1,1])for(const z of [-1,1]){
+      s.parts.push(box([x*(hx-.034),height*.5,z*(hz-.034)],[.165,height,.165],"timber"))
+    }
+    for(let k=0;k<storeys;k++){
+      const y=course*k
+      if(k>0)block(s,[0,y-.095,0],[width+.15,.19,depth+.15],"timber")
+      for(const side of [-1,1]){
+        const z=side*(hz+.038)
+        s.parts.push(box([0,y+course-.12,z],[width+.11,.195,.125],"timber"))
+        const sideAngle=yaw(side*Math.PI/2)
+        s.parts.push(box([side*(hx+.025),y+course-.12,0],[.12,.195,depth],"timber"))
+        const units=Math.max(1,Math.min(4,Math.floor(depth/2.4)))
+        for(let i=0;i<units;i++){
+          const p=-hz+depth*(i+.5)/units
+          s.parts.push(box([side*(hx+.04),y+1.53,p],[1.05,1.3,.105],"edge",sideAngle,"window"))
+          if(!models.window){
+            s.parts.push(box([side*(hx+.104),y+1.53,p],[.86,1.11,.04],"glass",sideAngle))
+            s.parts.push(box([side*(hx+.133),y+1.53,p],[.055,1.14,.05],"timber",sideAngle))
+          }
+        }
+        const flank=(hx-door*.5)*.67
+        if(flank>.59||side===-1||k>0){
+          for(const x of [-1,1]){
+            const px=x*(hx*.5+door*.25)
+            const w=Math.min(flank,.91)
+            s.parts.push(box([px,y+1.54,z],[w,1.22,.13],"edge",identity,"window"))
+            if(!models.window){
+              s.parts.push(box([px,y+1.54,z+side*.071],[w-.13,1.07,.06],"glass"))
+              s.parts.push(box([px,y+1.54,z+side*.114],[.05,1.11,.04],"timber"))
+              s.parts.push(box([px,y+1.56,z+side*.116],[w-.1,.057,.045],"timber"))
+            }
+            s.parts.push(box([px,y+.89,z+side*.093],[w+.20,.10,.185],"shutter"))
+          }
+        }
+        if(k>0)s.parts.push(box([0,y+course*.5,z],[.147,course-.15,.105],"timber"))
+        if(k>0||side===-1)for(const sgn of [-1,1]){
+          s.parts.push(beam([sgn*(hx-.1),y+.12,z],[sgn*(hx*.58),y+.76,z],.098,.124,"timber"))
+        }
+      }
+    }
+    block(s,[0,height-.07,0],[width,.14,depth],"timber")
+    const peak=hz*.5
+    for(const side of [-1,1]){
+      const a=side*Math.atan2(peak,hz),len=hz+.29
+      s.parts.push(box([0,height+peak-len*.25,side*(len*.5-.035)],
+        [width+.46,.17,(len+.11)/Math.cos(a)],trim,pitch(a),"roof"))
+      const gable=[[side*hx,height,-hz],[side*hx,height,hz],[side*hx,height+peak,0]]
+      s.parts.push(slab(gable,side>0?[0,2,1]:[0,1,2],"lime"))
+      s.parts.push(box([side*(hx+.025),height+peak*.49,0],[.102,peak,.105],"timber"))
+      for(const z of [-1,1])s.parts.push(beam([side*hx,height,z*hz],[side*hx,height+peak,0],.124,.13,"timber"))
+    }
+    s.parts.push(box([0,height+peak+.055,0],[width+.54,.175,.245],trim))
+    s.parts.push(box([hx*.55,height+peak-.1,-hz*.45],[.48,peak*.90+.57,.52],"stone"))
+    s.parts.push(box([hx*.55,height+peak*1.45+.19,-hz*.45],[.596,.142,.63],"edge"))
+    const center=[h.center[0],floor,h.center[1]]
+    const entity=group("house."+lot.key,s,center,"house",h.a)
+    const doorTop=local.point([0,hz]),insideDoor=local.point([0,hz-1.1]),outside=local.point([0,hz+1.095])
+    lot.record.entity=entity
+    lot.plot.built++
+    yards.push(h.stamp)
+    status.houses.push({entity,lot:lot.key,center,storeys,width,depth,yaw:h.a,
+      roof:trim,footprint:h.stamp,foundationDepth:depthBase,storeyHeight:course,
+      door:{width:door,height:opening,sill:[doorTop[0],floor,doorTop[1]],
+        apron:[outside[0],floor+h.ramp[1],outside[1]],inside:[insideDoor[0],floor,insideDoor[1]],
+        grade:h.grade,normal:orient([0,1],h.a)},parts:s.parts.length,triangles:s.triangles.length})
+  }
+
+  // Each slot keeps its ID even if neighbours are removed. A manually moved
+  // tree reserves its actual position before any new candidates are accepted.
+  const reservations=[],manual={}
+  if(overrides.length&&old.trees.length){
+    const tracked=await read("scene.query",{search:root+"tree.",world:true,limit:128,
+      fields:["id","world","/components/Transform/scale"]})
+    for(const v of tracked.rows){
+      if(!seen[v.id]?.changed)continue
+      const record=old.trees.find(t=>t.entity===v.id)
+      if(!record)continue
+      const p=[v.world[12],v.world[14]]
+      const scale=v["/components/Transform/scale"]
+      const r=record.radius*Math.max(scale[0],scale[2])/record.scale
+      manual[v.id]=p
+      reservations.push({entity:v.id,p,r,space:record.spacing})
+      if(!inside(p))warnings.push({entity:v.id,reason:"manualTreeOutsideSite",at:p})
+    }
+  }
+  if(reservations.length){
+    const occupied=[...protectedAreas,...lanes,...obstacles,...yards]
+    if(occupied.length){
+      const issues=await query("polygon",reservations.map(v=>({op:"intersect",
+        regions:[rect(v.p[0]-v.r,v.p[1]-v.r,v.p[0]+v.r,v.p[1]+v.r)],other:occupied})))
+      for(let i=0;i<issues.length;i++)if(issues[i].area>.001)
+        warnings.push({entity:reservations[i].entity,reason:"retained:excludedArea",at:reservations[i].p})
+    }
+  }
+  const forestInputs=[],forestData=[],draws=[]
+  const canopySource=sp=>{
+    const h=range(sp.height??6.6,1,38,"mature height")
+    const trunk=range(sp.trunk??h*.044,.04,h*.28,"trunk diameter")
+    const age=sp.age??[8,70]
+    range(age[0],0,2000,"minimum age")
+    range(age[1],age[0],3000,"maximum age")
+    const maturity=range(sp.maturity??42,1,2000,"maturity")
+    const phase=sp.seasons?.[season]||{}
+    const list=s=>s.variants??(s.asset?[s.asset]:[])
+    const base=list(sp)
+    const variants=phase.asset||phase.variants?list(phase):base
+    const form=sp.form||"broadleaf"
+    expect(["broadleaf","pine","cypress"].includes(form),"unknown canopy form "+form)
+    const spread=range(sp.spread??h*(form==="pine"?.42:form==="cypress"?.21:.66),.3,25,"crown spread")
+    // Use a common footprint across all supplied growth variants. Changing
+    // season should not reshuffle otherwise unaffected planting slots.
+    const options=base.concat(Object.values(sp.seasons||{}).flatMap(list))
+    const sizes=options.map(id=>{
+      const src=fitted["$"+id]
+      return Math.hypot(src.size[0],src.size[2])*.5*h/src.size[1]
+    })
+    const radius=Math.max(base.length?0:spread*.5,...sizes)
+    const medium=form==="pine"?"#28523B":form==="cypress"?"#365B43":"#5C813A"
+    const foliage=form==="broadleaf"&&season==="autumn"?"#BE6D27":
+                  form==="broadleaf"&&season==="spring"?"#8DAD4D":medium
+    const leaves=phase.leaves??sp.leaves??colors.leaves??foliage
+    expect(/^#[0-9a-fA-F]{6}$/.test(leaves),"expected species leaves in #RRGGBB")
+    const bare=!variants.length&&form==="broadleaf"&&(phase.bare??(season==="winter"))
+    return {id:sp.id,form,age,maturity,h,trunk,spread,radius,variants,weight:sp.weight??1,leaves,bare}
+  }
+  const maxTrees=recipe.maxTrees??48
+  count(maxTrees,1,60,"maxTrees")
+  let requested=0
+  for(const b of biomes){
+    const species=b.species.map(canopySource)
+    expect(species.length>0,"biome "+b.id+" needs species")
+    const spacing=range(b.spacing??2.5,.2,40,"tree spacing")
+    const radius=Math.max(...species.map(sp=>sp.radius))*1.08
+    const areas=(b.keep??[b.region??site]).map(r=>region(r,"biome "+b.id))
+    const clipped=(await query("polygon",[{op:"intersect",regions:areas,other:[site]}]))[0]
+    const removals=[...blocked,...yards,...(b.blocked||[]).map(r=>region(r,b.id))]
+    const open=await subtract(clipped.regions,removals)
+    const setbacks=radius+range(b.clearance??.24,0,20,"biome clearance")
+    const allowed=await expanded(open,-setbacks)
+    let area=0
+    if(allowed.length)area=(await query("polygon",[{op:"intersect",regions:allowed,other:[site]}]))[0].area
+    const desired=b.density===undefined?count(b.count,0,60,"tree count"):
+        Math.round(area*range(b.density,0,20000,"density per hectare")/10000)
+    expect(b.density===undefined||b.count===undefined,"choose tree count or density per hectare")
+    const number=Math.min(desired,maxTrees-requested)
+    requested+=number
+    const stats={id:b.id,area:round(area),spacing,setback:round(setbacks),requested:desired,
+      budget:number,planted:0,acceptedBySpecies:{},rejected:{},protectedPolygons:removals.length}
+    status.biomes.push(stats)
+    if(number<desired)warnings.push({id:b.id,reason:"treeBudget",dropped:desired-number})
+    if(!number||!allowed.length){
+      if(number)reject.push({type:"biome",id:b.id,reason:"noPlantableArea"})
+      continue
+    }
+    const stream=root+"forest."+b.id
+    const input={state:{seed,stream},regions:allowed,count:number,
+      bounds:boxOf(allowed.flatMap(r=>r.outer)),spacing,attempts:b.attempts??20,
+      maxSlopeDegrees:b.maxSlopeDegrees??32,maxWaterDepth:b.maxWaterDepth??0}
+    if(b.heightRange)input.heightRange=b.heightRange
+    forestData.push({b,species,stats,stream})
+    forestInputs.push(input)
+    draws.push({state:{seed,stream:stream+".kind"},count:number,
+      distribution:{type:"weighted",weights:species.map(sp=>sp.weight)}})
+    draws.push(rnd("forest."+b.id+".age",number*3))
+  }
+  const placement=await query("scatter",forestInputs)
+  const numbers=await query("random",draws)
+  const possible=[],canopies=[]
+  for(let i=0;i<forestData.length;i++){
+    const {b,species,stats,stream}=forestData[i]
+    const data=placement[i],ages=numbers[2*i+1].values,selection=numbers[2*i].values
+    stats.attempts=data.attempts
+    stats.rejected=data.rejected
+    stats.scatter=data.accepted
+    let noise=[]
+    if(data.placements.length){
+      const input={state:{seed,stream:stream+".light"},distribution:{type:"noise",
+        wavelength:b.patchSize??14,octaves:3,points:data.placements.map(p=>xy(p.transform.translation))}}
+      noise=(await query("random",[input]))[0].values
+    }
+    let j=0
+    for(const place of data.placements){
+      const s=place.slot,sp=species[selection[s]]
+      const key="tree."+b.id+"."+s,entity=root+key+"--0"
+      const light=noise[j++]
+      const age=Math.round(mix(sp.age[0],sp.age[1],Math.min(1,Math.max(0,ages[s*3]*.84+.08+.2*light))))
+      const growth=Math.min(1,(age+range(b.years??0,0,2000,"growth years"))/sp.maturity)
+      const scale=(.89+.18*ages[s*3+1])*(.2+.8*Math.sqrt(growth))
+      const asset=sp.variants[Math.floor(ages[s*3+2]*sp.variants.length)]||null
+      const transform=place.transform,t=transform.translation
+      const radius=asset?Math.hypot(fitted["$"+asset].size[0],fitted["$"+asset].size[2])*.5*sp.h*scale/fitted["$"+asset].size[1]:
+                           sp.spread*.5*scale
+      const height=sp.h*scale
+      const p=manual[entity]||xy(t)
+      possible.push({sp,scale,asset,radius,height,key,entity,position:p,age:age+(b.years??0),stats,b,transform})
+      canopies.push({translation:[p[0],t[1]+height*.5,p[1]],
+        shape:{type:"box",halfExtents:[radius,height*.5,radius]}})
+    }
+  }
+  const canopyHits=await overlaps(canopies),soils=await survey(possible.map(p=>p.position))
+  const templates={}
+  for(let i=0;i<possible.length;i++){
+    const plant=possible[i],{sp,scale,asset,radius,height,key,entity,age,stats,b,transform}=plant
+    const p=plant.position,soil=soils[i]
+    const neighbour=reservations.find(x=>x.entity!==entity&&dt(p,x.p)<Math.max(x.space,b.spacing??2.5,x.r+radius)-.0001)
+    const problem=canopyHits[i]?"occupied":neighbour?"crownSpacing":
+      b.surfaces&&!b.surfaces.includes(soil.surface)?"soil":null
+    if(problem&&!manual[entity]){
+      stats.rejected[problem]=(stats.rejected[problem]||0)+1
+      reject.push({type:"tree",id:entity,reason:problem,body:canopyHits[i]?.id??neighbour?.entity??null})
+      continue
+    }
+    if(problem)warnings.push({entity,reason:"retained:"+problem})
+    const variant="$"+b.id+"."+sp.id+"."+(asset||"procedural")
+    if(!templates[variant]){
+      const h=sp.h,d=sp.trunk,w=sp.spread
+      const trunk=solid()
+      let visual
+      if(asset){
+        const v=fitted["$"+asset],k=h/v.size[1]
+        visual=socket(asset,[0,h*.5,0],v.size.map(x=>x*k),identity)
+      }else{
+        const parts=[{kind:"cylinder",size:[d,h*.66,d],translation:[0,h*.33,0],segments:9,...finish("trunk")}]
+        if(sp.form==="pine"||sp.form==="cypress"){
+          for(let j=0;j<4;j++){
+            const width=w*(1-j*.183),height=h*(.39-.026*j)
+            const top=h*(.55+.15*j)
+            parts.push({kind:"cone",size:[width,height,width],translation:[0,top-height*.5,0],
+              segments:11, ...finish("leaves",sp.leaves)})
+          }
+        }else{
+          for(let j=0;j<4;j++){
+            const a=.5*Math.PI*j,p0=[0,h*.34,0],tip=[w*.213*Math.cos(a),h*(.65+.027*j),w*.213*Math.sin(a)]
+            parts.push(beam(p0,tip,d*.41,d*.4,"trunk"))
+            if(sp.bare){
+              for(const side of [-1,1])parts.push(beam(tip,add(tip,[w*.104*Math.cos(a+side),
+                h*(.24-.033*j),w*.104*Math.sin(a+side)]),d*.16,d*.16,"trunk"))
+            }else parts.push({kind:"sphere",size:[w*.57,h*.354,w*.57],translation:tip,
+              segments:9,...finish("leaves",sp.leaves)})
+          }
+          if(sp.bare)parts.push(beam([0,.63*h,0],[w*.047,h,w*.02],d*.43,d*.43,"trunk"))
+          else parts.push({kind:"sphere",size:[w*.71,h*.38,w*.71],translation:[0,h*.81,0],
+            segments:10,...finish("leaves",sp.leaves)})
+        }
+        visual={kind:"group",parts}
+      }
+      collider(trunk,[0,h*.235,0],[d,h*.47,d])
+      templates[variant]={visual,body:{kind:"static",terrain:false,
+          shape:{type:"mesh",vertices:trunk.vertices,triangles:trunk.triangles}}}
+    }
+    emit(key,"instance",{...templates[variant],transforms:[{...transform,scale:[scale,scale,scale]}]},"tree")
+    const hidden=seen[entity]?.vanished??false
+    if(!hidden){
+      if(!manual[entity])reservations.push({entity,p,r:radius,space:stats.spacing})
+      stats.planted++
+      stats.acceptedBySpecies[sp.id]=(stats.acceptedBySpecies[sp.id]||0)+1
+    }
+    trees.push({entity,radius,scale,spacing:stats.spacing,home:xy(transform.translation)})
+    status.trees.push({entity,species:sp.id,biome:b.id,asset,age,height,radius,leaves:sp.bare?null:sp.leaves,
+       at:[p[0],soil.height,p[1]],surface:soil.surface,slope:soil.slopeDegrees,
+       preserved:!!manual[entity],suppressed:hidden})
+  }
+
+  // Preserve dormant recipes when an override outlives its slot. This lets
+  // the native merge restore a reclaimed slot without losing an old deletion.
+  for(const rec of old.outputs){
+    if(registry[rec.id])continue
+    const previous=seen[rec.entity]
+    if(previous.changed||previous.vanished){
+      const prior=old.trees.find(t=>t.entity===rec.entity)
+      const p=manual[rec.entity]??prior?.home
+      let near=null
+      if(p)for(const t of status.trees){
+        const d=dt(p,xy(t.at))
+        if(!t.suppressed&&(!near||d<near.distance))near={entity:t.entity,distance:d}
+      }
+      orphaned.push({entity:rec.entity,reason:previous.vanished?"deletedSlot":"editedSlot",suggested:near})
+      outputs.push({...rec,dormant:true})
+      if(prior)trees.push(prior)
+    }else{
+      stale.push(rec.entity)
+      ops.push({op:"geometry.remove",id:rec.id})
+    }
+  }
+  for(const id of old.layers){
+    const layer=layerRows.find(r=>r.id===id)
+    if(!layers.includes(id)&&layer){
+      if(layer.overridden)orphaned.push({id,reason:"editedLayer"})
+      ops.push({op:"geometry.layer",id,action:"remove"})
+    }
+  }
+  expect(outputs.length<=maxOutputs,"split the district into smaller tiles (68 active and retained outputs per tile)")
+  const source={version:1,recipe,outputs,layers,assets:signatures,trees}
+  // Optional metadata on unused prefabs is editable source, with no spawned
+  // record entities and no code or ownership changes in the game's scripts.
+  const serialized=JSON.stringify(source)
+  const total=Math.ceil(serialized.length/1240)
+  for(let i=0;i<total;i++){
+    const entry={version:1,id:ns,index:i,count:total,json:serialized.slice(i*1240,(i+1)*1240)}
+    ops.push({op:"prefab.define",prefab:meta+i,components:{Custom:{"optional.district":entry}}})
+  }
+  for(let n=total;n<parts.length;n++)ops.push({op:"prefab.remove",prefab:meta+n})
+  const surfaces=ops.filter(o=>o.op==="geometry.generate")
+  const details=await query("mesh",surfaces.map(o=>o.recipe))
+  const measurementsByID=surfaces.map((o,i)=>({id:o.id,...details[i].levels[0]}))
+  const copies=ops.filter(o=>o.op==="geometry.instance")
+  const triangles=measurementsByID.reduce((n,m)=>n+m.triangles,0)+copies.reduce((n,c)=>n+(c.recipe.body?.shape?.triangles?.length||0),0)
+  status.cost={operations:ops.length,outputs:outputs.length,instances:copies.length,
+    colliderTriangles:triangles,visualParts:copies.reduce((n,c)=>n+(c.recipe.visual.parts?.length||1),0)}
+  status.layers=layers
+  status.outputs=outputs
+  status.meshes=measurementsByID
+  if(request.map===true){
+    // A plan in the same XZ coordinates as the generated scene. No external
+    // links, script, user-supplied labels or foreign markup in the SVG.
+    const span=Math.max(x1-x0,z1-z0),unit=span/750
+    const pixels=v=>Math.max(1,Math.round(v*1200/span))
+    const svg=['<svg xmlns="http://www.w3.org/2000/svg" viewBox="'+recipe.bounds.slice(0,2).join(" ")+
+      ' '+(x1-x0)+' '+(z1-z0)+'" width="'+pixels(x1-x0)+'" height="'+pixels(z1-z0)+'">']
+    const start=(id,fill,line,width=1)=>svg.push('<g id="'+id+'" fill="'+fill+'" stroke="'+line+
+        '" stroke-linejoin="round" stroke-linecap="round" stroke-width="'+unit*width+'">')
+    const end=()=>svg.push("</g>")
+    const pos=p=>round(p[0])+" "+round(p[1])
+    const ring=p=>"M"+p.map(pos).join("L")+"Z"
+    const area=r=>svg.push('<path fill-rule="evenodd" d="'+ring(r.outer)+(r.holes||[]).map(ring).join("")+'"/>')
+    const circle=(x,z,r,fill,extra="")=>svg.push('<circle cx="'+round(x)+'" cy="'+round(z)+'" r="'+round(r)+
+      '" fill="'+fill+'" '+extra+'/>')
+    const line=(a,b)=>svg.push('<path d="M'+pos(a)+'L'+pos(b)+'"/>')
+    start("site","#EEE9D4","#484D49")
+    area(site)
+    end()
+    start("waters","#94CBD3","#94CBD3")
+    for(const body of project.game.terrain?.hydrology?.bodies||[]){
+      if(body.kind==="river")svg.push('<path fill="none" stroke-width="'+Number(body.width)+
+        '" d="M'+body.points.map(v=>pos(xy(v))).join("L")+'"/>')
+      if(body.kind==="lake")svg.push('<ellipse cx="'+Number(body.center[0])+'" cy="'+Number(body.center[1])+
+        '" rx="'+Number(body.radius[0])+'" ry="'+Number(body.radius[1])+'"/>')
+    }
+    end()
+    start("kept","#C5D2B5","#457853")
+    for(const p of keep)area(p)
+    end()
+    start("exclusions","#E1B3A1","#BC643A")
+    for(const p of protectedAreas)area(p)
+    end()
+    start("streets","#DDC69A","#B89762",1.1)
+    for(const p of lanes)area(p)
+    end()
+    start("bridges","#A47554","#493121",1.4)
+    for(const p of drawn.spans)area(p)
+    end()
+    start("walls","#686054","#42382F",1.15)
+    for(const p of drawn.walls)area(p)
+    end()
+    start("lots","#F8F1DE","#B5A688",1.35)
+    for(const lot of status.lots)for(const p of lot.regions)area(p)
+    end()
+    start("houses","#AD7353","#633F32",1.5)
+    for(const h of status.houses){
+      if(seen[h.entity]?.vanished)continue
+      const f=frame(xy(h.center),h.yaw)
+      area(aligned(rect(-h.width/2,-h.depth/2,h.width/2,h.depth/2),f.point))
+      line(f.point([-h.width/2,0]),f.point([h.width/2,0]))
+    }
+    end()
+    start("entries","none","#FFF5CD",5)
+    for(const h of status.houses)if(!seen[h.entity]?.vanished)line(xy(h.door.apron),xy(h.door.inside))
+    end()
+    start("canopy","none","#364D39")
+    for(const t of status.trees){
+      const [x,,z]=t.at
+      if(t.suppressed){
+        line([x-.28,z-.28],[x+.28,z+.28])
+        line([x+.28,z-.28],[x-.28,z+.28])
+      }else{
+        circle(x,z,t.radius,t.leaves||"none",t.preserved?'stroke="#1263A6" stroke-width="'+3*unit+'"':'')
+        circle(x,z,unit*1.8,"#354435")
+      }
+    }
+    end()
+    svg.push("</svg>")
+    status.svg=svg.join("")
+  }
+  const preview=await call("scene.plan",{base,ops})
+  if(request.expectedTree!==undefined)expect(request.expectedTree===preview.tree,"the reviewed plan has changed")
+  status.changes=preview.changes
+  status.tree=preview.tree
+  status.revision=base
+  status.committed=false
+  if(request.operations===true)status.ops=ops
+  if(mode==="stage"){
+    const staged=await call("tx.stage",{base,ops,requestKey:ctx.task+"/district-stage"})
+    status.stageId=staged.stageId
+  }
+  if(mode==="apply"&&preview.changes>0){
+    const edit=await call("scene.patch",{base,ops,requestKey:ctx.task+"/district"})
+    status.revision=edit.revision
+    status.committed=true
+  }
+  return status
+}

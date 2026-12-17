@@ -1,0 +1,357 @@
+//! Render-only spatial hierarchy shared by the cooker and the player.
+//! Each root is an unconditional fallback. All children of a refinement
+//! live in one verified page. No dependency on a network completion order.
+use crate::{Vec3, scene::Page};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "cook")]
+mod builder;
+#[cfg(feature = "cook")]
+mod pages;
+#[cfg(feature = "cook")]
+pub(crate) mod foliage;
+#[cfg(feature = "cook")]
+mod support;
+#[cfg(feature = "cook")]
+pub(crate) use support::Support;
+#[cfg(feature = "cook")]
+pub(crate) use pages::{Budget, Models, prototype};
+
+pub const MAX_PLACED_NODES: usize = 65535;
+pub const MAX_PLACED_GROUPS: usize = 4096;
+pub const MAX_CUT_INDICES: usize = 6_000_000;
+pub const MAX_DEPTH: u32 = 12;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Settings {
+    pub leaf_triangles: usize,
+    pub pixel_error: f32,
+    #[serde(rename = "pageKiB", alias = "pageKib")]
+    pub page_kib: usize,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            leaf_triangles: 192,
+            pixel_error: 1.25,
+            page_kib: 144,
+        }
+    }
+}
+impl Settings {
+    pub fn resolve(settings: &serde_json::Value) -> Result<Option<Self>, String> {
+        let value = match settings.get("clustered") {
+            Some(serde_json::Value::Bool(false)) => return Ok(None),
+            None | Some(serde_json::Value::Bool(true)) => Self::default(),
+            Some(v) => serde_json::from_value::<Self>(v.clone())
+                .map_err(|e| format!("invalid clustered settings: {e}"))?,
+        };
+        if !(64..=512).contains(&value.leaf_triangles)
+            || !(0.05..=64.).contains(&value.pixel_error)
+            || !(32..=2048).contains(&value.page_kib)
+        {
+            return Err("clustered requires leafTriangles 64..512, pixelError 0.05..64 and pageKiB 32..2048".into());
+        }
+        Ok(Some(value))
+    }
+}
+
+/// A material group, possibly with multiple spatial roots. Node numbers are
+/// local to the group. Root indices are relative to the foundation stream.
+/// Other indices are relative to their declared page, never file offsets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Group {
+    pub slot: u32,
+    pub piece: u32,
+    pub materials: Vec<u32>,
+    pub roots: u32,
+    pub pixels: f32,
+    pub nodes: Vec<Node>,
+    /// Optional foundation source faces for a close root waiting on its
+    /// children. [first, count] per root, packed after all ordinary roots.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub support: Vec<[u32;2]>,
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Accumulated absolute simplified-surface error in object units.
+    pub error: f32,
+    /// [page, first index, index count].
+    pub geometry: [u32; 3],
+    /// [first child, number of children]. Both zero for a leaf.
+    pub children: [u32; 2],
+}
+impl Node {
+    pub fn contains(&self, point: Vec3) -> bool {
+        point.cmpge(self.min.into()).all() && point.cmple(self.max.into()).all()
+    }
+    pub fn child_range(&self) -> std::ops::Range<usize> {
+        self.children[0] as usize..self.children[0] as usize + self.children[1] as usize
+    }
+}
+impl Group {
+    pub fn support_indices(&self) -> u32 {
+        self.support.iter().fold(0u32, |sum, span| sum.saturating_add(span[1]))
+    }
+    pub fn leaves(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|n| n.children[1] == 0)
+    }
+    pub fn capacity(&self) -> usize {
+        self.leaves().map(|n| n.geometry[2] as usize).sum()
+    }
+    // Only after checking the complete acyclic partition and depth bound.
+    // A missing-page fallback occupies this branch instead of any descendants.
+    fn terminal_indices(&self, i: usize) -> u64 {
+        let n = &self.nodes[i];
+        if n.children[1] == 0 {
+            u64::from(n.geometry[2])
+        } else {
+            n.child_range().map(|j| self.terminal_indices(j)).sum()
+        }
+    }
+    pub fn validate(&self, base: [u32; 2], pages: &BTreeMap<u32, u32>) -> Result<(), String> {
+        let n = self.nodes.len();
+        if !(0.05..=64.).contains(&self.pixels)
+            || n > MAX_PLACED_NODES
+            || self.roots == 0
+            || self.roots as usize >= n
+            || (!self.support.is_empty() && self.support.len()!=self.roots as usize)
+        {
+            return Err("invalid cluster forest, roots or pixel error".into());
+        }
+        let mut end = self.roots as usize;
+        let mut first = base[0];
+        let mut extra = base[0].checked_add(base[1]).ok_or("cluster span overflow")?;
+        let mut depth = vec![0; n];
+        for (i, node) in self.nodes.iter().enumerate() {
+            let [page, start, size] = node.geometry;
+            let [offset, count] = self.support.get(i).copied().unwrap_or_default();
+            if count>0 {
+                if offset!=extra || count%3!=0 || count>0xffffff || node.children[1]==0 {
+                    return Err("invalid cluster support span".into());
+                }
+                extra=extra.checked_add(count).filter(|&end|pages.get(&0).is_some_and(|&n|end<=n))
+                    .ok_or("cluster support outside foundation")?;
+            } else if offset!=0 {
+                return Err("invalid empty cluster support".into());
+            }
+            let min = Vec3::from_array(node.min);
+            let max = Vec3::from_array(node.max);
+            if i >= end
+                || size == 0
+                || size % 3 != 0
+                || start % 3 != 0
+                || !min.is_finite()
+                || !max.is_finite()
+                || !min.cmple(max).all()
+                || !node.error.is_finite()
+                || node.error < 0.
+                || depth[i] > MAX_DEPTH
+                || pages
+                    .get(&page)
+                    .is_none_or(|&capacity| start.checked_add(size).is_none_or(|e| e > capacity))
+            {
+                return Err(format!("invalid cluster {i} bounds, depth or page range"));
+            }
+            if i < self.roots as usize {
+                if page != 0 || first != start {
+                    return Err("cluster root coverage mismatch".into());
+                }
+                first += size;
+            } else if page == 0 {
+                return Err("cluster child must use a stream page".into());
+            }
+            if node.children[1] == 0 {
+                if node.children[0] != 0 || node.error != 0. {
+                    return Err("invalid terminal cluster".into());
+                }
+                continue;
+            }
+            let range = node.child_range();
+            if range.start != end || !(2..=4).contains(&range.len()) || range.end > n {
+                return Err("cluster links are not a complete acyclic partition".into());
+            }
+            end = range.end;
+            let mut child_count = 0u64;
+            let child_page = self.nodes[range.start].geometry[0];
+            for j in range {
+                let child = &self.nodes[j];
+                if child.geometry[0] != child_page
+                    || child.error > node.error
+                    || !node.contains(child.min.into())
+                    || !node.contains(child.max.into())
+                {
+                    return Err(
+                        "cluster siblings must install atomically inside their parent".into(),
+                    );
+                }
+                child_count += u64::from(child.geometry[2]);
+                depth[j] = depth[i] + 1;
+            }
+            if child_count < u64::from(size) {
+                return Err("cluster did not simplify its descendants".into());
+            }
+            if u64::from(size) + u64::from(count) > child_count + child_count / 4 {
+                return Err("cluster fallback exceeds the first split budget".into());
+            }
+        }
+        if end != n || first.checked_sub(base[0]) != Some(base[1]) {
+            return Err("incomplete clustered foundation".into());
+        }
+        // Ordinary levels must still simplify monotonically. Optional source
+        // faces on a streaming miss draw from *only* the owning root's
+        // terminal allocation. Different roots can refine independently.
+        for (i, &[_, count]) in self.support.iter().enumerate() {
+            if count != 0
+                && u64::from(self.nodes[i].geometry[2]) + u64::from(count) > self.terminal_indices(i)
+            {
+                return Err("cluster fallback exceeds its terminal allocation".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validated mapping of page ranges. Multiple material regions can share a
+/// physical model page but may never alias another region's payload.
+pub fn pages(groups: &[Group], manifest: &[Page], model: bool) -> Result<BTreeSet<u32>, String> {
+    let mut spans = BTreeMap::<u32, Vec<(u32, u32)>>::new();
+    let mut seen = BTreeSet::new();
+    for g in groups {
+        if !seen.insert((g.slot, g.piece)) {
+            return Err("duplicate cluster group".into());
+        }
+        for n in &g.nodes {
+            let [page, at, size] = n.geometry;
+            if page > 0 {
+                if (page >= 32) != model {
+                    return Err("cluster page has wrong geometry domain".into());
+                }
+                spans.entry(page).or_default().push((at, size));
+            }
+        }
+    }
+    for (&id, sections) in &mut spans {
+        let page = manifest
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("unknown cluster page")?;
+        sections.sort_unstable();
+        let mut next = 0u32;
+        for &(at, size) in sections.iter() {
+            if at < next || model && at != next {
+                return Err("overlapping or missing cluster range".into());
+            }
+            next = at.checked_add(size).ok_or("cluster range overflow")?;
+        }
+        if model && next != page.visual_indices || !model && next > page.index_count {
+            return Err("incomplete cluster page geometry".into());
+        }
+    }
+    Ok(spans.into_keys().collect())
+}
+
+pub trait Point: Copy {
+    fn position(&self) -> Vec3;
+}
+
+pub fn validate_models(m:&crate::scene::Manifest,base:&crate::visual::Stream)->Result<(),String>{
+    let groups=&m.visuals.hierarchy;
+    if groups.is_empty(){return Ok(())}
+    let streamed=pages(groups,&m.pages,true)?;
+    let lengths=m.pages.iter().map(|p|(p.id,p.visual_indices)).collect();
+    let placed=m.visuals.slots.iter().copied().collect::<BTreeSet<_>>();
+    for group in groups{
+        let model=m.visuals.models.get(group.slot as usize).ok_or("missing clustered model")?;
+        let piece=model.pieces.get(group.piece as usize).ok_or("missing clustered material section")?;
+        if !placed.contains(&group.slot)||model.detail.is_some()||piece.morph.is_some()||piece.skin.is_some()||piece.material.blend||
+            !model.rig.clips.is_empty()||!group.materials.iter().copied().eq(piece.material.texture){
+           return Err("invalid clustered model binding".into())
+        }
+        group.validate([piece.first,piece.count],&lengths)?;
+    }
+    let mut ids=streamed;
+    for d in m.visuals.models.iter().filter_map(|model|model.detail.as_ref()){
+        if !ids.insert(d.page){return Err("visual page has conflicting owners".into())}
+    }
+    if m.pages.iter().any(|p|p.id>=32&&!ids.contains(&p.id)){return Err("visual page has no owner".into())}
+    verify(groups,0,&base.vertices,&base.indices)
+}
+
+pub fn validate_prototypes(m:&crate::scene::Manifest,base:&crate::scene::Geometry)->Result<(),String>{
+    let groups=&m.prototype_hierarchy;
+    if groups.is_empty(){return Ok(())}
+    pages(groups,&m.pages,false)?;
+    let lengths=m.pages.iter().map(|p|(p.id,p.index_count)).collect();
+    for g in groups{
+        let parent=base.clusters.iter().find(|c|c.coarse[2]==g.slot&&c.fine[2]&crate::scene::INSTANCE!=0).ok_or("missing cluster prototype")?;
+        if g.piece!=0||g.support_indices()!=parent.support_indices()||
+            g.nodes.iter().any(|n|n.geometry[0]!=0&&n.geometry[0]!=parent.coarse[3])||
+            !m.prototypes.iter().any(|p|p.id==g.slot&&!p.scatter){
+            return Err("invalid clustered prototype binding".into())
+        }
+        g.validate([parent.coarse[0],parent.coarse[1]],&lengths)?;
+    }
+    verify(groups,0,&base.mesh.verts,&base.mesh.indices)
+}
+
+pub fn verify_prototype_page(groups:&[Group],id:u32,data:&crate::scene::Geometry)->Result<(),String>{
+    if groups.is_empty(){return Ok(())}
+    for group in groups{
+        let mut sections=group.nodes.iter().filter(|n|n.geometry[0]==id).map(|n|n.geometry);
+        let Some([_,start,size])=sections.next()else{continue};
+        let mut next=start.checked_add(size).ok_or("cluster overflow")?;
+        for [_,offset,count] in sections{
+            if offset!=next{return Err("non-contiguous prototype refinement".into())}
+            next=next.checked_add(count).ok_or("cluster overflow")?;
+        }
+        if !data.clusters.iter().any(|c|c.coarse==[start,next-start,group.slot,id]){
+            return Err("prototype refinement range does not match page".into())
+        }
+    }
+    verify(groups,id,&data.mesh.verts,&data.mesh.indices)
+}
+impl Point for crate::visual::ModelVertex {
+    fn position(&self) -> Vec3 {
+        self.pos.into()
+    }
+}
+impl Point for crate::Vertex {
+    fn position(&self) -> Vec3 {
+        self.pos.into()
+    }
+}
+
+pub fn verify<V: Point>(
+    groups: &[Group],
+    page: u32,
+    vertices: &[V],
+    indices: &[u32],
+) -> Result<(), String> {
+    for group in groups {
+      for (i,node) in group.nodes.iter().enumerate().filter(|(_,n)|n.geometry[0]==page) {
+       let [_,start,size]=node.geometry;
+       for [start,size] in std::iter::once([start,size]).chain(group.support.get(i).copied()) {
+        let first = start as usize;
+        let values = indices
+            .get(first..first.checked_add(size as usize).ok_or("cluster range overflow")?)
+            .ok_or("cluster index extent")?;
+        if values.iter().any(|&i| {
+            vertices
+                .get(i as usize)
+                .is_none_or(|v| !node.contains(v.position()))
+        }) {
+            return Err("cluster triangles outside declared bounds".into());
+        }
+       }
+      }
+    }
+    Ok(())
+}

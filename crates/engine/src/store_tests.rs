@@ -1,0 +1,148 @@
+use super::*;
+use crate::error::message;
+use std::sync::{Arc,Barrier};
+struct Temp(PathBuf);
+impl Temp{
+    fn new()->Result<Self>{
+        let dir=std::env::temp_dir().join(token(&Connection::open_in_memory()?,"engine_fixture")?);
+        fs::create_dir(&dir)?;
+        project::write(&dir,&world::fixtures::example())?;
+        Ok(Self(dir))
+    }
+}
+impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+fn session(db:&Db,actor:&str,branch:&str)->Result<Session>{
+    let grants=["read","stage","commit","execute"].map(String::from);
+    let args=json!({"branch":branch,"key":format!("open/{branch}")});
+    let first=db.new_session(actor,&args,&grants)?;
+    assert_eq!(first,db.new_session(actor,&args,&grants)?);
+    let session=db.session(actor,first.text("session")?)?;
+    assert!(db.session("stranger",&session.id).is_err());Ok(session)
+}
+fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
+    db.edit(s,"test",a,|p|{p.game.environment.fog=v;Ok(json!({}))})
+}
+#[test]fn single_receipt_after_concurrent_retry()->Result<()>{
+    let dir=Temp::new()?;let db=Db::open(&dir.0,"ada")?;let s=session(&db,"ada","main")?;
+    let barrier=Arc::new(Barrier::new(3));
+    let workers:Vec<_>=(0..2).map(|_|{
+        let barrier=barrier.clone();let root=dir.0.clone();let sid=s.id.clone();
+        std::thread::spawn(move||->Result<Value>{
+            let db=Db::open(&root,"ada")?;let s=db.session("ada",&sid)?;
+            barrier.wait();edit(&db,&s,&json!({"base":s.head,"key":"retry","fog":2}),2.)
+        })
+    }).collect();
+    barrier.wait();
+    let out=workers.into_iter().map(|w|w.join().unwrap()).collect::<Result<Vec<_>>>()?;
+    assert_eq!(out[0],out[1]);
+    assert_eq!(db.sql.query_row("select count(*) from receipts where operation='test'",[],|r|r.get::<_,i64>(0))?,1);
+    let err=edit(&db,&s,&json!({"base":s.head,"key":"retry","fog":3}),3.).unwrap_err();
+    assert_eq!(message("x",&err)["code"],"request_key_mismatch");
+    assert_eq!(db.history(&db.session("ada",&s.id)?,&json!({}))?["total"],2);
+    Ok(())
+}
+#[test]fn reject_racing_writers_rollback_transaction_and_retry()->Result<()>{
+    let dir=Temp::new()?;let db=Db::open(&dir.0,"ada")?;
+    let a=session(&db,"ada","main")?;let b=session(&db,"bea","main")?;
+    let request=json!({"base":a.head,"key":"crash"});
+    let err=once(&db.sql,&a.actor,"test",&request,|sql|{
+        let p=read(sql,&a.head)?;
+        publish(sql,&a,&a.head,None,&p,"uncommitted")?;
+        anyhow::bail!("simulated interruption")
+    });
+    assert!(err.is_err());assert_eq!(head(&db.sql,"main")?,a.head);
+    drop(db);let db=Db::open(&dir.0,"ada")?;
+    let result=edit(&db,&a,&request,1.5)?;
+    let stale=edit(&db,&b,&request,1.7).unwrap_err();let data=message("test",&stale);
+    assert_eq!(data["code"],"revision_conflict");assert_eq!(data["head"],result["revision"]);
+    assert_eq!(data["paths"],json!(["/game/environment/fog"]));
+    let later=edit(&db,&b,&json!({"base":result["revision"],"key":"second"}),2.)?;
+    let undo=db.edit(&a,"revision.revert",&json!({"base":later["revision"],"key":"undo","revision":result["revision"]}),|_|unreachable!());
+    assert_eq!(message("test",&undo.unwrap_err())["code"],"merge_conflict");
+    assert_eq!(head(&db.sql,"main")?,later["revision"]);
+    Ok(())
+}
+#[test]fn recover_partial_sync_and_import_external_changes()->Result<()>{
+    let dir=Temp::new()?;let db=Db::open(&dir.0,"ada")?;
+    let a=session(&db,"ada","main")?;
+    let result=db.edit(&a,"scene.patch",&json!({"base":a.head,"key":"edits"}),|p|{
+        p.game.environment.fog=1.3;
+        p.scene.entities[0].name="New".into();
+        p.routes.remove("own-order");
+        Ok(json!({}))
+    })?;
+    let rev=result.text("revision")?;
+    let (prior,old,_)=checkout(&db.sql)?;
+    let changed=read(&db.sql,rev)?;
+    let files=source::next(&read(&db.sql,&prior)?,&changed,&old)?;
+    db.sql.execute("update checkout set pending_revision=?, pending_files=?",params![rev,serde_json::to_string(&files)?])?;
+    project::save_json(dir.0.join("game.json"),&changed.game)?;
+    drop(db);let db=Db::open(&dir.0,"ada")?;
+    let args=json!({"base":rev,"key":"sync1"});
+    let complete=db.sync(&a,&args)?;
+    assert_eq!(complete,db.sync(&a,&args)?);
+    assert_eq!(project::read(&dir.0)?,changed);
+    let mut external=changed.clone();external.game.name="Disk".into();
+    project::save_json(dir.0.join("game.json"),&external.game)?;
+    let later=edit(&db,&a,&json!({"base":rev,"key":"parallel"}),2.)?;
+    let error=db.sync(&a,&json!({"base":later["revision"],"key":"external"})).unwrap_err();
+    assert_eq!(message("sync",&error)["code"],"disk_conflict");
+    let status=db.status(&a)?;
+    let merged=db.import(&a,&json!({"base":later["revision"],"key":"import","disk":status["disk"]}))?;
+    assert_eq!(merged["syncNeeded"],true);
+    db.sync(&a,&json!({"base":merged["revision"],"key":"sync2"}))?;
+    let reloaded=project::read(&dir.0)?;
+    assert_eq!(reloaded.game.name,"Disk");assert_eq!(reloaded.game.environment.fog,2.);
+    assert_eq!(db.status(&a)?["dirty"],json!([]));
+    Ok(())
+}
+#[test]fn staged_branch_merge_and_revert()->Result<()>{
+    let dir=Temp::new()?;let db=Db::open(&dir.0,"ada")?;
+    let a=session(&db,"ada","main")?;let b=session(&db,"bea","new")?;
+    let st=edit(&db,&b,&json!({"base":b.head,"key":"plan","stage":true}),2.)?;
+    assert_eq!(head(&db.sql,&b.branch)?,b.head);
+    let private=db.edit(&b,"tx.commit",&json!({"base":b.head,"stageId":st["stageId"],"key":"commit"}),|_|unreachable!())?;
+    assert_ne!(private["revision"],a.head);
+    let main=db.edit(&a,"test",&json!({"base":a.head,"key":"main"}),|p|{p.game.name="Valley".into();Ok(json!({}))})?;
+    let both=db.edit(&a,"branch.merge",&json!({"base":main["revision"],"from":b.branch,"key":"merge"}),|_|unreachable!())?;
+    assert_eq!(both["merged"],private["revision"]);
+    let merged=read(&db.sql,both.text("revision")?)?;
+    assert_eq!(merged.game.environment.fog,2.);assert_eq!(merged.game.name,"Valley");
+    let undo=db.edit(&a,"revision.revert",&json!({"base":both["revision"],"revision":private["revision"],"key":"undo"}),|_|unreachable!())?;
+    assert_eq!(read(&db.sql,undo.text("revision")?)?,read(&db.sql,main.text("revision")?)?);
+    let closed=db.close(&b,&json!({"key":"close"}))?;
+    assert_eq!(closed,db.close(&b,&json!({"key":"close"}))?);
+    assert!(db.session("bea",&b.id)?.require("read").is_err());
+    Ok(())
+}
+#[test]fn author_program_reuses_context_and_completed_calls()->Result<()>{
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let dir=Temp::new()?;let db=Db::open(&dir.0,"ada")?;
+    let s=session(&db,"ada","main")?;
+    let seen=Arc::new(AtomicUsize::new(0));let count=seen.clone();let root=dir.0.clone();
+    let invoke:crate::program::Host=Arc::new(move|op,args|{
+        let db=Db::open(&root,"ada")?;let s=db.session("ada",args.text("session")?)?;
+        let n=count.fetch_add(1,Ordering::Relaxed);
+        if n==1{anyhow::bail!("lost reply")}
+        match op{
+            "scene.patch"=>db.edit(&s,op,&args,|p|crate::author::patch(p,op,&args)),
+            "scene.query"=>crate::author::query(&read(&db.sql,&s.head)?,&s.head,&args),
+            _=>anyhow::bail!("unexpected call")
+        }
+    });
+    let script=json!({"session":s.id,"requestKey":"test","source":r#"
+        const change = await call("scene.patch", {base:ctx.revision, requestKey:ctx.task+"/fog",
+            ops:[{op:"game.set", field:"environment.fog", value:1.8}]})
+        const groups = await call("scene.query", {owner:"oak", limit: 10})
+        return { revision:change.revision, groups:groups.rows.map(e=>e.name), first:ctx.revision }
+    "#});
+    let first=crate::program::execute(&db,&s,&script,invoke.clone());
+    assert!(first.is_err());assert_eq!(seen.load(Ordering::Relaxed),2,"{first:?}");
+    let again=crate::program::execute(&db,&s,&script,invoke.clone())?;
+    assert_eq!(again["result"]["groups"].as_array().unwrap().len(),6);
+    assert_eq!(again["result"]["first"],s.head);
+    assert_eq!(again["result"]["revision"],head(&db.sql,"main")?);
+    assert_eq!(again,crate::program::execute(&db,&s,&script,invoke)?);
+    assert_eq!(seen.load(Ordering::Relaxed),3);
+    Ok(())
+}

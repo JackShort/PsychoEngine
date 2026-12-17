@@ -1,0 +1,91 @@
+// Revision on top of the blank Folio proof. Only public, project-bound calls.
+const previous=await call("ui.read",{})
+const schema=await call("ui.schema",{})
+if(!schema.types.includes("WorldSurface")||!schema.helpers.length||!schema.events.includes("reveal"))throw Error("Missing authoring contract")
+const source={...previous.source,hotKeys:{KeyO:"swapLayer",KeyD:"depth"},
+    initial:{active:false,name:"Voyager",level:5,reading:false,behind:false,always:false},theme:"tide",
+ jsx:`
+function Ticket(p){return <panel id="ticket" surface={p.pose} depth={p.depth}
+      style={{background:p.level>5?"#275362":p.level<5?"#081c24":"#0f3338"}}>
+   <panel class="line">
+      <image id="badge" aria-hidden src="rose"/>
+      <text class="series" id="serial">FOLIO    /    004</text>
+   </panel>
+   <heading id="collection">Tide Tables</heading>
+   <text id="origin" style={{fontSize:p.large?23:17}}>North Coast collection</text>
+   <button id="claim" onPress="stamp" autofocus selected={p.active} aria-description="Stamp this ticket">
+     <text id="verb">{p.active?"Ticket stamped":"Stamp ticket"}</text>
+   </button>
+ </panel>}
+function handle(e,s,u){
+   if(e.action==="begin")command("start")
+   if(e.action==="edit")s.name=e.detail.text
+   if(e.action==="level")s.level=e.detail.value
+   if(e.action==="reading")s.reading=e.detail.checked
+   if(e.action==="swapLayer")s.behind=!s.behind
+   if(e.action==="depth")s.always=!s.always
+   if(e.action==="stamp"){
+      s.active=true
+      s.picked=e.detail.surface
+      emit("stamp")
+   }
+}
+function view(u){
+   if(u.game.phase==="menu")return <screen id="opening">
+      <button id="begin" autofocus onPress="begin">Open the collection</button>
+      <slider id="level" min={0} max={10} step={1} value={u.state.level} onChange="level" aria-label="Reading light">
+         {"Reading light   "+u.state.level}
+      </slider>
+      <switch id="reading" checked={u.state.reading} onChange="reading" aria-label="Large print">
+         {u.state.reading?"Large print on":"Large print off"}
+      </switch>
+   </screen>
+   return <screen id="game">
+     <Ticket active={u.state.active} level={u.state.level} large={u.state.reading}
+        depth={u.state.always?"always":"scene"}
+        pose={{origin:[-1.44,2.1,u.state.behind?-0.65:1.6],right:[2.9,0,-0.9],down:[0,-1.65,0]}}/>
+     <panel id="bar">
+       <input id="visitor" aria-label="Visitor name" value={u.state.name} onInput="edit"/>
+       <text id="total" role="status">{u.game.state.stamps+(u.game.state.stamps===1?" stamp":" stamps")}</text>
+     </panel>
+   </screen>
+}
+`,
+ css:`
+screen {color:#f9f1db;font-size:20px}
+#opening {align-items:center;justify-content:center;flex-direction:column;gap:12px;background:#0c1e22da}
+#level,#reading {width:250px;height:48px;padding:12px 18px;background:#193e44;border-radius:7px}
+#level:focus,#reading:focus {border:2px solid #f4c984}
+button {background:#f4c984;color:#142926;padding:12px 18px;border-radius:7px}
+button:focus {border:2px solid #fcf6ea}
+#ticket {width:400px;height:230px;background:#0f3338;border:2px solid #d9c698;border-radius:12px;padding:16px 22px;flex-direction:column}
+.line {display:flex;align-items:center;gap:12px;height:36px}
+#badge {width:32px;height:32px}
+.series {color:#f4c984;font-size:14px;font-family:ledger}
+#collection {font-size:40px;margin-top:8px}
+#origin {font-size:17px;color:#d0ebe3}
+#claim {position:absolute;left:22px;right:22px;bottom:16px;height:56px;align-items:center;justify-content:center}
+#claim:selected {background:#2f7f6d;color:#fff9df}
+#bar {position:absolute;left:6%;right:6%;bottom:4%;height:60px;align-items:center;justify-content:space-between;gap:12px;background:#071e22f4;padding:10px 16px;border-radius:8px}
+#visitor {width:200px;padding:7px 12px;color:#fffbeb;background:#1a4546;border-radius:4px}
+#visitor:focus {border:2px solid #f4c984}
+#total {font-family:ledger;font-size:16px}
+`}
+const preview=await call("ui.transform",{jsx:source.jsx})
+if(!preview.transformed.includes("__jsx(")||!preview.transformed.includes("ui/game.jsx:"))throw Error("Missing JSX location")
+const caseData={source,viewport:{size:[960,600]},model:{phase:"playing",state:{stamps:0}},
+    projection:[1.47,0,0,0,0,2.35,0,0,0,0,-1,-1,0,-3.17,4.95,5]}
+const frame=await call("ui.test",caseData)
+const claim=frame.ui.rows.find(n=>n.id==="claim")
+if(!claim.hitPoint||claim.accessibleName!=="Stamp ticket"||frame.draw.worldSurfaces!==1)throw Error("Missing projected control")
+const [x,y]=claim.hitPoint.map(n=>n*frame.ui.viewport.scale)
+const inputs=["pointerdown","pointerup"].map(type=>({type,id:17,device:"touch",x,y}))
+const clicked=await call("ui.test",{...caseData,inputs})
+const restored=await call("ui.test",{source,snapshot:clicked.snapshot})
+if(clicked.ui.digest!==restored.ui.digest||clicked.ui.state.picked.id!=="ticket"||clicked.commands[0].name!=="stamp")
+    throw Error("Point, command, or snapshot does not match")
+const edited=await call("ui.set",{base:previous.revision,source,requestKey:ctx.task+"/edit"})
+const job=await call("build.create",{revision:edited.revision,requestKey:ctx.task+"/build"})
+return {job:job.id,revision:edited.revision,sample:{id:claim.id,pick:clicked.ui.state.picked,commands:clicked.commands,
+    trace:clicked.timeline,digest:clicked.ui.digest,draw:clicked.draw,source:claim.source,parser:preview.transformed.length,
+    types:schema.types.length}}

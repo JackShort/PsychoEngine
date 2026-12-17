@@ -1,0 +1,347 @@
+//! Parameters and reference transform shared by project validation, agents,
+//! native film output and the WebGPU presentation pass. Input is linear
+//! sRGB, D65. No display curve is baked into radiance, GI, or EXR images.
+use crate::Result;
+use glam::{Vec3, Vec4, vec3, vec4};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Curve {
+    /// The original engine display transform, including its split tone.
+    #[default]
+    Film,
+    /// Preserve the RGB ratios below the shoulder and roll highlights to white.
+    Neutral,
+    /// Clamp scene values for reference and calibration.
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Grade {
+    pub curve: Curve,
+    /// EV compensation relative to the current lighting exposure.
+    pub stops: f32,
+    pub white_balance: [f32; 3],
+    pub contrast: f32,
+    pub saturation: f32,
+    pub lift: [f32; 3],
+    pub gain: [f32; 3],
+    pub gamma: f32,
+    pub vignette: f32,
+    pub bloom: f32,
+    pub bloom_threshold: f32,
+    pub sharpen: f32,
+    pub grain: f32,
+}
+impl Default for Grade {
+    fn default() -> Self {
+        Self {
+            curve: Curve::Film,
+            stops: 0.,
+            white_balance: [1.; 3],
+            contrast: 1.,
+            saturation: 1.,
+            lift: [0.; 3],
+            gain: [1.; 3],
+            gamma: 1.,
+            vignette: 1.,
+            bloom: 0.129,
+            bloom_threshold: 0.884,
+            sharpen: 0.234,
+            grain: 1.,
+        }
+    }
+}
+fn range(field: &str, v: f32, lo: f32, hi: f32) -> Result<()> {
+    if !(lo..=hi).contains(&v) {
+        return Err(format!("{field} must be finite in [{lo}, {hi}]"));
+    }
+    Ok(())
+}
+impl Grade {
+    pub fn validate(&self) -> Result<()> {
+        for (key, values, min, max) in [
+            ("whiteBalance", self.white_balance, 0.05, 8.),
+            ("gain", self.gain, 0., 8.),
+            ("lift", self.lift, -1., 1.),
+        ] {
+            for v in values {
+                range(key, v, min, max)?;
+            }
+        }
+        for (name, v, lo, hi) in [
+            ("stops", self.stops, -10., 10.),
+            ("contrast", self.contrast, 0., 3.),
+            ("saturation", self.saturation, 0., 3.),
+            ("gamma", self.gamma, 0.2, 5.),
+            ("vignette", self.vignette, 0., 4.),
+            ("bloom", self.bloom, 0., 4.),
+            ("bloomThreshold", self.bloom_threshold, 0., 256.),
+            ("sharpen", self.sharpen, 0., 1.),
+            ("grain", self.grain, 0., 16.),
+        ] {
+            range(name, v, lo, hi)?;
+        }
+        Ok(())
+    }
+    /// Lerp continuous controls on the same curve. A curve change is a cut.
+    pub fn blend(self, other: Self, t: f32) -> Self {
+        if self == other || t <= 0. {
+            return self;
+        }
+        if self.curve != other.curve || t >= 1. {
+            return other;
+        }
+        let mix = |a: f32, b: f32| a * (1. - t) + b * t;
+        let rgb = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| mix(a[i], b[i]));
+        Self {
+            curve: self.curve,
+            stops: mix(self.stops, other.stops),
+            white_balance: rgb(self.white_balance, other.white_balance),
+            contrast: mix(self.contrast, other.contrast),
+            saturation: mix(self.saturation, other.saturation),
+            lift: rgb(self.lift, other.lift),
+            gain: rgb(self.gain, other.gain),
+            gamma: mix(self.gamma, other.gamma),
+            vignette: mix(self.vignette, other.vignette),
+            bloom: mix(self.bloom, other.bloom),
+            bloom_threshold: mix(self.bloom_threshold, other.bloom_threshold),
+            sharpen: mix(self.sharpen, other.sharpen),
+            grain: mix(self.grain, other.grain),
+        }
+    }
+
+    /// Compile once per frame, including exposure-independent constants.
+    /// Packing also defines the WGSL contract in the presentation pass.
+    pub fn compile(&self) -> Transform {
+        let film = self.curve == Curve::Film;
+        let code = match self.curve {
+            Curve::Film => 0.,
+            Curve::Neutral => 1.,
+            Curve::Linear => 2.,
+        };
+        let gain = Vec3::from_array(self.gain)
+            * if film {
+                vec3(1.014, 1.006, 0.987)
+            } else {
+                Vec3::ONE
+            };
+        let lift = Vec3::from_array(self.lift)
+            + if film {
+                vec3(0.002, 0.004, 0.009)
+            } else {
+                Vec3::ZERO
+            };
+        let balance = Vec3::from_array(self.white_balance)
+            * (self.stops.exp2() * if film { 0.87 } else { 1. });
+        let saturation = self.saturation * if film { 1.018 } else { 1. };
+        Transform {
+            params: [
+                balance.extend(code),
+                gain.extend(saturation),
+                lift.extend(self.gamma.recip()),
+                vec4(
+                    self.vignette,
+                    self.sharpen,
+                    self.bloom,
+                    self.bloom_threshold,
+                ),
+                vec4(self.grain, self.contrast, 0., 0.),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Transform {
+    pub params: [Vec4; 5],
+}
+
+#[inline]
+pub fn luma(rgb: Vec3) -> f32 {
+    rgb.dot(vec3(0.2126, 0.7152, 0.0722))
+}
+
+#[inline]
+pub fn srgb(v: f32) -> f32 {
+    let v = v.clamp(0., 1.);
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    }
+}
+impl Transform {
+    /// A radius of 0 samples the center. The squared radius to the corner
+    /// of the normalized image is 0.5, regardless of aspect ratio.
+    pub fn apply(&self, hdr: Vec3, exposure: f32, r2: f32) -> Vec3 {
+        let [balance, gain, lift, opt, fin] = self.params;
+        let vignette = 1. - opt.x * (0.654 * r2 * r2 + 0.11 * r2);
+        let raw = (hdr * (exposure * vignette) * balance.truncate()).max(Vec3::ZERO);
+        let mut mapped = if balance.w == 0. {
+            ((raw * (2.51 * raw + 0.03)) / (raw * (2.43 * raw + 0.59) + 0.14))
+                .clamp(Vec3::ZERO, Vec3::ONE)
+        } else if balance.w == 1. {
+            let peak = raw.max_element();
+            if peak > 0.72 {
+                // Continuous unit slope at 0.72 and an asymptote at white.
+                let cap = 1. - 0.0784 / (peak - 0.44);
+                let over = peak - cap;
+                let fade = over / (over + 3.);
+                (raw * (cap / peak)).lerp(Vec3::splat(cap), fade)
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+        if fin.y != 1. {
+            mapped = (mapped - 0.18) * fin.y + 0.18;
+        }
+        let mut display = Vec3::splat(luma(mapped)).lerp(mapped, gain.w);
+        display = (display * gain.truncate() + lift.truncate()).max(Vec3::ZERO);
+        if lift.w != 1. {
+            display = display.powf(lift.w);
+        }
+        display
+    }
+}
+/// Real-time thin-lens settings. Offline mode samples the physical aperture
+/// across the shutter directly and does not use this screen-space estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Optics {
+    pub focus_meters: f32,
+    pub aperture: f32,
+    #[serde(default = "sensor")]
+    pub sensor_height_mm: f32,
+    #[serde(default = "max_radius")]
+    pub max_radius_px: f32,
+}
+fn sensor() -> f32 {
+    24.
+}
+fn max_radius() -> f32 {
+    10.
+}
+impl Optics {
+    pub fn compile(&self, vertical_degrees: f32, height: f32) -> Result<Vec4> {
+        range("focusMeters", self.focus_meters, 0.05, 10_000.)?;
+        range("aperture", self.aperture, 0.5, 128.)?;
+        range("sensorHeightMm", self.sensor_height_mm, 1., 100.)?;
+        range("maxRadiusPx", self.max_radius_px, 0., 24.)?;
+        range("fov", vertical_degrees, 5., 155.)?;
+        let tan = (vertical_degrees.to_radians() * 0.5).tan();
+        let sensor = self.sensor_height_mm * 0.001;
+        let f = sensor / (2. * tan);
+        if self.focus_meters <= f + 0.001 {
+            return Err("focusMeters must exceed focal length by at least one millimetre".into());
+        }
+        let coeff = height * 0.5 * f * f / (self.aperture * (self.focus_meters - f) * sensor);
+        Ok(vec4(self.focus_meters, coeff, self.max_radius_px, tan))
+    }
+    pub fn blend(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            focus_meters: mix(self.focus_meters, other.focus_meters),
+            aperture: mix(self.aperture, other.aperture),
+            sensor_height_mm: mix(self.sensor_height_mm, other.sensor_height_mm),
+            max_radius_px: mix(self.max_radius_px, other.max_radius_px),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_curve_and_defaults_survive_the_new_controls() {
+        let settings: Grade = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings, Grade::default());
+        for x in [0., 0.01, 0.18, 0.72, 1., 4., 6., 300., 65504.] {
+            for radius in [0., 0.03125, 0.25, 0.5] {
+                let input = vec3(x, x * 0.7, x * 0.048);
+                let raw = input * (1.05 * (1. - 0.654 * radius * radius - 0.11 * radius) * 0.87);
+                let mapped = ((raw * (2.51 * raw + 0.03)) / (raw * (2.43 * raw + 0.59) + 0.14))
+                    .clamp(Vec3::ZERO, Vec3::ONE);
+                let old = Vec3::splat(luma(mapped)).lerp(mapped, 1.018) * vec3(1.014, 1.006, 0.987)
+                    + vec3(0.002, 0.004, 0.009);
+                let actual = settings.compile().apply(input, 1.05, radius);
+                for (a, b) in actual.to_array().into_iter().zip(old.to_array()) {
+                    assert!((srgb(a) - srgb(b)).abs() < 0.00001);
+                }
+            }
+        }
+    }
+    #[test]
+    fn neutral_rolloff_is_monotone_at_the_knee_and_hdr_white() {
+        let look = Grade {
+            curve: Curve::Neutral,
+            ..Default::default()
+        }
+        .compile();
+        let map = |v| look.apply(Vec3::splat(v), 1., 0.).x;
+        let mut prior = 0.;
+        for i in 0..8192 {
+            let x = i as f32 * 0.001;
+            let v = map(x);
+            assert!(v >= prior && v <= 1.);
+            if x <= 0.72 {
+                assert!((v - x).abs() < 1e-6)
+            }
+            prior = v;
+        }
+        let v = look.apply(vec3(65504., 1., 1.), 1., 0.);
+        assert!(v.is_finite() && v.min_element() > 0.999);
+    }
+    #[test]
+    fn lens_coc_and_view_interpolation_are_bounded() {
+        let q = Optics {
+            focus_meters: 1.,
+            sensor_height_mm: 24.,
+            max_radius_px: 12.,
+            aperture: 2.,
+        };
+        let a = q.compile(40., 1080.).unwrap();
+        let b = Optics { aperture: 4., ..q }.compile(40., 1080.).unwrap();
+        assert_eq!(a.y, 2. * b.y);
+        assert!(
+            Optics {
+                focus_meters: 0.05,
+                ..q
+            }
+            .compile(5., 1080.)
+            .is_err()
+        );
+        let parse = |s| {
+            serde_json::from_value::<crate::Lens>(serde_json::json!({
+            "eye":[0,0,1],"target":[0,0,0],"fov":40,
+            "grade":{"stops":s},"optics":q}))
+            .unwrap()
+        };
+        let mut f = parse(2.);
+        let g = parse(0.);
+        f.validate().unwrap();
+        assert_eq!(f.interpolated(&g, 0.25).grade.unwrap().stops, 0.5);
+        f.cut = true;
+        assert_eq!(f.interpolated(&g, 0.25), f);
+        assert!(parse(10.1).validate().is_err());
+    }
+    #[test]
+    fn invalid_project_controls_never_reach_rendering() {
+        for value in [
+            serde_json::json!({"gamma":0}),
+            serde_json::json!({"bloomThreshold":-0.001}),
+            serde_json::json!({"gain":[1.0,1.0,99.0]}),
+        ] {
+            assert!(
+                serde_json::from_value::<Grade>(value)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            )
+        }
+        assert!(serde_json::from_str::<Grade>(r#"{"luma":0.3}"#).is_err());
+    }
+}

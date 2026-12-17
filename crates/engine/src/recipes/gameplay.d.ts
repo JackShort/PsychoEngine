@@ -1,0 +1,177 @@
+// Psychoscript contextual declarations. The gameplay host injects methods on
+// the hook argument. The authoring host exposes separate global call overloads.
+type Vec3 = [number,number,number]
+type Quat = [number,number,number,number]
+type Data = Record<string,unknown>
+interface Handle { world:string, id:string, generation:number }
+type Target = string | Handle
+/** Available when play.sdk and simulation-v2 methods or components are installed.
+ * plugin.inspect with sdk "typescript" supplies per-plugin overloads. */
+interface SimulationExtension {
+  read(target:Target, component:string):Data|null
+  write(target:Target, component:string, patch:Data):void
+  members(component:string):string[]
+  query(method:string, args?:Data):Data
+  request(key:string, method:string, args?:Data):void
+  methods:Record<string, { (args?:Data):Data, (key:string,args?:Data):void }>
+}
+interface Selection { tag?:string, layer?:number, has?:string[], near?:Vec3, min?:Vec3, max?:Vec3, radius?:number, limit?:number, columns?:string[], aggregate?:Record<string,(string|number)[]> }
+interface Aggregate { samples:number, missing:number, sum:number|null, min:number|null, max:number|null, mean:number|null }
+interface SelectionResult { count:number, truncated:boolean, aggregate?:Record<string,Aggregate>, rows:({id:string,ref:Handle,distance:number}&Data)[] }
+interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, limit?:number }
+interface SceneConvex {type:"convex",vertices:Vec3[],triangles:[number,number,number][]}
+type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneConvex | {type:"compound", parts:SceneConvex[]}
+interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number }
+interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean }
+interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
+interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, maxSlides?:number }
+interface Movement { translation:Vec3, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }
+interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number }
+interface Obstruction { reason:string, body?:string, link?:string }
+interface NavigationTrack { status:"planning"|"blocked"|"moving"|"waiting"|"boarding"|"riding"|"departing"|"arrived", phase:"ground"|"board"|"ride"|"depart", target:Vec3, profile:string, speed:number, link:string|null, next:Vec3|null, navigationRevision:string, blocked:Obstruction|null, invalidated:Obstruction|null, expansions:number, totalExpansions:number, plans:number, invalidations:number, index:number, points:number, stuck:number }
+interface WheelAction { mount?:Vec3, axis?:Vec3, forward?:Vec3, radius?:number, restLength?:number, stiffness?:number, damping?:number, friction?:number, drive?:number, brake?:number }
+interface WheelContact { hit:SceneHit|null, center:Vec3, compression:number, forwardSpeed:number, lateralSpeed:number, force:Vec3 }
+interface MassProperties { mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, autoInertia?:boolean, keep?:"velocity"|"momentum" }
+type BodyAction = {type:"massProperties",value:MassProperties} | {type:"velocity"|"angularVelocity"|"impulse"|"angularImpulse"|"force"|"torque", value:Vec3}
+  | {type:"rotation", value:Quat} | {type:"teleport"|"kinematicTarget", value:{translation:Vec3,rotation:Quat}}
+  | {type:"moveAndSlide", value:CharacterMove} | {type:"enabled", value:boolean} | {type:"wake"}
+  | {type:"impulseAt",value:{point:Vec3,impulse:Vec3}} | {type:"forceAt",value:{point:Vec3,force:Vec3}}
+  | {type:"wheel",value:WheelAction}
+interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, centerOfMass:Vec3, worldCenterOfMass?:Vec3, autoInertia:boolean, velocity:Vec3, angularVelocity:Vec3, grounded:boolean, enabled:boolean, sleeping:boolean, support:string|null, movement?:Movement, wheels?:WheelContact[], navigation?:NavigationTrack }
+interface RouteTicket { meshRevision:string, navigationRevision:string, profile:string, actor?:string, cells:number[], links:Record<string,number>, to:Vec3 }
+interface RouteLink { index:number, id:string, kind:"passage"|"door"|"platform", body:string|null, reverse:boolean, ride:{board:Vec3,exit:Vec3,tolerance:number}|null }
+interface RouteInfo { from:Vec3, to:Vec3, budget:number, expansions:number, visited:number, blockers:Obstruction[], meshRevision:string, navigationRevision:string, profile:string, actor:string|null, units:"m", controllerVerified:false }
+type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
+interface RouteCheck { valid:boolean, changed:boolean, meshRevision:string, navigationRevision?:string, fromIndex?:number, invalidatedAt?:number|null, reason:string|null, blocked?:Obstruction|null }
+interface AtmosphereSample { from:Vec3, to:Vec3, tick:number, provider:{owner:string,channel:string,tick:number|null,active:boolean}|null, sample:{weight:number,density:number,extinction:number,wind:number,clouds:number,rain:number,snow:number,direct:number,ambient:number}, altitudeM:number, solar:Vec3, lunar:Vec3, primary:"sun"|"moon",shadowDirection:Vec3,direct:Vec3,ambientGain:number,solarVisibility:number,phase:number,moonVisibility:number,solarDepth:Vec3,solarTransmission:Vec3,aerial:[number,number,number,number],clearDepth:number,clearTransmittance:number,transmittance:number }
+type SceneQuery =
+  | {type:"atmosphere",point:Vec3,to?:Vec3}
+  | {type:"ray", origin:Vec3, direction:Vec3, distance:number, filter?:SceneFilter}
+  | {type:"overlap", shape:SceneShape, translation:Vec3, rotation?:Quat, filter?:SceneFilter}
+  | {type:"sweep", shape:SceneShape, translation:Vec3, rotation?:Quat, displacement:Vec3, filter?:SceneFilter}
+  | {type:"terrain", point:[number,number]}
+  | {type:"water", point:Vec3}
+  | {type:"previewMove", actor:Target, value:CharacterMove}
+  | ({type:"route", to:Vec3, profile?:string, budget?:number} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
+  | {type:"routeCheck", ticket:RouteTicket, fromIndex?:number}
+type SceneReply<Q> = Q extends readonly SceneQuery[] ? { [I in keyof Q]:SceneReply<Q[I]> }
+  : Q extends {type:"atmosphere"} ? AtmosphereSample
+  : Q extends {type:"terrain"} ? TerrainSample : Q extends {type:"water"} ? WaterSample|null
+  : Q extends {type:"previewMove"} ? Movement : Q extends {type:"route"} ? RouteResult
+  : Q extends {type:"routeCheck"} ? RouteCheck : SceneHit[]
+/** Spot cone angles are half angles in degrees. The default local axis is [0,0,-1]. */
+interface LightSpot { direction?:Vec3, inner:number, outer:number }
+/** Set point to true to clear an existing cone. Shadow mode is fixed by the authored Light. */
+type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number }
+  & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
+/** Only the rate (particles per second) and color of an existing emitter can change. */
+interface EmitterEdit { color?:string, rate?:number }
+interface LightSnapshot {
+  color:string, radius:number, lumens:number, scattering?:number,
+  spot?:Required<LightSpot>, whenComplete?:string, emissive?:string
+}
+type EmitterSnapshot = Required<EmitterEdit>
+type ComponentValue<K extends string> = K extends "Body" ? BodySnapshot|null
+  : K extends "Light" ? LightSnapshot|null
+  : K extends "Emitter" ? EmitterSnapshot|null
+  : unknown
+interface LocomotionRequest {
+  enabled?:boolean, mode?:"match"|"graph"|"manual", velocity?:Vec3, facing?:[number,number],
+  path?:[[number,number],[number,number],[number,number]], action?:string, normal?:Vec3, grounded?:boolean,
+  plant?:number, toePlant?:number, interval?:number, fade?:number, minRate?:number, maxRate?:number,
+  stepHeight?:number, maxPin?:number, maxDrop?:number, slopeLimit?:number
+}
+interface AnimationChange {
+  fade?:number, rate?:number, locomotion?:LocomotionRequest,
+  layers?:{clip:string,seconds?:number,speed?:number,looping?:boolean,weight?:number,additive?:boolean,mask?:string}[],
+  look?:{node:string,axis?:Vec3,target?:Vec3,weight?:number,limit?:number}[],
+  ik?:{root:string,joint:string,end:string,target?:Vec3,pole?:Vec3,weight?:number}[],
+  morphs?:{node:string,target:string,weight:number,mix?:number}[]
+}
+interface ActorChange {
+  light?:LightEdit, emitter?:EmitterEdit,
+  mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
+  navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean,
+  visible?:boolean, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3, emission?:number, opacity?:number,
+  velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
+}
+interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
+interface Message { name:string, source:string, target:string, sender:Handle|null, data:unknown, tick:number, sequence:number }
+interface Contact { a:string, b:string, me?:Handle, other?:Handle|null, otherId?:string, layer?:number, sensor:boolean, point:Vec3, normal:Vec3, phase:"begin"|"stay"|"end", impulse:number, penetration:number }
+interface SoundCursor {
+  instance:string, cue:string, tick:number, sourceSample:number, sourceFraction:number, sampleRemainder:number,
+  sourceRate:number, frames:number, rate:number, generation:number, revision:number, loop:boolean,
+  status:"playing"|"paused"|"ended"|"stopped", playing:boolean, paused:boolean, ended:boolean, frozen:boolean,
+  gain:number, at?:Vec3, bus?:"music"|"ambient"|"effects"|"dialogue"|"ui"
+}
+interface BatchFrame extends Pick<GameplayCalls,"span"|"gauge"|"counter"|"track"|"scene"|"query"|"soundCursor"|"soundClock"|"soundValue"> {
+  tick:number, seat:number, dt:number, seed:number, input:Record<string,number>
+}
+interface Weather {
+  rain:number, snow:number, clouds:number, lightning:number, wind:number, fog:number, sun:Vec3,
+  sunStrength:number, exposure:number, wetness?:number, snowCover?:number
+}
+/** World timer, message and reload callbacks receive this context. Only step receives the full scene snapshot. */
+interface GameContext extends GameplayCalls, BatchFrame {
+  owner:string, version:number, fromVersion:number, state:Data, results:Data, timers:TimerEvent[],
+  due:TimerEvent[], messages:Message[], pressed:Record<string,boolean>, released:Record<string,boolean>, weather:Weather
+}
+interface NpcObservation {
+  profile:string, team?:string, sense:boolean, decide:boolean, senseTick:number|null,
+  visible:Data[], proximity:Data[], heard:Data[], facts:Record<string,Data>
+}
+interface BehaviorContext extends GameContext {
+  id:string, binding:string, me:Handle, params:Data, started:boolean, active:boolean, enabled:boolean,
+  scheduled:boolean, contacts:Contact[], markers:string[], level?:Data, npc?:NpcObservation
+}
+/** Actor projections can omit pose and component fields. Write intents belong in ActorChange. */
+type ActorSnapshot = Data & Partial<BodySnapshot> & {
+  handle:Handle, tags:string[], layer:number, components:Data, data?:unknown,
+  translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, clip?:string|null, seconds?:number,
+  tint?:Vec3, emission?:number, opacity?:number, light?:LightSnapshot, emitter?:EmitterSnapshot,
+  animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
+}
+interface GameFrame extends GameContext {
+  actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
+  noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[]},
+  plugins?:Record<string,{plugin:string,value:number,output:number[]}>
+}
+interface DisplayGrade {
+  curve?:"film"|"neutral"|"linear", stops?:number, whiteBalance?:Vec3,
+  contrast?:number, saturation?:number, lift?:Vec3, gain?:Vec3, gamma?:number,
+  bloom?:number, bloomThreshold?:number, sharpen?:number, vignette?:number, grain?:number
+}
+interface LensOptics {
+  focusMeters:number, aperture:number, sensorHeightMm?:number, maxRadiusPx?:number
+}
+interface LevelCarry {
+  entities?:string[], state?:string[], camera?:boolean, weather?:boolean, worldTimers?:boolean,
+  worldStreams?:boolean, extensions?:string[], rebase?:boolean
+}
+type LevelChange = { cancel:boolean } | {
+  to:string, carry?:LevelCarry, place?:Record<string,{translation?:Vec3,rotation?:Quat,stop?:boolean}>, leadTicks?:number
+}
+interface NpcChanges {
+  write?:{agent:string,key:string,value:unknown,ttl?:number,confidence?:number,subject?:Target}[]
+  forget?:{agent:string,key:string}[]
+  share?:{agent:string,key:string,to:string|string[]}[]
+  sounds?:{category:string,source?:string,origin?:Vec3,intensity?:number,range?:number}[]
+  decisions?:{agent:string,selected:string,reason?:string,inputs?:Data,
+    conditions?:{name:string,passed:boolean,value?:unknown,expected?:unknown}[],
+    rejected?:(string|{name:string,reason:string})[]}[]
+}
+interface GameChanges {
+  state?:Data, actors?:Record<string,ActorChange>, ui?:Data,
+  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics},
+  sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
+  events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
+  level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,
+  plugins?:Record<string,{plugin:string,args?:number[]}>, npc?:NpcChanges
+}
+interface GameModule {
+  step(f:GameFrame):GameChanges | void
+  onTimer?(c:GameContext, timer:TimerEvent):void
+  onMessage?(c:GameContext, message:Message):void
+  onReload?(c:GameContext):void
+  migrate?(oldState:Data, fromVersion:number, version:number):Data
+}

@@ -1,0 +1,380 @@
+//! Durable, leased builds and film renders. Only the lease owner can publish a result.
+use crate::{assets,error::{self,Args},pack,project,store::{self,Db,Session,now,transaction,token}};
+use anyhow::{Context,Result,ensure};
+use rusqlite::{params,OptionalExtension};
+use serde_json::{Value,json};
+use std::{fs,path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration},thread,sync::mpsc,collections::BTreeMap};
+
+const LEASE:i64=9;
+fn frontend(files:&BTreeMap<String,Vec<u8>>)->BTreeMap<&String,String>{
+    files.iter().map(|(k,v)|(k,world::digest(v))).collect()
+}
+fn plan(db:&Db,rev:&str)->Result<Value>{
+    let p=store::read(&db.sql,rev)?;
+    crate::native_extensions::web(&p)?;
+    let web=pack::frontend()?;
+    let code=project::compile(&p)?;
+    let rights=assets::check_rights(&p).err().map(|e|e.to_string());
+    let sources=p.assets.iter().map(|(name,v)|(name,&v.digest)).collect::<BTreeMap<_,_>>();
+    let bytes=p.assets.values().map(|v|v.bytes).sum::<usize>();
+    let settings=json!({"engine":env!("CARGO_PKG_VERSION"),"api":world::ENGINE_API,"tree":world::fingerprint(&p),
+        "module":world::digest(&code),"client":frontend(&web),"sources":sources,"target":"webgpu","wire":pack::WIRE_FORMAT});
+    Ok(json!({"revision":rev,"inputs":settings,"fingerprint":world::fingerprint(&settings),"sourceBytes":bytes,
+        "counts":p.counts(),"deliverable":rights.is_none(),"rightsError":rights,
+        "limits":{"standardStartup":8_000_000,"compactStartup":6_000_000}}))
+}
+// Preflight offers a read-only snapshot of these same admission checks.
+// Only the transaction in queue reserves a slot.
+pub(crate) fn queue_full(sql:&rusqlite::Connection,s:&Session)->Result<bool>{
+    let count:i64=sql.query_row("select count(*) from jobs j join sessions s on s.id=j.session where s.actor=? and j.state in ('queued','running') and j.updated>?",params![s.actor,now()-LEASE],|r|r.get(0))?;
+    Ok(count>=2)
+}
+pub(crate) fn film_busy(sql:&rusqlite::Connection,plan:&str)->Result<bool>{
+    let busy:bool=sql.query_row("select exists(select 1 from jobs where operation in ('film.render','film.resume') and state in ('queued','running') and json_extract(args,'$.plan')=?)",[plan],|r|r.get(0))?;
+    Ok(busy)
+}
+fn queue(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
+    if let Some(out)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(out)}
+    let movie=op.starts_with("film.");
+    let inputs=if movie{
+        let id=a.text("plan")?;
+        let meta=crate::cinema::lookup(db,s,id)?;
+        ensure!(meta.text("plan")?==id,"film plan identifier mismatch");
+        json!({"plan":id,"revision":meta.text("revision")?,"build":meta.text("build")?,"fingerprint":meta.text("fingerprint")?,"delivery":a["delivery"]})
+    }else{
+        let inputs=plan(db,a.opt("revision").unwrap_or(&s.head))?;
+        ensure!(inputs["deliverable"]==true,"{}",inputs["rightsError"]);inputs
+    };
+    let revision=inputs.text("revision")?;
+    store::once(&db.sql,&s.actor,op,a,|sql|{
+        store::check_active(sql,s)?;
+        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
+        if movie{
+            ensure!(!film_busy(sql,a.text("plan")?)?,"render already queued for this plan, use job.wait or job.cancel");
+        }
+        let id=token(sql,"job")?;
+        let mut result=json!({"id":id,"revision":revision,"state":"queued","fingerprint":inputs["fingerprint"]});
+        if movie{result["plan"]=inputs["plan"].clone()}
+        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
+            params![id,s.id,revision,op,inputs.to_string(),now(),now()])?;
+        store::event(sql,"job.queued",&s.actor,&result)?;
+        Ok(result)
+    })
+}
+pub fn submit_script(db:&Db,s:&Session,a:&Value,service:&crate::service::Service)->Result<Value>{
+    let op="script.submit";
+    crate::program::budget(a,true)?;
+    ensure!(a.text("source")?.len()<=128*1024,"script exceeds 128 KiB");
+    let args=json!({"request":a,"grants":s.grants,"state":service.state.canonicalize()?,
+        "cacheNamespace":service.cache_namespace()?,"fingerprint":store::request_hash(a)});
+    let result=store::once(&db.sql,&s.actor,op,a,|sql|{
+        store::check_active(sql,s)?;
+        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
+        let id=token(sql,"job")?;
+        let rev=store::head(sql,&s.branch)?;
+        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
+            params![id,s.id,rev,op,args.to_string(),now(),now()])?;
+        let receipt=json!({"id":id,"revision":rev,"state":"queued","fingerprint":args["fingerprint"]});
+        store::event(sql,"job.queued",&s.actor,&receipt)?;
+        Ok(receipt)
+    })?;
+    launch(db,s,result.text("id")?)?;
+    Ok(result)
+}
+fn stage(db:&Db,lease:&str)->Result<PathBuf>{
+    project::local(&db.root,&format!(".engine/work/{}",error::id(lease)?))
+}
+fn output(db:&Db,build:&str)->Result<PathBuf>{
+    ensure!(build.len()==20&&build.bytes().all(|b|b.is_ascii_hexdigit()),"invalid build id");
+    project::local(&db.root,&format!(".engine/builds/{build}"))
+}
+pub fn locate(db:&Db,build:&str)->Result<PathBuf>{
+    Ok(manifest(db,build)?.0)
+}
+pub(crate) fn manifest(db:&Db,build:&str)->Result<(PathBuf,Vec<u8>)>{
+    let path=output(db,build)?;
+    let expected:String=db.sql.query_row("select manifest_sha256 from build_seals where id=?",[build],|r|r.get(0)).optional()?.context("unknown build")?;
+    let bytes=fs::read(project::local(&path,"manifest.json")?)?;
+    ensure!(pack::sha(&bytes)==expected,"build manifest differs from the stored seal");
+    Ok((path,bytes))
+}
+/// Load only the simulation, even for a build with gigabytes of scenery.
+/// Check both payloads against the exact manifest bytes authenticated above.
+pub fn simulation(db:&Db,build:&str)->Result<(world::Project,Vec<u8>,String)>{
+    let (base,signed)=manifest(db,build)?;
+    let manifest:Value=serde_json::from_slice(&signed)?;
+    let load=|name:&str|->Result<Vec<u8>>{
+        let bytes=fs::read(project::local(&base,&format!("app-{build}/{name}"))?)?;
+        ensure!(manifest["files"][name]["sha256"]==pack::sha(&bytes),
+            "sealed {name} differs from the build");
+        Ok(bytes)
+    };
+    Ok((serde_json::from_slice(&load("world.json")?)?,load("orders.psbc")?,pack::sha(&signed)))
+}
+fn previous_build(db:&Db)->Option<pack::Previous>{
+    let id:String=db.sql.query_row(
+        "select id from builds order by created desc, rowid desc limit 1",[],|r|r.get(0)
+    ).ok()?;
+    let (root,bytes)=manifest(db,&id).ok()?;
+    let manifest:Value=serde_json::from_slice(&bytes).ok()?;
+    if manifest["build"]!=id||manifest["wire"]!=pack::WIRE_FORMAT{return None}
+    Some(pack::Previous{root,manifest})
+}
+fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
+    let (rev,args,operation):(String,String,String)=db.sql.query_row("select revision,args,operation from jobs where id=? and session=? and state='running' and lease=?",
+        params![id,s.id,lease],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("lease lost")?;
+    let plan:Value=serde_json::from_str(&args)?;
+    if operation=="script.submit"{
+        let service=crate::service::Service{actor:s.actor.clone(),allowed:serde_json::from_value(plan["grants"].clone())?,
+            scope:Some(db.root.clone()),state:PathBuf::from(plan.text("state")?),
+            submitted_namespace:plan.opt("cacheNamespace").map(str::to_owned)};
+        let receipt=crate::program::background(db,s,&plan["request"],&rev,id,lease,service)?;
+        let tx=transaction(&db.sql)?;
+        store::check_active(&tx,s)?;
+        let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
+             params![receipt.to_string(),now(),id,s.id,lease])?;
+        if won==1{store::event(&tx,"job.succeeded",&s.actor,&json!({"job":id,"revision":rev}))?;}
+        tx.commit()?;
+        return Ok(())
+    }
+    if operation.starts_with("film."){
+        let key=plan.text("plan")?;
+        let mut last=Value::Null;
+        let result=crate::cinema::run_detailed(db,s,key,&plan["delivery"],|value|{
+            // The heartbeat thread already renews the lease. Repeated polls
+            // during one GPU operation need only check whether it is current.
+            let active=if value==&last{
+                db.sql.query_row("select exists(select 1 from jobs where id=? and session=? and state='running' and lease=?)",
+                    params![id,s.id,lease],|row|row.get(0))?
+            }else{
+                let changed=db.sql.execute("update jobs set updated=?,result=? where id=? and session=? and state='running' and lease=?",
+                    params![now(),value.to_string(),id,s.id,lease])?;
+                last=value.clone();
+                changed==1
+            };
+            ensure!(active,"render cancelled or superseded");Ok(())
+        })?;
+        let tx=transaction(&db.sql)?;
+        store::check_active(&tx,s)?;
+        let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
+            params![result.to_string(),now(),id,s.id,lease])?;
+        if won==1{store::event(&tx,"job.succeeded",&s.actor,&json!({"job":id,"plan":key,"revision":rev}))?;}
+        tx.commit()?;
+        return Ok(())
+    }
+    ensure!(operation=="build.create","unsupported job type");
+    let p=store::read(&db.sql,&rev)?;
+    let web=pack::frontend()?;
+    let inputs=&plan["inputs"];
+    ensure!(world::fingerprint(&p)==inputs["tree"]&&inputs["client"]==json!(frontend(&web))&&inputs["engine"]==env!("CARGO_PKG_VERSION")
+        &&inputs["wire"]==pack::WIRE_FORMAT&&inputs["module"]==world::digest(&project::compile(&p)?),"inputs changed since scheduling. Queue a fresh build");
+    let temp=stage(db,lease)?;
+    ensure!(!temp.exists(),"build staging area exists");
+    let result=pack::export_incremental(&p,&db.root,&temp,web,previous_build(db))?;
+    let build=result.text("build")?;
+    let dest=output(db,build)?;
+    let seal=pack::sha(&fs::read(temp.join("manifest.json"))?);
+    let tx=transaction(&db.sql)?;
+    store::check_active(&tx,s)?;
+    let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
+        params![result.to_string(),now(),id,s.id,lease])?;
+    if won==0{return Ok(())}
+    fs::create_dir_all(dest.parent().unwrap())?;
+    if dest.exists(){
+        let old=pack::verify(&dest)?;
+        ensure!(old["manifestSha256"]==seal,"existing build conflict. Retry after verifying the stored files");
+    }else{fs::rename(&temp,&dest)?}
+    tx.execute("insert or ignore into build_seals values(?,?,?,?)",params![build,seal,args,result.to_string()])?;
+    let pinned:String=tx.query_row("select manifest_sha256 from build_seals where id=?",[build],|r|r.get(0))?;
+    ensure!(pinned==seal,"inconsistent manifest pin");
+    tx.execute("insert or ignore into builds values(?,?,?,?)",params![build,rev,format!(".engine/builds/{build}"),now()])?;
+    store::event(&tx,"job.succeeded",&s.actor,&json!({"job":id,"build":build,"revision":rev}))?;
+    tx.commit()?;Ok(())
+}
+fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
+    let tx=transaction(&db.sql)?;
+    let op:String=tx.query_row("select operation from jobs where id=? and session=?",params![id,s.id],|r|r.get(0))?;
+    let mut reason=error::message(&op,err);
+    if op=="script.submit"{
+        reason["module"]=json!("script");
+        let prior:Option<String>=tx.query_row("select result from jobs where id=? and lease=?",params![id,lease],|r|r.get(0)).optional()?.flatten();
+        if let Some(v)=prior{reason["lastProgress"]=serde_json::from_str(&v)?;}
+    }else if op.starts_with("film."){
+        reason["module"]=json!("film");
+        reason["recovery"]=json!("Check film.preflight and use film.resume for the same compatible plan");
+        let prior:Option<String>=tx.query_row("select result from jobs where id=? and session=? and state='running' and lease=?",
+            params![id,s.id,lease],|r|r.get(0)).optional()?.flatten();
+        if let Some(saved)=prior.and_then(|v|serde_json::from_str::<Value>(&v).ok()){
+            reason["lastProgress"]=saved;
+        }
+    }else{
+        reason["module"]=json!("web.export");
+        reason["recovery"]=json!("Correct the inputs and queue a fresh build");
+    }
+    let changed=tx.execute("update jobs set state='failed',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
+        params![reason.to_string(),now(),id,s.id,lease])?;
+    if changed>0{store::event(&tx,"job.failed",&s.actor,&json!({"job":id,"error":reason}))?;}
+    tx.commit()?;Ok(())
+}
+pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
+    let db=Db::open(root,actor)?;
+    let s=db.session(actor,sid)?;
+    s.require("execute")?;
+    let (stop,watch)=mpsc::channel();
+    let key=id.to_string();let ticket=lease.to_string();
+    let file=project::local(root,".engine/journal.sqlite")?;
+    let pulse=thread::spawn(move||->Result<()>{
+        let sql=rusqlite::Connection::open(file)?;
+        while matches!(watch.recv_timeout(Duration::from_secs(2)),Err(mpsc::RecvTimeoutError::Timeout)){
+            if sql.execute("update jobs set updated=? where id=? and lease=? and state='running'",params![now(),key,ticket])?==0{break}
+        }
+        Ok(())
+    });
+    let outcome=complete(&db,&s,id,lease);
+    let _=stop.send(());let _=pulse.join();
+    if let Err(err)=outcome{fail(&db,&s,id,lease,&err)?;}
+    let temp=stage(&db,lease)?;
+    if temp.is_dir(){let _=fs::remove_dir_all(temp);}
+    Ok(())
+}
+/// Reconcile after a restart. A late worker loses its right to promote when its lease changes.
+fn launch(db:&Db,s:&Session,id:&str)->Result<()>{
+    let tx=transaction(&db.sql)?;
+    store::check_active(&tx,s)?;
+    let lease=token(&tx,"lease")?;
+    let rows=tx.execute("update jobs set state='running',lease=?,updated=? where id=? and session=? and (state='queued' or (state='running' and updated<?))",
+        params![lease,now(),id,s.id,now()-LEASE])?;
+    if rows==0{return Ok(())}
+    store::event(&tx,"job.started",&s.actor,&json!({"job":id}))?;
+    tx.commit()?;
+    let binary=std::env::current_exe()?;
+    if binary.file_stem().is_some_and(|name|name=="engine"){
+        let result=Command::new(binary).arg("__worker").arg(&db.root).args([&s.actor,&s.id,id,&lease])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        match result{
+            Ok(mut process)=>{thread::spawn(move||{let _=process.wait();});},
+            Err(e)=>fail(db,s,id,&lease,&e.into())?
+        }
+    }else{
+        let (root,actor,sid,id)=(db.root.clone(),s.actor.clone(),s.id.clone(),id.to_string());
+        thread::spawn(move||{let _=worker(&root,&actor,&sid,&id,&lease);});
+    }
+    Ok(())
+}
+fn status(db:&Db,s:&Session,id:&str)->Result<Value>{
+    let (base,data,info)=db.sql.query_row("select revision,operation,state,created,updated,result,args from jobs where id=? and session=?",params![id,s.id],|r|{
+        Ok((json!({"id":id,"revision":r.get::<_,String>(0)?,"operation":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,
+            "created":r.get::<_,i64>(3)?,"updated":r.get::<_,i64>(4)?}),r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?))
+    }).optional()?.context("job is unknown or belongs to another session")?;
+    let mut out=base;
+    let args=serde_json::from_str::<Value>(&info)?;
+    out["fingerprint"]=args["fingerprint"].clone();
+    if args.get("plan").is_some(){out["plan"]=args["plan"].clone();out["build"]=args["build"].clone()}
+    if let Some(text)=data{
+        let data:Value=serde_json::from_str(&text)?;
+        if out["state"]=="succeeded"{
+            if !data["build"].is_null(){out["build"]=data["build"].clone()}
+            out["result"]=data
+        }else if out["state"]=="failed"{out["error"]=data}
+        else{out["progress"]=data}
+    }
+    if out["state"]=="running"&&out["updated"].as_i64().unwrap_or_default()<now()-LEASE{out["state"]=json!("interrupted")}
+    Ok(out)
+}
+fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
+    let id=a.text("job")?;
+    let deadline=Instant::now()+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(180000)));
+    loop{
+        let result=status(db,s,id)?;
+        match result.opt("state"){
+            Some("queued"|"interrupted")=>launch(db,s,id)?,
+            Some("running")=>{},
+            _=>return Ok(result)
+        }
+        if Instant::now()>=deadline{return Ok(result)}
+        thread::sleep(Duration::from_millis(60));
+    }
+}
+fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
+    let op="export.web";
+    if let Some(old)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(old)}
+    let revision=crate::runner::resolve(db,s,a)?;
+    if a.get("build").is_none(){crate::native_extensions::web(&store::read(&db.sql,&revision)?)?;}
+    let build=if let Some(id)=a.opt("build"){id.to_string()}else{
+        db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
+    };
+    let dir=locate(db,&build)?;
+    let proof=pack::verify(&dir)?;
+    let input=Path::new(a.text("path")?);
+    let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
+    let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
+    ensure!(!suffix.as_os_str().is_empty(),"choose a subdirectory under dist");
+    let dest=project::local(&db.root,relative.to_str().context("invalid path")?)?;
+    let parent=dest.parent().context("missing parent")?;
+    fs::create_dir_all(parent)?;
+    let temp=parent.join(token(&db.sql,"export")?);
+    fs::create_dir(&temp)?;
+    let outcome=(||->Result<Value>{
+        for item in pack::release_files(&dir)?{
+            let name=item.text("path")?;
+            let mut variants=vec![name.to_owned(),format!("{name}.gz")];
+            if item.get("brotli").is_some(){variants.push(format!("{name}.br"))}
+            for file in variants{
+                let to=project::local(&temp,&file)?;
+                fs::create_dir_all(to.parent().unwrap())?;
+                fs::copy(project::local(&dir,&file)?,&to)?;
+            }
+        }
+        ensure!(pack::verify(&temp)?==proof,"output copy verification failed");
+        store::once(&db.sql,&s.actor,op,a,|sql|{
+            store::check_active(sql,s)?;
+            if dest.exists(){
+                ensure!(pack::verify(&dest).ok().as_ref()==Some(&proof),"destination exists with different content. Choose an unused directory");
+            }else{fs::rename(&temp,&dest)?;}
+            let out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":proof["manifestSha256"],"verified":proof["verified"]});
+            store::event(sql,"export.web",&s.actor,&json!({"build":build,"revision":revision}))?;
+            Ok(out)
+        })
+    })();
+    if temp.exists(){let _=fs::remove_dir_all(&temp);}
+    outcome
+}
+pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
+    ensure!(a.opt("target").is_none_or(|t|matches!(t,"webgpu"|"web")),"target must be webgpu");
+    match op{
+        "build.plan"=>plan(db,a.opt("revision").unwrap_or(&s.head)),
+        "build.create"|"film.render"|"film.resume"=>{let result=queue(db,s,op,a)?;launch(db,s,result.text("id")?)?;Ok(result)}
+        "build.list"=>{
+            let mut q=db.sql.prepare("select id,revision,created from builds order by created desc,rowid desc limit ?")?;
+            let rows=q.query_map([a.int("limit",20)?.clamp(1,250)],|r|Ok(json!({"build":r.get::<_,String>(0)?,"revision":r.get::<_,String>(1)?,"created":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!({"builds":rows}))
+        }
+        "build.verify"=>pack::verify(&locate(db,a.text("build")?)?),
+        "job.list"=>{
+            let mut q=db.sql.prepare("select id from jobs where session=? order by created desc,rowid desc limit ?")?;
+            let ids=q.query_map(params![s.id,a.int("limit",25)?.clamp(1,100)],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows=ids.iter().map(|key|status(db,s,key)).collect::<Result<Vec<_>>>()?;
+            Ok(json!({"jobs":rows}))
+        }
+        "job.wait"=>wait(db,s,a),
+        "job.status"=>status(db,s,a.text("job")?),
+        "job.cancel"=>store::once(&db.sql,&s.actor,op,a,|sql|{
+            store::check_active(sql,s)?;
+            let id=a.text("job")?;
+            let n=sql.execute("update jobs set state='cancelled',updated=?,lease=null where id=? and session=? and state in ('queued','running')",params![now(),id,s.id])?;
+            if n>0{store::event(sql,"job.cancelled",&s.actor,&json!({"job":id}))?;}
+            status(db,s,id)
+        }),
+        "export.web"=>export(db,s,a),
+        "publish.plan"=>{
+            let build=a.text("build")?;
+            let path=locate(db,build)?;
+            let verified=pack::verify(&path)?;
+            let files=pack::release_files(&path)?;
+            Ok(json!({"build":build,"files":files,"verified":verified["verified"],"published":false,"entry":"index.html",
+                "compression":"Negotiate br (.br where listed) and gzip (.gz) with Accept-Encoding. Keep the original MIME type. Set Content-Encoding and Vary. Use plain files otherwise.",
+                "rollback":"Keep the prior hashed folder and restore its manifest and index together."}))
+        }
+        _=>anyhow::bail!("unknown build operation")
+    }
+}

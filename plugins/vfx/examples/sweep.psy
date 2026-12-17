@@ -1,0 +1,25 @@
+// A dry-run workflow. Authoring creates evidence, never changes the project.
+// Use with script.run on a blank SDK project with the installed package.
+// The controller belongs to this preview, compiled in a private instance.
+const session=studio()
+const vfx=(await session.plugin("vfx")).methods
+const opts={
+    preset:"waterfall",seconds:[0.25,1,3],distancesM:[3,12,40],
+    sweep:{flow:[0.5,2]},exposure:1,...ctx.input.settings
+}
+if(opts.effect)delete opts.preset
+if(ctx.input.settings&&(ctx.input.settings.effect||ctx.input.settings.preset)&&ctx.input.settings.sweep===undefined)delete opts.sweep
+const plan=await vfx.sheet(opts,ctx.input.files||[])
+const sample=plan.report.preview
+const existing=(await call("plugin.documents",{id:"vfx"})).rows.find(v=>v.document===plan.report.id)
+const input={id:"vfx",document:plan.report.id,config:plan.files.config.id,source:plan.files.source.id,invocation:plan.invocation.id}
+if(existing)input.expected=existing.digest
+for(const [id,info] of Object.entries(plan.report.graphics||{})){
+    if(!input.buffers)input.buffers={}
+    input.buffers[id]=plan.files[info.product].id
+}
+const controller="return {step(f){if(f.tick===1){const fx=f.extension('vfx').methods; if(f.state.launch.effect)fx.startSet('launched',f.state.launch);else fx.playSet('launched',f.state.launch)}  if(f.tick===2&&f.results.launched.status!==1)throw Error('Effect start rejected')}}"
+const candidate={...sample.candidate,bindings:[input],scripts:{game:controller}}
+const shot=await session.render.sweep({...sample,candidate})
+return {revision:ctx.revision,effect:plan.report.digest,build:shot.build,candidate:shot.candidate,
+        image:shot.image.id,previews:shot.previews,tiles:shot.tiles,device:shot.device,profile:shot.profile,exposure:shot.exposure}

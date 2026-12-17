@@ -1,0 +1,240 @@
+use crate::*;
+mod reload;
+mod hud;
+#[path="run/levels.rs"]mod level_runtime;
+mod experiment;
+pub use experiment::{Locks,Intervention};
+pub use reload::{Epoch,InputChange,InputReceipt,InputReview,PendingInput};
+use serde::{Serialize,Deserialize};
+use std::collections::{BTreeMap,VecDeque};
+use serde_json::{json,Value};
+pub const SNAP_INTERVAL:u32=120;
+const SNAP_CAP:usize=48;
+
+#[derive(Clone,Serialize,Deserialize,PartialEq,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Recording{
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub epochs:Vec<Epoch>,
+    pub version:u32,pub simulation:String,pub seed:u32,pub seat:u8,
+    pub inputs:Vec<Command>,pub ticks:u32,pub digest:String,pub integrity:String,
+}
+#[derive(Clone)]
+struct Snapshot {state:State,trail:Trail,event_count:usize,receipt_count:usize}
+/// Checkpoints accelerate interactive seeking. Durable recordings carry only trusted inputs and
+/// a version-bound checksum. Loading never installs arbitrary caller-provided engine state.
+pub struct Run{
+ loading:Option<crate::levels::loader::Loader>,
+ edits:Vec<Intervention>,
+ transitions:Vec<reload::Transition>,applied:usize,
+ pub state:State,pub trail:Trail,pub nav:Navigation,pub simulation:String,
+ template:std::sync::Arc<Project>,pub initial:State,pub inputs:BTreeMap<u32,Vec<Command>>,
+ pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
+ code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
+ pub horizon:u32,pub paused_error:Option<String>,
+}
+impl Run{
+ pub fn new(project:&Project,code:&[u8],seed:u32,seat:u8)->Result<Self>{
+     project.validate()?;
+     let (state,nav)=crate::levels::start(project,seed,seat)?;
+     let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
+     let rules=Rules::new(code)?;
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,template:std::sync::Arc::new(project.clone()),state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     this.opening();Ok(this)
+ }
+ fn opening(&mut self){
+    self.events.push(Event{tick:0,kind:"match.started".into(),group:None,subject:None,other:None,detail:self.initial.seed.to_string(),change:None})
+ }
+ pub fn reset(&mut self,seed:u32,seat:u8)->Result<()>{
+    if seat!=PLAYER_NONE&&(seat as usize)>=self.initial.sides.max(1){return Err("invalid seat".into())}
+    self.rewind_rules(None)?;
+    self.loading=None;
+    if crate::levels::config(&self.template).is_some(){
+        (self.initial,self.nav)=crate::levels::start(&self.template,seed,seat)?;
+    }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
+    self.state=self.initial.clone();self.trail=Trail::default();
+    self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();
+    self.paused_error=None;self.cross_epoch()?;self.cross_edits()
+ }
+ pub fn control(&mut self,input:Value)->Result<u32>{
+    let held=crate::arcade::controls(&input)?;
+    let current=self.state.play.as_ref().ok_or("control requires a scripted scene")?;
+    let tick=self.state.tick;
+    if self.state.result.is_some(){return Err("match_finished".into())}
+    if tick<self.horizon{
+        self.inputs.retain(|&t,_|t<=tick);
+        self.keys.retain(|_,t|*t<=tick);
+        self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
+    }
+    if current.controls==held&&input.get("uiEvents").is_none(){return Ok(tick)}
+    let next=tick+1;
+    self.enqueue(Command{action:Action::Input,seat:0,id:format!("axes-{next}"),input,..Default::default()})
+ }
+ pub fn enqueue(&mut self,mut input:Command)->Result<u32>{
+    if input.action==Action::Input{
+        if self.state.play.is_none(){return Err("input_requires_play".into())}
+        crate::arcade::controls(&input.input)?;
+    }else if !input.input.is_null(){return Err("unexpected_action_data".into())}
+    if input.entity.as_ref().is_some_and(|v|!valid_id(v)){return Err("invalid_entity".into())}
+    if !valid_id(&input.id){return Err("invalid_input_id".into())}
+    if let Some(&tick)=self.keys.get(&input.id){
+        if input.tick==0{input.tick=tick}
+        return if self.inputs[&tick].contains(&input){Ok(tick)}else{Err("request_key_mismatch".into())}
+    }
+    if self.state.result.is_some(){return Err("match_finished".into())}
+    if input.tick==0{input.tick=self.state.tick+1}
+    if input.tick<=self.state.tick||input.tick>self.state.limit{return Err("invalid_input_tick".into())}
+    if input.groups.len()>MAX_GROUPS||self.keys.len()>=if self.state.play.is_some(){MAX_TICKS as usize+1024}else{10000}{return Err("input_capacity".into())}
+    let tick=input.tick;
+    if let Some(existing)=self.inputs.get(&tick){
+        if existing.iter().map(|c|c.groups.len()+1).sum::<usize>()+input.groups.len()+1>128{return Err("too_many_orders".into())}
+    }
+    if self.state.tick<self.horizon{
+      self.inputs.retain(|&t,_|t<=self.state.tick);
+      self.keys.retain(|_,t|*t<=self.state.tick);
+      self.horizon=self.state.tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=self.state.tick);
+    }
+    self.keys.insert(input.id.clone(),tick);
+    self.inputs.entry(tick).or_default().push(input);Ok(tick)
+ }
+ /// Optional observer for pass timing. No reading enters the authoritative state, script or replay.
+ pub fn trace_turns(&mut self,enabled:bool){self.temp.trace=enabled.then(TurnTrace::default)}
+ pub fn trace(&self)->Option<&TurnTrace>{self.temp.trace.as_ref()}
+ pub fn observe(&mut self,clock:Option<fn()->f64>){self.temp.clock=clock}
+ pub fn capture_profiles(&mut self,clock:fn()->f64){
+    self.observe(Some(clock));self.temp.profile.capture=true;self.instrument(true);
+ }
+ /// Drop all profiling samples and clocks between independent measurements.
+ pub fn clear_profiles(&mut self){self.observe(None);self.temp.profile=Default::default();}
+ pub fn instrument(&mut self,enabled:bool){self.temp.profile.metrics.enabled=enabled;}
+ pub fn drain_metrics(&mut self)->Value{self.temp.profile.metrics.drain()}
+ pub fn profiles(&self)->&crate::sdk::Profiler{&self.temp.profile}
+ pub fn timing_boundaries(&self)->[f64;7]{self.temp.elapsed}
+ pub fn timing(&self)->[f32;7]{
+     let [a,b,c,d,e,f,g]=self.temp.elapsed;
+     [self.state.tick as f32,(g-a)as f32,(c-b)as f32,(d-a)as f32,(e-d)as f32,(f-e)as f32,(g-f)as f32]
+ }
+ pub fn step(&mut self)->Result<()>{
+    if let Some(e)=&self.paused_error{return Err(e.clone())}
+    let next=self.state.tick+1;
+    let observation=self.temp.clock.filter(|_|self.temp.profile.capture).map(|now|{
+        (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
+    });
+    let trace=self.temp.clock.filter(|_|self.temp.profile.metrics.enabled&&
+        self.state.host().is_some_and(|v|!v.extensions.is_empty()))
+        .map(|now|crate::sdk::extensions::Recording::begin(now,next));
+    let step=match self.step_level(next){
+        Ok(step)=>step, Err(e)=>{
+            self.rules.invalidate();
+            let inputs=self.inputs.get(&next).map_or_else(String::new,|rows|{
+                let ids=rows.iter().take(8).map(|v|v.id.as_str()).collect::<Vec<_>>().join(",");
+                format!(" [input {ids}, {} total]",rows.len())
+            });
+            let message=format!("gameplay tick {next} stopped before commit: {e}{inputs}");
+            self.temp.trace=None;self.paused_error=Some(message.clone());return Err(message)
+        }
+    };
+    self.trail.collect(&self.state);
+    self.events.extend(step.events);self.receipts.extend(step.receipts);
+    self.horizon=self.horizon.max(next);
+    self.cross_epoch()?;self.cross_edits()?;
+    self.prefetch_level();
+    if next%SNAP_INTERVAL==0{
+       self.state.invariant()?;
+       self.cache.push_back(Snapshot{state:self.state.clone(),trail:self.trail.clone(),event_count:self.events.len(),receipt_count:self.receipts.len()});
+       if self.cache.len()>SNAP_CAP{self.cache.pop_front();}
+    }
+    self.temp.measure(6);
+    if let Some(guard)=trace{guard.commit(&mut self.temp.profile.metrics)}
+    if let Some((start,loading))=observation{
+        self.temp.profile.finish_tick(&self.state,start,loading,self.temp.elapsed);
+    }
+    Ok(())
+ }
+ pub fn advance(&mut self,n:u32)->Result<u32>{
+    let end=self.state.tick.saturating_add(n).min(self.state.limit);
+    while self.state.tick<end&&self.state.result.is_none(){self.step()?}
+    Ok(self.state.tick)
+ }
+ pub fn seek(&mut self,tick:u32)->Result<u32>{
+    if tick>self.horizon{return Err("seek_past_recording".into())}
+    if self.state.tick>tick||self.paused_error.is_some(){
+        while self.cache.back().is_some_and(|s|s.state.tick>tick){self.cache.pop_back();}
+        if let Some(snap)=self.cache.back(){
+            self.state=snap.state.clone();self.trail=snap.trail.clone();self.events.truncate(snap.event_count);self.receipts.truncate(snap.receipt_count);
+        }else{self.state=self.initial.clone();self.trail=Trail::default();self.events.clear();self.opening();self.receipts.clear();}
+        self.rewind_rules(self.cache.back().map(|s|s.state.tick))?;
+        self.loading=None;self.sync_level()?;
+        self.cross_epoch()?;
+        if self.cache.is_empty(){self.cross_edits()?;}
+        self.paused_error=None;
+    }
+    self.advance(tick-self.state.tick)
+ }
+ pub fn recording(&self)->Recording{
+   let mut r=Recording{epochs:self.epochs(),version:ENGINE_API,simulation:self.simulation.clone(),seed:self.initial.seed,seat:self.initial.player,
+     inputs:self.inputs.values().flatten().cloned().collect(),ticks:self.state.tick,digest:self.state.digest(),integrity:String::new()};
+   r.integrity=fingerprint(&r);r
+ }
+ pub fn restore(&mut self,r:&Recording)->Result<()>{
+    if r.inputs.len()>if self.state.play.is_some(){MAX_TICKS as usize+1024}else{10000}||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
+    let mut fresh=self.fork_empty()?;
+    fresh.instrument(self.temp.profile.metrics.enabled);
+    if self.temp.profile.capture{
+        fresh.temp.profile.capture=true;fresh.temp.clock=self.temp.clock;
+    }
+    fresh.reset(r.seed,r.seat)?;
+    for cmd in &r.inputs{fresh.enqueue(cmd.clone())?;}
+    fresh.advance(r.ticks)?;
+    fresh.state.invariant()?;
+    if fresh.recording()!=*r{return Err("recording_mismatch".into())}
+    *self=fresh; Ok(())
+ }
+ fn fork_empty(&self)->Result<Self>{
+    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,template:self.template.clone(),state:self.initial.clone(),trail:Trail::default(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
+        rules:Rules::new(&self.code)?,inputs:BTreeMap::new(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
+ }
+ pub fn branch(&self,tick:u32)->Result<Self>{
+    if tick>self.horizon{return Err("seek_past_recording".into())}
+    let mut fresh=self.fork_empty()?;
+    fresh.edits.retain(|e|e.tick<=tick);
+    fresh.transitions.retain(|t|t.epoch.tick<=tick);
+    if fresh.transitions.is_empty()&&!self.transitions.is_empty(){
+        fresh.transitions=self.transitions.clone();fresh.rewind_rules(None)?;fresh.transitions.clear();
+    }
+    fresh.reset(self.initial.seed,self.initial.player)?;
+    for cmd in self.inputs.range(..=tick).flat_map(|(_,v)|v){fresh.enqueue(cmd.clone())?;}
+    fresh.advance(tick)?;
+    Ok(fresh)
+ }
+ pub fn inspect(&self)->Value{
+   let mut summary=self.state.summary();
+   if let Some(level)=self.level_view(){summary["play"]["level"]=level}
+   summary["digest"]=json!(self.state.digest());
+   summary["simulation"]=json!(self.simulation);summary["horizon"]=json!(self.horizon);
+   if !self.transitions.is_empty(){summary["epochs"]=json!(self.epochs());summary["epoch"]=json!(self.applied);}
+   if let Some(host)=self.template.game.host().filter(|h|!h.plugin_inputs.is_empty()){
+       summary["pluginInputs"]=json!(host.plugin_inputs.iter().map(|(id,input)|(id,&input.digest)).collect::<BTreeMap<_,_>>());
+   }
+   summary["script"]=json!({"calls":self.rules.invocations,"requests":self.rules.evaluated,"heap":self.rules.heap_bytes()});
+   summary["events"]=json!(self.events.len());summary["error"]=json!(self.paused_error);
+   summary
+ }
+}
+
+pub fn first_diff(a:&serde_json::Value,b:&serde_json::Value,path:&str)->Option<Value>{
+ if a==b{return None}
+ match (a,b){
+ (Value::Object(l),Value::Object(r))=>{
+  for key in l.keys().chain(r.keys()){
+    let p=format!("{path}/{key}");
+    if l.contains_key(key)!=r.contains_key(key){return Some(json!({"path":p,"left":l.get(key),"right":r.get(key)}))}
+    if let Some(change)=first_diff(&l[key],&r[key],&p){return Some(change)}
+  }
+ },
+ (Value::Array(l),Value::Array(r)) if l.len()==r.len()=>{
+    for (n,(a,b)) in l.iter().zip(r).enumerate(){if let Some(change)=first_diff(a,b,&format!("{path}/{n}")){return Some(change)}}
+ },
+ _=>return Some(json!({"path":path,"left":a,"right":b}))
+ }
+ None
+}

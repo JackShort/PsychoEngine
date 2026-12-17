@@ -1,0 +1,73 @@
+# Color and focus
+
+A project can assign a grade to `environment.grade`. A `Camera` component, a scripted camera or a film shot can supply its own `grade`. An override replaces the whole grade, with omitted fields taking the engine defaults. A film track changes one property over time. The controls affect the image after lighting and before portable UI. Changing a render query cannot change the simulation.
+
+## Inspect before editing
+
+```js
+const grade = {
+  curve:"neutral", stops:0.35, whiteBalance:[1.03,1,0.95],
+  saturation:0.92, contrast:1.03, bloom:0.08, vignette:0.65
+}
+const optics = {focusMeters:4, aperture:2.8, sensorHeightMm:24}
+const sample = await call("grade.inspect", {
+  grade, optics, fov:38, height:1080,
+  samples:[
+    {rgb:[0.18,0.18,0.18],depthMeters:4},
+    {rgb:[2.1,1.8,0.5],uv:[0.1,0.9],depthMeters:1.2}
+  ]
+})
+return sample.rows
+```
+
+The input is scene-linear sRGB with D65 white. One scene unit is one metre. `uv` ranges from the upper left `[0,0]` to the lower right `[1,1]`. Depth is positive along the optical axis. Supply a camera ID to inherit its settings. Use `level` to select another scene. Supply `exposure` when comparing a time-varying environment. Omitting samples returns a four-point gray ramp.
+
+Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlights before final clamping. The API predicts a single sample after spatial filters. Bloom, sharpening, depth gathering, noise and UI need more information than one pixel contains. For a strict comparison set `bloom`, `sharpen` and `grain` to zero, omit lens blur and use a post-reconstruction HDR sample from the same frame. The [measurement test](../tests/grading.mjs) uses `resolvedPixels` to read that history.
+
+## Controls
+
+| Field | Default | Range and effect |
+|---|---:|---|
+| `curve` | `film` | `film` retains the engine’s original toe, shoulder and split tone. `neutral` keeps midtones linear and rolls the brightest channel above 0.72 smoothly toward white. `linear` leaves values uncompressed for calibration. |
+| `stops` | 0 | −10 to +10 EV. Each stop doubles the scene exposure multiplier. |
+| `whiteBalance` | [1,1,1] | 0.05–8 per channel before the curve. |
+| `contrast`, `saturation` | 1 | 0–3. Contrast pivots around 18% gray. Saturation blends from luminance toward the mapped color. |
+| `gain`, `lift` | [1,1,1], [0,0,0] | Per-channel multipliers 0–8 and offsets −1 to 1 in display-linear space. |
+| `gamma` | 1 | 0.2–5. A value above 1 lightens intermediate values. |
+| `vignette` | 1 | 0–4. Zero disables edge falloff. |
+| `bloom`, `bloomThreshold` | 0.129, 0.884 | Amount 0–4 and scene-linear brightness threshold 0–256. |
+| `sharpen` | 0.234 | 0–1. Limits the local contrast enhancement per channel. |
+| `grain` | 1 | 0–16 code values, peak to peak. Zero disables the dither. |
+
+For calibration use `curve:"linear", bloom:0, sharpen:0, vignette:0, grain:0` with an exposure of 1. The `film` curve retains its own slight color adjustment at the default values. Use `neutral` or `linear` for an achromatic ramp.
+
+## Real-time optics
+
+A scripted step can return a lens with its own grade and focus settings.
+
+```js
+return {camera:{
+  eye:[0,1.4,4], target:[0,1.4,0], fov:38,
+  grade:{curve:"neutral", bloom:0.09},
+  optics:{focusMeters:4, aperture:2.8, sensorHeightMm:24, maxRadiusPx:10}
+}}
+```
+
+The circle of confusion uses vertical field of view, output resolution, sensor height, aperture and depth. `focusMeters` ranges from 0.05 to 10,000 and must exceed the focal length. `aperture` ranges from f/0.5 to f/128. Sensor height accepts 1–100 mm and defaults to 24. The gather radius is capped at `maxRadiusPx`, 0–24 output pixels, with a default of 10. Real-time defocus samples nearby pixels and can show holes or halos at silhouettes. It cannot see hidden detail. Without `optics` the existing `focus` effect remains available.
+
+## Film
+
+Use `grade` on the shot or author tracks like `"grade.stops":{keys:[{frame:0,value:-0.25},{frame:48,value:0.5}]}`. Each numeric control can be keyed. Use a three-component track for `gain`, `lift` or `whiteBalance`. Curve changes use separate shots. Exposure stays independent of the grade. Offline motion and depth of field use shutter and pupil samples. Lens blur from the player is disabled. A dissolve integrates scene lighting first, then blends the two display transforms in linear space. The view receipt retains both settings.
+
+Beauty EXR is scene-linear before display processing. PNG and the viewing copies use the display transform. Film and play share grade arithmetic. Bloom filtering, aperture sampling, dither and reconstruction can differ. Read [film delivery and recovery](cinema.md) before resuming an older version.
+
+## Reproduce
+
+```sh
+python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
+node tests/grading.mjs target/grade-study
+python3 tests/grading.py target/grade-study
+python3 tests/grade-film.py target/grade-study
+```
+
+The fixture checks a bracketed gray ramp and colored panels. It measures the change in edge energy when shifting focus, exercises interpolated camera controls and compares two three-frame film plans against the same replay.

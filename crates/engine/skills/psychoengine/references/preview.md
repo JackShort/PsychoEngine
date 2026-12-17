@@ -1,0 +1,49 @@
+# Preview and authoring jobs
+
+Use a fresh key for a new observation. Identical retries can return the original evidence and timings. Run in a session with read and execute grants, plus stage and commit for edits. The preview host requires Unix, Node, Playwright, Chromium with WebGPU and the built player.
+
+## Capture
+
+In a .psy authoring program, start with `const {scene,render}=studio()`. The initial revision is ctx.revision. Use scene.snapshot() for the current revision ID, await scene.update(ops) to commit and await scene.undo() to invert the last update. An explicit undo argument identifies the **edit to revert**. Earlier commits survive a later script error.
+
+```js
+const {scene, render} = studio()
+const bow = {eye:[12,1.98,11], target:[5,1.4,0], fov:38}
+const shot = await render.capture({camera:bow,tick:160,warmup:16})
+const sheet = await render.capture({
+    views:["camera","$game",bow,{eye:[0,24,18],target:[0,0,0]}],
+    tick:160, resolution:[640,360]
+})
+const clip = await render.capture({camera:bow,tick:80,frames:48,fps:24})
+await render.close()
+return {image:shot.image.id, sheet:sheet.image.id, video:clip.videoPath}
+```
+
+A camera ID uses its authored transform. $game uses the gameplay camera. Omit camera to use gameplay with an opening camera fallback. Use an inline lens for a temporary view, fov in degrees. Name additional cameras by creating entities with a Camera component. Captures start at the opening state or use a supplied recording. Ticks are absolute at 60 Hz. Clips sample the nearest tick for each frame. Verify digest and tick before comparing.
+
+The first capture checks the build inputs and seals a build if necessary. Subsequent calls reuse a private session renderer. Compatible script and environment edits reload in place. Other changes can replace the page. Check warm, loaded, reloaded, build and elapsedMs. The worker expires after three idle minutes. render.close releases it early. For cross-level playback use view.diagnose.
+
+Resolution defaults to 1280×720 per view, min 64×64 and max 3840×2160. Warmup defaults to 16 draws at the same tick and accepts 0–96. Choose 1–8 still views up to 16 million combined pixels or one camera with up to 600 frames at 1–60 fps and 300 million total pixels. A clip includes a PNG poster and a silent VP9 WebM with decoded frame count in encoding. Each artifact is capped at 64 MiB. Use film.render for larger deliveries.
+
+Use `await render.compare(before,after)` for equal-size images. A fail verdict reports visible differences, which may be intended. Check conditionsMatch, mismatches and difference.changed. CLI preview paths point to project-local evidence. MCP includes up to four recent thumbnails. Use artifact.read for original bytes. Direct CLI example follows.
+
+```sh
+pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key preview-1
+```
+
+## Budget and recovery
+
+| Command | Default steps / heap MiB / timeout ms | Maximum |
+| --- | --- | --- |
+| script.run | 10,000,000 / 64 / 190,000 | 20,000,000 / 128 / 190,000 |
+| script.submit | 100,000,000 / 128 / 600,000 | 500,000,000 / 512 / 1,800,000 |
+
+Use --max-steps, --heap-mib (or JSON heapMiB) and --timeout-ms. Script execution uses thread CPU time. The host also checks elapsed time before each call. An in-flight host call has its own deadline. Keep source within 128 KiB, each call under 1 MiB, total host results within 8 MiB and at most 128 calls. Inspect usage and subtract hostLines from error line numbers. Gameplay limits are independent.
+
+```sh
+pe --session "$SID" script.submit ship.psy --max-steps 150000000 --key ship-1
+pe --session "$SID" job.status "$JOB"
+pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
+```
+
+Use `await checkpoint(25,{next:4})` in submitted scripts. Store a small JSON cursor within 64 KiB. Poll progress.checkpoint, then read result.result and result.previews on success. Repeat job.wait if still running. To cancel use `job.cancel "$JOB" --key stop-1`. Cancellation withdraws the lease. Work already running may finish, but the worker checks its lease at host calls and before publishing. Resume from progress.checkpoint or error.lastProgress.checkpoint by passing the cursor as input to a new submission and reading ctx.input. Verify any previously committed edits first. Checkpoints store only the JSON data you supply.

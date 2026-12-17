@@ -1,0 +1,381 @@
+//! Immutable PCM shared by voices that name the same project file.
+//! Only the host resolves asset IDs. No path appears in a graph.
+use super::graph::Op;
+use super::*;
+use std::sync::Arc;
+const MAX_FILES: usize = 32;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TIME: u32 = 180;
+
+#[derive(Debug)]
+pub(super) struct Pcm {
+    pub hz: u32,
+    channels: u16,
+    pub frames: u32,
+    encoded: usize,
+    data: Box<[u8]>,
+}
+impl Pcm {
+    fn decode(src: &[u8]) -> Result<Self> {
+        if src.len() > MAX_BYTES || src.len() < 12 || &src[..4] != b"RIFF" || &src[8..12] != b"WAVE"
+        {
+            return Err("sample needs a PCM16 WAV no larger than 8 MiB".into());
+        }
+        let word = |p| u16::from_le_bytes([src[p], src[p + 1]]);
+        let num = |p| u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
+        let body = num(4) as usize;
+        if !(4..=src.len() - 8).contains(&body) {
+            return Err("invalid RIFF length".into());
+        }
+        let end = body + 8;
+        let mut pos = 12;
+        let (mut layout, mut samples) = (None, None);
+        while pos + 8 <= end {
+            let tag = &src[pos..pos + 4];
+            let n = num(pos + 4) as usize;
+            pos += 8;
+            if n > end - pos {
+                return Err("invalid sample chunk".into());
+            }
+            if tag == b"fmt " {
+                if layout.is_some() || n < 16 || word(pos) != 1 || word(pos + 14) != 16 {
+                    return Err("expected one PCM16 WAV format".into());
+                }
+
+                let channels = word(pos + 2);
+                let hz = num(pos + 4);
+                if !(1..=2).contains(&channels)
+                    || word(pos + 12) != 2 * channels
+                    || !(8000..=96000).contains(&hz)
+                {
+                    return Err("sample requires mono/stereo PCM16 at 8–96 kHz".into());
+                }
+                layout = Some((channels, hz))
+            } else if tag == b"data" && samples.replace(&src[pos..pos + n]).is_some() {
+                return Err("multiple sample data chunks".into());
+            }
+            pos += n + (n & 1);
+        }
+        let (channels, hz) = layout.ok_or("missing sample format")?;
+        let data = samples.ok_or("missing sample data")?;
+        let stride = 2 * channels as usize;
+        if data.is_empty() || !data.len().is_multiple_of(stride) {
+            return Err("incomplete PCM frame".into());
+        }
+        let frames = (data.len() / stride) as u32;
+        if frames > hz * MAX_TIME {
+            return Err("sample exceeds 180 seconds".into());
+        }
+        Ok(Self {
+            hz,
+            channels,
+            frames,
+            encoded: src.len(),
+            data: data.into(),
+        })
+    }
+    #[inline]
+    fn at(&self, frame: u32) -> Vec2 {
+        let i = 2 * frame as usize * self.channels as usize;
+        let read = |k: usize| {
+            f32::from(i16::from_le_bytes([self.data[k], self.data[k + 1]])) * (1. / 32768.)
+        };
+        let left = read(i);
+        vec2(
+            left,
+            if self.channels == 1 {
+                left
+            } else {
+                read(i + 2)
+            },
+        )
+    }
+}
+
+impl Bank {
+    fn file_ops(&self) -> impl Iterator<Item = &Op> {
+        self.plans
+            .values()
+            .flat_map(|p| p.spec.nodes.iter().map(|n| &n.op))
+    }
+    /// All required project WAV identities after DSP library expansion.
+    pub fn sample_ids(&self) -> Vec<String> {
+        self.file_ops()
+            .filter_map(|op| match op {
+                Op::Sample { file, .. } => Some(file.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+    pub(super) fn validate_sample_count(&self) -> Result<()> {
+        if self.sample_ids().len() > MAX_FILES {
+            return Err("sample nodes exceed 32 distinct WAV assets".into());
+        }
+        Ok(())
+    }
+    /// Each file is bound once, before a referencing voice can start. The
+    /// Stream already created by the player sees the same Arc<Plan>.
+    pub fn bind_sample(&mut self, id: &str, data: &[u8]) -> Result<()> {
+        let mut files = BTreeMap::new();
+        let mut pending = Vec::new();
+        for op in self.file_ops() {
+            if let Op::Sample {
+                file,
+                clip,
+                start,
+                end,
+                ..
+            } = op
+            {
+                if let Some(pcm) = clip.get() {
+                    if file == id {
+                        return Err(format!("sample {id} is already bound"));
+                    }
+                    files.insert(file, pcm.encoded);
+                } else if file == id {
+                    pending.push((clip, *start, *end));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Err(format!("unreferenced sample {id}"));
+        }
+        if data.len() > MAX_BYTES - files.values().sum::<usize>() {
+            return Err("sample files exceed 8 MiB per bank".into());
+        }
+
+        let pcm = Arc::new(Pcm::decode(data).map_err(|e| format!("sample {id}: {e}"))?);
+        for &(_, start, end) in &pending {
+            let end = end.unwrap_or(pcm.frames);
+            if start >= end || end > pcm.frames {
+                return Err(format!(
+                    "sample {id} interval [{start}, {end}) exceeds {} source frames",
+                    pcm.frames
+                ));
+            }
+        }
+        for (slot, _, _) in pending {
+            slot.set(pcm.clone())
+                .map_err(|_| format!("sample {id} was already bound"))?
+        }
+        Ok(())
+    }
+    pub(super) fn sample_summary(&self) -> Option<Value> {
+        let mut files = BTreeMap::new();
+        let mut ready = true;
+        let mut bytes = 0;
+        for op in self.file_ops() {
+            if let Op::Sample { file, clip, .. } = op {
+                if files.contains_key(file) {
+                    continue;
+                }
+                let v = if let Some(p) = clip.get() {
+                    bytes += p.encoded;
+                    json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
+                        "bytes":p.encoded,"pcmBytes":p.data.len()})
+                } else {
+                    ready = false;
+                    Value::Null
+                };
+                files.insert(file, v);
+            }
+        }
+        (!files.is_empty()).then(|| {
+            json!({"ready":ready,"files":files,"bytes":bytes,
+            "limits":{"bytes":MAX_BYTES,"files":MAX_FILES,"seconds":MAX_TIME}})
+        })
+    }
+}
+
+// Fixed-point cursor with 48,000 × 2²⁰ units per source frame. Integer
+// source rates at unity wrap exactly. Recompute the increment from the
+// parameter lane each output frame without relaunching or rounding the voice.
+const ONE: u64 = (RATE as u64) << 20;
+pub(super) struct Head {
+    pcm: Arc<Pcm>,
+    start: u32,
+    size: u32,
+    span: u64,
+    position: u64,
+    looping: bool,
+    wraps: u64,
+}
+impl Head {
+    pub fn new(pcm: Arc<Pcm>, start: u32, end: Option<u32>, looping: bool) -> Self {
+        let size = end.unwrap_or(pcm.frames) - start;
+        Self {
+            pcm,
+            start,
+            size,
+            span: u64::from(size) * ONE,
+            position: 0,
+            looping,
+            wraps: 0,
+        }
+    }
+    #[inline]
+    fn read(&self, i: i32) -> Vec2 {
+        let n = self.size as i32;
+        let index = if (0..n).contains(&i) {
+            i
+        } else if self.looping {
+            i.rem_euclid(n)
+        } else {
+            i.clamp(0, n - 1)
+        };
+        self.pcm.at(self.start + index as u32)
+    }
+    pub fn next(&mut self, rate: f32, pitch: f32) -> Vec2 {
+        if self.position >= self.span {
+            return Vec2::ZERO;
+        }
+        let i = (self.position / ONE) as i32;
+        let part = self.position % ONE;
+        let a = self.read(i);
+        let out = if part == 0 {
+            a
+        } else {
+            // Four-point cubic at the sub-sample position. Lookaround
+            // wraps inside the crop and cannot read a trimmed neighbor.
+            let t = part as f32 / (ONE as f32);
+            let (p, b, c) = (self.read(i - 1), self.read(i + 1), self.read(i + 2));
+            let h = (b - p) * 0.5;
+            let k = (c - a) * 0.5;
+            a + t * (h + t * ((b - a) * 3. - h * 2. - k + t * ((a - b) * 2. + h + k)))
+        };
+
+        self.position +=
+            (f64::from(rate) * f64::from(pitch) * f64::from(self.pcm.hz) * 1048576.).round() as u64;
+        if self.position >= self.span {
+            if self.looping {
+                self.wraps += self.position / self.span;
+                self.position %= self.span;
+            } else {
+                self.position = self.span;
+            }
+        }
+        out
+    }
+    pub fn describe(&self) -> Value {
+        json!({"sourceRate":self.pcm.hz,"start":self.start,"end":self.start+self.size,
+            "frame":self.start as u64+self.position/ONE,"fraction":(self.position%ONE)as f64/ONE as f64,
+            "loop":self.looping,"wraps":self.wraps,"finished":self.position>=self.span})
+    }
+}
+
+impl super::graph::Plan {
+    pub(super) fn require_samples(&self) -> Result<()> {
+        for node in &self.spec.nodes {
+            if let Op::Sample { file, clip, .. } = &node.op {
+                if clip.get().is_none() {
+                    return Err(format!("missing PCM binding for sample {file}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pcm(rate: u32, ch: u16, values: &[i16]) -> Vec<u8> {
+        let n = (values.len() * 2) as u32;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + n).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(ch.to_le_bytes());
+        bytes.extend(rate.to_le_bytes());
+        bytes.extend((rate * 2 * u32::from(ch)).to_le_bytes());
+        bytes.extend((ch * 2).to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(n.to_le_bytes());
+        for x in values {
+            bytes.extend(x.to_le_bytes())
+        }
+        bytes
+    }
+    #[test]
+    fn cropped_stereo_finite_and_loop_share_one_clip() {
+        let mut bank = Bank::compile(&json!({"graphs":{
+        "one":{"duration":0.01,"gain":1,"fade":0,"nodes":[
+            {"id":"read","type":"sample","file":"raw","start":1,"end":3}
+        ]},
+        "repeat":{"continuous":true,"gain":1,"fade":0,"nodes":[
+            {"id":"read","type":"sample","file":"raw","start":1,"end":3,"loop":true}
+        ]}}}))
+        .unwrap();
+        let mut stream = Stream::new(&bank);
+        let event = [StreamEvent {
+            cue: Some("repeat".into()),
+            ..Default::default()
+        }];
+        assert!(bank.clip("one").is_err());
+        assert!(stream.schedule(&event).is_err());
+        assert_eq!(bank.sample_ids(), vec!["raw".to_string()]);
+        assert!(!bank.inspect()["samples"]["ready"].as_bool().unwrap());
+
+        assert!(bank
+            .bind_sample("raw", &pcm(48000, 2, &[0, 1, 2, 3]))
+            .is_err());
+        let wav = pcm(
+            48000,
+            2,
+            &[777, 444, 16384, -16384, -8192, 8192, -777, -444],
+        );
+        assert!(bank.bind_sample("other", &wav).is_err());
+        bank.bind_sample("raw", &wav).unwrap();
+        assert!(bank.bind_sample("raw", &wav).is_err());
+        assert_eq!(bank.inspect()["samples"]["bytes"], wav.len());
+        let clip = bank.clip("one").unwrap();
+        let pair = [0.5, -0.5, -0.25, 0.25];
+        assert_eq!(clip.interleaved()[..4], pair);
+        assert!(clip.interleaved()[4..].iter().all(|n| *n == 0.));
+        stream.schedule(&event).unwrap();
+        assert_eq!(stream.render(6, false).unwrap(), pair.repeat(3));
+        let state = stream.report();
+        let head = &state["active"][0]["readers"]["read"];
+        assert_eq!(head["frame"], 1);
+        assert_eq!(head["wraps"], 3);
+    }
+
+    #[test]
+    fn exact_native_boundaries_with_fractional_resampling() {
+        for (hz, m) in [(8000, 8), (44100, 441), (48000, 48), (96000, 96)] {
+            let src = Arc::new(Pcm::decode(&pcm(hz, 1, &vec![16384; m])).unwrap());
+            let mut head = Head::new(src, 0, None, true);
+            for _ in 0..4800 {
+                assert_eq!(head.next(1., 1.), Vec2::splat(0.5));
+            }
+            assert_eq!(head.position, 0);
+            assert_eq!(head.wraps, if hz == 44100 { 10 } else { 100 });
+        }
+    }
+
+    #[test]
+    fn malformed_pcm_and_intervals_rejected() {
+        let wav = pcm(48000, 1, &[1200; 32]);
+        for end in 0..wav.len() {
+            assert!(Pcm::decode(&wav[..end]).is_err())
+        }
+        for x in [
+            json!({"file":"../bad"}),
+            json!({"file":"x","rate":0}),
+            json!({"file":"x","start":3,"end":3}),
+            json!({"file":"x","loop":2}),
+        ] {
+            let mut node = x;
+            node["id"] = json!("read");
+            node["type"] = json!("sample");
+            assert!(
+                Bank::compile(&json!({"graphs":{"r":{"continuous":true,"nodes":[node]}}})).is_err()
+            );
+        }
+    }
+}

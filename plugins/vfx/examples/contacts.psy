@@ -1,0 +1,39 @@
+// @use scene
+// One public project. Every particle follows a 20 cm step down to a
+// surface at y=.5. The floor collider and field share only their height.
+const {methods}=await studio().plugin("vfx")
+const rock={type:"distanceField",data:{origin:[-.5,0,-.5],spacing:1,dimensions:[2,2,2],
+  values:[-.5,-.5,.5,.5,-.5,-.5,.5,.5]}}
+function sample(id,x,rule,count=1){
+  return {id,capacity:count,spawn:{bursts:[{time:0,count}]},
+    shape:{type:"point",at:[x,.65,0]},
+    init:{life:.6,velocity:[0,-12,0],tint:"#ffd157",width:.1},
+    update:[{type:"collide",id:"ground",surface:"scene",response:"bounce",
+      restitution:1,friction:0,maxContacts:1,...rule}],
+    render:[{type:"sprite",emissive:true}]}
+}
+const effect={id:"contacts",resources:{rock},emitters:[
+   sample("ray",-2,{mask:2}),
+   sample("sweep",-1,{mask:2,radius:.05}),
+   sample("field",0,{surface:"sdf",asset:"rock",radius:.05}),
+   sample("filtered",1,{mask:4}),
+   sample("outside",2,{surface:"sdf",asset:"rock",fallback:"plane",planeY:.5,radius:.05}),
+   sample("budget",1.5,{mask:2},130)
+]}
+const plan=await methods.validate({effect})
+const applied=await call("plugin.apply",{id:"vfx",document:plan.report.id,base:ctx.revision,
+  invocation:plan.invocation.id,source:plan.files.source.id,config:plan.files.config.id,
+  requestKey:ctx.task+"/bind"})
+const keys={}
+for(const row of plan.report.emitters)keys[row.id]=row.key
+field("play.sdk",{version:1,actorView:"none"})
+field("play.state",{keys})
+field("play.extensionRequirements",{vfx:{abi:2,input:true,methods:{play:"command",stats:"query"}}})
+setting("Transform","translation",[0,1.5,5])
+setting("Camera","target",[0,.6,0])
+shape("platform",[0,.3,0],{kind:"box",size:[5,.4,2],color:"#4c5966",bevel:.04},
+    {Body:staticBox([5,.4,2],{layer:2,mask:1})})
+ops.push({op:"terrain.configure",value:{form:"void",water:"dry"}})
+ops.push({op:"script.set",id:"game",source:ctx.input.gameplay})
+const control=await call("scene.patch",{base:applied.revision,ops,requestKey:ctx.task+"/control"})
+return {revision:control.revision,effect:plan.report.digest,keys,casts:plan.report.budget.sceneCasts,warnings:plan.report.warnings}

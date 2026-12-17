@@ -1,0 +1,158 @@
+use super::*;
+
+fn stage(config: Value) -> crate::Stage {
+    let p:crate::Project=serde_json::from_value(json!({
+      "game":{"schema":1,"id":"echo","name":"Audio","scene":"main","seed":7,
+        "tickLimit":600,"armies":[],"rules":"game","environment":{},"terrain":{"form":"flat","water":"dry"},
+        "play":{"sdk":{"version":1},"audio":config}},
+      "scene":{"schema":1,"scene":"main","entities":[]},"scripts":{"game":"return {step(f){}}"}
+    })).unwrap();
+    crate::Stage::from_project(&p)
+}
+
+fn plan() -> crate::Stage {
+    stage(json!({
+        "parameters":{"speed":{"default":0,"min":0,"max":1,"smoothMs":10}},
+        "cues":{"a":{"preset":"tap"},"b":{"preset":"thump"},"extra":{"preset":"hiss"}},
+        "graphs":{"air":{"continuous":true}},
+        "soundEvents":{"step":{"layers":[
+            {"noRepeat":true,"variants":[{"cue":"a","weight":7,"gainSpread":0.1},{"cue":"b","pitchSpread":0.06}]},
+            {"afterSamples":780,"when":{"parameter":"speed","min":0.5},"variants":[{"cue":"extra"}]}
+        ]}}
+    }))
+}
+fn tick(
+    state: &mut SoundTimeline,
+    p: &crate::Stage,
+    n: u32,
+    commands: Vec<Value>,
+) -> Result<Vec<Value>> {
+    state.tick(p, &mut Transport::default(), n, 128, false, commands)
+}
+
+#[test]
+fn delayed_layers_and_dedup_restore_both_rng_and_time() {
+    let p = plan();
+    let mut state = SoundTimeline::default();
+    let call = json!({"event":"step","offsetSamples":100,"id":"shoe","bus":"ui","at":[1,2,3]});
+    let first = tick(
+        &mut state,
+        &p,
+        1,
+        vec![
+            call.clone(),
+            call.clone(),
+            json!({"parameter":"speed","value":1,"offsetSamples":210}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["bus"], "ui");
+    assert_eq!(first[0]["offsetSamples"], 100);
+    assert_eq!(first[0]["id"], "shoe/0");
+    let mut clone = serde_json::from_value(json!(state)).unwrap();
+    let commands = vec![call, json!({"event":"step","sample":1800})];
+    let second = tick(&mut state, &p, 2, commands.clone()).unwrap();
+    assert_eq!(second, tick(&mut clone, &p, 2, commands).unwrap());
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[0]["cue"], "extra");
+    assert_eq!(second[0]["offsetSamples"], 80);
+    assert_eq!(second[1]["offsetSamples"], 200);
+    assert_ne!(first[0]["cue"], second[1]["cue"]);
+    assert_eq!(clone, state);
+    assert_eq!(
+        tick(&mut state, &p, 3, vec![]).unwrap()[0]["offsetSamples"],
+        180
+    );
+}
+#[test]
+fn interrupted_parameter_ramps_and_control_order() {
+    let p = plan();
+    let bank = p.sound_bank.as_ref().unwrap();
+    let mut state = SoundTimeline::default();
+    let events = tick(
+        &mut state,
+        &p,
+        1,
+        vec![
+            json!({"parameter":"speed","value":0,"offsetSamples":360}),
+            json!({"parameter":"speed","value":1,"offsetSamples":120}),
+            json!({"cue":"air","instance":"wind","offsetSamples":25}),
+            json!({"stop":"wind","offsetSamples":25}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(events[0]["instance"], "wind");
+    assert_eq!(events[1]["stop"], "wind");
+    assert_eq!(events[2]["value"], 1.);
+    assert_eq!(state.value(bank, "speed", 1160), 0.5);
+    assert_eq!(state.value(bank, "speed", 1400), 0.25);
+    assert_eq!(state.value(bank, "speed", 1640), 0.);
+    assert_eq!(state.parameters(bank, 3)["speed"], 0.);
+    let quiet = tick(&mut state, &p, 2, vec![json!({"event":"step"})]).unwrap();
+    assert_eq!(quiet.len(), 1);
+}
+
+#[test]
+fn future_start_pauses_with_game_and_survives_save() {
+    let p = plan();
+    let mut state = SoundTimeline::default();
+    assert!(
+        tick(&mut state, &p, 1, vec![json!({"cue":"b","sample":1655})])
+            .unwrap()
+            .is_empty()
+    );
+    state
+        .tick(&p, &mut Transport::default(), 2, 128, true, vec![])
+        .unwrap();
+    let mut restored = serde_json::from_value(json!(state)).unwrap();
+    assert_eq!(
+        tick(&mut restored, &p, 3, vec![]).unwrap(),
+        vec![json!({"cue":"b","offsetSamples":55})]
+    );
+    assert!(restored.is_empty());
+}
+
+#[test]
+fn reject_ambiguous_controls_and_excessive_work() {
+    let p = plan();
+    for v in [
+        json!({"event":"step","sample":799}),
+        json!({"cue":"a","sample":800,"offsetSamples":1}),
+        json!({"event":"step","offsetSamples":800}),
+        json!({"parameter":"speed","value":1.1}),
+        json!({"event":"step","pitch":-1}),
+        json!({"event":"unknown"}),
+        json!({"cue":"air"}),
+        json!({"stop":"missing"}),
+        json!({"cue":"a","sample":2000000}),
+        json!({"cue":"a","cursor":null}),
+    ] {
+        assert!(
+            tick(&mut SoundTimeline::default(), &p, 1, vec![v.clone()]).is_err(),
+            "{v}"
+        )
+    }
+    assert!(
+        tick(
+            &mut SoundTimeline::default(),
+            &p,
+            1,
+            vec![json!({"event":"step"}); 17]
+        )
+        .is_err()
+    );
+    for v in [
+        json!({"weight":0}),
+        json!({"cue":"nope"}),
+        json!({"cue":"a","when":{"parameter":"missing","min":0}}),
+    ] {
+        let mut c =
+            json!({"cues":{"a":{}},"soundEvents":{"x":{"layers":[{"variants":[{"cue":"a"}]}]}}});
+        c["soundEvents"]["x"]["layers"][0]["variants"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(v.as_object().unwrap().clone());
+        assert!(EventBank::compile(&c).is_err())
+    }
+}

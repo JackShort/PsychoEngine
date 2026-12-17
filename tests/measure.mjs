@@ -1,0 +1,144 @@
+// Private harness. Load the exact player module and data from a sealed local export.
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import os from 'node:os'
+import { openGPU, serve, initFixture, delay } from './harness.mjs'
+import { shots } from './shots.mjs'
+
+const [root, output]=process.argv.slice(2)
+const {operation,args,route,recording}=JSON.parse(fs.readFileSync(0,'utf8'))
+const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json')))
+if(args.build!==manifest.build)throw Error('Build pin does not match manifest')
+const folder='app-'+manifest.build
+const release=operation==='profile.measure', cost=operation==='gi.cost'
+const profile=args.profile||'standard', compact=profile==='compact'
+const width=args.width??(operation==='gi.measure'?560:(release||cost)&&!compact?1920:1280)
+const height=args.height??(operation==='gi.measure'?324:(release||cost)&&!compact?1080:720)
+const report={
+  verdict:'unavailable',runner:'browser',operation,profile,build:manifest.build,
+  module:manifest.files['player_bg.wasm'].sha256,
+  platform:[os.platform(),os.arch(),os.release(),os.cpus()[0]?.model].join(' '),
+  viewport:{width,height},captures:[],errors:[],external:[],
+  harness:crypto.createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),
+  layer:release?'static release':operation==='route.play'?'browser simulation':'instrumented camera'
+}
+let browser,page,server
+async function snap(label,debug=0){
+  const file=label+'.png'
+  await page.screenshot({path:path.join(output,file),animations:'disabled',timeout:15000})
+  report.captures.push({label,file,debug})
+}
+async function camera(){
+  const {shot,debug=0}=args
+  const camera=await page.evaluate(({shot,views,custom})=>{
+    let settings={}
+    const cameras=world.scene.entities.filter(e=>e.components.Camera)
+    const existing=shot?cameras.find(e=>e.id===shot):cameras[0]
+    if(existing)settings={...existing.components.Camera,eye:existing.components.Transform.translation}
+    else if(shot&&Object.hasOwn(views,shot))settings=views[shot]
+    else if(shot)throw Error('Unknown camera '+shot)
+    return {...settings,...custom}
+  },{shot,views:shots,custom:args.camera||{}})
+  const tick=args.tick??camera.tick??0
+  delete camera.tick
+  camera.debug=debug
+  camera.audit=true
+  camera.seconds??=tick/60+1.2
+  Object.assign(report,{camera,tick,shot:shot??null,debug})
+  return camera
+}
+async function trial(){
+  const result=await page.evaluate(async({route,folder})=>{
+    const [{default:init,Game},world,code]=await Promise.all([
+        import('./'+folder+'/player.js'),fetch(folder+'/world.json').then(r=>r.text()),
+        fetch(folder+'/orders.psbc').then(r=>r.arrayBuffer())])
+    const wasm=await init()
+    const game=new Game(world,new Uint8Array(code))
+    const config=JSON.parse(world).game
+    const t0=performance.now()
+    game.reset(route.seed??config.seed,route.seat??255)
+    for(const item of route.commands||[])game.command(JSON.stringify(item))
+    if(route.recording)game.restore(JSON.stringify(route.recording))
+    else game.advance(route.ticks??config.tickLimit)
+    const ms=performance.now()-t0
+    const status=JSON.parse(game.status())
+    const recording=JSON.parse(game.save())
+    const receipts=JSON.parse(game.receipts())
+    const length=game.tick(),digest=game.digest()
+    const checkpoints=[]
+    for(const f of [.73,.31,.06]){
+        const tick=Math.floor(length*f)
+        game.seek(tick);const at=game.digest()
+        game.seek(length)
+        checkpoints.push({tick,at,match:game.digest()===digest})
+    }
+    game.restore(JSON.stringify(recording))
+    const restored=game.digest()===digest
+    game.free()
+    return {status,recording,receipts,ms,checkpoints,restored,memory:wasm.memory.buffer.byteLength,
+        verdict:restored&&checkpoints.every(c=>c.match)?'pass':'fail'}
+  },{route,folder})
+  Object.assign(report,result,{route:route.id??'inline'})
+}
+async function capture(){
+  const config=await camera()
+  const result=await page.evaluate(async({config,tick,warmup})=>{
+    await Promise.all(meta.pages.slice(1).map(p=>load(p.id)))
+    if(tick>0)g.advance(tick)
+    const start=g.digest()
+    const intervals=await draw({...config,cut:true},warmup)
+    const frame=JSON.parse(r.report())
+    return {tick:g.tick(),frameGraph:r.frame_graph?JSON.parse(r.frame_graph()):null,summary:{digest:g.digest(),unchanged:g.digest()===start,people:frame.cast.soldiers,
+        mounts:frame.cast.mounts,siege:frame.cast.vehicles,memoryEstimate:frame.memoryEstimate,wasm:wasm.memory.buffer.byteLength,
+        lighting:frame.lighting},frame,intervals}
+  },{config,tick:report.tick,warmup:Math.max(1,args.warmup??16)})
+  const reached=result.tick===report.tick
+  Object.assign(report,result)
+  await snap('frame',config.debug)
+  report.verdict=reached&&result.summary.unchanged?'pass':'fail'
+  if(!reached)report.reason='The battle ended before the requested tick'
+}
+try{
+  server=await serve(root,{fixture:!release,cache:release,link:release?compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}:null})
+  browser=await openGPU()
+  report.browser=browser.version()
+  const context=await browser.newContext({viewport:{width,height},deviceScaleFactor:1,serviceWorkers:'block'})
+  page=await context.newPage()
+  page.setDefaultTimeout(25000)
+  page.on('console',m=>{if(m.type()==='error'&&report.errors.length<12)report.errors.push(m.text().slice(0,1000))})
+  page.on('pageerror',e=>report.errors.push(e.message.slice(0,1000)))
+  page.on('request',r=>{if(!r.url().startsWith(server.url)&&!r.url().startsWith('data:')&&!r.url().startsWith('blob:'))report.external.push(new URL(r.url()).origin)})
+  if(release){
+    const {profileRelease}=await import('./profile.mjs')
+    await profileRelease({page,report,url:server.url,manifest,args,transfer:server.transfer})
+  }else{
+    await page.goto(server.url)
+    if(operation==='route.play')await trial()
+    else{
+      const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:cost?(args.scale??1):1})
+      Object.assign(report,{adapter:info.adapter,startup:info})
+      if(cost){
+        const {measureLighting}=await import('./gi-cost.mjs')
+        await measureLighting({args,page,report,camera})
+      }else if(operation==='view.diagnose'){
+        const {diagnose}=await import('./diagnostics-view.mjs')
+        await diagnose({args,recording,page,report,snap,shots,output,folder,manifest})
+      }
+      else if(operation==='view.capture')await capture()
+      else{
+        const {measure}=await import('./diagnostics.mjs')
+        await measure({operation,args,page,report,snap,camera,shots,output})
+      }
+    }
+  }
+  if(report.external.length||report.errors.length)report.verdict='fail'
+}catch(e){
+  const text=String(e?.message||e).split('\n')[0].replaceAll(root,'<export>').replaceAll(process.cwd(),'<host>')
+  report.verdict=/No WebGPU|browserType.launch|playwright|adapter|not installed|local test server unavailable/i.test(text)?'unavailable':'error'
+  report.reason=text.slice(0,1200)
+}finally{
+  fs.writeFileSync(path.join(output,'report.json'),JSON.stringify(report))
+  if(browser)await browser.close()
+  if(server)await server.close()
+}

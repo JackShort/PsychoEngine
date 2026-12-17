@@ -1,0 +1,231 @@
+// Fragment pipelines may specialize only absent, immutable resources.
+// Other stages and switching worlds keep every path by default.
+override oe_forward_absent:u32=0u;
+const oe_air_cells:u32=1u;
+const oe_ground_tiles:u32=2u;
+const oe_reflection_boxes:u32=4u;
+const oe_local_depth:u32=8u;
+const oe_sky_image:u32=16u;
+fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
+// Linear light in metres, world Y up. Textures are top left, clip Z in [0,1].
+struct AirCell {
+    center:vec4f,     // moving centre and noise scale
+    radius:vec4f,     // ellipsoid half axes and peak optical depth/m
+    albedo:vec4f,     // single scattering albedo and erosion
+    style:vec4u,      // procedural seed, 0 cloud / 1 mist
+}
+struct ReflectionBox {
+    center_fade:vec4f,
+    extent_gain:vec4f,
+    capture:vec4f,
+}
+struct Frame {
+    clip: mat4x4f,
+    previous: mat4x4f,
+    inv_clip: mat4x4f,
+    sun_near: mat4x4f,
+    sun_far: mat4x4f,
+    eye: vec4f,       // position, seconds
+    view: vec4f,      // target, previous seconds
+    sun: vec4f,       // direction to light, irradiance
+    weather: vec4f,   // wind, clouds, rain, water level
+    grade: vec4f,     // fog, exposure, near shadow pitch, far shadow pitch
+    screen: vec4f,    // internal resolution, output resolution
+    lens: vec4f,      // pixel focal length, current jitter in NDC, scale
+    grid0: vec4f,     // cell origin + xz spacing
+    grid1: vec4f,
+    old_grid1: vec4f,
+    dims0: vec4u,     // dimensions, cell count
+    dims1: vec4u,
+    grid_params: vec4f, // height spacing coarse, fine, shift, output transfer
+    counts: vec4u,    // clusters, bvh nodes, lights, frame
+    settings: vec4u,  // compact, reset, debug view, GI mode
+    trace: vec4u,     // probes, rays, refresh modulus, invalidate
+    aux: vec4f,       // focus, camera flag, previous jitter
+    mask: vec4u,      // optional isolated tag range and material class
+    land: vec4f,      // diffuse terrain tint, legacy valley
+    trail: vec4f,     // path tint, no terrain in space
+    lake: vec4f,      // water tint, 0 dry / 1 river / 2 sea
+    sky: vec4f,       // sky mode, yaw in turns, indirect gain
+    zenith: vec4f,    // linear tint multiplied by sky brightness
+    storm: vec4f,     // snowfall, flash, surface moisture, snow accumulation
+    air_counts:vec4u,
+    air:array<AirCell,8>,
+    material_ids:array<vec4u,4>,
+    ground_layers:array<vec4u,2>, // +1 encoded. ground trail variation rock / shore and 3 cover species
+    ground_rates:array<vec4f,2>,
+    ground_albedo:array<vec4f,5>,
+    sky_diffuse:array<vec4f,9>, // cosine-weighted, normalized by pi
+    reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, reserved
+    reflections:array<ReflectionBox,4>,
+    shadow_slots:array<vec4u,16>, // 64 lamps. 6 4-bit face slots + mode per lamp
+    shadow_clip:array<mat4x4f,12>,
+    shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved
+    display:array<vec4f,5>, // world::grading::Transform
+    optics:vec4f, // realtime lens or film depth override (0, near, far, -1)
+    solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
+}
+@group(0) @binding(0) var<uniform> f: Frame;
+@group(0) @binding(22) var sky_image:texture_2d<f32>;
+@group(0) @binding(23) var sky_sampler:sampler;
+const PI = 3.14159265;
+const TAU = 6.28318531;
+fn sat(x:f32) -> f32 { return clamp(x,0.0,1.0); }
+fn reflection_exit(volume:ReflectionBox,p:vec3f,d:vec3f)->f32{
+    let rel=p-volume.center_fade.xyz;
+    let wall=volume.extent_gain.xyz-sign(d)*rel;
+    let step=select(vec3f(1e16),wall/max(abs(d),vec3f(1e-7)),abs(d)>vec3f(1e-7));
+    return min(step.x,min(step.y,step.z));
+}
+fn sq(x:f32) -> f32 {return x*x;}
+fn rgb(x:vec3f) -> vec3f { return x*x; }
+fn luma(c:vec3f) -> f32 {return dot(c,vec3f(.2126,.7152,.0722));}
+fn uv_for(clip:vec4f) -> vec2f {return clip.xy/max(clip.w,.000001)*vec2f(.5,-.5)+.5;}
+// Film views use a physical aperture instead of the realtime lens blur.
+// In that path the lens block also supplies directed near/far depth planes.
+// The rest of the frame ABI stays unchanged.
+fn film_depth_override()->bool{return f.optics.w<0.;}
+fn camera_near()->f32{return select(.07,f.optics.y,film_depth_override());}
+fn film_axial(z:f32)->f32{
+    let n=f.optics.y;let far=f.optics.z;
+    return n*far/(n+(1.-z)*(far-n));
+}
+fn film_near_along(ray:vec3f)->f32{
+    if !film_depth_override(){return 0.;}
+    return f.optics.y/max(1e-7,dot(ray,normalize(f.view.xyz-f.eye.xyz)));
+}
+fn film_ray(uv:vec2f)->vec3f{
+    let xy=(uv-.5)*vec2f(2.,-2.)-f.lens.yz;
+    return normalize(f.view.xyz-f.eye.xyz)+f.inv_clip[0].xyz*xy.x+f.inv_clip[1].xyz*xy.y;
+}
+fn point(uv:vec2f,depth:f32) -> vec3f {
+    // Computing the axial distance before adding translation avoids cancellation
+    // at a large far/near ratio and keeps the no-geometry depth exactly at far.
+    if film_depth_override(){return f.eye.xyz+film_ray(uv)*film_axial(depth);}
+    let pos=f.inv_clip*vec4f((uv-.5)*vec2f(2.,-2.),depth,1.);
+    return pos.xyz/max(pos.w,.0000001);
+}
+fn hash2(v:vec2f) -> f32 {
+    var a=fract(vec3f(v.xyx)*vec3f(.1031,.1030,.0973));
+    a+=dot(a,a.yzx+33.33);
+    return fract((a.x+a.y)*a.z);
+}
+fn hash1(x:f32) -> f32 {return hash2(vec2f(x,x*.9123));}
+fn noise(p:vec2f)->f32{
+   let cell=floor(p);
+   let t=fract(p);
+   let u=t*t*(3.-2.*t);
+   return mix(mix(hash2(cell),hash2(cell+vec2f(1.,0.)),u.x),
+       mix(hash2(cell+vec2f(0.,1.)),hash2(cell+1.),u.x),u.y);
+}
+fn fbm(p:vec2f)->f32 {
+    let w=mat2x2f(1.6,1.2,-1.2,1.6);
+    let b=w*p+3.11;
+    let c=w*b-2.25;
+    return noise(p)*.52+noise(b)*.27+noise(c)*.144+noise(w*c)*.066;
+}
+fn sunlight()->vec3f{
+    return f.direct.rgb+f.storm.y*vec3f(4.12,4.84,6.25);
+}
+fn sky_factor()->f32{return f.direct.w;}
+fn sky_ambient()->vec3f{
+    let avg=select(vec3f(1.),max(vec3f(0.),f.sky_diffuse[0].xyz),(oe_has(oe_sky_image)&&f.sky.w>.5));
+    return f.zenith.rgb*avg*f.sky.z;
+}
+// Intersect the same moving high cloud layer for overhead coverage, visible
+// sky and light shafts. Keep the broad first octave for receiver shading.
+fn cloud_uv(p:vec3f,d:vec3f)->vec2f{
+    let hit=p.xz+d.xz*max(24.,580.+f.aerial.z-p.y)/max(.05,d.y);
+    return (hit-vec2f(2.05,-.89)*f.eye.w*f.weather.x)*.0025;
+}
+fn cloud_shadow(p:vec3f)->f32{
+    let field=noise(cloud_uv(p,f.sun.xyz));
+    var shadow=1.-smoothstep(.58-.4*f.weather.y,.86,field)*f.weather.y*.52-f.weather.z*.24;
+    // Cheap sun-ray chord for probe and forward illumination. The view
+    // integral uses the eroded 3D density field in the composition pass.
+    for(var i=0u;oe_has(oe_air_cells)&&i<f.air_counts.x;i++){
+        let cell=f.air[i];
+        let origin=(p-cell.center.xyz)/cell.radius.xyz;
+        let u=f.sun.xyz/cell.radius.xyz;
+        let a=dot(u,u);let b=dot(u,origin);
+        let q=b*b-a*(dot(origin,origin)-1.);
+        if q>0.{
+            let t=max(0.,(-b+sqrt(q))/a)-max(0.,(-b-sqrt(q))/a);
+            let depth=t*cell.radius.w*mix(.15,.42,1.-cell.albedo.w);
+            shadow*=.26+.74*exp(-depth*sat(q/a));
+        }
+    }
+    return shadow;
+}
+fn panorama(v:vec3f,mip:f32)->vec3f{
+    if f.sky.x<1.5{return f.zenith.xyz;}
+    // The compact texture begins at the second logical mip. Bound latitude
+    // to pixel centres so wrapping at the longitude seam cannot mix poles.
+    let base=f32(f.settings.x);
+    let logical=select(mip+base,mip,(oe_has(oe_sky_image)&&f.sky.w>.5));
+    let edge=exp2(clamp(ceil(logical),base,6.))*(1./2048.);
+    let uv=vec2f(.5+atan2(v.z,v.x+.000001)*.159154943+f.sky.y,
+        clamp(acos(clamp(v.y,-1.,1.))*.318309886,edge,1.-edge));
+    let color=textureSampleLevel(sky_image,sky_sampler,uv,max(0.,logical-base)).rgb;
+    return (exp2(color*15.)-1.)*(1./512.)*f.zenith.rgb;
+}
+fn environment_lobe(v:vec3f,rough:f32)->vec3f{
+    let mip=select(rough*rough*5.8,6.*sqrt(sat(rough)),(oe_has(oe_sky_image)&&f.sky.w>.5));
+    return panorama(v,mip)*f.sky.z;
+}
+fn environment_diffuse(n:vec3f)->vec3f{
+    if (!oe_has(oe_sky_image)||f.sky.w<.5){
+        // Hemispherical approximation outside the diffuse probe grids.
+        // A solid earth occludes the lower hemisphere, a void does not.
+        let openness=select(.5+.5*n.y,1.,f.trail.w>.5);
+        return sky_ambient()*mix(.22,1.,sat(openness));
+    }
+    let yaw=f.sky.y*TAU;
+    let x=cos(yaw)*n.x-sin(yaw)*n.z;
+    let y=n.y;
+    let z=sin(yaw)*n.x+cos(yaw)*n.z;
+    let a=f.sky_diffuse[0].rgb+f.sky_diffuse[1].rgb*x+f.sky_diffuse[2].rgb*y+f.sky_diffuse[3].rgb*z;
+    let b=f.sky_diffuse[4].rgb*(x*y)+f.sky_diffuse[5].rgb*(y*z)+f.sky_diffuse[6].rgb*(z*x);
+    let c=f.sky_diffuse[7].rgb*(3.*y*y-1.)+f.sky_diffuse[8].rgb*(x*x-z*z);
+    return max(vec3f(0.),a+b+c)*f.zenith.rgb*f.sky.z;
+}
+fn environment_brdf(nv:f32,r:f32,f0:vec3f)->vec3f{
+    // The 128×64 radiance level holds two 64-square integrals in alpha.
+    let p=(clamp(vec2f(nv,r),vec2f(0.),vec2f(1.))*63.+.5)/vec2f(128.,64.);
+    let lod=4.-f32(f.settings.x);
+    let a=textureSampleLevel(sky_image,sky_sampler,p,lod).a;
+    let b=textureSampleLevel(sky_image,sky_sampler,p+vec2f(.5,0.),lod).a;
+    return f0*a+b;
+}
+fn integrated_sky(v:vec3f)->vec3f{
+    let size=vec2f(textureDimensions(sky_image,0));
+    let t=vec2f((1.-dot(v,f.sun.xyz))*.5,v.y);
+    let uv=(.5+sqrt(clamp(t,vec2f(0.),vec2f(1.)))*(size-1.))/size;
+    return textureSampleLevel(sky_image,sky_sampler,uv,0.).rgb;
+}
+fn sky_light(v:vec3f)->vec3f{
+    if (oe_has(oe_sky_image)&&f.sky.x>.5){return panorama(v,select(4.45,3.14,(oe_has(oe_sky_image)&&f.sky.w>.5)))*f.sky.z;}
+    return integrated_sky(v)*f.sky.z;
+}
+fn horizon(v:vec3f)->vec3f{
+    if (oe_has(oe_sky_image)&&f.sky.x>.5){return panorama(v,0.);}
+    return integrated_sky(v);
+}
+fn aerial_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{
+    let h=max(vec2f(0.),vec2f(origin.y,target_p.y)-f.aerial.z)/max(.001,f.aerial.y);
+    let span=abs(h.y-h.x);
+    let density=exp(-min(h.x,h.y))*select(1.-span*.5,(1.-exp(-span))/max(.0001,span),span>.001);
+    return exp(-d*(f.aerial.x*density+f.aerial.w));
+}
+fn atmosphere(p:vec3f,c:vec3f,dir:vec3f,d:f32)->vec3f{
+    let through=aerial_transmittance(f.eye.xyz,p,d);
+    return mix(horizon(dir),c,through);
+}
+struct Quad {
+  @builtin(position) pos:vec4f,
+  @location(0) uv:vec2f,
+}
+@vertex fn fullscreen(@builtin(vertex_index) i:u32)->Quad{
+  let uv=vec2f(f32((i<<1u)&2u),f32(i&2u));
+  var o:Quad;o.pos=vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),1.,1.);o.uv=uv;return o;
+}

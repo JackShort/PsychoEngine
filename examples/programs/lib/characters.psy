@@ -1,0 +1,127 @@
+// Psychoscript authoring helpers. All geometry, bone and fit data comes
+// from public model operations at the requested revision.
+async function calibrateSocket(input) {
+  const {id,anchors}=input
+  if(!id || (!input.role === !input.node)) throw new Error("Choose a body and one parent node or role")
+  if(!anchors || anchors.length<1 || anchors.length>8) throw new Error("Choose 1 to 8 anchor nodes")
+  const profile=input.profile||{}
+  const sockets={...(profile.sockets||{})}
+  const parent=input.role?{role:input.role}:{node:input.node}
+  const probes=[]
+  const add=(spec)=>{
+    const name="socketProbe"+probes.length
+    if(sockets[name]) throw new Error("Reserved probe name "+name)
+    sockets[name]=spec
+    probes.push(name)
+  }
+  add(parent)
+  for(const node of anchors) add({node})
+  const request={...(input.pose||{}),id,profile:{...profile,sockets},revision:input.revision||ctx.revision,
+      table:"sockets",limit:64}
+  const trial=await call("models.character",request)
+  if(!trial.compatible || trial.truncated) throw new Error("Cannot sample all landmarks")
+  const samples=probes.map(key=>trial.rows.find(j=>j.id===key))
+  const m=samples[0].matrix
+  const x=m.slice(0,3),y=m.slice(4,7),z=m.slice(8,11)
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+  const length=a=>Math.sqrt(dot(a,a))
+  const unit=a=>{
+    const n=length(a)
+    if(a.length!==3 || !(n>1e-7)) throw new Error("Degenerate socket axis")
+    return a.map(v=>v/n)
+  }
+  const det=dot(x,cross(y,z))
+  if(Math.abs(det)<1e-8) throw new Error("Singular parent frame")
+  const local=v=>[dot(v,cross(y,z))/det,dot(v,cross(z,x))/det,dot(v,cross(x,y))/det]
+  const origin=samples[0].position
+  const ray=[0,0,0]
+  for(let i=1;i<samples.length;i++)
+    for(let j=0;j<3;j++) ray[j]+=(samples[i].position[j]-origin[j])/anchors.length
+  const shift=input.shift||[0,0,0]
+  const fraction=input.fraction===undefined?1:input.fraction
+  if(shift.length!==3 || !(fraction>=0 && fraction<=4)) throw new Error("Invalid fitted shift or fraction")
+  const delta=ray.map((v,i)=>v*fraction+shift[i])
+  const a=unit(input.axis||[0,-1,0])
+  const b=unit(local(input.direction||ray))
+  let vector=cross(a,b)
+  let scalar=1+dot(a,b)
+  if(scalar<1e-7){
+    // Resolve a half turn with a stable perpendicular, including mirrored rigs.
+    vector=unit(cross(a,Math.abs(a[0])<.75?[1,0,0]:[0,1,0]))
+    scalar=0
+  }
+  const n=Math.sqrt(dot(vector,vector)+scalar*scalar)
+  const rotation=[...vector,scalar].map(v=>v/n)
+  return {socket:{...parent,offset:local(delta),rotation,accepts:input.accepts||[]},
+    anchor:origin.map((v,i)=>v+delta[i]),landmarkDistance:length(ray),
+    fittedPose:{clip:trial.pose.clip,seconds:trial.pose.seconds},reference:trial.summary.skeleton.reference}
+}
+
+async function sampleOutfit(request, poses, options={}) {
+  if(!poses.length||poses.length>16) throw new Error("Choose 1 to 16 sample poses")
+  const levels=options.levels||["coarse","fine"]
+  if(!levels.length||levels.length>2) throw new Error("Choose one or both geometry levels")
+  const limits=options.limits||{}
+  const rows=[]
+  const maxima={}
+  let complete=true,pass=true
+  for(const pose of poses) for(const lod of levels) {
+    const fit=await call("models.character",{revision:ctx.revision,...request,...pose,lod,table:"fit",limit:32})
+    if(!fit.compatible || fit.truncated) throw new Error("Cannot evaluate all outfit parts")
+    for(const item of fit.rows){
+      const slot=item.slot
+      const threshold=limits[slot]===undefined?0:limits[slot]
+      const crossings=item.crossingPartTriangles
+      const ok=item.complete && crossings<=threshold
+      rows.push({slot,lod,clip:fit.pose.clip,seconds:fit.pose.seconds,complete:item.complete,
+        tested:item.testedPartTriangles,crossings,threshold,pass:ok,
+        sample:item.examples.length?item.examples[0]:null})
+      maxima[slot]=Math.max(maxima[slot]||0,crossings)
+      if(!item.complete) complete=false
+      if(!ok) pass=false
+    }
+  }
+  return {complete,pass,maxima,rows}
+}
+
+// Locate a transition between penetration and clear separation. Use a
+// short outward sweep over a single surface, such as an item handle.
+// The bracket is measured along the chosen axis, not the contact normal.
+async function seatAttachment(input) {
+  const {id,socket,item,axis,reach}=input
+  const steps=input.steps||7
+  const reserve=input.reserve||0
+  const poses=input.poses||[{}]
+  const levels=input.levels||["fine"]
+  if(!socket||!item||!axis||axis.length!==3||!(reach>0&&reach<=1&&reserve>=0&&reserve<reach))
+    throw new Error("Supply a socket, item, outward axis and 0–1 m reach")
+  if(!(steps>=1&&steps<=10&&steps===Math.floor(steps)) || !(poses.length*levels.length<=4))
+    throw new Error("Choose 1–10 steps and at most four pose and LOD combinations")
+  const n=Math.sqrt(axis[0]**2+axis[1]**2+axis[2]**2)
+  if(!(n>1e-7)) throw new Error("Degenerate outward axis")
+  const shift=socket.offset||[0,0,0]
+  const at=distance=>({...socket,offset:shift.map((x,i)=>x+distance*axis[i]/n)})
+  const trial=async distance=>{
+    const profile=input.profile||{}
+    const request={id,revision:input.revision||ctx.revision,
+      profile:{...profile,sockets:{...(profile.sockets||{}),mount:at(distance)}},
+      parts:{trial:{...item,socket:"mount"}}}
+    const test=await sampleOutfit(request,poses,{levels})
+    if(!test.complete || test.maxima.trial===undefined) throw new Error("Incomplete contact scan")
+    return test.maxima.trial
+  }
+  let a=0,b=reach
+  const start=await trial(a)
+  if(start===0 || await trial(b)!==0)
+    throw new Error("Start inside the contact patch and end clear of it")
+  for(let i=0;i<steps;i++){
+    const mid=(a+b)*.5
+    if(await trial(mid)>0) a=mid
+    else b=mid
+  }
+  const outward=b+reserve
+  if(outward>reach || (reserve>0 && await trial(outward)>0))
+    throw new Error("No clear room for the requested contact reserve")
+  return {socket:at(outward),outward,interval:[a,b],reserve,precision:b-a,initialCrossings:start}
+}

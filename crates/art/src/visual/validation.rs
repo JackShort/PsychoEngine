@@ -1,0 +1,236 @@
+//! Keep the model, part index and offending field on the public error path.
+//! Proxy boxes only exist during scene cooking. An imported mesh may have
+//! passed every other check before a defect is found in one generated box.
+use super::{Finish, Model, Piece};
+use std::fmt::Display;
+
+impl Model {
+    pub(super) fn issue(&self, part: usize, message: impl Display) -> String {
+        let node = match self.pieces[part].node {
+            None => "unbound".into(),
+            Some(i) => match self.rig.nodes.get(i) {
+                None => format!("{i} (missing)"),
+                Some(n) => format!("{i} {:?}", n.name.chars().take(96).collect::<String>()),
+            },
+        };
+        let source = if self.source.is_empty() {
+            "<embedded>".into()
+        } else {
+            self.source.chars().take(128).collect::<String>()
+        };
+        format!("invalid model part in asset {source:?}, part {part}, node {node}, {message}")
+    }
+    pub(super) fn checked_end(
+        &self,
+        index: usize,
+        piece: &Piece,
+        total: usize,
+    ) -> Result<usize, String> {
+        let fault = |msg: String| self.issue(index, msg);
+        let end = piece.first.checked_add(piece.count).ok_or_else(|| {
+            fault(format!(
+                "first {} plus count {} overflows u32",
+                piece.first, piece.count
+            ))
+        })? as usize;
+        if piece.count == 0 || piece.count % 3 != 0 || end > total {
+            return Err(fault(format!(
+                "indices {}..{end} with count {} require complete triangles inside 0..{total}",
+                piece.first, piece.count
+            )));
+        }
+        if piece.node.is_some_and(|i| i >= self.rig.nodes.len()) {
+            return Err(fault(format!(
+                "node index outside 0..{}",
+                self.rig.nodes.len()
+            )));
+        }
+        if let Some(s) = piece.skin
+            && s >= self.rig.skins.len()
+        {
+            return Err(fault(format!(
+                "skin {s} outside 0..{}",
+                self.rig.skins.len()
+            )));
+        }
+        if piece.boxes.len() > super::MAX_PROXY_BOXES {
+            return Err(fault(format!(
+                "boxes count {} exceeds {}",
+                piece.boxes.len(),
+                super::MAX_PROXY_BOXES
+            )));
+        }
+        for (b, [lo, hi]) in piece.boxes.iter().enumerate() {
+            if let Some((axis, a, z)) = invalid_bounds(lo, hi) {
+                return Err(fault(format!(
+                    "boxes[{b}].{axis} needs finite ordered bounds, min {a:?}, max {z:?}"
+                )));
+            }
+        }
+        piece.material.validate_fields().map_err(fault)?;
+        if let Some((axis, a, z)) = invalid_bounds(&piece.min, &piece.max) {
+            return Err(fault(format!(
+                "bounds.{axis} needs finite ordered bounds, min {a:?}, max {z:?}"
+            )));
+        }
+        Ok(end)
+    }
+}
+fn invalid_bounds(lo: &[f32; 3], hi: &[f32; 3]) -> Option<(char, f32, f32)> {
+    for (k, label) in ['x', 'y', 'z'].into_iter().enumerate() {
+        if !lo[k].is_finite() || !hi[k].is_finite() || lo[k] > hi[k] {
+            return Some((label, lo[k], hi[k]));
+        }
+    }
+    None
+}
+impl Finish {
+    fn validate_fields(&self) -> Result<(), String> {
+        fn range(field: &str, v: f32, lo: f32, hi: f32) -> Result<(), String> {
+            if !(lo..=hi).contains(&v) {
+                return Err(format!("material.{field} is {v:?}, expected {lo}..={hi}"));
+            }
+            Ok(())
+        }
+        for (field, values, hi) in [
+            ("color", &self.color[..], 1.),
+            ("average", &self.average[..], 1.),
+            (
+                "emissiveAverage",
+                self.emissive_average.as_ref().map_or(&[][..], |c| &c[..]),
+                1.,
+            ),
+            ("glow", &self.glow[..], 4096.),
+        ] {
+            for (i, &v) in values.iter().enumerate() {
+                if !(0.0..=hi).contains(&v) {
+                    return Err(format!("material.{field}[{i}] is {v:?}, expected 0..={hi}"));
+                }
+            }
+        }
+        range("roughness", self.roughness, 0., 1.)?;
+        range("metallic", self.metallic, 0., 1.)?;
+        range("cutoff", self.cutoff, 0., 1.)?;
+        if let Some(s) = self.shading
+            && !s.valid()
+        {
+            return Err(format!(
+                "material.shading requires weight and roughness in 0..=1 and ior in 1..=2.5, got {:?}, {:?}, {:?}",
+                s.weight, s.roughness, s.ior
+            ));
+        }
+        if !self.repeat.is_finite() {
+            return Err(format!(
+                "material.repeat is {:?}, expected a finite factor",
+                self.repeat
+            ));
+        }
+        let layers = crate::material::MAX_LAYERS as u32;
+        for (field, slot) in [
+            ("texture", self.texture),
+            ("emissiveMap", self.emissive_map),
+        ] {
+            if let Some(i) = slot
+                && i >= layers
+            {
+                return Err(format!("material.{field} index {i} is outside 0..{layers}"));
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visual::{Catalog, Detail, ModelVertex, Node, Stream};
+
+    fn fixture() -> (Model, Stream) {
+        let mut m = Model {
+            source: "arch-lintel".into(),
+            ..Default::default()
+        };
+        m.rig.nodes.push(Node {
+            name: "beam".into(),
+            ..Default::default()
+        });
+        for i in 0..2 {
+            m.pieces.push(Piece {
+                first: i * 3,
+                count: 3,
+                node: Some(0),
+                ..Default::default()
+            });
+        }
+        let stream = Stream {
+            vertices: vec![ModelVertex::default(); 3],
+            indices: vec![0, 1, 2, 0, 1, 2],
+            ..Default::default()
+        };
+        m.validate(&stream).unwrap();
+        (m, stream)
+    }
+    #[test]
+    fn a_generated_proxy_error_identifies_the_asset_node_box_and_axis() {
+        let (mut m, s) = fixture();
+        let zero = [[0.; 3]; 2];
+        m.pieces[1].boxes = vec![zero, zero, zero];
+        m.pieces[1].boxes[2][0][1] = 0.32500002;
+        m.pieces[1].boxes[2][1][1] = 0.325;
+        let error = Catalog {
+            models: vec![m],
+            slots: vec![0],
+            ..Default::default()
+        }
+        .validate(&s)
+        .unwrap_err();
+        for key in [
+            "arch-lintel",
+            "part 1",
+            "node 0",
+            "beam",
+            "boxes[2].y",
+            "0.32500002",
+            "0.325",
+        ] {
+            assert!(error.contains(key), "missing {key} in {error}");
+        }
+    }
+    #[test]
+    fn malformed_index_material_bounds_and_details_retain_context() {
+        let (mut m, s) = fixture();
+        let check = |m: &Model, key: &str| {
+            let e = m.validate(&s).unwrap_err();
+            assert!(
+                e.contains("arch-lintel") && e.contains("part 1") && e.contains(key),
+                "{e}"
+            );
+        };
+        m.pieces[1].node = Some(3);
+        check(&m, "node 3 (missing)");
+        m.pieces[1].node = None;
+        m.pieces[1].material.color[3] = f32::NAN;
+        check(&m, "material.color[3]");
+        m.pieces[1].material.color[3] = 1.;
+        m.pieces[1].material.texture = Some(9999);
+        check(&m, "material.texture");
+        m.pieces[1].material.texture = None;
+        m.pieces[1].max[2] = -1.;
+        check(&m, "bounds.z");
+        m.pieces[1].max[2] = 0.;
+        m.pieces[1].count = u32::MAX;
+        check(&m, "overflows");
+        m.pieces[1].count = 2;
+        check(&m, "complete triangles");
+        m.pieces[1].count = 3;
+        m.detail = Some(Detail {
+            page: 32,
+            threshold: 12.,
+            ranges: vec![[0, 3], [1, 3]],
+        });
+        let e = m.validate_detail(&s).unwrap_err();
+        assert!(
+            e.contains("detail range") && e.contains("part 1") && e.contains("arch-lintel"),
+            "{e}"
+        );
+    }
+}

@@ -1,0 +1,196 @@
+//! Fixed-rate procedural audio. The native runner and the portable Wasm
+//! player compile the same bounded graphs to identical stereo PCM sources.
+//! The host supplies sample or simulation timestamps. No device or wall
+//! clock is read while synthesizing, resampling or mixing.
+use crate::{Result, valid_id};
+use glam::{Vec2, Vec3, vec2};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod bank;
+mod dsp;
+mod graph;
+mod sample;
+mod continuous;
+pub use continuous::{MAX_BLOCK, MAX_STREAM_COST, Stream, StreamEvent};
+mod library;
+pub use library::{DSP_GRANT, DSP_VERSION, link_libraries, linked_config, validate_library};
+mod parameters;
+pub use parameters::{MAX_PARAMETERS, Parameter, parameters};
+mod mix;
+mod events;
+pub use events::{EventBank, SoundTimeline};
+mod transport;
+pub use transport::{Cursor, FRACTIONS, SoundSpan, Sources, Status, Transport, sound_spans};
+mod zone;
+pub use zone::{Reverb, Zone, zone_impulse};
+
+pub use bank::{Bank, Binding, Clip};
+pub use mix::{Drop, Listener, Mix, Report, Request, SourceWindow, Trigger, Voice, render};
+
+pub const RATE: u32 = 48000;
+pub const TICK: u32 = RATE / crate::HZ;
+pub const MAX_VOICES: usize = 32;
+pub const MAX_GRAPHS: usize = 32;
+pub const MAX_SAMPLES: u32 = RATE * 30;
+pub const MAX_NODES: usize = 48;
+pub const MAX_FRAMES: u32 = RATE * 48;
+pub const MAX_WORK: u64 = 44_000_000;
+pub const MAX_EVENTS: usize = 1024;
+
+const _: () = assert!(RATE.is_multiple_of(crate::HZ));
+const HZ: f32 = RATE as f32;
+fn default_range() -> f32 {
+    20.
+}
+fn frames(seconds: f32) -> u32 {
+    (seconds * HZ).round() as u32
+}
+
+/// Compatibility for existing Web Audio files, presets and game-specific
+/// presentation data. A graph opts in by name, and no source URL is accepted.
+pub fn validate(audio: &Value) -> Result<()> {
+    parameters(audio)?;
+    if audio.get("graphs").is_some()
+        || audio.get("graphMix").is_some()
+        || audio["cues"]
+            .as_object()
+            .is_some_and(|m| m.values().any(|v| v.get("graph").is_some()))
+        || audio["music"].get("graph").is_some()
+        || audio["ambient"].get("graph").is_some()
+        || audio["ambient"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|b| b.get("graph").is_some()))
+    {
+        Bank::compile(audio)?;
+    }
+    Ok(())
+}
+
+/// Produce the portable declaration shared by graph consumers.
+pub fn runtime_config(play: &crate::Play) -> Result<Value> {
+    linked_config(play,&play.audio)
+}
+
+pub fn validate_play(play: &crate::Play) -> Result<()> {
+    validate(&runtime_config(play)?)
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum Bus {
+    Music,
+    Ambient,
+    #[default]
+    Effects,
+    Dialogue,
+    Ui,
+}
+impl Bus {
+    pub const ALL: [Bus; 5] = [
+        Self::Music,
+        Self::Ambient,
+        Self::Effects,
+        Self::Dialogue,
+        Self::Ui,
+    ];
+    fn priority(self) -> u8 {
+        match self {
+            Self::Dialogue => 3,
+            Self::Ui => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Gains {
+    pub music: f32,
+    pub ambient: f32,
+    pub effects: f32,
+    pub dialogue: f32,
+    pub ui: f32,
+    pub master: f32,
+}
+impl Default for Gains {
+    fn default() -> Self {
+        Self {
+            music: 1.,
+            ambient: 1.,
+            effects: 1.,
+            dialogue: 1.,
+            ui: 1.,
+            master: 1.,
+        }
+    }
+}
+impl Gains {
+    fn at(self, bus: Bus) -> f32 {
+        match bus {
+            Bus::Music => self.music,
+            Bus::Ambient => self.ambient,
+            Bus::Effects => self.effects,
+            Bus::Dialogue => self.dialogue,
+            Bus::Ui => self.ui,
+        }
+    }
+    fn valid(self) -> bool {
+        (0.0..=4.).contains(&self.master)
+            && Bus::ALL.iter().all(|b| (0.0..=4.).contains(&self.at(*b)))
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Routing {
+    pub voices: usize,
+    pub gains: Gains,
+    pub duck: f32,
+    pub zones: Vec<Zone>,
+}
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            voices: MAX_VOICES,
+            gains: Default::default(),
+            duck: 0.34,
+            zones: vec![],
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Levels {
+    pub peak: f32,
+    pub rms: f32,
+    /// Number of channel samples outside the digital full scale.
+    pub clipped: u32,
+}
+#[derive(Default, Clone, Copy)]
+struct Meter {
+    peak: f32,
+    energy: f64,
+    clipped: u32,
+    frames: u32,
+}
+impl Meter {
+    fn measure(&mut self, p: Vec2) {
+        self.peak = self.peak.max(p.abs().max_element());
+        self.energy += f64::from(p.x) * f64::from(p.x) + f64::from(p.y) * f64::from(p.y);
+        self.clipped += u32::from(p.x.abs() > 1.) + u32::from(p.y.abs() > 1.);
+        self.frames += 1;
+    }
+    fn read(self) -> Levels {
+        Levels {
+            peak: self.peak,
+            rms: (self.energy / (2. * f64::from(self.frames.max(1)))).sqrt() as f32,
+            clipped: self.clipped,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

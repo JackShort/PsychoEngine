@@ -1,0 +1,160 @@
+#!/bin/sh
+# PsychoEngine signed release installer. Generated for v@VERSION@.
+set -eu
+umask 077
+export LC_ALL=C
+die() { printf 'PsychoEngine: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "Missing required tool $1"; }
+valid() {
+    # A tag is always a single path component. The installed CLI applies
+    # the full SemVer rules too.
+    case "$1" in ''|*[!A-Za-z0-9.-]*) return 1;; esac
+    [ "${#1}" -le 80 ] && printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$'
+}
+download() {
+    if [ -n "$source_dir" ]; then
+        cp "$source_dir/v$version/$1" "$work/$1"
+    elif [ "$private" = 1 ]; then
+        gh release download "v$version" --repo "$repo" --pattern "$1" --dir "$work"
+    else
+        curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 600 \
+          "https://github.com/$repo/releases/download/v$version/$1" -o "$work/$1"
+    fi
+}
+latest() {
+    if [ -n "$source_dir" ]; then
+        cat "$source_dir/latest"
+    elif [ "$private" = 1 ]; then
+        gh release view --repo "$repo" --json tagName --jq .tagName
+    else
+        url=$(curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 60 \
+            -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") || return 1
+        case "$url" in
+            "https://github.com/$repo/releases/tag/v"*) printf '%s\n' "${url##*/}";;
+            *) return 1;;
+        esac
+    fi
+}
+cleanup() {
+    if [ "$locked" = 1 ]; then rmdir "$prefix/.activation" 2>/dev/null || :; fi
+    if [ -n "$work" ]; then rm -rf -- "$work"; fi
+}
+configure_path() {
+    [ "${PSYCHOENGINE_NO_PATH:-0}" != 1 ] || return 0
+    case ":$PATH:" in *":$prefix/bin:"*) return 0;; esac
+    case "${SHELL:-}" in
+        */zsh) profile="${ZDOTDIR:-$HOME}/.zshrc";;
+        */bash) profile="$HOME/.bashrc"; if [ "$os" = Darwin ] && [ -f "$HOME/.bash_profile" ]; then profile="$HOME/.bash_profile"; fi;;
+        */fish)
+            dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
+            mkdir -p "$dir"
+            profile="$dir/psychoengine.fish"
+            line="fish_add_path '$prefix/bin'";;
+        *) profile="$HOME/.profile";;
+    esac
+    if [ -z "${line:-}" ]; then line="export PATH='$prefix/bin':\"\$PATH\""; fi
+    if [ ! -f "$profile" ] || ! grep -Fqx "$line" "$profile"; then
+        printf '\n# PsychoEngine\n%s\n' "$line" >> "$profile"
+    fi
+    printf 'Open a new terminal or run %s\n' "$line"
+}
+main() {
+    repo=JackShort/PsychoEngine
+    version='@VERSION@'
+    source_dir=${PSYCHOENGINE_RELEASE_DIR:-}
+    private=${PSYCHOENGINE_PRIVATE:-0}
+    prefix=${PSYCHOENGINE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/psychoengine}
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --private) private=1;;
+            --no-path) PSYCHOENGINE_NO_PATH=1;;
+            --help) printf 'Usage: install.sh [VERSION | latest] [--private] [--no-path]\n'; return;;
+            -*) die "Unknown option $1";;
+            *) version=$1;;
+        esac
+        shift
+    done
+    case "$prefix" in /*) ;; *) die 'Use an absolute PSYCHOENGINE_HOME';; esac
+    case "$prefix" in /|*:*|*"'"*|*\\*|*[[:cntrl:]]*) die 'Unsupported installation path';; esac
+    case "$source_dir" in ''|/*) ;; *) die 'Use an absolute PSYCHOENGINE_RELEASE_DIR';; esac
+    if [ '@FIXTURE@' = 1 ] && [ -z "$source_dir" ]; then die 'Local rehearsal installer requires PSYCHOENGINE_RELEASE_DIR'; fi
+    os=$(uname -s)
+    case "$os-$(uname -m)" in
+        Darwin-arm64) target=macos-arm64;;
+        Darwin-x86_64) target=macos-x64;;
+        Linux-x86_64) target=linux-x64;;
+        *) die 'No release for this OS or CPU';;
+    esac
+    for tool in openssl tar awk mktemp; do need "$tool"; done
+    if [ -z "$source_dir" ]; then
+        if [ "$private" = 1 ]; then need gh; else need curl; fi
+    fi
+    if [ "$version" = latest ]; then version=$(latest) || die 'Could not resolve the latest stable release'; fi
+    version=${version#v}
+    valid "$version" || die 'Use a release version such as 0.1.0'
+    archive=psychoengine-$version-$target.tar.gz
+    mkdir -p "$prefix/bin" "$prefix/versions"
+    for dir in "$prefix" "$prefix/bin" "$prefix/versions"; do [ ! -L "$dir" ] || die "Unexpected link $dir"; done
+    work=$(mktemp -d "$prefix/.install.XXXXXXXX")
+    locked=0
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    cat > "$work/public.pem" <<'KEY'
+@PUBLIC_KEY_PEM@
+KEY
+    download SHA256SUMS
+    download SHA256SUMS.sig
+    openssl dgst -sha256 -verify "$work/public.pem" -signature "$work/SHA256SUMS.sig" "$work/SHA256SUMS" >/dev/null ||
+        die 'Release signature verification failed'
+    expected=$(awk -v f="$archive" '$2==f && NF==2 {n++; value=$1} END {if(n!=1)exit 1; print value}' "$work/SHA256SUMS") ||
+        die "No unique signed checksum for $archive"
+    printf '%s\n' "$expected" | grep -Eq '^[a-f0-9]{64}$' || die 'Malformed release checksum'
+    download "$archive"
+    actual=$(openssl dgst -sha256 -r "$work/$archive" | awk '{print $1}')
+    [ "$actual" = "$expected" ] || die "Checksum mismatch for $archive"
+    tar -tzf "$work/$archive" > "$work/files"
+    awk '($0 !~ /^psychoengine\/[A-Za-z0-9_.+\/@-]+$/ || $0 ~ /(^|\/)\.\.?($|\/)/ || seen[$0]++){exit 1}' "$work/files" ||
+        die 'Invalid archive path'
+    tar -tvzf "$work/$archive" > "$work/modes"
+    awk 'substr($0,1,1)!="-"{exit 1}' "$work/modes" || die 'Archive contains a link or special file'
+    tar -xzf "$work/$archive" -C "$work"
+    home="$work/psychoengine"
+    [ -x "$home/bin/pe" ] || die 'Missing native CLI'
+    # Verify the full unpacked inventory and compiled version before activation.
+    (cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$home" "$home/bin/pe" doctor >/dev/null) ||
+        die 'Unpacked engine failed pe doctor'
+    [ "$(cat "$home/VERSION")" = "$version" ] || die 'Wrong version in archive'
+    [ "$(cat "$home/TARGET")" = "$target" ] || die 'Wrong target in archive'
+    mkdir "$prefix/.activation" 2>/dev/null || die 'Another installation or rollback is in progress'
+    locked=1
+    dest="$prefix/versions/$version"
+    [ ! -L "$dest" ] && [ ! -L "$prefix/bin/pe" ] && [ ! -L "$prefix/active" ] || die 'Unexpected link in installation'
+    if [ -d "$dest" ]; then
+        cmp -s "$dest/distribution.json" "$home/distribution.json" || die 'A different build already occupies that version'
+        (cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$dest" "$home/bin/pe" doctor >/dev/null) ||
+            die 'Existing installation is damaged'
+    else
+        mv "$home" "$dest"
+    fi
+    # Keep running games, browser hosts and MCP processes on their original build.
+    if [ ! -f "$prefix/bin/pe" ]; then
+        cp "$dest/bin/pe" "$work/launcher"
+        chmod 755 "$work/launcher"
+        mv "$work/launcher" "$prefix/bin/pe"
+    fi
+    [ -x "$prefix/bin/pe" ] || die 'The pe launcher is not executable'
+    current=
+    if [ -f "$prefix/active" ]; then
+        IFS= read -r current < "$prefix/active"
+        valid "$current" || die 'Invalid existing activation record'
+    fi
+    if [ "$current" != "$version" ]; then
+        printf '%s\n%s\n' "$version" "$current" > "$work/active"
+        mv -f "$work/active" "$prefix/active"
+    fi
+    rmdir "$prefix/.activation"
+    locked=0
+    printf 'PsychoEngine %s installed at %s/bin/pe\n' "$version" "$prefix"
+    configure_path
+}
+main "$@"

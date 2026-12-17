@@ -1,0 +1,254 @@
+//! Checked binary envelope. Fonts and rasterized images are separate from the
+//! stylesheet and portable, stripped Psychoscript program. No browser fonts.
+use super::*;
+const MAGIC: &[u8] = b"PUI0001\n";
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub initial: Value,
+    pub fonts: Fields,
+    pub images: Fields,
+    pub strings: Map<String, Fields>,
+    pub themes: Map<String, Fields>,
+    pub theme: String,
+    pub locale: String,
+    pub entry: String,
+    pub hot_keys: Fields,
+    pub presentation: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<plane::Plane>,
+}
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub size: [u32; 2],
+    pub pixels: Vec<u8>,
+}
+pub struct Package {
+    pub config: Config,
+    pub sheet: css::Sheet,
+    pub code: Vec<u8>,
+    pub fonts: text::Fonts,
+    pub images: Map<String, Image>,
+    pub digest: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Header {
+    config: Config,
+    sheet: css::Sheet,
+    fonts: Vec<String>,
+    images: Vec<(String, [u32; 2])>,
+}
+fn take<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let size = u32::from_le_bytes(
+        src.get(..4)
+            .ok_or("truncated UI record")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let bytes = src.get(4..4 + size).ok_or("truncated UI blob")?;
+    *src = &src[4 + size..];
+    Ok(bytes)
+}
+impl Package {
+    pub fn open(data: &[u8]) -> Result<Self> {
+        if data.len() > 32 * 1024 * 1024 {
+            return Err("UI package exceeds 32 MiB".into());
+        }
+        let mut bytes = data
+            .strip_prefix(MAGIC)
+            .ok_or("invalid UI package header")?;
+        let meta: Header = serde_json::from_slice(take(&mut bytes)?).map_err(|e| e.to_string())?;
+        let code = take(&mut bytes)?.to_vec();
+        let mut fonts = text::Fonts::default();
+        for key in meta.fonts {
+            fonts.add(&key, take(&mut bytes)?.to_vec())?;
+        }
+        if fonts.faces.is_empty() {
+            return Err("UI package needs a font".into());
+        }
+        let mut images = Map::new();
+        for (key, size) in meta.images {
+            let pixels = take(&mut bytes)?;
+            if !size.iter().all(|s| (1..=2048).contains(s))
+                || pixels.len() != (4 * size[0] * size[1]) as usize
+            {
+                return Err("invalid UI image".into());
+            }
+            images.insert(
+                key,
+                Image {
+                    size,
+                    pixels: pixels.to_vec(),
+                },
+            );
+        }
+        if let Some(plane) = &meta.config.plane {
+            plane.check(&meta.config.images)?;
+            plane.check_sizes(|id| images.get(id).map(|v| v.size))?;
+        }
+        if !bytes.is_empty() {
+            return Err("unexpected UI data".into());
+        }
+        Ok(Self {
+            config: meta.config,
+            sheet: meta.sheet,
+            code,
+            fonts,
+            images,
+            digest: blake3::hash(data).to_hex().to_string(),
+        })
+    }
+}
+#[cfg(feature = "compiler")]
+pub mod compiler {
+    use super::*;
+    #[derive(Deserialize)]
+    pub struct Source {
+        pub jsx: String,
+        pub css: String,
+        #[serde(flatten)]
+        pub config: Config,
+    }
+    pub fn compile(value: &Value) -> Result<(Config, css::Sheet, Vec<u8>)> {
+        let Source {
+            jsx,
+            css,
+            mut config,
+        } = serde_json::from_value(value.clone()).map_err(|e| format!("ui/config.json {e}"))?;
+        if config.version == 0 {
+            config.version = 1
+        }
+        if config.initial.is_null() {
+            config.initial = json!({})
+        }
+        if !config.initial.is_object()
+            || config.fonts.len() > 11
+            || config.images.len() > 128
+            || config.strings.len() > 64
+            || config.themes.len() > 32
+        {
+            return Err("invalid UI config or resource budget".into());
+        }
+        if config
+            .themes
+            .values()
+            .flat_map(|v| v.keys())
+            .any(|k| !k.starts_with("--"))
+        {
+            return Err("theme entries must be CSS variables".into());
+        }
+        if let Some(plane) = &config.plane {
+            plane.check(&config.images)?;
+        }
+        let sheet = css::Sheet::parse(&css)?;
+        let src = jsx::transform(&jsx)?;
+        let program = format!(
+            "{}\n{}\nreturn {{step:__frame}}",
+            include_str!("ui.psy"),
+            src
+        );
+        let code = world::cook_rules(&program).map_err(|e| format!("ui/game.jsx {e}"))?;
+        Ok((config, sheet, code))
+    }
+    pub fn svg(bytes: &[u8]) -> Result<Image> {
+        use resvg::{tiny_skia, usvg};
+        if bytes.len() > 512 * 1024 || bytes.starts_with(&[0x1f, 0x8b]) {
+            return Err("UI accepts uncompressed SVG up to 512 KiB".into());
+        }
+        let mut options = usvg::Options::default();
+        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
+        let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| format!("SVG {e}"))?;
+        let size = tree.size();
+        let scale = (1024. / size.width().max(size.height())).min(2.);
+        let width = (size.width() * scale).ceil().clamp(1., 1024.) as u32;
+        let height = (size.height() * scale).ceil().clamp(1., 1024.) as u32;
+        let mut out = tiny_skia::Pixmap::new(width, height).ok_or("SVG allocation")?;
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(scale, scale),
+            &mut out.as_mut(),
+        );
+        let mut pixels = out.take();
+        for c in pixels.chunks_exact_mut(4) {
+            let a = c[3] as u32;
+            if a > 0 {
+                for v in &mut c[..3] {
+                    *v = ((u32::from(*v) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        Ok(Image {
+            size: [width, height],
+            pixels,
+        })
+    }
+    pub fn build(
+        value: &Value,
+        mut font: impl FnMut(&str) -> Result<Vec<u8>>,
+        mut image: impl FnMut(&str) -> Result<Image>,
+    ) -> Result<Vec<u8>> {
+        let (config, sheet, code) = compile(value)?;
+        let mut fonts = vec!["system".to_string()];
+        let primary = match config.fonts.get("system").map(String::as_str) {
+            Some("builtin:mono") => epaint_default_fonts::HACK_REGULAR.to_vec(),
+            Some(id) => font(id)?,
+            None => epaint_default_fonts::UBUNTU_LIGHT.to_vec(),
+        };
+        let mut blobs = vec![code, primary];
+        let mut images = vec![];
+        for (name, id) in &config.fonts {
+            if name=="system" {continue;}
+            let bytes = if id == "builtin:mono" {
+                epaint_default_fonts::HACK_REGULAR.to_vec()
+            } else {
+                font(id)?
+            };
+            fonts.push(name.clone());
+            blobs.push(bytes);
+        }
+        let mut pixels = 0;
+        for (name, id) in &config.images {
+            let item = image(id)?;
+            pixels += item.pixels.len();
+            if pixels > 12 * 1024 * 1024 {
+                return Err("UI images exceed 12 MiB atlas input".into());
+            }
+            images.push((name.clone(), item.size));
+            blobs.push(item.pixels);
+        }
+        if let Some(plane) = &config.plane {
+            plane.check_sizes(|id| images.iter().find(|v| v.0 == id).map(|v| v.1))?;
+        }
+        let header = serde_json::to_vec(&Header {
+            config,
+            sheet,
+            fonts,
+            images,
+        })
+        .map_err(|e| e.to_string())?;
+        let mut out = MAGIC.to_vec();
+        for data in std::iter::once(header).chain(blobs) {
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+        }
+        if out.len() > 32 * 1024 * 1024 {
+            return Err("UI package exceeds 32 MiB".into());
+        }
+        Ok(out)
+    }
+    #[test]
+    fn bytecode() {
+        let v = json!({"jsx":"function Price(p){return <button id={p.id}>{p.children}</button>} function view(u){return <screen id='market'><Price id='trade'>Buy {u.state.cost}</Price></screen>}","css":"button {color:#ccc}","initial":{"cost":24}});
+        let packed = build(&v, |_| unreachable!(), |_| unreachable!()).unwrap();
+        assert!(!packed.windows(13).any(|w| w == b"function view"));
+        let p = Package::open(&packed).unwrap();
+        use world::OrderPolicy;
+        let mut rules = world::Rules::new(&p.code).unwrap();
+        let out = rules
+            .frame(&json!({"state":p.config.initial,"local":{},"events":[]}))
+            .unwrap();
+        assert_eq!(out["tree"][0]["children"][0]["text"], "Buy 24");
+    }
+}

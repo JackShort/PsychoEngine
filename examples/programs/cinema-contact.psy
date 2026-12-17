@@ -1,0 +1,58 @@
+// Measure attachment separation and IK residuals from the resolved pose.
+// Source is the same pinned build, sequence and frame selection as sequence.sample.
+const {source,checks}=ctx.input
+if(!source||!Array.isArray(checks)||checks.length<1||checks.length>8)
+  throw new Error("Supply a sequence source and one to eight attachment checks")
+const subjects=[]
+const results=checks.map((c,i)=>{
+  const expected=c.distanceMeters??0,limit=c.toleranceMeters??.01
+  function bind(id){
+    if(typeof id!=="string"||!id)throw new Error("Expected a binding ID")
+    if(!subjects.includes(id))subjects.push(id)
+  }
+  bind(c.from)
+  if(typeof c.to==="string")bind(c.to)
+  else if(!Array.isArray(c.to)||c.to.length!==3||!c.to.every(v=>Number.isFinite(v)))
+    throw new Error("A target is a binding or a 3D point in metres")
+  if(!Number.isFinite(limit)||limit<0||!Number.isFinite(expected)||expected<0)
+    throw new Error("Distance and tolerance must be nonnegative metres")
+  return {check:i,from:c.from,to:c.to,shot:c.shot??null,expected,limit,views:0,
+    tested:0,missing:0,failed:0,firstMiss:null,worst:null}
+})
+const sample=await call("sequence.sample",{...source,subjects,measures:["screenBounds"]})
+function measure(row){
+  for(const view of row.views){
+    function anchor(id){
+      const s=view.subjects.find(s=>s.id===id)
+      return s&&s.worldAnchor
+    }
+    for(const state of results){
+      if(state.shot!==null&&state.shot!==view.shot)continue
+      state.views++
+      const a=anchor(state.from)
+      const b=typeof state.to==="string"?anchor(state.to):state.to
+      if(!a||!b){
+        state.missing++
+        if(!state.firstMiss)state.firstMiss={frame:row.frame,shot:view.shot,reason:"missing"}
+        continue
+      }
+      const distance=Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])
+      const error=Math.abs(distance-state.expected)
+      state.tested++
+      const point={frame:row.frame,shot:view.shot,distance,error}
+      if(!state.worst||error>state.worst.error)state.worst=point
+      if(error>state.limit){
+        state.failed++
+        if(!state.firstMiss)state.firstMiss={...point,reason:"tolerance"}
+      }
+    }
+  }
+}
+const data=sample.rows?sample:(await call("artifact.read",{id:sample.artifact})).data
+if(data.rows)for(const row of data.rows)measure(row)
+else for(const page of data.pages){
+  const rows=(await call("artifact.read",{id:page.artifact})).data.rows
+  for(const row of rows)measure(row)
+}
+return {pass:results.every(r=>r.views>0&&!r.missing&&!r.failed),
+  take:sample.take,measurements:sample.artifact,coverage:sample.coverage,units:"m",results}

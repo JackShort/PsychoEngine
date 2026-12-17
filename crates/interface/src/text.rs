@@ -1,0 +1,284 @@
+//! Shared Unicode layout. Rustybuzz supplies advances and positioned glyphs.
+//! Bidi runs and line-breaking are computed before any rendering occurs.
+use super::{Map, Result, Set, layout::Text};
+use rustybuzz::{Direction, Face, UnicodeBuffer};
+use std::{ops::Range, rc::Rc};
+use unicode_bidi::{BidiInfo, Level};
+mod atlas;
+pub use atlas::Raster;
+#[cfg(feature = "compiler")]
+pub use atlas::bake;
+pub struct Font {
+    pub name: String,
+    bytes: Vec<u8>,
+    pub raster: Raster,
+}
+#[derive(Clone, Default, Debug)]
+pub struct Glyph {
+    pub font: usize,
+    pub index: u16,
+    pub pos: [f32; 2],
+}
+#[derive(Clone, Default, Debug)]
+pub struct Line {
+    pub width: f32,
+    pub glyphs: Vec<Glyph>,
+    /// Logical UTF-8 offsets with visual pen coordinates. Only editable
+    /// lines retain this data. The leading edge is on the right in RTL runs.
+    pub(crate) clusters: Vec<Cluster>,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Cluster {
+    pub byte: usize,
+    pub from: f32,
+    pub to: f32,
+}
+#[derive(Clone, Default, Debug)]
+pub struct Paragraph {
+    pub size: [f32; 2],
+    pub lines: Vec<Line>,
+    pub missing: Set<char>,
+}
+#[derive(Default)]
+pub struct Fonts {
+    pub faces: Vec<Font>,
+    cache: Map<String, Rc<Paragraph>>,
+    count: usize,
+}
+impl Fonts {
+    /// The same portable face used when compiling a UI package. Host-side
+    /// review sheets can shape labels without depending on system fonts.
+    #[cfg(feature = "compiler")]
+    pub fn portable() -> Result<Self> {
+        let mut fonts = Self::default();
+        fonts.add("system", epaint_default_fonts::UBUNTU_LIGHT.into())?;
+        Ok(fonts)
+    }
+    pub fn add(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
+        if bytes.len() > 8 * 1024 * 1024
+            || self.faces.len() >= 12
+            || self.faces.iter().any(|f| f.name == name)
+            || name.is_empty()
+            || name.len() > 128
+        {
+            return Err(format!("invalid or duplicate font {name}"));
+        }
+        let (bytes, raster) = Raster::load(bytes, name)?;
+        self.faces.push(Font {
+            name: name.into(),
+            bytes,
+            raster,
+        });
+        self.cache.clear();
+        Ok(())
+    }
+    pub fn paragraph(&mut self, text: &str, style: &Text, width: f32) -> Rc<Paragraph> {
+        let w = if !style.wrap {
+            f32::INFINITY
+        } else {
+            width.max(0.)
+        };
+        let key = format!("{text:?}|{style:?}|{w:.2}");
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let mut result = Paragraph::default();
+        let preferred = style
+            .family
+            .split(',')
+            .filter_map(|name| {
+                self.faces
+                    .iter()
+                    .position(|f| f.name == name.trim().trim_matches(['\'', '"']))
+            })
+            .collect::<Vec<_>>();
+        let fc = |ch: char| {
+            preferred
+                .iter()
+                .copied()
+                .chain(0..self.faces.len())
+                .find(|i| self.faces[*i].raster.lookup_glyph_index(ch) != 0)
+        };
+        let mut missing = Set::new();
+        let mut shape = |text: &str| -> Line {
+            let mut line = Line::default();
+            if text.is_empty() || self.faces.is_empty() {
+                return line;
+            }
+            let bidi = BidiInfo::new(
+                text,
+                Some(if style.rtl {
+                    Level::rtl()
+                } else {
+                    Level::ltr()
+                }),
+            );
+            for para in &bidi.paragraphs {
+                let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+                for run in runs {
+                    if run.is_empty() {
+                        continue;
+                    }
+                    let rtl = levels[run.start].is_rtl();
+                    let mut spans = Vec::<(usize, Range<usize>)>::new();
+                    for (pos, ch) in text[run.clone()].char_indices() {
+                        let idx = fc(ch).unwrap_or_else(|| {
+                            if !ch.is_control()
+                                && !matches!(ch, '\u{200d}' | '\u{200c}' | '\u{fe0f}')
+                            {
+                                missing.insert(ch);
+                            }
+                            preferred.first().copied().unwrap_or(0)
+                        });
+                        let offset = run.start + pos;
+                        let end = offset + ch.len_utf8();
+                        if let Some((base, part)) = spans.last_mut()
+                            && *base == idx
+                        {
+                            part.end = end
+                        } else {
+                            spans.push((idx, offset..end))
+                        }
+                    }
+                    if rtl {
+                        spans.reverse()
+                    }
+                    for (idx, part) in spans {
+                        let font = &self.faces[idx];
+                        let face = Face::from_slice(&font.bytes, 0).unwrap();
+                        let mut buf = UnicodeBuffer::new();
+                        buf.push_str(&text[part.clone()]);
+                        buf.set_direction(if rtl {
+                            Direction::RightToLeft
+                        } else {
+                            Direction::LeftToRight
+                        });
+                        if let Ok(lang) = style.lang.parse() {
+                            buf.set_language(lang)
+                        }
+                        buf.guess_segment_properties();
+                        let glyphs = rustybuzz::shape(&face, &[], buf);
+                        let scale = style.size / face.units_per_em() as f32;
+                        let baseline = (style.line
+                            + (face.ascender() as f32 + face.descender() as f32) * scale)
+                            * 0.5;
+                        for (g, p) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
+                            let start = line.width;
+                            let px = line.width + p.x_offset as f32 * scale;
+                            let py = baseline - p.y_offset as f32 * scale;
+                            line.glyphs.push(Glyph {
+                                font: idx,
+                                index: g.glyph_id as u16,
+                                pos: [px, py],
+                            });
+                            if p.x_advance != 0 {
+                                line.width += p.x_advance as f32 * scale + style.letter
+                            }
+                            if style.editable {
+                                let byte = part.start + g.cluster as usize;
+                                if let Some(last) =
+                                    line.clusters.last_mut().filter(|c| c.byte == byte)
+                                {
+                                    if rtl {
+                                        last.from = line.width;
+                                    } else {
+                                        last.to = line.width;
+                                    }
+                                } else {
+                                    let (from, to) = if rtl {
+                                        (line.width, start)
+                                    } else {
+                                        (start, line.width)
+                                    };
+                                    line.clusters.push(Cluster { byte, from, to });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !line.glyphs.is_empty() {
+                line.width = (line.width - style.letter).max(0.)
+            }
+            if let Some(last) = line.clusters.last_mut() {
+                if last.from > last.to {
+                    last.from = line.width;
+                } else {
+                    last.to = line.width;
+                }
+                line.clusters.sort_unstable_by_key(|c| c.byte);
+            }
+            line
+        };
+        for hard in text.split('\n') {
+            let full = shape(hard);
+            if full.width <= w + 0.01 || hard.is_empty() {
+                result.lines.push(full);
+                continue;
+            }
+            let mut start = 0;
+            let mut previous = 0;
+            let mut advance = 0.;
+            for (i, _) in unicode_linebreak::linebreaks(hard) {
+                let unit = &hard[previous..i];
+                let piece = shape(unit);
+                let end_space = if unit.ends_with(' ') {
+                    shape(" ").width
+                } else {
+                    0.
+                };
+                if advance + piece.width - end_space > w + 0.01 && start < previous {
+                    result.lines.push(shape(hard[start..previous].trim_end()));
+                    start = previous;
+                    advance = 0.;
+                }
+                advance += piece.width;
+                previous = i;
+            }
+            if start < hard.len() {
+                result.lines.push(shape(hard[start..].trim_end()))
+            }
+        }
+        result.missing = missing;
+        result.size = [
+            result
+                .lines
+                .iter()
+                .map(|l| l.width)
+                .fold(0., f32::max)
+                .ceil(),
+            (result.lines.len() as f32 * style.line).ceil(),
+        ];
+        if self.cache.len() >= 1024 || self.count + text.len() > 1024 * 1024 {
+            self.cache.clear();
+            self.count = 0
+        }
+        self.count += text.len();
+        let result = Rc::new(result);
+        self.cache.insert(key, result.clone());
+        result
+    }
+}
+#[cfg(all(test, feature = "compiler"))]
+#[test]
+fn shape_wrap_and_report() {
+    let mut f = Fonts::default();
+    f.add("system", epaint_default_fonts::UBUNTU_LIGHT.into())
+        .unwrap();
+    let s = Text {
+        size: 18.,
+        line: 22.,
+        wrap: true,
+        lang: "en".into(),
+        ..Default::default()
+    };
+    let a = f.paragraph("Carried items", &s, 500.);
+    assert!(a.size[0] > 48. && a.lines.len() == 1);
+    let b = f.paragraph("Carried items", &s, 60.);
+    assert_eq!(b.lines.len(), 2);
+    assert!(
+        f.paragraph("A\u{10ffff}", &s, 64.)
+            .missing
+            .contains(&'\u{10ffff}')
+    );
+}

@@ -1,0 +1,146 @@
+# PsychoEngine installer for Windows x64. This file is generated for v@VERSION@.
+[CmdletBinding()]
+param([Parameter(Position=0)][string]$Version='@VERSION@',
+      [switch]$PrivateRepo, [switch]$NoPath)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Repository = 'JackShort/PsychoEngine'
+$PrivateRepo = $PrivateRepo -or $env:PSYCHOENGINE_PRIVATE -eq '1'
+$Store = $env:PSYCHOENGINE_RELEASE_DIR
+$Root = $env:PSYCHOENGINE_HOME
+if (!$Root) { $Root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PsychoEngine' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use install.sh on macOS or Linux' }
+$Architecture = $env:PROCESSOR_ARCHITEW6432
+if (!$Architecture) { $Architecture = $env:PROCESSOR_ARCHITECTURE }
+if ($Architecture -ne 'AMD64') { throw 'This release requires Windows x64' }
+if ($Root -notmatch '^[A-Za-z]:[\\/]' -or $Root -match '[;\r\n]') { throw 'Use an absolute local PSYCHOENGINE_HOME' }
+if ($Store -and $Store -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local PSYCHOENGINE_RELEASE_DIR' }
+if ('@FIXTURE@' -eq '1' -and !$Store) { throw 'Rehearsal installer requires PSYCHOENGINE_RELEASE_DIR' }
+$Root = [IO.Path]::GetFullPath($Root)
+$Bin = Join-Path $Root 'bin'
+$Versions = Join-Path $Root 'versions'
+$Active = Join-Path $Root 'active'
+$Lock = Join-Path $Root '.activation'
+$Work = Join-Path $Root ('.install.' + [guid]::NewGuid().ToString('N'))
+$ArchiveTarget = 'windows-x64'
+function Assert-RegularPath([string]$Path) {
+    if ((Test-Path -LiteralPath $Path) -and ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected link $Path"
+    }
+}
+function Test-ReleaseVersion([string]$Text) {
+    return ($Text.Length -le 80 -and $Text -cmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?\z')
+}
+function Receive-ReleaseAsset([string]$Name) {
+    $File = Join-Path $Work $Name
+    if ($Store) {
+        [IO.File]::Copy((Join-Path $Store "v$Version\$Name"),$File)
+    } elseif ($PrivateRepo) {
+        & gh release download "v$Version" --repo $Repository --pattern $Name --dir $Work
+        if ($LASTEXITCODE -ne 0) { throw "gh could not obtain $Name" }
+    } else {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$Repository/releases/download/v$Version/$Name" -OutFile $File
+    }
+}
+if ($Version -ceq 'latest') {
+    if ($Store) { $Version = [IO.File]::ReadAllText((Join-Path $Store 'latest')).Trim() }
+    elseif ($PrivateRepo) {
+        $Version = & gh release view --repo $Repository --json tagName --jq .tagName
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve private release with gh' }
+    } else {
+        $Version = (Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest").tag_name
+    }
+}
+$Version = $Version -creplace '^v',''
+if (!(Test-ReleaseVersion $Version)) { throw 'Use a version such as 0.1.0' }
+$Archive = "psychoengine-$Version-$ArchiveTarget.zip"
+foreach ($Path in @($Root,$Bin,$Versions,$Active,(Join-Path $Bin 'pe.exe'))) { Assert-RegularPath $Path }
+foreach ($Folder in @($Root,$Bin,$Versions,$Work)) { [void][IO.Directory]::CreateDirectory($Folder) }
+$HaveLock = $false
+$OriginalState = $env:ENGINE_STATE
+$OriginalHome = $env:ENGINE_HOME
+try {
+    Receive-ReleaseAsset 'SHA256SUMS'
+    Receive-ReleaseAsset 'SHA256SUMS.sig'
+    $Checks = [IO.File]::ReadAllBytes((Join-Path $Work 'SHA256SUMS'))
+    $Signature = [IO.File]::ReadAllBytes((Join-Path $Work 'SHA256SUMS.sig'))
+    $Public = New-Object Security.Cryptography.RSAParameters
+    $Public.Modulus = [Convert]::FromBase64String('@RSA_MODULUS@')
+    $Public.Exponent = [Convert]::FromBase64String('@RSA_EXPONENT@')
+    $Verifier = [Security.Cryptography.RSA]::Create()
+    try {
+        $Verifier.ImportParameters($Public)
+        if (!$Verifier.VerifyData($Checks,$Signature,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) {
+            throw 'Release signature verification failed'
+        }
+    } finally { $Verifier.Dispose() }
+    $Rows = @([Text.Encoding]::ASCII.GetString($Checks).Split([char]10) | Where-Object { $_ -cmatch ('\A[a-f0-9]{64}  ' + [Regex]::Escape($Archive) + '\z') })
+    if ($Rows.Count -ne 1) { throw "No unique signed checksum for $Archive" }
+    Receive-ReleaseAsset $Archive
+    $Zip = Join-Path $Work $Archive
+    if ((Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -ne $Rows[0].Substring(0,64)) { throw 'ZIP checksum mismatch' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Bundle = [IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        foreach ($Entry in $Bundle.Entries) {
+            $Rel = $Entry.FullName
+            if ($Rel -cnotmatch '\Apsychoengine/[A-Za-z0-9_.+/@-]+\z' -or $Rel -match '(^|/)\.\.?(/|$)|//|[.](/|$)') {
+                throw 'Invalid path in ZIP'
+            }
+            $Path = Join-Path $Work $Rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry,$Path,$false)
+        }
+    } finally { $Bundle.Dispose() }
+    $Unpacked = Join-Path $Work 'psychoengine'
+    $Exe = Join-Path $Unpacked 'bin\pe.exe'
+    $env:ENGINE_STATE = Join-Path $Work 'state'
+    $env:ENGINE_HOME = $Unpacked
+    & $Exe doctor | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Unpacked engine failed pe doctor' }
+    if ([IO.File]::ReadAllText((Join-Path $Unpacked 'VERSION')).Trim() -cne $Version) { throw 'Unexpected version' }
+    if ([IO.File]::ReadAllText((Join-Path $Unpacked 'TARGET')).Trim() -cne $ArchiveTarget) { throw 'Unexpected target' }
+    # Both the installer and rollback use this one directory as a short lock.
+    New-Item -ItemType Directory -Path $Lock -ErrorAction Stop | Out-Null
+    $HaveLock = $true
+    $Dest = Join-Path $Versions $Version
+    Assert-RegularPath $Dest
+    if ([IO.Directory]::Exists($Dest)) {
+        $A = (Get-FileHash -LiteralPath (Join-Path $Dest 'distribution.json') -Algorithm SHA256).Hash
+        $B = (Get-FileHash -LiteralPath (Join-Path $Unpacked 'distribution.json') -Algorithm SHA256).Hash
+        if ($A -cne $B) { throw 'A different build already occupies that version' }
+        $env:ENGINE_HOME = $Dest
+        & $Exe doctor | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Existing installation is damaged' }
+    } else { [IO.Directory]::Move($Unpacked,$Dest) }
+    $Dispatcher = Join-Path $Bin 'pe.exe'
+    if (![IO.File]::Exists($Dispatcher)) {
+        [IO.File]::Copy((Join-Path $Dest 'bin\pe.exe'),(Join-Path $Work 'launcher.exe'))
+        [IO.File]::Move((Join-Path $Work 'launcher.exe'),$Dispatcher)
+    }
+    $Current = ''
+    if ([IO.File]::Exists($Active)) {
+        $Current = [IO.File]::ReadAllLines($Active)[0]
+        if (!(Test-ReleaseVersion $Current)) { throw 'Invalid activation record' }
+    }
+    if ($Current -cne $Version) {
+        $Next = Join-Path $Work 'next'
+        [IO.File]::WriteAllText($Next,"$Version`n$Current`n",[Text.Encoding]::ASCII)
+        if ($Current) { [IO.File]::Replace($Next,$Active,$null) }
+        else { [IO.File]::Move($Next,$Active) }
+    }
+    if (!$NoPath -and $env:PSYCHOENGINE_NO_PATH -ne '1') {
+        $UserPath = [string][Environment]::GetEnvironmentVariable('Path','User')
+        if ($UserPath.Split(';') -notcontains $Bin) {
+            [Environment]::SetEnvironmentVariable('Path',"$Bin;$UserPath",'User')
+        }
+        if ($env:Path.Split(';') -notcontains $Bin) { $env:Path = "$Bin;$env:Path" }
+    }
+    Write-Output "PsychoEngine $Version installed at $Dispatcher"
+} finally {
+    $env:ENGINE_HOME = $OriginalHome
+    $env:ENGINE_STATE = $OriginalState
+    if ($HaveLock) { [IO.Directory]::Delete($Lock) }
+    if ([IO.Directory]::Exists($Work)) { [IO.Directory]::Delete($Work,$true) }
+}

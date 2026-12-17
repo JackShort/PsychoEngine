@@ -1,0 +1,62 @@
+// A camera-only review revision of Under the Arch. input.source is returned
+// by cinema-arch.psy. Set input.renderRail to include all 192 WebGPU frames.
+const source=ctx.input.source
+const base=(await call("sequence.read",{revision:source.revision,sequence:source.sequence})).timeline
+const subjects=["oak-rider","oak-companion"]
+const viewport={width:640,height:360}
+const params={...viewport,range:[144,336],stride:1,subjects,
+  measures:["trajectory","screenBounds","composition","clearance"]}
+function change(id,props){
+  return {...base,shots:base.shots.map(s=>s.id===id?{...s,...props}:s)}
+}
+const rail=base.shots[1],arch=base.shots[2]
+const fit={subjects,safe:[.05,.05,.95,.95],offsets:[4,3,13],lensMm:[36,80],locks:["lens"],dampingFrames:5}
+const framing=change("rail",{framing:fit,tracks:{...rail.tracks,eye:[3.7,2.2,5.5],target:[-.95,-.69,0]}})
+const limited=change("rail",{framing:{...fit,locks:["lens","eye"],offsets:[0,0,0]},
+  tracks:{...rail.tracks,eye:[0,.2,2.3],target:[0,-.75,0]}})
+const before=(await call("job.list",{})).jobs.filter(j=>j.operation==="film.render"||j.operation==="film.resume").length
+const edit=await call("sequence.patch",{base:ctx.revision,sequence:source.sequence,timeline:framing,
+  requestKey:ctx.task+"/two"})
+const alternate={...source,revision:edit.revision}
+const yes=await call("sequence.sample",{...alternate,...params})
+const no=await call("sequence.sample",{...source,...params,sequence:limited})
+if(!yes.exhaustive||yes.sampleCount!==192||yes.violations.length||!no.violations.length||
+  no.measures.composition.violationFrames!==192||yes.take!==no.take||yes.stateHash!==no.stateHash)
+  throw new Error("Framing check failed. Inspect "+yes.artifact+" and "+no.artifact)
+const wall=change("arch",{tracks:{...arch.tracks,
+  eye:{keys:[{frame:336,value:[-15.85,4.35,-25.85]},{frame:340,value:[-15.85,4.35,-25.85]},
+    {frame:351,value:[-22.3,5.25,-25.8]}]},target:[0,-.34,0]}})
+const collision=change("arch",{tracks:{...arch.tracks,
+  eye:{keys:[{frame:336,value:[-23.8,5.3,-19.68]},{frame:337,value:[-26.1,5.3,-19.68]}]}}})
+const sweep=await call("sequence.sample",{...source,...viewport,sequence:collision,frame:337,measures:["clearance"]})
+const hit=sweep.views[0].clearance
+if(!hit.collision||hit.blocker!=="arch"||!hit.nearPlane.penetrating||hit.contact.frame<=336||hit.contact.frame>=337)
+  throw new Error("Camera sweep did not resolve the arch. Inspect "+sweep.artifact)
+const report={revision:edit.revision,source,feasible:yes.artifact,infeasible:no.artifact,
+  affected:no.measures.composition.violationFrames,coverage:yes.coverage,measures:yes.measures,
+  cameraCollision:hit,collisionRows:sweep.artifact,stateHash:yes.stateHash,take:yes.take}
+if(ctx.input.masks){
+  const masks=await call("film.preview",{...source,...viewport,sequence:wall,subjects:["oak-rider"],
+    range:[336,352],measures:["visibility","clearance","obstruction"],
+    contactSheet:{columns:4,width:256,labels:["frame"]},requestKey:ctx.task+"/occlusion"})
+  report.obstruction={preview:masks.plan,measurements:masks.measurements,artifact:masks.artifact,
+    intervals:masks.obstructed,clearance:masks.measures.clearance}
+  if(masks.measures.clearance.violationFrames!==0||!masks.obstructed.length||masks.stateHash!==yes.stateHash)
+    throw new Error("The separate obstruction case failed. Inspect "+masks.measurements)
+}
+if(ctx.input.renderRail){
+  const test=await call("film.preview",{...alternate,...params,
+    measures:[...params.measures,"visibility"],requestKey:ctx.task+"/rail",
+    contactSheet:{columns:4,width:344,labels:["shot","frame","timecode"],overlays:["safe","bounds","anchors"],
+      frames:[144,164,187,208,234,259,278,295,306,317,325,335]}})
+  if(!test.complete||test.violations.length||test.frames!==192||test.stateHash!==yes.stateHash)
+    throw new Error("Rail preview mismatch. Inspect "+test.measurements)
+  report.rail={preview:test.plan,measurements:test.measurements,artifact:test.artifact,
+    visibility:test.measures.visibility,frames:test.frames}
+}
+const after=(await call("job.list",{})).jobs.filter(j=>j.operation==="film.render"||j.operation==="film.resume").length
+if(after!==before) throw new Error("An inspection touched the master queue")
+const restored=await call("revision.revert",{base:edit.revision,revision:edit.revision,requestKey:ctx.task+"/restore"})
+report.restored=restored.revision
+report.queuedMasters=after-before
+return report

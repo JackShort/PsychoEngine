@@ -1,0 +1,781 @@
+//! Fixed-rate, kick–drift–kick integration with swept impact barriers. A local
+//! array stages the tick. No acceleration structures or solver scratch survive
+//! publication or have to be recovered when seeking a replay.
+use super::geometry::{self, Bounds, Cast, Collider, Contact, Motion, Patch, surface};
+use super::motion::rotation_delta;
+use super::*;
+use glam::DMat3 as Mat;
+use std::collections::BTreeSet;
+
+#[path = "constraints.rs"]
+mod constraints;
+#[path = "fluid.rs"]
+mod fluid;
+
+const MARGIN: f64 = 0.00025;
+const MAX_IMPACTS: usize = 32;
+const MAX_CANDIDATES: usize = 32768;
+type Pair = (usize, usize);
+
+/// All externally visible poses have a fixed precision floor, including near
+/// the origin. Large worlds retain f32's own metre-space precision limit.
+fn snap(v: f64, precision: f64) -> f32 {
+    let x = ((v * precision).round() / precision) as f32;
+    if x == 0. { 0. } else { x }
+}
+fn vector(v: V) -> [f32; 3] {
+    v.to_array().map(|x| snap(x, 1048576.))
+}
+fn rotation(q: Q) -> [f32; 4] {
+    q.to_array().map(|x| snap(x, 8388608.))
+}
+
+struct Rigid<'a> {
+    id: &'a str,
+    body: &'a SharedBody,
+    plane: Option<Plane>,
+    p: V,
+    q: Q,
+    v: V,
+    w: V,
+    force: V,
+    torque: V,
+    mass_inv: f64,
+    moments: V,
+    inverse: Mat,
+    enabled: bool,
+    quiet: u16,
+    sleeping: bool,
+    support: Option<(usize, f64)>,
+    // A split position impulse changes the pose without adding kinetic energy.
+    linear_bias: V,
+    angular_bias: V,
+}
+
+impl<'a> Rigid<'a> {
+    fn new(
+        id: &'a str,
+        entry: &'a Entry,
+        movement: Option<&Movement>,
+        plane: Option<Plane>,
+    ) -> Self {
+        let body = &entry.body;
+        let pose = &entry.pose;
+        let p = vec(pose.translation);
+        let q = quat(pose.rotation);
+        let (v, w) = if let Some(m) = movement {
+            ((vec(m.translation) - p) * f64::from(crate::HZ), V::ZERO)
+        } else if let Some((dest, orientation)) = entry.target {
+            let hz = f64::from(crate::HZ);
+            (
+                (vec(dest) - p) * hz,
+                rotation_delta(q, quat(orientation)) * hz,
+            )
+        } else {
+            (vec(pose.velocity), vec(pose.angular_velocity))
+        };
+        let dynamic = body.kind == BodyKind::Dynamic;
+        let mut r = Self {
+            id,
+            body,
+            plane,
+            p: plane.map_or(p, |axis| axis.project(p)) + q*vec(body.center_of_mass),
+            q,
+            v: plane.map_or(v, |axis| axis.project(v)),
+            w,
+            force: vec(entry.force),
+            torque: vec(entry.torque),
+            mass_inv: if dynamic {
+                1. / f64::from(body.mass)
+            } else {
+                0.
+            },
+            moments: if dynamic && !body.lock_rotation {
+                plane.map_or_else(|| body.moments(), |axis| V::splat(axis.moment(body)))
+            } else {
+                V::ZERO
+            },
+            inverse: Mat::ZERO,
+            enabled: pose.enabled,
+            quiet: entry.quiet,
+            sleeping: pose.sleeping,
+            support: None,
+            linear_bias: V::ZERO,
+            angular_bias: V::ZERO,
+        };
+        r.refresh();
+        r
+    }
+    fn refresh(&mut self) {
+        if self.moments != V::ZERO {
+            if let Some(plane) = self.plane {
+                self.inverse = Mat::from_diagonal(plane.normal() / self.moments.x);
+                return;
+            }
+            let r = Mat::from_quat(self.body.principal_rotation(self.q));
+            self.inverse = r * Mat::from_diagonal(self.moments.recip()) * r.transpose();
+        }
+    }
+    fn origin(&self) -> V {
+        if self.body.center_of_mass == [0.; 3] {
+            self.p
+        } else {
+            self.p - self.q * vec(self.body.center_of_mass)
+        }
+    }
+    fn collider(&self) -> Collider<'_> {
+        Collider {
+            shape: &self.body.shape,
+            tree: self.body.tree(),
+            hull: self.body.hull(),
+            p: self.origin(),
+            q: self.q,
+        }
+    }
+    fn motion(&self, dt: f64) -> Motion<'_> {
+        Motion {
+            collider: self.collider(),
+            travel: self.v * dt,
+            spin: self.w * dt,
+            center: vec(self.body.center_of_mass),
+        }
+    }
+    fn dynamic(&self) -> bool {
+        self.mass_inv > 0.
+    }
+    fn wake(&mut self) {
+        if self.sleeping {
+            self.sleeping = false;
+            self.quiet = 0;
+        }
+    }
+    fn mark_support(&mut self, index: usize, y: f64) {
+        if y >= 0.55 && self.support.is_none_or(|(_, old)| y > old) {
+            self.support = Some((index, y));
+        }
+    }
+    fn check(&self) -> Result<()> {
+        if !self.p.is_finite()
+            || !self.q.is_finite()
+            || !self.v.is_finite()
+            || !self.w.is_finite()
+            || self.origin().abs().max_element() > f64::from(MAX_POSITION)
+            || self.v.abs().max_element() > f64::from(MAX_SPEED) + 1e-6
+            || self.w.abs().max_element() > f64::from(MAX_SPIN) + 1e-6
+        {
+            return Err(format!(
+                "Physics state outside position or speed bounds for {}",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+    fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
+        if !self.enabled || !self.dynamic() || self.sleeping {
+            return Ok(());
+        }
+        let fraction = if self.body.buoyancy > 0. {
+            surface::immersion(self.collider(), terrain, water)
+        } else {
+            0.
+        };
+        let lift = fraction * f64::from(self.body.buoyancy);
+        let acceleration =
+            gravity * f64::from(self.body.gravity_scale) * (1. - lift) + self.force * self.mass_inv;
+        self.v = (self.v + acceleration * dt)
+            / (1. + dt * (f64::from(self.body.linear_damping) + fraction * 2.5));
+        self.w = (self.w + (self.inverse * self.torque) * dt)
+            / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
+        self.check()
+    }
+    fn drift(&mut self, dt: f64) -> Result<()> {
+        if !self.enabled || self.sleeping || self.body.kind == BodyKind::Static {
+            return Ok(());
+        }
+        self.p += self.v * dt;
+        if self.w != V::ZERO {
+            (self.q, self.w) = self.body.drift_rotation(self.q, self.w, self.moments, dt);
+            self.refresh();
+        }
+        self.check()
+    }
+    fn correct(&mut self) -> Result<()> {
+        if self.linear_bias != V::ZERO || self.angular_bias != V::ZERO {
+            self.p += self.linear_bias;
+            if self.angular_bias != V::ZERO {
+                self.q = (Q::from_scaled_axis(self.angular_bias.clamp_length_max(0.3)) * self.q)
+                    .normalize();
+                self.refresh();
+            }
+            self.linear_bias = V::ZERO;
+            self.angular_bias = V::ZERO;
+            self.wake();
+        }
+        self.check()
+    }
+    fn quiet_ticks(&self, gravity: V) -> u16 {
+        let under_gravity = gravity != V::ZERO && self.body.gravity_scale != 0.;
+        let low_motion = self.v.length_squared() < 0.000625 && self.w.length_squared() < 0.0016;
+        if self.enabled
+            && self.body.can_sleep
+            && self.dynamic()
+            && low_motion
+            && (!under_gravity || self.support.is_some())
+            && self.force == V::ZERO
+            && self.torque == V::ZERO
+        {
+            self.quiet.saturating_add(1).min(SLEEP_TICKS)
+        } else {
+            0
+        }
+    }
+    fn publish(
+        &self,
+        all: &[Self],
+        entry: &Entry,
+        quiet: u16,
+        movement: Option<&Movement>,
+        wheels: Option<&Vec<WheelContact>>,
+    ) -> Result<(Pose, u16)> {
+        if !self.enabled || self.body.kind == BodyKind::Static {
+            return Ok((entry.pose.clone(), entry.quiet));
+        }
+        let supported = self.support.is_some();
+        let sleeping = quiet >= SLEEP_TICKS;
+        let support = self.support.map(|(i, _)| all[i].id.to_owned());
+        let mut pose = Pose {
+            translation: vector(self.origin()),
+            rotation: rotation(self.q),
+            velocity: if sleeping { [0.; 3] } else { vector(self.v) },
+            angular_velocity: if sleeping { [0.; 3] } else { vector(self.w) },
+            enabled: true,
+            sleeping,
+            grounded: supported,
+            support,
+            movement: movement.cloned(),
+            wheels: wheels.cloned().unwrap_or_default(),
+        };
+        if let Some(plane) = self.plane {
+            // The depth coordinate belongs to presentation, independent of contacts.
+            pose.translation[plane.depth()] = entry.pose.translation[plane.depth()];
+        }
+        if !pose.grounded
+            && let Some(h) = pose
+                .wheels
+                .iter()
+                .filter_map(|w| w.hit.as_ref())
+                .find(|h| h.normal[1] >= 0.55)
+        {
+            pose.grounded = true;
+            pose.support = Some(h.id.clone());
+        }
+        if let Some(m) = movement {
+            pose.translation = m.translation;
+            pose.grounded = m.grounded;
+            pose.support.clone_from(&m.support);
+            pose.velocity = [0.; 3];
+            pose.angular_velocity = [0.; 3];
+        }
+        if let Some((destination, orientation)) = entry.target {
+            // A target describes one tick of motion. Hold the endpoint until
+            // the next target instead of extrapolating its inferred velocity.
+            pose.translation = destination;
+            pose.rotation = orientation;
+            pose.velocity = [0.; 3];
+            pose.angular_velocity = [0.; 3];
+        }
+        check_transform(pose.translation, pose.rotation)?;
+        check_motion(self.body, pose.velocity, pose.angular_velocity)?;
+        Ok((pose, quiet))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Observation {
+    contact: Contact,
+    sensor: bool,
+    impulse: f64,
+}
+
+#[derive(Default)]
+struct Observations(BTreeMap<Pair, Observation>);
+
+impl Observations {
+    fn record(&mut self, pair: Pair, contact: Contact, sensor: bool) -> Result<()> {
+        let obs = self.0.entry(pair).or_insert(Observation {
+            contact,
+            sensor,
+            impulse: 0.,
+        });
+        if contact.gap < obs.contact.gap {
+            obs.contact = contact;
+        }
+        if self.0.len() > MAX_CONTACTS {
+            return Err(format!("Exceeded {MAX_CONTACTS} contact pairs in a tick"));
+        }
+        Ok(())
+    }
+    fn events(&self, bodies: &[Rigid], previous: &[ContactEvent]) -> Result<Vec<ContactEvent>> {
+        let mut active = previous
+            .iter()
+            .filter(|e| e.phase != ContactPhase::End)
+            .map(|e| ((e.a.as_str(), e.b.as_str()), e))
+            .collect::<BTreeMap<_, _>>();
+        let mut events = Vec::with_capacity(self.0.len());
+        for (&(i, j), obs) in &self.0 {
+            let a = bodies[i].id;
+            let b = bodies[j].id;
+            let c = obs.contact;
+            if !c.p.is_finite()
+                || !c.n.is_finite()
+                || !c.gap.is_finite()
+                || !obs.impulse.is_finite()
+            {
+                return Err(format!("Nonfinite contact {a}/{b}"));
+            }
+            let phase = if active.remove(&(a, b)).is_some() {
+                ContactPhase::Stay
+            } else {
+                ContactPhase::Begin
+            };
+            events.push(ContactEvent {
+                a: a.into(),
+                b: b.into(),
+                phase,
+                sensor: obs.sensor,
+                point: vector(c.p),
+                normal: vector(c.n),
+                penetration: snap((-c.gap).max(0.), 1048576.),
+                impulse: snap(obs.impulse, 1048576.),
+            });
+        }
+        for (_, old) in active {
+            events.push(ContactEvent {
+                phase: ContactPhase::End,
+                impulse: 0.,
+                penetration: 0.,
+                ..old.clone()
+            });
+        }
+        events.sort_unstable_by(|a, b| (&a.a, &a.b).cmp(&(&b.a, &b.b)));
+        Ok(events)
+    }
+}
+
+struct Link<'a> {
+    pair: Pair,
+    joint: &'a Joint,
+}
+
+type Interval = (usize, Bounds);
+
+fn sort_intervals(intervals: &mut [Interval], axis: usize) {
+    intervals.sort_unstable_by(|a, b| a.1.min[axis].total_cmp(&b.1.min[axis]).then(a.0.cmp(&b.0)));
+}
+
+struct Scene<'a> {
+    axis: usize,
+    fixed: Vec<Interval>,
+    mobile: Vec<usize>,
+    terrain: &'a Terrain,
+    config: &'a PhysicsConfig,
+    links: Vec<Link<'a>>,
+    excluded: BTreeSet<Pair>,
+    dt: f64,
+    warm: BTreeMap<Pair, (V, f64)>,
+}
+
+impl<'a> Scene<'a> {
+    fn new(
+        config: &'a PhysicsConfig,
+        terrain: &'a Terrain,
+        bodies: &[Rigid],
+        previous: &[ContactEvent],
+    ) -> Result<Self> {
+        let mut links = vec![];
+        let mut excluded = BTreeSet::new();
+        let index = |id: &str| {
+            bodies
+                .binary_search_by(|r| r.id.cmp(id))
+                .map_err(|_| format!("Missing physics body {id}"))
+        };
+        for joint in &config.joints {
+            let pair = (index(&joint.a)?, index(&joint.b)?);
+            if !joint.contacts {
+                excluded.insert((pair.0.min(pair.1), pair.0.max(pair.1)));
+            }
+            links.push(Link { pair, joint });
+        }
+        let mut warm = BTreeMap::new();
+        for e in previous {
+            if e.phase != ContactPhase::Stay || e.sensor || e.impulse <= 0. {
+                continue;
+            }
+            let i = index(&e.a)?;
+            let j = if e.b == GROUND_ID {
+                bodies.len()
+            } else {
+                index(&e.b)?
+            };
+            // Estimate one half-kick's support load using only already
+            // serialized contacts. Large impact impulses are excluded below.
+            let impulse = f64::from(e.impulse) * 0.9 / (2. * f64::from(config.substeps));
+            warm.insert((i, j), (vec(e.normal), impulse));
+        }
+        // Static geometry cannot move between substeps. Sort its contact
+        // intervals once for the entire tick, even with many impact barriers.
+        let mut fixed = vec![];
+        let mut mobile = vec![];
+        let mut low = V::splat(f64::INFINITY);
+        let mut high = V::splat(f64::NEG_INFINITY);
+        for (i, r) in bodies.iter().enumerate() {
+            if !r.enabled {
+                continue;
+            }
+            if r.body.kind == BodyKind::Static {
+                fixed.push((i, r.collider().bounds_in(config.plane).grow(MARGIN)));
+            } else {
+                mobile.push(i);
+            }
+            low = low.min(r.p);
+            high = high.max(r.p);
+        }
+        let range = high - low;
+        let axis = if range.y > range.x && range.y > range.z {
+            1
+        } else if range.z > range.x {
+            2
+        } else {
+            0
+        };
+        sort_intervals(&mut fixed, axis);
+        Ok(Self {
+            axis,
+            fixed,
+            mobile,
+            warm,
+            terrain,
+            config,
+            links,
+            excluded,
+            dt: 1. / f64::from(crate::HZ) / f64::from(config.substeps),
+        })
+    }
+    fn ground(&self, r: &Rigid) -> bool {
+        self.config.plane.is_none()
+            && r.enabled
+            && r.body.terrain
+            && r.body.kind != BodyKind::Static
+            && self.terrain.form != crate::Landform::Void
+            && self.config.terrain_layer & r.body.mask != 0
+    }
+    /// Sweep and prune. The broad phase may vary its sort axis with the scene,
+    /// but constraints are always emitted in the same stable-ID order.
+    fn candidates(&self, bodies: &[Rigid], travel: Option<f64>) -> Result<Vec<Pair>> {
+        let end = bodies.len() - 1;
+        let mut intervals = Vec::with_capacity(self.mobile.len());
+        let mut pairs = vec![];
+        let flat = surface::plane(self.terrain);
+        for &i in &self.mobile {
+            let r = &bodies[i];
+            let b = if let Some(dt) = travel {
+                r.motion(dt).bounds_in(self.config.plane)
+            } else {
+                r.collider().bounds_in(self.config.plane)
+            }
+            .grow(MARGIN);
+            if self.ground(r)
+                && (travel.is_none() || r.body.ccd)
+                && (!flat || b.min.y <= f64::from(self.terrain.elevation))
+            {
+                pairs.push((i, end));
+            }
+            intervals.push((i, b));
+        }
+        if intervals.is_empty() {
+            return Ok(pairs);
+        }
+        let axis = self.axis;
+        sort_intervals(&mut intervals, axis);
+        let mut scan = |(i, ba): Interval, others: &[Interval]| -> Result<()> {
+            let a = bodies[i].body;
+            for &(j, bb) in others {
+                if bb.min[axis] > ba.max[axis] {
+                    break;
+                }
+                let b = bodies[j].body;
+                if (travel.is_some() && !a.ccd && !b.ccd)
+                    || a.layer & b.mask == 0
+                    || b.layer & a.mask == 0
+                    || !ba.intersects(bb)
+                {
+                    continue;
+                }
+                let pair = (i.min(j), i.max(j));
+                if self.excluded.contains(&pair) {
+                    continue;
+                }
+                pairs.push(pair);
+                if pairs.len() > MAX_CANDIDATES {
+                    return Err("Physics broad-phase pair budget exceeded".into());
+                }
+            }
+            Ok(())
+        };
+        for (idx, &interval) in intervals.iter().enumerate() {
+            scan(interval, &intervals[idx + 1..])?;
+        }
+        // Advance over mobile intervals that cannot touch this or any later
+        // static interval. Never enumerate overlapping static-static pairs.
+        let mut first = 0;
+        for &interval in &self.fixed {
+            while first < intervals.len() && intervals[first].1.max[axis] < interval.1.min[axis] {
+                first += 1;
+            }
+            if first == intervals.len() {
+                break;
+            }
+            scan(interval, &intervals[first..])?;
+        }
+        pairs.sort_unstable();
+        Ok(pairs)
+    }
+    fn patch(&self, bodies: &[Rigid], (i, j): Pair) -> Patch {
+        let a = bodies[i].collider();
+        if j == bodies.len() - 1 {
+            surface::contacts(a, self.terrain, MARGIN)
+        } else {
+            geometry::contacts_in(a, bodies[j].collider(), MARGIN, self.config.plane)
+        }
+    }
+    fn cast(&self, bodies: &[Rigid], (i, j): Pair, dt: f64) -> Option<Cast> {
+        let a = bodies[i].motion(dt);
+        if j == bodies.len() - 1 {
+            surface::cast(a, self.terrain, |h| h.fraction > 1e-10)
+        } else {
+            geometry::cast_in(a, bodies[j].motion(dt), self.config.plane, |h| {
+                h.fraction > 1e-10
+            })
+        }
+    }
+
+    /// The earliest solid impact partitions the time interval. Sensor hits
+    /// beyond it are discarded and recomputed after the response, so a wall
+    /// cannot trigger a sensor behind it merely by intercepting a fast body.
+    fn travel(
+        &self,
+        bodies: &mut [Rigid],
+        seen: &mut Observations,
+        motors: &mut [f64],
+    ) -> Result<()> {
+        let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
+        let mut left = self.dt;
+        for _ in 0..=MAX_IMPACTS {
+            let mut fraction = 1.;
+            if ccd {
+                let mut touches = vec![];
+                for pair @ (i, j) in self.candidates(bodies, Some(left))? {
+                    let a = &bodies[i];
+                    let b = &bodies[j];
+                    if a.v == b.v && a.w == V::ZERO && b.w == V::ZERO {
+                        continue;
+                    }
+                    let Some(hit) = self.cast(bodies, pair, left) else {
+                        continue;
+                    };
+                    if hit.fraction <= 1e-10 {
+                        continue;
+                    }
+                    let sensor = a.body.sensor || b.body.sensor;
+                    if sensor || (!a.dynamic() && !b.dynamic()) {
+                        touches.push((pair, hit, sensor));
+                    } else if hit.fraction < fraction {
+                        fraction = hit.fraction;
+                    }
+                }
+                for (pair, hit, sensor) in touches {
+                    if hit.fraction <= fraction + 1e-10 {
+                        seen.record(pair, hit.contact, sensor)?;
+                    }
+                }
+            }
+            for r in bodies.iter_mut() {
+                r.drift(left * fraction)?;
+            }
+            if fraction >= 1. {
+                return Ok(());
+            }
+            left *= 1. - fraction;
+            constraints::solve(self, bodies, seen, motors, false)?;
+            if left < 1e-12 {
+                return Ok(());
+            }
+        }
+        Err("Physics CCD impact budget exceeded".into())
+    }
+}
+
+/// Let contacting dynamic bodies become dormant as one connected island.
+/// A single early sleeper would otherwise wake as its neighbours settle.
+fn quiet_islands(bodies: &[Rigid], links: &[Link], seen: &Observations, gravity: V) -> Vec<u16> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent = (0..bodies.len()).collect::<Vec<_>>();
+    let mut quiet = bodies
+        .iter()
+        .map(|r| r.quiet_ticks(gravity))
+        .collect::<Vec<_>>();
+    let mut join = |(i, j): Pair| {
+        if !bodies[i].dynamic() || !bodies[j].dynamic() || !bodies[i].enabled || !bodies[j].enabled
+        {
+            return;
+        }
+        let a = root(&mut parent, i);
+        let b = root(&mut parent, j);
+        let r = a.min(b);
+        parent[a.max(b)] = r;
+        quiet[r] = quiet[a].min(quiet[b]);
+    };
+    for (&pair, obs) in &seen.0 {
+        if !obs.sensor {
+            join(pair);
+        }
+    }
+    for link in links {
+        join(link.pair);
+    }
+    for i in 0..bodies.len() {
+        quiet[i] = quiet[root(&mut parent, i)];
+    }
+    quiet
+}
+
+pub(super) fn step(
+    world: &mut Snapshot,
+    terrain: &Terrain,
+    water_y: f32,
+    end_tick: u32,
+    moves: &BTreeMap<String, Movement>,
+    wheels: &wheel::WheelPlan,
+    provider: Option<crate::plugins::simulation::providers::Water<'_>>,
+) -> Result<()> {
+    let config = &world.config;
+    if config.plane.is_none() {
+        surface::check(terrain)?;
+    }
+    let gravity = vec(config.effective_gravity());
+    let mut bodies = world
+        .bodies
+        .iter()
+        .map(|(id, e)| Rigid::new(id, e, moves.get(id), config.plane))
+        .collect::<Vec<_>>();
+    for body in &mut bodies {
+        if let Some((f, t)) = wheels.forces.get(body.id) {
+            body.force += *f;
+            body.torque += *t;
+            body.wake();
+        }
+    }
+    let scene = Scene::new(config, terrain, &bodies, &world.events)?;
+    let ground = Entry {
+        body: SharedBody::new(Body {
+            kind: BodyKind::Static,
+            friction: config.terrain_friction,
+            restitution: config.terrain_restitution,
+            ..Default::default()
+        })?,
+        pose: Pose {
+            translation: [0.; 3],
+            rotation: IDENTITY,
+            velocity: [0.; 3],
+            angular_velocity: [0.; 3],
+            enabled: true,
+            sleeping: false,
+            grounded: false,
+            support: None,
+            movement: None,
+            wheels: vec![],
+        },
+        force: [0.; 3],
+        torque: [0.; 3],
+        quiet: 0,
+        target: None,
+        controller: None,
+        wheels: vec![],
+    };
+    bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
+    let mut seen = Observations::default();
+    let mut motors = vec![0.; scene.links.len()];
+    let mut water = if config.plane.is_none() && (terrain.hydrology.is_some() || provider.is_some())
+    {
+        if let Some(config) = &terrain.hydrology {
+            config.validate()?;
+        }
+        Some(crate::water::Field::new(terrain, water_y, None))
+    } else {
+        None
+    };
+    let mut kick = |bodies: &mut [Rigid], index: u8| -> Result<()> {
+        let dt = 0.5 * scene.dt;
+        if let Some(field) = &mut water {
+            fluid::follow(field, &bodies[..world.bodies.len()]);
+            let seconds = ((f64::from(end_tick - 1)
+                + f64::from(index) / f64::from(config.substeps))
+                / f64::from(crate::HZ)) as f32;
+            for r in bodies {
+                if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
+                    r.water_kick(gravity, field, provider, seconds, dt)?;
+                } else {
+                    r.kick(gravity, terrain, f64::from(water_y), dt)?;
+                }
+            }
+        } else {
+            for r in bodies {
+                r.kick(gravity, terrain, f64::from(water_y), dt)?;
+            }
+        }
+        Ok(())
+    };
+    for substep in 0..config.substeps {
+        motors.fill(0.);
+        kick(&mut bodies, substep)?;
+        constraints::solve(&scene, &mut bodies, &mut seen, &mut motors, true)?;
+        scene.travel(&mut bodies, &mut seen, &mut motors)?;
+        kick(&mut bodies, substep + 1)?;
+        constraints::solve(&scene, &mut bodies, &mut seen, &mut motors, true)?;
+    }
+    let quiet = quiet_islands(&bodies, &scene.links, &seen, gravity);
+    let outputs = bodies
+        .iter()
+        .zip(world.bodies.values())
+        .zip(quiet)
+        .map(|((r, e), ticks)| {
+            r.publish(
+                &bodies,
+                e,
+                ticks,
+                moves.get(r.id),
+                wheels.contacts.get(r.id),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let events = seen.events(&bodies, &world.events)?;
+    for (entry, (pose, quiet)) in world.bodies.values_mut().zip(outputs) {
+        entry.pose = pose;
+        entry.quiet = quiet;
+        entry.force = [0.; 3];
+        entry.torque = [0.; 3];
+        entry.target = None;
+        entry.controller = None;
+        entry.wheels.clear();
+    }
+    world.events = events;
+    world.callbacks_consumed = false;
+    world.water_tick = terrain.hydrology.as_ref().map(|_| end_tick);
+    Ok(())
+}

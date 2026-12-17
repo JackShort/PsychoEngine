@@ -1,0 +1,1371 @@
+//! Arbitrary instanced visuals, driven by the same interpolated presentation as
+//! simulation, picking, shadows and DDGI. Geometry never changes on a pose update.
+use crate::{gpu::empty, rig::View};
+use crate::refinement::{Cuts,Jobs};
+use art::{
+    scene::{BoxProxy, Manifest},
+    visual::*,
+    *,
+};
+use bytemuck::{Pod, Zeroable};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, ops::Range};
+use wgpu::{Buffer, BufferUsages as B, Device, Queue};
+use world::{Project, Visual, visual::placement};
+#[path = "visual_demand.rs"]
+mod demand;
+#[path = "visual_samples.rs"]
+mod samples;
+#[path = "visual_morph.rs"]
+mod morph;
+#[path="visual_stream.rs"]
+mod deformation;
+use morph::{MorphRows, Shapes};
+#[cfg(any(test, target_arch = "wasm32"))]
+#[path = "diagnostics/visual.rs"]
+mod diagnostics;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use diagnostics::{MeasuredBatch, PosedJoint};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Object {
+    current: [Vec4; 3],
+    previous: [Vec4; 3],
+    tint: Vec4,
+    glow: Vec4,
+    response: Vec4,
+    meta: [u32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Joint {
+    current: Mat4,
+    previous: Mat4,
+}
+const NO_LAYER: u32 = material::MAX_LAYERS as u32;
+fn rows(m: Mat4) -> [Vec4; 3] {
+    [m.row(0), m.row(1), m.row(2)]
+}
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    lo: Vec3,
+    hi: Vec3,
+}
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            lo: Vec3::splat(f32::MAX),
+            hi: Vec3::splat(-f32::MAX),
+        }
+    }
+}
+impl Bounds {
+    fn add(&mut self, p: Vec3) {
+        self.lo = self.lo.min(p);
+        self.hi = self.hi.max(p)
+    }
+    fn union(&mut self, b: Self) {
+        self.add(b.lo);
+        self.add(b.hi)
+    }
+    fn center(self) -> Vec3 {
+        (self.lo + self.hi) * 0.5
+    }
+    fn radius(self) -> f32 {
+        (self.hi - self.lo).length() * 0.5
+    }
+    fn transform(self, m: Mat4) -> Self {
+        let p = m.transform_point3(self.center());
+        let r = (self.hi - self.lo) * 0.5;
+        let d = (m.x_axis.abs() * r.x + m.y_axis.abs() * r.y + m.z_axis.abs() * r.z).truncate();
+        Self {
+            lo: p - d,
+            hi: p + d,
+        }
+    }
+}
+// Probe tracing approximates each skin region with a box. Enclosing a
+// rig does not imply that the box is filled (consider a scaffold). Sum
+// absolute triangle projections on the three coordinate planes as a
+// conservative estimate of the occupied projected area. Overlaps count
+// more than once, so full walls and closed volumes stay opaque. Estimate
+// once in bind space to avoid flickering as joints and cameras turn.
+#[derive(Clone, Copy, Default)]
+struct SkinRegion {
+    bounds: Bounds,
+    twice_area: f32,
+    projected: f32,
+}
+impl SkinRegion {
+    fn add(&mut self, a: Vec3, b: Vec3, c: Vec3) {
+        let cross = (b - a).cross(c - a);
+        self.twice_area += cross.length();
+        self.projected += 0.5 * cross.abs().element_sum();
+        self.bounds.add(a);
+        self.bounds.add(b);
+        self.bounds.add(c);
+    }
+
+    fn coverage(self) -> f32 {
+        let d = self.bounds.hi - self.bounds.lo;
+        let envelope = d.x * d.y + d.y * d.z + d.z * d.x;
+        if envelope <= 0. || self.projected <= 0. {
+            return 0.;
+        }
+        (self.projected / envelope).min(1.)
+    }
+}
+
+/// A weighted vertex lies in the convex hull of the contributing joints'
+/// transformed bind points. A union of per-joint boxes encloses the pose.
+struct Volume {
+    rest: Bounds,
+    shapes: Option<Box<Shapes>>,
+    bones: Vec<(usize, Bounds)>,
+    occluders: Vec<(usize, Bounds, f32)>,
+    coverage: f32,
+}
+impl Volume {
+    fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
+        let rest = Bounds {
+            lo: Vec3::from_array(p.min),
+            hi: Vec3::from_array(p.max),
+        };
+        let mut volume = Self {
+            rest,
+            shapes: p.morph.as_ref().map(|span| Shapes::new(span, stream)),
+            bones: vec![],
+            occluders: vec![],
+            coverage: 1.,
+        };
+        volume.include_skin(p, stream, m, [p.first, p.count]);
+        volume
+    }
+    fn include_skin(&mut self, p: &Piece, stream: &Stream, m: &Model, [first, count]: [u32; 2]) {
+        let Some(skin) = p.skin else { return };
+        let mut joint = vec![Bounds::default(); m.rig.skins[skin].joints.len()];
+        let mut bins = vec![SkinRegion::default(); joint.len()];
+        for &(i, b) in &self.bones {
+            joint[i] = b;
+        }
+        // Culling uses all influences across both levels. For probe tracing,
+        // fit an envelope to triangles dominated by each joint, so a raised
+        // arm does not occlude the whole space between the hand and feet.
+        for tri in stream.indices[first as usize..][..count as usize].chunks_exact(3) {
+            let mut votes = [(0usize, 0u16); 12];
+            let mut count = 0;
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|index| {
+                let v = &stream.vertices[index as usize];
+                let position = Vec3::from_array(v.pos);
+                for (i, w) in v.joints.into_iter().zip(v.weights) {
+                    if w == 0 {
+                        continue;
+                    }
+                    let bone = i as usize;
+                    joint[bone].add(position);
+                    if let Some(vote) = votes[..count].iter_mut().find(|v| v.0 == bone) {
+                        vote.1 += u16::from(w);
+                    } else {
+                        votes[count] = (bone, u16::from(w));
+                        count += 1;
+                    }
+                }
+                position
+            });
+            if let Some(&(bone, _)) = votes[..count].iter().max_by_key(|entry| entry.1) {
+                bins[bone].add(a, b, c);
+            }
+        }
+        // The one-box path also runs when the per-frame leaf budget
+        // cannot fit the joint set. Include all joints in its estimate.
+        let mut whole = SkinRegion::default();
+        for region in &bins {
+            if region.twice_area > 0. {
+                whole.bounds.union(region.bounds);
+                whole.twice_area += region.twice_area;
+                whole.projected += region.projected;
+            }
+        }
+        self.coverage = whole.coverage();
+        let mut prominent = bins
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| v.twice_area > 0.005 * whole.twice_area)
+            .collect::<Vec<_>>();
+        prominent.sort_by(|(_, a), (_, b)| b.twice_area.total_cmp(&a.twice_area));
+        prominent.truncate(24);
+        prominent.sort_unstable_by_key(|v| v.0);
+        self.occluders = prominent
+            .into_iter()
+            .map(|(bone, region)| (bone, region.bounds, region.coverage()))
+            .collect();
+        self.bones = joint
+            .into_iter()
+            .enumerate()
+            .filter(|(_, b)| b.lo.x <= b.hi.x)
+            .collect();
+    }
+    fn in_world(
+        &self,
+        model: Mat4,
+        pose: &Pose,
+        skin: Option<usize>,
+        offset: Option<Bounds>,
+    ) -> Bounds {
+        let Some(skin) = skin else {
+            return self.rest.displaced(offset).transform(model);
+        };
+        let mut bounds = Bounds::default();
+        for &(bone, b) in &self.bones {
+            bounds.union(
+                b.displaced(offset)
+                    .transform(model * pose.joints[pose.starts[skin] + bone]),
+            )
+        }
+        bounds
+    }
+}
+struct SourceModel {
+    samples:samples::Samples,
+    volume: Vec<Volume>,
+    loaded: Option<u32>,
+    detail_base:u32,
+}
+struct Part {
+    slot: usize,
+    part_key: u32,
+    deformation:Option<Box<deformation::Slot>>,
+    cluster_jobs:Vec<Option<usize>>,
+    primary: bool,
+    imported: bool,
+    local: Mat4,
+    casts: bool,
+    gi: bool,
+    finish: Finish,
+    emission: f32,
+    override_layer: Option<u32>,
+    speed: f32,
+    looping: bool,
+    clip: Option<usize>,
+    pose: Pose,
+    clock: Option<ClipTime>,
+    previous_joints: Vec<Mat4>,
+    previous_morphs: MorphWeights,
+    previous: Vec<Mat4>,
+    drawn: bool,
+    high: bool,
+}
+struct Root {
+    id: String,
+    tag: u32,
+    controller: Option<String>,
+    relative: Mat4,
+    fallback: Mat4,
+    visible: bool,
+    parts: Vec<Part>,
+}
+impl Root {
+    fn new(p: &Project, index: usize) -> Result<Self, String> {
+        let entity = &p.scene.entities[index];
+        let placement::Anchor{controller,relative,fallback,visible}=placement::Anchor::new(p,entity)?;
+        Ok(Self {
+            id: entity.id.clone(),
+            tag: 2000 + index as u32,
+            controller,
+            relative,
+            fallback,
+            visible,
+            parts: vec![],
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attach(
+        &mut self,
+        v: &Visual,
+        project:&Project,
+        streams:&mut deformation::Streams,
+        manifest: &Manifest,
+        slots: &mut std::slice::Iter<'_, u32>,
+        parent: Mat4,
+        alpha: f32,
+        casts: bool,
+        gi: bool,
+        root: bool,
+        path: &str,
+    ) -> Result<(), String> {
+        let local = placement::local(parent,v);
+        let alpha = if root || v.visible {
+            alpha * v.opacity
+        } else {
+            0.
+        };
+        let casts = casts && v.casts_shadow;
+        let gi = gi && v.gi;
+        if v.kind != "group" {
+            let slot = *slots.next().ok_or("missing visual slot")? as usize;
+            let model = manifest
+                .visuals
+                .models
+                .get(slot)
+                .ok_or("invalid visual slot")?;
+            if model.source != v.asset.as_deref().unwrap_or(&v.kind) {
+                return Err("visual slot identity mismatch".into());
+            }
+            let local = placement::fit(local,v.size,model.correction.as_ref());
+            if !local.is_finite() {
+                return Err("nonfinite model placement".into());
+            }
+            let layer = v
+                .material
+                .as_ref()
+                .map(|id| {
+                    manifest
+                        .materials
+                        .iter()
+                        .find(|m| &m.id == id)
+                        .ok_or("model surface missing")
+                })
+                .transpose()?;
+            let mut material = Finish {
+                color: linear(to_rgb(&v.color)).extend(alpha).to_array(),
+                roughness: v.roughness,
+                metallic: v.metallic,
+                shading: v.shading,
+                texture: layer.map(|m| m.slot),
+                repeat: v.repeat,
+                ..Default::default()
+            };
+            if let Some(surface) = layer {
+                material.roughness = 1.;
+                material.metallic = 1.;
+                material.average = surface.average.unwrap_or([1.; 3]);
+                if surface.flags & material::ALPHA != 0 {
+                    material.cutoff = if surface.flags & material::CUTOUT != 0 { 0.5 } else { 0.4 };
+                }
+            }
+            let clip = v
+                .clip
+                .as_ref()
+                .map(|key| {
+                    model
+                        .rig
+                        .clips
+                        .iter()
+                        .position(|c| &c.name == key)
+                        .ok_or("missing visual clip")
+                })
+                .transpose()?;
+            self.parts.push(Part {
+                slot,
+                part_key: world::plugins::simulation::key(path),
+                deformation:streams.bind(project,v,model)?,
+                cluster_jobs:vec![],
+                primary: root,
+                imported: v.kind == "model",
+                local,
+                casts,
+                gi,
+                finish: material,
+                emission: v.emission,
+                override_layer: layer.map(|m| m.slot),
+                speed: v.speed,
+                looping: v.looping,
+                clip,
+                pose: Pose::default(),
+                clock: None,
+                previous_joints: vec![],
+                previous_morphs: Default::default(),
+                previous: vec![Mat4::IDENTITY; model.pieces.len()],
+                drawn: false,
+                high: false,
+            });
+        }
+        for (i, child) in v.parts.iter().enumerate() {
+            self.attach(child, project, streams, manifest, slots, local, alpha, casts, gi, false, &format!("{path}.parts.{i}"))?
+        }
+        Ok(())
+    }
+}
+struct Draw {
+    indices: Range<u32>,
+    instances: Range<u32>,
+}
+struct Pending {
+    start: u32,
+    count: u32,
+    distance: f32,
+    object: Object,
+}
+#[derive(Default)]
+struct Batch {
+    pending: Vec<Pending>,
+    draws: Vec<Draw>,
+}
+impl Batch {
+    fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
+        self.draws.clear();
+        if transparent {
+            self.pending
+                .sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        } else {
+            self.pending.sort_unstable_by_key(|p| p.start);
+        }
+        for item in self.pending.drain(..) {
+            let start = instances.len() as u32;
+            instances.push(item.object);
+            if let Some(last) = self.draws.last_mut() {
+                if last.indices.start == item.start {
+                    last.instances.end += 1;
+                    continue;
+                }
+            }
+            self.draws.push(Draw {
+                indices: item.start..item.start + item.count,
+                instances: start..start + 1,
+            });
+        }
+    }
+}
+#[derive(Default)]
+struct Stats {
+    hidden: usize,
+    visible: usize,
+    submitted: usize,
+    culled: usize,
+    high: usize,
+    triangles: usize,
+    shadow: usize,
+    transparent: usize,
+    families: [usize;7],
+    skinned: usize,
+    logical_joints: usize,
+    sampled: usize,
+    reused: usize,
+    shared_palettes: usize,
+    morph_controls: usize,
+    morph_parts: usize,
+    missing_clips: usize,
+    omitted_proxies: usize,
+    fades: usize,
+    layers: usize,
+    look: usize,
+    ik: usize,
+    plants: usize,
+    plant_error: f32,
+    unresolved: usize,
+}
+struct Planner {
+    demand: demand::Demand,
+    jobs:Jobs,
+    coverage: [f32; material::MAX_LAYERS],
+    roots: Vec<Root>,
+    models: Vec<SourceModel>,
+    keys: Vec<Key>,
+    opaque: Batch,
+    shadow: Batch,
+    transparent: Batch,
+    instances: Vec<Object>,
+    joints: Vec<Joint>,
+    stamps: samples::Stamps,
+    morphs: MorphRows,
+    streams:deformation::Streams,
+    stats: Stats,
+    marks: Vec<Value>,
+    proxies: Vec<BoxProxy>,
+    shadow_keys: Option<Vec<crate::shadows::Caster>>,
+    requests: BTreeSet<u32>,
+}
+impl Planner {
+    fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
+        let catalog = &manifest.visuals;
+        catalog.validate(stream)?;
+        art::refinement::validate_models(manifest,stream)?;
+        let mut roots = vec![];
+        let mut streams=deformation::Streams::default();
+        let mut slots = catalog.slots.iter();
+        for (i, e) in p.scene.entities.iter().enumerate() {
+            if let Some(v) = &e.components.visual {
+                let mut root = Root::new(p, i)?;
+                root.attach(
+                    v,
+                    p,
+                    &mut streams,
+                    manifest,
+                    &mut slots,
+                    Mat4::IDENTITY,
+                    1.,
+                    true,
+                    true,
+                    true,
+                    "Visual",
+                )?;
+                roots.push(root);
+            }
+        }
+        if slots.next().is_some() {
+            return Err("unbound visual slot".into());
+        }
+        let mut jobs=Jobs::default();
+        if !catalog.hierarchy.is_empty(){
+            let lookup=catalog.hierarchy.iter().enumerate().map(|(i,g)|((g.slot as usize,g.piece as usize),i)).collect::<std::collections::BTreeMap<_,_>>();
+            for root in &mut roots{
+                for part in &mut root.parts{
+                    if part.deformation.is_some()&&catalog.hierarchy.iter().any(|g|g.slot as usize==part.slot){
+                        return Err("a bound deformation requires conventional model topology".into())
+                    }
+                    part.cluster_jobs=(0..catalog.models[part.slot].pieces.len()).map(|piece|
+                        lookup.get(&(part.slot,piece)).map(|&g|jobs.add(g,root.tag))).collect();
+                }
+            }
+        }
+        let mut models = vec![];
+        let mut ids = BTreeSet::new();
+        let mut copies=vec![0usize;catalog.models.len()];
+        for &slot in &catalog.slots {copies[slot as usize]+=1;}
+        let mut shared_units=16_384;
+        for (m,count) in catalog.models.iter().zip(copies) {
+            if let Some(detail) = &m.detail {
+                if detail.page < 32
+                    || !ids.insert(detail.page)
+                    || !manifest.pages.iter().any(|page| {
+                        page.id == detail.page
+                            && page.visual_vertices > 0
+                            && page.visual_indices > 0
+                    })
+                {
+                    return Err("missing or duplicate model page".into());
+                }
+            }
+            for piece in &m.pieces {
+                for layer in [piece.material.texture, piece.material.emissive_map]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !manifest.materials.iter().any(|m| m.slot == layer) {
+                        return Err(format!("missing material layer {layer}"));
+                    }
+                }
+            }
+            models.push(SourceModel {
+                samples:samples::Samples::new(&m.rig,count,&mut shared_units),
+                loaded: None,
+                detail_base:0,
+                volume: m
+                    .pieces
+                    .iter()
+                    .map(|piece| Volume::new(piece, stream, m))
+                    .collect(),
+            });
+        }
+        let mut coverage = [1.; material::MAX_LAYERS];
+        for layer in &manifest.materials {
+            if let Some(mean) = layer.coverage {
+                if !(0.0..=1.).contains(&mean) { return Err("invalid material coverage".into()); }
+                *coverage.get_mut(layer.slot as usize).ok_or("invalid material slot")? = mean;
+            }
+        }
+        let mut morphs=MorphRows::new(catalog);
+        streams.reserve(&mut morphs)?;
+        Ok(Self {
+            jobs,
+            coverage,
+            roots,
+            models,
+            keys: std::mem::take(&mut stream.keys),
+            opaque: Batch::default(),
+            shadow: Batch::default(),
+            transparent: Batch::default(),
+            instances: vec![],
+            joints: vec![],
+            stamps: Default::default(),
+            morphs,
+            streams,
+            stats: Stats::default(),
+            marks: vec![],
+            proxies: vec![],
+            shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
+            requests: BTreeSet::new(),
+            demand: demand::Demand::default(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract(
+        &mut self,
+        catalog: &Catalog,
+        view: &View,
+        seconds: f32,
+        reset: bool,
+        audit: bool,
+        proxy_limit: usize,
+        joints: Option<(&world::visual::joints::History, f32)>,
+        mut lookup: impl FnMut(&str) -> Option<world::Presentation>,
+    ) {
+        self.jobs.reset();
+        self.instances.clear();
+        self.joints.clear();
+        self.stamps.clear();
+        for model in &mut self.models{model.samples.reset();}
+        self.morphs.rows.clear();
+        self.proxies.clear();
+        if let Some(keys)=&mut self.shadow_keys{keys.clear()}
+        self.marks.clear();
+        self.requests.clear();
+        self.demand.begin(view.clip);
+        self.stats = Stats::default();
+        let mut current = vec![];
+        for root in &mut self.roots {
+            let mut driven = false;
+            let pose = root.controller.as_deref().and_then(&mut lookup);
+            let parent = if let Some(v) = &pose {
+                driven = true;
+                placement::driven(v,root.relative)
+            } else {
+                root.fallback
+            };
+            let state = pose.unwrap_or_else(|| world::Presentation {
+                visible: root.visible,
+                seconds,
+                ..Default::default()
+            });
+            let direct = root.controller.as_deref() == Some(root.id.as_str());
+            if !state.visible || (!direct && !root.visible) || state.opacity <= 0. {
+                self.stats.hidden += 1;
+                for part in &mut root.parts {
+                    part.drawn = false;
+                }
+                if audit {
+                    self.marks
+                        .push(json!({"id":root.id,"tag":root.tag,"status":"hidden"}))
+                }
+                continue;
+            }
+            let before = self.stats.submitted;
+            let mut clips = vec![];
+            let mut shape_weights = vec![];
+            let mut shape_count = 0;
+            let mut targets = vec![];
+            let mut contacts = vec![];
+            let mut pelvis_drop = 0f32;
+            for part in &mut root.parts {
+                if part.finish.color[3] <= 0. {
+                    continue;
+                }
+                let model = &catalog.models[part.slot];
+                let gpu = &mut self.models[part.slot];
+                let (selected,animation,looping,missing) = placement::select(
+                    &model.rig,&state,direct,driven,part.primary,part.clip,part.looping
+                );
+                self.stats.missing_clips += usize::from(missing);
+                let time = model
+                    .rig
+                    .clock(selected, state.seconds, part.speed, looping);
+                if let Some(i) = selected {
+                    if audit {
+                        clips.push(json!({"name":model.rig.clips[i].name,"time":time,"looping":looping}));
+                    }
+                }
+                let reset = reset || !part.drawn;
+                let world = parent * part.local;
+                std::mem::swap(&mut part.pose.joints, &mut part.previous_joints);
+                std::mem::swap(&mut part.pose.morphs, &mut part.previous_morphs);
+                let mut clock=None;
+                if !model.rig.is_empty() {
+                    let controls = Playback {
+                        model: world,
+                        animation,
+                        clip: selected,
+                        seconds: state.seconds,
+                        speed: part.speed,
+                        looping,
+                    };
+                    let layers = joints.map(|(history, alpha)| {
+                        use world::plugins::simulation::key;
+                        history.blend(key(&root.id), part.part_key, key(&model.source), alpha)
+                    }).unwrap_or_default();
+                    let (stats,key,reused)=gpu.samples.clips.sample(&model.rig,&self.keys,controls,&mut part.pose,layers);
+                    clock=key;
+                    self.stats.reused+=usize::from(reused);
+                    self.stats.sampled+=usize::from(!reused);
+                    self.stats.layers += stats.layers;
+                    self.stats.fades += stats.fades;
+                    self.stats.look += stats.look;
+                    self.stats.ik += stats.ik;
+                    self.stats.plants += stats.plants;
+                    pelvis_drop = pelvis_drop.max(stats.pelvis_drop);
+                    for foot in &part.pose.footprints {
+                        if foot.contact && foot.weight >= 0.999 {
+                            self.stats.plant_error = self.stats.plant_error.max(foot.error);
+                        }
+                        if audit { contacts.push(json!(foot)); }
+                    }
+                    self.stats.morph_controls += stats.morphs;
+                    if audit {
+                        for (&node, row) in &part.pose.morphs {
+                            shape_count += row.len();
+                            for (index, &weight) in
+                                row.iter().enumerate().take(64 - shape_weights.len())
+                            {
+                                shape_weights.push(json!({"asset":model.source,"node":node,"name":model.rig.nodes[node].name,
+                                    "target":model.rig.morphs[&node][index].name,"index":index,"weight":weight}));
+                            }
+                        }
+                    }
+                    self.stats.unresolved += stats.unresolved;
+                    self.stats.missing_clips += stats.missing_clips;
+                    if let Some(a) = animation.filter(|_| audit) {
+                        for node in a
+                            .look
+                            .iter()
+                            .map(|l| &l.node)
+                            .chain(a.ik.iter().map(|k| &k.end))
+                        {
+                            if let Some(index) = model.rig.node_index(node) {
+                                let matrix = world * part.pose.world[index];
+                                targets.push(json!({"node":node,"asset":model.source,"world":matrix.to_cols_array()}));
+                            }
+                        }
+                    }
+                } else if part.primary && direct {
+                    if let Some(a) = &state.animation {
+                        self.stats.unresolved += a.look.len() + a.ik.len() + a.morphs.len();
+                        self.stats.missing_clips += a.layers.len() + state.clip.is_some() as usize;
+                    }
+                }
+                let joint_base=gpu.samples.upload(part,clock,reset,&mut self.joints,&mut self.stats);
+                let mut bounds = Bounds::default();
+                current.clear();
+                for (i, piece) in model.pieces.iter().enumerate() {
+                    let matrix = match (piece.skin, piece.node) {
+                        (None, Some(index)) => world * part.pose.world[index],
+                        _ => world,
+                    };
+                    let offset = gpu.volume[i]
+                        .shapes
+                        .as_ref()
+                        .map(|s| s.offset(part.pose.weights(piece.node)));
+                    let aabb = gpu.volume[i].in_world(matrix, &part.pose, piece.skin, offset);
+                    current.push((matrix, aabb, offset));
+                    bounds.union(aabb);
+                }
+                let center = bounds.center();
+                let r = bounds.radius();
+                let distance = center.distance(view.eye);
+                let binding=part.deformation.as_deref();
+                let travel=binding.map_or(0.,|s|s.travel);
+                let visible = view.visible(center, r + travel + 0.05);
+                let last_high=part.high;
+                let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
+                let shadow = part.casts && distance <= 140. + r + travel;
+                if let Some(detail) = &model.detail {
+                    let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
+                    let force=binding.is_some_and(|s|s.force_fine());
+                    if (visible || force&&shadow) && (px>=limit*0.65||force)
+                        && binding.is_none_or(|s|s.has_fine()) && gpu.loaded.is_none() {
+                        self.requests.insert(detail.page);
+                    }
+                    let wanted=px >= limit * if part.high { 0.82 } else { 1. };
+                    part.high=binding.map_or(gpu.loaded.is_some()&&wanted,|s|s.high(gpu.loaded.is_some(),wanted));
+                }
+                let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
+                for (i, piece) in model.pieces.iter().enumerate() {
+                    let (matrix, b, offset) = current[i];
+                    let old = if reset { matrix } else { part.previous[i] };
+                    part.previous[i] = matrix;
+                    let mut response = if part.imported {
+                        piece.material
+                    } else {
+                        part.finish
+                    };
+                    if let Some(layer) = part.override_layer {
+                        response.texture = Some(layer);
+                        response.average = part.finish.average;
+                        response.roughness = 1.;
+                        response.metallic = 1.;
+                        response.cutoff = part.finish.cutoff;
+                    }
+                    let shading = part.finish.shading.or(response.shading).unwrap_or_default();
+                    let transmission=shading.transmission();
+                    let color = if part.imported {
+                        tint * Vec3::from_slice(&response.color[..3])
+                    } else {
+                        tint
+                    };
+                    // MASK multiplies material, vertex and texture alpha before
+                    // thresholding. Keep the separate actor fade continuous.
+                    let mask = part.imported && response.cutoff > 0. && !response.blend;
+                    let cutoff = if mask {
+                        response.cutoff / response.color[3].max(1e-8)
+                    } else {
+                        response.cutoff
+                    };
+                    let opacity = state.opacity
+                        * part.finish.color[3]
+                        * if part.imported && !mask {
+                            response.color[3]
+                        } else {
+                            1.
+                        };
+                    if opacity <= 0. || cutoff > 1. {
+                        continue;
+                    }
+                    let glow = (tint * Vec3::from_array(response.glow) + color * part.emission)
+                        * state.emission;
+                    let coverage = if cutoff > 0. || response.blend {
+                        response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
+                    } else { 1. };
+                    let coverage = coverage * (1. - transmission);
+                    if part.gi && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
+                        let emitted =
+                            glow * Vec3::from_array(response.emissive_average.unwrap_or([1.; 3]));
+                        let power = emitted.max_element();
+                        let albedo = if power > 0.02 {
+                            emitted / power
+                        } else {
+                            color
+                                * Vec3::from_array(response.average)
+                                * (1. - response.metallic * 0.25)
+                        };
+                        let volume = &gpu.volume[i];
+                        let proxies = if piece.skin.is_some() {
+                            volume.occluders.len()
+                        } else {
+                            piece.boxes.len()
+                        };
+                        // The rest size is stable over a clip. Switching the
+                        // number of leaves per frame would invalidate probes.
+                        let split = proxies > 1
+                            && volume.rest.transform(matrix).radius() > 0.4
+                            && self.proxies.len() + proxies <= proxy_limit;
+                        let mut push = |b: Bounds, fill: f32| {
+                            let coverage = fill * coverage;
+                            if coverage <= 0. {
+                                return;
+                            }
+                            let half = ((b.hi - b.lo) * 0.5).max(Vec3::splat(0.015));
+                            let a = b.center();
+                            let mut proxy = BoxProxy::bounds(
+                                a - half,
+                                a + half,
+                                albedo.clamp(Vec3::ZERO, Vec3::ONE),
+                                root.tag,
+                                power,
+                            );
+                            // Negative values flag fractional coverage before
+                            // flattening. max.w retains the original radiance.
+                            proxy.albedo[3] = if coverage < 1. { -coverage } else { power };
+                            self.proxies.push(proxy);
+                        };
+                        if let Some(skin) = piece.skin.filter(|_| split) {
+                            let start = part.pose.starts[skin];
+                            for &(bone, bounds, fill) in &volume.occluders {
+                                push(
+                                    bounds
+                                        .displaced(offset)
+                                        .transform(matrix * part.pose.joints[start + bone]),
+                                    fill,
+                                );
+                            }
+                        } else if split {
+                            for &[lo, hi] in &piece.boxes {
+                                push(
+                                    Bounds {
+                                        lo: Vec3::from_array(lo),
+                                        hi: Vec3::from_array(hi),
+                                    }
+                                    .displaced(offset)
+                                    .transform(matrix),
+                                    1.,
+                                );
+                            }
+                        } else {
+                            push(b, volume.coverage)
+                        }
+                    }
+                    if !visible && !shadow {
+                        self.stats.culled += 1;
+                        continue;
+                    }
+                    if visible {
+                        self.demand.include(b, travel, opacity, response.texture,
+                            response.emissive_map.filter(|_| glow.max_element() > 0.));
+                    }
+                    let joints = piece
+                        .skin
+                        .map_or(0, |k| (joint_base + part.pose.starts[k] + 1) as u32);
+                    let repeat =
+                        part.finish.repeat * if part.imported { response.repeat } else { 1. };
+                    let morph = if let Some(shapes) = &gpu.volume[i].shapes {
+                        let now = part.pose.weights(piece.node);
+                        let previous = if reset {
+                            now
+                        } else {
+                            part.previous_morphs[&piece.node.unwrap()].as_slice()
+                        };
+                        self.morphs.append(shapes.span(part.high), now, previous)
+                    } else {
+                        0
+                    };
+                    self.stats.morph_parts += usize::from(morph != 0);
+                    let meta=self.streams.write(&mut self.morphs,binding,
+                        if part.high{gpu.detail_base}else{model.vertex_base},
+                        part.high,morph,reset||last_high!=part.high);
+                    let object = Object {
+                        current: rows(matrix),
+                        previous: rows(old),
+                        tint: color.extend(opacity),
+                        glow: glow.extend(cutoff),
+                        response: vec4(
+                            response.roughness,
+                            response.metallic,
+                            repeat,
+                            if response.blend { 1. } else { 0. },
+                        ),
+                        meta: [
+                            root.tag,
+                            joints,
+                            response.texture.unwrap_or(NO_LAYER) | (shading.packed()<<8),
+                            response.emissive_map.unwrap_or(NO_LAYER) | meta,
+                        ],
+                    };
+                    let (start, count) = if part.high {
+                        let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
+                        (gpu.loaded.unwrap() + idx, n)
+                    } else {
+                        (piece.first, piece.count)
+                    };
+                    if visible && view.visible(b.center(), b.radius() + travel + 0.04) {
+                        let item = Pending {
+                            start,
+                            count,
+                            distance: b.center().distance_squared(view.eye),
+                            object,
+                        };
+                        self.stats.families[shading.family as usize] += 1;
+                        if response.blend || opacity < 0.9999 || transmission > 0. {
+                            self.transparent.pending.push(item);
+                            self.stats.transparent += 1;
+                        } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
+                            self.jobs.submit(job,self.instances.len(),matrix);
+                            self.instances.push(object);
+                        } else {
+                            self.opaque.pending.push(item);
+                        }
+                        self.stats.submitted += 1;
+                        self.stats.high += part.high as usize;
+                        if part.cluster_jobs.get(i).is_none_or(Option::is_none) {
+                            self.stats.triangles += count as usize / 3;
+                        }
+                        self.stats.skinned += piece.skin.is_some() as usize;
+                    } else {
+                        self.stats.culled += 1;
+                    }
+                    if shadow {
+                        if let Some(keys)=&mut self.shadow_keys {
+                            // Track draw data that can affect depth, including
+                            // alpha testing and LOD. A previous matrix never
+                            // influences the current shadow.
+                            use std::hash::Hasher;
+                            let mut hash=std::collections::hash_map::DefaultHasher::new();
+                            hash.write_u32(start);
+                            hash.write_u32(count);
+                            hash.write(bytemuck::bytes_of(&object.current));
+                            // Storage offsets can change when an unrelated object
+                            // is hidden. Only hash the data the shadow shader reads.
+                            hash.write_u32(object.meta[2]);
+                            if binding.is_some(){hash.write_u32(self.streams.epoch)}
+                            if let Some(skin)=piece.skin {
+                                let a=part.pose.starts[skin];
+                                let n=model.rig.skins[skin].joints.len();
+                                hash.write_u64(self.stamps.skin(joint_base+a,&part.pose.joints[a..a+n]));
+                            }
+                            if morph!=0 {
+                                hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
+                            }
+                            for v in [opacity,cutoff,repeat,object.response.w]{hash.write_u32(v.to_bits())}
+                            keys.push(crate::shadows::Caster{center:b.center(),radius:b.radius()+travel,
+                                stamp:hash.finish()});
+                        }
+                        self.shadow.pending.push(Pending {
+                            start,
+                            count,
+                            distance,
+                            object,
+                        });
+                        self.stats.shadow += 1;
+                    }
+                }
+                part.drawn = visible;
+            }
+            if self.stats.submitted != before {
+                self.stats.visible += 1;
+            }
+            if audit {
+                let mut mark = json!({"id":root.id,"tag":root.tag,"driven":driven,"controller":root.controller,
+                "world":parent.to_cols_array(),"parts":root.parts.len(),"clips":clips,"targets":targets,"drawn":self.stats.submitted-before,
+                "status":if self.stats.submitted>before{"submitted"}else{"culled"}});
+                if shape_count > 0 {
+                    mark["morphCount"] = json!(shape_count);
+                    mark["morphs"] = Value::Array(shape_weights);
+                }
+                if let Some(gait) = state.animation.as_ref().and_then(|a|a.locomotion.as_ref()).filter(|_|direct) {
+                    mark["locomotion"] = json!({"decision":gait.decision,"tick":gait.tick,"velocity":gait.velocity,
+                        "jumped":gait.jumped,"pelvisDrop":pelvis_drop,"contacts":contacts});
+                }
+                self.marks.push(mark);
+            }
+        }
+        // Prioritize nearby occluders and emitters under pressure. Preserve
+        // source order within the selected set so probe invalidation is stable.
+        if self.proxies.len() > proxy_limit {
+            self.stats.omitted_proxies = self.proxies.len() - proxy_limit;
+            let mut rank = self
+                .proxies
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let lo = Vec3::from_slice(&p.min);
+                    let hi = Vec3::from_slice(&p.max);
+                    let power = 1. + p.max[3].min(100.);
+                    (
+                        i,
+                        power * (hi - lo).length_squared()
+                            / (((lo + hi) * 0.5).distance_squared(view.eye) + 1.),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let (kept, _, _) = rank.select_nth_unstable_by(proxy_limit, |a, b| {
+                b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+            });
+            kept.sort_unstable_by_key(|v| v.0);
+            for (dst, &(src, _)) in kept.iter().enumerate() {
+                self.proxies[dst] = self.proxies[src];
+            }
+            self.proxies.truncate(proxy_limit);
+        }
+        self.opaque.compile(&mut self.instances, false);
+        self.transparent.compile(&mut self.instances, true);
+        self.shadow.compile(&mut self.instances, false);
+    }
+}
+pub struct Visuals {
+    pub cuts:Option<Cuts>,
+    planner: Planner,
+    pub(crate) vertices: Buffer,
+    pub(crate) indices: Buffer,
+    pub(crate) instances: Buffer,
+    pub joints: Buffer,
+    pub deltas: Buffer,
+    delta_count: usize,
+    vertex_count: usize,
+    index_count: usize,
+    pub bytes: usize,
+}
+impl Visuals {
+    pub fn new(
+        d: &Device,
+        q: &Queue,
+        p: &Project,
+        manifest: &Manifest,
+        mut stream: Stream,
+    ) -> Result<Option<Self>, String> {
+        if manifest.visuals.is_empty() {
+            if !stream.vertices.is_empty()
+                || p.scene
+                    .entities
+                    .iter()
+                    .any(|e| e.components.visual.is_some())
+            {
+                return Err("Visual foundation missing".into());
+            }
+            return Ok(None);
+        }
+        let planner = Planner::new(p, manifest, &mut stream)?;
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false)?;
+        let vertex_count = stream.vertices.len();
+        let index_count = stream.indices.len();
+        let max_v = manifest
+            .pages
+            .iter()
+            .try_fold(0usize, |sum, v| sum.checked_add(v.visual_vertices as usize))
+            .ok_or("model vertex overflow")?;
+        let max_i = manifest
+            .pages
+            .iter()
+            .try_fold(0usize, |sum, v| sum.checked_add(v.visual_indices as usize))
+            .ok_or("model index overflow")?;
+        if max_v > scene::MAX_VERTICES || max_i > scene::MAX_INDICES {
+            return Err("scene exceeds model capacity".into());
+        }
+        let mut pieces = 0;
+        let mut bones = 0;
+        for &slot in &manifest.visuals.slots {
+            let model = &manifest.visuals.models[slot as usize];
+            pieces += model.pieces.len();
+            bones += model.rig.joint_count();
+        }
+        let vertices = empty(
+            d,
+            "model vertices",
+            B::VERTEX | B::COPY_DST | B::COPY_SRC,
+            max_v * std::mem::size_of::<ModelVertex>(),
+        );
+        let indices = empty(
+            d,
+            "model indices",
+            B::INDEX | B::COPY_DST | B::COPY_SRC | B::STORAGE,
+            max_i * 4,
+        );
+        let instances = empty(
+            d,
+            "visual instances",
+            B::VERTEX | B::COPY_DST,
+            pieces * 2 * std::mem::size_of::<Object>(),
+        );
+        let joints = empty(
+            d,
+            "visual poses",
+            B::STORAGE | B::COPY_DST,
+            bones.max(1) * std::mem::size_of::<Joint>(),
+        );
+        let delta_count = stream.deltas.len();
+        let delta_bytes = planner
+            .morphs
+            .size(delta_count + manifest.visuals.detail_deltas())
+            .max(16);
+        if delta_bytes > d.limits().max_storage_buffer_binding_size as usize {
+            return Err("model blend shapes exceed adapter buffer limit".into());
+        }
+        let deltas = empty(
+            d,
+            "blend shapes",
+            B::STORAGE | B::COPY_DST | B::COPY_SRC,
+            delta_bytes,
+        );
+        if delta_count > 0 {
+            q.write_buffer(
+                &deltas,
+                planner.morphs.size(0) as u64,
+                bytemuck::cast_slice(&stream.deltas),
+            );
+        }
+        let bytes = [&vertices, &indices, &instances, &joints, &deltas]
+            .into_iter()
+            .map(|b| b.size() as usize)
+            .sum::<usize>()+cuts.as_ref().map_or(0,|c|c.bytes);
+        q.write_buffer(&vertices, 0, bytemuck::cast_slice(&stream.vertices));
+        q.write_buffer(&indices, 0, bytemuck::cast_slice(&stream.indices));
+        Ok(Some(Self {
+            cuts,
+            planner,
+            vertices,
+            indices,
+            instances,
+            joints,
+            deltas,
+            delta_count,
+            vertex_count,
+            index_count,
+            bytes,
+        }))
+    }
+    pub fn install(
+        &mut self,
+        q: &Queue,
+        id: u32,
+        catalog: &Catalog,
+        mut stream: Stream,
+    ) -> Result<(), String> {
+        if let Some(cuts)=self.cuts.as_mut().filter(|c|c.pages.contains(&id)){
+            let stride=std::mem::size_of::<ModelVertex>();
+            if !stream.deltas.is_empty()||!stream.keys.is_empty()||
+                (self.vertex_count+stream.vertices.len())*stride>self.vertices.size()as usize||
+                (self.index_count+stream.indices.len())*4>self.indices.size()as usize{
+                return Err("invalid cluster page payload or capacity".into())
+            }
+            art::refinement::verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
+            for index in &mut stream.indices{*index+=self.vertex_count as u32;}
+            q.write_buffer(&self.vertices,(self.vertex_count*stride)as u64,bytemuck::cast_slice(&stream.vertices));
+            q.write_buffer(&self.indices,(self.index_count*4)as u64,bytemuck::cast_slice(&stream.indices));
+            // The page table becomes visible only after both payload writes.
+            cuts.install(q,id,self.index_count as u32);
+            self.vertex_count+=stream.vertices.len();
+            self.index_count+=stream.indices.len();
+            return Ok(())
+        }
+        let (slot, m) = catalog
+            .models
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.detail.as_ref().is_some_and(|d| d.page == id))
+            .ok_or("unbound model detail page")?;
+        m.validate_detail(&stream)?;
+        if self.planner.models[slot].loaded.is_some() {
+            return Err("duplicate visual detail page".into());
+        }
+        let stride = std::mem::size_of::<ModelVertex>();
+        if (self.vertex_count + stream.vertices.len()) * stride > self.vertices.size() as usize
+            || (self.index_count + stream.indices.len()) * 4 > self.indices.size() as usize
+            || self
+                .planner
+                .morphs
+                .size(self.delta_count + stream.deltas.len())
+                > self.deltas.size() as usize
+        {
+            return Err("model page exceeds allocation".into());
+        }
+        // Coarse simplification may remove a small island attached to one
+        // joint. Include both LODs so skinned culling cannot lose that island.
+        let ranges = &m.detail.as_ref().unwrap().ranges;
+        for ((part, volume), &range) in m
+            .pieces
+            .iter()
+            .zip(&mut self.planner.models[slot].volume)
+            .zip(ranges)
+        {
+            volume.include_skin(part, &stream, m, range);
+            if let (Some(shapes), Some(span)) = (&mut volume.shapes, &part.detail_morph) {
+                shapes.install(
+                    span,
+                    &stream,
+                    self.vertex_count as u32,
+                    self.delta_count as u32,
+                );
+            }
+        }
+        if !stream.deltas.is_empty() {
+            q.write_buffer(
+                &self.deltas,
+                self.planner.morphs.size(self.delta_count) as u64,
+                bytemuck::cast_slice(&stream.deltas),
+            );
+            self.delta_count += stream.deltas.len();
+        }
+        for i in &mut stream.indices {
+            *i += self.vertex_count as u32;
+        }
+        q.write_buffer(
+            &self.vertices,
+            (self.vertex_count * stride) as u64,
+            bytemuck::cast_slice(&stream.vertices),
+        );
+        q.write_buffer(
+            &self.indices,
+            (self.index_count * 4) as u64,
+            bytemuck::cast_slice(&stream.indices),
+        );
+        self.planner.models[slot].detail_base=self.vertex_count as u32;
+        self.planner.models[slot].loaded = Some(self.index_count as u32);
+        self.vertex_count += stream.vertices.len();
+        self.index_count += stream.indices.len();
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        q: &Queue,
+        catalog: &Catalog,
+        state: &world::State,
+        view: &View,
+        alpha: f32,
+        reset: bool,
+        audit: bool,
+        limit: usize,
+    ) {
+        let frame = &mut self.planner;
+        frame.streams.begin(alpha);
+        let seconds = (state.tick as f32 - (1. - alpha)).max(0.) / world::HZ as f32;
+        let joints = state.host()
+            .filter(|game| !game.joint_layers.is_empty())
+            .map(|game| (&game.joint_layers,alpha));
+        frame.extract(catalog, view, seconds, reset, audit, limit, joints, |id| {
+            state.presentation(id, alpha)
+        });
+        if !frame.instances.is_empty() {
+            q.write_buffer(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
+        }
+        if !frame.joints.is_empty() {
+            q.write_buffer(&self.joints, 0, bytemuck::cast_slice(&frame.joints));
+        }
+        if !frame.morphs.rows.is_empty() {
+            q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
+        }
+    }
+    pub(crate) fn material_demand(&self) -> &[f32] {
+        &self.planner.demand.scores
+    }
+    pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
+        self.planner.requests.iter().copied()
+    }
+    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32){
+        if let Some(c)=&mut self.cuts{c.prepare(q,&self.planner.jobs,pixels)}
+    }
+    pub(crate) fn submitted(&self) -> impl Iterator<Item = (Range<u32>, Range<u32>)> + '_ {
+        self.planner
+            .opaque
+            .draws
+            .iter()
+            .chain(&self.planner.transparent.draws)
+            .map(|entry| (entry.indices.clone(), entry.instances.clone()))
+    }
+    pub(crate) fn index_count(&self) -> u32 {
+        self.index_count as u32
+    }
+    pub fn shadow_keys(&self)->&[crate::shadows::Caster]{self.planner.shadow_keys.as_deref().unwrap_or_default()}
+    pub fn proxies(&self) -> &[BoxProxy] {
+        &self.planner.proxies
+    }
+    pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
+        if !shadow&&!transparent&&let Some(c)=&self.cuts{
+            p.set_vertex_buffer(0,self.vertices.slice(..));
+            c.draw(p,&self.instances,std::mem::size_of::<Object>()as u64);
+        }
+        let batch = if shadow {
+            &self.planner.shadow
+        } else if transparent {
+            &self.planner.transparent
+        } else {
+            &self.planner.opaque
+        };
+        if batch.draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in &batch.draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
+    pub fn report(&self) -> Value {
+        let p = &self.planner;
+        let s = &p.stats;
+        let mut report=json!({"entities":p.roots.len(),"models":p.models.len(),"visible":s.visible,"hidden":s.hidden,
+            "materialDemand":p.demand.report(),
+            "surfaceFamilies":world::shading::FAMILIES.into_iter().zip(s.families).collect::<std::collections::BTreeMap<_,_>>(),
+            "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
+            "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
+            "morphControls":s.morph_controls,"morphParts":s.morph_parts,
+            "morphTargets":p.morphs.rows.len()-s.morph_parts-p.streams.active*2,
+            "deformation":self.deformation_report(),
+            "morphBytes":self.deltas.size(),"morphUpload":p.morphs.rows.len()*16,
+            "fades":s.fades,"layers":s.layers,"lookTargets":s.look,"ikChains":s.ik,"unresolvedTargets":s.unresolved,
+            "footPlants":s.plants,"maxPlantError":s.plant_error,
+            "draws":p.opaque.draws.len()+p.transparent.draws.len()+p.jobs.rows.iter().filter(|v|v.instance.is_some()).count(),"shadowDraws":p.shadow.draws.len(),
+            "refinement":self.cuts.as_ref().map(Cuts::report),
+            "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
+            "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"omittedProxies":s.omitted_proxies,
+            "bytes":self.bytes,"audit":p.marks});
+        report["poseSamples"]=json!(s.sampled);
+        report["sharedPoses"]=json!(s.reused);
+        report["sharedPalettes"]=json!(s.shared_palettes);
+        report["paletteJoints"]=json!(p.joints.len());
+        report["paletteUpload"]=json!(std::mem::size_of_val(p.joints.as_slice()));
+        report
+    }
+}
+
+#[cfg(test)]
+#[path = "visual_tests.rs"]
+mod tests;

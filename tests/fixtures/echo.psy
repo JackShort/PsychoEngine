@@ -1,0 +1,49 @@
+// @use scene
+// G12 conformance fixture. Every mechanic runs in an ordinary blank-project build.
+const yes={type:"boolean",default:false},num={type:"integer",minimum:0,default:0}
+const point={type:"vec3"},tape={type:"array",maxItems:120,items:point,default:[]}
+const fields=p=>({type:"object",properties:p})
+const pressure=fields({player:yes,copy:yes})
+const sdk={version:1,
+  components:{Plate:pressure,Memory:fields({path:tape})},
+  events:{weight:pressure,retrace:tape,expired:{type:"null"}},
+  stateSchema:fields({path:tape,recording:yes,previous:{type:"ref",nullable:true},stale:yes,links:num,
+    releases:num,x:{type:"number",minimum:-5,maximum:5,default:-3},left:pressure,right:pressure,open:yes,ranOut:yes}),
+  behaviors:{
+    pads:{script:"plate",batch:true,read:["Plate"],write:["Plate","Visual"],publish:["weight"],
+      hooks:["onTrigger","onBatch"],state:fields({player:yes,copy:yes,dirty:yes})},
+    rewind:{script:"rewind",read:["Memory"],write:["Transform","Animation","Visual"],subscribe:["retrace"],publish:["expired"],
+      hooks:["onSpawn","onMessage","onTimer","onTick","onDestroy"],params:fields({hold:{type:"integer",minimum:16,maximum:90,default:48}}),
+      state:fields({positions:tape,started:yes,done:yes})}
+  }}
+const eye=[0,8.4,8.7],target=[0,0,-.8]
+begin("Echo","Leave an echo on one switch while standing on the other.",
+ {sun:[-.74,.88,-.61],sunStrength:2.65,vegetation:0,clouds:0,fog:.2,exposure:.86},
+ {sdk,audio:{cues:{release:{preset:"chime",gain:.42},arrive:{preset:"ping",gain:.6},gate:{preset:"win"}}},state:{left:{},right:{}},physics:{gravity:[0,0,0]},
+  controls:{move:true,look:false,actions:[{id:"record",label:"Record",key:"Space",mouse:0,button:0}]},
+  ui:{style:"precision",title:"Echo",eyebrow:"Two switches",tips:"Hold Space to record. Walk from one switch to the other with A or D, then release.",start:"Enter",accent:"#a4f0ff"}},
+ eye,target,41)
+shape("ground",[0,-.25,0],{kind:"box",size:[12,.5,6],bevel:.08,color:"#34495c"})
+shape("gate",[0,1.1,-2.41],{kind:"box",size:[2.6,2.2,.34],bevel:.06,color:"#295471"},{Driver:{}})
+for(let i=0;i<=12;i++){
+  shape("line"+i,[-3+i*.5,.02,0],{kind:"box",size:[.23,.05,.065],color:"#fffad5",emission:1.7})
+}
+const body={kind:"kinematic",terrain:false,shape:{type:"sphere",radius:.27},layer:2,mask:4}
+const orb={kind:"sphere",size:[.58,.58,.58],color:"#f4bd57",emission:1.4}
+shape("player",[-3,.39,0],orb,{Driver:{},Body:body})
+for(const x of [-3,3]){
+  shape(x<0?"left":"right",[x,.06,0],{kind:"cylinder",segments:48,size:[1.28,.13,1.28],color:"#e1fafb",emission:.15},
+    {Driver:{components:{Plate:{}},bindings:{switch:{module:"pads"}}},
+     Body:{kind:"static",sensor:true,layer:4,mask:2,terrain:false,shape:{type:"box",halfExtents:[.41,.52,.47]}}})
+}
+ops.push({op:"prefab.define",prefab:"afterimage",components:{
+  Visual:{...orb,color:"#78edff",emission:2.6},Driver:{components:{Memory:{}},bindings:{walk:{module:"rewind",params:{hold:48}}}},Body:body
+}})
+ops.push({op:"prefab.pool",prefab:"afterimage",count:1,tags:["staged"]})
+light("cool",[0,2.4,-1],"#81d7ff",215,6)
+const start={moveX:1,record:1}
+route("switches",190,[[1,start],[61,{}]],{ends:true,winner:0,"events/entity.spawn":1,"events/timer.cancelled":1,"state/open":true})
+route("release-early",145,[[1,start],[22,{}]],{ends:false,"state/open":false,"events/entity.destroy":1})
+route("same-switch",106,[[1,{record:1}],[28,{}]],{ends:false,"events/game.dissolve":1})
+route("reuse",220,[[1,{record:1}],[28,{}],[115,start],[175,{}]],{"events/entity.spawn":2,"state/stale":true})
+return await assemble()

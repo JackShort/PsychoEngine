@@ -1,0 +1,160 @@
+use anyhow::Result;
+use serde_json::{Value,json};
+pub fn rule(r:&str)->Value{
+    if let Some(v)=crate::topics::rule(r){return v}
+    let text=match r{
+        "accept"=>"Every selected formation passed ownership, activity, destination, queue and gameplay checks.",
+        "no_control"=>"The command came from a spectator or a seat other than the current player.",
+        "foreign"|"formation.owner"=>"Use formations owned by the issuing army. Identity is the army ID in the project and the zero-based seat at runtime.",
+        "inactive"=>"An eliminated formation cannot respond. A routing formation can only rally.",
+        "invalid_goal"=>"Choose an available ground point with enough clearance or an active opposing formation.",
+        "invalid_facing"=>"A facing direction needs a nonzero two-component vector within the ground bounds.",
+        "outside_map"=>"Play coordinates are bounded by 5200 centimetres on each axis.",
+        "duplicate"=>"Each formation can appear at most once in an order.",
+        "busy"=>"An earlier accepted order already wrote this formation on this tick. Schedule a later tick.",
+        "cooldown"=>"Wait for the rally cooldown to finish.",
+        "queue_full"=>"Replace the current order or wait for one of the eight queued slots to become free.",
+        "unknown_group"=>"Select at least one live formation index from run.query.",
+        "group_rejected"=>"Another member of this group order failed. No part of the order was applied.",
+        "transform.cycle"=>"Parent chains must terminate at a root in 32 links or less.",
+        "formation.slots"=>"Use count 1 to 64, columns 1 to count, a nonzero facing and spacing at least twice the role footprint.",
+        "formation.blocked"|"formation.slot_blocked"=>"Move the formation away from a solid collider or inspect the ground path at its spawn.",
+        "formation.crew"=>"A siege group has exactly two members. They are included in the army total.",
+        "edit.expected_head"=>"Read the new branch head, inspect revision.diff, then reapply the intended change using a fresh request key.",
+        "army.empty"=>"Deploy at least one formation per army.",
+        "asset.reference"=>"Import a local mesh first and set Prop.asset to its logical ID.",
+        _=>"Inspect the reported path with scene.query or trace.explain. Project gameplay programs may return custom reasons."
+    };
+    json!({"rule":r,"explanation":text})
+}
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Player","Walkable","Goal","Interaction","Custom"];
+
+fn deformation_schema() -> Value {
+    let span = json!({
+        "type":["object","null"],"additionalProperties":false,"required":["first","count"],
+        "description":"Vertex range in the stream. Count must match the selected models.mesh detail level. first + count must fit in a u32.",
+        "properties":{
+            "first":{"type":"integer","minimum":0,"maximum":u32::MAX - 1},
+            "count":{"type":"integer","minimum":1,"maximum":u32::MAX}
+        }
+    });
+    json!({
+        "type":["object","null"],"additionalProperties":false,
+        "description":"Bind an imported model to a gpu.deform stream. Supply coarse, fine or both. An absent plugin leaves the binding dormant.",
+        "required":["plugin","stream","meshId"],
+        "properties":{
+            "plugin":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},
+            "stream":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_]{0,63}$"},
+            "meshId":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Mesh digest from models.mesh."},
+            "coarse":span,"fine":span
+        },
+        "anyOf":[
+            {"required":["coarse"],"properties":{"coarse":{"type":"object"}}},
+            {"required":["fine"],"properties":{"fine":{"type":"object"}}}
+        ]
+    })
+}
+
+pub fn component(name:&str)->Result<Value>{
+    let point=json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
+    let color=json!({"type":"string","pattern":"^#[0-9a-fA-F]{6}$","description":"sRGB"});
+    let range=|min:f64,max:f64,unit:&str|json!({"type":"number","minimum":min,"maximum":max,"description":unit});
+    let convex=json!({"type":"object","description":"Closed solid for 3D bodies. Zero-based indices, outward right-hand winding. Validate with geometry.convex.",
+                 "properties":{"type":{"const":"convex"},"vertices":{"type":"array","items":point,"minItems":4,"maxItems":64},
+                  "triangles":{"type":"array","minItems":4,"maxItems":124,"items":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":63}}}},"required":["type","vertices","triangles"]});
+    let (class,properties,required)=match name{
+        "Transform"=>("source",json!({"translation":point,"scale":point,"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"normalized XYZW"}}),json!([])),
+        "Driver"=>("simulation",json!({"bindings":{"type":"object"},"components":{"type":"object"},"pool":{"type":["string","null"]},"hidden":{"type":"boolean"},"receive":{"type":["boolean","null"],"description":"Include in script actor views"},"data":{"description":"Up to 4096 bytes of gameplay data"}}),json!([])),
+        "Body"=>("simulation",json!({
+            "kind":{"enum":["static","kinematic","dynamic"]},
+            "shape":{"oneOf":[
+                {"type":"object","properties":{"type":{"const":"box"},"halfExtents":{"type":"array","minItems":3,"maxItems":3,"items":range(0.001,1000.,"metres")}},"required":["type","halfExtents"]},
+                {"type":"object","properties":{"type":{"const":"sphere"},"radius":range(0.001,1000.,"metres")},"required":["type","radius"]},
+                {"type":"object","properties":{"type":{"const":"capsule"},"radius":range(0.001,1000.,"metres"),"halfHeight":range(0.,1000.,"metres")},"required":["type","radius","halfHeight"]},
+                convex,
+                {"type":"object","description":"One 3D body with nonoverlapping convex parts in body-local coordinates. Up to 256 vertices and 496 triangles in total. Validate with geometry.compound.",
+                 "properties":{"type":{"const":"compound"},"parts":{"type":"array","items":convex,"minItems":1,"maxItems":16}},"required":["type","parts"]},
+                {"type":"object","properties":{"type":{"const":"mesh"},"vertices":{"type":"array","items":point},"triangles":{"type":"array","items":point}},"required":["type","vertices","triangles"]}
+            ]},
+            "velocity":point,"angularVelocity":point,"mass":range(0.001,1.0e6,"kg"),"gravityScale":range(-100.,100.,"multiplier"),
+            "inertia":{"type":"array","minItems":3,"maxItems":3,"items":range(1.0e-12,1.0e13,"kg m²"),
+                "description":"Dynamic principal moments about centerOfMass. Each must be no larger than the other two combined."},
+            "inertiaOrientation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"},
+                "description":"Unit XYZW from principal axes to body axes. Requires explicit inertia. Omit for identity with explicit moments. Automatic convex and compound inertia derive their own bases."},
+            "centerOfMass":{"type":"array","minItems":3,"maxItems":3,"items":range(-1000.,1000.,"local metres"),
+                "description":"Dynamic mass center in body axes, independent of collision shape and inertia orientation."},
+            "linearDamping":range(0.,1000.,"per second"),"angularDamping":range(0.,1000.,"per second"),"friction":range(0.,8.,"coefficient"),"restitution":range(0.,1.,"coefficient"),"buoyancy":range(0.,100.,"multiplier"),
+            "terrain":{"type":"boolean"},"enabled":{"type":"boolean"},"sensor":{"type":"boolean"},"layer":{"type":"integer","minimum":1,"maximum":u32::MAX},"mask":{"type":"integer","minimum":0,"maximum":u32::MAX},
+            "lockRotation":{"type":"boolean"},"canSleep":{"type":"boolean"},"ccd":{"type":"boolean"}
+        }),json!([])),
+        "Visual"=>("presentation",json!({
+            "kind":{"enum":["group","box","sphere","capsule","cylinder","cone","torus","tube","plane","mesh","model"]},
+            "asset":{"type":["string","null"]},"material":{"type":["string","null"]},"clip":{"type":["string","null"]},
+            "size":point,"translation":point,"scale":point,"rotation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
+            "color":color,"tint":color,"opacity":range(0.,1.,"fraction"),"emission":range(0.,128.,"multiplier"),"roughness":range(0.,1.,"fraction"),"metallic":range(0.,1.,"fraction"),
+            "deformation":deformation_schema(),
+            "shading":{"type":["object","null"],"required":["family"],"additionalProperties":false,"properties":{
+                "family":{"enum":world::shading::FAMILIES},"weight":range(0.,1.,"fraction"),"roughness":range(0.,1.,"layer roughness"),"ior":range(1.,2.5,"index of refraction")}},
+            "repeat":range(0.001,1024.,"UV multiplier"),
+            "uvMeters":{"type":["array","null"],"minItems":2,"maxItems":2,"items":range(0.001,4096.,"metres per texture repeat"),"description":"Local horizontal and vertical tile size on boxes, planes, cylinders, cones or tubes."},
+            "parts":{"type":"array","items":{"$ref":"#"},"description":"Nested Visual nodes. Maximum depth 16 and 2048 nodes in total."},
+            "positions":{"type":"array","maxItems":240000,"items":point},"normals":{"type":"array","items":point},
+            "indices":{"type":"array","maxItems":720000,"items":{"type":"integer","minimum":0,"maximum":239999}},
+            "uv":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},
+            "speed":range(-32.,32.,"playback multiplier"),"looping":{"type":"boolean"},
+            "segments":{"type":"integer","minimum":3,"maximum":128},"tube":{"type":"number","minimum":0.001,"exclusiveMaximum":0.5},
+            "bevel":range(0.,2048.,"metres"),"gi":{"type":"boolean"},"castsShadow":{"type":"boolean"},"visible":{"type":"boolean"}
+        }),json!([])),
+        "battle.Formation"=>("simulation",json!({"owner":{"type":"string","description":"game.armies ID"},"kind":{"enum":["foot","cavalry","siege"]},
+            "count":{"type":"integer","minimum":1,"maximum":64},"columns":{"type":"integer","minimum":1,"maximum":64},
+            "spacingM":range(0.84,5.0,"metres"),"facing":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-1000,"maximum":1000}}}),
+            json!(["owner","kind","count","columns","spacingM","facing"])),
+        "Prop"=>("presentation",json!({"kind":{"enum":["box","tree","pine","rock","ruin","arch","cart","tower","wall","shrub","tent","banner","bridge","house","mesh","torch","windmill","fence"]},
+            "size":point,"asset":{"type":["string","null"]},"tint":color,"roughness":range(0.,1.,"linear"),"metallic":range(0.,1.,"linear"),
+            "variant":{"type":"integer","minimum":0},"castsShadow":{"type":"boolean"}}),json!([])),
+        "Light"=>("presentation",json!({"shadow":{"type":"string","enum":["proxy","map","none"],"default":"proxy","description":"Map requests cached mesh shadows for important local light faces. The default traces bounding volumes."},"color":color,"lumens":range(0.,200000.,"lm"),"radius":range(0.1,100.,"m"),"scattering":range(0.,4.,"volumetric light gain, default 0"),"spot":{"type":"object","additionalProperties":false,"required":["inner","outer"],"properties":{"direction":point,"inner":range(0.,88.9,"degrees"),"outer":range(0.1,89.,"degrees")},"description":"Local axis defaults to [0,0,-1]. Specify half angles with at least 0.1 degrees of falloff."},"whenComplete":{"type":"string","description":"Switch on when this interaction completes."},"emissive":{"type":"string","description":"ID of the torch whose emissive surface follows this light."}}),json!(["color","lumens","radius"])),
+        "Camera"=>("presentation",json!({"target":point,"fov":range(10.,100.,"degrees"),
+            "grade":crate::grading::grade_schema(),"optics":crate::grading::optics_schema()}),json!(["target","fov"])),
+        "Collider"=>("simulation",json!({"radius":{"type":"number","exclusiveMinimum":0,"maximum":40,"description":"metres"},"sensor":{"type":"boolean"}}),json!(["radius"])),
+        "Emitter"=>("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color,
+            "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
+              "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
+              "properties":{"capacity":{"type":"integer","minimum":1,"maximum":8192},"lifetime":range(0.01,30.,"seconds"),
+                "start":range(0.,86400.,"seconds"),"seed":{"type":"integer","minimum":0,"maximum":4294967295u64},
+                "velocity":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s world axes")},
+                "spread":{"type":"array","minItems":3,"maxItems":3,"items":range(0.,100.,"m/s plus or minus")},
+                "volume":{"type":"array","minItems":3,"maxItems":3,"items":range(0.,200.,"m half extent")},
+                "acceleration":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s² world axes")},
+                "drag":range(0.,20.,"horizontal damping per second"),"wind":range(-10.,10.,"drift multiplier"),
+                "rain":range(0.,1.,"fraction of opacity lost in rain"),
+                "radius":{"type":"array","minItems":2,"maxItems":2,"items":range(0.,12.,"m, start and end")},
+                "opacity":range(0.,1.,"linear"),"spin":range(-100.,100.,"rad/s"),"aspect":range(0.02,4.,"height / width"),
+                "collision":{"type":["object","null"],"additionalProperties":false,"properties":{"floor":{"type":["number","null"],"minimum":-2000,"maximum":2000,"description":"world Y, needs negative Y acceleration"},
+                  "restitution":range(0.,1.,"retained speed"),"extinguishInWater":{"type":"boolean"}}}
+            }}}),json!(["kind","rate","color"])),
+        "Player"=>("simulation",json!({"goal":{"type":"string"},"color":color,"radius":range(0.15,1.5,"metres"),"speed":range(0.5,12.,"metres per second"),"inventory":{"type":"object"},"dashTicks":{"type":"integer","minimum":0,"maximum":180},"rechargeTicks":{"type":"integer","minimum":0,"maximum":3600}}),json!(["goal"])),
+        "Walkable"=>("simulation",json!({"size":{"type":"array","items":range(2.,104.,"metres"),"minItems":2,"maxItems":2}}),json!(["size"])),
+        "Goal"=>("simulation",json!({"radius":range(0.25,12.,"metres"),"requires":{"type":"array","items":{"type":"string"}},"message":{"type":"string","maxLength":256}}),json!([])),
+        "Interaction"=>("simulation",json!({"prompt":{"type":"string","maxLength":128},"radius":range(0.25,12.,"metres"),"faceTarget":{"type":"boolean"},"priority":{"type":"integer"},"automatic":{"type":"boolean"},
+           "cost":{"type":"object"},"give":{"type":"object"},"requires":{"type":"array","items":{"type":"string"}},"lines":{"type":"object","description":"Start at start. Each line has text and choices with label, optional next and final-only give or cost maps."}}),json!([])),
+        "Extensions"=>return Ok(json!({"name":"Extensions","version":1,"class":"simulation","grant":"stage",
+            "schema":{"type":"object","description":"Map installed simulation-v2 plugin IDs to component maps on scene roots. plugin.inspect returns exact manifest.simulation.components field types, bounds and defaults.",
+                "additionalProperties":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}}},
+            "example":{"springs":{"Mount":{"rest":0.9}}}})),
+        "Custom"=>("extension",json!({}),json!([])),
+        _=>anyhow::bail!("unknown component. Inspect installed kit schemas with kit.describe")
+    };
+    let mut schema=json!({"type":"object","properties":properties,"required":required,"additionalProperties":name=="Custom"});
+    if name=="Visual" {
+        schema["not"]=json!({"required":["color","tint"]});
+        schema["allOf"]=json!([
+            {"if":{"required":["deformation"],"properties":{"deformation":{"type":"object"}}},
+             "then":{"required":["kind"],"properties":{"kind":{"const":"model"}}}},
+            {"if":{"required":["kind"],"properties":{"kind":{"const":"model"}}},
+             "then":{"required":["asset"],"properties":{"asset":{"type":"string","minLength":1}}}},
+            {"if":{"required":["kind"],"properties":{"kind":{"const":"torus"}}},
+             "then":{"properties":{"tube":{"exclusiveMaximum":0.25}}}}
+        ]);
+    }
+    Ok(json!({"name":name,"version":1,"class":class,"grant":"stage","schema":schema}))
+}

@@ -1,0 +1,1841 @@
+use super::*;
+use crate::{Landform, Terrain};
+
+fn void() -> Terrain {
+    Terrain {
+        form: Landform::Void,
+        ..Default::default()
+    }
+}
+fn sphere(radius: f32) -> Shape {
+    Shape::Sphere { radius }
+}
+fn cube(x: f32, y: f32, z: f32) -> Shape {
+    Shape::Box {
+        half_extents: [x, y, z],
+    }
+}
+fn capsule(radius: f32, half_height: f32) -> Shape {
+    Shape::Capsule {
+        radius,
+        half_height,
+    }
+}
+fn body(shape: Shape) -> Body {
+    Body {
+        shape,
+        ..Default::default()
+    }
+}
+fn solid(shape: Shape) -> Body {
+    Body {
+        kind: BodyKind::Static,
+        ..body(shape)
+    }
+}
+fn mesh() -> Shape {
+    Shape::Mesh {
+        vertices: vec![[-2., 0., -2.], [2., 0., -2.], [2., 0., 2.], [-2., 0., 2.]],
+        triangles: vec![[0, 1, 2], [2, 3, 0]],
+    }
+}
+fn put(w: &mut Physics, id: &str, b: Body, p: [f32; 3]) {
+    w.insert(id, &b, p, IDENTITY).unwrap();
+}
+fn near(a: f32, b: f32, tol: f32) {
+    assert!((a - b).abs() <= tol, "{a} != {b} (tolerance {tol})");
+}
+fn q_y(angle: f64) -> [f32; 4] {
+    Q::from_rotation_y(angle).to_array().map(|v| v as f32)
+}
+fn ray(origin: [f32; 3], direction: [f32; 3]) -> PhysicsQuery {
+    PhysicsQuery::Ray {
+        origin,
+        direction,
+        distance: 100.,
+        filter: QueryFilter::default(),
+    }
+}
+
+#[test]
+fn queries_report_actual_surface_points_and_stable_ids() {
+    let mut w = Physics::default();
+    put(&mut w, "c", solid(capsule(0.25, 0.75)), [0., 4., 0.]);
+    put(&mut w, "b", solid(cube(1., 1., 1.)), [0., 4., 0.]);
+    put(&mut w, "a", solid(sphere(1.)), [0., 4., 0.]);
+    put(&mut w, "mesh", solid(mesh()), [0., 1., 0.]);
+    let hits = w
+        .query(&Terrain::default(), &ray([0., 10., 0.], [0., -2., 0.]))
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "c", "mesh", GROUND_ID]
+    );
+    for (h, y) in hits.iter().zip([5., 5., 5., 1., 0.]) {
+        near(h.distance, 10. - y, 0.0001);
+        near(h.point[1], y, 0.0001);
+        near(h.normal[1], 1., 0.0001);
+    }
+    let from_below = w.query(&void(), &ray([0., -3., 0.], [0., 1., 0.])).unwrap();
+    near(from_below[0].normal[1], -1., 0.0001);
+    near(from_below[0].distance, 4., 0.0001);
+}
+
+#[test]
+fn oriented_box_sweeps_and_layer_filter() {
+    let mut w = Physics::default();
+    let q = q_y(std::f64::consts::FRAC_PI_4);
+    w.insert("wall", &solid(cube(0.1, 1., 3.)), [0.; 3], q)
+        .unwrap();
+    put(
+        &mut w,
+        "sensor",
+        Body {
+            sensor: true,
+            ..solid(sphere(0.5))
+        },
+        [-2., 0., 0.],
+    );
+    put(
+        &mut w,
+        "masked",
+        Body {
+            layer: 2,
+            mask: 2,
+            ..solid(sphere(0.5))
+        },
+        [-3., 0., 0.],
+    );
+    let query = |sensors| PhysicsQuery::Sweep {
+        shape: sphere(0.2),
+        translation: [-5., 0., 0.],
+        rotation: IDENTITY,
+        displacement: [10., 0., 0.],
+        filter: QueryFilter {
+            layer: 1,
+            mask: 1,
+            sensors,
+            ..Default::default()
+        },
+    };
+    let hits = w.query(&void(), &query(false)).unwrap();
+    assert_eq!(hits.len(), 1);
+    near(hits[0].distance, 5. - 0.3 * 2f32.sqrt(), 0.0001);
+    near(hits[0].normal[0], -0.5f32.sqrt(), 0.0001);
+    near(hits[0].normal[2], 0.5f32.sqrt(), 0.0001);
+    let both = w.query(&void(), &query(true)).unwrap();
+    assert_eq!(both[0].id, "sensor");
+    assert_eq!(both.len(), 2);
+}
+
+#[test]
+fn all_convex_pair_casts_and_overlaps() {
+    let shapes = vec![sphere(0.4), capsule(0.4, 0.6), cube(0.4, 0.8, 0.2)];
+    for a in &shapes {
+        for b in &shapes {
+            let mut w = Physics::default();
+            put(&mut w, "b", solid(b.clone()), [0.; 3]);
+            let q = PhysicsQuery::Sweep {
+                shape: a.clone(),
+                rotation: IDENTITY,
+                translation: [-5., 0., 0.],
+                displacement: [10., 0., 0.],
+                filter: QueryFilter::default(),
+            };
+            let hits = w.query(&void(), &q).unwrap();
+            assert_eq!(hits.len(), 1, "{a:?}/{b:?}");
+            near(hits[0].distance, 4.2, 0.0001);
+            near(hits[0].point[0], -0.4, 0.0001);
+            near(hits[0].normal[0], -1., 0.0001);
+            let over = PhysicsQuery::Overlap {
+                shape: a.clone(),
+                translation: [0.7, 0., 0.],
+                rotation: IDENTITY,
+                filter: QueryFilter::default(),
+            };
+            let h = w.query(&void(), &over).unwrap();
+            assert_eq!(h.len(), 1);
+            near(h[0].penetration, 0.1, 0.0001);
+            near(h[0].normal[0], 1., 0.0001);
+        }
+    }
+}
+
+#[test]
+fn serialized_api_and_atomic_input_rejection() {
+    let b:Body=serde_json::from_str(r#"{"shape":{"type":"capsule","halfHeight":0.6,"radius":0.25},"linearDamping":0.2,"gravityScale":0.0}"#).unwrap();
+    assert_eq!(b.shape, capsule(0.25, 0.6));
+    let mut w = Physics::default();
+    put(&mut w, "p", b, [0.; 3]);
+    for action in [
+        BodyAction::Velocity([f32::NAN, 0., 0.]),
+        BodyAction::Rotation([0.; 4]),
+        BodyAction::Impulse([1.0e8, 0., 0.]),
+        BodyAction::KinematicTarget {
+            translation: [1.; 3],
+            rotation: IDENTITY,
+        },
+    ] {
+        let before = w.clone();
+        assert!(w.apply("p", action).is_err());
+        assert_eq!(w, before);
+    }
+    let action: BodyAction =
+        serde_json::from_str(r#"{"type":"impulseAt","value":{"point":[0,1,0],"impulse":[1,0,0]}}"#)
+            .unwrap();
+    w.apply("p", action).unwrap();
+    assert_eq!(w.pose("p").unwrap().velocity, [1., 0., 0.]);
+    assert!(w.pose("p").unwrap().angular_velocity[2] < 0.);
+    let query: PhysicsQuery = serde_json::from_str(
+        r#"{"type":"overlap","translation":[0,0,0],"shape":{"type":"sphere","radius":0.3}}"#,
+    )
+    .unwrap();
+    assert_eq!(w.query(&void(), &query).unwrap().len(), 1);
+    let bytes = serde_json::to_vec(&w).unwrap();
+    assert_eq!(w, serde_json::from_slice::<Physics>(&bytes).unwrap());
+}
+
+fn run(w: &mut Physics, t: &Terrain, steps: usize) {
+    for i in 0..steps {
+        w.step(t, 0.).unwrap_or_else(|e| panic!("tick {i}: {e}"));
+        w.validate().unwrap();
+    }
+}
+fn free() -> Physics {
+    Physics::new(PhysicsConfig {
+        gravity: [0.; 3],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn fixed_tick_gravity_and_one_shot_forces() {
+    let mut w = Physics::default();
+    put(
+        &mut w,
+        "ball",
+        Body {
+            mass: 2.,
+            velocity: [1., 0., 0.],
+            ..body(sphere(0.2))
+        },
+        [0., 10., 0.],
+    );
+    w.apply("ball", BodyAction::Force([120., 0., 0.])).unwrap();
+    run(&mut w, &void(), 60);
+    let p = w.pose("ball").unwrap();
+    near(p.translation[0], 2. - 1. / 120., 0.0001);
+    near(p.translation[1], 10. - 9.81 / 2., 0.0001);
+    near(p.velocity[0], 2., 0.0001);
+    near(p.velocity[1], -9.81, 0.0001);
+    assert!(!p.grounded);
+}
+
+#[test]
+fn resting_bodies_sleep_and_wake() {
+    let mut w = Physics::default();
+    put(&mut w, "ball", body(sphere(0.15)), [0., 3., 0.]);
+    put(&mut w, "crate", body(cube(0.25, 0.4, 0.3)), [2., 3., 0.]);
+    put(&mut w, "capsule", body(capsule(0.3, 0.4)), [4., 3., 0.]);
+    run(&mut w, &Terrain::default(), 180);
+    for (id, y) in [("ball", 0.15), ("crate", 0.4), ("capsule", 0.7)] {
+        let p = w.pose(id).unwrap();
+        assert!(p.grounded && p.sleeping, "{id}: {p:?}");
+        near(p.translation[1], y, 0.001);
+        assert_eq!(p.support.as_deref(), Some(GROUND_ID));
+    }
+    assert_eq!(w.events().len(), 3);
+    assert!(w.events().iter().all(|e| e.phase == ContactPhase::Stay));
+    w.apply("ball", BodyAction::Impulse([0., 4., 0.])).unwrap();
+    run(&mut w, &Terrain::default(), 2);
+    assert!(
+        w.events()
+            .iter()
+            .any(|e| e.a == "ball" && e.phase == ContactPhase::End)
+    );
+    let p = w.pose("ball").unwrap();
+    assert!(!p.grounded && !p.sleeping && p.velocity[1] > 3.);
+}
+
+#[test]
+fn ccd_reflects_and_observes_only_traversed_sensors() {
+    let mut w = free();
+    let b = Body {
+        ccd: true,
+        restitution: 1.,
+        velocity: [1200., 0., 0.],
+        ..body(sphere(0.02))
+    };
+    put(&mut w, "ball", b, [-3., 0., 0.]);
+    for (id, x) in [("gate", -1.), ("behind", 1.)] {
+        put(
+            &mut w,
+            id,
+            Body {
+                sensor: true,
+                ..solid(cube(0.002, 1., 1.))
+            },
+            [x, 0., 0.],
+        );
+    }
+    put(&mut w, "pane", solid(cube(0.001, 1., 1.)), [0.; 3]);
+    run(&mut w, &void(), 1);
+    let p = w.pose("ball").unwrap();
+    near(p.velocity[0], -1200., 0.001);
+    near(p.translation[0], -17.042, 0.001);
+    assert_eq!(w.events().len(), 2, "{:?}", w.events());
+    let gate = w.events().iter().find(|e| e.b == "gate").unwrap();
+    assert!(gate.sensor && gate.phase == ContactPhase::Begin && gate.impulse == 0.);
+    let pane = w.events().iter().find(|e| e.b == "pane").unwrap();
+    near(pane.impulse, 2400., 0.001);
+    near(pane.normal[0], -1., 0.0001);
+    run(&mut w, &void(), 1);
+    assert!(w.events().iter().all(|e| e.phase == ContactPhase::End));
+    run(&mut w, &void(), 1);
+    assert!(w.events().is_empty());
+}
+
+#[test]
+fn two_fast_dynamic_bodies_exchange_momentum() {
+    let mut w = free();
+    for (id, sign) in [("a", -1.), ("b", 1.)] {
+        put(
+            &mut w,
+            id,
+            Body {
+                ccd: true,
+                restitution: 1.,
+                velocity: [-sign * 300., 0., 0.],
+                ..body(sphere(0.1))
+            },
+            [sign, 0., 0.],
+        );
+    }
+    run(&mut w, &void(), 1);
+    for (id, sign) in [("a", -1.), ("b", 1.)] {
+        let p = w.pose(id).unwrap();
+        near(p.translation[0], sign * 4.2, 0.0001);
+        near(p.velocity[0], sign * 300., 0.0001);
+    }
+}
+
+#[test]
+fn masks_disabled_and_sensor_contacts() {
+    let mut w = free();
+    put(
+        &mut w,
+        "walker",
+        Body {
+            layer: 2,
+            mask: 4,
+            ..body(capsule(0.3, 0.6))
+        },
+        [0.; 3],
+    );
+    put(
+        &mut w,
+        "goal",
+        Body {
+            layer: 4,
+            mask: 2,
+            sensor: true,
+            ..solid(cube(0.2, 0.3, 0.4))
+        },
+        [0.; 3],
+    );
+    put(
+        &mut w,
+        "masked",
+        Body {
+            layer: 4,
+            mask: 1,
+            ..solid(sphere(1.))
+        },
+        [0.; 3],
+    );
+    run(&mut w, &void(), 1);
+    assert_eq!(w.events().len(), 1);
+    assert_eq!(w.events()[0].a, "goal");
+    assert_eq!(w.pose("walker").unwrap().translation, [0.; 3]);
+    w.apply("goal", BodyAction::Enabled(false)).unwrap();
+    run(&mut w, &void(), 1);
+    assert_eq!(w.events()[0].phase, ContactPhase::End);
+    run(&mut w, &void(), 1);
+    assert!(w.events().is_empty());
+}
+
+#[test]
+fn spherical_bounce_apex_and_tangential_spin() {
+    let mut w = Physics::default();
+    let b = Body {
+        restitution: 0.8,
+        friction: 0.7,
+        ccd: true,
+        velocity: [2., 0., 0.],
+        ..body(sphere(0.12))
+    };
+    put(&mut w, "ball", b, [0., 2.12, 0.]);
+    let mut peak = 0f32;
+    let mut bounced = false;
+    for _ in 0..90 {
+        run(&mut w, &Terrain::default(), 1);
+        if !w.events().is_empty() {
+            bounced = true;
+        }
+        if bounced {
+            peak = peak.max(w.pose("ball").unwrap().translation[1]);
+        }
+    }
+    near(peak, 0.12 + 2. * 0.8 * 0.8, 0.04);
+    let p = w.pose("ball").unwrap();
+    assert!(p.angular_velocity[2] < -1. && p.velocity[0] < 1.9);
+}
+
+#[test]
+fn friction_on_kinematic_platform_and_stable_endpoint() {
+    let mut w = Physics::default();
+    put(
+        &mut w,
+        "lift",
+        Body {
+            kind: BodyKind::Kinematic,
+            friction: 1.,
+            ..body(cube(2., 0.1, 2.))
+        },
+        [0.; 3],
+    );
+    put(
+        &mut w,
+        "rider",
+        Body {
+            lock_rotation: true,
+            friction: 1.,
+            ..body(cube(0.2, 0.5, 0.2))
+        },
+        [0., 0.6, 0.],
+    );
+    run(&mut w, &void(), 60);
+    for i in 1..=120 {
+        let dest = [i as f32 / 120., i as f32 / 240., 0.];
+        w.apply(
+            "lift",
+            BodyAction::KinematicTarget {
+                translation: dest,
+                rotation: IDENTITY,
+            },
+        )
+        .unwrap();
+        run(&mut w, &void(), 1);
+    }
+    let p = w.pose("rider").unwrap();
+    assert_eq!(p.support.as_deref(), Some("lift"));
+    near(p.translation[1], 1.1, 0.001);
+    assert!(p.translation[0] > 0.9, "{p:?}");
+    run(&mut w, &void(), 60);
+    assert_eq!(w.pose("lift").unwrap().translation, [1., 0.5, 0.]);
+    w.apply("lift", BodyAction::Enabled(false)).unwrap();
+    run(&mut w, &void(), 30);
+    assert!(w.pose("rider").unwrap().translation[1] < 0.);
+}
+
+#[test]
+fn triangle_floor_supports_three_shape_families() {
+    let mut w = Physics::default();
+    put(&mut w, "mesh", solid(mesh()), [0.; 3]);
+    for (i, shape) in [sphere(0.2), cube(0.2, 0.2, 0.2), capsule(0.1, 0.1)]
+        .into_iter()
+        .enumerate()
+    {
+        put(
+            &mut w,
+            &format!("item{i}"),
+            Body {
+                ccd: true,
+                ..body(shape)
+            },
+            [i as f32 - 1., 1., 0.],
+        );
+    }
+    run(&mut w, &void(), 180);
+    for i in 0..3 {
+        let p = w.pose(&format!("item{i}")).unwrap();
+        near(p.translation[1], 0.2, 0.002);
+        assert_eq!(p.support.as_deref(), Some("mesh"));
+    }
+}
+
+fn joint_world(kind: JointKind) -> Physics {
+    let joint = Joint {
+        a: "bob".into(),
+        b: "pin".into(),
+        anchor_a: [0.; 3],
+        anchor_b: [0.; 3],
+        kind,
+        contacts: false,
+    };
+    let mut w = Physics::new(PhysicsConfig {
+        joints: vec![joint],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(w.validate().is_err());
+    put(&mut w, "bob", body(sphere(0.2)), [0., -1., 0.]);
+    put(&mut w, "pin", solid(sphere(0.1)), [0.; 3]);
+    w.validate().unwrap();
+    w
+}
+
+#[test]
+fn joint_rows_constrain_pendulum_rope_motor_and_fixed_pose() {
+    for kind in [
+        JointKind::Distance { distance: 1. },
+        JointKind::Rope { length: 1. },
+    ] {
+        let mut w = joint_world(kind);
+        w.apply("bob", BodyAction::Impulse([2., 0., 0.])).unwrap();
+        for _ in 0..240 {
+            run(&mut w, &void(), 1);
+            let d = vec(w.pose("bob").unwrap().translation).length();
+            assert!(d <= 1.001 && d > 0.99, "length {d}");
+        }
+    }
+    let mut hinge = joint_world(JointKind::Hinge {
+        axis_a: [0., 1., 0.],
+        axis_b: [0., 1., 0.],
+        motor_speed: 3.,
+        max_torque: 1.,
+    });
+    run(&mut hinge, &void(), 60);
+    let p = hinge.pose("bob").unwrap();
+    near(p.angular_velocity[1], 3., 0.001);
+    near(p.translation[1], 0., 0.001);
+    let mut fixed = joint_world(JointKind::Fixed { rotation: q_y(1.) });
+    run(&mut fixed, &void(), 30);
+    let p = fixed.pose("bob").unwrap();
+    near(p.rotation[1], -(0.5f32).sin(), 0.0001);
+    assert_eq!(p.translation, [0.; 3]);
+}
+
+#[test]
+fn failed_tick_is_transactional() {
+    let mut w = free();
+    put(
+        &mut w,
+        "small",
+        Body {
+            mass: 0.001,
+            ..body(sphere(0.1))
+        },
+        [1.; 3],
+    );
+    w.apply("small", BodyAction::Force([1.0e8, 0., 0.]))
+        .unwrap();
+    let before = w.clone();
+    assert!(w.step(&void(), 0.).is_err());
+    assert_eq!(before, w);
+}
+
+#[test]
+fn ordered_snapshots_seek_and_continue_identically() {
+    let mut w = Physics::default();
+    let mut reversed = Physics::default();
+    let ids = ["a", "b", "c", "d"];
+    for (i, id) in ids.iter().enumerate() {
+        let shape = if i % 2 == 0 {
+            sphere(0.25)
+        } else {
+            cube(0.25, 0.25, 0.25)
+        };
+        let b = Body {
+            ccd: true,
+            restitution: 0.4,
+            velocity: [0.01 * i as f32, 0., 0.],
+            ..body(shape)
+        };
+        put(&mut w, id, b, [0., 1. + i as f32 * 0.8, 0.]);
+    }
+    for id in ids.iter().rev() {
+        put(
+            &mut reversed,
+            id,
+            w.body(id).unwrap().clone(),
+            w.pose(id).unwrap().translation,
+        );
+    }
+    let terrain = Terrain::default();
+    for tick in 1..=10000 {
+        if tick % 317 == 81 {
+            let bits = crate::mix(0x12345678 ^ tick);
+            let id = ids[(bits % 4) as usize];
+            let impulse = [
+                (bits >> 16) as f32 / 65536. - 0.5,
+                1. + (bits % 8) as f32 * 0.25,
+                (bits & 65535) as f32 / 65536. - 0.5,
+            ];
+            for world in [&mut w, &mut reversed] {
+                world.apply(id, BodyAction::Impulse(impulse)).unwrap();
+            }
+        }
+        run(&mut w, &terrain, 1);
+        run(&mut reversed, &terrain, 1);
+        if tick % 120 == 0 {
+            let json = serde_json::to_vec(&reversed).unwrap();
+            reversed = serde_json::from_slice(&json).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&w).unwrap(),
+                serde_json::to_vec(&reversed).unwrap()
+            );
+        }
+        assert_eq!(w, reversed, "first disagreement at {tick}");
+    }
+}
+
+fn walker() -> Body {
+    Body {
+        kind: BodyKind::Kinematic,
+        ccd: true,
+        ..body(capsule(0.3, 0.6))
+    }
+}
+fn walk(w: &mut Physics, t: &Terrain, request: CharacterMove) -> Movement {
+    let before = w.clone();
+    let preview = w.move_and_slide(t, "walker", &request).unwrap();
+    assert_eq!(before, *w);
+    w.apply("walker", BodyAction::MoveAndSlide(request))
+        .unwrap();
+    let mut restored: Physics = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+    run(w, t, 1);
+    run(&mut restored, t, 1);
+    assert_eq!(restored, *w);
+    let m = w.pose("walker").unwrap().movement.clone().unwrap();
+    assert_eq!(m, preview);
+    m
+}
+
+#[test]
+fn facing_and_controller_compose_in_either_order() {
+    let mut w = Physics::default();
+    put(
+        &mut w,
+        "walker",
+        Body {
+            shape: cube(0.1, 0.5, 0.6),
+            ..walker()
+        },
+        [0., 0.5, 0.],
+    );
+    put(&mut w, "wall", solid(cube(0.1, 2., 1.)), [2., 0., 0.]);
+    let t = Terrain::default();
+    let req = CharacterMove {
+        displacement: [3., 0., 0.],
+        ..Default::default()
+    };
+    let orientation = q_y(std::f64::consts::FRAC_PI_2);
+    let mut alternate = w.clone();
+    w.apply(
+        "walker",
+        BodyAction::KinematicTarget {
+            translation: [0., 0.5, 0.],
+            rotation: orientation,
+        },
+    )
+    .unwrap();
+    let m = walk(&mut w, &t, req.clone());
+    near(m.translation[0], 1.3, 0.001);
+    alternate
+        .apply("walker", BodyAction::MoveAndSlide(req))
+        .unwrap();
+    alternate
+        .apply("walker", BodyAction::Rotation(orientation))
+        .unwrap();
+    run(&mut alternate, &t, 1);
+    assert_eq!(w, alternate);
+    near(
+        w.pose("walker").unwrap().rotation[1],
+        orientation[1],
+        0.00001,
+    );
+}
+
+#[test]
+fn dense_static_scenery_only_generates_matching_mobile_pairs() {
+    let mut w = Physics::default();
+    for i in 0..2048 {
+        let x = 8. * (i / 512) as f32;
+        put(
+            &mut w,
+            &format!("tile{i}"),
+            Body {
+                layer: if i % 2 == 0 { 1 } else { 2 },
+                ..solid(cube(1., 1., 1.))
+            },
+            [x, 0., 0.],
+        );
+    }
+    for (name, x) in [("a", 0.), ("b", 0.), ("z", 24.)] {
+        put(
+            &mut w,
+            name,
+            Body {
+                sensor: true,
+                mask: 1,
+                ..walker()
+            },
+            [x, 0., 0.],
+        );
+    }
+    run(&mut w, &void(), 1);
+    assert_eq!(w.events().len(), 3 * 256 + 1);
+    assert_eq!(w.events()[0].a, "a");
+    assert_eq!(w.events()[0].b, "b");
+    assert!(
+        w.events()
+            .iter()
+            .all(|e| e.sensor && e.phase == ContactPhase::Begin)
+    );
+    w.apply("z", BodyAction::Enabled(false)).unwrap();
+    run(&mut w, &void(), 1);
+    assert_eq!(
+        w.events()
+            .iter()
+            .filter(|e| e.phase == ContactPhase::End)
+            .count(),
+        256
+    );
+}
+
+#[test]
+fn controller_slides_stops_and_replays() {
+    let mut w = Physics::default();
+    put(&mut w, "walker", walker(), [0., 0.9, 0.]);
+    put(&mut w, "wall", solid(cube(0.1, 3., 3.)), [1., 0., 0.]);
+    put(&mut w, "stop", solid(cube(3., 3., 0.1)), [0., 0., 2.]);
+    let t = Terrain::default();
+    let m = walk(
+        &mut w,
+        &t,
+        CharacterMove {
+            displacement: [2., 0., 1.],
+            ..Default::default()
+        },
+    );
+    near(m.translation[0], 0.6, 0.001);
+    near(m.translation[2], 1., 0.001);
+    assert!(m.grounded && m.blocked && !m.stepped);
+    assert_eq!(m.support.as_deref(), Some(GROUND_ID));
+    let m = walk(
+        &mut w,
+        &t,
+        CharacterMove {
+            displacement: [2., 0., 2.],
+            ..Default::default()
+        },
+    );
+    near(m.translation[0], 0.6, 0.001);
+    near(m.translation[2], 1.6, 0.001);
+}
+
+#[test]
+fn capsule_steps_up_only_with_headroom_and_walkable_tread() {
+    for (riser, roof, success) in [(0.2, false, true), (0.5, false, false), (0.2, true, false)] {
+        let mut w = Physics::default();
+        put(&mut w, "walker", walker(), [0., 0.9, 0.]);
+        put(
+            &mut w,
+            "step",
+            solid(cube(1., riser * 0.5, 1.)),
+            [2., riser * 0.5, 0.],
+        );
+        if roof {
+            put(&mut w, "ceiling", solid(cube(2., 0.1, 1.)), [1., 2., 0.]);
+        }
+        let mut stepped = false;
+        for _ in 0..40 {
+            let m = walk(
+                &mut w,
+                &Terrain::default(),
+                CharacterMove {
+                    displacement: [0.05, 0., 0.],
+                    ..Default::default()
+                },
+            );
+            stepped |= m.stepped;
+        }
+        let p = w.pose("walker").unwrap();
+        if success {
+            assert!(stepped && p.grounded, "{p:?}");
+            assert!(p.translation[0] > 1.8, "{p:?}");
+            near(p.translation[1], 0.9 + riser, 0.001);
+            assert_eq!(p.support.as_deref(), Some("step"));
+        } else {
+            assert!(!stepped && p.translation[0] < 0.8, "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn controller_inherits_translation_and_rotation_of_the_support() {
+    let mut w = Physics::default();
+    put(&mut w, "walker", walker(), [1., 1., 0.]);
+    put(
+        &mut w,
+        "platform",
+        Body {
+            kind: BodyKind::Kinematic,
+            ..body(cube(3., 0.1, 3.))
+        },
+        [0.; 3],
+    );
+    w.apply(
+        "platform",
+        BodyAction::KinematicTarget {
+            translation: [1., 0.4, 0.],
+            rotation: q_y(std::f64::consts::FRAC_PI_2),
+        },
+    )
+    .unwrap();
+    let m = walk(&mut w, &void(), CharacterMove::default());
+    assert_eq!(m.support.as_deref(), Some("platform"));
+    near(m.translation[0], 1., 0.001);
+    near(m.translation[1], 1.4, 0.001);
+    near(m.translation[2], -1., 0.001);
+}
+
+fn gentle_rise() -> Terrain {
+    Terrain {
+        brushes: vec![crate::terrain::Brush {
+            center: [-10., -6.],
+            radius: 8.4,
+            core: 0.,
+            add: 0.23,
+            level: None,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn controller_follows_a_curved_tangent_from_rest() {
+    // Foot pose reached after stepping off a paved path onto a 1° rise.
+    let t = gentle_rise();
+    let mut w = Physics::default();
+    let start = [-16.150019, 0.9111853, -2.100007];
+    put(&mut w, "walker", walker(), start);
+    for i in 1..=36 {
+        let m = walk(
+            &mut w,
+            &t,
+            CharacterMove {
+                displacement: [0.025018692, 0., -0.024992943],
+                ..Default::default()
+            },
+        );
+        assert!(m.grounded && !m.blocked && !m.stepped, "{i}: {m:?}");
+        assert_eq!(m.support.as_deref(), Some(GROUND_ID));
+        assert!(m.displacement[0] > 0.024 && m.displacement[2] < -0.024);
+        let [x, y, z] = m.translation;
+        near(y, t.height(x, z) + 0.9, 0.001);
+    }
+}
+
+#[test]
+fn controller_cannot_use_tangent_clearance_to_clip_a_ceiling() {
+    let t = gentle_rise();
+    let mut w = Physics::default();
+    let start = [-16.150019, 0.9111853, -2.100007];
+    let bottom = start[1] + 0.90005;
+    put(&mut w, "walker", walker(), start);
+    put(
+        &mut w,
+        "ceiling",
+        solid(cube(2., 0.2, 2.)),
+        [start[0], bottom + 0.2, start[2]],
+    );
+    for _ in 0..5 {
+        let m = walk(
+            &mut w,
+            &t,
+            CharacterMove {
+                displacement: [0.025018692, 0., -0.024992943],
+                ..Default::default()
+            },
+        );
+        assert!(m.translation[1] + 0.9 <= bottom + 1e-6, "{m:?}");
+        assert!(m.translation[0] < start[0] + 0.005);
+    }
+}
+
+#[test]
+fn controller_classifies_an_authored_height_field() {
+    let mut t = Terrain::default();
+    t.field = Some(crate::terrain::HeightField {
+        origin: [-2., -2.],
+        spacing: 4.,
+        columns: 2,
+        rows: 2,
+        cm: vec![-100, 100, -100, 100],
+    });
+    for (slope, walkable) in [(12., false), (40., true)] {
+        let mut w = Physics::default();
+        put(
+            &mut w,
+            "walker",
+            walker(),
+            [0., 0.6 + 0.3 * 1.25f32.sqrt(), 0.],
+        );
+        for _ in 0..10 {
+            let m = walk(
+                &mut w,
+                &t,
+                CharacterMove {
+                    displacement: [0.05, 0., 0.],
+                    max_slope_degrees: slope,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(m.grounded, walkable, "{m:?}");
+        }
+        let p = w.pose("walker").unwrap();
+        if walkable {
+            assert!(p.translation[0] > 0.35, "{p:?}");
+            near(
+                p.translation[1],
+                0.6 + 0.3 * 1.25f32.sqrt() + p.translation[0] * 0.5,
+                0.001,
+            );
+        } else {
+            assert!(p.translation[0] < 0.02, "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn wheel_suspension_supports_drives_and_brakes_a_chassis() {
+    let mut w = Physics::default();
+    put(
+        &mut w,
+        "car",
+        Body {
+            mass: 1200.,
+            ..body(cube(0.8, 0.18, 1.7))
+        },
+        [0., 0.66, 0.],
+    );
+    let wheels = [
+        [-0.7, 0., 1.3],
+        [0.7, 0., 1.3],
+        [-0.7, 0., -1.3],
+        [0.7, 0., -1.3],
+    ]
+    .map(|mount| Wheel {
+        mount,
+        ..Default::default()
+    });
+    let t = Terrain::default();
+    let drive = |w: &mut Physics, force: f32, brake: f32| {
+        for wheel in wheels {
+            w.apply(
+                "car",
+                BodyAction::Wheel(Wheel {
+                    drive: force,
+                    brake,
+                    ..wheel
+                }),
+            )
+            .unwrap();
+        }
+        run(w, &t, 1);
+    };
+    for _ in 0..180 {
+        drive(&mut w, 0., 0.);
+    }
+    let p = w.pose("car").unwrap();
+    near(p.translation[1], 0.65 - 9.81 * 1200. / (4. * 30000.), 0.001);
+    assert!(p.grounded && p.wheels.len() == 4 && p.wheels.iter().all(|w| w.hit.is_some()));
+    for _ in 0..60 {
+        drive(&mut w, 1000., 0.)
+    }
+    near(w.pose("car").unwrap().velocity[2], -4000. / 1200., 0.02);
+    for _ in 0..120 {
+        drive(&mut w, 0., 2000.)
+    }
+    near(w.pose("car").unwrap().velocity[2], 0., 0.02);
+}
+
+#[test]
+fn water_lifts_only_in_submerged_regions() {
+    let mut sea = Terrain {
+        water: crate::Water::Sea,
+        elevation: -5.,
+        ..Default::default()
+    };
+    let mut w = Physics::default();
+    put(
+        &mut w,
+        "float",
+        Body {
+            buoyancy: 2.,
+            ..body(sphere(0.5))
+        },
+        [0., -2., 0.],
+    );
+    run(&mut w, &sea, 30);
+    assert!(w.pose("float").unwrap().velocity[1] > 0.);
+    run(&mut w, &sea, 600);
+    near(w.pose("float").unwrap().translation[1], 0., 0.015);
+    sea.water = crate::Water::Dry;
+    run(&mut w, &sea, 60);
+    assert!(w.pose("float").unwrap().translation[1] < -4.);
+}
+
+#[test]
+fn torque_free_asymmetric_body_preserves_angular_momentum() {
+    let mut w = free();
+    put(
+        &mut w,
+        "rotor",
+        Body {
+            angular_velocity: [2., 3., 1.2],
+            ..body(cube(0.5, 0.3, 0.8))
+        },
+        [0.; 3],
+    );
+    let momentum = |w: &Physics| {
+        let p = w.pose("rotor").unwrap();
+        let spin = vec(p.angular_velocity);
+        let l = motion::transform_tensor(
+            quat(p.rotation),
+            motion::inertia(w.body("rotor").unwrap()),
+            spin,
+        );
+        (l, l.dot(spin) * 0.5)
+    };
+    let (start, energy) = momentum(&w);
+    run(&mut w, &void(), 1200);
+    let (end, final_energy) = momentum(&w);
+    assert!(start.distance(end) < 0.001, "{start:?} -> {end:?}");
+    assert!(
+        (energy - final_energy).abs() / energy < 0.005,
+        "{energy} -> {final_energy}"
+    );
+    w.apply("rotor", BodyAction::Torque([1., 0., 0.])).unwrap();
+    run(&mut w, &void(), 1);
+    let delta = momentum(&w).0 - end;
+    assert!(delta.distance(V::X / 60.) < 0.00001, "{delta:?}");
+}
+
+#[test]
+fn dynamic_stack_remains_stable() {
+    let mut w = Physics::default();
+    for i in 0..4 {
+        let y = 0.5 + i as f32 * 1.02;
+        put(
+            &mut w,
+            &format!("crate{i}"),
+            body(cube(0.5, 0.5, 0.5)),
+            [0., y, 0.],
+        );
+    }
+    run(&mut w, &Terrain::default(), 600);
+    for (i, (id, p)) in w.poses().enumerate() {
+        assert!(p.grounded, "{id} {p:?}");
+        near(p.translation[1], 0.5 + i as f32, 0.02);
+        assert!(
+            p.translation[0].abs() < 0.05 && p.translation[2].abs() < 0.05,
+            "{id} {p:?}"
+        );
+        assert!(p.sleeping, "{id} {p:?}");
+    }
+}
+
+#[test]
+fn angular_ccd_senses_a_thin_rotating_bar() {
+    let mut w = Physics::new(PhysicsConfig {
+        substeps: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    put(
+        &mut w,
+        "bar",
+        Body {
+            kind: BodyKind::Kinematic,
+            ccd: true,
+            ..body(cube(1.6, 0.02, 0.02))
+        },
+        [0.; 3],
+    );
+    put(
+        &mut w,
+        "sensor",
+        Body {
+            sensor: true,
+            ..solid(sphere(0.04))
+        },
+        [1., 0., -1.],
+    );
+    w.apply(
+        "bar",
+        BodyAction::KinematicTarget {
+            translation: [0.; 3],
+            rotation: q_y(std::f64::consts::FRAC_PI_2),
+        },
+    )
+    .unwrap();
+    run(&mut w, &void(), 1);
+    assert_eq!(w.events().len(), 1);
+    assert!(w.events()[0].sensor);
+    run(&mut w, &void(), 1);
+    assert_eq!(w.events()[0].phase, ContactPhase::End);
+}
+
+#[test]
+fn long_rotor_casts_cover_near_hub_contacts() {
+    let mut w = Physics::new(PhysicsConfig {
+        substeps: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    put(
+        &mut w,
+        "rotor",
+        Body {
+            kind: BodyKind::Kinematic,
+            ccd: true,
+            ..body(cube(10., 0.02, 0.02))
+        },
+        [0.; 3],
+    );
+    for (id, shape) in [
+        ("ball", sphere(0.02)),
+        ("block", cube(0.012, 0.1, 0.012)),
+        (
+            "sheet",
+            Shape::Mesh {
+                vertices: vec![[-0.01, -0.1, 0.], [-0.01, 0.1, 0.], [0.01, 0., 0.]],
+                triangles: vec![[0, 1, 2]],
+            },
+        ),
+    ] {
+        put(
+            &mut w,
+            id,
+            Body {
+                sensor: true,
+                ..solid(shape)
+            },
+            [0.14, 0., -0.14],
+        );
+    }
+    w.apply(
+        "rotor",
+        BodyAction::KinematicTarget {
+            translation: [0.; 3],
+            rotation: q_y(std::f64::consts::FRAC_PI_2),
+        },
+    )
+    .unwrap();
+    run(&mut w, &void(), 1);
+    assert_eq!(w.events().len(), 3, "{:?}", w.events());
+    assert!(
+        w.events()
+            .iter()
+            .all(|e| e.sensor && e.phase == ContactPhase::Begin)
+    );
+}
+
+#[test]
+fn rotating_capsule_is_invariant_to_axial_spin() {
+    let mut w = free();
+    put(
+        &mut w,
+        "tall",
+        Body {
+            velocity: [30., 0., 0.],
+            angular_velocity: [0., 750., 0.],
+            ccd: true,
+            ..body(capsule(0.02, 2.))
+        },
+        [-0.18, 0., 0.],
+    );
+    put(&mut w, "panel", solid(cube(0.005, 3., 1.)), [0.; 3]);
+    run(&mut w, &void(), 1);
+    let p = w.pose("tall").unwrap();
+    assert!(p.translation[0] < 0., "{p:?}");
+}
+
+#[test]
+fn contact_and_snapshot_limits_are_enforced_atomically() {
+    let mut w = free();
+    for i in 0..130 {
+        put(
+            &mut w,
+            &format!("s{i}"),
+            Body {
+                sensor: true,
+                ..body(sphere(1.))
+            },
+            [0.; 3],
+        );
+    }
+    let before = w.clone();
+    assert!(w.step(&void(), 0.).unwrap_err().contains("contact pairs"));
+    assert_eq!(w, before);
+    let mut data = serde_json::to_value(w).unwrap();
+    data["bodies"]["s0"]["pose"]["rotation"] = serde_json::json!([0., 0., 0., 0.]);
+    assert!(serde_json::from_value::<Physics>(data).is_err());
+}
+
+#[test]
+fn refreshed_mesh_index_finds_transformed_geometry_after_restore() {
+    let mut vertices = vec![];
+    let mut triangles = vec![];
+    let side = 32u16;
+    for x in 0..=side {
+        for z in 0..=side {
+            vertices.push([x as f32, 0., z as f32]);
+        }
+    }
+    for x in 0..side {
+        for z in 0..side {
+            let a = x * (side + 1) + z;
+            let b = a + side + 1;
+            triangles.extend([[a, a + 1, b], [b, b + 1, a + 1]]);
+        }
+    }
+    let mut w = free();
+    let floor = solid(Shape::Mesh {
+        vertices,
+        triangles,
+    });
+    w.insert("floor", &floor, [7., 2., 7.], q_y(0.72)).unwrap();
+    let bytes = serde_json::to_vec(&w).unwrap();
+    let restored: Physics = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w, restored);
+    let q = quat(w.pose("floor").unwrap().rotation);
+    for i in 0..32 {
+        let p = q * dvec3(i as f64 + 0.25, 3., 31.75 - i as f64) + dvec3(7., 2., 7.);
+        let query = ray(arr(p), [0., -1., 0.]);
+        let hit = restored.query(&void(), &query).unwrap();
+        assert_eq!(hit.len(), 1);
+        near(hit[0].distance, 3., 0.0001);
+    }
+}
+
+#[test]
+fn movement_does_not_ignore_a_wall_connected_to_the_floor_mesh() {
+    let mut w = Physics::default();
+    let wall = Shape::Mesh {
+        vertices: vec![
+            [-2., 0., -2.],
+            [2., 0., -2.],
+            [2., 0., 2.],
+            [-2., 0., 2.],
+            [1., 0., -2.],
+            [1., 0., 2.],
+            [1., 3., 2.],
+            [1., 3., -2.],
+        ],
+        triangles: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+    };
+    put(&mut w, "room", solid(wall), [0.; 3]);
+    put(&mut w, "walker", walker(), [0., 0.9, 0.]);
+    let m = walk(
+        &mut w,
+        &void(),
+        CharacterMove {
+            displacement: [2., 0., 0.],
+            ..Default::default()
+        },
+    );
+    assert!(m.blocked, "{m:?}");
+    near(m.translation[0], 0.7, 0.001);
+}
+
+#[test]
+fn command_batch_distinguishes_motion_and_input_failures() {
+    let values = serde_json::json!([
+        {"type":"moveAndSlide","value":{"displacement":[0.03,0,0],"stepHeight":0.24}},
+        {"type":"wheel","value":{"mount":[0.7,0,1.3],"drive":1000}},
+        {"type":"rotation","value":[0,0,0,1]},
+        {"type":"wake"}
+    ]);
+    let actions: Vec<BodyAction> = serde_json::from_value(values).unwrap();
+    let mut w = Physics::default();
+    put(&mut w, "walker", walker(), [0., 0.9, 0.]);
+    for index in [2, 3, 0] {
+        w.apply("walker", actions[index].clone()).unwrap();
+    }
+    let before = w.clone();
+    assert!(w.apply("walker", actions[1].clone()).is_err());
+    assert_eq!(before, w);
+    run(&mut w, &Terrain::default(), 1);
+    near(w.pose("walker").unwrap().translation[0], 0.03, 0.0001);
+}
+
+#[test]
+fn signed_zero_has_one_checkpoint_encoding() {
+    let make = |z: f32| {
+        let mut w = Physics::new(PhysicsConfig {
+            gravity: [z, -9.81, z],
+            ..Default::default()
+        })
+        .unwrap();
+        w.insert(
+            "b",
+            &Body {
+                gravity_scale: z,
+                velocity: [z; 3],
+                angular_velocity: [z; 3],
+                friction: z,
+                shape: capsule(0.25, z),
+                ..Default::default()
+            },
+            [z; 3],
+            [z, z, z, 1.],
+        )
+        .unwrap();
+        w.apply("b", BodyAction::Velocity([1., z, z])).unwrap();
+        w
+    };
+    let a = make(-0.);
+    let b = make(0.);
+    assert_eq!(crate::fingerprint(&a), crate::fingerprint(&b));
+    let mut changed = serde_json::to_value(&a).unwrap();
+    changed["bodies"]["b"]["pose"]["sleeping"] = true.into();
+    assert!(serde_json::from_value::<Physics>(changed).is_err());
+}
+
+const GUIDE: &str = include_str!("../../../../docs/physics.md");
+
+fn guide_json(index: usize) -> serde_json::Value {
+    let block = GUIDE
+        .split("```json\n")
+        .nth(index + 1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    serde_json::from_str(block).unwrap()
+}
+
+#[test]
+fn published_query_and_configuration_examples_deserialize() {
+    let mcp = guide_json(1);
+    let query: PhysicsQuery = serde_json::from_value(mcp["args"]["query"].clone()).unwrap();
+    let mut w = Physics::default();
+    put(&mut w, "wall", solid(cube(0.1, 1., 1.)), [2., 1., 0.]);
+    let hits = w.query(&Terrain::default(), &query).unwrap();
+    assert_eq!(hits[0].id, "wall");
+    let queries: BTreeMap<String, PhysicsQuery> = serde_json::from_value(guide_json(2)).unwrap();
+    assert!(w.query(&Terrain::default(), &queries["nearby"]).is_ok());
+    let sweep = w.query(&Terrain::default(), &queries["corridor"]).unwrap();
+    near(sweep[0].distance, 1.65, 0.001);
+    let config: PhysicsConfig = serde_json::from_value(guide_json(3)).unwrap();
+    config.validate().unwrap();
+    let action: BodyAction = serde_json::from_value(guide_json(4)).unwrap();
+    assert!(matches!(action, BodyAction::Wheel(_)));
+}
+
+fn scripted_run(script: &str) -> crate::Run {
+    use serde_json::json;
+    let ops = guide_json(0);
+    let mut entities = vec![json!({"id":"opening","name":"Opening","components":{
+        "Transform":{"translation":[0,3,6]},"Camera":{"target":[0,0,0],"fov":52}
+    }})];
+    for op in ops.as_array().unwrap().iter().skip(2) {
+        assert_eq!(op["op"], "create");
+        let mut components = op["components"].clone();
+        components["Transform"] = json!({"translation":op["at"]});
+        entities.push(json!({"id":op["id"],"name":op["id"],"components":components}));
+    }
+    let project: crate::Project = serde_json::from_value(json!({
+        "game":{"schema":1,"scene":"stage","id":"motion","name":"Motion test","seed":81,
+            "tickLimit":600,"armies":[],"rules":"logic","environment":{},
+            "terrain":ops[0]["value"],"play":ops[1]["value"]},
+        "scripts":{"logic":script},
+        "scene":{"schema":1,"scene":"stage","entities":entities}
+    }))
+    .unwrap();
+    crate::Run::new(&project, &crate::cook_rules(script).unwrap(), 81, 0).unwrap()
+}
+
+#[test]
+fn psychoscript_actions_queries_contacts_and_restore() {
+    let script = GUIDE
+        .split("```js\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    let mut run = scripted_run(script);
+    run.control(serde_json::json!({"moveX":1})).unwrap();
+    run.advance(60).unwrap();
+    let game = run.state.play.as_ref().unwrap();
+    assert_eq!(game.state["entries"], 1);
+    assert_eq!(game.state["barrier"], "wall");
+    assert_eq!(game.state["blocked"], true);
+    near(
+        game.physics.pose("runner").unwrap().translation[0],
+        1.65,
+        0.001,
+    );
+    run.advance(81).unwrap();
+    let saved = run.recording();
+    run.advance(120).unwrap();
+    let digest = run.state.digest();
+    let game = run.state.play.as_ref().unwrap();
+    assert_eq!(game.state["entries"], 1);
+    assert_eq!(game.state["barrier"], "wall");
+    assert_eq!(game.state["blocked"], true);
+    near(
+        game.physics.pose("runner").unwrap().translation[0],
+        1.65,
+        0.001,
+    );
+    assert_eq!(
+        run.events
+            .iter()
+            .filter(|e| e.kind == "trigger.begin")
+            .count(),
+        1
+    );
+    assert!(run.events.iter().any(|e| e.kind == "trigger.end"));
+    run.seek(124).unwrap();
+    run.advance(137).unwrap();
+    assert_eq!(digest, run.state.digest());
+    run.restore(&saved).unwrap();
+    run.advance(120).unwrap();
+    assert_eq!(digest, run.state.digest());
+    run.control(serde_json::json!({"moveX":-1})).unwrap();
+    run.advance(10).unwrap();
+    assert_ne!(digest, run.state.digest());
+}
+
+#[test]
+fn scripted_rotation_and_controller_work_in_one_change() {
+    let mut run = scripted_run(
+        r#"
+        function step(f) {
+          const move = {type:"moveAndSlide",value:{displacement:[0.05,0,0]}}
+          return {actors:{runner:{rotation:[0,0.6,0,0.8], actions:[move]}}}
+        }
+        return {step}
+    "#,
+    );
+    run.advance(4).unwrap();
+    let runner = run
+        .state
+        .play
+        .as_ref()
+        .unwrap()
+        .physics
+        .pose("runner")
+        .unwrap();
+    near(runner.translation[0], 0.2, 0.0001);
+    near(runner.rotation[1], 0.6, 0.0001);
+    assert!(runner.grounded && runner.movement.is_some());
+}
+
+#[test]
+fn malformed_scripted_action_rolls_back_the_whole_tick() {
+    let mut run = scripted_run(
+        r#"
+        function step(f) {
+          if (f.tick === 1) return {}
+          return {state:{committed:true},actors:{
+            ball:{impulse:[1,3,0]},runner:{actions:[{type:"moveAndSlide",value:{stepHeight:8}}]}
+          }}
+        }
+        return {step}
+    "#,
+    );
+    run.step().unwrap();
+    let before = run.state.clone();
+    assert!(run.step().is_err());
+    assert_eq!(run.state, before);
+}
+
+#[test]
+fn leaving_a_flat_patch_can_still_hit_a_rising_terrain_brush() {
+    let mut w = Physics::default();
+    put(&mut w, "walker", walker(), [0., 0.9, 0.]);
+    let mut t = Terrain::default();
+    t.brushes.push(crate::terrain::Brush {
+        center: [1.5, 0.],
+        radius: 1.,
+        core: 0.4,
+        add: 1.,
+        level: None,
+    });
+    let result = walk(
+        &mut w,
+        &t,
+        CharacterMove {
+            displacement: [3., 0., 0.],
+            max_slope_degrees: 20.,
+            ..Default::default()
+        },
+    );
+    assert!(result.blocked && result.translation[0] < 1.5, "{result:?}");
+    t.brushes[0].add = f32::NAN;
+    let before = w.clone();
+    assert!(w.step(&t, 0.).is_err());
+    assert_eq!(w, before);
+}
+
+#[test]
+fn randomized_convex_sweeps_are_symmetric_and_bound_sampled_overlaps() {
+    use super::geometry::{Collider, Motion};
+    let shapes = [sphere(0.35), capsule(0.22, 0.5), cube(0.5, 0.2, 0.33)];
+    let mut seed = 8511u32;
+    let mut random = || {
+        seed = crate::mix(seed);
+        f64::from(seed) / f64::from(u32::MAX) * 2. - 1.
+    };
+    for i in 0..1440 {
+        let start = Collider {
+            shape: &shapes[i % 3],
+            tree: None,
+            hull: None,
+            p: dvec3(-3., random(), random()),
+            q: Q::from_scaled_axis(dvec3(random(), random(), random()) * 2.),
+        };
+        let end = Collider {
+            shape: &shapes[(i / 3) % 3],
+            tree: None,
+            hull: None,
+            p: V::ZERO,
+            q: Q::from_scaled_axis(dvec3(random(), random(), random()) * 2.),
+        };
+        let mut a = Motion {
+            collider: start,
+            travel: dvec3(6., 0., 0.),
+            spin: V::ZERO,
+            center: V::ZERO,
+        };
+        let mut b = Motion::still(end);
+        if i >= 360 {
+            a.spin = dvec3(random(), random(), random()) * 1.5;
+            b.spin = dvec3(random(), random(), random()) * 1.5;
+            b.travel = dvec3(random(), random(), random()) * 0.6;
+        }
+        let cast = geometry::cast(a, b, |_| true);
+        let reverse = geometry::cast(b, a, |_| true);
+        assert_eq!(cast.is_some(), reverse.is_some(), "case {i}");
+        if let (Some(hit), Some(back)) = (cast, reverse) {
+            assert!((hit.fraction - back.fraction).abs() < 1e-6, "case {i}");
+            assert!(hit.contact.n.dot(back.contact.n) < -0.999, "case {i}");
+            assert!(
+                geometry::contacts(a.at(hit.fraction), b.at(hit.fraction), 1e-5)
+                    .deepest()
+                    .is_some(),
+                "case {i}"
+            );
+        }
+        for j in 0..=48 {
+            let t = j as f64 / 48.;
+            if geometry::contacts(a.at(t), b.at(t), 0.).deepest().is_some() {
+                assert!(
+                    cast.is_some_and(|h| h.fraction <= t + 1e-6),
+                    "case {i}: {start:?} -> {end:?}"
+                );
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn motor_torque_budget_and_local_joint_anchors() {
+    let mut w = joint_world(JointKind::Hinge {
+        axis_a: [0., 1., 0.],
+        axis_b: [0., 1., 0.],
+        motor_speed: 12.,
+        max_torque: 0.16,
+    });
+    run(&mut w, &void(), 1);
+    near(
+        w.pose("bob").unwrap().angular_velocity[1],
+        0.16 / 0.016 / 60.,
+        0.0001,
+    );
+
+    let joint = Joint {
+        a: "pin".into(),
+        b: "bar".into(),
+        anchor_a: [0.; 3],
+        anchor_b: [0., 0.5, 0.],
+        kind: JointKind::Ball,
+        contacts: false,
+    };
+    let mut w = Physics::new(PhysicsConfig {
+        joints: vec![joint],
+        ..Default::default()
+    })
+    .unwrap();
+    put(&mut w, "bar", body(cube(0.1, 0.5, 0.1)), [0., -0.5, 0.]);
+    put(&mut w, "pin", solid(sphere(0.2)), [0.; 3]);
+    w.apply(
+        "bar",
+        BodyAction::ImpulseAt {
+            impulse: [0.5, 0., 0.],
+            point: [0., -1., 0.],
+        },
+    )
+    .unwrap();
+    for _ in 0..200 {
+        run(&mut w, &void(), 1);
+        let p = w.pose("bar").unwrap();
+        let tip = vec(p.translation) + quat(p.rotation) * V::Y * 0.5;
+        assert!(tip.length() < 0.001, "{tip:?}");
+    }
+}
+
+#[test]
+fn dynamic_suspension_reacts_on_the_contacted_surface() {
+    let mut w = free();
+    put(
+        &mut w,
+        "cart",
+        Body {
+            mass: 10.,
+            ..body(cube(0.2, 0.05, 0.2))
+        },
+        [0., 0.55, 0.],
+    );
+    put(
+        &mut w,
+        "raft",
+        Body {
+            mass: 20.,
+            ..body(cube(1., 0.1, 1.))
+        },
+        [0., -0.1, 0.],
+    );
+    let wheel = Wheel {
+        stiffness: 100.,
+        damping: 2.,
+        drive: 2.,
+        ..Default::default()
+    };
+    w.apply("cart", BodyAction::Wheel(wheel)).unwrap();
+    run(&mut w, &void(), 1);
+    let p = w.pose("cart").unwrap();
+    assert_eq!(p.wheels[0].hit.as_ref().unwrap().id, "raft");
+    let total = vec(p.velocity) * 10. + vec(w.pose("raft").unwrap().velocity) * 20.;
+    assert!(total.length() < 0.00003, "{total:?}");
+}
+
+#[test]
+fn static_friction_supports_a_locked_body_on_a_ramp() {
+    let q = Q::from_rotation_z(0.3);
+    let mut w = Physics::default();
+    let ramp = Body {
+        friction: 0.9,
+        ..solid(cube(4., 0.2, 2.))
+    };
+    w.insert("ramp", &ramp, [0.; 3], q.to_array().map(|x| x as f32))
+        .unwrap();
+    let p = q * V::Y * 0.4;
+    put(
+        &mut w,
+        "slider",
+        Body {
+            lock_rotation: true,
+            friction: 1.,
+            ..body(sphere(0.2))
+        },
+        arr(p),
+    );
+    run(&mut w, &void(), 120);
+    let pos = w.pose("slider").unwrap();
+    assert!(vec(pos.translation).distance(p) < 0.001, "{pos:?}");
+    assert!(pos.sleeping && pos.grounded);
+}
+
+#[test]
+fn freely_spinning_thin_solids_keep_their_energy() {
+    for shape in [
+        cube(0.01, 1.5, 0.01),
+        cube(0.01, 1.5, 0.02),
+        capsule(0.015, 1.5),
+    ] {
+        let mut w = free();
+        put(
+            &mut w,
+            "rotor",
+            Body {
+                angular_velocity: [4., 8., 2.],
+                ..body(shape)
+            },
+            [0.; 3],
+        );
+        let tensor = motion::inertia(w.body("rotor").unwrap());
+        let measure = |w: &Physics| {
+            let p = w.pose("rotor").unwrap();
+            let spin = vec(p.angular_velocity);
+            let l = motion::transform_tensor(quat(p.rotation), tensor, spin);
+            (spin.dot(l) * 0.5, l)
+        };
+        let (energy, l) = measure(&w);
+        run(&mut w, &void(), 1200);
+        let (after, momentum) = measure(&w);
+        assert!(
+            (energy - after).abs() / energy < 0.005 && momentum.distance(l) < 0.002,
+            "{energy}->{after}, {l:?}->{momentum:?}"
+        );
+    }
+}
+
+#[test]
+fn frozen_batch_index_matches_linear_queries_and_filters() {
+    let mut physics = Physics::default();
+    let terrain = Terrain::default();
+    let q = ray([0., 30., 0.], [0., -1., 0.]);
+    assert_eq!(
+        physics.query_index().query(&terrain, &q),
+        physics.query(&terrain, &q)
+    );
+    for i in 0..512 {
+        let shape = match i % 4 {
+            0 => mesh(),
+            1 => sphere(0.8),
+            2 => cube(0.5, 1., 0.9),
+            _ => capsule(0.3, 0.6),
+        };
+        let b = Body {
+            sensor: i % 13 == 0,
+            enabled: i % 17 != 0,
+            layer: 1 << (i % 7),
+            ..solid(shape)
+        };
+        physics
+            .insert(
+                &format!("item{i}"),
+                &b,
+                [
+                    ((i * 17) % 19) as f32 - 9.,
+                    (i % 5) as f32,
+                    (i / 19) as f32 - 12.,
+                ],
+                q_y(i as f64 * 0.128),
+            )
+            .unwrap();
+    }
+    let index = physics.query_index();
+    for i in 0..64 {
+        let origin = [(i % 15) as f32 - 7., 6., (i % 18) as f32 - 9.];
+        let filter = QueryFilter {
+            ignore: Some(format!("item{}", i * 7)),
+            sensors: i % 2 == 0,
+            limit: i % 10 + 1,
+            mask: if i % 3 == 0 { 7 } else { u32::MAX },
+            terrain: i % 5 == 0,
+            ..Default::default()
+        };
+        let queries = [
+            PhysicsQuery::Ray {
+                origin,
+                direction: [0.1, -1., 0.2],
+                distance: 15.,
+                filter: filter.clone(),
+            },
+            PhysicsQuery::Overlap {
+                shape: sphere(1.),
+                translation: [origin[0], 2., origin[2]],
+                rotation: IDENTITY,
+                filter: filter.clone(),
+            },
+            PhysicsQuery::Sweep {
+                shape: cube(0.15, 0.6, 0.1),
+                translation: origin,
+                rotation: q_y(i as f64 * 0.23),
+                displacement: [1., -10., 1.],
+                filter,
+            },
+        ];
+        for q in queries {
+            assert_eq!(index.query(&terrain, &q), physics.query(&terrain, &q))
+        }
+    }
+}
+
+#[test]
+fn frame_query_bounds_scale_with_local_hits_in_a_sparse_scene() {
+    let mut p = Physics::default();
+    let t = void();
+    for i in 0..1024 {
+        let at = [(i % 32) as f32 * 3., 0., (i / 32) as f32 * 3.];
+        put(&mut p, &format!("item{i}"), solid(cube(0.5, 0.5, 0.5)), at);
+    }
+    let cache = FrameQueries::default();
+    cache.expect(64);
+    for i in 0..64 {
+        let x = (i % 32) as f32 * 3.;
+        let z = ((i * 17) % 32) as f32 * 3.;
+        let query = ray([x, 5., z], [0., -1., 0.]);
+        let hits = cache.cast(&p, &t, &query).unwrap();
+        assert_eq!(hits, p.query(&t, &query).unwrap());
+        assert_eq!(hits.len(), 1);
+    }
+    let stats = cache.stats();
+    assert_eq!(stats.builds, 1);
+    assert_eq!(stats.scans, 64);
+    assert_eq!(stats.full_scan, 65536);
+    assert_eq!(stats.candidates, 64);
+    assert!(stats.bounds_tests < 2048, "{stats:?}");
+}
+
+#[test]
+fn cached_character_queries_include_pending_kinematic_targets() {
+    let mut p = Physics::default();
+    for i in 0..48 {
+        put(
+            &mut p,
+            &format!("far{i}"),
+            solid(cube(0.3, 0.3, 0.3)),
+            [10. + i as f32, 0., 0.],
+        );
+    }
+    let mover = Body {
+        kind: BodyKind::Kinematic,
+        ..body(capsule(0.25, 0.5))
+    };
+    let wall = Body {
+        kind: BodyKind::Kinematic,
+        ..body(cube(0.25, 1., 1.))
+    };
+    put(&mut p, "A", mover, [0., 0.75, 0.]);
+    put(&mut p, "wall", wall, [1., 0.8, -7.]);
+    p.apply(
+        "wall",
+        BodyAction::KinematicTarget {
+            translation: [1., 0.8, 0.],
+            rotation: IDENTITY,
+        },
+    )
+    .unwrap();
+    let cache = FrameQueries::default();
+    cache.expect(8);
+    let t = Terrain::default();
+    let move_a = CharacterMove {
+        displacement: [1., 0., 0.],
+        ..Default::default()
+    };
+    let before = p.move_and_slide(&t, "A", &move_a).unwrap();
+    let indexed = p.move_with_cache(&t, "A", &move_a, Some(&cache)).unwrap();
+    assert_eq!(before, indexed);
+    assert!(indexed.blocked && indexed.hits.iter().any(|h| h.id == "wall"));
+    let q = ray([1., 4., -7.], [0., -1., 0.]);
+    let hits = cache.cast(&p, &t, &q).unwrap();
+    assert_eq!(hits, p.query(&t, &q).unwrap());
+    assert_eq!(hits[0].id, "wall");
+    assert_eq!(cache.stats().builds, 1);
+}
+#[path="mass_tests.rs"]
+mod mass_tests;
+#[path = "inertia_tests.rs"]
+mod inertia_tests;

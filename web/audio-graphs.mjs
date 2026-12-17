@@ -1,0 +1,478 @@
+// Live playback compiles the graph bank once, off the UI and simulation
+// threads. During offline film mixing the worker already owns the Wasm module.
+// Each PCM source has the same samples, sample rate and digest in both modes.
+const RATE=48000, perTick=800, workerName='engine-procedural-audio'
+const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v))
+const errorText=e=>String(e?.message||e)
+const has=(v,k)=>!!v&&Object.hasOwn(v,k)
+const validEvent=v=>Number.isSafeInteger(v)&&v>=0
+const inRange=(x,a,b)=>x==null||Number.isFinite(x)&&x>=a&&x<=b
+function validTrigger(e,buses){
+  return (e.offsetSamples==null||validEvent(e.offsetSamples)&&e.offsetSamples<perTick)&&
+    (e.at==null||Array.isArray(e.at)&&e.at.length===3&&e.at.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))&&
+    (e.bus==null||typeof e.bus==='string'&&has(buses,e.bus))&&
+    (e.id==null||typeof e.id==='string'&&e.id.length>0&&new TextEncoder().encode(e.id).length<=128&&
+       !/[\x00-\x1f\x7f-\x9f]/.test(e.id))&&
+    inRange(e.gain,0,3)&&inRange(e.pitch,.22,4)&&inRange(e.range,.1,10000)&&
+    (e.priority==null||validEvent(e.priority)&&e.priority<=5)
+}
+
+// Resolve only identities requested by the validated Rust plans, including
+// any expanded DSP nodes. The same PCM16 bytes feed both execution paths.
+export const sampleLibraryVersion=1
+async function bindFiles(bank,plan,build,linked,samples){
+  const files=[]
+  if(samples!=null){
+    if(!(samples instanceof Map))throw Error('Expected a sample map')
+    for(const [id,bytes] of samples){
+      if(!has(plan.samples?.files,id)||!(bytes instanceof Uint8Array)||!bytes.byteLength)
+        throw Error('Invalid graph sample '+id)
+    }
+  }
+  if(!plan.samples)return files
+  const {sealedSample}=await import('./audio.mjs')
+  const res=await fetch(new URL('manifest.json',import.meta.url),{mode:'same-origin',redirect:'error'})
+  const manifest=await res.json()
+  if(!res.ok||manifest.build!==build||manifest.schema!==1)throw Error('Graph sample manifest mismatch')
+  let remaining=Math.min(plan.samples.limits.bytes,8388608)
+  const graphs=Object.values(JSON.parse(linked).graphs)
+  const streaming=new Set(graphs.filter(g=>g.continuous).flatMap(g=>
+    g.nodes.filter(n=>n.type==='sample').map(n=>n.file)))
+  for(const id of Object.keys(plan.samples.files)){
+    const source=samples?.get(id)
+    if(source?.byteLength>remaining)throw Error('Graph sample budget exceeded')
+    // Keep one owned transferable buffer per stream, even for shared views.
+    const bytes=source?new Uint8Array(source):new Uint8Array(await sealedSample(manifest,id,remaining))
+    remaining-=bytes.byteLength
+    bank.bindSample(id,bytes)
+    if(streaming.has(id))files.push({id,bytes})
+  }
+  plan.samples=JSON.parse(bank.inspect()).samples
+  return files
+}
+
+async function synthesize(config,module,libraries,build,samples){
+  const player=await import('./player.js')
+  if(module)player.initSync({module})
+  if(!player.SoundBank)throw Error('This player build does not include the sound graph runtime')
+  const raw=JSON.stringify(config)
+  const linked=libraries&&Object.keys(libraries).length?player.SoundBank.link(raw,JSON.stringify(libraries)):raw
+  const bank=new player.SoundBank(linked)
+  try{
+    const plan=JSON.parse(bank.inspect()),sources=[]
+    if(plan.rate!==RATE||plan.samplesPerTick!==perTick)throw Error('Incompatible audio clock')
+    const files=await bindFiles(bank,plan,build,linked,samples)
+    for(const graph of plan.graphs){
+      if(graph.continuous)continue
+      const pcm=bank.clip(graph.id)
+      const clip=JSON.parse(bank.clipInfo(graph.id))
+      if(pcm.length!==clip.frames*2||graph.frames!==clip.frames)throw Error('Incomplete graph '+graph.id)
+      sources.push({id:graph.id,pcm,clip})
+    }
+    const impulse=plan.impulseBytes?bank.impulse():null
+    if((impulse?.byteLength||0)!==(plan.impulseBytes||0))throw Error('Incomplete room response')
+    return {plan,sources,impulse,linked,files}
+  }finally{bank.free()}
+}
+
+if(typeof WorkerGlobalScope!=='undefined'&&self instanceof WorkerGlobalScope&&self.name===workerName){
+  self.addEventListener('message',async event=>{
+    const {module,config,libraries,build,samples}=event.data
+    try{
+      const result=await synthesize(config,module,libraries,build,samples)
+      const buffers=result.sources.map(v=>v.pcm.buffer)
+      for(const file of result.files)buffers.push(file.bytes.buffer)
+      if(result.impulse)buffers.push(result.impulse.buffer)
+      self.postMessage(result,buffers)
+    }catch(e){self.postMessage({error:errorText(e)})}
+  },{once:true})
+}
+
+function load(config,module,libraries,build,samples){
+  if(!module||!globalThis.Worker)return synthesize(config,module,libraries,build,samples)
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL('./audio-graphs.mjs',import.meta.url),{type:'module',name:workerName})
+    const timer=setTimeout(()=>finish(null,'sound graph worker timeout'),20000)
+    function finish(data,error){
+      clearTimeout(timer)
+      worker.terminate()
+      if(error)reject(Error(error))
+      else resolve(data)
+    }
+    worker.onmessage=({data})=>finish(data,data.error)
+    worker.onerror=e=>{e.preventDefault();finish(null,e.message||'sound graph worker failed')}
+    worker.onmessageerror=()=>finish(null,'sound graph transfer failed')
+    try{worker.postMessage({config,module,libraries,build,samples})}catch(e){finish(null,errorText(e))}
+  })
+}
+
+function readMeter(probe){
+  const data=new Float32Array(probe.fftSize)
+  probe.getFloatTimeDomainData(data)
+  let peak=0,squares=0,clipped=0
+  for(const x of data){
+    peak=Math.max(peak,Math.abs(x))
+    squares+=x*x
+    if(Math.abs(x)>1)clipped++
+  }
+  return {peak,rms:Math.sqrt(squares/data.length),clipped,samples:data.length}
+}
+
+// True stereo convolution. Scale impulse time, preserving area, for devices
+// that run at a different rate. A film's 48 kHz response copies sample for sample.
+function roomSend(m,ctx,impulse){
+  const scale=ctx.sampleRate/RATE
+  const length=Math.ceil(impulse.length/4*scale)
+  const ir=ctx.createBuffer(4,length,ctx.sampleRate)
+  for(let c=0;c<4;c++){
+    const dst=ir.getChannelData(c)
+    for(let i=0;i<impulse.length/4;i++){
+      const x=i*scale,k=Math.floor(x),u=x-k
+      const value=impulse[4*i+c]
+      dst[k]+=value*(1-u)
+      if(k+1<length)dst[k+1]+=value*u
+    }
+  }
+  const room=ctx.createConvolver()
+  room.normalize=false
+  room.buffer=ir
+  const music=ctx.createGain(),send=ctx.createGain()
+  music.gain.value=.7
+  send.gain.value=0
+  m.bus.effects.connect(send)
+  m.duck.connect(music).connect(send)
+  send.connect(room).connect(m.master)
+  return send.gain
+}
+
+const lanes=['music','ambient','effects','dialogue','ui']
+class Continuous{
+  constructor(m,bank,module){
+    this.m=m
+    this.module=module
+    this.config=bank.linked
+    this.files=bank.files
+    this.live=new Set(bank.plan.graphs.filter(v=>v.continuous).map(v=>v.id))
+    this.pending=[]
+    this.status={ready:false}
+  }
+  bind(ctx,offline){
+    this.offline=offline
+    // A live listener submitted at currentTime would reach the worklet
+    // after that sample has often passed. Leave at least 12 ms or two
+    // device quanta. Keep explicit future timestamps and film time exact.
+    this.listenerLead=offline?0:Math.ceil(Math.max(.012,256/ctx.sampleRate)*RATE)
+    if(offline)return
+    this.load=(async()=>{
+      if(!this.module||!ctx.audioWorklet)throw Error('Continuous sound requires the player module and AudioWorklet on a secure origin')
+      await ctx.audioWorklet.addModule(new URL('./audio-worklet.mjs',import.meta.url))
+      const node=new AudioWorkletNode(ctx,'engine-sound-v1',{
+        numberOfInputs:0,numberOfOutputs:5,outputChannelCount:[2,2,2,2,2],
+        processorOptions:{module:this.module,config:this.config,files:this.files}
+      })
+      node.onprocessorerror=()=>this.fail('Continuous sound processor error')
+      node.port.onmessage=({data})=>{
+        if(data.error)this.fail(data.error)
+        else this.status={ready:true,...data,listenerLeadSamples:this.listenerLead}
+      }
+      lanes.forEach((name,i)=>node.connect(this.m.bus[name],i))
+      this.node=node
+      if(this.pending.length){
+        // Keep event separation on first load, even after asynchronous
+        // worklet startup. Never truncate a sustained start to a one-shot.
+        const earliest=this.pending.reduce((t,e)=>Math.min(t,e.sample),Infinity)
+        const shift=Math.max(0,Math.round((ctx.currentTime+.012)*RATE)-earliest)
+        for(const item of this.pending)item.sample+=shift
+        node.port.postMessage(this.pending)
+        this.pending.length=0
+      }
+    })().catch(e=>this.fail(errorText(e)))
+  }
+
+  fail(error){this.status={ready:false,error};this.m.error(error)}
+  reset(){
+    this.pending.length=0
+    this.node?.port.postMessage({reset:true})
+  }
+  queue(item){
+    if(this.node)this.node.port.postMessage([item])
+    else if(this.pending.length>=(this.offline?65536:4096))this.fail('Stream queue overflow')
+    else this.pending.push(item)
+  }
+  listener(camera,time){
+    if(!camera?.eye||!camera?.target)return
+    const at=this.offline?0:Math.round(this.m.ctx.currentTime*RATE)+this.listenerLead
+    const listener={eye:camera.eye,target:camera.target,roll:camera.roll??0,cut:!!camera.cut}
+    if(camera.up)listener.up=camera.up
+    this.queue({sample:Math.max(at,Math.round(time*RATE)),listener})
+  }
+  submit(cue,e,time){
+    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop}=e
+    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop})
+  }
+  async bake(ctx){
+    if(!this.offline||!this.pending.length)return
+    if(ctx.sampleRate!==RATE)throw Error('Offline stream requires 48 kHz')
+    const {SoundBank}=await import('./player.js')
+    const bank=new SoundBank(this.config)
+    try{
+      for(const {id,bytes} of this.files)bank.bindSample(id,bytes)
+      const rows=this.pending.sort((a,b)=>a.sample-b.sample)
+      let j=0
+      for(let start=0;start<ctx.length;start+=32768){
+        const size=Math.min(ctx.length-start,32768)
+        const buffers=[]
+        for(let i=0;i<size;i+=4096){
+          const n=Math.min(size-i,4096),first=j
+          while(j<rows.length&&rows[j].sample<start+i+n)j++
+          const pcm=bank.streamBuses(j===first?'':JSON.stringify(rows.slice(first,j)),n)
+          for(let b=0;b<5;b++){
+            let buffer=buffers[b]
+            if(!buffer){
+              let k=2*b
+              for(;k<pcm.length;k+=10)if(pcm[k]||pcm[k+1])break
+              if(k>=pcm.length)continue
+              buffer=buffers[b]=ctx.createBuffer(2,size,RATE)
+            }
+            const left=buffer.getChannelData(0),right=buffer.getChannelData(1)
+            for(let f=0,k=2*b;f<n;f++,k+=10){left[i+f]=pcm[k];right[i+f]=pcm[k+1]}
+          }
+        }
+        buffers.forEach((buffer,b)=>{
+          const voice=ctx.createBufferSource()
+          voice.buffer=buffer
+          voice.connect(this.m.bus[lanes[b]])
+          voice.start(start/RATE)
+        })
+      }
+      this.status={ready:true,state:JSON.parse(bank.streamInspect()),deviceRate:RATE,late:0,listenerLeadSamples:0}
+    }finally{bank.free()}
+  }
+}
+
+class Sources{
+  constructor(mixer,bank,milliseconds,spatial,module){
+    if(bank.plan.graphs.some(g=>g.continuous))this.stream=new Continuous(mixer,bank,module)
+    this.m=mixer
+    this.spatial=spatial
+    this.plan=bank.plan
+    this.policy=bank.plan.graphMix
+    this.clips=new Map(bank.sources.map(v=>[v.id,v]))
+    this.milliseconds=milliseconds
+    this.impulse=bank.impulse
+    this.scheduled=0
+    this.dropped=0
+    this.rebases=0
+    this.drops=[]
+    this.recent=[]
+    this.reset()
+  }
+  bind(ctx){
+    this.offline=typeof ctx.startRendering==='function'
+    this.stream?.bind(ctx,this.offline)
+    for(const v of this.clips.values()){
+      if(v.buffer)continue
+      const b=ctx.createBuffer(2,v.clip.frames,RATE)
+      const left=b.getChannelData(0),right=b.getChannelData(1)
+      for(let i=0;i<v.clip.frames;i++){left[i]=v.pcm[2*i];right[i]=v.pcm[2*i+1]}
+      v.buffer=b
+      v.pcm=null
+    }
+    if(this.impulse){
+      this.roomSend=roomSend(this.m,ctx,this.impulse)
+      this.impulse=null
+    }
+    if(!this.offline){
+      this.meters=new Map()
+      for(const [name,node]of Object.entries({...this.m.bus,master:this.m.master})){
+        const meter=ctx.createAnalyser()
+        meter.fftSize=1024
+        node.connect(meter)
+        this.meters.set(name,meter)
+      }
+    }
+  }
+  listener(camera,time){
+    this.stream?.listener(camera,time)
+    if(!this.roomSend)return
+    let send=0,id=null
+    if(camera?.eye?.length===3){
+      for(const z of this.policy.zones){
+        const d=Math.hypot(...z.center.map((x,i)=>Math.max(0,Math.abs(x-camera.eye[i])-z.halfExtents[i])))
+        const level=d===0?z.send:d>=z.fade?0:z.send*(1-d/z.fade)
+        if(level>send){id=z.id;send=level}
+      }
+    }
+    if(this.offline){
+      if(camera.sample===0||camera.cut)this.roomSend.setValueAtTime(send,time)
+      else this.roomSend.linearRampToValueAtTime(send,time)
+    }else if(camera?.cut||this.lastSend!==send){
+      if(camera?.cut)this.roomSend.setValueAtTime(send,time)
+      else this.roomSend.setTargetAtTime(send,time,.035)
+    }
+    this.lastSend=send
+    this.zone=id
+  }
+  reset(){
+    this.stream?.reset()
+    this.anchor=null
+    this.batchTick=null
+    this.ids=new Set()
+  }
+  late(cue,tick){
+    if(has(this.plan.bindings,cue))this.drop(cue,'late',tick,false)
+  }
+  drop(cue,reason,tick,count=true,by){
+    this.dropped++
+    if(count)this.m.dropped++
+    if(this.drops.length>=32)this.drops.shift()
+    this.drops.push({cue,tick,reason,by})
+  }
+  // One epoch pins the simulation lattice to the device clock. Commands
+  // from one simulation batch retain their original sub-frame separation.
+  batch(events,tick,now){
+    if(!this.m.ctx||this.offline||!validEvent(tick)||!events.length)return
+    let oldest=tick
+    for(const e of events)if(validEvent(e.tick)&&e.tick>=tick-12)oldest=Math.min(oldest,e.tick)
+    const jitter=this.anchor?this.anchor.time+(tick-this.anchor.tick)/60-now:0
+    const span=(tick-oldest)/60
+    if(!this.anchor||jitter<span+.003||jitter>Math.max(.128,span+.06)){
+      // Keep even a catch-up batch on one clock. Clamping each cue to
+      // "now" separately would collapse the gaps between earlier ticks.
+      this.anchor={tick,time:now+Math.max(.042,span+.009)}
+      this.rebases++
+    }
+    this.batchTick=tick
+  }
+  time(event,now,when){
+    let t=when
+    if(!this.offline&&validEvent(event.clockTick)&&validEvent(event.tick)){
+      if(this.batchTick!==event.clockTick)this.batch([event],event.clockTick,now)
+      t=this.anchor.time+(event.tick-this.anchor.tick)/60
+    }
+    const shifted=t+(event.offsetSamples||0)/RATE
+    return Math.round(Math.max(now+.002,shifted)*RATE)/RATE
+  }
+  busGain(bus){return this.policy.gains.master*this.policy.gains[bus]}
+  reserve(priority,t,cue){
+    if(this.offline)return true
+    const active=[...this.m.active].filter(v=>v.graph&&!v.ending&&v.until>t)
+    if(active.length<this.policy.voices)return true
+    const victim=active.filter(v=>v.priority<priority).sort((a,b)=>a.priority-b.priority||a.order-b.order)[0]
+    if(!victim)return false
+    victim.until=t
+    this.m.release(victim,t)
+    this.drop(victim.name,'stolen',this.m.tick,true,cue)
+    return true
+  }
+
+  play(cue,event,when){
+    const m=this.m,bindings=this.plan.bindings
+    const tick=event.tick??m.tick
+    if(cue==null){
+      if(this.stream)this.stream.submit(null,event,this.time(event,m.ctx.currentTime,when))
+      return
+    }
+    if(!has(bindings,cue))return this.drop(cue,'unknownGraph',tick)
+    if(!validTrigger(event,m.bus))return this.drop(cue,'invalidEvent',tick)
+    const key=event.id
+    if(key!=null){
+      if(this.ids.has(key))return this.drop(cue,'duplicate',tick)
+      if(this.ids.size>=768)this.ids.delete(this.ids.values().next().value)
+      this.ids.add(key)
+    }
+    const def=bindings[cue],source=this.clips.get(def.graph)
+    if(this.stream?.live.has(def.graph)){
+      const t=this.time(event,m.ctx.currentTime,when)
+      this.stream.submit(cue,event,t)
+      this.scheduled++
+      m.scheduled++
+      if(m.history.length>=48)m.history.shift()
+      m.history.push({cue,bus:event.bus??def.bus,instance:event.instance,time:t,tick,graph:def.graph,
+        continuous:true,offsetSamples:event.offsetSamples||0,clockSample:Math.round(t*RATE)})
+      return
+    }
+    if(!source?.buffer)return this.drop(cue,'unavailable',tick)
+    const bus=has(m.bus,event.bus)?event.bus:def.bus
+    const gain=clamp((event.gain??1)*def.gain,0,3)*this.busGain(bus)
+    const pitch=clamp((event.pitch??1)*def.pitch,.22,4)
+    const priority=clamp(event.priority??def.priority,0,5)
+    const range=clamp(event.range??def.range,.1,10000)
+    const t=this.time(event,m.ctx.currentTime,when)
+    if(!this.reserve(priority,t,cue))return this.drop(cue,'voiceLimit',tick)
+    const duration=source.buffer.duration/pitch
+    const v=m.voice(cue,bus,gain,{at:event.at,range,priority,graph:def.graph,until:t+duration,
+      id:key,start:t,pitch,order:this.scheduled})
+    if(!v)return this.drop(cue,'mixerLimit',tick,false)
+    if(!event.at){
+      v.out.gain.cancelScheduledValues(0)
+      v.out.gain.setValueAtTime(gain,t)
+    }
+    m.file(v,source.buffer,t,pitch)
+    if(bus==='dialogue'||def.duck){
+      const duck=m.duck.gain
+      duck.cancelScheduledValues(t)
+      duck.setTargetAtTime(this.policy.duck,t,.036)
+      duck.setTargetAtTime(1,t+duration,.285)
+    }
+    this.scheduled++
+    m.scheduled++
+    const raw=source.clip.levels
+    const location=this.spatial(event.at,m.camera,range)
+    const row={cue,bus,time:t,tick,gain,pitch,pan:location.pan,file:null,graph:def.graph,
+      id:key,priority,range,attenuation:location.gain,cutoff:location.hz,
+      duration,offsetSamples:event.offsetSamples||0,clockSample:Math.round(t*RATE),
+      eventSample:tick*perTick+(event.offsetSamples||0),sourcePeak:raw.peak,sourceClipped:raw.clipped}
+    if(m.history.length>=48)m.history.shift()
+    m.history.push(row)
+    if(this.recent.length>=32)this.recent.shift()
+    this.recent.push(row)
+  }
+  startLoops(t){
+    const m=this.m
+    for(const {name,binding:b,rise} of this.plan.loops){
+      const source=this.clips.get(b.graph)
+      const level=Math.min(2,b.gain)*this.busGain(b.bus)
+      const v=m.voice(name,b.bus,level,{priority:5,loop:true,graph:b.graph,start:t,
+        until:Infinity,pitch:clamp(b.pitch,.4,2),order:-1})
+      if(!v){this.drop(name,'mixerLimit',m.tick,false);continue}
+      m.file(v,source.buffer,t,v.pitch)
+      m.beds.push({v,level,rise})
+    }
+  }
+  inspect(){
+    const meters=this.meters?Object.fromEntries([...this.meters].map(([name,node])=>[name,readMeter(node)])):null
+    return {ready:true,rate:RATE,channels:2,bytes:this.plan.bytes,renderMs:this.milliseconds,
+      scheduled:this.scheduled,dropped:this.dropped,rebases:this.rebases,anchor:this.anchor,
+      limits:this.plan.limits,routing:this.policy,history:this.recent,drops:this.drops,
+      continuous:this.stream?.status,samples:this.plan.samples,
+      clips:[...this.clips.values()].map(s=>({id:s.id,...s.clip})),
+      reverb:this.roomSend?{zone:this.zone,send:this.roomSend.value,target:this.lastSend,
+        impulseBytes:this.plan.impulseBytes}:undefined,
+      active:[...this.m.active].filter(v=>v.graph).map(v=>({id:v.id,cue:v.name,graph:v.graph,bus:v.bus,
+        priority:v.priority,start:v.start,end:v.loop?null:v.until,looping:!!v.loop,pitch:v.pitch,
+        gain:v.out.gain.value,pan:v.pan?.pan.value??0,at:v.at,ending:!!v.ending})),
+      meters,scope:'1024-sample mono analyser windows before device limiting',physicalOutput:'unmeasured'}
+  }
+}
+
+export async function prepare(mixer,module,spatial,samples=null){
+  const start=performance.now()
+  const libraries=Object.fromEntries(Object.entries(mixer.plugins||{}).flatMap(([id,p])=>{
+    if(!p.manifest?.dsp)return []
+    if(!p.grants?.includes('audio.dsp'))throw Error('Missing audio.dsp grant for '+id)
+    return [[id,p.manifest.dsp]]
+  }))
+  const bank=await load(mixer.config,module,libraries,mixer.build,samples)
+  const result=new Sources(mixer,bank,performance.now()-start,spatial,module)
+  if(mixer.ctx)result.bind(mixer.ctx)
+  mixer.graphs=result
+  if(mixer.running){
+    result.startLoops(mixer.ctx.currentTime+.009)
+    mixer.tension=-1
+  }
+  for(const [id,event,t] of mixer.waiting.splice(0)){
+    if(id!=null&&!result.stream?.live.has(bank.plan.bindings[id]?.graph)&&mixer.ctx.currentTime>t+.2)result.drop(id,'startupLate',event.tick??mixer.tick)
+    else result.play(id,event,t)
+  }
+}

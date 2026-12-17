@@ -1,0 +1,305 @@
+use super::*;
+use serde_json::json;
+
+fn group() -> Group {
+    let root=Node{min:[-1.;3],max:[1.;3],error:0.5,geometry:[0,6,3],children:[1,2]};
+    let mut child=Node{geometry:[32,0,3],error:0.,children:[0,0],..root};
+    child.max[0]=0.;
+    let other=Node{geometry:[32,3,3],min:[0.,-1.,-1.],error:0.,children:[0,0],..root};
+    Group{pixels:1.,roots:1,nodes:vec![root,child,other],..Default::default()}
+}
+
+#[test]
+fn emergency_spans_are_bounded_by_the_foundation_root_and_children(){
+    let mut g=group();
+    g.support=vec![[9,3]];
+    let lengths=BTreeMap::from([(0,12),(32,6)]);
+    g.validate([6,3],&lengths).unwrap();
+    assert_eq!(g.capacity(),6);
+    assert_eq!(g.support_indices(),3);
+    let mut vertices=[crate::visual::ModelVertex::default();4];
+    let indices=[0,1,2,0,1,2,0,1,2,1,2,3];
+    verify(std::slice::from_ref(&g),0,&vertices,&indices).unwrap();
+    vertices[3].pos[1]=2.;
+    assert!(verify(std::slice::from_ref(&g),0,&vertices,&indices).is_err());
+    let before=BTreeMap::from([(0,9),(32,6)]);
+    assert!(g.validate([6,3],&before).is_err());
+    let wide=BTreeMap::from([(0,24),(32,6)]);
+    for spans in [vec![[8,3]],vec![[9,1]],vec![[9,6]],vec![[9,0]],vec![[9,3],[12,3]]]{
+        g.support=spans;
+        assert!(g.validate([6,3],&wide).is_err());
+    }
+}
+
+#[test]
+fn validate_controls_and_residency_manifest(){
+    let options=Settings::resolve(&json!({"clustered":{"pixelError":0.2,"pageKiB":128}})).unwrap().unwrap();
+    assert_eq!((options.page_kib,options.leaf_triangles),(128,192));
+    assert!(Settings::resolve(&json!({"clustered":false})).unwrap().is_none());
+    for invalid in [json!(-1),json!({"leafTriangles":24}),json!({"pixels":2}),json!({"pageKiB":4096}),json!({"pixelError":0})]{
+        assert!(Settings::resolve(&json!({"clustered":invalid})).is_err());
+    }
+    let lengths=BTreeMap::from([(0,9),(32,6),(33,6)]);
+    let g=group();
+    g.validate([6,3],&lengths).unwrap();
+    assert_eq!(g.capacity(),6);
+    fn reject(op:impl FnOnce(&mut Group),lengths:&BTreeMap<u32,u32>){
+        let mut tree=group();
+        op(&mut tree);
+        assert!(tree.validate([6,3],lengths).is_err(),"{tree:?}");
+    }
+    reject(|g|g.nodes[0].geometry[1]=3,&lengths);
+    reject(|g|g.nodes[0].geometry[2]=6,&lengths);
+    reject(|g|g.nodes[0].children[0]=0,&lengths);
+    reject(|g|g.nodes[0].children[1]=1,&lengths);
+    reject(|g|g.nodes[2].geometry[0]=33,&lengths);
+    reject(|g|g.nodes[1].geometry[1]=u32::MAX,&lengths);
+    reject(|g|g.nodes[1].min[0]=-1.1,&lengths);
+    reject(|g|g.nodes[1].error=2.,&lengths);
+    reject(|g|g.nodes[1].children=[0,2],&lengths);
+    reject(|g|g.nodes[1].max[2]=f32::NAN,&lengths);
+    let listing=[Page{id:32,visual_indices:6,..Default::default()}];
+    let expected=BTreeSet::from([32]);
+    assert_eq!(pages(&[group()],&listing,true).unwrap(),expected);
+    assert!(pages(&[group(),group()],&listing,true).is_err());
+    assert!(pages(&[group()],&listing,false).is_err());
+    let mut overlap=group();
+    overlap.nodes[2].geometry[1]=0;
+    assert!(pages(&[overlap],&listing,true).is_err());
+    let mut vertices=[crate::visual::ModelVertex::default();3];
+    verify(&[group()],32,&vertices,&[0,1,2,0,1,2]).unwrap();
+    vertices[1].pos[0]=0.25;
+    assert!(verify(&[group()],32,&vertices,&[0,1,2,0,1,2]).is_err());
+}
+
+#[cfg(feature="cook")]
+mod cooker{
+ use super::*;
+ use crate::{Vec2,visual::{ModelVertex,Imported,Piece,Stream},scene::{Geometry,Manifest}};
+
+ fn grid() -> Imported {
+    // Corner-expanded input with duplicated positions on a discontinuous
+    // UV seam. The two charts have a common, unbroken geometric border.
+    let mut source=Imported::default();
+    let mesh=&mut source.stream;
+    for y in 0..48{
+        for x in 0..64{
+            for (dx,dy) in [(0,0),(1,0),(1,1),(1,1),(0,1),(0,0)]{
+                let u=(x+dx)as f32/64.;
+                let v=(y+dy)as f32/48.;
+                let height=(u*14.).sin()*(v*12.).cos()*0.02;
+                let uv=Vec2::new(if x>=32{2.*u-1.}else{2.*u},v);
+                mesh.indices.push(mesh.vertices.len()as u32);
+                mesh.vertices.push(ModelVertex::new(Vec3::new(u,v,height),Vec3::Z,uv));
+            }
+        }
+    }
+    source.model.source="panels".into();
+    source.model.pieces.push(Piece::measure(mesh,0).unwrap());
+    source
+ }
+
+ fn boundary(mesh:&Stream, indices:&[u32])->BTreeMap<([u32;3],[u32;3]),i32>{
+    let mut edges=BTreeMap::new();
+    for face in indices.chunks_exact(3){
+       for k in 0..3{
+           let key=|i:usize|mesh.vertices[face[i] as usize].pos.map(f32::to_bits);
+           let (a,b)=(key(k),key((k+1)%3));
+           if a!=b{*edges.entry((a.min(b),a.max(b))).or_default()+=if a<b{1}else{-1}}
+       }
+    }
+    edges.retain(|_,v|*v!=0);
+    edges
+ }
+
+ #[test]
+ fn deterministic_multilevel_cuts_lock_shared_edges_and_restore_all_triangles(){
+    let source=grid();
+    let mesh=&source.stream;
+    let settings=Settings{leaf_triangles:96,..Default::default()};
+    let build=||builder::build(&mesh.vertices,&mesh.indices,200,settings,0,0).unwrap();
+    let tree=build();
+    let again=build();
+    assert_eq!(tree.indices,again.indices);
+    assert_eq!(serde_json::to_value(&tree.group).unwrap(),serde_json::to_value(&again.group).unwrap());
+    assert_eq!(tree.group.capacity(),mesh.indices.len());
+    let root=tree.group.roots as usize;
+    assert!(tree.group.nodes.len()>root*5);
+    assert!(tree.indices[..root].iter().map(Vec::len).sum::<usize>()<mesh.indices.len()/2);
+    let mut bases=vec![];
+    let mut leaves=vec![];
+    for(i,node)in tree.group.nodes.iter().enumerate(){
+        if i<root{bases.extend_from_slice(&tree.indices[i])}
+        if node.children[1]==0{
+            leaves.extend_from_slice(&tree.indices[i]);
+            continue
+        }
+        let detail=node.child_range().flat_map(|j|tree.indices[j].iter().copied()).collect::<Vec<_>>();
+        assert_eq!(boundary(mesh,&tree.indices[i]),boundary(mesh,&detail));
+        assert!(detail.len()>=tree.indices[i].len());
+    }
+    assert_eq!(boundary(mesh,&bases),boundary(mesh,&leaves));
+    // Each original face appears exactly once in the complete leaf cut.
+    // Compare full vertex records, including both copies of the UV seam.
+    let faces=|indices:&[u32]|{
+        let mut list=indices.chunks_exact(3).map(|f|{
+            [f[0],f[1],f[2]].map(|id|bytemuck::bytes_of(&mesh.vertices[id as usize]).to_vec())
+        }).collect::<Vec<_>>();
+        list.sort_unstable();
+        list
+    };
+    assert_eq!(faces(&leaves),faces(&mesh.indices));
+ }
+
+ fn scene() -> world::Project{
+    let mut p=world::fixtures::example();
+    p.assets.clear();
+    p.assets.insert("panels".into(),serde_json::from_value(json!({
+        "digest":"","format":"model","source":"fixture","license":"original",
+        "settings":{"clustered":{"pageKiB":48,"leafTriangles":96}}
+    })).unwrap());
+    p.scene.entities=serde_json::from_value(json!([
+      {"id":"a","name":"A","components":{"Visual":{"kind":"model","asset":"panels"}}},
+      {"id":"b","name":"B","components":{"Visual":{"parts":[{"kind":"model","asset":"panels"}]}}}
+    ])).unwrap();
+    p
+ }
+ fn cook(p:&world::Project)->(Manifest,Stream,BTreeMap<u32,Stream>){
+    let mut m=Manifest::default();
+    let mut base=Stream::default();
+    let mut models=BTreeMap::from([("panels".to_owned(),grid())]);
+    let details=crate::visual::compile(p,&BTreeMap::new(),std::mem::take(&mut models),&mut m.visuals,&mut base).unwrap();
+    let page=|id,g:&Stream|Page{id,visual_vertices:g.vertices.len()as u32,visual_indices:g.indices.len()as u32,..Default::default()};
+    m.pages.push(page(0,&base));
+    m.pages.extend(details.iter().map(|(&id,g)|page(id,g)));
+    (m,base,details)
+ }
+
+ #[test]
+ fn ordered_pages_have_one_owner_and_repeated_instances_share_storage(){
+    let (manifest,base,details)=cook(&scene());
+    assert_eq!(manifest.visuals.slots,[0,0]);
+    assert_eq!(manifest.visuals.hierarchy.len(),1);
+    assert!(details.len()>2);
+    let roundtrip:Manifest=serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    validate_models(&roundtrip,&base).unwrap();
+    for(id,stream)in details.into_iter().rev(){
+        let geometry=Geometry{visuals:stream,..Default::default()};
+        let (page,mut bytes)=geometry.encode(id,"cluster",id);
+        let data=Geometry::decode(&page,&bytes).unwrap().visuals;
+        verify(&roundtrip.visuals.hierarchy,id,&data.vertices,&data.indices).unwrap();
+        *bytes.last_mut().unwrap()^=1;
+        assert!(Geometry::decode(&page,&bytes).is_err());
+    }
+ }
+
+ #[test]
+ fn model_roots_keep_the_original_range_before_optional_source_faces(){
+    let (mut manifest,mut base,_)=cook(&scene());
+    let forest=&mut manifest.visuals.hierarchy[0];
+    let roots=forest.roots as usize;
+    let regular=manifest.visuals.models[0].pieces[0].count;
+    assert!(forest.support.is_empty());
+    let selected=forest.nodes[..roots].iter().position(|node|{
+        node.child_range().map(|j|forest.nodes[j].geometry[2]).sum::<u32>()>=node.geometry[2]+3
+    }).unwrap();
+    // The fixture has a continuous silhouette. Insert a known in-bounds
+    // triangle to exercise packing, validation and tampering independently
+    // from any changes in the simplified surface or sampling strategy.
+    let first=forest.nodes[selected].geometry[1] as usize;
+    forest.support=vec![[0,0];roots];
+    forest.support[selected]=[base.indices.len() as u32,3];
+    base.indices.extend_from_within(first..first+3);
+    manifest.pages[0].visual_indices+=3;
+    assert_eq!(regular+3,base.indices.len() as u32);
+    manifest.visuals.validate(&base).unwrap();
+    validate_models(&manifest,&base).unwrap();
+    manifest.visuals.hierarchy[0].support[selected][0]-=3;
+    assert!(validate_models(&manifest,&base).is_err());
+    manifest.visuals.hierarchy[0].support.clear();
+    assert!(manifest.visuals.validate(&base).is_err());
+ }
+
+ #[test]
+ fn shared_moving_or_translucent_placements_keep_the_conventional_path(){
+    let mut p=scene();
+    p.scene.entities[0].components.driver=Some(serde_json::from_value(json!({})).unwrap());
+    let (manifest,_,details)=cook(&p);
+    assert!(details.is_empty());
+    assert_eq!(manifest.visuals.conventional[&0],"moving");
+    p.scene.entities[0].components.driver=None;
+    p.scene.entities[1].components.visual.as_mut().unwrap().opacity=0.5;
+    assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");
+    p.assets.get_mut("panels").unwrap().settings=json!({"clustered":false});
+    assert_eq!(cook(&p).0.visuals.conventional[&0],"disabled");
+ }
+}
+
+#[test]
+fn transient_faces_cannot_spend_another_roots_capacity() {
+    // Root 0 has a two-face terminal budget. Root 1's immediate
+    // children hold four, but its full cut holds five.
+    let n = |geometry, children: [u32; 2]| Node {
+        geometry,
+        children,
+        min: [-1.; 3],
+        max: [1.; 3],
+        error: if children[1] == 0 { 0. } else { 1. },
+    };
+    let mut g = Group {
+        pixels: 1.,
+        roots: 2,
+        support: vec![[0, 0], [12, 12]],
+        nodes: vec![
+            n([0, 6, 3], [2, 2]),
+            n([0, 9, 3], [4, 2]),
+            n([32, 0, 3], [0, 0]),
+            n([32, 3, 3], [0, 0]),
+            n([33, 0, 6], [6, 2]),
+            n([33, 6, 6], [0, 0]),
+            n([34, 0, 6], [0, 0]),
+            n([34, 6, 3], [0, 0]),
+        ],
+        ..Group::default()
+    };
+    let lengths = BTreeMap::from([(0, 48), (32, 6), (33, 12), (34, 9)]);
+    g.validate([6, 6], &lengths).unwrap();
+    assert_eq!(g.capacity(), 21);
+    assert_eq!(g.terminal_indices(0), 6);
+    assert_eq!(g.terminal_indices(1), 15);
+
+    // The same aggregate count is unsafe on the wrong branch.
+    g.support = vec![[12, 6], [18, 6]];
+    assert!(g.validate([6, 6], &lengths).is_err());
+    g.support = vec![[0, 0], [12, 15]];
+    // Six triangles would fit in this enlarged branch's terminal
+    // allocation. Its first split has four, so at most five are legal.
+    let enlarged = BTreeMap::from([(0, 48), (32, 6), (33, 12), (34, 12)]);
+    g.nodes[7].geometry[2] = 6;
+    assert_eq!(g.terminal_indices(1), 18);
+    assert_eq!(
+        g.validate([6, 6], &enlarged).unwrap_err(),
+        "cluster fallback exceeds the first split budget"
+    );
+    // The converse also holds. Five fit the split limit, yet four
+    // terminal triangles cannot back that allocation.
+    g.support = vec![[0, 0], [12, 12]];
+    g.nodes[6].geometry[2] = 3;
+    g.nodes[7].geometry = [34, 3, 3];
+    assert_eq!(g.terminal_indices(1), 12);
+    assert_eq!(
+        g.validate([6, 6], &lengths).unwrap_err(),
+        "cluster fallback exceeds its terminal allocation"
+    );
+    g.nodes[6].geometry[2] = 6;
+    g.nodes[7].geometry = [34, 6, 3];
+
+    // Only emergency support may exceed a child's ordinary cut.
+    g.support.clear();
+    g.nodes[1].geometry[2] = 15;
+    assert!(g.validate([6, 18], &lengths).is_err());
+    g.nodes[1].geometry[2] = 3;
+    g.support = vec![[0, 0], [12, 12]];
+    g.nodes[4].children = [1, 2];
+    assert!(g.validate([6, 6], &lengths).is_err());
+}

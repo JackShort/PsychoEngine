@@ -1,0 +1,89 @@
+# Compatibility reference for older scripted worlds
+
+New projects use [portable Psychoscript and JSX interfaces](portable-ui.md) and can choose [orthographic rendering](planar.md). The fixed browser layouts and `game.play.ui` presets below describe the compatibility player for projects without a packaged interface. Current gameplay, audio, controls and committed input concepts also apply to portable projects.
+
+A project with a `game.play` object uses the scripted WebGPU player. A scene needs an opening `Camera`. The engine sends the script’s camera to the renderer, resolves physical controls to normalized inputs, and keeps menus, audio and accessibility on the page. The same script runs headlessly. This player has no project editing connection.
+
+## Author the presentation
+
+Set these optional fields inside `game.play` through the project API. Each of `ui`, `audio` and `controls` can contain up to 32 KiB of JSON. The title and description default to the game’s name and description.
+
+```json
+{
+  "ui": {
+    "style": "precision",
+    "title": "High\nCountry",
+    "eyebrow": "Listening station 03",
+    "start": "Start survey",
+    "win": "Transmission clear",
+    "lose": "Signal lost",
+    "accent": "#97e4e8",
+    "secondary": "#ffd48a",
+    "crosshair": "ring",
+    "stats": [
+      {"id": "power", "label": "Energy", "max": 100, "segments": 10},
+      {"id": "echoes", "label": "Echoes", "style": "score"},
+      {"id": "time", "label": "Time", "style": "clock"}
+    ]
+  },
+  "controls": {
+    "look": true,
+    "actions": [{"id": "pulse", "label": "Pulse", "key": "Space", "button": 0, "mouse": 0}]
+  },
+  "audio": {
+    "ambient": "wind",
+    "music": {"preset": "cinematic", "gain": 0.72},
+    "cues": {"echo": {"preset": "ping", "range": 35, "caption": "A high tone"}}
+  }
+}
+```
+
+Return the changing display values in the script’s `step` result. The simulation retains the last `ui` object if omitted and replaces it as a whole when supplied. Keep `camera` and `sounds` at the top level. The host adds the lens to `hud.play.camera` and emits committed audio events. The example assumes a script that defines `energy`, `echoes`, `secondsLeft` and `peak`.
+
+```js
+return {
+  camera: {eye: [0, 2, 5], target: [0, 1, 0], fov: 60},
+  ui: {
+    stats: {power: energy, echoes: echoes, time: secondsLeft},
+    markers: [{id: "peak", position: peak, label: "Relay", distance: true}],
+    prompt: {label: "Send pulse", action: "pulse"},
+    tension: 1 - energy / 100
+  },
+  sounds: f.pressed.pulse ? [{cue: "echo", at: peak}] : []
+}
+```
+
+Choose `precision`, `bold`, `classic` or `noir` for `ui.style`. Override its HUD with `ui.hud` set to `glass`, `scoreboard`, `classic` or `minimal`. Use six-digit hex colors. Choose `left`, `center` or `right` for `align`. Newlines split title lines and accent the final line. `tips` supplies optional instructions. `lang`, `direction` and `strings` customize language, reading direction and primary menu labels such as `play`, `continue`, `paused`, `resume`, `save`, `restart`, `home`, `guide` and `saves`. Settings details use English. `menuCamera` can select another root Camera by ID. Optional `drift` moves its eye horizontally in metres. Reduced motion suppresses drift and camera roll.
+
+## Display values
+
+- Supply complete rows in `ui.stats` each step or pair static rows with scalar values by ID. Each row takes `label`, `value`, optional `color`, `prefix`, `suffix`, `decimals` and `slot` from `left`, `center`, `right`, `bottom`. Choose `text`, `bar`, `score` or `clock` for `style`. A positive `max` implies a bar. Clocks take seconds and round up. Scores and clocks default to the center. Up to 18 rows display.
+- Markers use world-space `position` in metres. Add `label`, `distance`, `focus`, `color`, pixel `size` or `shape` from `diamond`, `bracket`, `dot`, `ring`, `cross`. Offscreen arrows are automatic. Set `arrow: false` to hide them or `edgeLabel: true` to include text. The first 96 valid markers use the submitted frame matrix. Labels avoid one another and have no depth occlusion test.
+- A `prompt` can be plain text or a clickable `{label, action}` binding. `callout` takes text or `{id, title, body, duration, color}`, with duration in milliseconds. `result` supplies the end message, which otherwise uses the outcome reason.
+- Set `crosshair` to false, a shape, or `{shape, size, color, x, y}` with normalized screen coordinates. A timing meter uses `{value: 0.74, zone: [0.65, 0.85], label: "Power"}` in `ui.meter`. Set a different `max` to express both the value and the target zone in other units. `flash` accepts an edge tint as `{color, strength}`.
+
+## Input
+
+WASD and the left stick generate `moveX` positive right and `moveY` positive forward. Set `move: false` to omit them. With `look: true`, arrows, drag and the right stick generate `lookX` positive right and `lookY` positive up. Otherwise arrows move. Multiply rates by `f.dt`. Input levels are in −1 through 1, with absent channels at zero. Read `f.pressed` and `f.released` for edges. The worker records resolved input changes.
+
+Omitting `actions` gives one `fire` action on Space, left click and the first controller button. An empty array disables it. Action keys are physical browser codes, controller buttons follow standard numeric indices, and mouse buttons 0, 1 and 2 mean left, middle and right. The first 16 actions can have touch buttons. Set `touch: false` to exclude one. Add up to six signed control pairs through `axes`, for example `[{"id":"lift","label":"Lift","negative":"KeyQ","positive":"KeyE","buttons":[4,5]}]`.
+
+Escape or controller Start pauses. Use Controls to rebind keys, set the dead zone, tune sensitivity or opt into mouse capture. Drag remains available if capture fails. Buttons released between frames retain their press until a simulation tick acknowledges it. Pause and restore clear held controls before new input. Disconnecting the active controller pauses play.
+
+## Sound
+
+Audio starts on a player gesture. Music presets are `cinematic`, `pulse`, `groove` and `tension`. Music objects accept `bpm`, `transpose` in semitones and `gain`. Ambience accepts one or up to four layers from `rain`, `wind`, `crowd`, `hum`. A layer object accepts `preset`, `gain` and `rise` to vary its level with the script’s `ui.tension` from 0 to 1.
+
+Use a sound name or `{cue, at, gain, pitch}` in the script’s `sounds` array. Position is in world metres. Gain and pitch are multipliers. The mixer applies distance attenuation, stereo pan, rear filtering and optional room reverb. Define aliases with `audio.cues`. Each definition may set `preset`, `gain`, `pitch`, `range`, `priority`, `caption`, `captionMs`, `duck` and a `bus` from `music`, `ambient`, `effects`, `dialogue`, `ui`. Dialogue ducks music. Captions work when muted.
+
+Built-in cues include `zap`, `burst`, `impact`, `boom`, `boost`, `charge`, `shield`, `warning`, `beep`, `ping`, `pickup`, `chime`, `score`, `win`, `lose`, `bounce`, `swish`, `rim`, `step`, `squeak`, `breath`, `heartbeat`, `creak`, `door`, `knock`, `click`, `rumble`, `whoosh`, `rustle` and `bell`. A custom cue can provide up to 12 `layers` with `wave` from `sine`, `triangle`, `square`, `sawtooth`, `noise`, start and end frequencies `hz` and `end`, `start`, `attack` and `duration` in seconds, `gain`, `pan` and noise filter `q`.
+
+For licensed local playback, use `asset.import` with a 16-bit PCM mono or stereo WAV at 8–96 kHz up to 180 seconds and 8 MiB, the author, license, distribution permission and `settings.cue`. Reference the imported **asset ID** as `file` on a cue, ambience or music object. The player checks the local manifest, byte count and SHA-256 before decoding. A preset can supply the sound while a sample loads or when a file is unavailable. The browser can preload into a 24 MiB decoded cache. Audible playback requires activation. See [sound playback cursors](sound-cursors.md) to synchronize timed tracks.
+
+## Browser verification
+
+Run `node tests/arcade-unit.mjs` and `node tests/arcade.mjs` from the engine folder. The latter uses the project’s Playwright harness and a standalone worker fixture. Captures land in `target/arcade-lab`. Verify actual WebGPU output and simulation behavior separately against each exported game.
+
+In a browser test, read `await page.evaluate(async () => (await import(document.querySelector('script[type=module]').src)).inspect())`. This returns a detached snapshot with UI labels and rectangles, projected markers, controls, traces, worker data, frame timings and audio events, voices, graph peak and drops. Physical speaker output remains unmeasured.
+
+Settings include standard and compact profiles with 60 and 30 fps targets. The player keeps one worker frame in flight. It pauses on focus loss, hidden tabs and graphics recovery. Saves use the worker’s versioned recording, stored by simulation fingerprint in IndexedDB with local storage and in-tab fallbacks. Download a save before closing if persistence is unavailable. Replays omit live input and support pausing and seeking. A restored recording passes through the worker’s validation before play.

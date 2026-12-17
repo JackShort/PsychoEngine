@@ -1,0 +1,174 @@
+// Browser pacing policy. A decision affects only the spatial render targets.
+// Never change the projection, sampling budget, population, clock or UI scale.
+const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
+export class Resolution {
+  constructor(profile='standard',mode='auto'){
+    this.low=profile==='compact'
+    this.ms=1000/(this.low?30:60)
+    this.gpuBudget=this.low?24:12
+    this.memoryBudget=(this.low?192:384)*1048576
+    this.floor=this.low?.58:.66
+    this.start=this.low?.73:.88
+    this.scale=this.start
+    this.history=[]
+    this.mode='auto'
+    this.reset()
+    this.configure(mode)
+  }
+  reset(frame=0){
+    this.boundary=frame
+    this.seen=frame
+    this.windows=this.fast=this.slow=0
+    this.gpu=[]
+    this.intervals=[]
+    this.last=null
+  }
+  configure(mode,frame=0){
+    if(mode==='auto'){
+      this.mode='auto'
+      this.scale=this.start
+    }else if(typeof mode==='number'&&mode>=.46&&mode<=1){
+      this.mode=this.scale=mode
+    }else return false
+    this.reset(frame)
+    return true
+  }
+  present(id,interval,refresh){
+    if(this.mode!=='auto'||id<=this.boundary+2||!Number.isFinite(interval)||interval<=0)return
+    // Avoid treating an inherently slower display as excessive GPU work.
+    if(refresh<=this.ms*1.2&&interval<250)this.intervals.push(interval)
+    if(this.intervals.length>96)this.intervals.shift()
+  }
+  update({frame,bytes,gpu,renderer,device}){
+    if(this.mode!=='auto'||renderer!=='spatial')return
+    // GPU timestamp results arrive one or more batches late. Associate only
+    // submitted frame IDs from this scale, after the first upload and reset.
+    for(let i=0;i+11<gpu.length;i+=12){
+      const id=gpu[i],ms=gpu[i+1]
+      if(id>this.seen&&id>this.boundary+3&&id<=frame&&Number.isFinite(ms)&&ms>0){
+        this.gpu.push(ms)
+        this.seen=id
+      }
+    }
+    const timed=this.gpu.length>=24
+    const fallback=!timed&&this.intervals.length>=48&&
+      (device?.timestampsAvailable===false||frame-this.seen>110)
+    const memory=bytes>this.memoryBudget
+    if(!memory&&!timed&&!fallback)return
+    const xs=this.gpu.sort((a,b)=>a-b)
+    const p90=timed?xs[Math.ceil(.90*xs.length)-1]:null
+    const drops=this.intervals.length?this.intervals.filter(t=>t>1.42*this.ms).length/this.intervals.length:null
+    this.last={frame,p90,samples:xs.length,drops,memory}
+    this.gpu=[]
+    this.intervals=[]
+    this.windows++
+    if(memory||(timed?p90>this.gpuBudget:drops>.16)){
+      this.slow++;this.fast=0
+    }else if(timed&&p90<this.gpuBudget*.65&&(drops===null||drops<.04)){
+      this.fast++;this.slow=0
+    }else {this.fast=this.slow=0}
+    const pressure=memory||this.slow>=2
+    if(!pressure&&this.fast<6)return
+    const factor=timed?Math.sqrt(this.gpuBudget*.88/p90):.90
+    const next=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):
+        Math.min(1,Math.round((this.scale+.05)*100)/100)
+    if(next===this.scale)return
+    const change={...this.last,from:this.scale,to:next,
+      reason:memory?'memory':!pressure?'headroom':timed?'gpu':'missed frames'}
+    this.scale=next
+    this.history.push(change)
+    if(this.history.length>32)this.history.shift()
+    this.reset(frame)
+    return change
+  }
+  report(){
+    return {mode:this.mode,scale:this.scale,last:this.last,history:this.history.slice(),targetMs:this.ms}
+  }
+}
+// A display opportunity is a browser animation callback. The fixed tick clock
+// and interpolation always use actual elapsed time, never this recommendation.
+export class Cadence {
+  constructor(profile='standard', preference='auto'){
+    this.base=profile==='compact'?30:60
+    this.mode='auto'
+    this.refresh=1000/60
+    this.display=[]
+    this.history=[]
+    this.reset()
+    this.configure(preference)
+  }
+  configure(hz,frame=0){
+    if(hz!=='auto'&&![30,40,60,90,120].includes(hz))return false
+    this.mode=hz
+    this.reset(frame)
+    return true
+  }
+  reset(frame=0){
+    this.seen=frame
+    this.selected=this.mode==='auto'?this.base:this.mode
+    this.p80=null
+    this.headroom=this.slow=0
+    this.times=[]
+    this.next=null
+  }
+  callback(scan){
+    // Median scan duration rejects a single missed callback, a display
+    // transition, or a delayed timestamp. Never infer Hz from gameplay FPS.
+    if(!Number.isFinite(scan)||scan<3||scan>45)return
+    this.display.push(scan)
+    if(this.display.length>=32){
+      this.display.sort((a,b)=>a-b)
+      const hz=1000/((this.display[15]+this.display[16])*.5)
+      const common=[24,30,48,50,60,72,75,80,90,96,100,120,144,165,240]
+      const rate=common.find(x=>Math.abs(hz-x)<x*.016)??Math.round(hz)
+      this.refresh=1000/rate
+      this.display=[]
+    }
+  }
+  feedback({frame,gpu}){
+    if(this.mode!=='auto'||!gpu)return
+    for(let i=0;i+11<gpu.length;i+=12){
+      const id=gpu[i],cost=gpu[i+1]
+      if(id<=this.seen||id>frame)continue
+      this.seen=id
+      if(Number.isFinite(cost)&&cost>0)this.times.push(cost)
+    }
+    if(this.times.length<20)return
+    const samples=this.times.length
+    this.p80=this.times.sort((a,b)=>a-b)[Math.ceil(.80*samples)-1]
+    this.times=[]
+    const displayHz=Math.round(1000/this.refresh)
+    // Choose a whole number of refreshes per update whenever possible.
+    // Respect Compact's power target, even on a 120 Hz display.
+    const fastHz=this.base===60?Math.min(120,displayHz):
+      displayHz/Math.ceil(displayHz/45)
+    const eligible=displayHz>=80&&fastHz>=this.base+5
+    const ceiling=Math.min(1000/fastHz*1.16,1000/this.base*.64)
+    this.headroom=eligible&&this.p80<=ceiling?this.headroom+1:0
+    this.slow=!eligible||this.p80>ceiling*1.22?this.slow+1:0
+    const next=!eligible||this.slow>=2?this.base:this.headroom>=2?fastHz:this.selected
+    if(next===this.selected)return
+    const change={frame,from:this.selected,to:next,displayHz,p80:this.p80,samples}
+    this.selected=next
+    this.next=null
+    this.history.push(change)
+    if(this.history.length>32)this.history.shift()
+    return change
+  }
+  // A single outstanding worker message is enforced by the caller. Drop
+  // missed slots instead of piling up catch-up frames after an interruption.
+  due(time,active,hasEvents=false){
+    const duration=1000/(active?this.selected:30)
+    if(this.next===null||time-this.next>duration){
+      this.next=time+duration
+      return true
+    }
+    const early=time<this.next-.48*Math.min(this.refresh,duration)
+    if(early&&(active||!hasEvents))return false
+    this.next=early?time+duration:this.next+duration
+    return true
+  }
+  report(){
+    return {mode:this.mode,targetHz:this.selected,callbackHz:1000/this.refresh,p80:this.p80,history:this.history.slice()}
+  }
+}

@@ -1,0 +1,99 @@
+# Cloth and fitted garments
+
+Use `models.prepare` to make a reusable textile panel. It can hang in the scene, follow a [character socket](characters.md), or play alongside an existing body animation. Preview with `dryRun:true` and inspect `details.report.preparation.drape` before publishing the asset. This uses the standard [model](models.md) pipeline, clip controls, coarse geometry, streamed geometry, previous weights for motion vectors and native pose inspection.
+
+## Cook and dress
+
+This Psychoscript creates a lined silk panel and attaches it to an existing character. Supply `ctx.input.body` and `ctx.input.collar` from the fitted body. The collar needs a node or role, the local offset in metres and its XYZW rotation. Use the parent's fitted bind axes to express these values. A typical local coordinate system has +X across the top seam, −Y down and −Z facing out from the wearer's back.
+
+```js
+const panel = await call("models.prepare", {
+  id:"mantle", base:ctx.revision, requestKey:"make-mantle",
+  author:"Wardrobe study", license:"Original panel", distribute:false,
+  geometry:{
+    kind:"drape", width:.364, hem:.798, length:1.082, segments:[26,18],
+    fabric:"silk", color:"#7e233a", pleats:4.12, depth:.026, wrap:.023, trail:.218,
+    trim:{color:"#ddb983",width:.034},
+    supports:[
+      {a:[0,-.246,.12],b:[0,-.58,.09],radius:.162},
+      {a:[0,-.648,.104],b:[0,-.85,.166],radius:.208}
+    ],
+    motion:{
+      name:"flutter", seconds:2.4, samples:20,
+      wind:[.31,.33,-3.26], gust:[4.42,.63,-2.93]
+    }
+  },
+  settings:{coarseTriangles:214, threshold:121}
+})
+const slots = {
+  profile:{sockets:{collar:{...ctx.input.collar,accepts:["cape"]}}},
+  parts:{mantle:{asset:"mantle",socket:"collar",kind:"cape",clips:{flutter:"wave-cloth"}}}
+}
+const fit = await call("models.character", {
+  id:ctx.input.body, ...slots, table:"fit", lod:"fine"
+})
+if (!fit.compatible || !fit.rows[0].complete || fit.rows[0].crossingPartTriangles)
+  return {fit}
+return await call("models.assemble", {
+  id:"guide", source:ctx.input.body, base:panel.revision,
+  requestKey:"dress-guide", ...slots
+})
+```
+
+Set the resulting model as an actor's visual. To play the gait and garment together, return the following actor update from the game's `step(f)`. The caller can vary the layer's weight or speed, choose another start phase or use the same material and panel without motion.
+
+```js
+const flutter={clip:"wave-cloth",weight:1,additive:true,speed:0,seconds:(f.tick%144)/60}
+return {actors:{pilot:{clip:"walk_inplace",seconds:f.tick/60,animation:{layers:[flutter]}}}}
+```
+
+The socket inherits body motion. A socket part's optional `clips` maps source clip names to unique character action names. These clips may only animate morph weights on the selected donor pieces. The assembler redirects channels, copies only their keys and omits the donor's other tracks and markers. A missing target, mixed transform track or conflicting action fails selection. Replacing or detaching the part reassembles from the recorded source.
+
+## Pattern and solver
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `width`, `hem`, `length` | 0.48, 0.76, 0.94 | Pin span, lower span and nominal drop in metres. Each accepts 0.04–10. |
+| `segments` | [24,16] | 4–48 columns by 4–32 rows. The whole first row is pinned. |
+| `pleats`, `depth` | 3.5, 0.025 | Fold count up to half the columns and nominal depth up to 20% of the smallest dimension. |
+| `wrap`, `trail` | 0.035, 0.24 | Forward curl at the sides and backward sweep at the bottom. Maximum 48% of width and 100% of length. |
+| `fabric`, `color` | linen, #ffffff | Silk, linen, wool or leather in lowercase. Controls compliance, damping, grain, roughness and sheen. Use an RGB hex tint. |
+| `trim` | absent | Facing with a raised edge and stitch detail. Width in metres from 1 mm to 23% of the smallest dimension. |
+| `supports` | [] | Up to eight socket-local capsules. Endpoints within ±25 m, radius 0.001–10 m. Coincident endpoints define a sphere. A pin inside a support fails cooking. |
+| `motion` | absent | Omit for a fixed shape. An empty object requests the default 2.4 s `flutter` cycle with 16 sampled shapes. |
+| `motion.seconds`, `motion.samples` | 2.4, 16 | 0.5–8 seconds, 4–32 shapes. Reduce duration, segments or supports if the 55 million solver work estimate is exceeded. |
+| `motion.wind`, `motion.gust`, `motion.gravity` | [0,0,−2.6], [2.2,0.32,−2.5], 9.81 | Constant and periodic accelerations per local axis, up to ±32 m/s². Gravity acts along −Y and accepts 0–39.24 m/s². |
+
+Pass `settings.surface` to use a licensed project surface. An untrimmed panel preserves its maps. Trim bakes the facing into each resolution of an opaque surface. Without a source surface the cooker generates the weave, normal response and roughness. Normal model derivation and distribution checks apply to the assembled character and all inputs.
+
+The cooker advances at a fixed rate of at least 90 Hz. Two cycles settle the fabric before one capture cycle. Six alternating constraint sweeps resolve warp, weft, shear, bending and capsule support, with long-range restraints to the seam and weak directional recovery across the weave. Sparse controls receive 32 extra relaxation sweeps. A periodic cubic B-spline blends at most four sampled shapes at once, with matching position and derivative at the loop seam. Playback samples the resulting clip. There is no ongoing cloth solver state to restore or warm up on seek.
+
+Inspect `quality` for the fixed step, projection count, number of pins, peak axial stretch and compression, maximum displacement, pin drift and support penetration. Distances use metres. Stretch uses a fractional ratio. The cooker checks the rest shape and four samples per spline segment, rejecting motion at 20% peak tensile strain. Capsule projection constrains vertices before simplification. Folds can still self-intersect. Moving bodies, other parts and intermediate playback poses require separate fit checks. Use `models.character` with `table:"fit"` on both levels at representative times. This detects proper triangle crossings and excludes coplanar contact and full containment.
+
+## Measurement on a private body
+
+The [authoring test](../tests/model_drape.py) requires a prepared +Z biped with `spine_03` and `walk_inplace`. It reads the local asset and prepares a fresh private fixture without an acquisition or export. It checks the public Psychoscript call, probes the actual posed triangles to set collar depth, compares preview and publication, and records native checkpoints. The [browser test](../tests/model-drape.mjs) reads the built WebGPU player.
+
+```sh
+python3 tests/model_drape.py --prepared "$PREPARED_BODY" --out target/drape-proof
+node tests/model-drape.mjs target/drape-proof
+node tests/model-drape.mjs target/drape-proof --compact
+```
+
+In a local run on the licensed walking character, an initial 117 mm collar offset had 64 intersecting garment triangles at bind. Probing outward found clear samples at 165 mm. The final offset included a 4 mm allowance. The 513-vertex panel had 2,799 constraints and used 660 steps. At 80 phase checks the largest stretch was 2.34%, compression 2.95% and seam error below 0.000001 m. The prepared panel occupied 319,427 bytes before packaging.
+
+At seven matched walking poses with and without the flutter layer, there were zero proper crossings in 16,100 garment triangle tests across both levels. At three measured poses, the 27 retained pins at high detail and nine at low detail stayed fixed. The largest paired hem displacement was 272 mm. At 800 × 640 in Chromium 147 on Apple Metal, compare `standard/static-59.png` with `standard/moving-59.png` and the corresponding `*-profile.png` views. The red albedo mask changed by 3,669–24,099 pixels across eight view pairs in Standard and 3,648–24,081 in Compact. Both profiles reproduced native clip weights and game digests, the collar matrix within 0.000001 and identical serialized state after seek and restore. Mask counts depend on this material, camera and renderer.
+
+## Stock actor detail
+
+Crowd capes and fitted saddle cloths use a separate low-cost path. The same metric patterns generate folds and differentiate the surface. Two weighted pose rows per garment respond to gait, travel, direction and wind, leaving the collar or belt fixed. The existing skin palettes carry these rows through the main, shadow, visibility and previous-pose paths. The stock materials reuse the installed cotton and leather when available. Camera cuts and replays need no extra simulation history.
+
+Run [the matched camera test](../tests/model-cloth.mjs) twice against the same private battle content, choosing the previous and candidate `--client` directories. Pass `--compact=true` to test the other profile.
+
+```sh
+node tests/model-cloth.mjs --root=target --content=demo --client=client --out=target/cloth-study
+```
+
+At tick 193 on a staged Four Banners build, the previous and candidate clients had the same gameplay digest, actor IDs, 200 soldiers, 40 mounts, eight vehicles, 272 palettes and 1,679,872 palette bytes. The overview used five actor draws and 202,960 triangles in each. The close rear view kept 14 draws and increased submitted triangles from 1,090,025 to 1,094,373. Reported geometry memory increased 6,008 bytes. The standard rear visible cape's unit normal spread rose from 0.178 to 0.474. The saddle blanket stayed visible in both cameras, wind changed the hem and the rider's seat, stirrup and rein errors remained zero. A jittered [motion sweep](../tests/motion-sweep.mjs) on staged content also passed its roster, contact, temporal and replay assertions with 13,739 hoof and 40,483 boot samples.
+
+The stock changes require no new downloads or asset pages. The tested candidate's Brotli-compressed Wasm was 33,770 bytes larger than the reference, including concurrent engine changes. These counters describe the sampled builds. Use the release startup and frame benchmark for timing qualification.

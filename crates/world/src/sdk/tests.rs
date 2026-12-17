@@ -1,0 +1,336 @@
+use crate::*;
+#[path="lifecycle_tests.rs"]
+mod lifecycle_tests;
+#[path="projection_tests.rs"]
+mod projection_tests;
+#[path="scene_tests.rs"]
+mod scene_tests;
+#[path="qualification.rs"]
+mod qualification;
+#[path="instrumentation_tests.rs"]
+mod instrumentation_tests;
+use serde_json::json;
+
+fn build(root:&str,behavior:&str,batch:bool)->Project{
+    let mut p=fixtures::example();
+    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    let config=json!({"version":1,"components":{"counter":{"type":"object","properties":{"n":{"type":"integer","default":0,"maximum":100}}}},
+        "events":{"ping":{"type":"number"}},
+        "behaviors":{"motion":{"script":"motion","batch":batch,"read":["Transform","counter"],"write":["counter","Transform"],"subscribe":["ping"],
+            "state":{"type":"object","properties":{"starts":{"type":"integer","default":0},"n":{"type":"integer","default":0}}}}}});
+    p.game.play=Some(serde_json::from_value(json!({"sdk":config})).unwrap());
+    let driver=json!({"components":{"counter":{}},"bindings":{"move":{"module":"motion"}}});
+    let mut pooled=driver.clone();pooled["pool"]=json!("copy");
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"a","name":"A","tags":["blue"],"components":{"Driver":driver}},
+        {"id":"b","name":"B","tags":["blue"],"components":{"Driver":driver}},
+        {"id":"c","name":"C","components":{"Driver":pooled}}
+    ]})).unwrap();
+    p.scripts.insert(p.game.rules.clone(),root.into());
+    p.scripts.insert("motion".into(),behavior.into());
+    p
+}
+fn run(p:&Project)->Run{
+    let code=cook_rules(&sdk::link(p,&p.scripts[&p.game.rules]).unwrap()).unwrap();
+    Run::new(p,&code,21,0).unwrap()
+}
+#[test]fn lifecycle_and_runtime_birth(){
+    let p=build(r#"
+    return {step(f){
+        const s=f.state
+        if(f.tick===1){
+            s.probe=f.query({tag:"blue",near:[0,0,0],limit:1}).rows[0].id
+            s.h=f.spawn("copy",{translation:[2,0,0]},{counter:{n:3}})
+            f.send(s.h,"ping",8,"move")
+            f.schedule("discard",2)
+            f.cancel("discard")
+            f.request("ground",{type:"terrain",point:[0,0]})
+        }
+        if(f.tick===2)s.height=f.results.ground.height
+        if(f.tick===4)f.destroy(s.h)
+        if(f.tick===5){
+            s.stale=!f.valid(s.h)
+            s.fresh=f.spawn("copy")
+        }
+        return {}
+    }}"#,r#"
+    return {
+      onStart(c){c.state.starts++;c.schedule("remind",1,null,2)},
+      onMessage(c,e){c.state.n+=e.data},
+      onTimer(c,t){c.state.n++},
+      onTick(c){c.write(c.me,"counter",{n:c.state.n})},
+      onDestroy(c){c.event("retired",{id:c.id})}
+    }"#,false);
+    let mut r=run(&p);
+    r.advance(3).unwrap();
+    let state=r.state.play.as_ref().unwrap();
+    assert_eq!(state.state["probe"],"a");
+    assert_eq!(state.state["height"],0);
+    let before=state.sdk.as_ref().unwrap();
+    assert_eq!(before.members["c"].components["counter"]["n"],9);
+    assert_eq!(before.members["a"].components["counter"]["n"],1);
+    let saved=r.recording();
+    r.advance(5).unwrap();let end=r.state.digest();
+    assert_eq!(r.events.iter().filter(|e|e.kind=="game.retired").count(),1);
+    let after=r.state.play.as_ref().unwrap();
+    assert_eq!(after.state["stale"],true);
+    assert_eq!(after.state["fresh"]["generation"],2);
+    assert_eq!(after.sdk.as_ref().unwrap().members["c"].bindings["move"].state,json!({"starts":1,"n":1}));
+    r.seek(2).unwrap();r.advance(6).unwrap();assert_eq!(end,r.state.digest());
+    r.restore(&saved).unwrap();r.advance(5).unwrap();assert_eq!(end,r.state.digest());
+}
+#[test]fn transactional_errors_are_located(){
+    for (s,why) in [
+       ("c.write(c.me,'counter',{n:200})","counter.n"),
+       ("c.write(c.me,'Driver',{})","write capability"),
+       ("c.write(c.ref('b'),'counter',{n:3})","no control"),
+       ("c.write(c.me,'counter',{n:2});c.write(c.me,'counter',{n:3})","conflicting_write"),
+       ("while(true){}","budget")
+    ]{
+        let p=build("return {step(f){f.state.value=f.draw('choice');f.schedule('reset',2);return {}}}",
+            &format!("return {{onTick(c){{if(c.tick===2){{ {s} }}}}}}"),false);
+        let mut r=run(&p);r.step().unwrap();
+        let prior=r.state.digest();let count=r.events.len();
+        let failure=r.step().unwrap_err();
+        assert!(failure.contains("tick 2")&&failure.contains(why),"{failure}");
+        assert_eq!(prior,r.state.digest());assert_eq!(r.events.len(),count);
+        r.seek(1).unwrap();assert_eq!(r.step().unwrap_err(),failure)
+    }
+}
+#[test]fn batch_and_serial_updates_agree(){
+    let src=r#"
+    function update(c){
+      c.state.n=Math.floor(c.draw("turn")*80)
+      c.write(c.me,"counter",{n:c.state.n})
+    }
+    return {onTick:update,onBatch(ctx,rows){for(const row of rows)update(row)}}"#;
+    let root="return {step(f){return {}}}";
+    let mut serial=run(&build(root,src,false));let mut batch=run(&build(root,src,true));
+    batch.capture_profiles(||1.);
+    serial.advance(20).unwrap();batch.advance(20).unwrap();
+    assert_eq!(serial.state.digest(),batch.state.digest());
+    let profile=batch.profiles().snapshot();
+    let m=profile["rows"].as_array().unwrap().iter().find(|r|r["module"]=="motion").unwrap();
+    assert_eq!(m["invocations"],20);assert_eq!(m["rows"],40);
+}
+#[test]fn stale_references_do_not_resurrect(){
+    let p=build(r#"
+    return {step(f){
+       if(f.tick===1)f.state.old=f.spawn("copy")
+       if(f.tick===2)f.destroy(f.state.old)
+       if(f.tick===3)f.spawn("copy")
+       if(f.tick===4)f.change(f.state.old,{visible:false})
+       return {}
+    }}"#,"return {}",false);
+    let mut r=run(&p);r.advance(3).unwrap();
+    let prior=r.state.digest();
+    let why=r.step().unwrap_err();
+    assert!(why.contains("stale_reference"),"{why}");
+    assert_eq!(prior,r.state.digest())
+}
+#[test]fn versioned_migration_and_replay(){
+    let init=build("return {step(f){f.state.bells=(f.state.bells||0)+1;return {}}}",
+        "return {onStart(c){c.state.starts++},onTick(c){c.state.n++}}",false);
+    let mut live=run(&init);live.advance(10).unwrap();
+    let mut next=init.clone();
+    let config=next.game.play.as_mut().unwrap().sdk.as_mut().unwrap();
+    config.version=2;
+    let spec=config.behaviors.get_mut("motion").unwrap();
+    spec.version=2;
+    spec.state.properties.insert("step".into(),serde_json::from_value(json!({"type":"integer","default":1})).unwrap());
+    next.scripts.insert("motion".into(),"return {migrate(s,from,to){s.n+=100;return s},onReload(c){c.state.step=3},onStart(c){c.state.starts++},onTick(c){c.state.n+=c.state.step}}".into());
+    next.scripts.insert(next.game.rules.clone(),"return {onReload(c){c.state.bells+=10},step(f){f.state.bells+=2;return {}}}".into());
+    let other=run(&next);
+    let epoch=live.reload(&other,"r1","r2").unwrap();
+    live.advance(10).unwrap();
+    let game=live.state.play.as_ref().unwrap();
+    assert_eq!(game.state["bells"],40);
+    let member=&game.sdk.as_ref().unwrap().members["a"];
+    assert_eq!(member.bindings["move"].state,json!({"starts":1,"step":3,"n":140}));
+    let saved=live.recording();
+    let mut restored=run(&init);
+    assert!(restored.restore(&saved).is_err());
+    restored.trust_epoch(epoch,&other).unwrap();
+    restored.restore(&saved).unwrap();
+    assert_eq!(restored.state.digest(),live.state.digest());
+    restored.seek(8).unwrap();
+    assert_eq!(restored.state.play.as_ref().unwrap().state["bells"],8);
+    assert_eq!(restored.branch(6).unwrap().epochs().len(),0);
+    restored.seek(20).unwrap();
+    assert_eq!(restored.recording(),saved);
+    let mut breaking=next.clone();
+    breaking.scripts.insert("motion".into(),"return {migrate(s){s.n='wrong';return s}}".into());
+    let bad=restored.reload(&run(&breaking),"r2","r3").unwrap_err();
+    assert!(bad.contains("a/move.state.n"),"{bad}");
+    assert_eq!(restored.recording(),saved);
+}
+#[test]fn markers_are_one_way_bounded_and_deterministic(){
+    let p=build(r#"return {step(c){
+        const pick=c.span("estimate",()=>c.span("roll",()=>c.draw("die")))
+        c.state.n=pick
+        if(c.gauge("result",pick,"m/s")!==undefined)throw new Error("clock leaked")
+        c.counter("dice")
+        c.track("description","choice")
+        for(let i=0;i<290;i++)c.gauge("crowd."+i,i,"items")
+        return {}
+    }}"#,"return {onBatch(c,rows){c.gauge('active',rows.length,'entities')}}",true);
+    let mut ordinary=run(&p);let mut watched=run(&p);
+    watched.capture_profiles(||1.);
+    ordinary.advance(4).unwrap();watched.advance(4).unwrap();
+    assert_eq!(ordinary.recording(),watched.recording());
+    assert_eq!(ordinary.profiles().metrics(0,1)["stored"],0);
+    let view=watched.profiles().metrics(0,100);
+    assert_eq!(view["keys"],128);assert!(view["dropped"].as_u64().unwrap()>0);
+    let rows=view["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r|r["name"]=="roll"&&r["depth"]==1));
+    assert!(rows.iter().any(|r|r["name"]=="result"&&r["unit"]=="m/s"));
+    assert_eq!(view["next"],100);
+    let drained=watched.drain_metrics();assert!(drained["stored"].as_u64().unwrap()>100);
+    assert_eq!(watched.drain_metrics()["stored"],0);
+}
+#[test]
+fn gameplay_libraries_are_fresh_and_share_the_dispatch_budget(){
+    let mut p=build(r#"
+    return {step(f){
+        const service=useLibrary("cart")
+        f.state.first=service.next()
+        f.state.second=service.next()
+        f.state.last=useLibrary("cart").next()
+        return {}
+    }}"#,r#"
+    return {onTick(c){c.state.n=useLibrary("cart").next()}}"#,false);
+    let declare=|p:&mut Project|p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().libraries.insert("cart".into(),"helpers".into());
+    declare(&mut p);
+    assert!(sdk::link(&p,&p.scripts[&p.game.rules]).unwrap_err().contains("missing script"));
+    p.scripts.insert("helpers".into(),"let n=40;return {next(){return ++n}}".into());
+    let mut r=run(&p);
+    r.advance(2).unwrap();
+    let v=r.state.play.as_ref().unwrap();
+    assert_eq!(v.state,json!({"first":41,"second":42,"last":41}));
+    assert_eq!(v.sdk.as_ref().unwrap().members["b"].bindings["move"].state["n"],41);
+    p.scripts.insert("helpers".into(),"return {next(){while(true){}}}".into());
+    let mut bad=run(&p);
+    let prior=bad.state.digest();
+    assert!(bad.advance(1).is_err());
+    assert_eq!(bad.state.digest(),prior);
+}
+#[test]
+fn world_and_behavior_reservations_are_unique_and_batch_independent(){
+    let src = r#"function birth(c) {
+        if(c.tick===1) {
+            const child=c.spawn("copy",{translation:[c.id==="a"?2:3,0,0]})
+            c.send(child,"ping",c.id==="a"?12:13,"move")
+        }
+    }
+    return {onTick:birth,onBatch(f,list){for(const c of list)birth(c)},onMessage(c,m){c.state.n=m.data}}"#;
+    let build_pool = |batch|{
+        let mut p=build("return {step(f){if(f.tick===1)f.spawn('copy',{translation:[1,0,0]});return {}}}",src,batch);
+        let spec=p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().behaviors.get_mut("motion").unwrap();
+        spec.spawn.insert("copy".into());
+        spec.publish.insert("ping".into());
+        for name in ["e","d"]{
+            let mut e=p.by_id("c").unwrap().clone();
+            e.id=name.into();
+            p.scene.entities.push(e);
+        }
+        p
+    };
+    let mut serial=run(&build_pool(false));
+    let mut batch=run(&build_pool(true));
+    serial.advance(2).unwrap();
+    batch.advance(2).unwrap();
+    assert_eq!(serial.state.digest(),batch.state.digest());
+    let world=serial.state.play.as_ref().unwrap();
+    let members=&world.sdk.as_ref().unwrap().members;
+    assert_eq!(members.len(),5);
+    assert_eq!(members["d"].bindings["move"].state["n"],12);
+    assert_eq!(members["e"].bindings["move"].state["n"],13);
+    assert_eq!(world.poses["c"].translation[0],1.);
+    assert_eq!(world.poses["d"].translation[0],2.);
+    assert_eq!(world.poses["e"].translation[0],3.);
+    let mut short=build_pool(false);
+    short.scene.entities.retain(|e|e.id!="e");
+    let mut r=run(&short);
+    let before=r.state.digest();
+    assert!(r.step().unwrap_err().contains("pool_exhausted"));
+    assert_eq!(r.state.digest(),before);
+    assert_eq!(r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members.len(),2);
+}
+#[test]
+fn component_reads_and_queries_are_detached(){
+    let mut r=run(&build("return {step(f){return {}}}",r#"
+    return {onBatch(frame,rows){
+        const x=rows[0]
+        const ref=x.ref("b")
+        const v=x.read(ref,"counter")
+        v.n=18
+        const list=x.query({columns:["counter","Transform"]}).rows
+        list[1].counter.n=33
+        list[1].Transform.translation[0]=60
+        list[1].ref.generation=55
+        x.input.moveX=8
+        const y=rows[1]
+        if(!y.valid(y.me)||y.read("b","counter").n!==0||y.readMany(["b"],"Transform")[0].translation[0]!==0||y.input.moveX)
+          throw new Error("uncommitted actor mutation leaked")
+    }}"#,true));
+    r.step().unwrap();
+}
+#[test]
+fn numeric_aggregates_include_far_rows_and_classify_absence(){
+    let p=build(r#"return {step(f){
+      const all=f.query({near:[1,0,0],tag:"blue",limit:1,aggregate:{
+         count:["counter","n"],height:["Transform","translation",1],speed:["Body","velocity",0]
+      }})
+      f.state={all,empty:f.query({tag:"absent",aggregate:{n:["counter","n"]}})}
+      return {}
+    }}"#,"return {onTick(c){c.write(c.me,'counter',{n:c.id==='a'?4:8})}}",false);
+    let mut r=run(&p);
+    r.advance(2).unwrap();
+    let s=&r.state.play.as_ref().unwrap().state;
+    assert_eq!(s["all"]["count"],2);
+    assert_eq!(s["all"]["truncated"],true);
+    assert_eq!(s["all"]["rows"].as_array().unwrap().len(),1);
+    assert_eq!(s["all"]["rows"][0]["id"],"a");
+    let a=&s["all"]["aggregate"];
+    assert_eq!(a["count"],json!({"samples":2,"missing":0,"sum":12,"min":4,"max":8,"mean":6}));
+    assert_eq!(a["height"]["min"],0);
+    assert_eq!(a["speed"]["samples"],0);
+    assert_eq!(a["speed"]["missing"],2);
+    assert!(a["speed"]["mean"].is_null());
+    assert_eq!(s["empty"]["count"],0);
+    assert_eq!(s["empty"]["aggregate"]["n"]["missing"],0);
+    assert!(s["empty"]["aggregate"]["n"]["sum"].is_null());
+}
+#[test]
+fn invalid_filters_are_transactional(){
+    for filter in ["{columns:['Body']}","{has:['unbound']}","{radius:3}",
+        "{near:[0,0]}","{limit:300}","{min:[1,0,0],max:[0,1,1]}",
+        "{aggregate:{value:['Transform','translation']}}","{radii:2}"]{
+        let src=format!("return {{onTick(c){{c.state.n++;c.query({filter})}}}}");
+        let mut r=run(&build("return {step(f){return {}}}",&src,false));
+        let before=r.state.digest();
+        let error=r.step().unwrap_err();
+        assert!(error.contains("invalid_query"),"{error}");
+        assert_eq!(r.state.digest(),before);
+    }
+}
+#[test]
+fn local_shadow_policy_does_not_change_driven_state() {
+    let mut p = build(
+        r#"return {step(f){return {actors:{a:{light:{lumens:f.tick+20}}}}}}"#,
+        "return {onTick(c){}}", false,
+    );
+    let l = &mut p.scene.entities.iter_mut().find(|v|v.id=="a").unwrap().components.light;
+    *l = Some(serde_json::from_value(json!({"color":"#ffffff","lumens":50,"radius":7})).unwrap());
+    let mut a = run(&p);
+    let l = p.scene.entities.iter_mut().find(|v|v.id=="a").unwrap().components.light.as_mut().unwrap();
+    l.shadow = Some(illumination::Shadow::Map);
+    let mut b = run(&p);
+    assert_eq!(a.state.digest(), b.state.digest());
+    a.advance(4).unwrap();
+    b.advance(4).unwrap();
+    assert_eq!(a.state.presentation("a",1.).unwrap().light.unwrap().lumens,24.);
+    assert_eq!(a.state.digest(), b.state.digest());
+}

@@ -1,0 +1,90 @@
+# Inspect a running game
+
+`runtime.open` starts a development browser on a sealed build. The host connects a private, local inspector to that game’s page and its actual worker. It verifies the original scripts and appends inspection hooks in memory for that browser only. The simulation and renderer use the same Wasm module as the static export. `runtime.list` discovers still-running instances in the project owned by the current actor. Use `runtime.attach` to join one. Opening another instance or playing a route starts a different world.
+
+The development observer binds to the worker’s own `player.js` module, even when the renderer starts through a dynamic import. It uses the same game and renderer instances for the full attachment lifetime. The [loader regression test](../tests/live-worker.test.mjs) checks static and dynamic imports with both renderers. The [standalone check](../tests/standalone.mjs) independently launches the export and checks that the development controls are absent.
+
+The default attachment is read-only. A host created with `controls:true` also accepts a separate `access:"control"` attachment if the caller has the execute grant. Reads, control requests and direct interventions are distinct. `runtime.input` logs actions with receipts. Only use ordinary key or pointer actions for player-level evidence. A direct node activation, viewport override or injected screen is an experiment. `runtime.detach` releases that attachment and its watches. The game continues. `runtime.close` ends the instance and all its attachments. A hidden idle host expires after 30 minutes by default. Set `idleMs` from 60,000 to 86,400,000 on open.
+
+Set `profile` on `runtime.open` to `standard` or `compact` to select a starting renderer profile independently of viewport dimensions. The host sets preferences in an isolated browser context. With no override the game chooses. Confirm `renderer.profile` on the actual frame. [Live plugin input changes](plugin-reload.md) carry separate build and revision fields on the frame stamp.
+
+## Follow an instance
+
+Open the browser once if no instance exists. Use a unique request key for each call that needs one. Retrying the same command with the original arguments and key returns the existing receipt.
+
+```sh
+./engine --session SESSION runtime.list
+./engine --session SESSION runtime.open --build BUILD --key open-1 --controls
+./engine --session SESSION runtime.attach --instance INSTANCE --key view-1
+./engine --session SESSION runtime.query --attachment ATTACHMENT --parts '["camera","gameplay","passes"]'
+./engine --session SESSION runtime.ui --attachment ATTACHMENT --details
+./engine --session SESSION runtime.subscribe --attachment ATTACHMENT --profile --key subs-1
+./engine --session SESSION runtime.poll --attachment ATTACHMENT --mode frames --limit 10
+./engine --session SESSION runtime.capture --attachment ATTACHMENT --key image-1
+./engine --session SESSION runtime.detach --attachment ATTACHMENT --key leave-1
+./engine --session SESSION runtime.attach --instance INSTANCE --key view-2
+```
+
+Substitute values from the JSON responses. Use `--visible` on open if a person wants to play. The same operations are available through MCP with the runtime domain loaded, or through `call` inside a Psychoscript authoring program.
+
+```js
+const {instance,entity}=ctx.input
+const k=ctx.task
+const {attachment}=await call("runtime.attach",{instance,requestKey:k+"/attach"})
+try {
+  const watch=await call("runtime.subscribe",{
+    attachment,entities:[entity],motion:true,coverage:true,profile:true,requestKey:k+"/watch"
+  })
+  const frames=await call("runtime.poll",{
+    attachment,mode:"frames",after:watch.status.frame,limit:4,timeoutMs:500
+  })
+  const now=await call("runtime.query",{attachment,entity})
+  return {build:now.build,instance:now.instance,stamp:now.stamp,
+    actor:now.entities.rows[0],frames:frames.rows,next:frames.next,gap:frames.gap}
+} finally {
+  await call("runtime.detach",{attachment,requestKey:k+"/detach"})
+}
+```
+
+In a portable player, inspect `input.cursor` to distinguish the requested policy, browser support and actual pointer lock. The input stream includes `pointerlockchange` and locked mouse movement deltas grouped by submission. Each relative motion row has `dx`, `dy`, `samples` and arrival times. In the frame stream, `input` still reports held levels. `pulse.tick` and `pulse.values` identify a one-step action such as a look displacement even if several simulation ticks committed before the same rendered frame. Correlate `inputCursor` and the input serial with `presentedBy`. An input that arrived without a committed step can still be pending.
+
+A poll may return fewer than four rows. Use its `next` cursor on the next call. Cursors belong to separate streams of `frames`, `events` and `inputs`. A gap indicates lost history. Keep the attachment for continuous monitoring. Polling never advances the simulation on behalf of the caller. A live game may advance independently. Keep watch sets small. A running instance can follow up to 16 specific entities. The page keeps at most 720 frames, 512 inputs and 1,024 events.
+
+## Read the evidence
+
+- Pair `instance` and `build` with `stamp` and `presentation`. A committed simulation tick, the interpolation between ticks, a submitted GPU frame and the browser's next rendering opportunity are separate observations. A superseded frame may never have been visible. Browser APIs here cannot verify physical scanout.
+- `runtime.query` accepts a `parts` array containing `entities`, `groups`, `physics`, `gameplay`, `events`, `camera`, `input`, `ui`, `audio`, `lights`, `renderer`, `passes` and `memory`. Use `start` and `limit` for pages. Numeric zero is a valid sample. An unavailable measurement has a reason or an absent reading. Timestamp results can arrive after their frame.
+- `runtime.capture` retains the drawn image in the private evidence store. Read `artifact.id` with `artifact.read` in chunks. For a fixed replay camera, overlays, isolations and depth buffers see [visual diagnostics](visual-diagnostics.md). These inspections have different identities from a live presentation.
+- `runtime.feel` uses a motion and coverage subscription. Follow an entity through key press, first accepted tick, acceleration, braking, rest, pose transitions, visibility and camera obstruction. Sound scheduling is observable without recording physical speaker output.
+- `runtime.window` and `runtime.trace` take a tick-independent frame range or a spike name, center and radius. Pin the same range for later pages. [Performance observations](profiling.md) include render-pass and simulation timings. Browser and GPU clocks are distinct.
+- `runtime.ui` returns the engine interface tree. `ui.reload` requires compatible state and a control attachment. The running interface survives a rejected edit. See [portable UI](portable-ui.md).
+
+## Check light before display processing
+
+Pass `hdrPoints` to `runtime.query` or `runtime.capture`. Provide 1–128 normalized `[u,v]` positions from the upper left of the canvas. Each requested texel is copied from the same frame’s HDR history after temporal resolution. The async readback owns its staging buffer so subsequent frames can run. A previous build or a planar renderer can return `hdr.unavailable`. Check the result before comparing samples.
+
+```js
+const r = await call("runtime.capture", {
+  attachment: ctx.input.attachment, parts: ["renderer","camera"],
+  hdrPoints: [[0.25,0.5],[0.5,0.5],[0.75,0.5]], requestKey: ctx.task+"/light"
+})
+const h = r.hdr
+if (h.unavailable) return h
+if (h.gpuFrame !== r.stamp.gpuFrame) throw Error("Frame mismatch")
+const query = {samples:h.samples, exposure:h.exposure, grade:h.grade,
+               height:h.height, fov:h.fov}
+if (h.optics) query.optics = h.optics
+const display = await call("grade.inspect", query)
+return {frame:r.stamp, image:r.artifact, samples:h.samples, display}
+```
+
+The [display prediction](grading.md) takes one scene-linear value at a time. A screen capture can also include glow, focus blur, sharpening, dither and the interface. Compare the samples against regions that avoid these effects or measure with the effects disabled. GPU readback has a cost. The submission copies eight bytes per location, including the depth channel.
+
+## Reproduce
+
+Use [the three-client test](../tests/live.py) with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent [motion fixture](../tests/motion.py) exercises timing, an obstructed camera, custom spans and the Perfetto trace.
+
+```sh
+./scripts/with-env python3 tests/live.py --session SESSION --build BUILD --out target/live-check
+./scripts/with-env python3 tests/motion.py --out target/motion-check
+```

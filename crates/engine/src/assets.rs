@@ -1,0 +1,233 @@
+//! Immutable source blobs. A reference names exact bytes; acquisition is a local staging step.
+use crate::{project,model,image::Image,error::{Args,id,page}};
+use anyhow::{Result,ensure,bail,Context};
+use glam::{Vec2,Vec3};
+use art::{Mesh,mat,IMPORTED};
+use world::{Project,Asset,digest};
+use std::{collections::{BTreeMap,BTreeSet},path::Path,fs};
+use serde_json::{Value,json};
+
+const MAX_FILE:usize=24*1024*1024;
+pub fn users(p:&Project,id:&str)->Vec<String>{
+    let mut out=p.scene.entities.iter().filter(|e|e.components.prop.as_ref().and_then(|v|v.asset.as_deref())==Some(id)||e.components.visual.as_ref().is_some_and(|v|v.uses(id))).map(|e|e.id.clone()).collect::<Vec<_>>();
+    if let Some(surface)=&p.game.terrain().surfaces{out.extend(surface.users(id))}
+    out.extend(crate::geometry::collision_users(p,id));
+    if let Some(play)=&p.game.play{
+        for (name,module) in &play.plugins{
+            if let Some(graph)=&module.manifest.gpu{
+                for pass in &graph.passes{
+                    if pass.bindings.iter().any(|b|world::extension_gpu::material(&b.resource)
+                        .is_some_and(|(layer,_)|layer.split('/').next()==Some(id))){
+                        out.push(format!("plugin:{name}/{}",pass.id));
+                    }
+                }
+            }
+        }
+    }
+    for kind in ["fonts","images"]{
+        if p.ui[kind].as_object().is_some_and(|refs|refs.values().any(|v|v.as_str()==Some(id))){out.push(format!("ui:{kind}"))}
+    }
+    if let Some(v)=p.assets.get(id){if v.format=="prototype"&&v.settings.opt("role").is_some(){out.push(format!("model:{}",v.settings["role"]))}if v.format=="actor"{out.push(format!("actor:{}",v.settings["actor"]))}if v.format=="surface"{out.push(format!("material:{}",v.settings["slot"]));}}
+    if let Some(c)=world::levels::config(p){
+        for (name,level) in &c.scenes{
+            if let Some(surface)=level.terrain.as_ref().and_then(|t|t.surfaces.as_ref()){
+                out.extend(surface.users(id).into_iter().map(|k|format!("level:{name}:{k}")))
+            }
+            if level.environment.as_ref().and_then(|e|e.sky.as_ref()).and_then(|s|s.asset.as_deref())==Some(id){
+                out.push(format!("level:{name}:sky"));
+            }
+        }
+    }
+    if p.game.environment.sky.as_ref().and_then(|s|s.asset.as_deref())==Some(id){out.push("environment.sky".into());}
+    if let Some(cue)=p.assets.get(id).and_then(|v|v.settings.opt("cue")){out.push(format!("audio:{cue}"))}
+    if p.assets.get(id).is_some_and(|v|v.format=="wav"){
+        out.extend(crate::audio::file_users(p,id));
+    }
+    out
+}
+pub fn source_name(hash:&str,format:&str)->String{format!("assets/data/{hash}.{format}")}
+pub fn validate(p:&Project)->Result<()>{
+    ensure!(p.assets.len()<=1024,"asset count exceeds project budget");
+    let mut budget=0usize;let mut slots=BTreeSet::new();
+    for(k,asset)in &p.assets{
+        id(k)?;
+        ensure!(asset.bytes>0&&asset.bytes<=MAX_FILE&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
+        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"actor"|"prototype"|"model"),"unsupported format {}",asset.format);
+        ensure!(asset.source==source_name(&asset.digest,&asset.format),"asset {k} has a noncanonical source path");
+        ensure!(!asset.license.trim().is_empty()&&asset.license.len()<=4096&&!asset.author.trim().is_empty()&&asset.author.len()<=256,"enter an author and license for {k}");
+        if asset.format=="wav"{ensure!(world::valid_id(asset.settings.text("cue")?),"audio requires a cue event")}
+        else{ensure!(asset.settings.get("cue").is_none(),"only audio assets can play a cue")}
+        if let Some(value)=asset.settings.get("motion"){
+            ensure!(matches!(asset.format.as_str(),"model"|"glb"|"gltf"),"motion timing requires a model");
+            let timing:world::visual::Motion=serde_json::from_value(value.clone())?;
+            world::visual::validate_motion(&timing).map_err(anyhow::Error::msg)?;
+        }
+        if asset.format=="surface"{
+            let i=asset.settings.int("slot",255)?;ensure!(i<art::material::MAX_LAYERS as u32&&slots.insert(i),"missing, invalid or duplicate material slot {i}");
+        }
+        budget+=asset.bytes;
+    }
+    for e in &p.scene.entities{
+        if let Some(prop)=e.components.prop.as_ref(){
+            if let Some(key)=&prop.asset{ensure!(prop.kind=="mesh"&&p.assets.get(key).is_some_and(|v|matches!(v.format.as_str(),"png"|"glb"|"gltf"|"prototype")),"Prop.asset needs a mesh or PNG on a mesh prop")}
+        }
+    }
+    ensure!(budget<=256*1024*1024,"source assets exceed 256 MiB");
+    model::pipeline::prep::validate_preserved(p)
+}
+pub fn check_rights(p:&Project)->Result<()>{
+    validate(p)?;
+    crate::geometry::check_collision_rights(p)?;
+    for(k,asset)in &p.assets{
+        if !users(p,k).is_empty(){ensure!(asset.distribute,"{k} lacks permission to distribute with the exported game")}
+    }
+    Ok(())
+}
+fn read(path:&Path)->Result<Vec<u8>>{
+    let meta=fs::symlink_metadata(path)?;
+    ensure!(meta.file_type().is_file()&&meta.len()<=MAX_FILE as u64,"source must be a regular file of at most 24 MiB");Ok(fs::read(path)?)
+}
+fn store(blob:&Path,data:&[u8])->Result<()>{
+    if blob.exists(){ensure!(read(blob)?==data,"immutable source differs on disk")}
+    else{project::atomic(blob,data)?}
+    Ok(())
+}
+fn blob(root:&Path,hash:&str)->Result<std::path::PathBuf>{project::local(root,&format!(".engine/blobs/{}",id(hash)?))}
+pub fn persist(root:&Path,hash:&str,data:&[u8])->Result<()>{store(&blob(root,hash)?,data)}
+pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
+    let private=blob(root,&asset.digest)?;
+    let path=if private.is_file(){private}else{project::local(root,&asset.source)?};
+    let b=read(&path)?;
+    ensure!(asset.bytes==b.len()&&asset.digest==digest(&b),"source digest mismatch for {}",asset.source);
+    if asset.format=="wav"&&let Some(info)=asset.settings.get("pcm"){
+        ensure!(crate::audio::budget::pcm(&b)?==*info,"WAV metadata differs from the immutable source");
+    }
+    Ok(b)
+}
+pub fn checkout(root:&Path,p:&Project)->Result<()>{
+    validate(p)?;
+    for v in p.assets.values(){store(&project::local(root,&v.source)?,&bytes(root,v)?)?}Ok(())
+}
+pub fn archive(root:&Path,p:&Project)->Result<()>{
+    validate(p)?;
+    for v in p.assets.values(){store(&blob(root,&v.digest)?,&bytes(root,v)?)?}Ok(())
+}
+fn panel(bytes:&[u8])->Result<Mesh>{
+    let img=Image::decode(bytes)?;
+    let mut mesh=Mesh::default();
+    let width=img.w.min(96);let height=img.h.min(96);
+    let aspect=img.w as f32/img.h as f32;
+    ensure!((0.02..=50.).contains(&aspect),"invalid panel aspect");
+    for y in 0..height{for x in 0..width{
+        let uv=Vec2::new((x as f32+0.5)/width as f32,(y as f32+0.5)/height as f32);
+        let pixel=img.pixels[(((uv.y*img.h as f32)as u32).min(img.h-1)*img.w+((uv.x*img.w as f32)as u32).min(img.w-1))as usize];
+        if pixel[3]<128{continue}
+        let material=mat(model::color(img.linear(uv)),IMPORTED);
+        let x0=(x as f32/width as f32-0.5)*aspect;let y0=1.-y as f32/height as f32;
+        let a=Vec3::new(x0,y0,0.);let b=a+Vec3::X*(aspect/width as f32);let d=-Vec3::Y/height as f32;
+        mesh.quad(a+d,b+d,b,a,material);mesh.quad(a,b,b+d,a+d,material);
+    }}
+    ensure!(!mesh.verts.is_empty(),"fully transparent panel");Ok(mesh)
+}
+fn mesh(format:&str,b:&[u8],settings:&Value)->Result<Mesh>{
+    match format{
+        "glb"|"gltf"=>model::parse(b,settings),
+        "png"=>panel(b),
+        _=>bail!("supported file types are GLB, embedded glTF, PNG and PCM WAV")
+    }
+}
+pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
+    validate(p)?;
+    let mut out=BTreeMap::new();let mut vertices=0usize;
+    for(k,v)in &p.assets{
+        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"actor"|"model"){continue}
+        if v.format!="prototype"&&!p.scene.entities.iter().any(|e|e.components.prop.as_ref().and_then(|p|p.asset.as_deref())==Some(k.as_str())){continue}
+        let b=bytes(base,v)?;
+        if v.format=="prototype"{
+            let [low,high]=crate::prototype::decode(&b,&v.settings)?;
+            vertices+=low.verts.len()+high.verts.len();
+            ensure!(vertices<=1_400_000,"imported mesh budget exceeded");
+            out.insert(format!("{k}~base"),low);out.insert(k.clone(),high);continue
+        }
+        let m=mesh(&v.format,&b,&v.settings)?;
+        vertices+=m.verts.len();ensure!(vertices<=1_400_000,"imported mesh budget exceeded");out.insert(k.clone(),m);
+    }
+    Ok(out)
+}
+pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
+    let key=id(a.text("id")?)?;
+    let path=a.text("path")?;
+    let source=if Path::new(path).is_absolute(){
+        Path::new(path).strip_prefix(root).context("source must be in this project's assets/ folder")?.to_str().context("source path")?
+    }else{path};
+    ensure!(source.starts_with("assets/")&&!source.starts_with("assets/data/"),"place local sources beneath assets/ outside the immutable data folder");
+    let path=project::local(root,source)?;
+    let format=path.extension().and_then(|s|s.to_str()).context("missing file extension")?.to_ascii_lowercase();
+    let surface=a["settings"].opt("kind")==Some("surface");
+    if surface{
+        ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"zip"),"use a PNG, JPEG, WebP, TGA or ZIP for a named surface");
+        ensure!(!a["settings"].flag("interface"),"import UI images and PBR surfaces separately");
+    }
+    let convert=matches!(format.as_str(),"fbx"|"zip")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);
+    let raw=if convert||surface{
+        let meta=fs::symlink_metadata(&path)?;
+        ensure!(meta.is_file()&&meta.len()<=384*1024*1024,"local model or surface source must be a regular file up to 384 MiB");
+        fs::read(&path)?
+    }else{read(&path)?};
+    let hash=digest(&raw);
+    if let Some(pin)=a.opt("digest"){ensure!(pin==hash,"source digest mismatch")}
+    let mut settings=a.get("settings").cloned().unwrap_or_else(||json!({}));
+    ensure!(settings.is_object(),"settings must be an object");
+    let file=path.file_name().and_then(|s|s.to_str()).context("invalid asset filename")?;
+    let (format,raw,report)=if surface{
+        let (packed,report)=crate::surfaces::import_local(p,key,&format,&raw,&settings)?;
+        settings=json!({"slot":report["slot"],"flags":report["flags"],"sourceDigest":hash,"recipe":settings,"report":report,"importer":1});
+        ("surface".to_string(),packed,report)
+    }else if convert{
+        let (packed,mut report)=model::pipeline::import_local(file,&raw,&settings)?;
+        model::pipeline::separate_motion(&mut settings,&mut report);
+        settings["sourceDigest"]=json!(hash);settings["report"]=report.clone();settings["importer"]=json!(2);
+        ("model".to_string(),packed,report)
+    }else if matches!(format.as_str(),"glb"|"gltf"){
+        let mut report=model::pipeline::describe(file,&raw,&settings)?;
+        model::pipeline::separate_motion(&mut settings,&mut report);
+        settings["report"]=report.clone();
+        (format,raw,report)
+    }else if matches!(format.as_str(),"ttf"|"otf"|"svg")||format=="png"&&settings.flag("interface"){
+        let report=crate::ui::describe_asset(&format,&raw)?;
+        (format,raw,report)
+    }else if format=="wav"{
+        let pcm=crate::audio::budget::pcm(&raw)?;
+        let rate=pcm["sampleRate"].as_u64().unwrap();
+        let seconds=pcm["frames"].as_u64().unwrap() as f64/rate as f64;
+        let report=json!({"rate":rate,"seconds":seconds,"channels":pcm["channels"],"frames":pcm["frames"]});
+        settings["pcm"]=pcm;
+        (format,raw,report)
+    }else{
+        let m=mesh(&format,&raw,&settings)?;
+        (format,raw,json!({"vertices":m.verts.len(),"triangles":m.indices.len()/3,"sphere":m.bounds(),"meters":true,"material":"baked vertex PBR"}))
+    };
+    let hash=digest(&raw);
+    let asset=Asset{source:source_name(&hash,&format),digest:hash.clone(),format,license:a.text("license")?.into(),
+        author:a.text("author")?.into(),distribute:a.flag("distribute"),bytes:raw.len(),settings};
+    p.assets.insert(key.into(),asset.clone());
+    validate(p)?;
+    if !a.flag("dryRun"){store(&blob(root,&hash)?,&raw)?}
+    Ok(json!({"id":key,"asset":asset,"sha256":crate::pack::sha(&raw),"report":report,"importer":report["importer"].as_u64().unwrap_or(1)}))
+}
+pub fn inspect(root:&Path,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
+    if op=="asset.inspect"{
+        let name=a.text("id")?;
+        let v=p.assets.get(name).context("unknown asset")?;
+        let mut result = json!({"asset":v,"id":name,"users":users(p,name),"revision":rev});
+        if a.flag("verify") {
+            // Re-read and validate the exact blob exposed to a package cooker.
+            result["sha256"]=json!(crate::pack::sha(&bytes(root,v)?));
+        }
+        Ok(result)
+    }else{
+        let rows=p.assets.iter().filter(|(k,v)|a.opt("search").is_none_or(|s|k.contains(s)||v.author.contains(s)||v.format==s))
+          .map(|(name,v)|json!({"id":name,"digest":v.digest,"format":v.format,"bytes":v.bytes,"distribute":v.distribute,"license":v.license,"users":users(p,name)})).collect();
+        page(rows,rev,a)
+    }
+}

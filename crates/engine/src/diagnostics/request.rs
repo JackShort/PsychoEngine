@@ -1,0 +1,265 @@
+//! Bounded, read-only replay observations. Reject unsupported combinations
+//! before launching a browser or touching the evidence store.
+use super::*;
+use std::collections::BTreeSet;
+
+fn finite<T: AsRef<str>>(v: &Value, name: T, min: f64, max: f64) -> Result<f64> {
+    let n = v.as_f64().filter(|n| (min..=max).contains(n));
+    n.with_context(|| format!("{} requires a finite number in {min}–{max}", name.as_ref()))
+}
+
+fn camera(cam: &Value) -> Result<()> {
+    for (k, v) in cam.as_object().context("expected a camera object")? {
+        match k.as_str() {
+            "eye" | "target" | "sun" => {
+                let [x, y, z]: [f32; 3] = serde_json::from_value(v.clone())
+                    .with_context(|| format!("camera.{k} requires [x,y,z]"))?;
+                ensure!(
+                    [x, y, z].iter().all(|x| x.abs() <= 10000.),
+                    "camera.{k} coordinates exceed 10000"
+                );
+                ensure!(
+                    k != "sun" || x * x + y * y + z * z > 1e-8,
+                    "choose a nonzero sun direction"
+                )
+            }
+            "fov" => {
+                finite(v, k, 5., 155.)?;
+            }
+            "seconds" | "clusterError" => {
+                finite(v, k, 0., 1e6)?;
+            }
+            "roll" => {
+                finite(v, k, -100., 100.)?;
+            }
+            "alpha" | "rain" => {
+                finite(v, k, 0., 1.)?;
+            }
+            "wind" => {
+                finite(v, k, -100., 100.)?;
+            }
+            "fog" | "strength" | "exposure" | "focus" => {
+                finite(v, k, 0., 10000.)?;
+            }
+            "effects" | "clusterDepth" => ensure!(v.is_boolean(), "camera.{k} must be true or false"),
+            "rays" | "gi" => {
+                let limit = if k == "gi" { 2 } else { 192 };
+                ensure!(cam.int(k, 0)? <= limit, "camera.{k} must be 0–{limit}")
+            }
+            "lights" => {
+                let lights = v.as_array().context("camera.lights must be an array")?;
+                ensure!(lights.len() <= 64, "camera accepts at most 64 local lights");
+                for light in lights {
+                    ensure!(
+                        light.as_object().is_some_and(|l| l.len() == 2),
+                        "each light has pos_radius and color_watts"
+                    );
+                    let p: [f32; 4] = serde_json::from_value(light["pos_radius"].clone())
+                        .context("use pos_radius [x,y,z,radius]")?;
+                    let c: [f32; 4] = serde_json::from_value(light["color_watts"].clone())
+                        .context("use color_watts [r,g,b,watts]")?;
+                    ensure!(
+                        p[3] > 0.
+                            && p.iter().all(|x| x.abs() <= 10000.)
+                            && c.iter().all(|x| (0.0..=100000.).contains(x)),
+                        "positive light radius, bounded coordinates and nonnegative RGB and intensity required"
+                    )
+                }
+            }
+            _ => bail!("unknown or reserved diagnostic camera field {k}"),
+        }
+    }
+    if let (Some(eye), Some(target)) = (cam.get("eye"), cam.get("target")) {
+        let vector = |v: &Value| -> Result<glam::Vec3> {
+            Ok(glam::Vec3::from_array(serde_json::from_value(v.clone())?))
+        };
+        ensure!(
+            vector(eye)?.distance_squared(vector(target)?) >= 1e-6,
+            "camera eye and target must be distinct"
+        );
+    }
+    Ok(())
+}
+
+fn validate(a: &mut Value) -> Result<()> {
+    let subject = a.get("entity").is_some();
+    if subject {
+        ensure!(
+            a.text("entity")?.len() <= 256,
+            "entity ID exceeds 256 bytes"
+        )
+    }
+    ensure!(
+        subject || a.get("part").is_none(),
+        "part requires an entity"
+    );
+    let isolate = a.get("isolate").map_or(subject, |v| v == true);
+    ensure!(subject || !isolate, "isolate requires an entity");
+    if let Some(v) = a.get("minimum") {
+        ensure!(isolate, "minimum requires a paired isolated capture");
+        finite(v, "minimum", 0., 1.)?;
+    }
+    if let Some(v) = a.get("groundY") {
+        finite(v, "groundY", -10000., 10000.)?;
+    }
+    if let Some(v) = a.get("depthRange") {
+        let [near, far]: [f32; 2] = serde_json::from_value(v.clone())
+            .context("depthRange requires [near,far] in metres")?;
+        ensure!(
+            near >= 0.001 && far <= 10000. && near < far,
+            "choose a positive, increasing depthRange up to 10,000 metres"
+        );
+    }
+    if let Some(v) = a.get("camera") {
+        camera(v)?;
+    }
+    if let Some(v)=a.get("delayPages"){
+        let pages=v.as_array().context("delayPages expects positive detail page IDs")?;
+        let mut seen=std::collections::BTreeSet::new();
+        ensure!(pages.len()<=1055&&pages.iter().all(|p|p.as_u64().is_some_and(|id|(1..1056).contains(&id)&&seen.insert(id))),
+                "delayPages requires distinct IDs from 1 to 1055. The foundation must stay resident");
+    }
+    let w = a.int("width", 640)?;
+    let h = a.int("height", 360)?;
+    let warmup = a.int("warmup", 8)?;
+    ensure!(
+        (64..=2048).contains(&w) && (64..=2048).contains(&h),
+        "diagnostic dimensions must be 64–2048 pixels"
+    );
+    ensure!((1..=120).contains(&warmup), "warmup must be 1–120 frames");
+    let passes = a.get("passes").cloned().unwrap_or_else(|| {
+        json!([
+            "color", "ids", "depth", "normals", "albedo", "material", "cost"
+        ])
+    });
+    let overlays = a.get("overlays").cloned().unwrap_or_else(|| {
+        if subject {
+            json!(["bounds", "skeleton", "joints"])
+        } else {
+            json!([])
+        }
+    });
+    let mut seen = BTreeSet::new();
+    let mut stride = 16;
+    for item in passes.as_array().context("passes must be an array")? {
+        let name = item.as_str().context("expected diagnostic pass name")?;
+        ensure!(seen.insert(name), "duplicate pass {name}");
+        stride += match name {
+            "depth" | "deviceDepth" | "ids" | "materialIds" => 0,
+            "wireframe" => 4,
+            "cost" => 16,
+            _ if FLOATS.contains(&name) => 8,
+            _ => bail!(
+                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, bounce, emission, fog, velocity, wireframe or cost"
+            ),
+        }
+    }
+    if isolate {
+        stride *= 2
+    }
+    for item in overlays.as_array().context("overlays must be an array")? {
+        let name = item.as_str().context("expected diagnostic overlay name")?;
+        ensure!(
+            OVERLAYS.contains(&name),
+            "choose bounds, colliders, skeleton, joints or navigation"
+        );
+        ensure!(seen.insert(name), "duplicate overlay {name}");
+        ensure!(
+            subject || !matches!(name, "bounds" | "skeleton"),
+            "{name} needs a selected entity"
+        );
+        stride += 4;
+    }
+    ensure!(
+        a.get("navigation").is_none() || seen.contains("navigation"),
+        "navigation settings need the navigation overlay"
+    );
+    let required = w as usize * h as usize * stride;
+    ensure!(
+        required <= BUDGET,
+        "{required} readback bytes exceed the 96 MiB diagnostic budget. Reduce the viewport, request fewer passes or disable isolate"
+    );
+    a["passes"] = passes;
+    a["overlays"] = overlays;
+    a["isolate"] = json!(isolate);
+    a["width"] = json!(w);
+    a["height"] = json!(h);
+    a["warmup"] = json!(warmup);
+    Ok(())
+}
+
+pub(super) fn prepare(db: &Db, s: &Session, revision: &str, input: &mut Value) -> Result<()> {
+    let a = &mut input["args"];
+    validate(a)?;
+    let mut recording = a.as_object_mut().unwrap().remove("recording");
+    if let Some(id) = a.opt("run") {
+        ensure!(recording.is_none(), "choose either run or recording");
+        let mut saved = runner::inspect(db, s, "run.recording", &json!({"run":id}))?;
+        ensure!(
+            saved["revision"] == revision,
+            "the run is from a different revision"
+        );
+        ensure!(
+            saved["build"].is_null() || saved["build"] == a["build"],
+            "the run is from a different build"
+        );
+        recording = Some(saved["recording"].take());
+    }
+    if let Some(v) = recording {
+        let record: world::Recording =
+            serde_json::from_value(v).context("invalid pinned input recording")?;
+        ensure!(
+            record.epochs.is_empty(),
+            "use an ordinary recording from one sealed build without module reloads"
+        );
+        let tick = a.int("tick", record.ticks)?;
+        ensure!(
+            tick <= record.ticks && record.ticks <= world::MAX_TICKS,
+            "requested tick exceeds recording horizon"
+        );
+        ensure!(
+            record.inputs.len() <= world::MAX_TICKS as usize + 1024,
+            "recording exceeds input limits"
+        );
+        a["tick"] = json!(tick);
+        a["recordingDigest"] = json!(record.integrity);
+        input["recording"] = json!(record);
+    }
+    input["revision"] = json!(revision);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bound_combinations() {
+        let mut a = json!({"entity":"pilot"});
+        validate(&mut a).unwrap();
+        assert_eq!(a["isolate"], true);
+        assert_eq!(a["width"], 640);
+        for mut v in [
+            json!({"isolate":true}),
+            json!({"minimum":0.5}),
+            json!({"passes":["cost","cost"]}),
+            json!({"overlays":["bounds"]}),
+            json!({"width":2000,"height":2000}),
+            json!({"camera":{"mask":[1,2,3,4]}}),
+            json!({"camera":{"clusterError":-1}}),
+            json!({"camera":{"clusterDepth":1}}),
+            json!({"delayPages":[0]}),
+            json!({"delayPages":[32,32]}),
+            json!({"delayPages":[1056]}),
+            json!({"camera":{"eye":[1,2,3],"target":[1,2,3]}}),
+            json!({"camera":{"lights":[{"pos_radius":[0,0,0,0],"color_watts":[1,1,1,1]}]}}),
+        ] {
+            assert!(validate(&mut v).is_err(), "{v}")
+        }
+    }
+    #[test]
+    fn packed_sight_is_one_transfer() {
+        let mut a = json!({"passes":["ids","depth","materialIds","deviceDepth"],"width":2048,"height":1536});
+        validate(&mut a).unwrap();
+        assert_eq!(a["isolate"], false);
+    }
+}

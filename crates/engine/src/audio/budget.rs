@@ -1,0 +1,365 @@
+//! Match the player's sequential load order and count unique decoded files,
+//! even when several cue names alias a sample. Read actual cooked headers
+//! rather than trusting extension, original archive or optional metadata.
+use super::*;
+use std::collections::BTreeMap;
+
+pub(super) const SINGLE: u64 = 8 * 1024 * 1024;
+pub(super) const DECODED: u64 = 24 * 1024 * 1024;
+const MAX_FILES: usize = 32;
+const MAX_SECONDS: u64 = 180;
+
+#[derive(Debug, Copy, Clone)]
+struct Format {
+    channels: u64,
+    rate: u64,
+    frames: u64,
+    bytes: u64,
+}
+impl Format {
+    fn parse(data: &[u8]) -> Result<Self> {
+        let first = data.get(..12).context("truncated WAV header")?;
+        ensure!(
+            &first[..4] == b"RIFF" && &first[8..] == b"WAVE",
+            "expected RIFF/WAVE"
+        );
+        let word = |d: &[u8], i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+        let size = |d: &[u8], i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        let mut fmt = None;
+        let mut n = None;
+        let mut p = 12;
+        let end = (size(first, 4) as usize)
+            .checked_add(8)
+            .context("invalid WAV length")?;
+        ensure!(end <= data.len(), "truncated RIFF");
+        while p + 8 <= end {
+            let len = size(data, p + 4) as usize;
+            let tag = &data[p..p + 4];
+            p += 8;
+            ensure!(len <= end - p, "invalid WAV chunk");
+            let d = &data[p..p + len];
+            if tag == b"fmt " {
+                ensure!(
+                    fmt.is_none() && d.len() >= 16 && word(d, 0) == 1 && word(d, 14) == 16,
+                    "expected one 16-bit PCM format"
+                );
+                let ch = u64::from(word(d, 2));
+                ensure!(
+                    (1..=2).contains(&ch) && u64::from(word(d, 12)) == 2 * ch,
+                    "invalid channels or WAV alignment"
+                );
+                fmt = Some((ch, u64::from(size(d, 4))));
+            } else if tag == b"data" {
+                ensure!(n.replace(len as u64).is_none(), "multiple PCM streams");
+            }
+            p += len + (len & 1);
+        }
+        let (channels, rate) = fmt.context("missing WAV format")?;
+        let n = n.context("missing PCM stream")?;
+        ensure!(
+            (8000..=96000).contains(&rate) && n > 0 && n % (2 * channels) == 0,
+            "invalid sampling rate or PCM size"
+        );
+        Ok(Self {
+            channels,
+            rate,
+            frames: n / (2 * channels),
+            bytes: data.len() as u64,
+        })
+    }
+    fn decoded(self) -> u64 {
+        self.frames * self.channels * 4
+    }
+}
+
+/// Web Audio keeps these source frames intact. The playback device can
+/// resample them directly from this clock at presentation time.
+pub(crate) fn pcm(data: &[u8]) -> Result<Value> {
+    let v = Format::parse(data)?;
+    ensure!(
+        v.frames <= v.rate * MAX_SECONDS && v.bytes <= SINGLE && v.decoded() <= DECODED,
+        "WAV exceeds 180 seconds, 8 MiB encoded or 24 MiB decoded"
+    );
+    Ok(json!({"sampleRate":v.rate,"frames":v.frames,"channels":v.channels}))
+}
+
+pub(crate) fn entries(audio: &Value) -> Vec<(String, &Value, bool)> {
+    let mut refs = vec![("music".into(), &audio["music"], true)];
+    if let Some(ambient) = audio["ambient"].as_array() {
+        refs.extend(
+            ambient
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (format!("ambient[{i}]"), v, i < 4)),
+        )
+    } else {
+        refs.push(("ambient".into(), &audio["ambient"], true))
+    }
+    if let Some(cues) = audio["cues"].as_object() {
+        // JavaScript Object.values visits integer indices first. Keep the
+        // sealed JSON order for all other keys (including strings like 02).
+        let mut sorted: Vec<_> = cues.iter().collect();
+        sorted.sort_by_key(|(k, _)| {
+            k.parse::<u32>()
+                .ok()
+                .filter(|x| x.to_string() == **k)
+                .unwrap_or(u32::MAX)
+        });
+        refs.extend(
+            sorted
+                .into_iter()
+                .map(|(k, v)| (format!("cues.{k}"), v, true)),
+        )
+    }
+    refs
+}
+pub(super) fn users(audio: &Value, id: &str) -> Vec<String> {
+    let mut refs: Vec<String> = entries(audio)
+        .into_iter()
+        .filter_map(|(path, entry, _)| {
+            (entry.opt("file") == Some(id)).then(|| format!("audio:{path}"))
+        })
+        .collect();
+    for (name, graph) in audio["graphs"].as_object().into_iter().flatten() {
+        for node in graph["nodes"].as_array().into_iter().flatten() {
+            if node["type"] == "sample" && node.opt("file") == Some(id) {
+                refs.push(format!(
+                    "audio:graphs.{name}.{}",
+                    node.opt("id").unwrap_or("?")
+                ));
+            }
+        }
+    }
+    refs
+}
+
+/// Graph readers point directly at native-rate PCM. Bind a deduplicated
+/// set and charge its own memory ceiling separately from Web Audio decodes.
+pub(crate) fn bind(root: &Path, p: &Project, bank: &mut Bank) -> Result<()> {
+    for id in bank.sample_ids() {
+        let asset = p
+            .assets
+            .get(&id)
+            .with_context(|| format!("missing required graph sample {id}"))?;
+        ensure!(
+            asset.format == "wav",
+            "graph sample {id} requires a WAV asset"
+        );
+        let bytes = crate::assets::bytes(root, asset)?;
+        bank.bind_sample(&id, &bytes).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value {
+    let mut order: Vec<String> = vec![];
+    let mut users = BTreeMap::<String, Vec<String>>::new();
+    let mut issues = vec![];
+    for (path, entry, included) in entries(audio) {
+        if entry.get("file").is_none() {
+            continue;
+        }
+        let Some(id) = entry.opt("file").filter(|id| world::valid_id(id)) else {
+            issues.push(json!({"path":path,"reason":"invalid file ID"}));
+            continue;
+        };
+        if !included {
+            issues
+                .push(json!({"path":path,"reason":"only the first four ambient beds are loaded"}));
+            continue;
+        }
+        if !users.contains_key(id) {
+            order.push(id.into())
+        }
+        users.entry(id.into()).or_default().push(path);
+    }
+    let mut encoded = 0;
+    let mut decoded = 0;
+    let mut remaining = DECODED;
+    let mut files = vec![];
+    let mut loaded = 0;
+    let mut rates = std::collections::BTreeSet::new();
+    for (index, id) in order.iter().enumerate() {
+        let mut row = json!({"id":id,"cues":users[id],"remainingBefore":remaining});
+        let mut failures = vec![];
+        if index >= MAX_FILES {
+            failures.push("exceeds 32 unique files".to_string())
+        }
+        match load(id) {
+            Err(e) => failures.push(format!("{e:#}")),
+            Ok(v) => {
+                let bytes = v.decoded();
+                encoded += v.bytes;
+                decoded += bytes;
+                row["encodedBytes"] = json!(v.bytes);
+                row["sampleRate"] = json!(v.rate);
+                row["channels"] = json!(v.channels);
+                row["frames"] = json!(v.frames);
+                row["seconds"] = json!(v.frames as f64 / v.rate as f64);
+                row["decodedBytes"] = json!(bytes);
+                let upper = ((remaining.min(SINGLE).saturating_sub(44) / (2 * v.channels)) as f64
+                    / v.rate as f64)
+                    .min((remaining / (4 * v.channels)) as f64 / v.rate as f64)
+                    .min(MAX_SECONDS as f64);
+                row["maxSecondsAtThisPosition"] = json!(upper);
+                if v.bytes > SINGLE {
+                    failures.push(format!(
+                        "encoded file exceeds 8 MiB by {} bytes",
+                        v.bytes - SINGLE
+                    ))
+                } else if v.bytes > remaining {
+                    failures.push("encoded file exceeds remaining decode budget".into())
+                }
+                if bytes > remaining {
+                    failures.push(format!(
+                        "decoded PCM exceeds remaining budget by {} bytes",
+                        bytes - remaining
+                    ))
+                }
+                if v.frames > v.rate * MAX_SECONDS {
+                    failures.push("duration exceeds 180 seconds".into())
+                }
+                if failures.is_empty() {
+                    rates.insert(v.rate);
+                    loaded += 1;
+                    remaining -= bytes
+                }
+            }
+        }
+        if !failures.is_empty() {
+            issues.push(json!({"file":id,"cues":users[id],"reasons":failures}))
+        }
+        row["wouldLoad"] = json!(failures.is_empty());
+        files.push(row)
+    }
+    json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,
+        "files":files,"decodedBytes":decoded,"encodedBytes":encoded,
+        "estimate":"Original PCM frames as Float32 per channel",
+        "remainingBytes":DECODED.saturating_sub(decoded),"decodePolicy":"source",
+        "decodeRate":if rates.len()==1{rates.first()}else{None},"decodeRates":rates,
+        "expectedLoadedFiles":loaded,"expectedLoadedBytes":DECODED-remaining,
+        "overBudgetBytes":decoded.saturating_sub(DECODED),
+        "limits":{"fileBytes":SINGLE,"decodedBytes":DECODED,"files":MAX_FILES,"seconds":MAX_SECONDS,"ambient":4}})
+}
+
+pub(super) fn inspect(root: &Path, p: &Project, audio: &Value) -> Value {
+    analyze(audio, |id| {
+        let source = p.assets.get(id).context("missing cooked file")?;
+        ensure!(source.format == "wav", "expected a WAV asset");
+        Format::parse(&crate::assets::bytes(root, source)?)
+    })
+}
+
+pub(super) fn packed(config: &Value, files: &BTreeMap<String, Vec<u8>>) -> Value {
+    analyze(config, |id| {
+        let data = files
+            .get(&format!("audio/{id}.wav"))
+            .context("not in the packaged file set")?;
+        Format::parse(data)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_order_matches_browser_integer_keys_and_limited_ambient() {
+        let config = json!({"music":{"file":"intro"},"ambient":[{},{},{},{},{"file":"extra"}],
+            "cues":{"02":{"file":"string"},"10":{"file":"ten"},"2":{"file":"two"},"4":{"file":"intro"}}});
+        let mut ordered = Vec::new();
+        let report = analyze(&config, |id| {
+            ordered.push(id.to_string());
+            Ok(Format {
+                channels: 1,
+                rate: 48000,
+                frames: 48001,
+                bytes: 96046,
+            })
+        });
+        assert_eq!(ordered, ["intro", "two", "ten", "string"]);
+        assert_eq!(report["expectedLoadedFiles"], 4);
+        assert_eq!(report["expectedLoadedBytes"], 4 * 48001 * 4);
+        assert_eq!(report["decodeRate"], 48000);
+        assert_eq!(report["decodeRates"], json!([48000]));
+        assert_eq!(report["files"][0]["cues"], json!(["music", "cues.4"]));
+        assert_eq!(report["issues"][0]["path"], "ambient[4]");
+    }
+    #[test]
+    fn decoded_totals_are_unique_and_separate_from_encoded_limits() {
+        let config = json!({"music":{"file":"theme"},"ambient":[{"file":"wind"}],
+            "cues":{"alias":{"file":"theme"},"ding":{"file":"chime"}}});
+        let report = analyze(&config, |id| {
+            Ok(match id {
+                "theme" => Format {
+                    channels: 2,
+                    rate: 48000,
+                    frames: 48_000 * 26,
+                    bytes: 4_992_044,
+                },
+                "wind" => Format {
+                    channels: 2,
+                    rate: 44100,
+                    frames: 44_100 * 36,
+                    bytes: 6_350_444,
+                },
+                _ => Format {
+                    channels: 1,
+                    rate: 16000,
+                    frames: 16_000 * 2,
+                    bytes: 64044,
+                },
+            })
+        });
+        assert_eq!(report["verdict"], "pass");
+        assert_eq!(report["files"][0]["decodedBytes"], 9_984_000);
+        assert_eq!(report["files"][0]["cues"], json!(["music", "cues.alias"]));
+        assert_eq!(report["decodedBytes"], 9_984_000 + 12_700_800 + 128_000);
+        assert_eq!(report["decodePolicy"], "source");
+        assert!(report["decodeRate"].is_null());
+        assert_eq!(report["decodeRates"], json!([16000,44100,48000]));
+        let too_big = analyze(&config, |_| {
+            Ok(Format {
+                channels: 2,
+                rate: 44100,
+                frames: 44_100 * 37,
+                bytes: 6_526_844,
+            })
+        });
+        assert_eq!(too_big["verdict"], "fail");
+        assert_eq!(too_big["files"][0]["wouldLoad"], true);
+        assert_eq!(too_big["files"][1]["wouldLoad"], false);
+        let raw = analyze(&json!({"music":{"file":"theme"}}), |_| {
+            Ok(Format {
+                channels: 2,
+                rate: 96000,
+                frames: 96_000 * 24,
+                bytes: 9_216_044,
+            })
+        });
+        assert_eq!(raw["verdict"], "fail");
+        assert!(raw["issues"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("8 MiB"));
+        assert_eq!(raw["remainingBytes"], DECODED - 24 * 96000 * 8);
+    }
+    #[test]
+    fn actual_cooked_headers_determine_cost_and_problems_are_actionable() {
+        let mut bank = Bank::compile(&json!({"graphs":{"tiny":{"duration":0.01,
+            "nodes":[{"type":"noise","id":"white"}]}}}))
+        .unwrap();
+        let request =
+            serde_json::from_value(json!({"samples":479,"events":[{"cue":"tiny"}]})).unwrap();
+        let pcm = audio::render(&mut bank, &request).unwrap().wav();
+        let header = Format::parse(&pcm).unwrap();
+        assert_eq!(header.frames, 479);
+        assert_eq!(header.decoded(), 479 * 8);
+        assert!(Format::parse(&pcm[..pcm.len() - 2]).is_err());
+        let config = json!({"cues":{"good":{"file":"a"},"bad":{"file":"b"},"preset":"click"}});
+        let report = packed(&config, &BTreeMap::from([("audio/a.wav".into(), pcm)]));
+        assert_eq!(report["issues"][0]["file"], "b");
+        assert_eq!(report["issues"][0]["cues"], json!(["cues.bad"]));
+        assert_eq!(report["verdict"], "fail");
+        assert_eq!(users(&config, "a"), vec!["audio:cues.good"]);
+    }
+}

@@ -1,0 +1,175 @@
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import {randomBytes} from 'node:crypto'
+import { pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+export {delay}
+export const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.json':'application/json','.wasm':'application/wasm','.svg':'image/svg+xml','.woff2':'font/woff2','.png':'image/png','.ico':'image/x-icon'}
+export async function serve(root, {fixture=false,gzip=true,cache=false,link=null}={}){
+  const transfer={bytes:0,files:[],requests:0}
+  // Shared bandwidth for documents, worker fetches and the Wasm download.
+  let free=0
+  async function deliver(res,file,name,encoding){
+    const size=fs.statSync(file).size
+    transfer.requests++
+    if(link)await delay(link.rtt)
+    const stream=fs.createReadStream(file,{highWaterMark:16384})
+    for await(const chunk of stream){
+      if(res.destroyed)break
+      if(link){
+        const now=performance.now()
+        free=Math.max(free,now)+chunk.length*8/(link.mbps*1000)
+        if(free-now>1)await delay(free-now)
+      }
+      transfer.bytes+=chunk.length
+      res.write(chunk)
+    }
+    transfer.files.push({name,size,encoding})
+    res.end()
+  }
+  const server=http.createServer(async(req,res)=>{
+    const url=new URL(req.url,'http://localhost')
+    if(fixture&&url.pathname==='/'){
+      res.setHeader('Content-Type','text/html')
+      res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style></head><body><canvas></canvas></body></html>')
+      return
+    }
+    const name=url.pathname==='/'?'/index.html':decodeURIComponent(url.pathname)
+    const file=path.resolve(root,'.'+name)
+    if(!file.startsWith(path.resolve(root)+path.sep)||!fs.existsSync(file)||!fs.statSync(file).isFile()){
+      res.writeHead(404);res.end('No such file');return
+    }
+    const ext=path.extname(file)
+    res.setHeader('Content-Type',types[ext]||'application/octet-stream')
+    res.setHeader('Cache-Control',cache && name.startsWith('/app-')?'public, max-age=31536000, immutable':'no-store')
+    const offered=(req.headers['accept-encoding']||'').split(',').map(v=>v.trim().split(';')[0])
+    const br=gzip&&offered.includes('br')&&fs.existsSync(file+'.br')
+    const zip=gzip&&offered.includes('gzip')&&fs.existsSync(file+'.gz')
+    const encoding=br?'br':zip?'gzip':'identity'
+    if(br||zip)res.setHeader('Content-Encoding',encoding)
+    res.setHeader('Vary','Accept-Encoding')
+    const body=br?file+'.br':zip?file+'.gz':file
+    res.setHeader('Cross-Origin-Opener-Policy','same-origin')
+    res.setHeader('Cross-Origin-Embedder-Policy','require-corp')
+    res.setHeader('Content-Length',fs.statSync(body).size)
+    if(link)await deliver(res,body,name,encoding)
+    else fs.createReadStream(body).pipe(res)
+  })
+  await new Promise((resolve,reject)=>{
+    // Forward premature bind failures to the diagnostic report. An unhandled
+    // server error otherwise exits Node before the harness can save a reason.
+    const failed=error=>reject(new Error('Local test server unavailable ('+(error.code||'listen')+')'))
+    server.once('error',failed)
+    server.listen(0,'127.0.0.1',()=>{
+      server.off('error',failed)
+      resolve()
+    })
+  })
+  return {transfer,url:'http://127.0.0.1:'+server.address().port+'/',close:()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve)})}
+}
+// Development IPC is independent of the static site. Keep the capability
+// off the transport name and use a private per-instance directory.
+export async function listenLocal(server,address){
+  const windows=process.platform==='win32'
+  const nonce=windows?randomBytes(24).toString('hex'):null
+  const endpoint=windows?'\\\\.\\pipe\\psychoengine-'+nonce:address
+  await new Promise((resolve,reject)=>{
+    server.once('error',reject)
+    server.listen(endpoint,()=>{server.off('error',reject);resolve()})
+  })
+  if(windows)fs.writeFileSync(address,nonce,{flag:'wx',mode:0o600})
+  return ()=>{
+    server.close()
+    if(windows)try{fs.unlinkSync(address)}catch{}
+  }
+}
+export async function openGPU({headless=true,args=[],browserName='chromium'}={}){
+  const entry=process.env.PSYCHOENGINE_PLAYWRIGHT||
+    (process.env.NODE_LIB&&path.join(process.env.NODE_LIB,'playwright','index.mjs'))
+  const libs=entry?pathToFileURL(entry).href:'playwright'
+  const pw=await import(libs)
+  if(/^(1|true|yes|on)$/i.test(process.env.HEADLESS||''))headless=true
+  const flags=browserName==='chromium'&&process.env.CHROMIUM&&!process.env.DEFAULT_GPU?
+    ['--enable-unsafe-webgpu',...(process.platform==='darwin'?['--use-angle=metal']:[]),'--ignore-gpu-blocklist']:[]
+  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?process.env.CHROMIUM:undefined,args:[...flags,...args]})
+  return browser
+}
+export function observe(page){
+  const errors=[]
+  page.on('pageerror',error=>{errors.push(error.message);console.error('PAGE',error.message?.slice(0,1600))})
+  page.on('console',msg=>{
+    if(msg.type()==='error'){errors.push(msg.text())}
+    if(errors.length<8)console.log(msg.type().toUpperCase(),msg.text().slice(0,1600))
+  })
+  page.on('crash',()=>{errors.push("crash");console.error('browser page crashed')})
+  return errors
+}
+export async function initFixture(page,config){
+  return page.evaluate(async({compact,scale=1,width,height,client='client',content='demo'})=>{
+    const canvas=document.querySelector('canvas')
+    const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
+    if(!adapter)throw Error('No WebGPU adapter')
+    canvas.width=width;canvas.height=height
+    const surface=canvas.transferControlToOffscreen()
+    const fetchItem=async (path,text=false)=>{
+      const res=await fetch(content+'/'+path)
+      if(!res.ok)throw Error('Failed to load '+path)
+      return text?res.text():new Uint8Array(await res.arrayBuffer())
+    }
+    const start=performance.now()
+    const [{default:init,Game,Renderer},world,code,meta,base]=await Promise.all([
+       import('./'+client+'/player.js'),fetchItem('world.json',true),fetchItem('orders.psbc'),
+       fetchItem('scenery.json',true),fetchItem('scenery/foundation.mesh')
+    ])
+    const wasm=await init()
+    const g=new Game(world,code)
+    const t1=performance.now()
+    const actors=JSON.parse(meta).actors||[]
+    const [human,horse]=await Promise.all(['human','horse'].map(kind=>actors.includes(kind)?fetchItem('actors/'+kind+'.act'):new Uint8Array()))
+    const r=await Renderer.connect(surface,g,meta,base,human,horse,compact,width,height,scale)
+    if(JSON.parse(world).game.environment.sky?.asset)r.sky(await fetchItem('world.sky'))
+    if(JSON.parse(meta).materials?.length){
+      r.materials(await fetchItem('materials/coarse.mat'))
+      const fine=await Promise.all(JSON.parse(meta).materials.map(m=>fetchItem('materials/'+m.slot+'-'+(compact?256:m.detailEdge??512)+'.mat')))
+      for(const data of fine)r.materials(data)
+    }
+    const t2=performance.now()
+    async function load(id){
+        const p=JSON.parse(meta).pages.find(p=>p.id===id)
+        const bytes=await fetchItem('scenery/'+p.name+'.mesh')
+        r.page(id,bytes)
+    }
+    async function draw(cam={},count=1){
+        let last=performance.now()
+        const intervals=[]
+        const opts=JSON.stringify({scale, ...cam,cut:false,clearGi:false})
+        for(let i=0;i<count;i++){
+           await new Promise(requestAnimationFrame)
+           const good=r.draw(g,i>0?opts:JSON.stringify({scale,...cam}))
+           if(!good)throw Error('frame not presented')
+           intervals.push(performance.now()-last);last=performance.now()
+        }
+        return intervals
+    }
+    Object.assign(window,{r,g,wasm,draw,load,meta:JSON.parse(meta),world:JSON.parse(world)})
+    return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
+  },config)
+}
+export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,root='target',content='demo',client='client'}={}){
+ const server=await serve(root,{fixture:true})
+ const browser=await openGPU()
+ try{
+   const page=await browser.newPage({viewport:{width,height}})
+   const errors=observe(page)
+   await page.goto(server.url)
+   console.log('browser',browser.version(),{width,height,compact,scale})
+   const info=await initFixture(page,{compact,width,height,scale,client,content})
+   console.log('renderer',info)
+   await callback(page,errors)
+   if(errors.length)throw Error(errors.join('\n').slice(0,2048))
+ }finally{
+   await browser.close()
+   await server.close()
+ }
+}

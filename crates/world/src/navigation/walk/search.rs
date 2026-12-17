@@ -1,0 +1,378 @@
+//! Incremental A* with integer costs and explicit, ordered ties. The same
+//! state can be snapshotted mid-search or run once as a read-only query.
+use super::*;
+use live::{Block, View};
+
+pub(super) fn profile() -> String {
+    "walk".into()
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    #[serde(default = "profile")]
+    pub profile: String,
+    #[serde(default)]
+    pub from: Option<Point>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub to: Point,
+    #[serde(default)]
+    pub budget: Option<usize>,
+}
+impl Request {
+    pub(super) fn start(&self, p: &Profile, physics: &Physics) -> Result<Point> {
+        let a = match (&self.actor, self.from) {
+            (Some(actor), None) => p.check_actor(physics, actor)?,
+            (None, Some(point)) => point,
+            _ => return Err("choose one navigation start: actor or from".into()),
+        };
+        if !finite(a) || !finite(self.to) {
+            return Err("navigation uses finite [x,y,z] feet within ±10000 metres".into());
+        }
+        Ok(a)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ticket {
+    pub mesh_revision: String,
+    pub navigation_revision: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub cells: Vec<Cell>,
+    pub links: BTreeMap<usize, u8>,
+    pub to: Point,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Check {
+    pub ticket: Ticket,
+    #[serde(default)]
+    pub from_index: usize,
+}
+impl Ticket {
+    pub(super) fn path(&self, v: &View<'_>) -> Vec<Point> {
+        let mut path = vec![];
+        for (i, &n) in self.cells.iter().enumerate() {
+            let loc = v.at(n);
+            if i > 0
+                && i + 1 < self.cells.len()
+                && !self.links.contains_key(&(i - 1))
+                && !self.links.contains_key(&i)
+            {
+                let prev = Vec3::from(v.at(self.cells[i - 1]));
+                let cur = Vec3::from(loc);
+                let next = Vec3::from(v.at(self.cells[i + 1]));
+                if ((cur - prev) - (next - cur)).length_squared() < 0.00001 {
+                    continue;
+                }
+            }
+            path.push(loc)
+        }
+        if path.last().is_some_and(|p| dist(*p, self.to) > 0.002) {
+            path.push(self.to)
+        }
+        path
+    }
+    fn inspect(&self, v: &View<'_>, cost: u32) -> Value {
+        let mut polygons = self
+            .cells
+            .iter()
+            .map(|&c| v.layer.spans[c as usize].poly)
+            .collect::<Vec<_>>();
+        polygons.dedup();
+        let via=self.links.iter().map(|(&i,&n)|{
+            let l=&v.mesh.config.links[n as usize];
+            let reverse=v.layer.links[n as usize].as_ref().is_ok_and(|p|p[0]!=self.cells[i]);
+            json!({"index":i,"id":l.id,"kind":l.kind,"body":l.body,"reverse":reverse,"ride":l.ride})
+        }).collect::<Vec<_>>();
+        json!({"status":"ready","reachable":true,"path":self.path(v),
+            "polygons":polygons,"via":via,"ticket":self,"cost":cost as f32/1000.})
+    }
+    /// Validate all supplied IDs and edges before using a public ticket.
+    pub(super) fn verify(&self, v: &View<'_>, start: usize) -> Result<Option<(usize, Block)>> {
+        if self.mesh_revision != v.mesh.revision {
+            return Ok(Some((0, Block::new("meshChanged", None, None))));
+        }
+        if self.cells.is_empty()
+            || self.cells.len() > MAX_ROUTE
+            || start >= self.cells.len()
+            || !finite(self.to)
+            || self
+                .cells
+                .iter()
+                .any(|&c| c as usize >= v.layer.spans.len())
+            || self.links.keys().any(|&i| i >= self.cells.len() - 1)
+            || v.layer.pick(self.to) != self.cells.last().copied()
+        {
+            return Err("invalid navigation ticket bounds or destination".into());
+        }
+        let first = v.at(self.cells[start]);
+        if let Some(hit) = v.blocked(first, first, None)? {
+            return Ok(Some((start, hit)));
+        }
+        for (i, pair) in self.cells.windows(2).enumerate().skip(start) {
+            let link = self.links.get(&i).copied();
+            let Some(edge) = v.layer.spans[pair[0] as usize]
+                .edges
+                .iter()
+                .find(|e| e.to == pair[1] && e.link == link)
+            else {
+                return Err(format!("invalid navigation edge at corridor index {i}"));
+            };
+            if let Some(hit) = v.edge(pair[0], edge)? {
+                return Ok(Some((i, hit)));
+            }
+        }
+        let n = self.cells.len() - 1;
+        Ok(v.blocked(v.at(self.cells[n]), self.to, None)?
+            .map(|b| (n, b)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+struct Label {
+    cost: u32,
+    parent: Cell,
+    link: Option<u8>,
+    closed: bool,
+}
+type Rank = (u32, u32, Cell);
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Search {
+    pub start: Cell,
+    pub end: Cell,
+    started_on: String,
+    open: BTreeSet<Rank>,
+    labels: BTreeMap<Cell, Label>,
+    pub expansions: usize,
+    pub blockers: Vec<Block>,
+}
+pub(super) enum Outcome {
+    Pending,
+    Ready(Ticket, u32),
+    Failed(Block),
+}
+
+impl Search {
+    // Floor Euclidean lengths to account for the rounding of individual
+    // edges to millimetres, including the smallest allowed cell spacing.
+    fn rank(v: &View<'_>, cost: u32, n: Cell, end: Cell) -> Rank {
+        let h = graph::mm(v.at(n), v.at(end)) * 99 / 100;
+        (cost.saturating_add(h), h, n)
+    }
+    pub fn new(v: &View<'_>, from: Point, to: Point) -> Result<std::result::Result<Self, Block>> {
+        let Some(start) = v.layer.pick(from) else {
+            return Ok(Err(Block::new("startOffMesh", None, None)));
+        };
+        let Some(end) = v.layer.pick(to) else {
+            return Ok(Err(Block::new("targetOffMesh", None, None)));
+        };
+        if let Some(mut hit) = v.blocked(from, v.at(start), None)? {
+            hit.reason = "startBlocked".into();
+            return Ok(Err(hit));
+        }
+        if let Some(mut hit) = v.blocked(v.at(end), to, None)? {
+            hit.reason = "targetBlocked".into();
+            return Ok(Err(hit));
+        }
+        let initial = Label {
+            cost: 0,
+            parent: start,
+            link: None,
+            closed: false,
+        };
+        Ok(Ok(Self {
+            start,
+            end,
+            started_on: v.revision.clone(),
+            expansions: 0,
+            blockers: vec![],
+            labels: BTreeMap::from([(start, initial)]),
+            open: BTreeSet::from([Self::rank(v, 0, start, end)]),
+        }))
+    }
+    fn trace(&self, v: &View<'_>, profile: &str, to: Point) -> Result<Outcome> {
+        let mut cells = vec![];
+        let mut tags = vec![];
+        let mut n = self.end;
+        loop {
+            if cells.len() >= MAX_ROUTE {
+                return Ok(Outcome::Failed(Block::new("routeLimit", None, None)));
+            }
+            cells.push(n);
+            if n == self.start {
+                break;
+            }
+            let Some(step) = self.labels.get(&n) else {
+                return Err("invalid navigation predecessor".into());
+            };
+            if let Some(link) = step.link {
+                tags.push((cells.len(), link))
+            }
+            n = step.parent;
+        }
+        cells.reverse();
+        let links = tags
+            .into_iter()
+            .map(|(i, l)| (cells.len() - 1 - i, l))
+            .collect();
+        let result = Ticket {
+            mesh_revision: v.mesh.revision.clone(),
+            navigation_revision: v.revision.clone(),
+            profile: profile.into(),
+            actor: v.actor.clone(),
+            cells,
+            links,
+            to,
+        };
+        if let Some((_, mut hit)) = result.verify(v, 0)? {
+            hit.reason = "changedDuringSearch".into();
+            return Ok(Outcome::Failed(hit));
+        }
+        Ok(Outcome::Ready(result, self.labels[&self.end].cost))
+    }
+    pub fn advance(
+        &mut self,
+        v: &View<'_>,
+        profile: &str,
+        to: Point,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Outcome> {
+        for _ in 0..budget {
+            let Some((_, _, n)) = self.open.pop_first() else {
+                break;
+            };
+            let Some(current) = self.labels.get_mut(&n) else {
+                return Err("invalid navigation frontier".into());
+            };
+            if n as usize >= v.layer.spans.len() || self.end as usize >= v.layer.spans.len() {
+                return Err("navigation search belongs to another bake".into());
+            }
+            current.closed = true;
+            self.expansions += 1;
+            let cost = current.cost;
+            if n == self.end {
+                return self.trace(v, profile, to);
+            }
+            for edge in &v.layer.spans[n as usize].edges {
+                let prior = self.labels.get(&edge.to);
+                let Some(next) = cost.checked_add(edge.cost) else {
+                    continue;
+                };
+                if prior.is_some_and(|x| x.closed || x.cost <= next) {
+                    continue;
+                }
+                if let Some(hit) = v.edge(n, edge)? {
+                    if self.blockers.len() < 16 && !self.blockers.contains(&hit) {
+                        self.blockers.push(hit)
+                    }
+                    continue;
+                }
+                if let Some(old) = prior {
+                    self.open
+                        .remove(&Self::rank(v, old.cost, edge.to, self.end));
+                } else if self.labels.len() >= capacity {
+                    return Ok(Outcome::Failed(Block::new("frontierLimit", None, None)));
+                }
+                self.labels.insert(
+                    edge.to,
+                    Label {
+                        cost: next,
+                        parent: n,
+                        link: edge.link,
+                        closed: false,
+                    },
+                );
+                self.open.insert(Self::rank(v, next, edge.to, self.end));
+            }
+        }
+        if self.open.is_empty() {
+            // A dynamic gate may have opened behind the frontier while the
+            // bounded search was busy elsewhere. Retry once on this overlay.
+            // A continuously moving world still gets bounded progress since
+            // valid completed paths are checked, not discarded pre-emptively.
+            let mut block = self
+                .blockers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| Block::new("disconnected", None, None));
+            let reason = if self.started_on == v.revision {
+                "disconnected"
+            } else {
+                "changedDuringSearch"
+            };
+            block.reason = reason.into();
+            Ok(Outcome::Failed(block))
+        } else {
+            Ok(Outcome::Pending)
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.labels.len()
+    }
+}
+
+impl Mesh {
+    /// Bounded read-only plan. The gameplay navigate intent retains a
+    /// frontier across ticks. A read-only plan reports exhaustion directly.
+    pub fn route(&self, t: &Terrain, p: &Physics, r: &Request, available: usize) -> Result<Value> {
+        if r.budget.is_some_and(|n| !(1..=MAX_EXPANSIONS).contains(&n)) {
+            return Err("navigation budget 1–65536 expansions".into());
+        }
+        let budget = available
+            .min(r.budget.unwrap_or(MAX_EXPANSIONS))
+            .min(MAX_EXPANSIONS);
+        let v = View::new(self, t, p, &r.profile, r.actor.as_deref())?;
+        let start = r.start(v.profile(), p)?;
+        let mut expansions = 0;
+        let mut visited = 0;
+        let mut blockers = vec![];
+        let result = match Search::new(&v, start, r.to)? {
+            Err(reason) => Outcome::Failed(reason),
+            Ok(mut search) => {
+                let out = search.advance(&v, &r.profile, r.to, budget, MAX_EXPANSIONS)?;
+                expansions = search.expansions;
+                visited = search.len();
+                blockers = search.blockers;
+                out
+            }
+        };
+        let mut value = match result {
+            Outcome::Pending => {
+                json!({"status":"budget","reachable":null,"reason":"expansionLimit"})
+            }
+            Outcome::Failed(hit) => {
+                json!({"status":"blocked","reachable":false,"reason":hit.reason,"blocked":hit})
+            }
+            Outcome::Ready(ticket, cost) => ticket.inspect(&v, cost),
+        };
+        let info = json!({"from":start,"to":r.to,"budget":budget,"expansions":expansions,"visited":visited,
+            "blockers":blockers,"meshRevision":self.revision,"navigationRevision":v.revision,
+            "profile":r.profile,"actor":r.actor,"units":"m","controllerVerified":false});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(info.as_object().unwrap().clone());
+        Ok(value)
+    }
+    pub fn check(&self, t: &Terrain, p: &Physics, r: &Check) -> Result<Value> {
+        let ticket = &r.ticket;
+        if ticket.mesh_revision != self.revision {
+            return Ok(
+                json!({"valid":false,"changed":true,"reason":"meshChanged","meshRevision":self.revision}),
+            );
+        }
+        let v = View::new(self, t, p, &ticket.profile, ticket.actor.as_deref())?;
+        let hit = ticket.verify(&v, r.from_index)?;
+        Ok(
+            json!({"valid":hit.is_none(),"changed":v.revision!=ticket.navigation_revision,
+          "navigationRevision":v.revision,"meshRevision":self.revision,"fromIndex":r.from_index,
+          "invalidatedAt":hit.as_ref().map(|a|a.0),"reason":hit.as_ref().map(|a|&a.1.reason),
+          "blocked":hit.as_ref().map(|a|&a.1)}),
+        )
+    }
+}

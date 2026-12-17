@@ -1,0 +1,996 @@
+//! Retained layout, paint and semantic tree. The same transforms and clip
+//! rectangles feed hit testing, diagnostics, accessibility and the GPU pass.
+use super::{
+    css::{Motion, Target},
+    layout::{Paint, Text},
+    package::Package,
+    text::Paragraph,
+    *,
+};
+pub use crate::editing::Selection;
+use glam::{Affine2, Mat4, Vec2, Vec3};
+use std::rc::Rc;
+use taffy::prelude::*;
+#[derive(Clone, Copy, Default, Debug, Serialize, PartialEq)]
+pub struct Box2 {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+impl Box2 {
+    pub fn from_min(a: Vec2, b: Vec2) -> Self {
+        Self {
+            x: a.x,
+            y: a.y,
+            width: (b.x - a.x).max(0.),
+            height: (b.y - a.y).max(0.),
+        }
+    }
+    pub fn lo(self) -> Vec2 {
+        Vec2::new(self.x, self.y)
+    }
+    pub fn hi(self) -> Vec2 {
+        self.lo() + self.size()
+    }
+    pub fn size(self) -> Vec2 {
+        Vec2::new(self.width, self.height)
+    }
+    pub fn center(self) -> Vec2 {
+        self.lo() + self.size() * 0.5
+    }
+    pub fn area(self) -> f32 {
+        self.width * self.height
+    }
+    pub fn coords(self) -> [f32; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
+    pub fn scale(self, s: f32) -> Self {
+        Self {
+            x: self.x * s,
+            y: self.y * s,
+            width: self.width * s,
+            height: self.height * s,
+        }
+    }
+    pub fn contains(self, p: Vec2) -> bool {
+        self.lo().cmple(p).all() && p.cmplt(self.hi()).all()
+    }
+    pub fn intersect(self, b: Self) -> Self {
+        Self::from_min(self.lo().max(b.lo()), self.hi().min(b.hi()))
+    }
+    pub fn transformed(self, m: Affine2) -> Self {
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for pt in [
+            self.lo(),
+            self.hi(),
+            Vec2::new(self.x, self.hi().y),
+            Vec2::new(self.hi().x, self.y),
+        ] {
+            let q = m.transform_point2(pt);
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        Self::from_min(lo, hi)
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Measure {
+    Text(String, Text),
+    Image([u32; 2]),
+}
+#[derive(Clone)]
+pub struct Node {
+    pub id: String,
+    pub tag: String,
+    pub role: String,
+    pub text: String,
+    pub edit_value: Option<String>,
+    pub(crate) field: Option<Box<editing::Field>>,
+    pub semantic_hidden: bool,
+    pub props: Value,
+    pub parent: Option<usize>,
+    pub path: String,
+    pub style: Fields,
+    pub paint: Paint,
+    pub focusable: bool,
+    pub disabled: bool,
+    pub scope: usize,
+    pub visible: bool,
+    pub alpha: f32,
+    pub picking: bool,
+    pub layer: i32,
+    pub tab: i32,
+    pub content: Box2,
+    pub bounds: Box2,
+    pub clip: Box2,
+    pub local: Box2,
+    pub matrix: Affine2,
+    pub panel: Option<Rc<crate::panel::Panel>>,
+    pub panel_clip: Box2,
+    pub depth: Option<f32>,
+    pub scroll: f32,
+    pub scroll_limit: f32,
+    pub paragraph: Option<Rc<Paragraph>>,
+    pub handle: NodeId,
+}
+impl Node {
+    pub fn flag(&self, k: &str) -> bool {
+        self.props[k].as_bool().unwrap_or(false)
+    }
+    pub fn attr(&self, k: &str) -> Option<&str> {
+        self.props[k].as_str()
+    }
+    pub fn hit(&self, p: Vec2) -> bool {
+        if !self.visible
+            || !self.picking
+            || !self.bounds.contains(p)
+            || !self.clip.contains(p)
+            || self.matrix.matrix2.determinant().abs() <= 1e-8
+        {
+            return false;
+        }
+        let point = if let Some(surface) = &self.panel {
+            let Some(local) = surface.unproject(p) else {
+                return false;
+            };
+            if !self.panel_clip.contains(local) {
+                return false;
+            }
+            local
+        } else {
+            p
+        };
+        self.local
+            .contains(self.matrix.inverse().transform_point2(point))
+    }
+    pub fn action(&self) -> bool {
+        self.focusable
+            || self.props.get("action").is_some()
+            || self.flag("draggable")
+            || self.flag("dropTarget")
+            || self.props.get("onPointerDown").is_some()
+            || self.props.get("onPointerUp").is_some()
+            || self.props.get("onDrag").is_some()
+            || self.props.get("onPress").is_some()
+            || self.props.get("onDrop").is_some()
+    }
+    pub fn label(&self) -> &str {
+        self.attr("aria-label")
+            .or_else(|| self.attr("label"))
+            .unwrap_or(&self.text)
+    }
+}
+struct Kept {
+    handle: NodeId,
+    measure: Option<Measure>,
+    children: Vec<NodeId>,
+    motion: Motion,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Contact {
+    pub target: String,
+    pub drag: bool,
+}
+#[derive(Default, Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Interaction {
+    pub focus: String,
+    pub hover: String,
+    pub active: String,
+    pub capture: String,
+    pub drag: String,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub contacts: Map<String, Contact>,
+    pub text: Fields,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub selections: Map<String, Selection>,
+    pub scroll: Map<String, f32>,
+    pub pointer: [f32; 2],
+    pub composing: String,
+}
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub(crate) panels: Vec<Rc<crate::panel::Panel>>,
+    pub lookup: Map<String, usize>,
+    pub stack: Vec<usize>,
+    pub modal: Option<usize>,
+    pub order: Vec<usize>,
+    layout: TaffyTree<Measure>,
+    root: NodeId,
+    retained: Map<String, Kept>,
+    pub updated: usize,
+    pub viewport: Viewport,
+    pub dirty: bool,
+    pub time: f32,
+}
+impl Default for Tree {
+    fn default() -> Self {
+        let mut layout = TaffyTree::new();
+        let root = layout.new_leaf(Style::default()).unwrap();
+        Self {
+            nodes: vec![],
+            panels: vec![],
+            stack: vec![],
+            modal: None,
+            order: vec![],
+            lookup: Map::new(),
+            layout,
+            root,
+            retained: Map::new(),
+            viewport: Viewport::default(),
+            updated: 0,
+            dirty: true,
+            time: 0.,
+        }
+    }
+}
+struct Context<'a> {
+    package: &'a Package,
+    input: &'a Interaction,
+    strings: &'a Fields,
+    time: f32,
+    ancestors: Vec<Target>,
+}
+fn inline(props: &Value) -> Result<Fields> {
+    let Some(style) = props.get("style") else {
+        return Ok(Fields::new());
+    };
+    if let Some(s) = style.as_str() {
+        return css::declarations(s, 1);
+    }
+    let mut out = Fields::new();
+    for (k, v) in style
+        .as_object()
+        .ok_or("style needs a record or declaration list")?
+    {
+        if v.is_null() {
+            continue;
+        }
+        let mut key = String::new();
+        for c in k.chars() {
+            if c.is_ascii_uppercase() {
+                key.push('-')
+            }
+            key.push(c.to_ascii_lowercase())
+        }
+        if !css::property(&key) {
+            return Err(format!("unknown inline style {k}"));
+        }
+        out.insert(
+            key,
+            if let Some(s) = v.as_str() {
+                s.into()
+            } else if v.is_number() {
+                v.to_string()
+            } else {
+                return Err(format!("invalid inline style {k}"));
+            },
+        );
+    }
+    Ok(out)
+}
+fn role(tag: &str) -> &str {
+    match tag {
+        "button" => "button",
+        "screen" => "region",
+        "text" => "text",
+        "heading" => "heading",
+        "input" => "textbox",
+        "image" => "img",
+        "list" => "list",
+        "item" => "listitem",
+        "dialog" => "dialog",
+        "meter" => "meter",
+        "label" => "label",
+        "status" => "status",
+        "slider" => "slider",
+        "checkbox" => "checkbox",
+        "switch" => "switch",
+        "radio" => "radio",
+        _ => "group",
+    }
+}
+fn failure(e: taffy::TaffyError) -> String {
+    e.to_string()
+}
+impl Tree {
+    pub fn get(&self, id: &str) -> Option<&Node> {
+        self.lookup.get(id).map(|i| &self.nodes[*i])
+    }
+    pub fn ancestors(&self, id: &str) -> Vec<usize> {
+        let mut v = vec![];
+        let mut curr = self.lookup.get(id).copied();
+        while let Some(i) = curr {
+            v.push(i);
+            curr = self.nodes[i].parent
+        }
+        v
+    }
+    pub fn in_scope(&self, n: &Node) -> bool {
+        self.modal.is_none_or(|k| n.scope == k)
+    }
+    pub fn target(&self, point: Vec2) -> Option<&Node> {
+        for &i in self.order.iter().rev() {
+            let n = &self.nodes[i];
+            if !self.in_scope(n) || !n.hit(point) {
+                continue;
+            }
+            for j in self.ancestors(&n.id) {
+                let a = &self.nodes[j];
+                if a.action() {
+                    return Some(a);
+                }
+            }
+            if n.flag("block")
+                || n.paint.bg[3] > 0.01
+                || n.paint.gradient.is_some_and(|(_, end)| end[3] > 0.01)
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+    pub fn tabs(&self) -> Vec<&Node> {
+        let mut nodes = self
+            .nodes
+            .iter()
+            .filter(|n| self.in_scope(n) && n.focusable && !n.disabled && n.visible && n.tab >= 0)
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|n| if n.tab == 0 { i32::MAX } else { n.tab });
+        nodes
+    }
+    fn mount(
+        &mut self,
+        value: &Value,
+        parent: Option<usize>,
+        index: usize,
+        ctx: &mut Context,
+    ) -> Result<NodeId> {
+        if self.nodes.len() >= 1024 || ctx.ancestors.len() > 24 {
+            return Err("interface tree exceeds 1024 nodes or 24 levels".into());
+        }
+        let tag = value["tag"]
+            .as_str()
+            .ok_or("view should return JSX elements")?;
+        let props = &value["props"];
+        let path = value["source"].as_str().unwrap_or("injected");
+        let key = props["key"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| props["key"].as_i64().map(|n| n.to_string()))
+            .unwrap_or_else(|| format!("{tag}{index}"));
+        let id = props["id"].as_str().map(str::to_string).unwrap_or_else(|| {
+            format!(
+                "{}/{}",
+                parent.map(|j| &*self.nodes[j].id).unwrap_or("root"),
+                key
+            )
+        });
+        let ix = self.nodes.len();
+        if id.is_empty()
+            || id.len() > 192
+            || id.chars().any(char::is_control)
+            || self.lookup.insert(id.clone(), ix).is_some()
+        {
+            return Err(format!("{path} invalid or duplicate node id {id}"));
+        }
+        let disabled = props["disabled"] == true
+            || props["aria-disabled"] == true
+            || props["aria-disabled"] == "true"
+            || parent.is_some_and(|i| self.nodes[i].disabled);
+        let semantic_hidden = props["aria-hidden"] == true
+            || props["aria-hidden"] == "true"
+            || parent.is_some_and(|i| self.nodes[i].semantic_hidden);
+        let target = Target {
+            tag: tag.into(),
+            id: id.clone(),
+            class: props["class"].as_str().unwrap_or("").into(),
+            focus: ctx.input.focus == id,
+            hover: ctx.input.hover == id,
+            active: ctx.input.active == id || ctx.input.contacts.values().any(|c| c.target == id),
+            disabled,
+            selected: props["selected"] == true,
+        };
+        let empty = Fields::new();
+        let inherited = parent.map(|i| &self.nodes[i].style).unwrap_or(&empty);
+        let props_inline = inline(props).map_err(|e| format!("{path} {id} {e}"))?;
+        let base = ctx
+            .package
+            .sheet
+            .resolve(
+                &target,
+                &ctx.ancestors,
+                inherited,
+                &props_inline,
+                &self.viewport,
+            )
+            .map_err(|e| format!("{path} {id} {e}"))?;
+        let kept = self.retained.entry(id.clone()).or_insert_with(|| Kept {
+            handle: self.layout.new_leaf(Style::default()).unwrap(),
+            measure: None,
+            children: vec![],
+            motion: Motion::new(ctx.time),
+        });
+        let style = kept
+            .motion
+            .sample(
+                &ctx.package.sheet,
+                base,
+                ctx.time,
+                self.viewport.reduced_motion,
+            )
+            .map_err(|e| format!("{path} {id} {e}"))?;
+        let (mut box_style, paint) =
+            layout::compute(&style, &self.viewport, tag).map_err(|e| format!("{path} {id} {e}"))?;
+        if props.get("world").is_some() || props.get("surface").is_some() {
+            if props.get("surface").is_some()
+                && (props.get("world").is_some() || ctx.package.config.plane.is_some())
+            {
+                return Err(format!(
+                    "{path} {id} use a surface in a spatial view without a billboard anchor"
+                ));
+            }
+            // Treat projected labels as independent boxes with intrinsic size.
+            // A flex parent must never stretch a label across the viewport.
+            box_style.position = Position::Absolute;
+            box_style.align_self = Some(AlignItems::Start);
+            box_style.justify_self = Some(AlignItems::Start);
+        } else if parent.is_none() {
+            // A fragment may contribute absolutely positioned siblings of
+            // the screen. Keep their intrinsic dimensions so an anchored
+            // label or button does not become another full-screen layer.
+            let overlay = tag != "screen" && box_style.position == Position::Absolute;
+            box_style.position = Position::Absolute;
+            if !overlay && !style.contains_key("width") {
+                box_style.size.width = percent(1_f32)
+            }
+            if !overlay && !style.contains_key("height") {
+                box_style.size.height = percent(1_f32)
+            }
+        }
+        let handle = kept.handle;
+        let mut updated = false;
+        if self.layout.style(handle).map_err(failure)? != &box_style {
+            self.layout.set_style(handle, box_style).map_err(failure)?;
+            updated = true
+        }
+        let mut text = value["text"].as_str().unwrap_or("").to_owned();
+        if let Some(key) = props["stringKey"].as_str() {
+            text = ctx.strings.get(key).cloned().unwrap_or_else(|| {
+                if text.is_empty() {
+                    key.to_owned()
+                } else {
+                    text
+                }
+            })
+        }
+        let transform = style.get("text-transform").map(String::as_str);
+        let mut edit_value = None;
+        let mut field = None;
+        if tag == "input" {
+            let value = editing::single_line(
+                props["value"]
+                    .as_str()
+                    .or_else(|| ctx.input.text.get(&id).map(String::as_str))
+                    .unwrap_or(""),
+            );
+            if value.len() > editing::MAX_BYTES {
+                return Err(format!("{path} {id} text input exceeds 4 KiB"));
+            }
+            let (display, editor) = editing::Field::build(
+                &value,
+                ctx.input.selections.get(&id).copied(),
+                ctx.input.focus == id,
+                &ctx.input.composing,
+                props["placeholder"].as_str().unwrap_or_default(),
+                transform,
+            );
+            text = display;
+            edit_value = Some(value);
+            field = Some(Box::new(editor));
+        } else {
+            match transform {
+                Some("uppercase") => text = text.to_uppercase(),
+                Some("lowercase") => text = text.to_lowercase(),
+                _ => {}
+            }
+        }
+        if text.len() > 8192 {
+            return Err(format!("{path} {id} text exceeds 8192 bytes"));
+        }
+        let measure = if let Some(src) = props["src"].as_str() {
+            Some(Measure::Image(
+                ctx.package
+                    .images
+                    .get(src)
+                    .ok_or_else(|| format!("{path} unknown image {src}"))?
+                    .size,
+            ))
+        } else if !text.is_empty() || field.is_some() {
+            Some(Measure::Text(text.clone(), paint.text.clone()))
+        } else {
+            None
+        };
+        if measure != kept.measure {
+            self.layout
+                .set_node_context(handle, measure.clone())
+                .map_err(failure)?;
+            kept.measure = measure;
+            updated = true
+        }
+        let tab = props["tabIndex"].as_i64().unwrap_or(0).clamp(-1, 65535) as i32;
+        let role = props["role"].as_str().unwrap_or_else(|| role(tag));
+        crate::widgets::check(role, props).map_err(|e| format!("{path} {id} {e}"))?;
+        let focusable = !semantic_hidden
+            && props["focusable"].as_bool().unwrap_or(
+                matches!(
+                    role,
+                    "button"
+                        | "textbox"
+                        | "slider"
+                        | "link"
+                        | "option"
+                        | "checkbox"
+                        | "tab"
+                        | "radio"
+                        | "switch"
+                        | "menuitem"
+                ) || props.get("tabIndex").is_some(),
+            );
+        let scope = if parent.is_none() || props["modal"] == true || tag == "dialog" {
+            self.stack.push(ix);
+            if props["modal"] == true || tag == "dialog" {
+                self.modal = Some(ix)
+            }
+            ix
+        } else {
+            self.nodes[parent.unwrap()].scope
+        };
+        let layer = paint
+            .layer
+            .saturating_add(parent.map_or(0, |p| self.nodes[p].layer));
+        self.nodes.push(Node {
+            id: id.clone(),
+            tag: tag.into(),
+            role: role.into(),
+            text,
+            edit_value,
+            field,
+            semantic_hidden,
+            props: props.clone(),
+            parent,
+            path: path.into(),
+            style,
+            paint,
+            focusable,
+            disabled,
+            scope,
+            tab,
+            visible: false,
+            picking: false,
+            alpha: 1.,
+            layer,
+            content: Box2::default(),
+            bounds: Box2::default(),
+            clip: Box2::default(),
+            local: Box2::default(),
+            matrix: Affine2::IDENTITY,
+            panel: None,
+            panel_clip: Box2::default(),
+            depth: None,
+            scroll: ctx.input.scroll.get(&id).copied().unwrap_or(0.),
+            scroll_limit: 0.,
+            paragraph: None,
+            handle,
+        });
+        ctx.ancestors.push(target);
+        let mut children = vec![];
+        if let Some(kids) = value["children"].as_array() {
+            for (i, child) in kids.iter().enumerate() {
+                children.push(self.mount(child, Some(ix), i, ctx)?);
+            }
+        }
+        ctx.ancestors.pop();
+        let kept = self.retained.get_mut(&id).unwrap();
+        if kept.children != children {
+            self.layout
+                .set_children(handle, &children)
+                .map_err(failure)?;
+            kept.children = children;
+            updated = true
+        }
+        if updated {
+            self.updated += 1
+        }
+        Ok(handle)
+    }
+    pub fn resolve(
+        &mut self,
+        package: &mut Package,
+        tree: &Value,
+        input: &Interaction,
+        strings: &Fields,
+        view: Viewport,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+    ) -> Result<()> {
+        self.nodes.clear();
+        self.panels.clear();
+        self.lookup.clear();
+        self.stack.clear();
+        self.order.clear();
+        self.modal = None;
+        self.updated = 0;
+        self.time = time;
+        view.validate()?;
+        let [width, height] = view.logical();
+        let safe = view.safe_area.map(|v| v / view.scale);
+        let content = Size {
+            width: (width - safe[1] - safe[3]).max(1.),
+            height: (height - safe[0] - safe[2]).max(1.),
+        };
+        self.viewport = view;
+        let mut context = Context {
+            package,
+            input,
+            strings,
+            time,
+            ancestors: vec![],
+        };
+        let mut screens = vec![];
+        for (idx, v) in tree
+            .as_array()
+            .ok_or("expected a list of screens")?
+            .iter()
+            .enumerate()
+        {
+            if v.is_null() || v == false {
+                continue;
+            }
+            screens.push(self.mount(v, None, idx, &mut context)?);
+        }
+        let root_style = Style {
+            size: Size {
+                width: length(content.width),
+                height: length(content.height),
+            },
+            ..Default::default()
+        };
+        if self.layout.style(self.root).map_err(failure)? != &root_style {
+            self.layout
+                .set_style(self.root, root_style)
+                .map_err(failure)?
+        }
+        if self.layout.children(self.root).map_err(failure)? != screens {
+            self.layout
+                .set_children(self.root, &screens)
+                .map_err(failure)?
+        }
+        self.retained.retain(|k, v| {
+            if self.lookup.contains_key(k) {
+                return true;
+            }
+            let _ = self.layout.remove(v.handle);
+            false
+        });
+        self.layout
+            .compute_layout_with_measure(
+                self.root,
+                Size {
+                    width: length(content.width),
+                    height: length(content.height),
+                },
+                |known, available, _, ctx, _| {
+                    let cap = match available.width {
+                        AvailableSpace::Definite(w) => w,
+                        AvailableSpace::MinContent => 0.,
+                        AvailableSpace::MaxContent => f32::INFINITY,
+                    };
+                    let [w, h] = match ctx {
+                        Some(Measure::Text(text, style)) => {
+                            package
+                                .fonts
+                                .paragraph(text, style, known.width.unwrap_or(cap))
+                                .size
+                        }
+                        Some(Measure::Image([w, h])) => {
+                            let ar = *w as f32 / *h as f32;
+                            let w = known
+                                .width
+                                .or_else(|| known.height.map(|v| v * ar))
+                                .unwrap_or(*w as f32)
+                                .min(if cap > 0. { cap } else { f32::INFINITY });
+                            [w, w / ar]
+                        }
+                        None => [0., 0.],
+                    };
+                    Size {
+                        width: known.width.unwrap_or(w),
+                        height: known.height.unwrap_or(h),
+                    }
+                },
+            )
+            .map_err(failure)?;
+        let screen = Box2 {
+            x: 0.,
+            y: 0.,
+            width,
+            height,
+        };
+        let root = Affine2::from_translation(Vec2::new(safe[3], safe[0]));
+        for i in 0..self.nodes.len() {
+            let (before, after) = self.nodes.split_at_mut(i);
+            let n = &mut after[0];
+            let parent = n.parent.map(|i| &before[i]);
+            let b = self.layout.layout(n.handle).map_err(failure)?;
+            let size = Vec2::new(b.size.width, b.size.height);
+            let pos = Vec2::new(b.location.x, b.location.y);
+            n.local = Box2::from_min(Vec2::ZERO, size);
+            let mut parent_matrix = parent.map_or(root, |p| {
+                p.matrix * Affine2::from_translation(Vec2::new(0., -p.scroll))
+            });
+            n.alpha = parent.map_or(1., |p| p.alpha) * n.paint.alpha;
+            n.picking = n.paint.interactive && parent.is_none_or(|p| p.picking);
+            n.clip = parent.map_or(screen, |p| {
+                if p.paint.clip {
+                    p.clip.intersect(p.bounds)
+                } else {
+                    p.clip
+                }
+            });
+            let tr = n.paint.transform;
+            let pivot = Vec2::from_array(tr.pivot) * size;
+            let mut translate = pos;
+            for (j, (v, relative)) in tr.translate.into_iter().enumerate() {
+                translate[j] += if relative { v * size[j] } else { v }
+            }
+            let mut projected = true;
+            n.depth = parent.and_then(|p| p.depth);
+            if let Some(p) = parent.filter(|p| p.panel.is_some()) {
+                if n.props.get("surface").is_some() || n.props.get("world").is_some() {
+                    return Err(format!(
+                        "{} {} nested world anchors are unavailable on a surface",
+                        n.path, n.id
+                    ));
+                }
+                n.panel = p.panel.clone();
+                n.panel_clip = if p.paint.clip {
+                    p.panel_clip.intersect(p.local.transformed(p.matrix))
+                } else {
+                    p.panel_clip
+                };
+            } else if n.props.get("surface").is_some() {
+                let panel = Rc::new(
+                    crate::panel::Panel::build(
+                        &n.id,
+                        self.panels.len(),
+                        &n.props,
+                        n.local,
+                        n.clip,
+                        [width, height],
+                        matrix,
+                    )
+                    .map_err(|e| format!("{} {} {e}", n.path, n.id))?,
+                );
+                projected = panel.hidden.is_none();
+                n.depth = panel.depth;
+                n.panel_clip = n.local;
+                n.panel = Some(panel.clone());
+                self.panels.push(panel);
+                translate -= pos;
+                parent_matrix = Affine2::IDENTITY;
+            } else if let Some(world) = n.props.get("world") {
+                let anchor: [f32; 3] = serde_json::from_value(world.clone())
+                    .map_err(|_| "world anchors need three coordinates")?;
+                if let Some(matrix) = matrix {
+                    let vp = Mat4::from_cols_array(&matrix);
+                    let p = vp * Vec3::from_array(anchor).extend(1.);
+                    // Reject behind-camera anchors before the perspective
+                    // divide. Their x/y may be arbitrarily far from the view
+                    // when the camera crosses the anchor plane. Invisible
+                    // subtrees still need a finite layout for inspection.
+                    projected = p.is_finite()
+                        && p.w > f32::EPSILON
+                        && p.z >= 0.
+                        && p.z <= p.w
+                        && p.x.abs() <= p.w * 1024.
+                        && p.y.abs() <= p.w * 1024.;
+                    let ndc = if projected {
+                        p.truncate() / p.w
+                    } else {
+                        Vec3::ZERO
+                    };
+                    if n.attr("depth") != Some("always") {
+                        n.depth = Some(ndc.z)
+                    }
+                    let base = Vec2::new((0.5 + ndc.x * 0.5) * width, (0.5 - ndc.y * 0.5) * height);
+                    let scale = if let Some(m) = n.props["meters"].as_f64().filter(|_| projected) {
+                        let dx = (vp.row(0).truncate().length() * width * 0.5 * m as f32
+                            / p.w.max(0.01))
+                            / size.x.max(1.);
+                        dx.clamp(0.01, 100.)
+                    } else {
+                        1.
+                    };
+                    parent_matrix =
+                        Affine2::from_scale_angle_translation(Vec2::splat(scale), 0., base);
+                    translate -= pos + size * 0.5;
+                } else {
+                    projected = false
+                }
+            }
+            n.matrix = parent_matrix
+                * Affine2::from_scale_angle_translation(
+                    Vec2::from_array(tr.scale),
+                    tr.radians,
+                    translate + pivot,
+                )
+                * Affine2::from_translation(-pivot);
+            if n.matrix.matrix2 == glam::Mat2::IDENTITY && n.paragraph.is_none() {
+                let scale = self.viewport.pixel_ratio * self.viewport.scale;
+                n.matrix.translation = (n.matrix.translation * scale).round() / scale;
+            }
+            n.bounds = if let Some(panel) = &n.panel {
+                n.clip = n
+                    .clip
+                    .intersect(panel.bounds(n.panel_clip, Affine2::IDENTITY));
+                panel.bounds(n.local, n.matrix)
+            } else {
+                n.local.transformed(n.matrix)
+            };
+            if !n
+                .bounds
+                .coords()
+                .iter()
+                .all(|v| v.is_finite() && v.abs() < 1e8)
+            {
+                return Err(format!("invalid transform for {}", n.id));
+            }
+            n.visible = projected
+                && n.paint.visible
+                && n.alpha > 0.001
+                && parent.is_none_or(|p| p.visible)
+                && n.bounds.intersect(n.clip).area() > 0.;
+            let l = b.padding.left + b.border.left;
+            let t = b.padding.top + b.border.top;
+            n.content = Box2::from_min(
+                Vec2::new(l, t),
+                size - Vec2::new(
+                    b.padding.right + b.border.right,
+                    b.padding.bottom + b.border.bottom,
+                ),
+            );
+            n.scroll_limit = (b.content_size.height - b.size.height + b.border.bottom).max(0.);
+            n.scroll = n.scroll.clamp(0., n.scroll_limit);
+            if !n.text.is_empty() || n.field.is_some() {
+                let paragraph = package
+                    .fonts
+                    .paragraph(&n.text, &n.paint.text, n.content.width);
+                if let Some(field) = &mut n.field {
+                    field.layout(
+                        &paragraph.lines[0],
+                        &n.paint.text,
+                        n.content,
+                        paragraph.size[1],
+                    );
+                }
+                n.paragraph = Some(paragraph);
+            }
+            self.order.push(i)
+        }
+        if self.modal.is_some_and(|i| !self.nodes[i].visible) {
+            self.modal = self.stack.iter().rev().copied().find(|i| {
+                self.nodes[*i].visible
+                    && (self.nodes[*i].tag == "dialog" || self.nodes[*i].flag("modal"))
+            })
+        }
+        self.order.sort_by_key(|i| {
+            (
+                self.modal == Some(self.nodes[*i].scope),
+                self.nodes[*i].layer,
+            )
+        });
+        self.dirty = false;
+        Ok(())
+    }
+    pub fn semantics(&self) -> Vec<Value> {
+        self.accessibility()
+    }
+    fn hit_point(&self, n: &Node) -> Option<[f32; 2]> {
+        if !n.visible || n.disabled || !n.action() || !self.in_scope(n) {
+            return None;
+        }
+        let b = n.bounds.intersect(n.clip);
+        for (x, y) in [
+            (0.5, 0.5),
+            (0.25, 0.5),
+            (0.75, 0.5),
+            (0.5, 0.25),
+            (0.5, 0.75),
+            (0.25, 0.25),
+            (0.75, 0.75),
+            (0.75, 0.25),
+            (0.25, 0.75),
+        ] {
+            let point = b.lo() + b.size() * Vec2::new(x, y);
+            if self.target(point).is_some_and(|r| r.id == n.id) {
+                return Some(point.to_array());
+            }
+        }
+        None
+    }
+    pub fn inspect(&self, input: &Interaction, start: usize, limit: usize, hidden: bool) -> Value {
+        let semantics = self.semantics();
+        let semantic = semantics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| Some((n["id"].as_str()?, (i, n))))
+            .collect::<Map<_, _>>();
+        let nodes = self
+            .nodes
+            .iter()
+            .filter(|n| n.visible || hidden)
+            .collect::<Vec<_>>();
+        let mut rows = vec![];
+        for n in nodes.iter().skip(start).take(limit) {
+            let id = &n.id;
+            let reading = semantic.get(id.as_str());
+            let picked = self.target(n.bounds.center());
+            let clipped = n.clip.intersect(n.bounds);
+            let overlaps = self
+                .nodes
+                .iter()
+                .filter(|r| {
+                    r.visible
+                        && r.parent == n.parent
+                        && r.id != *id
+                        && clipped.intersect(r.bounds.intersect(r.clip)).area() > 0.
+                })
+                .take(12)
+                .map(|r| &r.id)
+                .collect::<Vec<_>>();
+            let mut backdrop = None;
+            for k in self.ancestors(&n.id) {
+                let a = &self.nodes[k];
+                if a.attr("src").is_some()
+                    || a.paint.gradient.is_some()
+                    || a.alpha < 0.999
+                    || a.paint.bg[3] > 0. && a.paint.bg[3] < 0.999
+                {
+                    break;
+                }
+                if a.paint.bg[3] >= 0.999 {
+                    backdrop = Some(a.paint.bg);
+                    break;
+                }
+            }
+            let contrast=backdrop.filter(|_|n.paint.color[3]>=0.999).map_or_else(||json!({"ratio":null,"reason":"game pixels, image, gradient or alpha blending"}),|bg|{
+            let lum=|c:Color|c[..3].iter().zip([0.2126,0.7152,0.0722]).map(|(&v,k)|k*if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}).sum::<f32>();
+            let a=lum(n.paint.color);let b=lum(bg);
+            json!({"ratio":(a.max(b)+0.05)/(a.min(b)+0.05),"source":"sRGB foreground and opaque ancestor"})
+        });
+            let text = n.paragraph.as_ref();
+            let mut row = json!({"id":id,"role":n.role,"tag":n.tag,"source":n.path,"text":n.text,"stringKey":n.props["stringKey"],
+            "parent":n.parent.map(|i|&self.nodes[i].id),"command":n.props.get("action").or_else(||n.props.get("onPress")),
+            "props":n.props,"style":n.style,"textStyle":n.paint.text,"fontMissing":text.map(|t|&t.missing),"textSize":text.map(|t|t.size),
+            "overflow":text.is_some_and(|t|t.size[0]>n.content.width+1.||t.size[1]>n.content.height+1.),
+            "visible":n.visible,"alpha":n.alpha,"depth":n.depth,"focus":input.focus==*id,"focusable":n.focusable,
+            "surface":n.panel.as_ref().map(|p|p.inspect(n.local,n.matrix)),
+            "tabIndex":n.tab,"disabled":n.disabled,"screen":self.nodes[n.scope].id,"hit":picked.map(|v|v.id.as_str()),
+            "hitPoint":self.hit_point(n),"accessibleName":reading.map(|(_,v)|&v["name"]),"readingIndex":reading.map(|(i,_)|i),
+            "bounds":n.bounds,"physical":n.bounds.scale(self.viewport.scale*self.viewport.pixel_ratio),"clip":clipped,
+            "clipped":clipped.area()+0.5<n.bounds.area(),"overlaps":overlaps,"contrast":contrast,"scroll":n.scroll,"scrollMax":n.scroll_limit});
+            if let Some(field) = &n.field {
+                row["value"] = json!(n.edit_value);
+                row["selection"] = field.inspect(n);
+            }
+            rows.push(row);
+        }
+        json!({"backend":"rust-taffy","viewport":self.viewport,"stack":self.stack.iter().filter(|i|self.nodes[**i].visible).map(|i|&self.nodes[*i].id).collect::<Vec<_>>(),
+        "focus":input.focus,"capture":input.capture,"contacts":input.contacts,"hover":input.hover,"drag":input.drag,"total":nodes.len(),"rows":rows,"start":start,
+        "next":(nodes.len()>start+limit).then_some(start+limit),"tabOrder":self.tabs().iter().map(|n|&n.id).collect::<Vec<_>>(),
+        "readingOrder":semantics.iter().map(|v|&v["id"]).collect::<Vec<_>>(),"changedBoxes":self.updated,"timeMs":self.time})
+    }
+}

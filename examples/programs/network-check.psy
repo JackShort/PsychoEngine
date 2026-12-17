@@ -1,0 +1,49 @@
+// Two Periastron clients share one flight deck without editing game rules.
+const tag=ctx.task+"/net/"
+const room=await call("network.open",{
+  build:ctx.input.build,seed:41,snapshotTicks:2,maxPrediction:8,lagTicks:30,
+  seats:[
+    {axes:["moveX","moveY","lookX","lookY","lift","boost"],entities:["flight"]},
+    {axes:["track","fire"]}
+  ],requestKey:tag+"open"
+})
+const network=room.network
+const grant=room.handshake
+await call("network.join",{network,client:"pilot",seat:0,handshake:grant,
+  interest:{ids:["flight","foe0"]},requestKey:tag+"pilot"})
+const systems=await call("network.join",{network,client:"systems",seat:1,handshake:grant,
+  interest:{ids:["foe1"]},link:{seed:127,latency:1,jitter:1,loss:.24,retry:2},requestKey:tag+"systems"})
+await call("network.input",{network,client:"pilot",tick:1,sequence:1,delayTicks:9,
+  input:{moveX:.9,lift:.5},requestKey:tag+"delay"})
+await call("network.input",{network,client:"systems",tick:1,sequence:1,input:{track:1,fire:1},requestKey:tag+"remote"})
+await call("network.advance",{network,ticks:1,requestKey:tag+"first"})
+const fields=["/play/controls/moveX","/play/poses/flight/translation"]
+const predicted=await call("network.inspect",{network,client:"pilot",view:"predicted",fields})
+const actual=await call("network.inspect",{network,fields})
+if(predicted.world.tick!==1||predicted.world.digest===actual.world.digest||
+  predicted.fields[fields[0]].value!==900||actual.fields[fields[0]].status!=="missing")
+  throw new Error("Expected local prediction before the input reached the server")
+const settled=await call("network.advance",{network,ticks:15,settle:true,requestKey:tag+"sync"})
+const corrections=await call("network.history",{network,client:"pilot",kind:"rollback"})
+const clean=await call("network.compare",{network})
+if(settled.confirmedTick!==16||!settled.converged||!corrections.total||clean.mismatches)
+  throw new Error("Clients did not converge after the delayed input")
+const record=await call("network.recording",{network})
+await call("network.input",{network,client:"pilot",tick:17,input:{},requestKey:tag+"release"})
+await call("network.inject",{network,client:"pilot",tick:18,entity:"flight",
+  field:"translation.x",add:.125,requestKey:tag+"diagnostic"})
+const repaired=await call("network.advance",{network,ticks:12,settle:true,requestKey:tag+"repair"})
+const report=await call("network.compare",{network})
+const first=report.first
+const server=await call("network.recording",{network})
+const peer=await call("network.recording",{network,client:"pilot"})
+if(!repaired.converged||report.mismatches!==1||first.tick!==18||first.entity!=="flight"||
+    first.system!=="presentation"||first.component!=="Transform"||first.field!=="translation.x"||
+    server.recording.integrity!==peer.recording.integrity||server.eventHash!==peer.eventHash)
+  throw new Error("First divergent field or repaired ledger differs")
+if(!ctx.input.keepOpen)await call("network.close",{network,requestKey:tag+"close"})
+return {network,build:room.build,revision:room.revision,grant,ownership:systems.ownership,
+  speculative:predicted.fields,authoritative:actual.fields,rollback:corrections.rows[0],
+  beforeInjection:{tick:settled.confirmedTick,clients:settled.clients,digest:settled.server.digest,recording:record.recording.integrity},
+  first,afterRepair:{tick:repaired.confirmedTick,clients:repaired.clients,digest:repaired.server.digest,
+    eventHash:peer.eventHash,recording:peer.recording.integrity,converged:repaired.converged}}

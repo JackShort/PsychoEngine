@@ -1,0 +1,536 @@
+use super::*;
+use graph::{Edge, Polygon, Portal};
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Grid {
+    pub width: usize,
+    pub height: usize,
+    pub bounds: [f32; 4],
+    pub spacing: [f32; 2],
+}
+impl Grid {
+    pub fn new(c: &Config) -> Self {
+        let [x, z, r, b] = c.bounds;
+        let width = ((r - x) / c.cell).ceil() as usize;
+        let height = ((b - z) / c.cell).ceil() as usize;
+        Self {
+            width,
+            height,
+            bounds: c.bounds,
+            spacing: [(r - x) / width as f32, (b - z) / height as f32],
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.width * self.height
+    }
+    pub fn column(&self, p: Point) -> Option<usize> {
+        let [x, z, r, b] = self.bounds;
+        if p[0] < x || p[0] > r || p[2] < z || p[2] > b {
+            return None;
+        }
+        let col = (((p[0] - x) / self.spacing[0]) as usize).min(self.width - 1);
+        let row = (((p[2] - z) / self.spacing[1]) as usize).min(self.height - 1);
+        Some(row * self.width + col)
+    }
+    pub fn offset(&self, i: usize, x: i32, z: i32) -> Option<usize> {
+        let col = (i % self.width) as i32 + x;
+        let row = (i / self.width) as i32 + z;
+        if col < 0 || row < 0 || col >= self.width as i32 || row >= self.height as i32 {
+            return None;
+        }
+        Some(row as usize * self.width + col as usize)
+    }
+    pub fn centre(&self, i: usize) -> [f32; 2] {
+        [
+            self.bounds[0] + ((i % self.width) as f32 + 0.5) * self.spacing[0],
+            self.bounds[1] + ((i / self.width) as f32 + 0.5) * self.spacing[1],
+        ]
+    }
+}
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Stats {
+    samples: usize,
+    slope: usize,
+    submerged: usize,
+    boundary: usize,
+    ledge: usize,
+    blocked: usize,
+    headroom: usize,
+    void: usize,
+    pub accepted: usize,
+    pub connections: usize,
+    pub portals: usize,
+}
+#[derive(Debug)]
+pub(super) struct Span {
+    pub column: usize,
+    pub at: Point,
+    pub normal: Point,
+    pub support: String,
+    pub poly: u32,
+    pub first_edge: u32,
+    pub edges: Vec<Edge>,
+}
+#[derive(Debug)]
+pub(super) struct Layer {
+    pub grid: Grid,
+    pub profile: Profile,
+    pub spans: Vec<Span>,
+    pub columns: Vec<Vec<Cell>>,
+    pub polygons: Vec<Polygon>,
+    pub portals: Vec<Portal>,
+    pub links: Vec<std::result::Result<[Cell; 2], String>>,
+    pub stats: Stats,
+}
+impl Layer {
+    pub fn pick(&self, point: Point) -> Option<Cell> {
+        let column = self.grid.column(point)?;
+        self.columns[column]
+            .iter()
+            .copied()
+            .map(|n| {
+                let dy = (point[1] - self.spans[n as usize].at[1]).abs();
+                (n, dy)
+            })
+            .filter(|(_, dy)| *dy <= self.height_tolerance())
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+            .map(|p| p.0)
+    }
+    pub fn height_tolerance(&self) -> f32 {
+        let normal = self.profile.floor_normal();
+        let grade = (1. - normal * normal).max(0.).sqrt() / normal;
+        (0.5 * Vec2::from(self.grid.spacing).length() * grade + 0.06)
+            .max(self.profile.step_height + 0.06)
+    }
+    pub fn links_in_scope(&self, link: &Link) -> std::result::Result<[Cell; 2], String> {
+        if link.width < 2. * (self.profile.radius + self.profile.padding) {
+            return Err("insufficientWidth".into());
+        }
+        let a = self.pick(link.from).ok_or("missingFromLanding")?;
+        let b = self.pick(link.to).ok_or("missingToLanding")?;
+        if a == b {
+            return Err("sameLanding".into());
+        }
+        Ok([a, b])
+    }
+}
+
+#[derive(Debug)]
+pub struct Mesh {
+    pub config: Config,
+    pub revision: String,
+    pub(super) layers: BTreeMap<String, Layer>,
+    /// Poses whose geometry is baked into walkability. A moving body
+    /// belongs in the live index, never silently on a stale static surface.
+    pub(super) fixed: BTreeMap<String, (Point, [f32; 4])>,
+}
+impl Mesh {
+    pub fn from_project(p: &Project) -> Result<Option<Arc<Self>>> {
+        let Some(config) = p.game.host().and_then(|a| a.navigation.as_ref()) else {
+            return Ok(None);
+        };
+        let mut physics = Physics::new(p.game.host().unwrap().physics.clone())?;
+        let terrain = p.game.terrain();
+        for e in &p.scene.entities {
+            let Some(body) = &e.components.body else {
+                continue;
+            };
+            let transform = &e.components.transform;
+            let mut at = transform.translation;
+            at[1] += terrain.height(at[0], at[2]);
+            let q = glam::Quat::from_array(transform.rotation)
+                .normalize()
+                .to_array();
+            physics.insert(&e.id, body, at, q)?;
+        }
+        p.game.host().unwrap().cell_solids.install(&mut physics)?;
+        Ok(Some(Arc::new(Self::bake(
+            config,
+            terrain,
+            p.game.environment.water_y,
+            &physics,
+        )?)))
+    }
+    pub fn bake(
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+    ) -> Result<Self> {
+        config.validate()?;
+        if physics.config().plane.is_some() {
+            return Err(
+                "play.navigation requires a 3D physics world. Use moveAndSlide for planar movement"
+                    .into(),
+            );
+        }
+        terrain.validate()?;
+        if !water_y.is_finite() {
+            return Err("invalid navigation water level".into());
+        }
+        let mut live = BTreeSet::new();
+        for id in &config.blockers {
+            let body = physics
+                .body(id)
+                .ok_or_else(|| format!("unknown navigation blocker {id}"))?;
+            if body.sensor {
+                return Err(format!("navigation ignores sensors, including {id}"));
+            }
+            live.insert(id.as_str());
+        }
+        for link in &config.links {
+            if let Some(id) = &link.body {
+                let b = physics
+                    .body(id)
+                    .ok_or_else(|| format!("{} references missing body {id}", link.id))?;
+                if b.sensor || link.kind == Kind::Platform && b.kind != BodyKind::Kinematic {
+                    return Err(format!(
+                        "{} needs a solid gate or kinematic platform",
+                        link.id
+                    ));
+                }
+                live.insert(id);
+            }
+        }
+        let mut fixed = BTreeMap::new();
+        for (id, pose) in physics.poses() {
+            let b = physics.body(id).unwrap();
+            if b.kind == BodyKind::Static && !b.sensor && pose.enabled && !live.contains(id) {
+                fixed.insert(id.to_string(), (pose.translation, pose.rotation));
+            }
+        }
+        let shapes = fixed
+            .keys()
+            .map(|id| physics.body(id).unwrap())
+            .collect::<Vec<_>>();
+        let revision = crate::fingerprint(&(
+            if shapes.iter().any(|b| matches!(b.shape,Shape::Compound{..})) { "walk-2-compound" } else { "walk-1" },
+            config,
+            terrain,
+            water_y,
+            physics.config().terrain_layer,
+            &fixed,
+            shapes,
+        ));
+        let index = physics.query_index_where(|id, _, _| fixed.contains_key(id));
+        let simple = fixed
+            .keys()
+            .any(|id| matches!(physics.body(id).unwrap().shape, Shape::Mesh { .. } | Shape::Compound { .. }))
+            .then(|| {
+                physics.query_index_where(|id, b, _| {
+                    fixed.contains_key(id) && !matches!(b.shape, Shape::Mesh { .. } | Shape::Compound { .. })
+                })
+            });
+        let water = crate::water::Field::new(terrain, water_y, None);
+        let grid = Grid::new(config);
+        let mut layers = BTreeMap::new();
+        let mut count = 0;
+        for (name, profile) in &config.profiles {
+            let mut layer = Layer {
+                grid,
+                profile: profile.clone(),
+                spans: vec![],
+                columns: vec![vec![]; grid.count()],
+                polygons: vec![],
+                portals: vec![],
+                links: vec![],
+                stats: Stats::default(),
+            };
+            let context = Context {
+                terrain,
+                index: &index,
+                simple: simple.as_ref(),
+                water: &water,
+                empty: fixed.is_empty(),
+                ground: profile.mask & physics.config().terrain_layer != 0,
+            };
+            context.floors(&mut layer, MAX_CELLS - count)?;
+            count += layer.spans.len();
+            layer.connect(&context, config)?;
+            layer.merge();
+            layers.insert(name.clone(), layer);
+        }
+        Ok(Self {
+            config: config.clone(),
+            revision,
+            layers,
+            fixed,
+        })
+    }
+    pub(super) fn layer(&self, name: &str) -> Result<&Layer> {
+        self.layers
+            .get(name)
+            .ok_or_else(|| format!("unknown navigation profile {name}"))
+    }
+}
+pub(super) struct Context<'a> {
+    pub terrain: &'a Terrain,
+    pub index: &'a QueryIndex<'a>,
+    simple: Option<&'a QueryIndex<'a>>,
+    pub water: &'a crate::water::Field<'a>,
+    pub empty: bool,
+    pub ground: bool,
+}
+
+/// A short vertical cast is used both for support along a portal and
+/// verifying where a moving platform actually is at the start of the tick.
+pub(super) fn support(
+    index: &QueryIndex<'_>,
+    terrain: &Terrain,
+    p: &Profile,
+    at: Point,
+    depth: f32,
+    ignore: Option<&str>,
+) -> Result<Option<Hit>> {
+    let mut filter = p.filter(ignore);
+    filter.limit = 8;
+    let query = PhysicsQuery::Ray {
+        origin: [at[0], at[1] + depth, at[2]],
+        direction: [0., -1., 0.],
+        distance: 2. * depth,
+        filter,
+    };
+    Ok(index
+        .query(terrain, &query)?
+        .into_iter()
+        .find(|h| h.normal[1] + 0.0001 >= p.floor_normal()))
+}
+
+pub(super) fn blocked(
+    index: &QueryIndex<'_>,
+    terrain: &Terrain,
+    p: &Profile,
+    from: Point,
+    to: Point,
+    ignore: Option<&str>,
+) -> Result<Option<Hit>> {
+    let (shape, lift) = p.shape();
+    let translation = [from[0], from[1] + lift, from[2]];
+    let filter = p.filter(ignore);
+    let query = if from == to {
+        PhysicsQuery::Overlap {
+            shape,
+            translation,
+            rotation: UNIT,
+            filter,
+        }
+    } else {
+        PhysicsQuery::Sweep {
+            shape,
+            translation,
+            rotation: UNIT,
+            displacement: (Vec3::from(to) - Vec3::from(from)).to_array(),
+            filter,
+        }
+    };
+    Ok(index.query(terrain, &query)?.into_iter().next())
+}
+
+impl Context<'_> {
+    fn flooded(&self, p: &Profile, at: Point) -> bool {
+        let limit = p.wade_depth.unwrap_or(self.terrain.wade_depth);
+        self.water
+            .rest_height(at[0], at[2])
+            .is_some_and(|h| h - at[1] > limit + 0.0001)
+    }
+    pub fn grade(&self, p: &Profile, at: Point) -> bool {
+        if !self.ground || !p.terrain || self.terrain.form == Landform::Void {
+            return false;
+        }
+        let [x, y, z] = at;
+        let terrain = self.terrain;
+        let height = terrain.height(x, z);
+        let depth = p.step_height.max(0.08) + 0.08;
+        (y - height).abs() <= depth
+            && terrain.normal(x, z).y + 0.0001 >= p.floor_normal()
+            && !self.flooded(p, [x, height, z])
+    }
+    fn footprint(&self, p: &Profile, at: Point, normal: Point) -> Result<bool> {
+        let r = p.support_radius.unwrap_or(p.radius * 0.5);
+        if r <= 0. {
+            return Ok(true);
+        }
+        let d = r * std::f32::consts::FRAC_1_SQRT_2;
+        // Sample the tread plane on both sides of a seam. Adjacent shapes
+        // and nearby ground can supply support under a short stair.
+        for [u, v] in [
+            [r, 0.],
+            [-r, 0.],
+            [0., r],
+            [0., -r],
+            [d, d],
+            [d, -d],
+            [-d, d],
+            [-d, -d],
+        ] {
+            let y = at[1] - (u * normal[0] + v * normal[2]) / normal[1];
+            let point = [at[0] + u, y, at[2] + v];
+            if self.grade(p, point) {
+                continue;
+            }
+            let Some(hit) = support(
+                self.index,
+                self.terrain,
+                p,
+                point,
+                p.step_height.max(0.025) + 0.04,
+                None,
+            )?
+            else {
+                return Ok(false);
+            };
+            if self.flooded(p, hit.point) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn floors(&self, layer: &mut Layer, limit: usize) -> Result<()> {
+        let p = &layer.profile;
+        let grid = &layer.grid;
+        let t = self.terrain;
+        let r = p.radius + p.padding;
+        let floor_y = p.floor_normal();
+        let mut filter = p.filter(None);
+        filter.limit = 33;
+        let mut candidates = Vec::<(Point, Point, String)>::new();
+        for column in 0..grid.count() {
+            let [x, z] = grid.centre(column);
+            let [l, n, h, b] = grid.bounds;
+            let stats = &mut layer.stats;
+            if x - l < r || h - x < r || z - n < r || b - z < r {
+                stats.boundary += 1;
+                continue;
+            }
+            candidates.clear();
+            if self.ground && p.terrain && t.form != Landform::Void {
+                let normal = t.normal(x, z).to_array();
+                candidates.push(([x, t.height(x, z), z], normal, GROUND_ID.into()));
+            }
+            if !self.empty {
+                let q = PhysicsQuery::Ray {
+                    origin: [x, 13000., z],
+                    direction: [0., -1., 0.],
+                    distance: 26000.,
+                    filter: filter.clone(),
+                };
+                if self.simple.is_some() {
+                    self.index
+                        .vertical_faces(x, z, &filter, |id, point, normal| {
+                            if candidates.len() <= 128 {
+                                candidates.push((point, normal, id.into()))
+                            }
+                        });
+                    if candidates.len() > 128 {
+                        return Err(
+                            "more than 128 surfaces overlap a navigation column".into(),
+                        );
+                    }
+                }
+                let hits = self.simple.unwrap_or(self.index).query(t, &q)?;
+                if hits.len() > 32 {
+                    return Err("more than 32 static colliders overlap a navigation column".into());
+                }
+                for h in hits {
+                    candidates.push((h.point, h.normal, h.id));
+                }
+            }
+            if candidates.is_empty() {
+                stats.void += 1;
+                continue;
+            }
+            candidates.sort_by(|a, b| {
+                b.0[1]
+                    .total_cmp(&a.0[1])
+                    .then(a.2.cmp(&b.2))
+                    .then_with(|| b.1[1].total_cmp(&a.1[1]))
+            });
+            candidates.dedup_by(|a, b| a.2 == b.2 && (a.0[1] - b.0[1]).abs() < 0.0001);
+            for (mut at, normal, id) in candidates.drain(..) {
+                stats.samples += 1;
+                if normal[1] + 0.0001 < floor_y {
+                    stats.slope += 1;
+                    continue;
+                }
+                if self.flooded(p, at) {
+                    stats.submerged += 1;
+                    continue;
+                }
+                if id == GROUND_ID {
+                    // Account for the agent's radius on shores and at steep
+                    // breaks, not just the elevation under its centre.
+                    let mut bad = false;
+                    if t.form != Landform::Flat
+                        || t.field.is_some()
+                        || !t.brushes.is_empty()
+                        || t.water != Water::Dry
+                        || t.hydrology.is_some()
+                    {
+                        for [u, v] in [[x - r, z], [x + r, z], [x, z - r], [x, z + r]] {
+                            if t.normal(u, v).y + 0.0001 < floor_y
+                                || self.flooded(p, [u, t.height(u, v), v])
+                            {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad {
+                        stats.boundary += 1;
+                        continue;
+                    }
+                } else if self.ground
+                    && p.terrain
+                    && t.form != Landform::Void
+                    && t.height(x, z) > at[1] + 0.005
+                {
+                    continue;
+                }
+                if id != GROUND_ID && !self.footprint(p, at, normal)? {
+                    stats.ledge += 1;
+                    continue;
+                }
+                // An upright capsule touches an inclined plane at an offset
+                // from its centre line. Keep the floor coordinate at the foot.
+                at[1] += p.radius * (1. / normal[1] - 1.);
+                if !self.empty
+                    && let Some(h) = blocked(self.index, t, p, at, at, None)?
+                {
+                    if h.normal[1] < -0.1 {
+                        stats.headroom += 1
+                    } else {
+                        stats.blocked += 1
+                    }
+                    continue;
+                }
+                if let Some(&upper) = layer.columns[column].last() {
+                    let prev = &layer.spans[upper as usize];
+                    if (prev.at[1] - at[1]).abs() <= p.step_height + 0.005 {
+                        continue;
+                    }
+                }
+                if layer.spans.len() >= limit {
+                    return Err("navigation exceeds 65536 walkable floor spans".into());
+                }
+                if layer.columns[column].len() >= 8 {
+                    return Err("more than eight walkable floors in a navigation column".into());
+                }
+                let slot = layer.spans.len() as u32;
+                layer.spans.push(Span {
+                    column,
+                    at,
+                    normal,
+                    support: id,
+                    poly: u32::MAX,
+                    first_edge: 0,
+                    edges: vec![],
+                });
+                layer.columns[column].push(slot);
+                stats.accepted += 1;
+            }
+        }
+        Ok(())
+    }
+}

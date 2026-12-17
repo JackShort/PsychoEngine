@@ -1,0 +1,196 @@
+// Stackless BVH. Interior nodes store their escape index, leaves carry material and emission.
+@group(0) @binding(7) var<storage,read_write> next_field:array<Probe>;
+@group(0) @binding(9) var<storage,read> floor_samples:array<f32>;
+@group(0) @binding(10) var<storage,read> dirty:array<u32>;
+@group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32}
+fn floor_at(p:vec2f)->f32{
+    let uv=clamp(p+64.,vec2f(0.),vec2f(127.9999));
+    let u=vec2u(floor(uv));let w=fract(uv);
+    let i=u.x+u.y*129u;
+    return mix(mix(floor_samples[i],floor_samples[i+1u],w.x),mix(floor_samples[i+129u],floor_samples[i+130u],w.x),w.y);
+}
+fn ground_reflectance(xz:vec2f)->vec3f{
+    let u=vec2u(clamp(round(xz)+64.,vec2f(0.),vec2f(128.)));
+    let packed=u32(floor_samples[16641u+u.x+u.y*129u]);
+    let w=vec4f((vec4u(packed)>>vec4u(0u,5u,10u,15u))&vec4u(31u))/31.;
+    let tiles=f.ground_albedo;
+    var c=mix(tiles[0].rgb,tiles[2].rgb,w.w*tiles[2].a);
+    c=mix(c,tiles[1].rgb,w.x*tiles[1].a);
+    c=mix(c,tiles[4].rgb,w.y*tiles[4].a);
+    c=mix(c,tiles[3].rgb,w.z*tiles[3].a);
+    return c*(1.-.27*f.storm.z);
+}
+fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
+    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.);
+    if f.trail.w<.5&&d.y<-.003{
+        let t=(floor_at(o.xz)-o.y)/d.y;
+        let t2=(floor_at(o.xz+d.xz*min(range,t))-o.y)/d.y;
+        if t2>.012&&t2<h.d{
+           h.d=t2;h.albedo=select(f.land.rgb,vec3f(.279,.375,.071),f.land.w>.5)*(1.-.27*f.weather.z);
+           if f.ground_layers[0].x!=0u{
+               let pos=o.xz+d.xz*t2;
+               h.albedo=ground_reflectance(pos);
+               let k=vec2f(.5,0.);
+               h.n=normalize(vec3f(floor_at(pos-k.xy)-floor_at(pos+k.xy),1.,floor_at(pos-k.yx)-floor_at(pos+k.yx)));
+           }
+        }
+    }
+    let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
+    var i=0u;
+    loop{
+        if i>=f.counts.y{break;}
+        let node=nodes[i];
+        let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
+        let c=min(a,b);let e=max(a,b);
+        let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
+        if entry>h.d||exit<max(.009,entry){i=u32(node.lo.w);continue;}
+        if node.hi.w>0.{
+           // A fixed direction and proxy select the same cutout sample
+           // across frames. The usual probe history integrates other rays.
+           if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
+           var axis=vec3f(0.,0.,1.);
+           if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
+           else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
+           h.n=-sign(d)*axis;
+           h.d=max(.001,entry);
+           h.albedo=node.reflectance.xyz;
+           h.emission=node.reflectance.w;
+        }
+        i++;
+    }
+    return h;
+}
+fn relocate(p:vec3f,step_size:f32)->vec4f{
+    var q=p;
+    q.y=max(p.y,floor_at(p.xz)+.191);
+    var i=0u;var valid=1.;
+    loop{
+       if i>=f.counts.y{break;}
+       let a=nodes[i];
+       let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
+       if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       if a.hi.w>=.999{
+          let d=min(d0,d1);
+          var k=0u;
+          if d.y<d.x{k=1u;}
+          if d.z<d[k]{k=2u;}
+          q[k]+=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
+          if length(q-p)>step_size*.52{valid=0.;break;}
+       }
+       i++;
+    }
+    return vec4f(q,valid);
+}
+fn bounce(p:vec3f,n:vec3f)->vec3f{
+   // Nearest lookup in the previous, fully published field. Clamp gain at the hit.
+   let u=(p+n*.17-f.old_grid1.xyz)/grid_spacing(1u);
+   var id=0u;
+   if all(u>=vec3f(0.))&&all(u<vec3f(f.dims1.xyz)-1.){
+       id=grid_offset(vec3i(round(u)),f.dims1)+f.dims0.w;
+   }else{
+       let v=(p+n*.15-f.grid0.xyz)/grid_spacing(0u);
+       id=grid_offset(vec3i(clamp(round(v),vec3f(0.),vec3f(f.dims0.xyz)-1.)),f.dims0);
+   }
+   let probe=field[id];
+   return grid_dir(probe,n)*probe.pos.w*observed(probe,p+n*.09-probe.pos.xyz);
+}
+fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
+    if h.d>=max_dist{return sky_light(d);}
+    let p=o+d*h.d;
+    let ndl=sat(dot(f.sun.xyz,h.n));
+    var sun=vec3f(0.);
+    if ndl>0.{sun=sunlight()*ndl*umbra(p,h.n,false)*cloud_shadow(p);}
+    var incident=(sun+lamps(p,h.n))*.31831;
+    if f.settings.w!=1u&&f.counts.w>0u{
+        incident+=min(vec3f(3.1),bounce(p,h.n))*.78;
+    }
+    return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);
+}
+// Every texel is independent. Read the previous diffuse field, current
+// BVH, lamps and sun shadow. Transparent misses keep the far environment.
+fn trace_local_radiance(id:u32){
+    if id>=f.reflection_counts.z{return;}
+    let side=f.reflection_counts.y;
+    let dst=vec2u(id%side,(id/side)%side);
+    let layer=id/(side*side);
+    let b=f.reflections[layer/6u];
+    let p=(vec2f(dst)-.5)*2./f32(side-2u)-1.;
+    // WebGPU cube face order +X, -X, +Y, -Y, +Z, -Z. Texels run top down.
+    var dir=vec3f(0.);
+    switch layer%6u{
+        case 0u:{dir=vec3f(1.,-p.y,-p.x);}
+        case 1u:{dir=vec3f(-1.,-p.y,p.x);}
+        case 2u:{dir=vec3f(p.x,1.,p.y);}
+        case 3u:{dir=vec3f(p.x,-1.,-p.y);}
+        case 4u:{dir=vec3f(p.x,-p.y,1.);}
+        default:{dir=vec3f(-p.x,-p.y,-1.);}
+    }
+    let d=normalize(dir);
+    let origin=b.capture.xyz;
+    let reach=reflection_exit(b,origin,d)+.02;
+    let h=cast_ray(origin,d,reach);
+    var value=vec4f(0.);
+    if h.d<reach&&h.d>.004{
+        value=vec4f(ray_color(origin,d,h,reach),1.);
+    }
+    textureStore(local_radiance,vec2i(dst),i32(layer),value);
+}
+fn ramp(a:vec4f,b:vec4f,w:f32)->vec4f{return mix(a,b,w);}
+@compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) gid:vec3u){
+    let id=gid.x;if id>=f.trace.x{trace_local_radiance(id-f.trace.x);return;}
+    let fine=id>=f.dims0.w;let level=select(0u,1u,fine);
+    let dim=select(f.dims0,f.dims1,fine);
+    let org=select(f.grid0,f.grid1,fine);
+    let step_size=grid_spacing(level);
+    let coords=grid_coord(id-select(0u,f.dims0.w,fine),dim);
+    let loc=org.xyz+coords*step_size;
+    let old_grid=select(f.grid0,f.old_grid1,fine);
+    let old_location=vec3i(round((loc-old_grid.xyz)/step_size));
+    let exists=all(old_location>=vec3i(0))&&all(old_location<vec3i(dim.xyz))&&f.counts.w>0u;
+    let cache=grid_offset(clamp(old_location,vec3i(0),vec3i(dim.xyz)-1),dim)+select(0u,f.dims0.w,fine);
+    var prev=field[cache];
+    let freeze=f.settings.w==2u&&f.counts.w>0u;
+    let changed=(dirty[id]&1u)!=0u||f.trace.w>0u;
+    let modulus=max(1u,select(f.trace.z,f.trace.z/2u,fine));
+    if freeze||(exists&&!changed&&(id+f.counts.w)%modulus!=0u){
+        prev.plus.w+=1.;
+        next_field[id]=prev;return;
+    }
+    let start=relocate(loc,step_size.x);
+    let pos=start.xyz;
+    let limit=select(22.,11.,fine);
+    let total=select(f.trace.y,f.trace.y*4u,(dirty[id]&2u)!=0u);
+    let seq=f32((f.counts.w*29u+id*53u)%997u);
+    let azimuth=fract(seq*.61803398)*TAU;
+    let vertical=fract(seq*.37613);
+    var color=vec3f(0.);var xx=color;var yy=color;var zz=color;
+    var a=vec3f(.00001);var b=a;
+    var mu=vec3f(0.);var mv=mu;var su=mu;var sv=mu;
+    for(var j=0u;j<total;j++){
+       let y=1.-2.*((f32(j)+vertical)/f32(total));
+       let t=2.39996323*f32(j)+azimuth;
+       let radius=sqrt(max(.0,1.-y*y));
+       let ray=vec3f(cos(t)*radius,y,sin(t)*radius);
+       let hit=cast_ray(pos,ray,limit);
+       let c=ray_color(pos,ray,hit,limit);
+       let k=ray*ray;let coeff=k*k*k;
+       let u=select(vec3f(0.),coeff,ray>vec3f(0.));let v=coeff-u;
+       mu+=hit.d*u;mv+=hit.d*v;su+=sq(hit.d)*u;sv+=sq(hit.d)*v;a+=u;b+=v;
+       color+=c;xx+=c*ray.x;yy+=c*ray.y;zz+=c*ray.z;
+    }
+    let inv=1./f32(total);
+    let can_reuse=exists&&distance(start.xyz,prev.pos.xyz)<.18&&prev.pos.w>0.;
+    let blend=select(1.,select(.157,.542,changed),can_reuse);
+    var probe:Probe;
+    probe.pos=start;
+    let z=zz*(1.83*inv);
+    probe.radiance=ramp(prev.radiance,vec4f(color*inv,z.r),blend);
+    probe.x=ramp(prev.x,vec4f(xx*(1.83*inv),z.g),blend);
+    probe.y=ramp(prev.y,vec4f(yy*(1.83*inv),z.b),blend);
+    probe.plus=ramp(prev.plus,vec4f(mu/a,0.),blend);probe.plus.w=0.;
+    probe.minus=ramp(prev.minus,vec4f(mv/b,0.),blend);probe.minus.w=f32(total);
+    probe.plus2=ramp(prev.plus2,vec4f(su/a,0.),blend);
+    probe.minus2=ramp(prev.minus2,vec4f(sv/b,0.),blend);
+    next_field[id]=probe;
+}

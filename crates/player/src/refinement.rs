@@ -1,0 +1,371 @@
+//! A portable indexed-indirect cut. The CPU uploads placements and verified
+//! page offsets only. GPU workgroups decide the cut, compact the selected
+//! triangle indices and populate demand counters for asynchronous streaming.
+use art::{Mat4, Vec3, refinement::{Group,MAX_PLACED_GROUPS,MAX_PLACED_NODES,MAX_CUT_INDICES}};
+use crate::gpu::*;
+use bytemuck::{Pod,Zeroable};
+use wgpu::{self as w,Buffer,BufferUsages as B,Device,Queue,BindGroup};
+use serde_json::{json,Value};
+use std::{cell::RefCell,collections::BTreeSet,sync::{Arc,Mutex}};
+
+const FIELDS:usize=16;
+const PIPELINE_DEPTH:usize=3;
+pub(crate) const COMMAND:usize=20;
+
+#[derive(Default,Debug)]
+pub(crate) struct Jobs{
+    pub rows:Vec<Job>,
+}
+#[derive(Debug)]
+pub(crate) struct Job{
+    index:usize,
+    tag:u32,
+    pub instance:Option<u32>,
+    matrix:Mat4,
+}
+impl Jobs{
+    pub fn add(&mut self,index:usize,tag:u32)->usize{
+        let entry=self.rows.len();
+        self.rows.push(Job{index,tag,instance:None,matrix:Mat4::IDENTITY});
+        entry
+    }
+    pub fn reset(&mut self){
+        for row in &mut self.rows{row.instance=None;}
+    }
+    pub fn submit(&mut self,index:usize,instance:usize,matrix:Mat4){
+        let row=&mut self.rows[index];
+        row.instance=Some(instance as u32);
+        row.matrix=matrix;
+    }
+}
+
+#[repr(C)]
+#[derive(Clone,Copy,Pod,Zeroable,Default)]
+pub(crate) struct Record{
+    pub lower:[f32;4],
+    pub upper:[f32;4],
+    pub mesh:[u32;4],
+    pub tree:[u32;4],
+}
+#[repr(C)]
+#[derive(Clone,Copy,Pod,Zeroable)]
+struct Placement{
+    row:[[f32;4];3],
+    control:[u32;4],
+    span:[u32;4],
+}
+pub(crate) struct Element{
+    pub tag:u32,
+    pub slot:u32,
+    pub piece:u32,
+    pub first:u32,
+    pub capacity:u32,
+    pub nodes:[u32;2],
+    pub instance:Option<u32>,
+}
+struct Pipelines{
+    classify:w::ComputePipeline,
+    rank:w::ComputePipeline,
+    compact:w::ComputePipeline,
+    reject:w::ComputePipeline,
+}
+struct Bindings{
+    depth:w::TextureView,
+    classify:BindGroup,
+    rank:BindGroup,
+    compact:BindGroup,
+    reject:BindGroup,
+}
+#[derive(Default)]
+struct Readback{
+    busy:[bool;PIPELINE_DEPTH],
+    latest:Vec<u32>,
+    frame:u64,
+    samples:u64,
+    skipped:u64,
+    errors:u64,
+    peak:f32,
+    peak_miss:f32,
+    misses:u64,
+    cumulative:u64,
+}
+pub(crate) struct Cuts{
+    pub records:Vec<Record>,
+    pub elements:Vec<Element>,
+    pub pages:BTreeSet<u32>,
+    pub offsets:Vec<[u32;2]>,
+    pub committed:Vec<[u32;2]>,
+    pub bytes:usize,
+    pub prototype:bool,
+    pub status:Buffer,
+    pub commands:Buffer,
+    pub feedback:Buffer,
+    compacted:Buffer,
+    nodes:Buffer,placements:Buffer,addresses:Buffer,
+    pipelines:Pipelines,
+    bindings:RefCell<Option<Bindings>>,
+    ring:[Buffer;PIPELINE_DEPTH],
+    readback:Arc<Mutex<Readback>>,
+    upload:Vec<Placement>,
+    pub frame:u64,
+}
+fn stretch(m:Mat4)->f32{
+    // Largest eigenvalue of M^T M is bounded by the maximum absolute
+    // row sum. Exact for TRS and safe under a sheared parent hierarchy.
+    let [a,b,c]=[m.x_axis.truncate(),m.y_axis.truncate(),m.z_axis.truncate()];
+    let row=|v:Vec3|v.dot(a).abs()+v.dot(b).abs()+v.dot(c).abs();
+    row(a).max(row(b)).max(row(c)).sqrt()
+}
+
+fn flatten(groups:&[Group],jobs:&Jobs)->Result<(Vec<Record>,Vec<Element>,usize),String>{
+    let mut records=vec![];
+    let mut elements=vec![];
+    let mut budget=0usize;
+    for (i,placement) in jobs.rows.iter().enumerate(){
+        let g=groups.get(placement.index).ok_or("cluster group binding missing")?;
+        let capacity=g.capacity();
+        let start=records.len();
+        if start+g.nodes.len()>MAX_PLACED_NODES||i>=MAX_PLACED_GROUPS||budget+capacity>MAX_CUT_INDICES{
+            return Err("placed clusters exceed portable indirect budget".into())
+        }
+        elements.push(Element{slot:g.slot,piece:g.piece,tag:placement.tag,instance:None,first:budget as u32,capacity:capacity as u32,
+            nodes:[start as u32,g.nodes.len()as u32]});
+        budget+=capacity;
+        let mut link=vec![(u32::MAX,0u32);g.nodes.len()];
+        for (k,n)in g.nodes.iter().enumerate(){
+            let (parent,depth)=link[k];
+            for j in n.child_range(){link[j]=((start+k)as u32,depth+1)}
+            let page=if n.children[1]==0{0}else{g.nodes[n.children[0]as usize].geometry[0]};
+            let [id,first,count]=n.geometry;
+            let [extra,amount]=g.support.get(k).copied().unwrap_or_default();
+            records.push(Record{lower:Vec3::from_array(n.min).extend(n.error).to_array(),upper:Vec3::from_array(n.max).extend(g.pixels).to_array(),
+                mesh:[id,first,count,page],tree:[parent,i as u32,extra,depth|(amount<<8)]});
+        }
+    }
+    Ok((records,elements,budget))
+}
+
+impl Cuts{
+    pub fn new(device:&Device,groups:&[Group],jobs:&Jobs,prototype:bool)->Result<Option<Self>,String>{
+        if jobs.rows.is_empty(){return Ok(None)}
+        let (records,elements,capacity)=flatten(groups,jobs)?;
+        let pages=records.iter().map(|v|v.mesh[0]).filter(|&p|p!=0).collect::<BTreeSet<_>>();
+        let last=*pages.last().ok_or("cluster hierarchy requires detail pages")?;
+        if last>=1056{return Err("cluster page id exceeds portable budget".into())}
+        let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
+        let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
+        let pipelines=Pipelines{classify:cs(device,&module,"assess"),rank:cs(device,&module,"rank_cut"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
+        let nodes=upload(device,"cluster bounds, errors and links",B::STORAGE,&records);
+        let placements=empty(device,"cluster transforms",B::STORAGE|B::COPY_DST,elements.len()*std::mem::size_of::<Placement>());
+        let addresses=upload(device,"verified geometry pages",B::STORAGE|B::COPY_DST,&offsets);
+        let status=empty(device,"cluster cut decisions",B::STORAGE|B::COPY_SRC,records.len()*16);
+        let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,elements.len()*COMMAND);
+        let compacted=empty(device,"selected cluster indices",B::STORAGE|B::INDEX|B::COPY_SRC,capacity*4);
+        let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+offsets.len())*4);
+        let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
+        let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
+        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,nodes,placements,addresses,status,commands,compacted,feedback,
+            pipelines,bindings:RefCell::new(None),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
+    }
+    pub fn install(&mut self,q:&Queue,page:u32,first:u32){
+        if !self.pages.contains(&page){return}
+        self.offsets[page as usize]=[first,1];
+        q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[first,1u32]));
+    }
+    pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32){
+        self.frame+=1;
+        self.committed.clone_from(&self.offsets);
+        self.upload.clear();
+        debug_assert_eq!(self.elements.len(),jobs.rows.len());
+        for (entry,job) in self.elements.iter_mut().zip(&jobs.rows){
+            entry.instance=job.instance;
+            let transform=job.matrix.transpose();
+            let flags=job.instance.is_some()as u32 | ((self.prototype as u32)<<1);
+            self.upload.push(Placement{
+                row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
+                control:[entry.first,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],
+                span:[entry.nodes[0],entry.nodes[1],entry.capacity,0],
+            });
+        }
+        q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
+    }
+
+    pub fn encode(&self,device:&Device,pass:&mut w::ComputePass<'_>,uniform:&Buffer,depth:(&w::TextureView,&w::TextureView),indices:&Buffer,occlusion:bool){
+        let (depth,wide)=depth;
+        let mut cached=self.bindings.borrow_mut();
+        let p=&self.pipelines;
+        if cached.as_ref().is_none_or(|v|v.depth!=*depth){
+            let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
+            let rank=group(device,&p.rank,&[buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(8,&self.commands)]);
+            let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
+            let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
+                buf(6,indices),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback)]);
+            *cached=Some(Bindings{depth:depth.clone(),classify,rank,compact,reject});
+        }
+        let bindings=cached.as_ref().unwrap();
+        let n=self.records.len()as u32;
+        if occlusion{
+            pass.set_pipeline(&p.reject);
+            pass.set_bind_group(0,&bindings.reject,&[]);
+        }else{
+            pass.set_pipeline(&p.classify);
+            pass.set_bind_group(0,&bindings.classify,&[]);
+        }
+        pass.dispatch_workgroups(n.div_ceil(64),1,1);
+        pass.set_pipeline(&p.rank);
+        pass.set_bind_group(0,&bindings.rank,&[]);
+        pass.dispatch_workgroups(self.elements.len()as u32,1,1);
+        pass.set_pipeline(&p.compact);
+        pass.set_bind_group(0,&bindings.compact,&[]);
+        pass.dispatch_workgroups(n,1,1);
+    }
+
+    pub fn schedule(&self,encoder:&mut w::CommandEncoder){
+        // At most three outstanding maps. Never poll or stall the player.
+        // A late completion cannot replace a newer request list.
+        let mut s=self.readback.lock().unwrap();
+        let Some(slot)=s.busy.iter().position(|b|!*b)else{s.skipped+=1;return};
+        s.busy[slot]=true;
+        drop(s);
+        let shared=self.readback.clone();
+        let reader=self.ring[slot].clone();
+        let frame=self.frame;
+        encoder.copy_buffer_to_buffer(&self.feedback,0,&reader,0,reader.size());
+        encoder.map_buffer_on_submit(&self.ring[slot],w::MapMode::Read,..,move|ok|{
+            let result=if ok.is_ok(){
+                let values=reader.slice(..).get_mapped_range().ok().map(|v|words(&v));
+                reader.unmap();
+                values
+            }else{None};
+            let mut s=shared.lock().unwrap();
+            s.busy[slot]=false;
+            if let Some(v)=result{
+                s.peak=s.peak.max(f32::from_bits(v[8]));
+                s.peak_miss=s.peak_miss.max(f32::from_bits(v[9]));
+                s.misses+=u64::from(v[2]);
+                s.samples+=1;
+                s.cumulative+=u64::from(v[7]);
+                if frame>s.frame{s.frame=frame;s.latest=v;}
+            }else{s.errors+=1}
+        });
+    }
+    pub fn draw(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64){
+        p.set_index_buffer(self.compacted.slice(..),w::IndexFormat::Uint32);
+        for(i,item)in self.elements.iter().enumerate(){
+            let Some(instance)=item.instance else{continue};
+            let offset=stride*u64::from(instance);
+            p.set_vertex_buffer(1,instances.slice(offset..offset+stride));
+            p.draw_indexed_indirect(&self.commands,(i*COMMAND)as u64);
+        }
+    }
+    pub fn demand(&self)->Vec<(u32,u32)>{
+        let s=self.readback.lock().unwrap();
+        self.pages.iter().filter_map(|&p|{
+            let key=*s.latest.get(FIELDS+p as usize)?;
+            (key>0&&self.offsets[p as usize][1]==0).then_some((key,p))
+        }).collect()
+    }
+    pub fn triangles(&self)->usize{
+        self.readback.lock().unwrap().latest.get(10).copied().unwrap_or(0)as usize/3
+    }
+    pub fn stats(&self,v:&[u32])->Value{
+        if v.len()<FIELDS{return Value::Null}
+        let mut pages=BTreeSet::new();
+        let mut wanted=0;
+        for &page in &self.pages{
+            if let Some(&key)=v.get(FIELDS+page as usize){
+                if key!=0{pages.insert(page);}
+                if key>=0x80000000{wanted+=1;}
+            }
+        }
+        json!({"selected":v[0],"refined":v[1],"substitutions":v[2],
+            "frustum":v[3],"occluded":v[4],"descendants":v[5],"inactive":v[6],"invalidRanges":v[7],
+            "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10],
+            "pageMisses":wanted,"requested":pages,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
+            "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>()})
+    }
+    pub fn report(&self)->Value{
+        let s=self.readback.lock().unwrap();
+        json!({"mode":"gpu-indexed-indirect","nodes":self.records.len(),"placements":self.elements.len(),
+            "pages":self.pages.len(),"resident":self.pages.iter().filter(|&&p|self.offsets[p as usize][1]!=0).count(),
+            "frame":self.frame,"feedbackFrame":s.frame,"latest":self.stats(&s.latest),
+            "peakError":s.peak,"peakMissingError":s.peak_miss,"substitutions":s.misses,"invalidRanges":s.cumulative,
+            "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
+            "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.compacted.size()/4})
+    }
+}
+
+pub(crate) fn words(raw:&[u8])->Vec<u32>{
+    raw.chunks_exact(4).map(|v|u32::from_le_bytes(v.try_into().unwrap())).collect()
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use art::refinement::Node;
+    #[test]
+    fn repeated_placements_have_independent_cuts_and_share_page_addresses(){
+        let root=Node{min:[-1.;3],max:[1.;3],geometry:[0,9,3],children:[1,2],error:0.12};
+        let first=Node{geometry:[32,0,6],children:[0;2],error:0.,..root};
+        let second=Node{geometry:[32,6,9],..first};
+        let mut group=Group{nodes:vec![root,first,second],slot:5,piece:1,roots:1,pixels:1.25,..Default::default()};
+        let mut jobs=Jobs::default();
+        for tag in [2000,2100]{jobs.add(0,tag);}
+        let (records,draws,indices)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        assert_eq!(records.len(),6);
+        assert_eq!(indices,30);
+        assert_eq!(records[0].mesh,[0,9,3,32]);
+        assert_eq!(records[1].mesh,records[4].mesh);
+        assert_eq!(records[3].tree,[u32::MAX,1,0,0]);
+        assert_eq!(records[4].tree,[3,1,0,1]);
+        assert_eq!((draws[1].first,draws[1].tag,draws[1].nodes),(15,2100,[3,3]));
+        group.support=vec![[12,6]];
+        let (rows,_,capacity)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        assert_eq!(capacity,indices);
+        assert_eq!(rows[3].tree,[u32::MAX,1,12,6<<8]);
+        assert_eq!(rows[4].tree,[3,1,0,1]);
+        group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
+        assert!(flatten(&[group],&jobs).is_err());
+        jobs.submit(1,5,Mat4::IDENTITY);
+        assert_eq!(jobs.rows[1].instance,Some(5));
+        jobs.reset();
+        assert!(jobs.rows.iter().all(|v|v.instance.is_none()));
+    }
+    #[test]
+    fn transformed_error_is_conservative_under_nonuniform_parent_scales(){
+        let a=Mat4::from_scale(art::vec3(1.,4.,0.5));
+        assert_eq!(stretch(a),4.);
+        let matrix=a*Mat4::from_rotation_z(0.83)*Mat4::from_scale(art::vec3(2.,0.2,3.));
+        for i in 0..128{
+            let t=i as f32*art::TAU/128.;
+            let v=art::vec3(t.cos(),t.sin(),(7.*t).cos()).normalize();
+            assert!(stretch(matrix)>=matrix.transform_vector3(v).length());
+        }
+        assert_eq!(std::mem::size_of::<Record>(),64);
+        assert_eq!(std::mem::size_of::<Placement>(),80);
+        assert_eq!(words(&[1,2,3,4]),[0x04030201]);
+    }
+}
+
+impl crate::stream::Resources{
+    pub(crate) fn cuts(&self)->impl Iterator<Item=(&Cuts,&Buffer)>{
+        self.instances.cuts.iter().map(|v|(v,&self.source)).chain(
+            self.visuals.iter().flat_map(|model|model.cuts.iter().map(|v|(v,&model.indices))))
+    }
+    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32){
+        self.instances.prepare_cut(q,pixels);
+        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels);}
+    }
+    pub(crate) fn pending_pages(&self)->Vec<u32>{
+        let mut requested=self.cuts().flat_map(|(c,_)|c.demand()).collect::<Vec<_>>();
+        if requested.is_empty(){return self.requests.clone()}
+        requested.sort_unstable_by_key(|&(priority,page)|(std::cmp::Reverse(priority),page));
+        let mut out=Vec::with_capacity(requested.len()+self.requests.len());
+        let mut seen=BTreeSet::new();
+        let mut add=|id|if !self.resident.contains(&id)&&seen.insert(id){out.push(id)};
+        for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id)}
+        for &id in &self.requests{add(id)}
+        for (_,id) in requested{add(id)}
+        out
+    }
+}

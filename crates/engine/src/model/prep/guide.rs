@@ -1,0 +1,223 @@
+//! Model-specific request hints for CLI discovery, MCP and authoring tools.
+use serde_json::{Value, json};
+
+pub fn schema(name: &str, root: &mut Value) {
+    if name == "models.mesh" {
+        return super::mesh::schema::input(root);
+    }
+    if super::character::guide::schema(name,root) { return; }
+    if name == "models.prepare" {
+        root["oneOf"] =
+            json!([{"required":["source"]},{"required":["geometry","author","license"]}]);
+    }
+    let p = &mut root["properties"];
+    if p.get("keepCollider").is_some() {
+        p["keepCollider"]["description"] = json!(
+            "Keep the running collider after reviewing a fit warning. Cannot replace actual collision geometry."
+        );
+    }
+    if p.get("mode").is_some() {
+        p["mode"]["enum"] = json!(["all", "mesh", "materials", "textures", "animations"]);
+        p["mode"]["default"] = json!("all");
+    }
+    if p.get("table").is_some() {
+        p["table"]["enum"] = json!([
+            "pieces",
+            "nodes",
+            "bones",
+            "weights",
+            "morphs",
+            "vertices",
+            "triangles",
+            "clips",
+            "motion",
+            "materials",
+            "uv",
+            "charts",
+            "seams",
+            "overlaps"
+        ]);
+        p["table"]["default"] = json!(if name == "models.pose" {
+            "nodes"
+        } else {
+            "pieces"
+        });
+        p["lod"]["enum"] = json!(["fine", "coarse"]);
+        p["lod"]["default"] = json!("fine");
+        p["piece"]["description"] = json!("Zero-based piece for triangles, weights or vertices.");
+        p["cursor"]["description"] = json!("Continue with the same revision, table and pose.");
+    }
+    if name == "models.pose" {
+        p["animation"]["description"] = json!(
+            "Sample up to eight entries each in layers, look and ik. Targets are in fitted metres. Override up to 128 morphs with node, target, weight and optional mix. Use names or #index."
+        );
+        p["seconds"]["description"] = json!("Local clip time. Non-looping by default.");
+        p["floor"]["description"] =
+            json!("Flat support height for animation.locomotion inspection, in fitted metres.");
+        p["animation"]["properties"]["locomotion"] = movement();
+    }
+    if name == "models.match" {
+        p["query"] = movement();
+        p["query"]["properties"]["mode"]["enum"] = json!(["match", "graph"]);
+        p["iterations"] = json!({"type":"integer","minimum":1,"maximum":256,"default":1});
+        p["seconds"]["description"] = json!("Current time in the outgoing clip, in seconds.");
+        p["rate"]["description"] =
+            json!("Current playback rate, used to compare landmark velocities.");
+    }
+    if name != "models.prepare" {
+        return;
+    }
+    p["id"]["description"] = json!("A new model ID. Keeps every input and its provenance.");
+    p["source"]["description"] = json!("An existing model, GLB or glTF asset ID.");
+    p["derivedFrom"] = json!({
+        "type":"array","minItems":1,"maxItems":64,"uniqueItems":true,
+        "description":"Additional immutable project inputs such as meshes read by a cooker. Contributes provenance and distribution restrictions. Declare each ID once.",
+        "items":{"type":"object","additionalProperties":false,"required":["id","digest"],
+            "properties":{"id":{"type":"string"},"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}
+    });
+    p["geometry"]["description"] = json!(
+        "Inline Visual primitives, mesh, group, or a pinned panel with kind drape. Supply author, license and the applicable distribute grant."
+    );
+    let xyz=json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
+    let dye=json!({"type":"string","pattern":"^#[0-9a-fA-F]{6}$"});
+    p["geometry"]["if"]=json!({"required":["kind"],"properties":{"kind":{"const":"drape"}}});
+    p["geometry"]["then"]=json!({"type":"object","additionalProperties":false,"properties":{
+        "kind":{"const":"drape"},
+        "width":{"type":"number","minimum":0.04,"maximum":10,"default":0.48,"description":"Pinned collar span in metres across local X."},
+        "length":{"type":"number","minimum":0.04,"maximum":10,"default":0.94,"description":"Drop in metres down local Y."},
+        "hem":{"type":"number","minimum":0.04,"maximum":10,"default":0.76,"description":"Free edge span in metres."},
+        "trail":{"type":"number","minimum":0,"default":0.24,"description":"Rearward hem offset along negative Z. Up to the length."},
+        "wrap":{"type":"number","minimum":0,"default":0.035,"description":"Forward curl at the sides. At most 48 percent of width."},
+        "depth":{"type":"number","minimum":0,"default":0.025,"description":"Fold depth in metres. At most one fifth of the smallest span."},
+        "pleats":{"type":"number","minimum":0,"default":3.5,"description":"At most half the column count."},
+        "segments":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"},"default":[24,16],
+            "description":"Grid of 4..48 columns by 4..32 rows."},
+        "fabric":{"type":"string","enum":["silk","linen","wool","leather"],"default":"linen"},
+        "color":dye,
+        "trim":{"type":"object","additionalProperties":false,"required":["color","width"],"properties":{
+            "color":dye,"width":{"type":"number","minimum":0.001}}},
+        "supports":{"type":"array","maxItems":8,"description":"Socket-local collision capsules in metres. Endpoints may coincide.",
+            "items":{"type":"object","additionalProperties":false,"required":["a","b","radius"],
+                "properties":{"a":xyz,"b":xyz,"radius":{"type":"number","minimum":0.001,"maximum":10}}}},
+        "motion":{"type":"object","additionalProperties":false,
+            "description":"Optional baked loop. Wind and gust are local accelerations in m/s². No motion stores a static panel.",
+            "properties":{"name":{"type":"string","default":"flutter"},"seconds":{"type":"number","minimum":0.5,"maximum":8,"default":2.4},
+                "samples":{"type":"integer","minimum":4,"maximum":32,"default":16},
+                "gravity":{"type":"number","minimum":0,"maximum":39.24,"default":9.81},
+                "wind":xyz,"gust":xyz}}
+    }});
+    p["settings"]["properties"] = json!({
+        "surface":{"type":"string","description":"Apply a project surface before unwrapping. Import a local image or map ZIP via asset.import with settings.kind set to surface."},
+        "rig":{"description":"auto, humanoid, quadruped, chain or custom. Options include type, forward, joints, axis, segments, softness, smooth, replace, testPose and zones. A zone limits selected piece indices to listed joint names or #indices.",
+            "properties":{"zones":{"type":"array","maxItems":256,"items":{"type":"object","additionalProperties":false,
+                "required":["pieces","joints"],"properties":{
+                    "pieces":{"type":"array","uniqueItems":true,"minItems":1,"items":{"type":"integer","minimum":0}},
+                    "joints":{"type":"array","uniqueItems":true,"minItems":1,"items":{"type":"string"}}}}}}},
+        "animations":{"type":"array","items":{"type":"object","required":["name","channels"]},"description":"Author named translation, rotation, scale and weights clips with node, path, curve, times and values in each channel. Weights use node target order from models.pose table morphs."},
+        "clips":{"description":"Retain existing clips by index or name, or pass an empty array to omit them before authoring."},
+        "retarget":{"type":"object","required":["source"],"description":"Transfer clips from another model. Optionally specify clips, map, strict, root, translation, prefix, fps or scale."},
+        "markers":{"type":"object","description":"Map each clip name to an array of {name,time} cues in seconds."},
+        "rootMotion":{"description":"Name a node or pass {node,axes,fps,strip,clips}. Defaults to XZ displacement at 60 Hz."},
+        "locomotion":{"description":"Set true for anatomical discovery or provide fps, pelvis, feet, features and clips. Each clip accepts kind, velocity, yaw, path and contacts. Builds the shared fixed-tick motion index."},
+        "topology":{"description":"repair, rebuild or {mode,weld,maxEdge,passes,flips,relax,normals} in metres."},
+        "uv":{"description":"atlas, box or {mode,padding,maxAngle,bake,texelsPerMetre}. Omit to preserve author UVs."},
+        "triangles":{"type":"integer","minimum":1,"maximum":500000,"default":32000},
+        "coarseTriangles":{"type":"integer","minimum":1,"maximum":500000},
+        "lodAdvice":{"type":"object","additionalProperties":false,
+            "description":"models.prepare dryRun only on an existing rigid model. Give coarseTriangles as a hard cap. Compares conventional startup to fine geometry and measures seam-preserving area and face allocations. Read details.lodAdvice. When recommended, use recommendation.settings unchanged with the same source and base in a separate models.prepare. No asset changes during advice.",
+            "required":["maxStreamBytes","maxAddedStretch","maxSilhouetteError"],
+            "properties":{
+                "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824,"description":"Raw startup mesh stream, including the header. Check the final compressed export separately."},
+                "maxAddedStretch":{"type":"number","minimum":0,"maximum":1,"description":"Allowed increase in severe UV distortion above the source per textured section, weighted by fine surface area."},
+                "maxSilhouetteError":{"type":"number","minimum":0,"maximum":1,"description":"One minus mask intersection over union, four bind views."},
+                "minMaterialContinuity":{"type":"number","minimum":0,"maximum":1},
+                "maxDepthRmsMetres":{"type":"number","minimum":0}
+            }},
+        "coarseAllocation":{"type":"object","additionalProperties":false,
+            "description":"models.prepare only. Keep an existing rigid source's detail stream, maps and grants. Give one startup target per section in models.inspect pieces order. Supply coarseTriangles as a cap on both requested and delivered faces. Leave other edits to separate steps.",
+            "required":["sourceDigest","targets","maxStreamBytes"],
+            "properties":{
+                "sourceDigest":{"type":"string","description":"Pinned asset digest."},
+                "sourceRecord":{"type":"string","description":"Optional exact metadata and grant pin from lodAdvice."},
+                "expectedDigest":{"type":"string","description":"Refuse publication unless the cooked payload matches the preview."},
+                "targets":{"type":"array","minItems":1,"maxItems":8192,"items":{"type":"integer","minimum":1,"maximum":500000}},
+                "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824}
+            }},
+        "clustered":{"description":"Automatic for eligible static imports. Disable with false or set cluster and page sizes at cook time.",
+            "oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
+                "leafTriangles":{"type":"integer","minimum":64,"maximum":512,"default":192},
+                "pixelError":{"type":"number","minimum":0.05,"maximum":64,"default":1.25},
+                "pageKiB":{"type":"integer","minimum":32,"maximum":2048,"default":144}}}]},
+        "threshold":{"type":"integer","minimum":1,"maximum":8192,"default":112,"description":"Projected diameter in pixels for fine geometry."},
+        "mergeStatic":{"type":"boolean","default":true},
+        "morphs":{"type":"boolean","default":true,"description":"Keep blend shapes, rest weights and weight animation tracks on both levels. False uses the unmodified base mesh."},
+        "metresPerUnit":{"type":"number"},
+        "up":{"type":"string","enum":["X","Y","Z"]},
+        "rotation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Euler angles [x,y,z] in radians."},
+        "pivot":{"type":"string","enum":["source","center","floor"]},
+        "offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Translation in metres after pivoting."},
+        "fitHeight":{"type":"number"},"fitWidth":{"type":"number"},"fitDepth":{"type":"number"}
+    });
+}
+
+fn movement() -> Value {
+    json!({"type":"object","description":"Motion search in fitted model coordinates. Velocity is relative to the supporting body. XZ offsets predict 0.2, 0.4 and 0.7 seconds ahead.",
+    "properties":{
+        "enabled":{"type":"boolean"},"interval":{"type":"integer","minimum":1,"maximum":60},
+        "fade":{"type":"number","minimum":0,"maximum":2},
+        "mode":{"type":"string","enum":["match","graph","manual"]},
+        "velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "facing":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "path":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"minItems":3,"maxItems":3},
+        "normal":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "toePlant":{"type":"number","minimum":0,"maximum":1,"default":1},
+        "action":{"type":"string"},"grounded":{"type":"boolean"},"plant":{"type":"number","minimum":0,"maximum":1},
+        "minRate":{"type":"number"},"maxRate":{"type":"number"},"stepHeight":{"type":"number"},"maxPin":{"type":"number"},
+        "maxDrop":{"type":"number"},"slopeLimit":{"type":"number"}
+    }})
+}
+
+pub fn example(name: &str, request: &mut Value) {
+    if request.get("id").is_some() {
+        request["id"] = json!("marker");
+    }
+    super::character::guide::example(name,request);
+    match name {
+        "models.mesh" => {
+            request["table"] = json!("vertices");
+            request["piece"] = json!(0);
+            request["lod"] = json!("fine");
+            request["limit"] = json!(32);
+        }
+        "models.prepare" => {
+            request["geometry"] = json!({"kind":"capsule","size":[0.4,2,0.4],"color":"#ad5528"});
+            request["author"] = json!("Example author");
+            request["license"] = json!("Local example");
+            request["distribute"] = json!(false);
+            request["settings"] = json!({"rig":{"type":"chain","segments":5},"uv":{"padding":3,"bake":true},"coarseTriangles":160});
+        }
+        "models.pose" => {
+            request["clip"] = json!("rig-check");
+            request["seconds"] = json!(0.75);
+            request["table"] = json!("bones");
+        }
+        "models.match" => {
+            request["id"] = json!("walker");
+            request["clip"] = json!("walk");
+            request["seconds"] = json!(0.37);
+            request["query"] = json!({"velocity":[0,0,3],"facing":[0,1]});
+        }
+        "models.inspect" => {
+            request["table"] = json!("charts");
+            request["lod"] = json!("fine");
+        }
+        "models.compatibility" | "models.replace" => {
+            request["replacement"] = json!("marker-blue");
+            request["mode"] = json!("materials");
+        }
+        "models.swap" => {
+            request["requestKey"] = json!("switch-marker-01");
+        }
+        _ => {}
+    }
+}

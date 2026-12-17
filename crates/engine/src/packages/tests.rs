@@ -1,0 +1,287 @@
+use super::*;
+use bundle::{Bundle, Release};
+use resolve::{Pool, Request};
+
+fn fixture() -> Map<String, Vec<u8>> {
+    let limits = json!({"fuel":10000,"memoryPages":0,"hostCalls":1,"outputs":0});
+    let m = json!({"schema":1,"id":"length","version":"1.0.0","title":"Length","description":"Count arguments",
+        "license":"UNLICENSED","engine":"^0.1.0","targets":["headless","web"],"permissions":[],
+        "capabilities":["count"],"resources":limits,"dependencies":{},"docs":"README.md",
+        "examples":["example.psy"],"tests":["cases.json"],"files":["src.wat","README.md","example.psy","cases.json"],
+        "wasm":{"entry":"src.wat","manifest":{"abi":1,"profile":"integer-v1","version":"1.0.0",
+            "targets":["web","headless"],"capabilities":[],"imports":[],"limits":limits}}});
+    Map::from([
+        ("plugin.json".into(), serde_json::to_vec(&m).unwrap()),
+        (
+            "src.wat".into(),
+            br#"(module (func (export "run") (param i32) (result i32) local.get 0))"#.to_vec(),
+        ),
+        ("README.md".into(), b"Return argc".to_vec()),
+        (
+            "example.psy".into(),
+            b"return await call('plugin.run',{id:'length',args:[28]})".to_vec(),
+        ),
+        (
+            "cases.json".into(),
+            br#"[{"name":"one","case":{"args":[28]},"expect":{"value":1}}]"#.to_vec(),
+        ),
+    ])
+}
+fn bundle(files: &Map<String, Vec<u8>>) -> Result<Bundle> {
+    Bundle::load(|key, _| files.get(key).cloned().context("undeclared fixture file"))
+}
+fn sample(id: &str, version: &str, deps: &[(&str, &str)]) -> Release {
+    let mut item = bundle(&fixture()).unwrap().release;
+    item.id = id.into();
+    item.version = version.into();
+    item.sha256 = bundle::sha(format!("{id}@{version}").as_bytes());
+    item.dependencies = deps
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    item
+}
+fn roots(id: &str) -> Request {
+    let mut r = Request::default();
+    r.roots.insert(id.into(), "*".into());
+    r
+}
+
+#[test]
+fn stable_archive_and_machine_metadata() {
+    let files = fixture();
+    let b = bundle(&files).unwrap();
+    let same = bundle(&files).unwrap();
+    assert_eq!(b.archive, same.archive);
+    let again = Bundle::open(b.archive.clone()).unwrap();
+    assert_eq!(b.release, again.release);
+    assert_eq!(b.digests(), again.digests());
+    let mut edited = files;
+    edited.insert("README.md".into(), b"Changed docs".to_vec());
+    assert_ne!(b.release.sha256, bundle(&edited).unwrap().release.sha256);
+}
+
+#[test]
+fn manifest_and_archive_agree_on_the_payload_limit() {
+    let mut files = fixture();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&files["plugin.json"]).unwrap();
+    for n in 4..=255 {
+        let path = format!("src/part-{n}.rs");
+        manifest["files"].as_array_mut().unwrap().push(json!(path));
+        files.insert(path, b"// source".to_vec());
+        if n == 254 {
+            files.insert("plugin.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let packed = bundle(&files).unwrap();
+            let reopened = Bundle::open(packed.archive.clone()).unwrap();
+            assert_eq!(packed.digests(), reopened.digests());
+        }
+    }
+    files.insert("plugin.json".into(), serde_json::to_vec(&manifest).unwrap());
+    assert!(bundle(&files).is_err());
+}
+
+#[test]
+fn bad_paths_permissions_versions_and_duplicate_files_are_rejected() {
+    for bad in [
+        "../out",
+        "part/../out",
+        "/tmp/a",
+        "C:\\data",
+        "secret/.name",
+        "foo//bar",
+        "con.txt",
+        "aux",
+        "com1.rs",
+        "ends.",
+    ] {
+        assert!(bundle::relative(bad).is_err(), "{bad}");
+    }
+    for edit in [
+        "grant",
+        "version",
+        "duplicates",
+        "budget",
+        "platform",
+        "extra",
+        "undeclared",
+    ] {
+        let mut files = fixture();
+        let mut m: Value = serde_json::from_slice(&files["plugin.json"]).unwrap();
+        match edit {
+            "grant" => m["permissions"] = json!(["result.write"]),
+            "version" => m["version"] = json!("1.2.0"),
+            "duplicates" => m["files"].as_array_mut().unwrap().push(json!("readme.MD")),
+            "budget" => m["resources"]["fuel"] = json!(20000),
+            "platform" => m["targets"] = json!(["native"]),
+            "extra" => m["installer"] = json!("unsupported"),
+            _ => m["wasm"]["entry"] = json!("other.wasm"),
+        }
+        files.insert("plugin.json".into(), serde_json::to_vec(&m).unwrap());
+        assert!(bundle(&files).is_err(), "{edit}");
+    }
+}
+
+#[test]
+fn guest_shader_files_are_expanded_without_loose_runtime_paths() {
+    let mut files = fixture();
+    let mut m: Value = serde_json::from_slice(&files["plugin.json"]).unwrap();
+    m["files"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!("kernel.wgsl"), json!("draw.wgsl")]);
+    m["wasm"]["manifest"]["gpu"] = json!({"abi":1,
+        "shaderFiles":{"shared":"kernel.wgsl"},
+        "passes":[{"shader":"shared"},{"shader":"shared"},{"sourceFile":"draw.wgsl"}]});
+    files.insert("kernel.wgsl".into(), b"@compute".to_vec());
+    files.insert("draw.wgsl".into(), b"@fragment".to_vec());
+    files.insert("plugin.json".into(), serde_json::to_vec(&m).unwrap());
+    let expanded = bundle(&files).unwrap().expanded().unwrap();
+    assert_eq!(expanded["gpu"]["shaders"]["shared"], "@compute");
+    assert_eq!(expanded["gpu"]["passes"][2]["source"], "@fragment");
+    assert!(expanded["gpu"].get("shaderFiles").is_none());
+    assert!(expanded["gpu"]["passes"][2].get("sourceFile").is_none());
+    for wrong in [
+        json!({"shaders":{"shared":"duplicate"},"shaderFiles":{"shared":"kernel.wgsl"}}),
+        json!({"passes":[{"source":"inline","sourceFile":"draw.wgsl"}]}),
+        json!({"passes":[{"sourceFile":"missing.wgsl"}]}),
+    ] {
+        m["wasm"]["manifest"]["gpu"] = wrong;
+        files.insert("plugin.json".into(), serde_json::to_vec(&m).unwrap());
+        assert!(bundle(&files).is_err());
+    }
+}
+
+#[test]
+fn backtracks_highest_versions_when_a_later_root_imposes_constraints() {
+    let mut pool = Pool::default();
+    for r in [
+        sample("alpha", "1.0.0", &[("core", "^1")]),
+        sample("omega", "1.0.0", &[("core", "<1.10")]),
+        sample("core", "1.2.0", &[]),
+        sample("core", "1.10.0", &[]),
+        sample("core", "1.5.0", &[]),
+        sample("core", "2.0.0", &[]),
+    ] {
+        pool.add("demo", r).unwrap();
+    }
+    let mut req = roots("alpha");
+    assert_eq!(
+        pool.solve(&req).unwrap().picks["core"].release.version,
+        "1.10.0"
+    );
+    req.roots.insert("omega".into(), "*".into());
+    let plan = pool.solve(&req).unwrap();
+    assert_eq!(plan.order, vec!["core", "alpha", "omega"]);
+    assert_eq!(plan.picks["core"].release.version, "1.5.0");
+    req.roots.insert("core".into(), "1.2.0".into());
+    assert_eq!(
+        pool.solve(&req).unwrap().picks["core"].release.version,
+        "1.2.0"
+    );
+    req.roots.insert("core".into(), "2.0.0".into());
+    assert!(pool.solve(&req).is_err());
+}
+#[test]
+fn rejects_dependency_cycles_unknown_origins_and_cross_registry_collisions() {
+    let mut pool = Pool::default();
+    pool.add("one", sample("a", "1.0.0", &[("b", "*")]))
+        .unwrap();
+    pool.add("one", sample("b", "1.0.0", &[("a", "*")]))
+        .unwrap();
+    assert!(
+        pool.solve(&roots("a"))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cycle")
+    );
+    let mut other = sample("c", "1.0.0", &[]);
+    pool.add("one", other.clone()).unwrap();
+    other.sha256 = "f".repeat(64);
+    assert!(pool.add("one", other.clone()).is_err());
+    pool.add("two", other.clone()).unwrap();
+    let mut req = roots("c");
+    assert!(pool.solve(&req).is_err());
+    req.force("c", &other.sha256, "two").unwrap();
+    assert_eq!(pool.solve(&req).unwrap().picks["c"].registry, "two");
+    req.origins.insert("c".into(), "unknown".into());
+    assert!(pool.solve(&req).is_err());
+}
+#[test]
+fn skips_unsupported_engine_versions_and_stops_unapproved_permissions() {
+    let mut pool = Pool::default();
+    let mut incompatible = sample("a", "2.0.0", &[]);
+    incompatible.engine = ">=900".into();
+    pool.add("local", incompatible).unwrap();
+    let mut valid = sample("a", "1.0.0", &[]);
+    valid.permissions.insert("time.tick".into());
+    pool.add("local", valid).unwrap();
+    let plan = pool.solve(&roots("a")).unwrap();
+    let old = Lock::new();
+    assert_eq!(plan.picks["a"].release.version, "1.0.0");
+    for denied in [
+        json!({}),
+        json!({"allow":{"b":[]}}),
+        json!({"allow":{"a":["time.tick","result.write"]}}),
+    ] {
+        assert!(verify::grant_check(&plan, &old, &denied).is_err());
+    }
+    verify::grant_check(&plan, &old, &json!({"allow":{"a":["time.tick"]}})).unwrap();
+}
+
+#[test]
+fn github_transport_reads_pinned_content_and_exact_private_release_id() {
+    struct Fixture<'a>(&'a Bundle, bool);
+    impl github::Transport for Fixture<'_> {
+        fn get(&self, path: &str, accept: &str, n: usize) -> Result<Vec<u8>> {
+            let bytes = if let Some(source) =
+                path.strip_prefix("repos/team/private/contents/plugins/length/")
+            {
+                assert_eq!(accept, "application/vnd.github.raw+json");
+                let (file, rev) = source.split_once("?ref=").unwrap();
+                assert_eq!(rev, "a".repeat(40));
+                self.0.files[file].clone()
+            } else if path == "repos/team/private/releases/tags/length-v1.0.0" {
+                assert_eq!(accept, "application/vnd.github+json");
+                serde_json::to_vec(&json!({"tag_name":"length-v1.0.0","draft":false,
+                    "assets":[{"name":"length-1.0.0.zip","size":self.0.archive.len(),"id":8427}]}))?
+            } else {
+                assert_eq!(path, "repos/team/private/releases/assets/8427");
+                assert_eq!(accept, "application/octet-stream");
+                let mut v = self.0.archive.clone();
+                if self.1 {
+                    v[30] ^= 16;
+                }
+                v
+            };
+            assert!(bytes.len() <= n);
+            Ok(bytes)
+        }
+    }
+    let b = bundle(&fixture()).unwrap();
+    for corrupt in [true, false] {
+        let transport = Fixture(&b, corrupt);
+        let remote = github::Remote {
+            repo: "team/private",
+            commit: &"a".repeat(40),
+            prefix: "plugins/length",
+            transport: &transport,
+        };
+        let raw = Bundle::load(|k, n| remote.file(k, n)).unwrap();
+        assert_eq!(raw.release, b.release);
+        assert_eq!(remote.release(&b.release).is_err(), corrupt);
+    }
+    assert_eq!(
+        github::repository("https://github.com/team/pkg.git").unwrap(),
+        "team/pkg"
+    );
+    for bad in [
+        "https://other.test/team/repo",
+        "github:a/b/../secret",
+        "github://x",
+        "github:me/test?ref=other",
+    ] {
+        assert!(github::repository(bad).is_err());
+    }
+    assert!(github::commit("main").is_err());
+}

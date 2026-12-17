@@ -1,0 +1,352 @@
+//! Static browser delivery. No project paths, authoring commands or server APIs in the player.
+use anyhow::{Result,Context,ensure,bail};
+use std::{path::{Path,PathBuf},fs,collections::BTreeMap,io::{Read,Write}};
+use serde_json::{Value,json};
+use sha2::{Sha256,Digest};
+use flate2::{Compression,write::GzEncoder};
+use super::project::{atomic,local,cook_for};
+use world::Project;
+
+#[path="pack_reuse.rs"]
+mod reuse;
+pub(crate) use reuse::Previous;
+#[path="pack_wire.rs"]
+mod wire;
+pub use wire::WIRE_FORMAT;
+// A release is relocatable. Do not bake the builder's home directory into it.
+fn install_root(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.ends_with("bin") { return dir.parent().map(Path::to_owned); }
+    // Cargo profile, target triple and/or deps may follow the target directory.
+    dir.ancestors().take(4).find(|part|part.ends_with("target"))
+        .and_then(Path::parent).map(Path::to_owned)
+}
+pub fn state_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ENGINE_STATE") { return PathBuf::from(dir); }
+    let home = root();
+    if home.join("distribution.json").is_file() {
+        if let Some(versions) = home.parent().filter(|p|p.ends_with("versions"))
+            && let Some(prefix) = versions.parent() {
+            return prefix.join("state");
+        }
+        let base = ["XDG_STATE_HOME","LOCALAPPDATA","HOME","USERPROFILE"].iter()
+            .find_map(std::env::var_os).map(PathBuf::from)
+            .expect("set ENGINE_STATE for this account");
+        return base.join(".psychoengine").join("state");
+    }
+    home.join(".engine")
+}
+pub fn root() -> PathBuf {
+    if let Some(home) = std::env::var_os("ENGINE_HOME") { return PathBuf::from(home); }
+    let exe=std::env::current_exe().expect("executable location unavailable, set ENGINE_HOME");
+    if let Some(home)=install_root(&exe) { return home; }
+    #[cfg(debug_assertions)]
+    return Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    #[cfg(not(debug_assertions))]
+    exe.parent().expect("set ENGINE_HOME").to_owned()
+}
+#[test]
+fn runtime_uses_installation_not_build_paths() {
+    for file in ["tree/bin/outer-engine","tree/target/release/engine",
+                 "tree/target/debug/deps/engine-test","tree/target/host188/engine",
+                 "tree/target/aarch64-apple-darwin/release/deps/test"] {
+        assert_eq!(install_root(Path::new(file)),Some(PathBuf::from("tree")));
+    }
+    assert_eq!(install_root(Path::new("elsewhere/engine")),None);
+}
+pub fn sha(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
+pub fn mime(name:&str)->&'static str{
+    match name.rsplit('.').next().unwrap_or(""){
+      "html"=>"text/html; charset=utf-8","js"|"mjs"=>"text/javascript; charset=utf-8","json"=>"application/json",
+      "svg"=>"image/svg+xml","woff2"=>"font/woff2","png"=>"image/png","css"=>"text/css; charset=utf-8","wasm"=>"application/wasm",
+      "txt"=>"text/plain; charset=utf-8","wav"=>"audio/wav","ogg"=>"audio/ogg",
+      _=>"application/octet-stream"
+    }
+}
+fn gz(bytes:&[u8])->Result<Vec<u8>>{
+ let mut out=GzEncoder::new(vec![],Compression::new(6));out.write_all(bytes)?;Ok(out.finish()?)
+}
+fn emit(dir:&Path,name:&str,data:&[u8],startup:bool)->Result<Value>{
+   let compressed=gz(data)?;
+   let path=local(dir,name)?;
+   atomic(path,data)?;
+   atomic(local(dir,&format!("{name}.gz"))?,&compressed)?;
+   let mut item=json!({"path":name,"sha256":sha(data),"bytes":data.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"startup":startup,"type":mime(name)});
+   // Brotli for large, blocking resources. Retain gzip and the uncompressed
+   // representation so a basic static host can still run the same build.
+   if startup && data.len()>=32768 && !name.ends_with("/manifest.json") && name!="manifest.json" && name!="index.html" {
+       let stream=wire::stream(name,data)?;
+       if stream.len()<compressed.len(){
+           item["brotli"]=json!({"bytes":stream.len(),"sha256":sha(&stream)});
+           atomic(local(dir,&format!("{name}.br"))?,&stream)?;
+       }
+   }
+   Ok(item)
+}
+pub fn export(p:&Project,dest:&Path)->Result<Value>{
+   export_for(p,&std::env::current_dir()?,dest)
+}
+pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
+   let home=root();let web=home.join("web");let client=home.join("target/client");
+   ensure!(client.join("player_bg.wasm").is_file(),"missing WebAssembly player, run scripts/wasm.sh web");
+
+   let mut files=BTreeMap::new();
+   for file in ["player.js","player_bg.wasm"]{
+      files.insert(file.to_string(),fs::read(client.join(file))?);
+   }
+   for entry in fs::read_dir(&web)?{
+      let e=entry?;let name=e.file_name().to_string_lossy().to_string();
+      if name=="network.mjs"||name=="network-render.mjs"{continue}
+      if !e.file_type()?.is_file()||!["mjs","svg","woff2","css","txt"].contains(&name.rsplit('.').next().unwrap_or("")){continue}
+      files.insert(name,fs::read(e.path())?);
+   }
+   for name in ["index.html","journey.html","arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
+   Ok(files)
+}
+pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
+    export_with(p,project_dir,dest,frontend()?)
+}
+struct Staging(PathBuf);
+impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+pub fn export_with(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>)->Result<Value>{
+    export_incremental(p,project_dir,dest,files,None)
+}
+pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>)->Result<Value>{
+   ensure!(previous.is_none()||!dest.exists(),"reuse requires an empty staging area");
+   let mut reuse=reuse::Reuse::default();
+   reuse.previous=previous;
+   let scripted=p.game.play.is_some();
+   let journey=p.game.armies.is_empty()&&!scripted;
+   let portable=!p.ui.is_null();
+   let planar=p.ui["plane"].is_object();
+   let template=String::from_utf8(files.remove(if portable{"platform.html"}else if scripted{"arcade.html"}else if journey{"journey.html"}else{"index.html"}).context("missing HTML template")?)?;
+   for file in ["journey.html","arcade.html","platform.html","index.html"]{files.remove(file);}
+   if scripted&&!portable{
+       for file in ["panels.mjs","controls.mjs","marks.mjs","overlay.mjs","sound.mjs","journey.css","journey.mjs"]{files.remove(file);}
+       for (file,name) in [("arcade.css","style.css"),("arcade.mjs","main.mjs")]{
+           files.insert(name.into(),files.get(file).context("missing game player")?.clone());
+           files.remove(file);
+       }
+   }else if !portable{
+       for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
+   }
+   if portable{
+       files.retain(|name,_|matches!(name.as_str(),"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
+       let main=files.remove("platform.mjs").context("missing portable player")?;
+       files.insert("main.mjs".into(),main);
+   }else{files.remove("platform.mjs");files.remove("resolution.mjs");}
+   let audio=crate::audio::linked(p, &crate::audio::effective(p))?;
+   if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true)){
+       files.remove("audio-worklet.mjs");
+       files.remove("audio-utf8.mjs");
+   }
+   if audio["graphs"].as_object().is_none_or(|m|m.is_empty()){
+       files.remove("audio-graphs.mjs");
+   }
+   if journey&&!portable{
+       for file in ["panels.mjs","controls.mjs","marks.mjs","overlay.mjs"]{files.remove(file);}
+       for (name,desired) in [("journey.mjs","main.mjs"),("journey.css","style.css")]{
+           let bytes=files.remove(name).context("missing journey runtime")?;
+           files.insert(desired.into(),bytes);
+       }
+   }else{files.remove("journey.mjs");files.remove("journey.css");}
+   let temp=std::env::temp_dir().join(format!("cook-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+   fs::create_dir(&temp)?;
+   let _guard=Staging(temp.clone());
+   let scene=cook_for(p,project_dir,&temp)?;
+   crate::levels::collect(p,&temp,&mut files)?;
+   for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(&temp,name)?)?);}
+   if temp.join("world.sky").is_file(){files.insert("world.sky".into(),fs::read(temp.join("world.sky"))?);}
+   let index:art::scene::Manifest=super::project::json_file(temp.join("scenery.json"))?;
+   for kind in &index.actors{
+      let name=format!("actors/{kind}.act");
+      files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
+   }
+   if !index.materials.is_empty(){
+      files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
+      for layer in &index.materials{for edge in layer.streamed_edges(){
+         let name=format!("materials/{}-{edge}.mat",layer.slot);
+         files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
+      }}
+   }
+   if !p.ui.is_null(){
+       files.insert("interface.pui".into(),crate::ui::cook(p,project_dir)?);
+       if p.ui["fonts"].get("system").is_none(){
+           files.insert("ubuntu-font-license.txt".into(),include_bytes!("../../../licenses/ubuntu-font.txt").to_vec());
+       }
+       if p.ui["fonts"].as_object().is_some_and(|styles|styles.values().any(|s|s=="builtin:mono")){
+          files.insert("hack-font-license.txt".into(),include_bytes!("../../../licenses/hack-font.txt").to_vec());
+       }
+   }
+   let credit=super::fab::credit_text(p);
+   for (name,asset) in &p.assets{
+       if super::assets::users(p,name).is_empty(){continue}
+       if asset.format=="wav"{files.insert(format!("audio/{name}.wav"),super::assets::bytes(project_dir,asset)?);}
+   }
+   let audio=crate::audio::preflight(&audio,&files)?;
+   if !credit.is_empty(){files.insert("credits.txt".into(),credit.into_bytes());}
+   for page in &index.pages{
+      let name=format!("scenery/{}.mesh",page.name);
+      files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
+   }
+
+   let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());hash.update(template.as_bytes());hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+   for (name,data) in &files{hash.update(name.as_bytes());hash.update(blake3::hash(data).as_bytes());}
+   let id=hash.finalize().to_hex().as_str()[..20].to_string();
+   let folder=format!("app-{id}");
+   fs::create_dir_all(dest)?;
+   let marker=local(dest,"manifest.json")?;
+   let entry=local(dest,"index.html")?;
+   if fs::read_dir(dest)?.next().is_some(){
+       let old:Value=super::project::json_file(&marker).context("target is not an engine export")?;
+       ensure!(old["kind"]=="local-webgpu"&&old["project"]==p.game.id,"unrelated output directory");
+       if entry.is_file(){ensure!(sha(&fs::read(&entry)?)==old["entry"]["sha256"],"index.html changed outside the build, export to a fresh path")}
+   }
+   let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;
+   for (name,data) in &files{
+      let relative=format!("{folder}/{name}");
+      let startup=!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("actors/")||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/");
+      let item=reuse.emit(dest,name,&relative,data,startup)?;
+      let bytes=item["transfer"].as_u64().unwrap_or(0);
+      if startup{
+         initial_bytes+=bytes;
+         if let Some(br)=item["brotli"]["bytes"].as_u64(){savings+=bytes-br;}
+      }else{deferred_bytes+=bytes}
+      catalog.insert(name,item);
+   }
+   let title=p.game.name.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
+   let html=template.replace("{{APP}}",&folder).replace("{{BUILD}}",&id).replace("{{TITLE}}",&title);
+   let initial=html.as_bytes();
+   let compressed=gz(initial)?;
+   initial_bytes+=compressed.len()as u64;
+   let entry=json!({"path":"index.html","bytes":initial.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"sha256":sha(initial),"type":mime("index.html")});
+   let manifest=json!({"kind":"local-webgpu","schema":1,"wire":WIRE_FORMAT,"build":id,"project":p.game.id,"version":env!("CARGO_PKG_VERSION"),
+       "renderer":if planar{"planar"}else{"spatial"},"entry":entry,"files":catalog,"presentation":p.ui["presentation"],"counts":scene["counts"],"gameplay":scene["module"],"scene":scene["world"]});
+   let data=serde_json::to_vec(&manifest)?;
+   initial_bytes+=gz(&data)?.len()as u64;
+   let preferred=initial_bytes-savings;
+   // All immutable files are materialized before the two discovery documents are replaced.
+   emit(dest,&format!("{folder}/manifest.json"),&data,true)?;
+   emit(dest,"manifest.json",&data,true)?;
+   emit(dest,"index.html",initial,true)?;
+   verify(dest)?;
+   Ok(json!({"build":id,"reuse":reuse.summary(),"initialGzipBytes":initial_bytes,"deferredGzipBytes":deferred_bytes,"files":files.len()+3,
+       "initialTransferBytes":preferred,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"counts":scene["counts"],"scene":scene["world"],"entry":"index.html"}))
+}
+pub fn verify(dest:&Path)->Result<Value>{
+   let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
+   ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
+   let entries=manifest["files"].as_object().context("missing asset list")?;
+   let build=manifest["build"].as_str().context("missing build id")?;
+   ensure!(build.len()==20&&build.bytes().all(|c|c.is_ascii_hexdigit()),"bad build ID");
+   let folder=format!("app-{build}");
+   ensure!(manifest["entry"]["path"]=="index.html","invalid entry");
+   let bytes=fs::read(local(dest,"manifest.json")?)?;
+   ensure!(fs::read(local(dest,&format!("{folder}/manifest.json"))?)?==bytes,"inconsistent manifests");
+   for name in ["manifest.json".into(),format!("{folder}/manifest.json")]{
+       check_copy(dest,&name,&bytes,None)?;
+   }
+   for (name,item) in entries{
+       ensure!(item["path"]==format!("{folder}/{name}")&&item["type"]==mime(name),"unexpected manifest path or type");
+   }
+   for required in ["main.mjs","runtime.mjs","player.js","player_bg.wasm","world.json","orders.psbc","scenery.json","scenery/foundation.mesh"]{
+      ensure!(entries.contains_key(required),"build is missing {required}")
+   }
+   crate::levels::verify(&local(dest,&folder)?,entries)?;
+   for item in entries.values().chain([&manifest["entry"]]){
+       let name=item["path"].as_str().context("manifest path")?;
+       let path=local(dest,name)?;
+       let original=fs::read(&path)?;
+       ensure!(item["sha256"]==sha(&original)&&item["bytes"]==original.len() as u64,"digest mismatch: {name}");
+       let gzip=item["gzipSha256"].as_str();
+       ensure!(!wire::needs_gzip_digest(&manifest["wire"])||gzip.is_some(),"missing gzip digest: {name}");
+       ensure!(item["transfer"]==check_copy(dest,name,&original,gzip)?,"transfer size mismatch: {name}");
+       if let Some(br)=item.get("brotli"){
+           let data=fs::read(local(dest,&format!("{name}.br"))?)?;
+           ensure!(br["bytes"]==data.len()as u64 && br["sha256"]==sha(&data),"Brotli digest mismatch: {name}");
+           let mut decoded=Vec::new();
+           brotli::Decompressor::new(data.as_slice(),16384).take(original.len()as u64+1).read_to_end(&mut decoded)?;
+           ensure!(decoded==original,"Brotli source mismatch: {name}");
+       }
+   }
+   Ok(json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes),"counts":manifest["counts"]}))
+}
+fn check_copy(dest:&Path,name:&str,source:&[u8],expected:Option<&str>)->Result<u64>{
+    let zipped=fs::read(local(dest,&format!("{name}.gz"))?)?;
+    ensure!(expected.is_none_or(|hash|hash==sha(&zipped)),"gzip digest mismatch: {name}");
+    let decoder=flate2::read::MultiGzDecoder::new(zipped.as_slice());
+    let mut extracted=vec![];
+    decoder.take(source.len() as u64 + 1).read_to_end(&mut extracted)?;
+    ensure!(extracted==source,"compressed digest mismatch: {name}");Ok(zipped.len() as u64)
+}
+pub fn release_files(dir:&Path)->Result<Vec<Value>>{
+    let manifest:Value=super::project::json_file(local(dir,"manifest.json")?)?;
+    let mut files=manifest["files"].as_object().context("missing files")?.values().cloned().collect::<Vec<_>>();
+    for path in ["manifest.json".to_string(),format!("app-{}/manifest.json",manifest["build"].as_str().context("missing ID")?)]{
+       let data=fs::read(local(dir,&path)?)?;
+       files.push(json!({"path":path,"type":mime(&path),"sha256":sha(&data),"bytes":data.len(),
+          "transfer":fs::metadata(local(dir,&format!("{path}.gz"))?)?.len()}));
+    }
+    files.push(manifest["entry"].clone());
+    Ok(files)
+}
+fn encoding(header:&str,has_br:bool)->&'static str{
+   let quality=|key:&str|header.split(',').find_map(|entry|{
+      let mut parts=entry.split(';');
+      if !parts.next()?.trim().eq_ignore_ascii_case(key){return None}
+      Some(parts.find_map(|part|part.trim().strip_prefix("q=").map(|v|v.parse::<f32>().unwrap_or(0.))).unwrap_or(1.))
+   }).unwrap_or(0.);
+   let br=quality("br");let gzip=quality("gzip");
+   if has_br&&br>0.&&br>=gzip{"br"}else if gzip>0.{"gzip"}else{""}
+}
+pub fn serve(dir:&Path,port:u16)->Result<()>{
+   use crate::collection::Encoding;
+   let root=dir.canonicalize()?;
+   let (_,entries)=crate::collection::inspect(&root)?;
+   let server=tiny_http::Server::http(("127.0.0.1",port)).map_err(|e|anyhow::anyhow!("{e}"))?;
+   eprintln!("Serving game at http://{}/",server.server_addr());
+   for req in server.incoming_requests(){
+      let path=req.url().split('?').next().unwrap_or("/");
+      let route=path.strip_prefix('/').unwrap_or(path);
+      let index;
+      let path=if route.is_empty()||route.ends_with('/'){
+         index=format!("{route}index.html");index.as_str()
+      }else{route};
+      let allowed=entries.contains_key(path);
+      if !allowed||!matches!(*req.method(),tiny_http::Method::Get|tiny_http::Method::Head){
+         let _=req.respond(tiny_http::Response::empty(404));continue
+      }
+      let header=req.headers().iter().find(|h|h.field.equiv("Accept-Encoding")).map(|h|h.value.as_str()).unwrap_or("");
+      let code=match entries[path]{
+          Encoding::Plain=>"",
+          Encoding::Gzip=>encoding(header,false),
+          Encoding::Brotli=>encoding(header,true),
+      };
+      let file=local(&root,&format!("{path}{}",match code{"br"=>".br","gzip"=>".gz",_=>""}));
+      let bytes=file.and_then(|p|if p.is_file(){Ok(fs::read(p)?)}else{bail!("missing")});
+      let Ok(data)=bytes else{let _=req.respond(tiny_http::Response::empty(404));continue};
+      let header=|name:&str,value:&str|tiny_http::Header::from_bytes(name.as_bytes(),value.as_bytes()).unwrap();
+      let mut reply=tiny_http::Response::from_data(data)
+         .with_header(header("Content-Type",mime(path)))
+         .with_header(header("Cache-Control",if path.starts_with("app-")||path.contains("/app-"){"public, max-age=31536000, immutable"}else{"no-cache"}))
+         .with_header(header("Vary","Accept-Encoding"))
+         .with_header(header("Cross-Origin-Resource-Policy","same-origin"))
+         .with_header(header("X-Content-Type-Options","nosniff"));
+      if !code.is_empty(){reply=reply.with_header(header("Content-Encoding",code))}
+      let _=req.respond(reply);
+   }
+   Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delivery_negotiates_only_supported_encodings(){
+        assert_eq!(encoding("gzip, deflate, br, zstd",true),"br");
+        assert_eq!(encoding("gzip, deflate, br",false),"gzip");
+        assert_eq!(encoding("gzip, br;q=0.1",true),"gzip");
+        assert_eq!(encoding("gzip;q=0, br;q=0",true),"");
+        assert_eq!(encoding("Br",true),"br");
+        assert_eq!(encoding("deflate",true),"");
+    }
+}

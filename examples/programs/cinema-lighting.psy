@@ -1,0 +1,47 @@
+// Spot a subject on one shot of a sealed replay, preview the resolved fixtures,
+// then pin a film. Pass a sequence binding for a joint, socket or root.
+const {build, revision, take, recording, sequence, shot, subject, settings} = ctx.input
+const source = {build, revision, take, recording}
+const index = sequence.shots.findIndex(s => s.id === shot)
+if (index < 0) throw Error("Missing shot")
+const item = sequence.shots[index]
+if (item.lights?.portrait) throw Error("Light portrait already exists")
+const [start, end] = item.range
+const [first, last] = [start, end-1]
+const lumens = first === last ? 86 : {keys:[
+  {frame:first, value:42},
+  {frame:last, value:86}
+]}
+const portrait = {
+  follow:subject, lookAt:subject, color:"#ffe3cc",
+  tracks:{
+    position:[1.25,.54,1.55], target:[.03,-.46,.04],
+    lumens, radius:3.8, inner:17, outer:32
+  }
+}
+const shots = sequence.shots.slice()
+shots[index] = {...item, lights:{...item.lights, portrait}}
+const revised = {...sequence, shots}
+const request = {...source, sequence:revised}
+await call("sequence.validate",request)
+const sample = await call("sequence.sample",{
+  ...request, width:settings.width, height:settings.height,
+  frames:first===last ? [first] : [first,last]
+})
+const rows = sample.rows ?? []
+if (!sample.rows) {
+  const data = (await call("artifact.read",{id:sample.artifact})).data
+  if (data.rows) rows.push(...data.rows)
+  else for (const page of data.pages) {
+    rows.push(...(await call("artifact.read",{id:page.artifact})).data.rows)
+  }
+}
+if (rows.length!==sample.sampleCount) throw Error("Missing endpoint")
+const endpoints = rows.map(row => {
+  const view = row.views.find(v => v.shot === shot)
+  const c = view.camera
+  const key = c.lighting.filmLights.find(l => l.id === "portrait")
+  return {frame:row.frame, tick:c.tick, fixture:key}
+})
+const plan = await call("film.plan",{...settings, ...request, requestKey:ctx.task+"/portrait"})
+return {plan:plan.id, take:plan.take, stateHash:plan.stateHash, endpoints}
