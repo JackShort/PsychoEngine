@@ -1,12 +1,12 @@
 # PsychoEngine
 
-Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). PsychoEngine builds, simulates, and renders the rest.
+An agent-first real-time simulation and game engine. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). PsychoEngine builds, simulates, and renders the rest.
 
-No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and deterministic 60 Hz gameplay that exports to a standalone browser player — or renders to offline film.
+No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and deterministic 60 Hz simulation — real-time in a standalone browser player, faster-than-real-time headlessly for testing and experiments, or rendered to offline film.
 
 Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
-[Live runtime inspection](docs/live.md): discover running development games, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)) and [verification records](docs/evidence/).
+[Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)) and [verification records](docs/evidence/).
 
 PsychoEngine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
@@ -35,7 +35,7 @@ See [install and version management](docs/install.md) for version pinning (`pe p
 Paste this to your agent:
 
 ```text
-Set up PsychoEngine, an agent-first Rust and WebGPU game engine
+Set up PsychoEngine, an agent-first Rust and WebGPU simulation and game engine
 (https://github.com/JackShort/PsychoEngine):
 1. Install it:
    Linux/macOS:
@@ -80,7 +80,7 @@ Set up PsychoEngine, an agent-first Rust and WebGPU game engine
 
 ## Authoring and rendering
 
-A Rust host validates project edits, tracks transactional revisions on private session branches, compiles rules, and cooks assets. A WebAssembly player runs deterministic 60 Hz simulation, portable JSX UI, animation, audio, and WebGPU rendering. The same Wasm binary runs headless test routes, warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to play an exported game.
+A Rust host validates project edits, tracks transactional revisions on private session branches, compiles rules, and cooks assets. A WebAssembly player runs deterministic 60 Hz simulation (interpolated up to 120 FPS on screen), portable JSX UI, animation, audio, and WebGPU rendering. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
 
 Every mutation checks its base revision and requires a fresh `requestKey` (reuse a key only for an identical retry). Private branches isolate concurrent writers; `branch.merge` promotes changes to `main` and `workspace.sync` writes checked files to disk.
 
@@ -169,7 +169,7 @@ The OS user account is the local service boundary. Narrow access with `--root DI
 
 ### Plugins and asset provenance
 
-The [plugin registry](PLUGINS.md) and [generated catalog](CATALOG.md) live in this repository alongside nine first-party Wasm simulation and rendering packages (ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, and fluids). Each package ships with its own version, tests, deterministic replay checks, and explicit permission manifest — with no install-time compilation. See [plugin packages](docs/plugin-packages.md).
+The [plugin registry](PLUGINS.md) and [generated catalog](CATALOG.md) live in this repository alongside eleven first-party Wasm packages (VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, and fluids). Each package ships with its own version, tests, deterministic replay checks, and explicit permission manifest — with no install-time compilation. See [plugin packages](docs/plugin-packages.md).
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 
