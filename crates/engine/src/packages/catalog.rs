@@ -198,11 +198,12 @@ pub fn add(vault: &Vault, service: &Service, a: &Value) -> Result<Value> {
             };
             local(vault, &base, layout)?
         } else {
+            let transport = Gh::default();
             let remote = Remote {
                 repo: &repo,
                 commit,
                 prefix,
-                transport: &Gh,
+                transport: &transport,
             };
             if layout == "package" {
                 one(vault, Bundle::load(|file, n| remote.file(file, n))?)?

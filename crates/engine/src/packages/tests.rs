@@ -285,6 +285,76 @@ fn github_transport_reads_pinned_content_and_exact_private_release_id() {
     }
     assert!(github::commit("main").is_err());
 }
+
+#[test]
+fn github_transport_falls_back_to_public_https_when_gh_unavailable() {
+    use github::Transport;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct PublicOnly<'a> {
+        bundle: &'a Bundle,
+        corrupt: bool,
+        preferred: AtomicBool,
+        gh_calls: AtomicUsize,
+        public_calls: AtomicUsize,
+    }
+    impl github::Transport for PublicOnly<'_> {
+        fn get(&self, _path: &str, _accept: &str, _n: usize) -> Result<Vec<u8>> {
+            self.gh_calls.fetch_add(1, Ordering::Relaxed);
+            bail!("gh not installed")
+        }
+        fn get_public(&self, url: &str, n: usize) -> Option<Result<Vec<u8>>> {
+            self.public_calls.fetch_add(1, Ordering::Relaxed);
+            let rev = "b".repeat(40);
+            let raw_prefix = format!("https://raw.githubusercontent.com/team/public/{rev}/plugins/length/");
+            let bytes = if let Some(file) = url.strip_prefix(&raw_prefix) {
+                self.bundle.files[file].clone()
+            } else if url == "https://github.com/team/public/releases/download/length-v1.0.0/length-1.0.0.zip" {
+                let mut v = self.bundle.archive.clone();
+                if self.corrupt {
+                    v[30] ^= 16;
+                }
+                v
+            } else {
+                return Some(Err(anyhow::anyhow!("unexpected public URL {url}")));
+            };
+            Some(github::read_bounded(bytes.as_slice(), n))
+        }
+        fn prefer_public(&self) {
+            self.preferred.store(true, Ordering::Relaxed);
+        }
+    }
+    let b = bundle(&fixture()).unwrap();
+    let rev = "b".repeat(40);
+    for corrupt in [false, true] {
+        let transport = PublicOnly {
+            bundle: &b,
+            corrupt,
+            preferred: AtomicBool::new(false),
+            gh_calls: AtomicUsize::new(0),
+            public_calls: AtomicUsize::new(0),
+        };
+        let remote = github::Remote {
+            repo: "team/public",
+            commit: &rev,
+            prefix: "plugins/length",
+            transport: &transport,
+        };
+        let raw = Bundle::load(|k, n| remote.file(k, n)).unwrap();
+        assert_eq!(raw.release, b.release);
+        assert!(transport.preferred.load(Ordering::Relaxed));
+        assert_eq!(remote.release(&b.release).is_err(), corrupt);
+        assert!(transport.public_calls.load(Ordering::Relaxed) >= 2);
+    }
+    assert_eq!(github::read_bounded(&b"abcd"[..], 4).unwrap(), b"abcd");
+    assert!(github::read_bounded(&b"abcde"[..], 4).is_err());
+    let gh = github::Gh::default();
+    for bad_url in [
+        "http://github.com/team/public/releases/download/a/b.zip",
+        "https://evil.example/team/public/index.json",
+    ] {
+        assert!(gh.get_public(bad_url, 1024).unwrap().is_err());
+    }
+}
 #[test]
 fn mixed_registry_only_skips_absent_manifests() -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
