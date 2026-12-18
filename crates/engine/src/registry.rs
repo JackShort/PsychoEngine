@@ -1,8 +1,9 @@
 //! The registry is shared by CLI parsing, MCP discovery, PS declarations and dispatch.
-use crate::error::{fault,Args};
-use anyhow::{Result,ensure};
+use crate::error::{self,fault,Args};
+use crate::service::GRANTS;
+use anyhow::{Context,Result,bail,ensure};
 use serde_json::{Value,json,Map};
-use std::sync::LazyLock;
+use std::{fs,io::{self,Read},path::PathBuf,sync::LazyLock};
 
 pub struct Command{
     pub name:&'static str, pub grant:&'static str, pub effect:&'static str,
@@ -245,7 +246,7 @@ commands!{
  "level.clear" "stage" "edit" "base" => "revision details:object" "Disable partitioning and reactivate every scene root together.";
  "level.inspect" "read" "read" "revision? id? source?:boolean segment?:object" => "revision enabled:boolean initial scenes:array" "Inspect each level's opening camera, actors, physics, navigation, assets, visual stand-ins, terrain cost and package folder. Include source for the catalog. For a cell grid, give id and segment {from:[x,y,z],to:[x,y,z]} to measure ownership intervals.";
  "level.members" "read" "read" "revision? id limit?:integer cursor?" => "revision rows:array total:integer" "List the effective entities, ownership, shared roots and capabilities of one level.";
- "registry.add" "acquire" "acquire" "id source layout? prefix? commit? online?:boolean mirror? expected? sha256? requestKey" => "id source:object digest releases:integer" "Register a local package, monorepo, immutable index or GitHub owner/repo snapshot. GitHub requires a pinned commit plus mirror or explicit online access. Requires commit.";
+ "registry.add" "acquire" "acquire" "id? source? official?:boolean layout? prefix? commit? online?:boolean mirror? expected? sha256? requestKey" => "id source:object digest releases:integer" "Register a local package, monorepo, immutable index, GitHub owner/repo snapshot, or the engine-pinned official first-party registry (official:true). GitHub and official registries require mirror or explicit online:true. Requires commit.";
  "registry.list" "read" "read" "" => "registries:array count:integer" "List private registry snapshot digests for this actor and service root.";
  "registry.remove" "commit" "checkout" "id expected requestKey" => "id removed:boolean digest" "Forget a registry at its expected snapshot digest. Retain pinned, installed archives.";
  "plugin.package.search" "read" "read" "query? registry? compatible?:boolean limit?:integer cursor?" => "rows:array total:integer" "Find independently versioned releases by capability, package name, license, permission or description in offline registry snapshots.";
@@ -391,6 +392,13 @@ impl Command{
         if self.name.starts_with("native."){crate::native_extensions::guide::schema(self.name,&mut result);}
         if self.name.starts_with("models."){crate::model::pipeline::prep::guide::schema(self.name,&mut result);}
         if self.name.starts_with("view."){crate::evidence::diagnostic_guide::schema(self.name,&mut result);}
+        if self.name=="registry.add"{
+            result["properties"]["official"]["description"]=json!("Use the engine's pinned official first-party plugin registry (defaults id to 'official'; requires online:true or mirror and rejects explicit source, commit, sha256, prefix or layout overrides).");
+            result["anyOf"]=json!([
+                {"required":["id","source"]},
+                {"properties":{"official":{"const":true}},"required":["official"]}
+            ]);
+        }
         if self.effect=="edit"||self.name=="workspace.import"{
             result["anyOf"]=json!([{"required":["requestKey"]},{"properties":{"dryRun":{"const":true}},"required":["dryRun"]}]);
         }
@@ -546,6 +554,229 @@ pub fn guide(topic:&str)->Result<Value>{
         _=>{ensure!(!topic.is_empty(),"missing topic");return crate::topics::describe(topic)}
     };
     Ok(json!({"topic":topic,"guide":text,"sections":sections,"schema":&*DIGEST,"operations":COMMANDS.len()}))
+}
+pub struct CliRun {
+    pub data: Value,
+    pub domains: Vec<String>,
+    pub output: bool,
+    pub scope: Option<PathBuf>,
+    pub actor: Option<String>,
+    pub socket: Option<PathBuf>,
+    pub allowed: Option<Vec<String>>,
+}
+pub enum CliAction {
+    Help,
+    Version,
+    Run(CliRun),
+}
+fn read_stdin() -> Result<String> {
+    let mut out = String::new();
+    io::stdin().take(2 * 1024 * 1024 + 1).read_to_string(&mut out)?;
+    ensure!(out.len() <= 2 * 1024 * 1024, "stdin exceeds 2 MiB");
+    Ok(out)
+}
+pub fn read_file(path: &str) -> Result<String> {
+    if path == "-" {
+        return read_stdin();
+    }
+    ensure!(fs::metadata(path)?.len() <= 2 * 1024 * 1024, "input exceeds 2 MiB");
+    Ok(fs::read_to_string(path)?)
+}
+fn merge(data: &mut Value, other: Value) -> Result<()> {
+    let obj = other.as_object().context("expected an arguments object")?;
+    for (k, v) in obj {
+        ensure!(data.get(k).is_none(), "duplicate argument {k}");
+        data[k] = v.clone();
+    }
+    Ok(())
+}
+fn camel(key: &str) -> String {
+    let mut out = String::new();
+    let mut cap = false;
+    for c in key.chars() {
+        if c == '-' || c == '_' {
+            cap = true;
+            continue;
+        }
+        out.push(if cap { c.to_ascii_uppercase() } else { c });
+        cap = false;
+    }
+    if out == "heapMib" {
+        return "heapMiB".into();
+    }
+    out
+}
+fn positional(op: &str, value: &str) -> Result<Value> {
+    if value.starts_with('{') || value == "-" && !matches!(op, "script.run" | "script.submit") {
+        let text = if value == "-" { read_stdin()? } else { value.into() };
+        return Ok(serde_json::from_str(&text)?);
+    }
+    let key = match op {
+        _ if op.starts_with("fork.") => "path",
+        "guide" => "topic",
+        "search" | "fab.search" | "fab.sellers" => "query",
+        "describe" | "schema.describe" => "name",
+        "rule.explain" => "rule",
+        "session.open" => "project",
+        "project.create" | "serve" | "verify" | "export.web" => "path",
+        "route.play" => "route",
+        "cook" | "export" | "dev.route" => "project",
+        "job.wait" | "job.status" | "job.cancel" => "job",
+        "fab.inspect" => "uid",
+        "fab.contents" => "digest",
+        "script.run" | "script.submit" => return Ok(json!({"source":read_file(value)?})),
+        "plugin.package.search" => "query",
+        "plugin.package.rollback" => "to",
+        "plugin.package.publish" => "path",
+        "registry.remove" => "id",
+        "registry.add" if value.starts_with("github:") || value.contains('/') => "source",
+        "registry.add" => "id",
+        _ if op.starts_with("plugin.package.")
+            && (value.contains('/') || value == "." || value.ends_with(".zip")) =>
+        {
+            "path"
+        }
+        "plugin.preflight"
+        | "plugin.swap"
+        | "plugin.budget"
+        | "plugin.bind"
+        | "plugin.tools"
+        | "plugin.cook"
+        | "plugin.apply"
+        | "plugin.bake"
+        | "plugin.documents" => "id",
+        _ if op.starts_with("plugin.package.") => "id",
+        _ => bail!("unexpected positional argument. Use --help or describe"),
+    };
+    Ok(json!({(key):value}))
+}
+fn typed(op: &str, key: &str, text: &str) -> Result<Value> {
+    let spec = get(op).ok().map(|c| c.input()).unwrap_or(Value::Null);
+    let kind = spec["properties"][key].opt("type");
+    if kind == Some("array")
+        && !text.trim_start().starts_with('[')
+        && matches!(key, "fields" | "tags" | "capabilities" | "domains")
+    {
+        return Ok(json!(text.split(',').collect::<Vec<_>>()));
+    }
+    if matches!(key, "port" | "maxFileBytes")
+        || matches!(kind, Some("array" | "integer" | "object" | "number" | "boolean"))
+        || (op == "export" && key == "compressedOnly")
+        || (op == "verify" && key == "hosted")
+    {
+        return serde_json::from_str(text).with_context(|| format!("expected JSON for --{key}"));
+    }
+    if spec["properties"].get(key).is_some() && kind.is_none() {
+        return Ok(serde_json::from_str(text).unwrap_or_else(|_| json!(text)));
+    }
+    Ok(json!(text))
+}
+pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result<CliAction> {
+    let mut data = json!({});
+    let mut domains = vec![];
+    let mut output = true;
+    let mut scope = None;
+    let mut actor = None;
+    let mut socket = None;
+    let mut allowed = None;
+    let mut args = raw.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => return Ok(CliAction::Help),
+            "--version" | "-V" if !crate::packages::operation(op) => return Ok(CliAction::Version),
+            "--json" => continue,
+            "--pretty" => {
+                *pretty = true;
+                continue;
+            }
+            "--no-output-schema" => {
+                output = false;
+                continue;
+            }
+            "--direct" => {
+                domains.push("*".to_string());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(flag) = arg.strip_prefix("--") {
+            let (k, fixed) = flag.split_once('=').map_or((flag, None), |(a, b)| (a, Some(b)));
+            let key = camel(k);
+            let key = if matches!(op.as_str(), "export" | "export.web" | "verify") && key == "profile"
+            {
+                "deliveryProfile".to_owned()
+            } else {
+                key
+            };
+            let is_bool = (op == "export" && key == "compressedOnly")
+                || (op == "verify" && key == "hosted")
+                || get(op).is_ok_and(|c| c.input()["properties"][&key]["type"] == "boolean");
+            let text = if let Some(v) = fixed {
+                v.to_string()
+            } else if op == "verify"
+                && key == "hosted"
+                && args.peek().is_none_or(|n| !matches!(n.as_str(), "true" | "false"))
+            {
+                "true".into()
+            } else if is_bool && args.peek().is_none_or(|n| n.starts_with("--")) {
+                "true".into()
+            } else {
+                args.next().with_context(|| format!("missing value for --{k}"))?
+            };
+            match key.as_str() {
+                "root" => scope = Some(fs::canonicalize(text)?),
+                "actor" => actor = Some(error::id(&text)?.to_string()),
+                "socket" => socket = Some(text.into()),
+                "tools" => domains.extend(text.split(',').map(String::from)),
+                "grants" => {
+                    let grants = text.split(',').collect::<Vec<_>>();
+                    ensure!(
+                        grants.contains(&"read") && grants.iter().all(|s| GRANTS.contains(s)),
+                        "unknown grant or missing read grant"
+                    );
+                    allowed = Some(grants.iter().map(|x| x.to_string()).collect());
+                }
+                "args" => merge(&mut data, serde_json::from_str(&read_file(&text)?)?)?,
+                _ => merge(&mut data, json!({(&key):typed(op,&key,&text)?}))?,
+            }
+        } else if op.is_empty() {
+            *op = arg;
+        } else if op == "fork" {
+            *op = format!("fork.{arg}");
+        } else if op == "plugin" {
+            *op = if matches!(
+                arg.as_str(),
+                "run"
+                    | "budget"
+                    | "bind"
+                    | "subjects"
+                    | "tools"
+                    | "cook"
+                    | "apply"
+                    | "bake"
+                    | "documents"
+            ) {
+                format!("plugin.{arg}")
+            } else {
+                format!("plugin.package.{arg}")
+            };
+        } else if op == "registry" {
+            *op = format!("registry.{arg}");
+        } else if op == "registry.add" && data.get("id").is_some() && !arg.starts_with('{') && arg != "-" {
+            merge(&mut data, json!({"source":arg}))?;
+        } else {
+            merge(&mut data, positional(op, &arg)?)?;
+        }
+    }
+    Ok(CliAction::Run(CliRun {
+        data,
+        domains,
+        output,
+        scope,
+        actor,
+        socket,
+        allowed,
+    }))
 }
 #[cfg(test)]
 mod tests{

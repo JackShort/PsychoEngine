@@ -2,6 +2,13 @@
 
 Install a versioned plugin with the CLI, MCP or an authoring Psychoscript program. The project revision owns its resolved versions, grants and executable code. Loading a game never contacts a registry or runs a compiler.
 
+To register the engine's pinned official first-party plugin registry over GitHub (verified against the commit and canonical `index.json` SHA-256 compiled into the engine), pass `--official` with an explicit `--online` (or `--mirror DIR` offline):
+
+```sh
+pe registry add --official --online --key official-1
+pe plugin search ocean
+```
+
 For external development start with the [pinned development SDK](plugin-sdk.md) and the [registry in this repository](../PLUGINS.md). Use the SDK's own launcher and keep its files unchanged. From the PsychoEngine checkout, the following tutorial creates a separate package and a game, exports it using only public calls, then checks replay on the exported player.
 
 ```sh
@@ -224,7 +231,16 @@ A package contains up to 255 declared payloads plus `plugin.json` (127 payloads 
 
 ## Register local or GitHub sources
 
-Use a local package directory, single ZIP, monorepo with `plugins/<id>/plugin.json` or directory containing `index.json` and `archives/`. Choose `--layout package`, `sources` or `index` to override detection. A local `sources` scan includes immediate `plugins/<id>/` folders with a `plugin.json`. Source projects that have yet to generate a manifest are skipped. Malformed manifests, links, inaccessible entries and mismatched IDs fail the snapshot. A source tree with no packages is rejected. Adding a source copies and verifies its content into the actor's private state. Repeat registration with a new request key and `--expected "$CURRENT_INDEX_DIGEST"` to refresh it. Optionally provide the new canonical index digest as `--sha256`. A changed ZIP under the same registry, ID and version is refused even after removal.
+To snapshot the engine-pinned official first-party plugin registry (`JackShort/PsychoEngine` at its verified commit and canonical `index.json` SHA-256), pass `--official` together with either `--online` or an offline `--mirror`:
+
+```sh
+pe registry add --official --online --key official-1
+pe registry add --official --mirror "$SNAPSHOT" --key official-mirror-1
+```
+
+`--official` defaults the registry ID to `official` (pass a custom positional ID before `--official`, or `--id`, to register under another name) and refuses explicit `--source`, `--commit`, `--sha256`, `--prefix` or `--layout` overrides so the pinned coordinates cannot be silently redirected. Network access stays opt-in: `--official` still requires an explicit `--online` or `--mirror` (never both). In MCP and Psychoscript, call `registry.add` with `{"official": true, "online": true, "requestKey": "official-1"}`. When a newer engine release advances the pinned official snapshot, refresh it with `--expected "$CURRENT_INDEX_DIGEST"` and a new request key.
+
+For custom or local sources, use a local package directory, single ZIP, monorepo with `plugins/<id>/plugin.json` or directory containing `index.json` and `archives/`. Choose `--layout package`, `sources` or `index` to override detection. A local `sources` scan includes immediate `plugins/<id>/` folders with a `plugin.json`. Source projects that have yet to generate a manifest are skipped. Malformed manifests, links, inaccessible entries and mismatched IDs fail the snapshot. A source tree with no packages is rejected. Adding a source copies and verifies its content into the actor's private state. Repeat registration with a new request key and `--expected "$CURRENT_INDEX_DIGEST"` to refresh it. Optionally provide the new canonical index digest as `--sha256`. A changed ZIP under the same registry, ID and version is refused even after removal.
 
 For a reviewed offline mirror, set `COMMIT` to its actual 40-character lowercase Git commit and `SNAPSHOT` to its index and archives directory.
 

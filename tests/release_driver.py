@@ -205,6 +205,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotEqual(r.returncode,0)
         self.assertIn("PSYCHOENGINE_RELEASE_DIR",r.stderr)
         self.assertFalse((self.home/".local").exists())
+        sh_text = (folder/"install.sh").read_text()
+        ps_text = (folder/"install.ps1").read_text()
+        self.assertIn("--no-registry",sh_text)
+        self.assertIn("registry add --official --online",sh_text)
+        self.assertIn("[switch]$NoRegistry",ps_text)
+        self.assertIn("registry add --official --online",ps_text)
+        help_out = subprocess.run(["/bin/sh",folder/"install.sh","--help"],
+                                  env={"HOME":str(self.home),"PATH":"/usr/bin:/bin"},
+                                  capture_output=True,text=True,check=True)
+        self.assertIn("--no-registry",help_out.stdout)
 
     def test_unreviewed_key_does_not_sign_a_product(self):
         with self.assertRaisesRegex(ValueError,"reviewed"):

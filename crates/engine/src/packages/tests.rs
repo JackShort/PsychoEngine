@@ -501,3 +501,392 @@ fn recook_previews_include_changed_dependencies_and_refuse_unbound_files() -> Re
     assert_eq!(world::fingerprint(&p), before);
     Ok(())
 }
+
+#[test]
+fn official_registry_pin_defaults_verifies_and_rejects_conflicts() -> Result<()> {
+    assert_eq!(catalog::OFFICIAL.id, "official");
+    assert_eq!(
+        github::repository(catalog::OFFICIAL.source)?,
+        "JackShort/PsychoEngine"
+    );
+    assert_eq!(
+        github::commit(catalog::OFFICIAL.commit)?,
+        "a6cef3fc25a08fba38277e2e6f4d042e2c28e780"
+    );
+    assert_eq!(
+        bundle::checksum(catalog::OFFICIAL.sha256)?,
+        "b2359aa9af9d022a56311d3adf8b651c03d86ce3a6337ee95e2aaedf555d78ec"
+    );
+    assert_eq!(catalog::OFFICIAL.layout, "index");
+    assert_eq!(catalog::OFFICIAL.prefix, "");
+    bundle::name(catalog::OFFICIAL.id)?;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pe-official-registry-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let mirror = dir.join("mirror");
+    fs::create_dir_all(mirror.join("archives"))?;
+    let b = bundle(&fixture())?;
+    fs::write(mirror.join(&b.release.archive), &b.archive)?;
+    let mut index = catalog::Index::default();
+    index.add(&b.release)?;
+    let index_bytes = index.bytes()?;
+    let index_sha = bundle::sha(&index_bytes);
+    fs::write(mirror.join("index.json"), &index_bytes)?;
+
+    let service = Service {
+        state: dir.join("state"),
+        ..Service::local()
+    };
+
+    // Real OFFICIAL pin must reject a mirror whose index digest does not match OFFICIAL.sha256.
+    let err = service
+        .call(
+            "registry.add",
+            json!({"official":true,"mirror":mirror,"requestKey":"mismatch-1"}),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("SHA-256 mismatch"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(service.call("registry.list", json!({}))?["count"], 0);
+
+    // Explicit network opt-in stays enforced for official:true.
+    for bad in [
+        json!({"official":true,"requestKey":"net-1"}),
+        json!({"official":true,"online":true,"mirror":mirror,"requestKey":"net-2"}),
+    ] {
+        let err = service.call("registry.add", bad).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("online:true"),
+            "expected explicit online/mirror error, got: {err:#}"
+        );
+    }
+
+    // Conflicting explicit overrides with official:true are refused, even if they match OFFICIAL.
+    for (field, value) in [
+        ("source", json!(catalog::OFFICIAL.source)),
+        ("source", json!("github:other/repo")),
+        ("commit", json!(catalog::OFFICIAL.commit)),
+        ("commit", json!("0".repeat(40))),
+        ("sha256", json!(catalog::OFFICIAL.sha256)),
+        ("sha256", json!(index_sha)),
+        ("prefix", json!("")),
+        ("prefix", json!("plugins")),
+        ("layout", json!("index")),
+        ("layout", json!("package")),
+    ] {
+        let mut req = json!({"official":true,"online":true,"requestKey":format!("conflict-{field}")});
+        req[field] = value;
+        let err = service.call("registry.add", req).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("omit {field}")),
+            "expected conflict refusal for {field}, got: {err:#}"
+        );
+    }
+
+    // Missing id/source without official:true is rejected; official:false with explicit args still works.
+    assert!(
+        service
+            .call("registry.add", json!({"requestKey":"missing-1"}))
+            .is_err()
+    );
+    assert!(
+        service
+            .call(
+                "registry.add",
+                json!({"official":false,"requestKey":"missing-2"})
+            )
+            .is_err()
+    );
+    let local_res = service.call(
+        "registry.add",
+        json!({"official":false,"id":"explicit","source":mirror,"requestKey":"explicit-1"}),
+    )?;
+    assert_eq!(local_res["id"], "explicit");
+    assert_eq!(local_res["digest"], index_sha);
+
+    // Test exact official resolution (mirror + online mock transport) using a pinned fixture descriptor.
+    let vault = Vault::open(&service)?;
+    let pinned = catalog::PinnedRegistry {
+        sha256: &index_sha,
+        ..catalog::OFFICIAL
+    };
+
+    struct OfficialMock<'a> {
+        commit: &'a str,
+        index: Vec<u8>,
+        bundle: &'a Bundle,
+        release_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl github::Transport for OfficialMock<'_> {
+        fn get(&self, path: &str, accept: &str, limit: usize) -> Result<Vec<u8>> {
+            let expected_index = format!(
+                "repos/JackShort/PsychoEngine/contents/index.json?ref={}",
+                self.commit
+            );
+            let bytes = if path == expected_index {
+                assert_eq!(accept, "application/vnd.github.raw+json");
+                self.index.clone()
+            } else if path == "repos/JackShort/PsychoEngine/releases/tags/length-v1.0.0" {
+                self.release_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(accept, "application/vnd.github+json");
+                serde_json::to_vec(&json!({
+                    "tag_name":"length-v1.0.0",
+                    "draft":false,
+                    "assets":[{"name":"length-1.0.0.zip","size":self.bundle.archive.len(),"id":99}]
+                }))?
+            } else if path == "repos/JackShort/PsychoEngine/releases/assets/99" {
+                assert_eq!(accept, "application/octet-stream");
+                self.bundle.archive.clone()
+            } else {
+                bail!("unexpected transport path {path}");
+            };
+            assert!(bytes.len() <= limit);
+            Ok(bytes)
+        }
+    }
+
+    // Online path: defaults id to "official" and binds to pinned JackShort/PsychoEngine commit + sha256.
+    let mock = OfficialMock {
+        commit: pinned.commit,
+        index: index_bytes.clone(),
+        bundle: &b,
+        release_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let online = catalog::add_with(
+        &vault,
+        &service,
+        &json!({"official":true,"online":true,"requestKey":"pin-online-1"}),
+        &mock,
+        pinned,
+    )?;
+    assert_eq!(online["id"], "official");
+    assert_eq!(online["digest"], index_sha);
+    assert_eq!(online["releases"], 1);
+    assert_eq!(
+        online["source"],
+        json!({
+            "kind":"github",
+            "repository":"JackShort/PsychoEngine",
+            "commit":catalog::OFFICIAL.commit,
+            "prefix":"",
+            "layout":"index",
+            "mirror":false
+        })
+    );
+    assert_eq!(
+        mock.release_calls.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    // Repeating official online add when the pinned digest and archives are already in the vault
+    // succeeds with zero network traffic (keeps reinstall / pe update instant).
+    struct NeverNetwork;
+    impl github::Transport for NeverNetwork {
+        fn get(&self, path: &str, _accept: &str, _limit: usize) -> Result<Vec<u8>> {
+            bail!("unexpected network call for cached official pin: {path}")
+        }
+    }
+    let cached = catalog::add_with(
+        &vault,
+        &service,
+        &json!({"official":true,"online":true,"requestKey":"pin-online-repeat"}),
+        &NeverNetwork,
+        pinned,
+    )?;
+    assert_eq!(cached["id"], "official");
+    assert_eq!(cached["digest"], index_sha);
+    assert_eq!(cached["previous"], index_sha);
+    assert_eq!(cached["releases"], 1);
+
+    // Online SHA-256 mismatch fails fast BEFORE downloading any release archive.
+    let bad_mock = OfficialMock {
+        commit: pinned.commit,
+        index: index_bytes.clone(),
+        bundle: &b,
+        release_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let wrong_pin = catalog::PinnedRegistry {
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        ..pinned
+    };
+    let err = catalog::add_with(
+        &vault,
+        &service,
+        &json!({"official":true,"online":true,"id":"badpin","requestKey":"pin-bad-1"}),
+        &bad_mock,
+        wrong_pin,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("SHA-256 mismatch"));
+    assert_eq!(
+        bad_mock
+            .release_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // Mirror path with custom registry ID and reserved "local" ID refusal.
+    let custom = catalog::add_with(
+        &vault,
+        &service,
+        &json!({"official":true,"id":"firstparty","mirror":mirror,"requestKey":"pin-mirror-1"}),
+        &mock,
+        pinned,
+    )?;
+    assert_eq!(custom["id"], "firstparty");
+    assert_eq!(custom["digest"], index_sha);
+    assert_eq!(custom["source"]["mirror"], true);
+    assert_eq!(custom["source"]["commit"], catalog::OFFICIAL.commit);
+
+    assert!(
+        catalog::add_with(
+            &vault,
+            &service,
+            &json!({"official":true,"id":"local","mirror":mirror,"requestKey":"pin-local-1"}),
+            &mock,
+            pinned,
+        )
+        .is_err()
+    );
+
+    drop(vault);
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn official_registry_cli_parsing_and_schema_contracts() -> Result<()> {
+    let parse = |args: &[&str]| -> Result<(String, Value)> {
+        let mut op = String::new();
+        let mut pretty = false;
+        let raw = args.iter().map(|s| (*s).to_string()).collect();
+        match crate::registry::parse_cli(raw, &mut op, &mut pretty)? {
+            crate::registry::CliAction::Run(run) => Ok((op, run.data)),
+            _ => bail!("expected Run action"),
+        }
+    };
+
+    let (op, data) = parse(&[
+        "registry",
+        "add",
+        "--official",
+        "--online",
+        "--key",
+        "official-1",
+    ])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(
+        data,
+        json!({"official":true,"online":true,"key":"official-1"})
+    );
+
+    let (op, data) = parse(&[
+        "registry",
+        "add",
+        "custom",
+        "--official",
+        "--online",
+        "--key",
+        "official-2",
+    ])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(
+        data,
+        json!({"id":"custom","official":true,"online":true,"key":"official-2"})
+    );
+
+    let (op, data) = parse(&[
+        "registry",
+        "add",
+        "--official",
+        "--mirror",
+        "/tmp/snapshot",
+        "--key",
+        "mirror-1",
+    ])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(
+        data,
+        json!({"official":true,"mirror":"/tmp/snapshot","key":"mirror-1"})
+    );
+
+    let (op, data) = parse(&[
+        "registry",
+        "add",
+        "--key",
+        "order-1",
+        "--online",
+        "--official",
+    ])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(
+        data,
+        json!({"key":"order-1","online":true,"official":true})
+    );
+
+    let (op, data) = parse(&[
+        "registry.add",
+        "--official",
+        "--online",
+        "--key",
+        "dotted-1",
+    ])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(
+        data,
+        json!({"official":true,"online":true,"key":"dotted-1"})
+    );
+
+    // Passing a positional source alongside --official is parsed and then refused by service.call.
+    let (op, data) = parse(&[
+        "registry",
+        "add",
+        "custom",
+        "github:other/repo",
+        "--official",
+        "--online",
+        "--key",
+        "conflict-cli",
+    ])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(data["source"], "github:other/repo");
+    assert_eq!(data["official"], true);
+    let err = Service::local().call(&op, data).unwrap_err();
+    assert!(format!("{err:#}").contains("omit source"));
+
+    // Verify command schema, describe example, TypeScript declarations, MCP schema, and DIGEST.
+    let cmd = crate::registry::get("registry.add")?;
+    let desc = cmd.describe();
+    cmd.validate(&desc["examples"][0])?;
+    assert_eq!(desc["inputSchema"]["properties"]["official"]["type"], "boolean");
+    cmd.validate(&json!({"official":true,"online":true,"requestKey":"k"}))?;
+    cmd.validate(&json!({"id":"custom","official":true,"mirror":"/tmp/m","requestKey":"k"}))?;
+    assert!(cmd.validate(&json!({"official":"yes","online":true,"requestKey":"k"})).is_err());
+    assert!(crate::registry::types().contains("official?: boolean"));
+    assert_eq!(crate::registry::DIGEST.len(), 64);
+
+    let bridge = crate::mcp::Bridge::new(
+        crate::transport::Client {
+            service: Service::local(),
+            socket: None,
+        },
+        vec!["registry".into()],
+        true,
+        None,
+    );
+    let tool = bridge
+        .list()
+        .into_iter()
+        .find(|t| t["name"] == "registry_add")
+        .context("missing MCP registry_add tool")?;
+    assert_eq!(tool["inputSchema"]["properties"]["official"]["type"], "boolean");
+    Ok(())
+}
