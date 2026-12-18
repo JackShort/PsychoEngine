@@ -69,7 +69,7 @@ export class SeatControls{
   arm(event){this.#cursor.arm(event)}
   #inGame(){
     return this.#active()&&this.#focused&&!document.hidden&&!this.modal&&!this.editing&&
-      this.#peer.controller&&!this.#peer.disconnected&&!this.#peer.game.ended()&&
+      !this.#peer.spectator&&this.#peer.controller&&!this.#peer.disconnected&&!this.#peer.game.ended()&&
       !['paused','expired'].includes(this.#peer.clock?.state)
   }
   reset(){
@@ -270,7 +270,7 @@ export class SeatControls{
   sample(){
     const peer=this.#peer
     this.#cursor.sync(this.#inGame())
-    if(!peer.controller||peer.pending>=6||peer.game.ended()||peer.disconnected)return
+    if(peer.spectator||!peer.controller||peer.pending>=6||peer.game.ended()||peer.disconnected)return
     const active=this.#active()&&this.#focused&&!document.hidden
     let pad
     if(active)try{pad=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected)}catch{}

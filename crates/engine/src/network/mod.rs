@@ -20,6 +20,7 @@ mod config;
 mod host;
 mod http;
 mod journal;
+mod lobby;
 mod location;
 mod pace;
 mod package;

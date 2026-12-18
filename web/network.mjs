@@ -4,16 +4,20 @@ import init,{Game} from './player.js'
 
 const MEDIA_PATTERN=/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/
 const ASSET_PATTERN=/^(world\.json|orders\.psbc|player_bg\.wasm)$/
-const INVITATION_PATTERN=/^peer_[a-f0-9]{32}$/
+const INVITATION_PATTERN=/^(?:peer|spec)_[a-f0-9]{32}$/
 
 export class ReliableTransport{
   #key
   counters={transport:'http',requests:0,sent:0,received:0}
-  constructor(key){this.authorize(key)}
+  constructor(key=null){
+    if(key===null||key==='')this.#key='lobby'
+    else this.authorize(key)
+  }
   authorize(key){
     if(typeof key!=='string'||!INVITATION_PATTERN.test(key))throw Error('Enter the private invitation from your host.')
     this.#key=key
   }
+  close(){}
   async media(name){
     if(!MEDIA_PATTERN.test(name))
       throw Error('Unknown renderer asset')
@@ -48,7 +52,10 @@ export class ReliableTransport{
       if(response.status===503)throw Object.assign(Error('Local reply queue busy'),{retryable:true})
       let reason
       try{reason=JSON.parse(text)}catch{}
-      throw Error(reason?.message||'Peer disconnected or invitation expired')
+      const err=Error(reason?.message||'Peer disconnected or invitation expired')
+      err.status=response.status
+      if(reason?.roster)err.roster=reason.roster
+      throw err
     }
     return JSON.parse(text)
   }
@@ -61,7 +68,7 @@ function defaultWsUrl(){
 }
 
 export class WebSocketTransport{
-  #key
+  #key=''
   #url
   #socket=null
   #opening=null
@@ -70,9 +77,10 @@ export class WebSocketTransport{
   #pings=new Map()
   #closed=false
   onpush=null
-  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,mediaBytes:0,rttMs:null}
-  constructor(key,options={}){
-    this.authorize(key)
+  onroster=null
+  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,rosterPushes:0,mediaBytes:0,rttMs:null}
+  constructor(key=null,options={}){
+    if(key!==null&&key!=='')this.authorize(key)
     const raw=options.url||defaultWsUrl()
     let parsed
     try{parsed=new URL(raw,location.href)}catch{throw Error('Enter a valid ws:// or wss:// host URL.')}
@@ -173,6 +181,11 @@ export class WebSocketTransport{
     let frame
     try{frame=JSON.parse(data)}catch{return}
     if(frame.type==='push'&&frame.body){
+      if(frame.body.kind==='roster'){
+        this.counters.rosterPushes++
+        this.onroster?.(frame.body)
+        return
+      }
       this.counters.pushes++
       this.onpush?.(frame.body)
       return
@@ -198,7 +211,10 @@ export class WebSocketTransport{
       }else if(frame.status===503){
         pending.reject(Object.assign(Error('Host reply queue busy'),{retryable:true}))
       }else{
-        pending.reject(Error(frame.body?.message||'Peer disconnected or invitation expired'))
+        const err=Error(frame.body?.message||'Peer disconnected or invitation expired')
+        err.status=frame.status
+        if(frame.body?.roster)err.roster=frame.body.roster
+        pending.reject(err)
       }
     }
   }
@@ -264,11 +280,106 @@ export class WebSocketTransport{
   close(){
     this.#closed=true
     this.onpush=null
+    this.onroster=null
     this.#failPending('WebSocket transport closed',false)
     if(this.#socket){
       try{this.#socket.close(1000)}catch{}
       this.#socket=null
     }
+  }
+}
+
+export class LobbyClient{
+  #transport
+  #code
+  #closed=false
+  onroster=null
+  static async open(code,options={}){
+    const clean=typeof code==='string'?code.trim():''
+    if(!clean)throw Error('Enter the room join code from your host.')
+    const link=options?.transport==='ws'||options?.wsUrl
+      ?new WebSocketTransport(null,{url:options.wsUrl})
+      :new ReliableTransport(null)
+    const lobby=new LobbyClient()
+    lobby.#transport=link
+    lobby.#code=clean
+    try{
+      const info=await link.exchange({op:'lobby_info',code:clean})
+      lobby.#applyInfo(info)
+      if('onroster' in link){
+        link.onroster=msg=>{
+          if(lobby.#closed)return
+          lobby.#applyInfo(msg)
+          lobby.onroster?.(msg)
+        }
+      }
+      return lobby
+    }catch(error){
+      link.close?.()
+      throw error
+    }
+  }
+  #applyInfo(info){
+    if(info.network)this.network=info.network
+    if(info.handshake)this.handshake=info.handshake
+    if(info.clock!==undefined)this.clock=info.clock
+    if(typeof info.tick==='number')this.tick=info.tick
+    if(typeof info.ended==='boolean')this.ended=info.ended
+    if(info.roster)this.roster=info.roster
+  }
+  get code(){return this.#code}
+  get pushEnabled(){return Boolean(this.#transport&&'onroster' in this.#transport)}
+  get traffic(){return this.#transport?.counters?{...this.#transport.counters}:null}
+  async refresh(){
+    if(this.#closed||!this.#transport)throw Error('Lobby closed')
+    const info=await this.#transport.exchange({op:'lobby_info',code:this.#code})
+    this.#applyInfo(info)
+    return this.roster
+  }
+  async claim({seat,name,handshake}={}){
+    if(this.#closed||!this.#transport)throw Error('Lobby closed')
+    const payload={op:'lobby_claim',code:this.#code,handshake:handshake??this.handshake}
+    if(seat!==undefined&&seat!==null)payload.seat=seat
+    if(name)payload.name=name
+    try{
+      const res=await this.#transport.exchange(payload)
+      this.#applyInfo(res)
+      this.#transport.authorize(res.invitation)
+      const transport=this.detachTransport()
+      return {...res,transport}
+    }catch(error){
+      if(error?.roster)this.roster=error.roster
+      throw error
+    }
+  }
+  async spectate({name,handshake}={}){
+    if(this.#closed||!this.#transport)throw Error('Lobby closed')
+    const payload={op:'lobby_spectate',code:this.#code,handshake:handshake??this.handshake}
+    if(name)payload.name=name
+    try{
+      const res=await this.#transport.exchange(payload)
+      this.#applyInfo(res)
+      this.#transport.authorize(res.invitation)
+      const transport=this.detachTransport()
+      return {...res,transport}
+    }catch(error){
+      if(error?.roster)this.roster=error.roster
+      throw error
+    }
+  }
+  detachTransport(){
+    const link=this.#transport
+    if(link&&'onroster' in link)link.onroster=null
+    this.#transport=null
+    this.#closed=true
+    return link
+  }
+  close(){
+    if(this.#closed)return
+    this.#closed=true
+    this.onroster=null
+    this.#transport?.close?.()
+    this.#transport=null
   }
 }
 
@@ -337,13 +448,19 @@ export class NetworkPeer{
     peer.#scene=JSON.parse(world)
     peer.#controllers=Boolean(peer.#scene.game.play)
     peer.handshake=initial.handshake
+    peer.role=initial.role||(initial.seat==null?'spectator':'player')
+    peer.spectator=peer.role==='spectator'
     peer.client=initial.client
-    peer.seat=initial.seat
+    peer.name=initial.name||initial.client
+    peer.seat=initial.seat??null
     peer.slot=initial.slot
     peer.generation=initial.generation
     peer.network=initial.network
     peer.sequence=initial.next
     peer.maxPrediction=initial.maxPrediction
+    peer.roster=null
+    peer.ready=false
+    peer.onroster=null
     peer.corrections=[]
     peer.events=[]
     peer.eventGap=0
@@ -352,7 +469,27 @@ export class NetworkPeer{
     if(typeof link==='object'&&link&&'onpush' in link){
       link.onpush=snapshot=>peer.#onPush(snapshot)
     }
+    if(typeof link==='object'&&link&&'onroster' in link){
+      link.onroster=msg=>{
+        if(peer.#closed)return
+        if(msg.clock!==undefined)peer.clock=msg.clock
+        if(typeof msg.tick==='number')peer.serverTick=Math.max(peer.serverTick??0,msg.tick)
+        if(msg.roster)peer.#updateRoster(msg.roster)
+        peer.onupdate?.(msg)
+      }
+    }
     return peer
+  }
+  #updateRoster(roster){
+    if(!roster)return
+    this.roster=roster
+    if(!this.spectator&&Array.isArray(roster.seats)){
+      const mine=roster.seats.find(s=>s.client===this.client)
+      if(mine)this.ready=Boolean(mine.ready)
+    }else{
+      this.ready=false
+    }
+    this.onroster?.(roster)
   }
   get pushEnabled(){return Boolean(this.#transport&&'onpush' in this.#transport)}
   ping(){return typeof this.#transport?.ping==='function'?this.#transport.ping():Promise.resolve(null)}
@@ -493,7 +630,7 @@ export class NetworkPeer{
     }
   }
   #apply(snapshot){
-    if(snapshot.client!==this.client||snapshot.seat!==this.seat||
+    if(snapshot.client!==this.client||(snapshot.seat??null)!==this.seat||
        snapshot.generation!==this.generation||snapshot.network!==this.network)throw Error('The host returned a different seat or room.')
     const head=this.game.tick()
     let mismatch
@@ -518,6 +655,8 @@ export class NetworkPeer{
         this.serverTick=Math.max(this.serverTick,snapshot.serverTick??this.serverTick)
         this.clock=snapshot.clock??this.clock
         this.status=snapshot.status??this.status
+        if(snapshot.ownership)this.ownership=snapshot.ownership
+        if(snapshot.roster)this.#updateRoster(snapshot.roster)
         return
       }
       if(snapshot.from>this.tick)throw Error('Missing snapshot interval')
@@ -555,6 +694,8 @@ export class NetworkPeer{
     this.status=snapshot.status
     this.clock=snapshot.clock??null
     this.ownership=snapshot.ownership
+    if(snapshot.name)this.name=snapshot.name
+    if(snapshot.roster)this.#updateRoster(snapshot.roster)
     if(snapshot.actors||snapshot.to!==snapshot.from){
       this.#previous=this.#actors
       this.#actors=snapshot.actors||{...this.#actors,...snapshot.changed}
@@ -572,10 +713,12 @@ export class NetworkPeer{
   // reserved. A new generation receives fresh credentials on return.
   disconnect(){
     return this.#queue(async()=>{
+      if(this.spectator)throw Error('Spectators cannot reserve a player seat.')
       if(this.#disconnected)throw Error('The seat is already reserved.')
       const info=await this.#exchange({op:'disconnect'})
       if(this.#closed)throw Error('Network peer closed')
       this.#disconnected=true
+      this.ready=false
       this.#pending.length=0
       this.#restore()
       this.status='disconnected'
@@ -584,6 +727,7 @@ export class NetworkPeer{
   }
   reconnect(){
     return this.#queue(async()=>{
+      if(this.spectator)throw Error('Spectators cannot renew a player seat.')
       if(!this.#disconnected)throw Error('The seat is still connected.')
       if(typeof this.#transport.authorize!=='function')throw Error('This transport cannot renew a seat.')
       if(!this.#resumeAttempt?.rotated){
@@ -604,6 +748,67 @@ export class NetworkPeer{
       return {client:this.client,seat:this.seat,generation:this.generation,tick:this.tick,ack:this.ack}
     })
   }
+  setReady(ready){
+    return this.#queue(async()=>{
+      if(this.spectator)throw Error('Spectators cannot mark ready.')
+      if(this.#disconnected)throw Error('Reconnect this seat first.')
+      const payload=ready===undefined?{op:'ready'}:{op:'ready',ready:Boolean(ready)}
+      const res=await this.#exchange(payload)
+      if(this.#closed)throw Error('Network peer closed')
+      this.ready=Boolean(res.ready)
+      if(res.clock!==undefined)this.clock=res.clock
+      if(res.roster)this.#updateRoster(res.roster)
+      return res
+    })
+  }
+  fetchRoster(){
+    return this.#queue(async()=>{
+      const res=await this.#exchange({op:'roster'})
+      if(this.#closed)throw Error('Network peer closed')
+      if(res.clock!==undefined)this.clock=res.clock
+      if(res.roster)this.#updateRoster(res.roster)
+      return this.roster
+    })
+  }
+  leaveSpectator(){
+    return this.#queue(async()=>{
+      if(!this.spectator)throw Error('Only spectators can leave spectator mode.')
+      const res=await this.#exchange({op:'leave_spectator'})
+      if(res.roster)this.#updateRoster(res.roster)
+      return res
+    })
+  }
+  claimSeat({seat,name}={}){
+    return this.#queue(async()=>{
+      if(!this.spectator)throw Error('Already seated as a player.')
+      if(typeof this.#transport.authorize!=='function')throw Error('This transport cannot promote a spectator.')
+      const payload={op:'lobby_claim',handshake:this.handshake}
+      if(seat!==undefined&&seat!==null)payload.seat=seat
+      if(name||this.name)payload.name=name||this.name
+      const res=await this.#exchange(payload)
+      if(this.#closed)throw Error('Network peer closed')
+      this.#transport.authorize(res.invitation)
+      this.role='player'
+      this.spectator=false
+      this.client=res.client
+      this.name=res.name||res.client
+      this.seat=res.seat
+      this.generation=res.generation
+      this.ready=false
+      const packet=await this.#exchange({op:'sync',after:this.tick,handshake:this.handshake})
+      if(this.#closed)throw Error('Network peer closed')
+      this.slot=packet.slot
+      this.ownership=packet.ownership
+      this.status=packet.status
+      this.maxPrediction=packet.maxPrediction
+      this.sequence=packet.next
+      this.ack=packet.ack
+      this.#lastRequested=0
+      this.#apply(packet)
+      if(res.roster&&!packet.roster)this.#updateRoster(res.roster)
+      return {client:this.client,name:this.name,seat:this.seat,generation:this.generation,slot:this.slot,roster:this.roster}
+    })
+  }
   sync(){
     return this.#queue(async()=>{
       if(this.#disconnected)throw Error('Reconnect this seat first.')
@@ -617,6 +822,7 @@ export class NetworkPeer{
   }
   async send(action,tick,condition){
     if(this.#closed)throw Error('Network peer closed')
+    if(this.spectator)throw Error('Spectators cannot submit gameplay input.')
     if(this.#disconnected)throw Error('Reconnect this seat first.')
     if(tick!==undefined&&(!Number.isSafeInteger(tick)||tick<1))throw Error('Invalid input tick')
     const proposal={op:'input',tick,condition:structuredClone(condition),
@@ -657,7 +863,7 @@ export class NetworkPeer{
   predict(to){
     if(this.#closed)throw Error('Network peer closed')
     if(!Number.isSafeInteger(to)||to<0)throw Error('Invalid prediction tick')
-    if(this.#disconnected)return this.game.tick()
+    if(this.spectator||this.#disconnected)return this.game.tick()
     const until=Math.min(to,this.tick+this.maxPrediction)
     const scheduled=new Map()
     let last=this.tick
@@ -711,6 +917,7 @@ export class NetworkPeer{
     if(this.#closed)return
     this.#closed=true
     this.onupdate=null
+    this.onroster=null
     this.#transport?.close?.()
     this.#view?.close()
     this.game.free()

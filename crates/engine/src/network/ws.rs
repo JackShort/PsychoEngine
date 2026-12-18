@@ -22,7 +22,7 @@ use std::{
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_WS_PEERS: usize = 16;
+const MAX_WS_PEERS: usize = 32;
 const MAX_WS_CLIENT_FRAME: usize = 65536;
 const OUTBOUND_CAPACITY: usize = 48;
 
@@ -503,6 +503,8 @@ impl WsHost {
         bind: Option<&str>,
         public_url: Option<&str>,
         allow_origins: Vec<String>,
+        lobby: bool,
+        spectators: bool,
     ) -> Result<Self> {
         let raw_bind = bind.unwrap_or("127.0.0.1:0");
         let bind_addr: SocketAddr = raw_bind
@@ -531,7 +533,9 @@ impl WsHost {
             "transport": "ws",
             "wsPath": "./ws",
             "wsUrl": ws_url,
-            "push": true
+            "push": true,
+            "lobby": lobby,
+            "spectators": spectators
         })
         .to_string()
         .into_bytes()
@@ -597,15 +601,27 @@ impl HostTransport for WsHost {
                 invitation,
             } => {
                 if reply.status == 200 {
-                    let effective = serde_json::from_slice::<Value>(&reply.body)
-                        .ok()
-                        .and_then(|v| v.get("invitation").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or(invitation);
-                    self.shared
-                        .subscribers
-                        .lock()
-                        .unwrap()
-                        .register(&effective, conn_id, tx.clone());
+                    let parsed = serde_json::from_slice::<Value>(&reply.body).ok();
+                    if parsed.as_ref().is_some_and(|v| v.get("left") == Some(&json!(true))) {
+                        self.shared.subscribers.lock().unwrap().remove_conn(conn_id);
+                    } else {
+                        let effective = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("invitation")
+                                    .or_else(|| v.get("subscription"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or(invitation);
+                        if !effective.is_empty() && effective != "lobby" {
+                            self.shared
+                                .subscribers
+                                .lock()
+                                .unwrap()
+                                .register(&effective, conn_id, tx.clone());
+                        }
+                    }
                 }
                 let body_str = std::str::from_utf8(&reply.body).unwrap_or("{}");
                 let frame = format!(
@@ -651,7 +667,7 @@ mod tests {
 
     #[test]
     fn ws_host_rpc_push_ping_and_binary_media_roundtrip() {
-        let mut host = WsHost::new("room1", Some("127.0.0.1:0"), None, vec![]).unwrap();
+        let mut host = WsHost::new("room1", Some("127.0.0.1:0"), None, vec![], false, false).unwrap();
         let ws_url = host.ws_address().unwrap();
         assert!(ws_url.starts_with("ws://127.0.0.1:"));
         assert!(ws_url.ends_with("/room1/ws"));
@@ -752,5 +768,73 @@ mod tests {
             connect_ws(&ws_url, &[("Origin", "https://evil.example")], Duration::from_secs(2))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ws_host_lobby_subscription_upgrade_and_leave() {
+        let mut host = WsHost::new("lobby1", Some("127.0.0.1:0"), None, vec![], true, true).unwrap();
+        let ws_url = host.ws_address().unwrap();
+        let (mut sock, leftover) =
+            connect_ws(&ws_url, &[("Origin", "http://127.0.0.1:8080")], Duration::from_secs(3))
+                .unwrap();
+        let mut parser = FrameParser::new(1024 * 1024, false);
+        parser.push(&leftover);
+
+        // Unseated lobby_info subscribes connection under "__lobby__".
+        write_frame(
+            &mut sock,
+            Opcode::Text,
+            br#"{"type":"req","id":1,"invitation":"","message":{"op":"lobby_info","code":"ABCD-EF23"}}"#,
+            true,
+        )
+        .unwrap();
+        let (ticket, _req) = host.receive(Duration::from_secs(2)).unwrap().unwrap();
+        host.respond(
+            ticket,
+            HostReply::json(200, json!({"lobby":true,"subscription":"__lobby__"})),
+        );
+        let _ = parser.read_next(&mut sock).unwrap().unwrap();
+        assert!(host.has_subscriber("__lobby__"));
+
+        // Roster push reaches lobby subscribers.
+        assert!(host.push("__lobby__", HostReply::json(200, json!({"kind":"roster","revision":2}))));
+        let pushed = parser.read_next(&mut sock).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pushed.payload).unwrap(),
+            json!({"type":"push","body":{"kind":"roster","revision":2}})
+        );
+
+        // Claiming a spectator token moves the same socket from "__lobby__" to "spec_...".
+        write_frame(
+            &mut sock,
+            Opcode::Text,
+            br#"{"type":"req","id":2,"invitation":"","message":{"op":"lobby_spectate"}}"#,
+            true,
+        )
+        .unwrap();
+        let (ticket, _req) = host.receive(Duration::from_secs(2)).unwrap().unwrap();
+        host.respond(
+            ticket,
+            HostReply::json(
+                200,
+                json!({"role":"spectator","invitation":"spec_11111111111111111111111111111111"}),
+            ),
+        );
+        let _ = parser.read_next(&mut sock).unwrap().unwrap();
+        assert!(!host.has_subscriber("__lobby__"));
+        assert!(host.has_subscriber("spec_11111111111111111111111111111111"));
+
+        // Leaving spectator unregisters the socket cleanly.
+        write_frame(
+            &mut sock,
+            Opcode::Text,
+            br#"{"type":"req","id":3,"invitation":"spec_11111111111111111111111111111111","message":{"op":"leave_spectator"}}"#,
+            true,
+        )
+        .unwrap();
+        let (ticket, _req) = host.receive(Duration::from_secs(2)).unwrap().unwrap();
+        host.respond(ticket, HostReply::json(200, json!({"left":true})));
+        let _ = parser.read_next(&mut sock).unwrap().unwrap();
+        assert!(!host.has_subscriber("spec_11111111111111111111111111111111"));
     }
 }

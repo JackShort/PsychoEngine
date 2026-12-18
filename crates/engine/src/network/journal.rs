@@ -201,6 +201,25 @@ impl Network {
             Ok(self.identify(result))
         })
     }
+    pub fn seat_labels(&self) -> Vec<String> {
+        self.room
+            .config
+            .seats
+            .iter()
+            .enumerate()
+            .map(|(i, seat)| {
+                if let Some(army) = self.source.project.game.armies.get(i)
+                    && !army.name.trim().is_empty()
+                {
+                    army.name.clone()
+                } else if seat.entities.len() == 1 {
+                    format!("Seat {} · {}", i + 1, seat.entities[0])
+                } else {
+                    format!("Seat {}", i + 1)
+                }
+            })
+            .collect()
+    }
     pub fn pulse(&mut self, db: &Db, s: &Session, p: &pace::Pulse) -> Result<()> {
         ensure!(self.room.tick() == p.from, "stale clock cursor");
         let args = json!({"session":s.id,"network":self.id,"ticks":p.count,"settle":p.settle,
@@ -212,7 +231,7 @@ impl Network {
         ensure!(
             matches!(
                 op,
-                "network.input" | "network.disconnect" | "network.reconnect"
+                "network.join" | "network.input" | "network.disconnect" | "network.reconnect"
             ),
             "unexpected remote operation"
         );

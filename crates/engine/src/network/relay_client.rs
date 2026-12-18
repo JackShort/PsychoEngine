@@ -129,13 +129,21 @@ pub(super) struct RelayHost {
 }
 
 impl RelayHost {
-    pub fn connect(relay_url: &str, token: Option<&str>, ttl: u32) -> Result<Self> {
+    pub fn connect(
+        relay_url: &str,
+        token: Option<&str>,
+        ttl: u32,
+        lobby: bool,
+        spectators: bool,
+    ) -> Result<Self> {
         let endpoint = normalize_host_endpoint(relay_url)?;
         let (mut stream, leftover) = connect_ws(&endpoint, &[], CONNECT_TIMEOUT)?;
         let open_msg = json!({
             "type": "host_open",
             "ttlSeconds": ttl,
-            "token": token
+            "token": token,
+            "lobby": lobby,
+            "spectators": spectators
         });
         write_frame(&mut stream, Opcode::Text, open_msg.to_string().as_bytes(), true)?;
 
@@ -423,15 +431,23 @@ impl HostTransport for RelayHost {
                 invitation,
             } => {
                 if reply.status == 200 {
-                    let effective = serde_json::from_slice::<Value>(&reply.body)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("invitation")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or(invitation);
-                    self.subscribers.lock().unwrap().register(&effective, cid);
+                    let parsed = serde_json::from_slice::<Value>(&reply.body).ok();
+                    if parsed.as_ref().is_some_and(|v| v.get("left") == Some(&json!(true))) {
+                        self.subscribers.lock().unwrap().remove_cid(cid);
+                    } else {
+                        let effective = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("invitation")
+                                    .or_else(|| v.get("subscription"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or(invitation);
+                        if !effective.is_empty() && effective != "lobby" {
+                            self.subscribers.lock().unwrap().register(&effective, cid);
+                        }
+                    }
                 }
                 let body_str = std::str::from_utf8(&reply.body).unwrap_or("{}");
                 let frame = format!(
@@ -499,10 +515,11 @@ mod tests {
         let relay_ws = relay.info["wsUrl"].as_str().unwrap().to_owned();
 
         // Wrong token rejected.
-        assert!(RelayHost::connect(&relay_ws, Some("wrong"), 60).is_err());
+        assert!(RelayHost::connect(&relay_ws, Some("wrong"), 60, false, false).is_err());
 
         // Valid host registers room outbound.
-        let mut host = RelayHost::connect(&relay_ws, Some("secret-room-key"), 60).unwrap();
+        let mut host =
+            RelayHost::connect(&relay_ws, Some("secret-room-key"), 60, false, false).unwrap();
         let peer_ws = host.ws_address().unwrap();
         assert!(peer_ws.contains("/r/rm_"));
         assert!(host.room_id().unwrap().starts_with("rm_"));

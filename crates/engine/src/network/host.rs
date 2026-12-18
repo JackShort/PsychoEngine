@@ -71,16 +71,18 @@ pub trait HostTransport {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Invitation {
-    client: String,
-    generation: u32,
-    key: String,
+pub(super) struct Invitation {
+    pub(super) client: String,
+    pub(super) generation: u32,
+    pub(super) key: String,
     #[serde(skip)]
-    retry: Option<(String, String, Value)>,
+    pub(super) retry: Option<(String, String, Value)>,
     #[serde(skip)]
-    synced_tick: Option<u32>,
+    pub(super) synced_tick: Option<u32>,
     #[serde(skip)]
-    synced_clock: Option<Value>,
+    pub(super) synced_clock: Option<Value>,
+    #[serde(skip)]
+    pub(super) synced_roster_rev: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Startup {
@@ -104,6 +106,8 @@ struct Startup {
     relay: Option<String>,
     #[serde(default)]
     relay_token: Option<String>,
+    #[serde(default)]
+    lobby: lobby::LobbyConfig,
     seats: Vec<Invitation>,
 }
 fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Value)> {
@@ -119,13 +123,81 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         (5..=max_ttl).contains(&ttl),
         "listener TTL is 5 to {max_ttl} seconds"
     );
-    let ids = a["clients"]
-        .as_array()
-        .context("provide a list of already joined clients")?;
-    ensure!(
-        (1..=8).contains(&ids.len()),
-        "choose one to eight clients"
-    );
+
+    let explicit_code = a
+        .opt("joinCode")
+        .map(lobby::validate_join_code)
+        .transpose()?;
+    let explicit_max_spec = a
+        .get("maxSpectators")
+        .map(|_| a.int("maxSpectators", 0))
+        .transpose()?;
+    if let Some(n_spec) = explicit_max_spec {
+        ensure!(
+            n_spec as usize <= lobby::MAX_SPECTATORS_CAP,
+            "maxSpectators must be 0 to {}",
+            lobby::MAX_SPECTATORS_CAP
+        );
+    }
+    let auto_start_ticks = a
+        .get("autoStartTicks")
+        .map(|_| a.int("autoStartTicks", 0))
+        .transpose()?;
+    if let Some(ticks) = auto_start_ticks {
+        ensure!(
+            (1..=3600).contains(&ticks),
+            "autoStartTicks must be 1 to 3600 ticks"
+        );
+    }
+    let min_ready = a
+        .get("minReady")
+        .map(|_| a.int("minReady", 0))
+        .transpose()?
+        .map(|v| v as usize);
+    if let Some(m) = min_ready {
+        ensure!(
+            (1..=n.room.config.seats.len()).contains(&m),
+            "minReady must be 1 to {}",
+            n.room.config.seats.len()
+        );
+    }
+    let lobby_enabled = a.flag("lobby")
+        || explicit_code.is_some()
+        || explicit_max_spec.is_some_and(|n_spec| n_spec > 0);
+    let join_code = if lobby_enabled {
+        Some(explicit_code.unwrap_or_else(lobby::generate_join_code))
+    } else {
+        None
+    };
+    let max_spectators = if lobby_enabled {
+        explicit_max_spec
+            .map(|n_spec| n_spec as usize)
+            .unwrap_or(lobby::DEFAULT_MAX_SPECTATORS)
+    } else {
+        0
+    };
+    let lobby_cfg = lobby::LobbyConfig {
+        enabled: lobby_enabled,
+        join_code,
+        max_spectators,
+        auto_start_ticks,
+        min_ready,
+    };
+
+    let empty_clients = Vec::new();
+    let ids = if let Some(val) = a.get("clients") {
+        val.as_array()
+            .context("provide a list of already joined clients")?
+    } else if lobby_enabled {
+        &empty_clients
+    } else {
+        bail!("provide a list of already joined clients or enable lobby");
+    };
+    if lobby_enabled {
+        ensure!(ids.len() <= 8, "choose at most eight pre-joined clients");
+    } else {
+        ensure!((1..=8).contains(&ids.len()), "choose one to eight clients");
+    }
     let mut seats = Vec::new();
     let mut keys = json!({});
     for v in ids {
@@ -144,6 +216,7 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
             retry: None,
             synced_tick: None,
             synced_clock: None,
+            synced_roster_rev: None,
         });
     }
     let bind = a.opt("bind").map(str::to_owned);
@@ -183,6 +256,7 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         allow_origins,
         relay,
         relay_token,
+        lobby: lobby_cfg,
         seats,
     };
     Ok((init, keys))
@@ -253,15 +327,25 @@ pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Val
         ready["message"]
     );
     ready["invitations"] = keys;
+    if let Some(code) = &init.lobby.join_code {
+        ready["joinCode"] = json!(code);
+        if let Some(url) = ready["url"].as_str() {
+            ready["shareUrl"] = json!(format!("{url}?code={code}"));
+        }
+    }
     Ok(ready)
 }
 
-fn peer_message(
+fn peer_message<T: HostTransport>(
     data: &Value,
     db: &Db,
     s: &Session,
     n: &mut Network,
     seat: &mut Invitation,
+    lobby: &mut lobby::Lobby,
+    roster_snapshot: Option<Value>,
+    listener: &str,
+    supports_push: bool,
 ) -> Result<Value> {
     let generation = seat.generation;
     let peer = n.room.peer(&seat.client)?;
@@ -287,11 +371,47 @@ fn peer_message(
             let clock = pace::status(&db.sql, &n.id)?;
             result["clock"] = clock.clone();
             result["network"] = json!(n.id);
-            if let Some(to) = result.get("to").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) {
+            if let Some(name) = lobby.names.get(&seat.client) {
+                result["name"] = json!(name);
+            }
+            if let Some(roster) = roster_snapshot
+                && (after.is_none()
+                    || (!supports_push && seat.synced_roster_rev != Some(lobby.revision)))
+            {
+                result["roster"] = roster;
+                seat.synced_roster_rev = Some(lobby.revision);
+            }
+            if let Some(to) = result
+                .get("to")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+            {
                 seat.synced_tick = Some(to);
                 seat.synced_clock = Some(clock);
             }
             Ok(result)
+        }
+        "ready" => {
+            ensure!(peer.status.is_none(), "reconnect before changing ready state");
+            let current = lobby.ready.get(&seat.client).copied().unwrap_or(false);
+            let next_ready = data
+                .get("ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(!current);
+            lobby.ready.insert(seat.client.clone(), next_ready);
+            lobby.bump();
+            let auto_clock = lobby.maybe_auto_start(db, s, n, listener)?;
+            let clock = match auto_clock.clone() {
+                Some(c) => c,
+                None => pace::status(&db.sql, &n.id)?,
+            };
+            Ok(json!({
+                "client": seat.client,
+                "seat": peer.seat,
+                "ready": next_ready,
+                "autoStarted": auto_clock.is_some(),
+                "clock": clock
+            }))
         }
         "input" => {
             ensure!(peer.status.is_none(), "reconnect before sending input");
@@ -312,6 +432,9 @@ fn peer_message(
             let res = n.submit(db, s, "network.disconnect", &args)?;
             seat.synced_tick = None;
             seat.synced_clock = None;
+            seat.synced_roster_rev = None;
+            lobby.clear_ready(&seat.client);
+            lobby.bump();
             Ok(res)
         }
         "rejoin" => {
@@ -332,6 +455,8 @@ fn peer_message(
             seat.generation = info.int("generation", 0)?;
             seat.synced_tick = None;
             seat.synced_clock = None;
+            seat.synced_roster_rev = None;
+            lobby.bump();
             Ok(result)
         }
         _ => bail!("unsupported peer message"),
@@ -342,8 +467,10 @@ fn push_updates<T: HostTransport>(
     db: &Db,
     network: &Network,
     seats: &mut [Invitation],
+    lobby: &mut lobby::Lobby,
     adapter: &mut T,
 ) -> Result<()> {
+    lobby.sync_live_state(network, seats, adapter);
     let clock = pace::status(&db.sql, &network.id)?;
     for seat in seats.iter_mut() {
         let Some(last) = seat.synced_tick else {
@@ -373,26 +500,94 @@ fn push_updates<T: HostTransport>(
             seat.synced_clock = Some(clock.clone());
         }
     }
+    for spec in lobby.spectators.iter_mut() {
+        let Some(last) = spec.synced_tick else {
+            continue;
+        };
+        if !adapter.has_subscriber(&spec.key) {
+            continue;
+        }
+        let server_tick = network.room.tick();
+        let clock_changed = spec.synced_clock.as_ref() != Some(&clock);
+        if server_tick <= last && !clock_changed {
+            continue;
+        }
+        let Ok((mut delta, actors)) = network.room.sync_spectator(
+            &spec.id,
+            Some(last),
+            &spec.last_actors,
+            spec.last_actors_tick,
+        ) else {
+            continue;
+        };
+        delta["clock"] = clock.clone();
+        delta["network"] = json!(network.id);
+        delta["name"] = json!(spec.name);
+        if adapter.push(&spec.key, HostReply::json(200, delta)) {
+            spec.synced_tick = Some(server_tick);
+            spec.synced_clock = Some(clock.clone());
+            spec.last_actors = actors;
+            spec.last_actors_tick = server_tick;
+        }
+    }
+    if lobby.revision != lobby.last_pushed_revision {
+        let roster = lobby.roster_json(network, seats, adapter);
+        let ended = network.room.server.run.state.result.is_some()
+            || network.room.tick() >= network.room.server.run.state.limit;
+        let packet = json!({
+            "kind": "roster",
+            "network": network.id,
+            "tick": network.room.tick(),
+            "ended": ended,
+            "clock": clock,
+            "roster": roster
+        });
+        let reply_bytes: Arc<[u8]> = packet.to_string().into_bytes().into();
+        let make_reply = || HostReply {
+            status: 200,
+            content_type: "application/json",
+            body: Arc::clone(&reply_bytes),
+        };
+        if adapter.has_subscriber(lobby::LOBBY_SUBSCRIPTION) {
+            let _ = adapter.push(lobby::LOBBY_SUBSCRIPTION, make_reply());
+        }
+        for seat in seats.iter_mut() {
+            if adapter.has_subscriber(&seat.key) && adapter.push(&seat.key, make_reply()) {
+                seat.synced_roster_rev = Some(lobby.revision);
+            }
+        }
+        for spec in lobby.spectators.iter_mut() {
+            if adapter.has_subscriber(&spec.key) && adapter.push(&spec.key, make_reply()) {
+                spec.synced_roster_rev = Some(lobby.revision);
+            }
+        }
+        lobby.last_pushed_revision = lobby.revision;
+    }
     Ok(())
 }
 
-fn dispatch(
+#[allow(clippy::too_many_arguments)]
+fn dispatch<T: HostTransport>(
     req: HostRequest,
     db: &Db,
     s: &Session,
     n: &mut Network,
-    seats: &mut [Invitation],
+    seats: &mut Vec<Invitation>,
+    lobby: &mut lobby::Lobby,
+    adapter: &T,
+    listener: &str,
     files: &package::Media,
 ) -> (HostReply, Option<(String, String)>) {
     match req {
         HostRequest::Invalid => (HostReply::invalid(), None),
         HostRequest::Read { invitation, path } => {
-            let active = seats.iter().any(|i| {
+            let active_player = seats.iter().any(|i| {
                 Some(i.key.as_str()) == invitation.as_deref()
                     && n.room
                         .peer(&i.client)
                         .is_ok_and(|p| p.status.is_none() && p.generation == i.generation)
             });
+            let active = active_player || lobby.has_spectator_key(invitation.as_deref());
             let reply = match files.get(&path, active) {
                 Some((status, content_type, body)) => HostReply {
                     status,
@@ -410,12 +605,170 @@ fn dispatch(
             let Ok(data) = serde_json::from_slice::<Value>(&body) else {
                 return (HostReply::invalid(), None);
             };
-            let Some(seat) = seats.iter_mut().find(|i| i.key == invitation) else {
+            let op = data.opt("op").unwrap_or("");
+
+            // Unseated lobby operations authenticated by join code.
+            if invitation.is_empty() || invitation == "lobby" {
+                return match op {
+                    "lobby_info" | "roster" => {
+                        if !lobby.config.enabled {
+                            return (HostReply::invalid(), None);
+                        }
+                        if let Err(reply) = lobby.verify_code(data.opt("code")) {
+                            return (reply, None);
+                        }
+                        let clock = pace::status(&db.sql, &n.id).unwrap_or(Value::Null);
+                        let ended = n.room.server.run.state.result.is_some()
+                            || n.room.tick() >= n.room.server.run.state.limit;
+                        let roster = lobby.roster_json(n, seats, adapter);
+                        let mut payload = json!({
+                            "lobby": true,
+                            "network": n.id,
+                            "handshake": n.room.config.handshake(),
+                            "clock": clock,
+                            "tick": n.room.tick(),
+                            "ended": ended,
+                            "roster": roster
+                        });
+                        if op == "lobby_info" {
+                            payload["subscription"] = json!(lobby::LOBBY_SUBSCRIPTION);
+                        }
+                        (HostReply::json(200, payload), None)
+                    }
+                    "lobby_claim" => match lobby.claim_seat(db, s, n, seats, adapter, &data, None) {
+                        Ok((payload, rotated)) => (HostReply::json(200, payload), rotated),
+                        Err(reply) => (reply, None),
+                    },
+                    "lobby_spectate" => match lobby.join_spectator(db, n, seats, adapter, &data) {
+                        Ok(payload) => (HostReply::json(200, payload), None),
+                        Err(reply) => (reply, None),
+                    },
+                    _ => (HostReply::invalid(), None),
+                };
+            }
+
+            // Authenticated spectator operations.
+            if lobby.has_spectator_key(Some(&invitation)) {
+                return match op {
+                    "sync" => {
+                        if let Some(handshake) = data.get("handshake")
+                            && handshake != &n.room.config.handshake()
+                        {
+                            return (
+                                HostReply::json(
+                                    400,
+                                    json!({"message":"incompatible build handshake"}),
+                                ),
+                                None,
+                            );
+                        }
+                        let after = match data.get("after").map(|_| data.int("after", 0)).transpose()
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return (
+                                    HostReply::json(400, json!({"message":e.to_string()})),
+                                    None,
+                                );
+                            }
+                        };
+                        let roster_now = lobby.roster_json(n, seats, adapter);
+                        let lobby_rev = lobby.revision;
+                        let supports_push = adapter.supports_push();
+                        let Some(spec) = lobby.find_spectator_mut(&invitation) else {
+                            return (HostReply::invalid(), None);
+                        };
+                        spec.last_seen = Instant::now();
+                        match n.room.sync_spectator(
+                            &spec.id,
+                            after,
+                            &spec.last_actors,
+                            spec.last_actors_tick,
+                        ) {
+                            Ok((mut result, actors)) => {
+                                let clock = pace::status(&db.sql, &n.id).unwrap_or(Value::Null);
+                                result["clock"] = clock.clone();
+                                result["network"] = json!(n.id);
+                                result["name"] = json!(spec.name);
+                                if after.is_none()
+                                    || (!supports_push && spec.synced_roster_rev != Some(lobby_rev))
+                                {
+                                    result["roster"] = roster_now;
+                                    spec.synced_roster_rev = Some(lobby_rev);
+                                }
+                                if let Some(to) = result
+                                    .get("to")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| u32::try_from(v).ok())
+                                {
+                                    spec.synced_tick = Some(to);
+                                    spec.synced_clock = Some(clock);
+                                    spec.last_actors = actors;
+                                    spec.last_actors_tick = to;
+                                }
+                                (HostReply::json(200, result), None)
+                            }
+                            Err(e) => {
+                                (HostReply::json(400, json!({"message":e.to_string()})), None)
+                            }
+                        }
+                    }
+                    "roster" | "lobby_info" => {
+                        if let Some(spec) = lobby.find_spectator_mut(&invitation) {
+                            spec.last_seen = Instant::now();
+                        }
+                        let clock = pace::status(&db.sql, &n.id).unwrap_or(Value::Null);
+                        let ended = n.room.server.run.state.result.is_some()
+                            || n.room.tick() >= n.room.server.run.state.limit;
+                        (
+                            HostReply::json(
+                                200,
+                                json!({
+                                    "lobby": lobby.config.enabled,
+                                    "network": n.id,
+                                    "handshake": n.room.config.handshake(),
+                                    "clock": clock,
+                                    "tick": n.room.tick(),
+                                    "ended": ended,
+                                    "roster": lobby.roster_json(n, seats, adapter)
+                                }),
+                            ),
+                            None,
+                        )
+                    }
+                    "lobby_claim" => {
+                        match lobby.claim_seat(db, s, n, seats, adapter, &data, Some(&invitation)) {
+                            Ok((payload, rotated)) => (HostReply::json(200, payload), rotated),
+                            Err(reply) => (reply, None),
+                        }
+                    }
+                    "leave_spectator" => {
+                        let _ = lobby.remove_spectator(&invitation);
+                        let roster = lobby.roster_json(n, seats, adapter);
+                        (
+                            HostReply::json(200, json!({"left":true,"roster":roster})),
+                            None,
+                        )
+                    }
+                    "input" | "disconnect" | "rejoin" | "ready" => (
+                        HostReply::json(403, json!({"message":"Spectators are read-only."})),
+                        None,
+                    ),
+                    _ => (
+                        HostReply::json(400, json!({"message":"unsupported spectator message"})),
+                        None,
+                    ),
+                };
+            }
+
+            // Authenticated seated player operations.
+            let seat_index = seats.iter().position(|i| i.key == invitation);
+            let Some(seat_idx) = seat_index else {
                 // Rejoining rotates the invitation. Replay just the transition
                 // receipt when the identical request lost its first reply.
-                if data["op"] == "rejoin" {
+                if op == "rejoin" {
                     let hash = world::digest(invitation.as_bytes());
-                    for entry in seats {
+                    for entry in seats.iter() {
                         if let Some((old, nonce, result)) = &entry.retry
                             && old == &hash
                             && data["attempt"] == *nonce
@@ -430,11 +783,54 @@ fn dispatch(
                 }
                 return (HostReply::invalid(), None);
             };
-            let old_key = seat.key.clone();
-            match peer_message(&data, db, s, n, seat) {
-                Ok(value) => {
-                    let rotated = if seat.key != old_key {
-                        Some((old_key, seat.key.clone()))
+
+            if matches!(op, "roster" | "lobby_info") {
+                let clock = pace::status(&db.sql, &n.id).unwrap_or(Value::Null);
+                let ended = n.room.server.run.state.result.is_some()
+                    || n.room.tick() >= n.room.server.run.state.limit;
+                return (
+                    HostReply::json(
+                        200,
+                        json!({
+                            "lobby": lobby.config.enabled,
+                            "network": n.id,
+                            "handshake": n.room.config.handshake(),
+                            "clock": clock,
+                            "tick": n.room.tick(),
+                            "ended": ended,
+                            "roster": lobby.roster_json(n, seats, adapter)
+                        }),
+                    ),
+                    None,
+                );
+            }
+
+            let roster_before = if op == "sync" {
+                Some(lobby.roster_json(n, seats, adapter))
+            } else {
+                None
+            };
+            let supports_push = adapter.supports_push();
+            let old_key = seats[seat_idx].key.clone();
+            let res = peer_message::<T>(
+                &data,
+                db,
+                s,
+                n,
+                &mut seats[seat_idx],
+                lobby,
+                roster_before,
+                listener,
+                supports_push,
+            );
+            match res {
+                Ok(mut value) => {
+                    if op == "ready" {
+                        value["roster"] = lobby.roster_json(n, seats, adapter);
+                    }
+                    let new_key = seats[seat_idx].key.clone();
+                    let rotated = if new_key != old_key {
+                        Some((old_key, new_key))
                     } else {
                         None
                     };
@@ -461,6 +857,7 @@ fn drive<T: HostTransport>(
     let s = session()?;
     let mut network = Network::load(&db, &s, &init.network)?;
     ensure!(!network.room.closed, "network closed");
+    let mut lobby = lobby::Lobby::new(init.lobby.clone(), &network);
     let files = package::Media::new(
         &db,
         &network.room.config,
@@ -477,6 +874,15 @@ fn drive<T: HostTransport>(
     if let Some(room) = adapter.room_id() {
         result["room"] = json!(room);
     }
+    if lobby.config.enabled {
+        result["lobby"] = json!(true);
+        result["maxSpectators"] = json!(lobby.config.max_spectators);
+        result["roster"] = lobby.roster_json(&network, &seats, &adapter);
+    }
+    if let Some(ticks) = lobby.config.auto_start_ticks {
+        result["autoStartTicks"] = json!(ticks);
+        result["minReady"] = json!(lobby.min_ready(network.room.config.seats.len()));
+    }
     ready(&db, &s, result)?;
     let until = Instant::now() + Duration::from_secs(init.ttl as u64);
     let mut pacer = pace::Pacer::new(&init.listener);
@@ -488,7 +894,9 @@ fn drive<T: HostTransport>(
         }
         let wait = pacer.poll(&db, &s, &mut network)?;
         if adapter.supports_push() {
-            push_updates(&db, &network, &mut seats, &mut adapter)?;
+            push_updates(&db, &network, &mut seats, &mut lobby, &mut adapter)?;
+        } else {
+            lobby.sync_live_state(&network, &seats, &adapter);
         }
         let Some((ticket, req)) = adapter.receive(wait)? else {
             continue;
@@ -508,7 +916,17 @@ fn drive<T: HostTransport>(
             adapter.respond(ticket, ended());
             break;
         }
-        let (reply, rotated) = dispatch(req, &db, &s, &mut network, &mut seats, &files);
+        let (reply, rotated) = dispatch(
+            req,
+            &db,
+            &s,
+            &mut network,
+            &mut seats,
+            &mut lobby,
+            &adapter,
+            &init.listener,
+            &files,
+        );
         adapter.respond(ticket, reply);
         if let Some((old_key, new_key)) = rotated {
             adapter.rekey_subscriber(&old_key, &new_key);
@@ -531,6 +949,7 @@ pub fn run_local_host<T: HostTransport>(
     s.require("execute")?;
     let n = Network::load(db, s, args.text("network")?)?;
     let (init, keys) = settings(db, s, &n, args)?;
+    let join_code = init.lobby.join_code.clone();
     drop(n);
     drive(init, adapter, |db, s, mut result| {
         let sql = store::transaction(&db.sql)?;
@@ -538,6 +957,12 @@ pub fn run_local_host<T: HostTransport>(
         pace::register(&sql, args.text("network")?, &result)?;
         sql.commit()?;
         result["invitations"] = keys;
+        if let Some(code) = &join_code {
+            result["joinCode"] = json!(code);
+            if let Some(url) = result["url"].as_str() {
+                result["shareUrl"] = json!(format!("{url}?code={code}"));
+            }
+        }
         ready(result)
     })
 }
@@ -549,9 +974,11 @@ pub fn serve() -> Result<()> {
         io::stdout().flush()?;
         Ok(())
     };
+    let lobby_enabled = init.lobby.enabled;
+    let spectators_enabled = init.lobby.max_spectators > 0;
     let result = (|| match init.transport.as_str() {
         "http" => {
-            let http = http::Http::new(&init.path)?;
+            let http = http::Http::new(&init.path, lobby_enabled, spectators_enabled)?;
             drive(init, http, ready)
         }
         "ws" => {
@@ -560,6 +987,8 @@ pub fn serve() -> Result<()> {
                 init.bind.as_deref(),
                 init.public_url.as_deref(),
                 init.allow_origins.clone(),
+                lobby_enabled,
+                spectators_enabled,
             )?;
             drive(init, ws, ready)
         }
@@ -568,8 +997,13 @@ pub fn serve() -> Result<()> {
                 .relay
                 .as_deref()
                 .context("transport relay requires a relay URL")?;
-            let relay_host =
-                relay_client::RelayHost::connect(url, init.relay_token.as_deref(), init.ttl)?;
+            let relay_host = relay_client::RelayHost::connect(
+                url,
+                init.relay_token.as_deref(),
+                init.ttl,
+                lobby_enabled,
+                spectators_enabled,
+            )?;
             drive(init, relay_host, ready)
         }
         "tcp-json" => drive(init, tcp::JsonLines::new()?, ready),

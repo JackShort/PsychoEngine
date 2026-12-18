@@ -76,19 +76,32 @@ pub(super) struct Http {
     host: String,
     origin: String,
     prefix: String,
+    transport_json: Option<Arc<[u8]>>,
     replies: Replies,
 }
 impl Http {
-    pub fn new(path: &str) -> Result<Self> {
+    pub fn new(path: &str, lobby: bool, spectators: bool) -> Result<Self> {
         let server =
             Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!("loopback listener: {e}"))?;
         let host = server.server_addr().to_string();
         let origin = format!("http://{host}");
+        let transport_json = lobby.then(|| {
+            json!({
+                "transport": "http",
+                "push": false,
+                "lobby": true,
+                "spectators": spectators
+            })
+            .to_string()
+            .into_bytes()
+            .into()
+        });
         Ok(Self {
             server,
             host,
             origin,
             prefix: format!("/{path}/"),
+            transport_json,
             replies: Replies::new(),
         })
     }
@@ -133,11 +146,23 @@ impl HostTransport for Http {
         format!("{}{}", self.origin, self.prefix)
     }
     fn receive(&mut self, wait: Duration) -> Result<Option<(Request, HostRequest)>> {
-        let Some(mut req) = self.server.recv_timeout(wait)? else {
-            return Ok(None);
-        };
-        let message = self.request(&mut req);
-        Ok(Some((req, message)))
+        loop {
+            let Some(mut req) = self.server.recv_timeout(wait)? else {
+                return Ok(None);
+            };
+            if let Some(meta) = &self.transport_json
+                && req.method() == &Method::Get
+                && header(&req, "Host") == Some(self.host.as_str())
+                && req.url().starts_with(&self.prefix)
+                && &req.url()[self.prefix.len()..] == "transport.json"
+            {
+                self.replies
+                    .send(req, 200, "application/json", Arc::clone(meta));
+                continue;
+            }
+            let message = self.request(&mut req);
+            return Ok(Some((req, message)));
+        }
     }
     fn respond(&mut self, ticket: Request, reply: HostReply) {
         self.replies
