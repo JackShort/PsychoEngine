@@ -584,7 +584,7 @@ export class Mixer {
         if(e.tick>=last&&e.tick-last<mapping.minTicks)continue
         this.lastCue.set(e.kind,e.tick)
       }
-      if(data?.parameter||data?.stop){
+      if(data?.parameter||data?.stop||data?.move){
         if(!this.graphLoad||!this.ctx||!this.prefs.sound)continue
         const control={...data,tick:e.tick,clockTick:tick}
         if(this.graphs)this.graphs.play(null,control,now)

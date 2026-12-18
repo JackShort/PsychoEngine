@@ -235,16 +235,21 @@ fn walking_past_the_doorway_changes_smoothly_under_a_ray_budget() {
     // Every voice is measured soon after it starts, then again within eight ticks.
     let mut probe = Probe::new(&bank, &request).unwrap().unwrap();
     let terrain = Terrain { form: Landform::Void, ..Default::default() };
+    let started = std::time::Instant::now();
     for tick in 0..60 {
         probe.tick(tick * TICK, EAR, &physics, &terrain).unwrap()
     }
+    let probing = started.elapsed();
     let mut measured = request.clone();
     probe.finish(&mut measured);
+    let started = std::time::Instant::now();
+    let again = render(&mut bank, &measured).unwrap();
+    println!("32 voices for one second: probing 60 ticks {probing:?}, mixing {:?}", started.elapsed());
     for i in 0..32 {
         let id = format!("v{i}");
         let at: Vec<u32> = measured.acoustics.iter().filter(|r| r.voice == id).map(|r| r.sample.unwrap() / TICK).collect();
         assert!(at[0] <= 7 && at.windows(2).all(|w| w[1] - w[0] <= 8) && at.len() >= 7, "{id}: {at:?}");
     }
     // The mix of the same request and measurements is the same samples.
-    assert_eq!(render(&mut bank, &measured).unwrap().report.digest, mix.report.digest);
+    assert_eq!(again.report.digest, mix.report.digest);
 }

@@ -13,6 +13,7 @@ function validTrigger(e,buses){
     (e.bus==null||typeof e.bus==='string'&&has(buses,e.bus))&&
     (e.id==null||typeof e.id==='string'&&e.id.length>0&&new TextEncoder().encode(e.id).length<=128&&
        !/[\x00-\x1f\x7f-\x9f]/.test(e.id))&&
+    (e.velocity==null||Array.isArray(e.velocity)&&e.velocity.length===3&&e.velocity.every(v=>Number.isFinite(v)&&Math.abs(v)<=1000))&&
     inRange(e.gain,0,3)&&inRange(e.pitch,.22,4)&&inRange(e.range,.1,10000)&&
     (e.priority==null||validEvent(e.priority)&&e.priority<=5)
 }
@@ -207,8 +208,9 @@ class Continuous{
     this.queue({sample:Math.max(at,Math.round(time*RATE)),listener})
   }
   submit(cue,e,time){
-    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop}=e
-    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop})
+    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move}=e
+    // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
+    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move})
   }
   async bake(ctx){
     if(!this.offline||!this.pending.length)return
