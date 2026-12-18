@@ -258,4 +258,5 @@ pub(super) fn generate(source: &mut Source, settings: &Value) -> Result<Value> {
     )
 }
 
-pub(super) use charts::intersect;
+pub use bake::reorient;
+pub use charts::intersect;

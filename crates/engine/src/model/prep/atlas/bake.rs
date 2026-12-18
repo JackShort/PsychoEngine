@@ -62,7 +62,7 @@ impl Image {
 
 /// Match the cotangent frame used by the forward shader. Preserve the
 /// perturbation under rotated, mirrored and nonuniform source UVs.
-fn reorient(points: [Vec3; 3], from: [Vec2; 3], to: [Vec2; 3]) -> Option<glam::Mat2> {
+pub fn reorient(points: [Vec3; 3], from: [Vec2; 3], to: [Vec2; 3]) -> Option<glam::Mat2> {
     let [p, q, r] = points;
     let x = q - p;
     let y = r - p;

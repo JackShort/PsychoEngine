@@ -120,14 +120,28 @@ fn image(
         gl::image::Source::Uri { uri, .. } => source.decode(&external(files, file, uri)?),
     }
 }
+fn material_name(m: &gl::Material) -> String {
+    m.name()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("material-{}", m.index().unwrap_or(0)))
+}
+
+struct Materials<'a> {
+    files: &'a Files,
+    file: &'a str,
+    settings: &'a Value,
+    cache: BTreeMap<(Option<usize>, Option<(usize, usize)>), Finish>,
+    budget: lightmap::Budget,
+}
+
 fn material(
     source: &mut Source,
     m: gl::Material,
-    files: &Files,
-    file: &str,
-    settings: &Value,
+    textures: &mut Materials,
     buffers: &[Vec<u8>],
+    atlas: Option<&lightmap::Atlas>,
 ) -> Result<Finish> {
+    let (files, file, settings) = (textures.files, textures.file, textures.settings);
     let pbr = m.pbr_metallic_roughness();
     let mode = m.alpha_mode();
     let mut finish = Finish {
@@ -202,10 +216,7 @@ fn material(
     if opaque {
         finish.color[3] = 1.;
     }
-    let name = m
-        .name()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("material-{}", m.index().unwrap_or(0)));
+    let name = material_name(&m);
     let (maps, base) = maps::load(source, settings, &name, |source| {
         let mut maps = maps::Textures::default();
         maps.alpha = !opaque;
@@ -257,6 +268,14 @@ fn material(
             maps.emissive = Some(get(tex.texture())?)
         }
         maps.override_maps(source, files, file, settings, &name)?;
+        if let Some(atlas) = atlas {
+            atlas.bake(
+                &mut maps,
+                source.image_edge,
+                settings.flag("flipGreen"),
+                &mut textures.budget,
+            )?;
+        }
         Ok(maps)
     })?;
     maps.cook(source, finish, settings, &name, base)
@@ -457,7 +476,8 @@ fn primitive(
     buffers: &[Vec<u8>],
     node: usize,
     skin: Option<usize>,
-    material: Finish,
+    mesh: usize,
+    materials: &mut Materials,
     source: &mut Source,
 ) -> Result<()> {
     use gl::mesh::Mode;
@@ -557,52 +577,93 @@ fn primitive(
         "invalid normal attribute"
     );
     let mat = p.material();
-    // One UV stream is shared by the packed response channels. Select the
-    // first authored texture even when this material has no color texture.
-    let pbr = mat.pbr_metallic_roughness();
-    let maps = [
-        pbr.base_color_texture(),
-        pbr.metallic_roughness_texture(),
-        mat.emissive_texture(),
-    ];
-    let primary = maps.iter().flatten().next();
-    let transform = primary.and_then(|t| t.texture_transform());
-    let coordinates = maps
-        .iter()
-        .flatten()
-        .map(|t| {
-            t.texture_transform()
-                .and_then(|v| v.tex_coord())
-                .unwrap_or_else(|| t.tex_coord())
-        })
-        .chain(mat.normal_texture().map(|t| t.tex_coord()))
-        .chain(mat.occlusion_texture().map(|t| t.tex_coord()))
-        .collect::<Vec<_>>();
-    let set = coordinates.first().copied().unwrap_or(0);
-    if coordinates.iter().any(|&coord| coord != set) {
-        source.warnings.insert(format!(
-            "Node {node} has multiple UV sets in one material. All channels use TEXCOORD_{set}."
-        ));
-    }
-    let mut uv = read
-        .read_tex_coords(set)
-        .map(|v| v.into_f32().map(Vec2::from_array).collect::<Vec<_>>())
-        .unwrap_or_else(|| vec![Vec2::ZERO; count]);
-    if (material.texture.is_some() || material.emissive_map.is_some())
-        && p.get(&S::TexCoords(set)).is_none()
-    {
-        source.warnings.insert(format!(
-            "Node {node} is missing TEXCOORD_{set}. Material evaluation uses the origin."
-        ));
-    }
-    if let Some(t) = transform {
-        let scale = Vec2::from_array(t.scale());
-        let offset = Vec2::from_array(t.offset());
-        let rot = glam::Mat2::from_angle(t.rotation());
-        for p in &mut uv {
-            *p = offset + rot * (*p * scale)
+    let name = material_name(&mat);
+    let layout = lightmap::Layout::selected(&mat, materials.settings, &name)?;
+    // UV0 -> UV1 depends on this primitive's geometry. Reuse the bake across
+    // instances of it, never across unrelated primitives sharing a material.
+    let key = (mat.index(), layout.as_ref().map(|_| (mesh, p.index())));
+    let (material, uv) = if let Some(layout) = layout {
+        let coords = |set| {
+            read.read_tex_coords(set)
+                .map(|v| v.into_f32().map(Vec2::from_array).collect::<Vec<_>>())
+        };
+        let uv1 = coords(1).context("missing TEXCOORD_1 lightmap UVs")?;
+        let material = if let Some(&finish) = materials.cache.get(&key) {
+            finish
+        } else {
+            let uv0 = coords(0);
+            let atlas = lightmap::Atlas {
+                layout,
+                positions: &points,
+                indices: &indices,
+                uv0: uv0.as_deref(),
+                uv1: &uv1,
+            };
+            atlas.validate(&mut materials.budget)?;
+            let finish = material(source, mat, materials, buffers, Some(&atlas))?;
+            source
+                .lightmaps
+                .push(atlas.layout.report(&name, mesh, p.index()));
+            materials.cache.insert(key, finish);
+            finish
+        };
+        (material, uv1)
+    } else {
+        let material = if let Some(&finish) = materials.cache.get(&key) {
+            finish
+        } else {
+            let finish = material(source, mat.clone(), materials, buffers, None)?;
+            materials.cache.insert(key, finish);
+            finish
+        };
+        // One UV stream is shared by the packed response channels. Select the
+        // first authored texture even when this material has no color texture.
+        let pbr = mat.pbr_metallic_roughness();
+        let maps = [
+            pbr.base_color_texture(),
+            pbr.metallic_roughness_texture(),
+            mat.emissive_texture(),
+        ];
+        let primary = maps.iter().flatten().next();
+        let transform = primary.and_then(|t| t.texture_transform());
+        let coordinates = maps
+            .iter()
+            .flatten()
+            .map(|t| {
+                t.texture_transform()
+                    .and_then(|v| v.tex_coord())
+                    .unwrap_or_else(|| t.tex_coord())
+            })
+            .chain(mat.normal_texture().map(|t| t.tex_coord()))
+            .chain(mat.occlusion_texture().map(|t| t.tex_coord()))
+            .collect::<Vec<_>>();
+        let set = coordinates.first().copied().unwrap_or(0);
+        if coordinates.iter().any(|&coord| coord != set) {
+            source.warnings.insert(format!(
+                "Node {node} has multiple UV sets in one material. All channels use TEXCOORD_{set}."
+            ));
         }
-    }
+        let mut uv = read
+            .read_tex_coords(set)
+            .map(|v| v.into_f32().map(Vec2::from_array).collect::<Vec<_>>())
+            .unwrap_or_else(|| vec![Vec2::ZERO; count]);
+        if (material.texture.is_some() || material.emissive_map.is_some())
+            && p.get(&S::TexCoords(set)).is_none()
+        {
+            source.warnings.insert(format!(
+                "Node {node} is missing TEXCOORD_{set}. Material evaluation uses the origin."
+            ));
+        }
+        if let Some(t) = transform {
+            let scale = Vec2::from_array(t.scale());
+            let offset = Vec2::from_array(t.offset());
+            let rot = glam::Mat2::from_angle(t.rotation());
+            for p in &mut uv {
+                *p = offset + rot * (*p * scale)
+            }
+        }
+        (material, uv)
+    };
     ensure!(uv.len() == count, "UV count mismatch");
     let mut vertices = points
         .into_iter()
@@ -729,7 +790,13 @@ impl Source {
         for node in scene.nodes() {
             nodes(&mut self.rig, node, None, &mut mapping, 0)?;
         }
-        let mut materials = BTreeMap::new();
+        let mut materials = Materials {
+            files,
+            file,
+            settings,
+            cache: BTreeMap::new(),
+            budget: lightmap::Budget::default(),
+        };
         let mut skins = BTreeMap::new();
         for n in doc.nodes() {
             let Some(&index) = mapping.get(&n.index()) else {
@@ -786,15 +853,15 @@ impl Source {
                 None
             };
             for p in mesh.primitives() {
-                let id = p.material().index();
-                let finish = if let Some(m) = materials.get(&id) {
-                    *m
-                } else {
-                    let m = material(self, p.material(), files, file, settings, &buffers)?;
-                    materials.insert(id, m);
-                    m
-                };
-                primitive(p, &buffers, index, binding, finish, self)?;
+                primitive(
+                    p,
+                    &buffers,
+                    index,
+                    binding,
+                    mesh.index(),
+                    &mut materials,
+                    self,
+                )?;
             }
         }
         for a in doc.animations() {

@@ -37,6 +37,8 @@ fn embedded_tga_and_alpha_weighted_albedo_have_stable_proxy_values() {
 
 #[path = "morph_tests.rs"]
 mod shapes;
+#[path = "lightmap_tests.rs"]
+mod lightmaps;
 #[path = "detail_tests.rs"]
 mod texture_detail;
 

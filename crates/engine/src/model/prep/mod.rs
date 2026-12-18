@@ -103,6 +103,7 @@ fn bounds(asset: &Imported, pose: &Pose, fine: bool) -> (Vec3, Vec3) {
 }
 
 mod atlas;
+pub(super) use atlas::{intersect, reorient};
 mod measurements;
 mod lod;
 mod pixels;

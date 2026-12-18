@@ -29,6 +29,8 @@ mod fbx_scene;
 mod vertex_colors;
 #[path = "variants.rs"]
 pub(crate) mod variants;
+#[path = "lightmap.rs"]
+mod lightmap;
 #[path = "gltf_scene.rs"]
 mod gltf_scene;
 pub use bundle::{describe, for_project, from_fab, import_local};
@@ -65,6 +67,7 @@ struct Source {
     maps: Vec<Vec<u8>>,
     warnings: BTreeSet<String>,
     material_names: BTreeSet<String>,
+    lightmaps: Vec<Value>,
 }
 struct Package {
     imported: Imported,
@@ -386,6 +389,9 @@ impl Source {
             "vertices":pack.detail.vertices.len().max(pack.stream.vertices.len()),"parts":pack.model.pieces.len(),
             "inputParts":source_pieces,"nodes":source_nodes,"runtimeNodes":rig.nodes.len(),"skins":rig.skins.len(),"joints":rig.joint_count(),"clips":clips,
             "min":lo.to_array(),"max":hi.to_array(),"size":(hi-lo).to_array(),"meters":true,"warnings":self.warnings});
+        if !self.lightmaps.is_empty() {
+            report["lightmaps"] = json!(self.lightmaps);
+        }
         if !rig.nodes.is_empty() {
             report["nodeNames"] = json!(rig.nodes.iter().map(|n| &n.name).collect::<Vec<_>>());
             if !rig.morphs.is_empty() {
@@ -649,6 +655,7 @@ fn weights(
 }
 fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     surfaces::texture_edge(settings)?;
+    let lightmaps = lightmap::requested(settings)?;
     for values in settings["materials"].as_object().into_iter().flat_map(|m|m.values()) {
         surfaces::texture_edge(values)?;
     }
@@ -687,6 +694,7 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     ensure!(supported(path), "expected GLB, glTF or FBX");
     let mut source = Source::default();
     if path.to_lowercase().ends_with(".fbx") {
+        ensure!(!lightmaps, "lightmap requires a GLB or glTF model");
         source.read_fbx(&files, path, settings)?;
         let colors = vertex_colors::source(&mut source, settings)?;
         let mut data = prep::import(source, path, settings)?;
@@ -694,6 +702,9 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
         Ok(data)
     } else {
         source.read_gltf(&files, path, settings)?;
+        if lightmaps {
+            lightmap::check_import(settings, &source.lightmaps)?;
+        }
         prep::import(source, path, settings)
     }
 }
