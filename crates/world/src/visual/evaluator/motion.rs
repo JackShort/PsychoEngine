@@ -416,8 +416,30 @@ impl Rig {
                 stats.fades += 1;
             }
         };
+        // A graph resolves its states and fades to weighted clips on the
+        // simulation tick. Fold them in order by running share, which is
+        // a weighted mean for vectors and stays within two skeletons.
+        let graph = a
+            .graph
+            .as_deref()
+            .map(|g| g.samples.as_slice())
+            .filter(|list| list.iter().any(|s| s.weight > 0. && s.seconds.is_finite()));
         let mut weight = None;
-        if let Some(transition) = &a.transition {
+        if let Some(samples) = graph {
+            let mut total = 0.;
+            for s in samples.iter().take(crate::visual::graph::MAX_SAMPLES) {
+                if !(s.weight > 0.) || !s.seconds.is_finite() {
+                    continue;
+                }
+                let index = self.clip_index(&s.clip);
+                if index.is_none() {
+                    stats.missing_clips += 1;
+                }
+                let share = (total > 0.).then(|| s.weight / (total + s.weight));
+                total += s.weight;
+                append(index, s.seconds, s.looping, share, out, &mut stats);
+            }
+        } else if let Some(transition) = &a.transition {
             let ending = (transition, gait.map_or(looping, |g| g.previous_looping), transition.weight());
             for (source, repeat, w) in a.history.sources().iter()
                 .map(|s| (&s.clip, s.looping.unwrap_or(sample.looping), s.weight()))
@@ -431,7 +453,9 @@ impl Rig {
                 weight = Some(w);
             }
         }
-        append(clip, time, looping, weight, out, &mut stats);
+        if graph.is_none() {
+            append(clip, time, looping, weight, out, &mut stats);
+        }
         for layer in &a.layers {
             if layer.weight <= 0. {
                 continue;

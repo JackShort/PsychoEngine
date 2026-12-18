@@ -58,6 +58,8 @@ pub struct Play{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub triggers:BTreeMap<String,crate::params::TriggerSpec>,
     pub state:Value,
     pub ui:Value,pub controls:Value,pub audio:Value,
+    /// Authored animation graphs that an actor binds with `animation.graph`.
+    #[serde(skip_serializing_if="crate::visual::graph::Library::is_empty")]pub animation:crate::visual::graph::Library,
     pub physics:PhysicsConfig,
     /// Runtime-only projection from the checked cell directory.
     #[serde(skip)] pub cell_solids:crate::levels::window::Solids,
@@ -68,6 +70,7 @@ impl Play {
         if let Some(cfg)=&self.navigation{cfg.validate()?}
         crate::audio::validate_play(self)?;
         crate::audio::EventBank::compile(&self.audio)?;
+        self.animation.validate()?;
         if let Some(npc)=&self.npc{npc.validate()?}
         crate::params::validate_specs(&self.params,&self.triggers)?;
         for (k,v) in [("state",&self.state),("ui",&self.ui),("controls",&self.controls),("audio",&self.audio)]{

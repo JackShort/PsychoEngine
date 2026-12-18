@@ -12,6 +12,8 @@ pub use locomotion::*;
 #[path = "fades.rs"]
 mod fades;
 pub use fades::FadeHistory;
+#[path = "graph.rs"]
+pub mod graph;
 
 /// Allows signed, exaggerated expressions while bounding malformed input.
 pub const MORPH_LIMIT: f32 = 32.;
@@ -121,6 +123,9 @@ pub struct Animation {
     pub morphs: Vec<MorphControl>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locomotion: Option<Box<Locomotion>>,
+    /// An authored state machine that owns the base pose in place of `clip`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Box<graph::Machine>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
     #[serde(skip_serializing_if = "FadeHistory::is_empty")]
@@ -136,6 +141,7 @@ impl Default for Animation {
             ik: vec![],
             morphs: vec![],
             locomotion: None,
+            graph: None,
             transition: None,
             history: FadeHistory::default(),
         }
@@ -151,6 +157,7 @@ pub struct AnimationChange {
     pub ik: Option<Vec<Ik>>,
     pub morphs: Option<Vec<MorphControl>>,
     pub locomotion: Option<LocomotionRequest>,
+    pub graph: Option<graph::Request>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,6 +240,15 @@ impl Animation {
             } else if self.locomotion.take().is_some() && changes.rate.is_none() {
                 self.rate = 1.;
             }
+        }
+        if let Some(request) = changes.graph {
+            request.apply(&mut self.graph)?;
+        }
+        if self.graph.is_some() && self.locomotion.is_some() {
+            return Err(
+                "animation.graph and animation.locomotion both own the base pose. Disable one before enabling the other"
+                    .into(),
+            );
         }
         if let Some(layers) = changes.layers {
             self.layers = layers
@@ -328,6 +344,10 @@ impl Transition {
 pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option<Animation> {
     let mut pose = current.animation.clone()?;
     pose.subframe(current, old, t);
+    if let Some(machine) = pose.graph.as_deref_mut() {
+        let before = old.animation.as_ref().and_then(|a| a.graph.as_deref());
+        machine.subframe(before, t);
+    }
     let Some(last) = &old.animation else {
         return Some(pose);
     };
@@ -496,12 +516,14 @@ struct Binding {
 pub struct Timelines {
     clips: BTreeMap<String, Motion>,
     indexes: BTreeMap<String, std::sync::Arc<MotionIndex>>,
+    graphs: BTreeMap<String, std::sync::Arc<graph::Compiled>>,
     actors: BTreeMap<String, Binding>,
     invalid: Option<String>,
 }
 impl Timelines {
     pub fn new(p: &Project) -> Self {
         let mut result = Self::default();
+        result.compile_graphs(p);
         for e in &p.scene.entities {
             let Some(v) = &e.components.visual else {
                 continue;
@@ -560,12 +582,39 @@ impl Timelines {
             return Ok(());
         };
         let tracks = &self.clips[&binding.asset];
+        let old = old.unwrap_or(pose);
+        if let Some(machine) = pose
+            .animation
+            .as_ref()
+            .and_then(|a| a.graph.as_deref())
+            .filter(|m| !m.state.is_empty())
+        {
+            // A frozen actor repeats its cursor. Report each step once.
+            let stepped = old.animation.as_ref().and_then(|a| a.graph.as_deref()) != Some(machine);
+            let moved = if stepped {
+                Vec3::from_array(machine.root)
+            } else {
+                Vec3::ZERO
+            };
+            let local = binding.rotation * (binding.scale * moved);
+            let world = Quat::from_array(pose.rotation) * (Vec3::from_array(pose.scale) * local);
+            let duration = pose
+                .clip
+                .as_ref()
+                .and_then(|k| tracks.get(k))
+                .map_or(0., |c| c.seconds);
+            actor["clipTime"] = json!(pose.seconds);
+            actor["clipDuration"] = json!(duration);
+            actor["clipEnded"] = json!(machine.ended);
+            actor["rootDelta"] = json!(world.to_array());
+            actor["markers"] = json!([]);
+            return Ok(());
+        }
         let mut displacement = Vec3::ZERO;
         let mut events = vec![];
         let mut elapsed = 0.;
         let mut duration = 0.;
         let mut ended = false;
-        let old = old.unwrap_or(pose);
         let gait = pose
             .animation
             .as_ref()
