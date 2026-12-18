@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process'
-import {copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,writeFileSync,cpSync,statSync} from 'node:fs'
+import {copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync,cpSync,statSync} from 'node:fs'
 import {resolve,dirname} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {glyph} from '../glyphs.js'
@@ -58,19 +58,45 @@ function pe(command,args={},write=false){
 const action=process.argv[2]
 if(action==='site'){
  const web=resolve(out,'site')
- const {build}=data('../player/manifest.json')
+ const manifest=data('../player/manifest.json')
+ const {build}=manifest
  if(!/^[a-f0-9]{20}$/.test(build))throw Error('Invalid player build ID')
+ rmSync(web,{recursive:true,force:true})
  const player=resolve(web,build)
  cpSync(resolve(dir,'../player'),player,{recursive:true})
- // The player can request Brotli directly. Restore the plain files for other hosts.
+ const onlyBrotli=new Set(
+   Object.values(manifest.files)
+     .filter(f=>f.brotli?.only===1)
+     .map(f=>f.path+'.br')
+ )
+ // Restore plain files from .br except compressed-only assets (e.g. >25 MiB geometry).
  for(const name of readdirSync(player,{recursive:true})){
-   if(!name.endsWith('.br'))continue
-   const file=resolve(player,name)
+   const normalized=String(name).replaceAll('\\','/')
+   if(!normalized.endsWith('.br')||onlyBrotli.has(normalized))continue
+   const file=resolve(player,normalized)
    writeFileSync(file.slice(0,-3),brotliDecompressSync(readFileSync(file)))
  }
  cpSync(resolve(dir,'../media'),resolve(web,'bunker'),{recursive:true})
  writeHost(build,web)
- console.log('Built',web)
+ writeFileSync(resolve(web,'_headers'),[
+   `/${build}/app-${build}/*`,
+   '  Cache-Control: public, max-age=31536000, immutable',
+   '  X-Content-Type-Options: nosniff',
+   '/bunker/*',
+   '  Cache-Control: public, max-age=31536000, immutable',
+   '  X-Content-Type-Options: nosniff',
+   '',
+ ].join('\n'))
+ const maxBytes=25*1024*1024
+ let largest=0,largestName=''
+ for(const name of readdirSync(web,{recursive:true})){
+   const file=resolve(web,name)
+   const st=statSync(file)
+   if(!st.isFile())continue
+   if(st.size>largest){largest=st.size;largestName=String(name)}
+   if(st.size>maxBytes)throw Error(`Site file exceeds 25 MiB (${st.size} bytes): ${name}`)
+ }
+ console.log('Built',web,'(largest file:',largestName,`${(largest/1024/1024).toFixed(2)} MiB)`)
  process.exit(0)
 }
 if(action==='page'){
@@ -131,7 +157,7 @@ if(action==='web'){
  if(job.state!=='succeeded')throw Error(JSON.stringify(job).slice(0,1200))
  const build=job.build
  const path='dist/'+build
- const exported=pe('export.web',{build,path},true)
+ const exported=pe('export.web',{build,path,maxFileBytes:25*1024*1024},true)
  const web=resolve(out,'live')
  mkdirSync(web,{recursive:true})
  cpSync(resolve(project,path),resolve(web,build),{recursive:true})
