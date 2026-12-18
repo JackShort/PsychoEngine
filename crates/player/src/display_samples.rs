@@ -59,7 +59,7 @@ impl Renderer {
         self.queue.submit([commands.finish()]);
         let grade = self.grade;
         let exposure = self.frame.grade.y;
-        let projection = vec2(self.config.width as f32, self.config.height as f32);
+        let projection = vec2(width as f32, height as f32);
         let focal = self.frame.lens.x;
         let height_internal = self.frame.screen.y;
         let fov_tan = height_internal / (2. * focal);

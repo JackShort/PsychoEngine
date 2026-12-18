@@ -71,10 +71,13 @@ function fatal(message){
 }
 function size(){
   const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile==='compact'
-  const ratio=Math.min(devicePixelRatio||1,(low?1280:1920)/w,(low?960:1200)/h)
+  const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
+  const scene=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
+  const width=Math.round(w*ratio),height=Math.round(h*ratio)
+  const resolveWidth=Math.max(64,Math.round(w*scene)),resolveHeight=Math.max(48,Math.round(h*scene))
   const css=getComputedStyle(byId('platform'))
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
-  return {width:Math.round(w*ratio),height:Math.round(h*ratio),scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
+  return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
 function resetInput(){input.clear();aim=[0,0];pending={};pendingCount=0;padAdapter.reset();sentControls=''}
 function bind(mapping){
@@ -637,7 +640,7 @@ function loop(time){
  const activeInput=phase==='playing'?values:undefined
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
     cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
- const args={width:view.width,height:view.height,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
+ const args={width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
     interface:{model,viewport:view.viewport,timeMs:time,events:ui},
     stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion}
@@ -661,6 +664,6 @@ try{
  worker.addEventListener('message',receive)
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
- send('init',{canvas,build,width:view.width,height:view.height,quality:profile,scale:view.scale},[canvas])
+ send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale},[canvas])
  requestAnimationFrame(loop)
 }catch(e){fatal(e.message)}

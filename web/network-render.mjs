@@ -131,8 +131,10 @@ export class NetworkView{
   get level(){return this.#resident}
   get loading(){return !!this.#loading}
   get closed(){return this.#closed}
-  static async create(peer,canvas,get,scene,{width,height,scale=1,compact=true,portable=false,planar=false,clearance=false}={}){
+  static async create(peer,canvas,get,scene,{width,height,resolveWidth,resolveHeight,scale=1,compact=true,portable=false,planar=false,clearance=false}={}){
     width=extent(width,canvas.width);height=extent(height,canvas.height)
+    if(resolveWidth!==undefined)resolveWidth=extent(resolveWidth,width)
+    if(resolveHeight!==undefined)resolveHeight=extent(resolveHeight,height)
     scale=scaleValue(scale)
     canvas.width=width;canvas.height=height
     const levels=scene.game.play?.levels?indexOf(await get('levels.json')):null
@@ -144,7 +146,7 @@ export class NetworkView{
       portable?get('interface.pui'):null])
     if(typeof canvas.transferControlToOffscreen==='function')canvas=canvas.transferControlToOffscreen()
     const gpu=planar?await Player.PlanarRenderer.connect(canvas,compact,width,height):
-      await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,b.human,b.horse,compact,width,height,scale)
+      await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,b.human,b.horse,compact,width,height,scale,undefined,resolveWidth,resolveHeight)
     try{
       if(ui)gpu.interface_load(ui)
       if(b){
@@ -214,12 +216,14 @@ export class NetworkView{
     })
     return false
   }
-  resize(width,height,scale=this.#scale){
+  resize(width,height,scale=this.#scale,resolveWidth,resolveHeight){
     if(this.closed||this.loading)throw Error('Wait until the view is ready before resizing.')
     this.#canvas.width=extent(width)
     this.#canvas.height=extent(height)
+    if(resolveWidth!==undefined)resolveWidth=extent(resolveWidth,width)
+    if(resolveHeight!==undefined)resolveHeight=extent(resolveHeight,height)
     this.#scale=scaleValue(scale)
-    this.#renderer.resize(width,height,scale)
+    this.#renderer.resize(width,height,scale,resolveWidth,resolveHeight)
     this.#cut=true
   }
   // Defer optional packets until an ordinary frame has been submitted.

@@ -221,12 +221,19 @@ pub struct Renderer{
    pub(crate) device:Device,queue:Queue,output:w::Surface<'static>,pub(crate) config:w::SurfaceConfiguration,
    pub(crate) overlay:Option<crate::ui::Overlay>,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
-   grade:world::grading::Grade,optics:Option<world::grading::Optics>,
+   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
 }
+fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
+fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
+    match resolve{
+        Some([rw,rh]) if rw>0&&rh>0=>[rw.clamp(8,display[0]),rh.clamp(8,display[1])],
+        _=>display,
+    }
+}
 fn dims(w:u32,h:u32,scale:f32)->[u32;4]{
-    let x=w.clamp(8,3840);let y=h.clamp(8,2160);
+    let [x,y]=display_dims(w,h);
     let inner=|v:u32|((v as f32*scale.clamp(0.46,1.))as u32).max(8).next_multiple_of(2);
     [inner(x),inner(y),x,y]
 }
@@ -278,10 +285,12 @@ impl Renderer{
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>)->JsResult<Renderer>{
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
       let manifest:Manifest=serde_json::from_str(&manifest_text).map_err(err)?;
       let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
-      let dim=dims(w,h,scale);
+      let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
+      let [rw,rh]=resolve_dims([config.width,config.height],resolve);
+      let dim=dims(rw,rh,scale);
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let graph=game.project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
@@ -322,7 +331,7 @@ impl Renderer{
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -366,12 +375,16 @@ impl Renderer{
       self.extensions.material_change();self.steady.local.plan.clear();
    }
    pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();Ok(())}
-   pub fn resize(&mut self,w:u32,h:u32,scale:f32){
-       let value=dims(w,h,scale);
-       if value==self.targets.dimensions()||self.film.is_some(){return}
-       if value[2]!=self.config.width||value[3]!=self.config.height{
-          self.config.width=value[2];self.config.height=value[3];self.output.configure(&self.device,&self.config);
+   pub fn resize(&mut self,w:u32,h:u32,scale:f32,resolve_w:Option<u32>,resolve_h:Option<u32>){
+       if self.film.is_some(){return}
+       let display=display_dims(w,h);
+       self.resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
+       let [rw,rh]=resolve_dims(display,self.resolve);
+       let value=dims(rw,rh,scale);
+       if display[0]!=self.config.width||display[1]!=self.config.height{
+          self.config.width=display[0];self.config.height=display[1];self.output.configure(&self.device,&self.config);
        }
+       if value==self.targets.dimensions(){return}
        self.targets=Targets::new(&self.device,&self.program,&self.steady,value);
        self.extensions.targets_changed();
        self.generation=0;
@@ -404,7 +417,7 @@ impl Renderer{
               }info
           }),"device":self.device_info,"profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
-          "internal":self.targets.dimensions(),"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
+          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
           "pluginLights":r.lamps.published_report(r.transport.coverage.omitted(),r.transport.coverage.partial()),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
           "mode":f.settings[3],"debug":f.settings[2]}).to_string()
@@ -415,7 +428,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let camera:Camera=serde_json::from_str(options).map_err(err)?;
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>64){return Err(err("presentation capacity exceeded"))}
-      if (camera.scale-self.frame.lens.w).abs()>0.002{self.resize(self.config.width,self.config.height,camera.scale)}
+      if (camera.scale-self.frame.lens.w).abs()>0.002{
+          let (rw,rh)=self.resolve.map_or((None,None),|[x,y]|(Some(x),Some(y)));
+          self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
+      }
       let offline=self.film.is_some();
       if !camera.film_lights.is_empty() && (!offline||camera.lights.is_some()) {
           return Err(err("film lights require an offline scene without presentation overrides"));
@@ -423,8 +439,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let grade=camera.grade.or(game.project.game.environment.grade).unwrap_or_default();
       grade.validate().map_err(err)?;
       let lens=if offline{None}else{camera.optics};
+      let resolve_height=self.targets.dimensions()[3] as f32;
       let mut optics=match lens{
-          Some(o)=>o.compile(camera.fov.clamp(5.,155.),self.config.height as f32).map_err(err)?,
+          Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
           None=>Vec4::ZERO,
       };
       let (near,far)=if let Some([n,z])=camera.film_clip {

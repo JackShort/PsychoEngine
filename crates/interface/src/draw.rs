@@ -100,8 +100,8 @@ impl Atlas {
             offset: [0.; 2],
         })
     }
-    fn glyph(&mut self, pkg: &Package, font: usize, glyph: u16, height: u16) -> Option<Tile> {
-        let key = (font, glyph, height);
+    fn glyph(&mut self, pkg: &Package, font: usize, glyph: u16, height_q: u16) -> Option<Tile> {
+        let key = (font, glyph, height_q);
         if let Some(tile) = self.glyphs.get(&key) {
             return Some(*tile);
         }
@@ -109,7 +109,8 @@ impl Atlas {
         if glyph >= face.glyph_count() {
             return None;
         }
-        let size = face.metrics_indexed(glyph, height as f32);
+        let height = height_q as f32 * 0.25;
+        let size = face.metrics_indexed(glyph, height);
         if size.width > 1024 || size.height > 1024 {
             return None;
         }
@@ -117,7 +118,7 @@ impl Atlas {
             self.glyphs.insert(key, Tile::default());
             return Some(Tile::default());
         }
-        let (m, alpha) = face.rasterize_indexed(glyph, height as f32);
+        let (m, alpha) = face.rasterize_indexed(glyph, height);
         let pixels = alpha
             .into_iter()
             .flat_map(|a| [255, 255, 255, a])
@@ -167,20 +168,27 @@ impl Atlas {
     }
     // Crop in local coordinates, including the corresponding glyph UVs.
     // The same clip then works on rotated boxes and projected panels.
-    fn letter(&mut self, n: &Node, mut b: Box2, mut source: Box2, color: Color) {
+    fn letter(&mut self, n: &Node, mut b: Box2, mut source: Box2, color: Color, mut exact: bool) {
         if n.field.is_some() {
             let clip = b.intersect(n.content);
             if clip.area() == 0. {
                 return;
             }
-            let ratio = source.size() / b.size();
-            source = Box2::from_min(
-                source.lo() + (clip.lo() - b.lo()) * ratio,
-                source.lo() + (clip.hi() - b.lo()) * ratio,
-            );
-            b = clip;
+            if clip.coords() != b.coords() {
+                exact = false;
+                let ratio = source.size() / b.size();
+                source = Box2::from_min(
+                    source.lo() + (clip.lo() - b.lo()) * ratio,
+                    source.lo() + (clip.hi() - b.lo()) * ratio,
+                );
+                b = clip;
+            }
         }
+        let index = self.quads.len();
         self.push(n, b, Some(source), color, [0.; 4], 0., 0.);
+        if exact && let Some(q) = self.quads.get_mut(index) {
+            q[7][2] = 3.;
+        }
     }
     fn sprite(&mut self, n: &Node, key: &str) {
         let Some(tile) = self.images.get(key) else {
@@ -249,8 +257,31 @@ impl Atlas {
             }
             let Some(para) = &n.paragraph else { continue };
             let text = &p.text;
-            let px = (text.size * self.pixel_ratio).ceil().clamp(4., 320.) as u16;
-            let scale = text.size / px as f32;
+            let m = n.matrix.matrix2;
+            let axis_aligned = n.panel.is_none()
+                && (m.x_axis.x - 1.).abs() < 1e-5
+                && m.x_axis.y.abs() < 1e-5
+                && m.y_axis.x.abs() < 1e-5
+                && (m.y_axis.y - 1.).abs() < 1e-5;
+            let desired_px = (text.size * self.pixel_ratio).clamp(4., 320.);
+            let key_q = (desired_px * 4.).round().clamp(16., 1280.) as u16;
+            let raster_px = key_q as f32 * 0.25;
+            let exact = axis_aligned && desired_px < 320.;
+            let scale = if desired_px < 320. {
+                1. / self.pixel_ratio
+            } else {
+                text.size / raster_px
+            };
+            let tx = if axis_aligned {
+                n.matrix.translation.x
+            } else {
+                0.
+            };
+            let ty = if axis_aligned {
+                n.matrix.translation.y
+            } else {
+                0.
+            };
             let content = n.content;
             if let Some(field) = &n.field {
                 for &band in &field.bands {
@@ -279,7 +310,7 @@ impl Atlas {
                         self.dropped += 1;
                         continue;
                     }
-                    let Some(tile) = self.glyph(&s.package, g.font, g.index, px) else {
+                    let Some(tile) = self.glyph(&s.package, g.font, g.index, key_q) else {
                         packed = false;
                         self.dropped += 1;
                         continue;
@@ -287,10 +318,13 @@ impl Atlas {
                     if tile.region.area() == 0. {
                         continue;
                     }
-                    let snap = |v: f32| (v * self.pixel_ratio).round() / self.pixel_ratio;
+                    let snap_x =
+                        |v: f32| ((v + tx) * self.pixel_ratio).round() / self.pixel_ratio - tx;
+                    let snap_y =
+                        |v: f32| ((v + ty) * self.pixel_ratio).round() / self.pixel_ratio - ty;
                     let b = Box2 {
-                        x: snap(x + g.pos[0] + tile.offset[0] * scale),
-                        y: snap(y + g.pos[1] + tile.offset[1] * scale),
+                        x: snap_x(x + g.pos[0] + tile.offset[0] * scale),
+                        y: snap_y(y + g.pos[1] + tile.offset[1] * scale),
                         width: tile.region.width * scale,
                         height: tile.region.height * scale,
                     };
@@ -298,26 +332,34 @@ impl Atlas {
                         self.letter(
                             n,
                             Box2 {
-                                x: b.x + offset[0],
-                                y: b.y + offset[1],
+                                x: snap_x(b.x + offset[0]),
+                                y: snap_y(b.y + offset[1]),
                                 ..b
                             },
                             tile.region,
                             color,
+                            exact,
                         )
                     }
                     if text.weight >= 600 {
+                        let shift = if desired_px >= 18. {
+                            (text.size * 0.027 * self.pixel_ratio).round().max(1.)
+                                / self.pixel_ratio
+                        } else {
+                            text.size * 0.027
+                        };
                         self.letter(
                             n,
                             Box2 {
-                                x: b.x + text.size * 0.027,
+                                x: b.x + shift,
                                 ..b
                             },
                             tile.region,
                             p.color,
+                            exact && desired_px >= 18.,
                         )
                     }
-                    self.letter(n, b, tile.region, p.color);
+                    self.letter(n, b, tile.region, p.color, exact);
                     self.text += 1;
                 }
                 y += text.line;

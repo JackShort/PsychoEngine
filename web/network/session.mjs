@@ -64,12 +64,14 @@ function destroy(){
 function size(){
   const box=el('platform')
   const w=Math.max(64,box.clientWidth),h=Math.max(64,box.clientHeight)
-  const ratio=Math.min(devicePixelRatio||1,1280/w,960/h)
+  const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
+  const scene=Math.min(ratio,1280/w,960/h)
   const css=getComputedStyle(box)
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   viewport={...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}
   resize=false
-  return {width:Math.max(64,Math.round(w*ratio)),height:Math.max(64,Math.round(h*ratio)),scale:.8}
+  return {width:Math.max(64,Math.round(w*ratio)),height:Math.max(64,Math.round(h*ratio)),
+    resolveWidth:Math.max(64,Math.round(w*scene)),resolveHeight:Math.max(64,Math.round(h*scene)),scale:.8}
 }
 function clockLabel(){
   if(view?.loading)return 'Loading scene'
@@ -232,7 +234,7 @@ function frame(now){
       cut=true
       updateStatus()
     }
-    if(resize){const {width,height,scale}=size();view.resize(width,height,scale)}
+    if(resize){const {width,height,resolveWidth,resolveHeight,scale}=size();view.resize(width,height,scale,resolveWidth,resolveHeight)}
     const events=controls.drain()
     const model=viewModel(peer.confirmedEnded?'result':'playing')
     if(view.draw({camera,selected:selection,cut,interface:{model,viewport,events,timeMs:now}})){

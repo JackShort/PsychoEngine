@@ -3,7 +3,7 @@ let Renderer, PlanarRenderer
 let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
-let g, renderer, output, wasm, source, manifest, scenery, base, width, height, quality, scale
+let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
@@ -228,7 +228,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts)
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight)
   if (generation !== loadGeneration) { next.free(); return }
   if(interfacePack){
     next.interface_load(interfacePack)
@@ -287,6 +287,8 @@ async function start(data) {
   output = data.canvas
   width = data.width
   height = data.height
+  resolveWidth = data.resolveWidth
+  resolveHeight = data.resolveHeight
   quality = data.quality
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
@@ -505,9 +507,9 @@ async function render(data) {
       carry-=steps
     }
   }
-  if (Math.abs(data.scale-scale)>.002 || width!==data.width || height!==data.height) {
-    width=data.width; height=data.height; scale=data.scale
-    renderer.resize(width,height,scale)
+  if (Math.abs(data.scale-scale)>.002 || width!==data.width || height!==data.height || resolveWidth!==data.resolveWidth || resolveHeight!==data.resolveHeight) {
+    width=data.width; height=data.height; resolveWidth=data.resolveWidth; resolveHeight=data.resolveHeight; scale=data.scale
+    renderer.resize(width,height,scale,resolveWidth,resolveHeight)
   }
   const drawn = now()
   const sample=timeline?.sample
