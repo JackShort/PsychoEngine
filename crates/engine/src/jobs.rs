@@ -317,14 +317,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let dir=locate(db,&build)?;
     let proof=pack::verify(&dir)?;
     pack::require_notices(&project::json_file(dir.join("manifest.json"))?)?;
-    let options=pack::ExportOptions{
-        compressed_only:a.flag("compressedOnly"),
-        max_file_bytes:match a.get("maxFileBytes"){
-            None|Some(Value::Null)=>None,
-            Some(v)=>Some(v.as_u64().context("expected non-negative integer maxFileBytes")?),
-        },
-    };
-    options.validate()?;
+    let options=pack::ExportOptions::from_args(a)?;
     let input=Path::new(a.text("path")?);
     let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
     let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
@@ -362,6 +355,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
                 ensure!(pack::verify(&dest).ok().as_ref()==Some(&exported_proof),"destination exists with different content. Choose an unused directory");
             }else{fs::rename(&temp,&dest)?;}
             let mut out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":exported_proof["manifestSha256"],"verified":exported_proof["verified"]});
+            if let Some(profile)=a.get("deliveryProfile"){out["deliveryProfile"]=profile.clone();}
             if options.active(){
                 out["compressedOnlyFiles"]=json!(compressed_only_files);
                 if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}

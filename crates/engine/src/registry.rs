@@ -188,7 +188,7 @@ commands!{
  "job.list" "read" "read" "limit?:integer" => "jobs:array" "Find this session's jobs. Call job.wait to reconcile interrupted work.";
  "job.status" "read" "read" "job" => "id state" "Inspect a job lease, completion or interruption.";
  "job.cancel" "execute" "cancel" "job requestKey" => "id state" "Withdraw the job's lease before its output is promoted.";
- "export.web" "execute" "export" "path revision? build? compressedOnly?:boolean maxFileBytes?:integer requestKey" => "build path" "Write a verified static game folder beneath dist. Optional compressedOnly or maxFileBytes omits uncompressed copies for Brotli-decodable assets so exports fit host file-size limits. No service is required to play.";
+ "export.web" "execute" "export" "path revision? build? deliveryProfile? compressedOnly?:boolean maxFileBytes?:integer requestKey" => "build path" "Write a verified static game folder beneath dist. Use deliveryProfile portable (default), static-10mib or static-25mib. Tighten limits with maxFileBytes or prefer standalone Brotli assets with compressedOnly. No service is required to play.";
  "publish.plan" "read" "read" "build" => "build files:array" "List the files, MIME types and rollback entry. Never uploads or publishes.";
  "route.list" "read" "read" "revision?" => "routes:array" "List named recordings, seeds and assertions.";
  "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust or browser Wasm.";

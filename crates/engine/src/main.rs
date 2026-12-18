@@ -29,7 +29,9 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe dev.route [project] --route ID   Run a route from disk
   pe cook [project] --output dist/core
   pe export [project] --output dist/web [--compressed-only] [--max-file-bytes N]
+    [--profile portable|static-10mib|static-25mib]
   pe verify [folder]                 Verify a web player or collection
+  pe verify --hosted [folder] [--profile PROFILE] [--max-file-bytes N]
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe registry add ID --source DIR --key register-1
@@ -110,7 +112,7 @@ fn typed(op:&str,key:&str,text:&str)->Result<Value>{
     if kind==Some("array")&&!text.trim_start().starts_with('[')&&matches!(key,"fields"|"tags"|"capabilities"|"domains"){
         return Ok(json!(text.split(',').collect::<Vec<_>>()))
     }
-    if matches!(key,"port"|"maxFileBytes")||matches!(kind,Some("array"|"integer"|"object"|"number"|"boolean"))||(op=="export"&&key=="compressedOnly"){
+    if matches!(key,"port"|"maxFileBytes")||matches!(kind,Some("array"|"integer"|"object"|"number"|"boolean"))||(op=="export"&&key=="compressedOnly")||(op=="verify"&&key=="hosted"){
         return serde_json::from_str(text).with_context(||format!("expected JSON for --{key}"))
     }
     if spec["properties"].get(key).is_some()&&kind.is_none(){
@@ -182,8 +184,12 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         if let Some(flag)=arg.strip_prefix("--"){
             let (k,fixed)=flag.split_once('=').map_or((flag,None),|(a,b)|(a,Some(b)));
             let key=camel(k);
-            let is_bool=(op=="export"&&key=="compressedOnly")||registry::get(op).is_ok_and(|c|c.input()["properties"][&key]["type"]=="boolean");
+            let key=if matches!(op.as_str(),"export"|"export.web"|"verify")&&key=="profile"{
+                "deliveryProfile".to_owned()
+            }else{key};
+            let is_bool=(op=="export"&&key=="compressedOnly")||(op=="verify"&&key=="hosted")||registry::get(op).is_ok_and(|c|c.input()["properties"][&key]["type"]=="boolean");
             let text=if let Some(v)=fixed{v.to_string()}
+                else if op=="verify"&&key=="hosted"&&args.peek().is_none_or(|n|!matches!(n.as_str(),"true"|"false")){"true".into()}
                 else if is_bool&&args.peek().is_none_or(|n|n.starts_with("--")){"true".into()}
                 else{args.next().with_context(||format!("missing value for --{k}"))?};
             match key.as_str(){
@@ -224,7 +230,17 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         "serve"|"verify"=>{
             let dir=Path::new(data.opt("path").unwrap_or_else(||if Path::new("dist/web").is_dir(){"dist/web"}else{"target/play"})).canonicalize()?;
             ensure!(client.service.scope.as_ref().is_none_or(|r|dir.starts_with(r)),"game outside service root");
-            if op=="verify"{return Ok(Some(engine::collection::verify(&dir)?))}
+            if op=="verify"{
+                if data.flag("hosted"){
+                    let options=pack::ExportOptions::from_args(&data)?;
+                    let mut result=pack::verify_hosted(&dir,options)?;
+                    if let Some(profile)=data.get("deliveryProfile"){result["deliveryProfile"]=profile.clone();}
+                    return Ok(Some(result))
+                }
+                ensure!(data.get("deliveryProfile").is_none()&&data.get("maxFileBytes").is_none(),
+                    "use verify --hosted when checking file size constraints");
+                return Ok(Some(engine::collection::verify(&dir)?))
+            }
             pack::serve(&dir,data.int("port",4178)?.try_into()?)?;Ok(None)
         }
         "fab.accept"=>{
@@ -256,15 +272,10 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let mut result=if op=="cook"{
                 project::cook_for(&p,&root,&folder)?
             }else{
-                let options=pack::ExportOptions{
-                    compressed_only:data.flag("compressedOnly"),
-                    max_file_bytes:match data.get("maxFileBytes"){
-                        None|Some(Value::Null)=>None,
-                        Some(v)=>Some(v.as_u64().context("expected non-negative integer --max-file-bytes")?),
-                    },
-                };
+                let options=pack::ExportOptions::from_args(&data)?;
                 pack::export_for_with_options(&p,&root,&folder,options)?
             };
+            if op=="export"&&let Some(profile)=data.get("deliveryProfile"){result["deliveryProfile"]=profile.clone();}
             result["path"]=json!(folder);
             Ok(Some(result))
         }

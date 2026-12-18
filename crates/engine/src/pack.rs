@@ -90,6 +90,37 @@ pub struct ExportOptions {
     pub max_file_bytes: Option<u64>,
 }
 impl ExportOptions {
+    /// Named ceilings can be tightened, but never silently relaxed.
+    pub fn from_args(args: &Value) -> Result<Self> {
+        let profile = match args.get("deliveryProfile") {
+            None => "portable",
+            Some(value) => value.as_str().context("expected string deliveryProfile")?,
+        };
+        let ceiling = match profile {
+            "portable" => None,
+            "static-10mib" => Some(10 * 1024 * 1024),
+            "static-25mib" => Some(25 * 1024 * 1024),
+            _ => bail!("unknown deliveryProfile {profile}, choose portable, static-10mib or static-25mib"),
+        };
+        let max_file_bytes = match args.get("maxFileBytes") {
+            None | Some(Value::Null) => ceiling,
+            Some(v) => {
+                let bytes = v.as_u64().context("expected non-negative integer maxFileBytes")?;
+                ensure!(ceiling.is_none_or(|max| bytes <= max),
+                    "maxFileBytes exceeds the {profile} limit");
+                Some(bytes)
+            }
+        };
+        let options = Self {
+            compressed_only: match args.get("compressedOnly") {
+                Some(v) => v.as_bool().context("expected boolean compressedOnly")?,
+                None => false,
+            },
+            max_file_bytes,
+        };
+        options.validate()?;
+        Ok(options)
+    }
     pub fn active(self) -> bool {
         self.compressed_only || self.max_file_bytes.is_some()
     }
@@ -256,7 +287,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
    }
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
    }else{files.remove("platform.mjs");files.remove("resolution.mjs");}
@@ -428,6 +459,46 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
    Ok((verify(dest)?,compressed_only_files))
 }
 pub fn verify(dest:&Path)->Result<Value>{
+    verify_layout(dest,None)
+}
+
+/// Static hosts may omit negotiated gzip sidecars. Every declared original
+/// and Brotli file remains mandatory. Never use this for sealing or serving.
+pub fn verify_hosted(dest: &Path, options: ExportOptions) -> Result<Value> {
+    options.validate()?;
+    verify_layout(dest, Some(options))
+}
+
+#[derive(Default)]
+struct Distribution {
+    files: usize,
+    largest: usize,
+    omitted_gzip: usize,
+    compressed_only: usize,
+    limit: Option<u64>,
+}
+impl Distribution {
+    fn record(&mut self, name: &str, bytes: usize) -> Result<()> {
+        check_limit(name, bytes, self.limit)?;
+        self.files += 1;
+        self.largest = self.largest.max(bytes);
+        Ok(())
+    }
+    fn gzip(&mut self, dest: &Path, name: &str, source: &[u8], digest: Option<&str>,
+            allow_missing: bool) -> Result<Option<u64>> {
+        let file = format!("{name}.gz");
+        if allow_missing && !local(dest, &file)?.try_exists()? {
+            self.omitted_gzip += 1;
+            return Ok(None);
+        }
+        let size = check_copy(dest, name, source, digest)
+            .with_context(|| format!("cannot verify {file}"))?;
+        self.record(&file, size as usize)?;
+        Ok(Some(size))
+    }
+}
+fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
+   let mut layout=Distribution{limit:hosted.and_then(|o|o.max_file_bytes),..Default::default()};
    let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
    ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
    let entries=manifest["files"].as_object().context("missing asset list")?;
@@ -438,7 +509,8 @@ pub fn verify(dest:&Path)->Result<Value>{
    let bytes=fs::read(local(dest,"manifest.json")?)?;
    ensure!(fs::read(local(dest,&format!("{folder}/manifest.json"))?)?==bytes,"inconsistent manifests");
    for name in ["manifest.json".into(),format!("{folder}/manifest.json")]{
-       check_copy(dest,&name,&bytes,None)?;
+       layout.record(&name,bytes.len())?;
+       layout.gzip(dest,&name,&bytes,None,hosted.is_some())?;
    }
    for (name,item) in entries{
        ensure!(item["path"]==format!("{folder}/{name}")&&item["type"]==mime(name),"unexpected manifest path or type");
@@ -465,6 +537,8 @@ pub fn verify(dest:&Path)->Result<Value>{
                "unexpected uncompressed copy for compressed-only file: {name}");
            let data=fs::read(local(dest,&format!("{name}.br"))?)
                .with_context(||format!("cannot read build file {name}.br"))?;
+           layout.record(&format!("{name}.br"),data.len())?;
+           layout.compressed_only+=1;
            ensure!(br["bytes"]==data.len() as u64 && br["sha256"]==sha(&data) && item["transfer"]==br["bytes"],
                "Brotli digest mismatch: {name}");
            let decoded=decode_brotli(&data,expected_bytes,name)?;
@@ -474,6 +548,7 @@ pub fn verify(dest:&Path)->Result<Value>{
        ensure!(item["brotli"].get("only").is_none(),"invalid compressed-only flag: {name}");
        let path=local(dest,name)?;
        let original=fs::read(&path).with_context(||format!("cannot read build file {name}"))?;
+       layout.record(name,original.len())?;
        ensure!(item["sha256"]==sha(&original)&&item["bytes"]==original.len() as u64,"digest mismatch: {name}");
        if name==notice_path{
            require_notices(&manifest)?;
@@ -483,18 +558,32 @@ pub fn verify(dest:&Path)->Result<Value>{
        }
        let gzip=item["gzipSha256"].as_str();
        ensure!(!wire::needs_gzip_digest(&manifest["wire"])||gzip.is_some(),"missing gzip digest: {name}");
-       ensure!(item["transfer"]==check_copy(dest,name,&original,gzip)?,"transfer size mismatch: {name}");
+       let transfer=item["transfer"].as_u64().filter(|&n|n>0)
+           .with_context(||format!("invalid transfer size: {name}"))?;
+       if let Some(size)=layout.gzip(dest,name,&original,gzip,hosted.is_some())?{
+           ensure!(transfer==size,"transfer size mismatch: {name}");
+       }else if let Some(hash)=gzip{
+           ensure!(hash.len()==64&&hash.bytes().all(|b|b.is_ascii_hexdigit()),"invalid gzip digest: {name}");
+       }
        if let Some(br)=item.get("brotli"){
-           let data=fs::read(local(dest,&format!("{name}.br"))?)?;
+           let data=fs::read(local(dest,&format!("{name}.br"))?)
+               .with_context(||format!("cannot read build file {name}.br"))?;
+           layout.record(&format!("{name}.br"),data.len())?;
            ensure!(br["bytes"]==data.len()as u64 && br["sha256"]==sha(&data),"Brotli digest mismatch: {name}");
            let decoded=decode_brotli(&data,original.len() as u64,name)?;
            ensure!(decoded==original,"Brotli source mismatch: {name}");
            let direct=item["startup"]==true&&wire::direct_for(&manifest["wire"],name,
-               original.len(),item["transfer"].as_u64().unwrap()as usize,data.len());
+               original.len(),transfer as usize,data.len());
            ensure!(if direct{br["direct"]==1}else{br.get("direct").is_none()},"invalid direct transfer: {name}");
        }
    }
-   Ok(json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes),"counts":manifest["counts"]}))
+   let mut proof=json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes),"counts":manifest["counts"]});
+   if hosted.is_some(){
+       proof["hosted"]=json!({"verifiedFiles":layout.files,"largestFileBytes":layout.largest,
+           "omittedGzip":layout.omitted_gzip,"compressedOnlyFiles":layout.compressed_only,
+           "maxFileBytes":layout.limit});
+   }
+   Ok(proof)
 }
 fn check_copy(dest:&Path,name:&str,source:&[u8],expected:Option<&str>)->Result<u64>{
     let zipped=fs::read(local(dest,&format!("{name}.gz"))?)?;
@@ -598,6 +687,25 @@ mod tests {
         assert_eq!(encoding("gzip;q=0, br;q=0",true),"");
         assert_eq!(encoding("Br",true),"br");
         assert_eq!(encoding("deflate",true),"");
+    }
+    #[test]
+    fn web_profiles_are_explicit_and_only_tighten() -> Result<()> {
+        let command=crate::registry::get("export.web")?;
+        command.validate(&json!({"session":"s","path":"dist/a","requestKey":"key","deliveryProfile":"static-25mib"}))?;
+        assert_eq!(ExportOptions::from_args(&json!({}))?,ExportOptions::default());
+        assert_eq!(ExportOptions::from_args(&json!({"deliveryProfile":"portable"}))?,ExportOptions::default());
+        for mib in [10,25] {
+            let mut args=json!({"deliveryProfile":format!("static-{mib}mib"),"compressedOnly":true});
+            assert_eq!(ExportOptions::from_args(&args)?,ExportOptions{compressed_only:true,max_file_bytes:Some(mib<<20)});
+            args["maxFileBytes"]=json!(4096);
+            assert_eq!(ExportOptions::from_args(&args)?.max_file_bytes,Some(4096));
+            args["maxFileBytes"]=json!((mib<<20)+1);
+            assert!(ExportOptions::from_args(&args).is_err());
+        }
+        for bad in [json!({"deliveryProfile":"unknown"}),json!({"compressedOnly":"false"}),json!({"maxFileBytes":1023})] {
+            assert!(ExportOptions::from_args(&bad).is_err());
+        }
+        Ok(())
     }
     #[test]
     fn compressed_only_and_max_file_bytes_roundtrip_and_verify()->Result<()>{
@@ -714,6 +822,37 @@ mod tests {
             assert!(!all_compressed.join(format!("{folder}/{key}")).exists());
             assert!(all_compressed.join(format!("{folder}/{key}.br")).is_file());
         }
+
+        // Hosted subsets can drop gzip files, never required originals or .br payloads.
+        let hosted = || verify_hosted(&all_compressed, ExportOptions::default());
+        let copies = release_files(&all_compressed)?;
+        let mut omitted = 0;
+        for item in &copies {
+            if item["brotli"]["only"] != 1 {
+                fs::remove_file(all_compressed.join(format!("{}.gz",item["path"].as_str().unwrap())))?;
+                omitted += 1;
+            }
+        }
+        assert!(verify(&all_compressed).is_err());
+        let report = hosted()?;
+        assert_eq!(report["hosted"]["omittedGzip"], omitted);
+        assert_eq!(report["hosted"]["compressedOnlyFiles"], 3);
+        assert_eq!(report["hosted"]["verifiedFiles"], copies.len());
+        assert!(verify_hosted(&all_compressed,ExportOptions{compressed_only:false,max_file_bytes:Some(1024)}).is_err());
+        let sidecar=all_compressed.join("index.html.gz");
+        fs::write(&sidecar,b"invalid gzip")?;
+        assert!(hosted().is_err());
+        fs::remove_file(sidecar)?;
+        for file in ["main.mjs","player_bg.wasm.br"] {
+            let path=all_compressed.join(&folder).join(file);
+            let bytes=fs::read(&path)?;
+            fs::remove_file(&path)?;
+            assert!(format!("{:#}",hosted().unwrap_err()).contains(file));
+            fs::write(&path,b"corrupt")?;
+            assert!(hosted().is_err());
+            fs::write(&path,bytes)?;
+        }
+        hosted()?;
 
         // 3. Verification rejects stray uncompressed files or tampered .br payloads.
         fs::write(capped.join(format!("{folder}/scenery/bunker.mesh")), &big_mesh)?;

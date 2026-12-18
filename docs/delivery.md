@@ -13,6 +13,21 @@ Use an HTTP server on loopback, or HTTPS when hosting elsewhere. Ordinary file U
 
 For static hosts with a per-file size limit (such as Cloudflare Workers Static Assets at 25 MiB), pass `--max-file-bytes 26214400` or `--compressed-only` to `pe export` (or `maxFileBytes` / `compressedOnly` to `export.web`). Eligible binary assets (`.mesh`, `.act`, `.wasm`, `.pui`, `.sky`, `.mat`, `.psbc`, `scenery.json`, `levels.json` up to 64 MiB uncompressed) are written only as standalone `.br` payloads (`brotli.only: 1`, `brotli.direct: 1`), served as `application/octet-stream` without `Content-Encoding`, and decoded and SHA-256-verified in the browser worker via `transfer.mjs` even when the host negotiates `Content-Encoding: br` on other files.
 
+## File limits and hosted verification
+
+Choose a per-file ceiling with `deliveryProfile` in `export.web` or `--profile` on the CLI. The default `portable` has no ceiling. `static-10mib` and `static-25mib` set limits of 10 and 25 MiB respectively. A custom `maxFileBytes` can lower a named limit. Use `compressedOnly` to prefer smaller standalone transfers even when the original fits. A file that cannot be delivered within the chosen limit fails the export with its path and size.
+
+```sh
+./pe export ./game --output dist/site --profile static-25mib
+./pe verify ./game/dist/site
+# After preparing the static copy without negotiated gzip sidecars
+./pe verify --hosted ./game/dist/site --profile static-25mib
+```
+
+Use the directory containing the player's `manifest.json`. The hosted check requires matching manifests, the HTML entry, declared originals and every declared Brotli stream. For `brotli.only` entries it requires only the stream and rejects an extra original or gzip copy. It verifies the decoded content and checks any remaining gzip sidecars. The report counts physical files and omitted gzip copies separately. Limits apply to the physical player files on disk. Check unrelated host assets, URL versioning and HTTP headers in the site's own build. Use the strict verifier for complete exports, collections and local serving.
+
+See the [browser embedding SDK](embed.md) to mount the player inside a host page.
+
 ## Background jobs
 
 The CLI and MCP server start workers for `script.submit`, `build.create` and film rendering. The submitting command may exit once it returns a job ID. Use `job.status` to observe progress without starting work. Use `job.wait` to wait for completion or resume an interrupted job in its original session. After a timeout, keep the same ID. Retrying the original request with its key is safe. A lease prevents a late worker from publishing over its replacement.
