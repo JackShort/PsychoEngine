@@ -87,9 +87,10 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
-    medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
+    medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,present:RenderPipeline,
+    vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -104,13 +105,16 @@ impl Programs{
         address_mode_u:w::AddressMode::Repeat,address_mode_v:w::AddressMode::Repeat,..Default::default()});
     Self{
        surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
-       forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),
+       forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
+       vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
        compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),
+       motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
+       dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
     }
  }
@@ -122,10 +126,10 @@ struct Persistent{
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],
 }
 struct SteadyBindings{
-    medium:BindGroup,simulate:BindGroup,local:Vec<local_shadow::Binding>,
+    medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,
     visuals:Option<VisualBindings>,
     fixed:[BindGroup;2],animated:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;4],gi:[BindGroup;2],
     scenery:[BindGroup;2],figures:[BindGroup;2]
@@ -172,11 +176,13 @@ impl SteadyBindings{
             shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
             coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
-            blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,r,maps,models),medium:r.medium.bind(d,&p.medium,u,t,&r.local,&p.shadow_filter),simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
+    Self{local:r.local.bind(d,p,r,maps,models),
+         medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,&p.shadow_filter,&p.sampler),
+         medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
+         simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
          animated:std::array::from_fn(|i|group(d,&p.animated[i],&[buf(0,u),buf(7,&r.world.poses)])),
          scenery:std::array::from_fn(|i|forward(i,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,&p.figures,Some((7,&r.world.poses))))}
@@ -185,13 +191,44 @@ impl SteadyBindings{
 struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
-    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,water:Image,history:[Image;2],
+    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,water:Image,history:[Image;2],post_hdr:Image,
+    vel_tile:Image,vel_max:Image,dof_coc:Image,dof_near_tile:Image,dof_near:Image,dof_far:Image,
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
-    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
-    hist:[BindGroup;2],adapt:BindGroup,out:[BindGroup;2],debug:BindGroup,
+    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,blend:Option<[BindGroup;2]>,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
+    vel_tile_bg:[BindGroup;2],vel_neighbor_bg:BindGroup,mb_bg:[BindGroup;2],
+    dof_pre_bg:[BindGroup;3],dof_dilate_bg:BindGroup,dof_bokeh_bg:BindGroup,
+    filter:[BindGroup;3],hist:[BindGroup;3],adapt:BindGroup,out:[BindGroup;3],debug:BindGroup,
 }
 impl Targets{
+ pub(super) fn compose_groups(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image)->[BindGroup;2]{
+    let u=&r.uniform;
+    std::array::from_fn(|i|group(d,&p.compose,&[
+        buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
+        tex(8,&r.shadow[0].view),tex(25,&r.shadow[1].view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
+        buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
+    ]))
+ }
+ pub(super) fn blend_groups(d:&Device,p:&Programs,r:&Persistent,maps:&crate::materials::Materials,models:Option<&crate::visual::Visuals>,water:&Image,depth:&Image)->Option<[BindGroup;2]>{
+    let (programs,models)=p.visuals.as_ref().zip(models)?;
+    let u=&r.uniform;let t=&r.transport;
+    Some(std::array::from_fn(|i|{
+        let list=vec![
+            buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
+            buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),
+            tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
+            tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),
+            sample(34,&p.shadow_filter),buf(14,&models.joints),buf(26,&models.deltas),
+            tex(37,&depth.view),tex(38,&water.view),sample(39,&p.sampler),
+        ];
+        material_group(d,p,maps,&programs.blend,&list)
+    }))
+ }
+ pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
+    self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact);
+    self.blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&self.water,&self.depth);
+ }
  fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4])->Self{
     let [w,h,full_w,full_h]=dim;
     let color=Image::new(d,"opaque",w,h,HDR);
@@ -201,14 +238,22 @@ impl Targets{
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
     let contact=Image::storage(d,"contact",w.div_ceil(2).max(1),h.div_ceil(2).max(1),TextureFormat::R32Uint);
-    let water=Image::new(d,"water and particles",w,h,HDR);
+    let water=Image::with_usage(d,"water and particles",w,h,HDR,w::TextureUsages::COPY_DST);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
+    let post_hdr=Image::new(d,"motion blur hdr",full_w,full_h,HDR);
+    let tw=full_w.div_ceil(16).max(1);let th=full_h.div_ceil(16).max(1);
+    let vel_tile=Image::storage(d,"velocity tile max",tw,th,HDR);
+    let vel_max=Image::storage(d,"velocity neighbor max",tw,th,HDR);
     let w0=full_w.div_ceil(2).max(1);let h0=full_h.div_ceil(2).max(1);
     let w1=w0.div_ceil(2).max(1);let h1=h0.div_ceil(2).max(1);
     let w2=w1.div_ceil(2).max(1);let h2=h1.div_ceil(2).max(1);
     let w3=w2.div_ceil(2).max(1);let h3=h2.div_ceil(2).max(1);
     let w4=w3.div_ceil(2).max(1);let h4=h3.div_ceil(2).max(1);
+    let dof_coc=Image::new(d,"dof prefilter coc",w0,h0,HDR);
+    let dof_near_tile=Image::new(d,"dof near tile",w0.div_ceil(8).max(1),h0.div_ceil(8).max(1),TextureFormat::R32Float);
+    let dof_near=Image::new(d,"dof near bokeh",w0,h0,HDR);
+    let dof_far=Image::new(d,"dof far bokeh",w0,h0,HDR);
     let mut bloom=Image::storage(d,"bloom",w0,h0,HDR);
     let bloom_m1=Image::storage(d,"bloom m1",w1,h1,HDR);
     let bloom_m2=Image::storage(d,"bloom m2",w2,h2,HDR);
@@ -222,21 +267,29 @@ impl Targets{
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact.view),sample(34,&p.shadow_filter)]);
-    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
+    let blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&water,&depth);
+    let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
-    let filter=std::array::from_fn(|i|group(d,&p.bloom_prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler),tex(12,&bloom.view),tex(16,&bloom_m1.view)]));
-    let hist=std::array::from_fn(|i|group(d,&p.hist_build,&[tex(1,&history[i].view),buf(14,&r.exposure)]));
+    let vel_tile_bg=std::array::from_fn(|i|group(d,&p.vel_tile,&[buf(0,u),tex(1,&history[i].view),tex(2,&motion.view),tex(35,&vel_tile.view)]));
+    let vel_neighbor_bg=group(d,&p.vel_neighbor,&[tex(35,&vel_max.view),tex(18,&vel_tile.view)]);
+    let mb_bg=std::array::from_fn(|i|group(d,&p.motion_blur,&[buf(0,u),tex(1,&history[i].view),tex(2,&motion.view),sample(4,&p.sampler),tex(18,&vel_max.view)]));
+    let post_sources=[&history[0],&history[1],&post_hdr];
+    let dof_pre_bg=std::array::from_fn(|i|group(d,&p.dof_prefilter,&[buf(0,u),tex(1,&post_sources[i].view),sample(4,&p.sampler)]));
+    let dof_dilate_bg=group(d,&p.dof_dilate,&[tex(1,&dof_coc.view),tex(21,&dof_near_tile.view)]);
+    let dof_bokeh_bg=group(d,&p.dof_bokeh,&[buf(0,u),tex(1,&dof_coc.view),sample(4,&p.sampler),tex(24,&dof_near_tile.view)]);
+    let filter=std::array::from_fn(|i|group(d,&p.bloom_prefilter,&[buf(0,u),tex(1,&post_sources[i].view),sample(4,&p.sampler),tex(12,&bloom.view),tex(16,&bloom_m1.view)]));
+    let hist=std::array::from_fn(|i|group(d,&p.hist_build,&[tex(1,&post_sources[i].view),buf(14,&r.exposure)]));
     let adapt=group(d,&p.hist_adapt,&[buf(0,u),buf(14,&r.exposure)]);
-    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),tex(10,&bloom_up1.view),buf(15,&r.exposure)]);
-    let out=std::array::from_fn(|i|output(&history[i]));
+    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),tex(10,&bloom_up1.view),buf(15,&r.exposure),tex(19,&dof_near.view),tex(20,&dof_far.view)]);
+    let out=std::array::from_fn(|i|output(post_sources[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,water,history,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,compose,dust,taa,filter,hist,adapt,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,blend,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
- fn allocations(&self)->[&Image;10]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.water,&self.history[0],&self.history[1],&self.bloom]}
+ fn allocations(&self)->[&Image;17]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.water,&self.history[0],&self.history[1],&self.post_hdr,&self.vel_tile,&self.vel_max,&self.dof_coc,&self.dof_near_tile,&self.dof_near,&self.dof_far,&self.bloom]}
 }
 
 #[wasm_bindgen]
@@ -399,6 +452,7 @@ impl Renderer{
             p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true);
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+         self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       }
       self.extensions.material_change();self.steady.local.plan.clear();
    }
@@ -542,6 +596,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
+          prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
+          motion_ctrl:if offline{Vec4::ZERO}else{grade.motion_blur_params(lens)},
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -743,11 +799,11 @@ impl Renderer{
         for (cut,_) in geo.cuts(){cut.schedule(e)}
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
+    let ids=matches!(self.frame.settings[2],4|12);
     {
         journal.add(Pass::Forward);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
             color_attachments:&v.forward_attachments(depth_cut)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
-        let ids=matches!(self.frame.settings[2],4|12);
         if !depth_cut{self.record_coverage(&mut pass,ids);}
         if !ids{
         pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
@@ -760,16 +816,27 @@ impl Renderer{
             v.draw(&mut pass,false,false);
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
-        if let Some(((v,program),bind))=models{
-            pass.set_pipeline(&program.blend);pass.set_bind_group(0,&bind.blend[i],&[]);
-            v.draw(&mut pass,false,true);
         }
-        }
+    }
+    if !ids && let Some(((vis,program),_)) = models && vis.has_transparent() && let Some(blend)=&v.blend{
+        // Copy opaque HDR into `water` (unused until compose) so refractive glass
+        // can sample ray-bent background pixels alongside read-only scene depth.
+        e.copy_texture_to_texture(
+            v.color.texture.as_image_copy(),
+            v.water.texture.as_image_copy(),
+            w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1},
+        );
+        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refractive and transparent"),timestamp_writes:None,
+            color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
+            depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
+        pass.set_pipeline(&program.blend);pass.set_bind_group(0,&blend[i],&[]);
+        vis.draw(&mut pass,false,true);
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
-        let [x,y,_]=r.medium.size;
-        dispatch(e,"volumetric lighting",&p.medium,&b.medium,x.div_ceil(8),y.div_ceil(8),compute(16));
+        let [x,y,z]=r.medium.size;
+        dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
+        dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
     }
     if !depth_cut{journal.add(Pass::Pyramid);dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
@@ -784,7 +851,7 @@ impl Renderer{
             // retain the scene distance channel for temporal reconstruction.
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("contact, atmosphere, water and particles"),timestamp_writes:render(6),
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
-            pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose,&[]);pass.draw(0..3,0..1);
+            pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.draw(0..3,0..1);
             let sprites=r.fx.count+r.fx.simulation.count;
             if sprites>0{
                 pass.set_pipeline(&p.dust);pass.set_bind_group(0,&v.dust,&[]);pass.draw(0..6,0..sprites);
@@ -799,10 +866,23 @@ impl Renderer{
         let Some(display)=display else{return};
         journal.add(Pass::Temporal);
         quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
+        let src_idx=if self.frame.motion_ctrl.x>0.001&&self.frame.motion_ctrl.y>=0.5{
+            dispatch(e,"velocity tile max",&p.vel_tile,&v.vel_tile_bg[i],v.vel_tile.width,v.vel_tile.height,None);
+            dispatch(e,"velocity neighbor max",&p.vel_neighbor,&v.vel_neighbor_bg,v.vel_max.width.div_ceil(8),v.vel_max.height.div_ceil(8),None);
+            quad(e,"reconstruction motion blur",&p.motion_blur,&v.mb_bg[i],&v.post_hdr.view,None);
+            2
+        }else{i};
+        if self.frame.optics.x>0.{
+            quad(e,"dof prefilter",&p.dof_prefilter,&v.dof_pre_bg[src_idx],&v.dof_coc.view,None);
+            dispatch(e,"dof near dilate",&p.dof_dilate,&v.dof_dilate_bg,v.dof_near_tile.width.div_ceil(8),v.dof_near_tile.height.div_ceil(8),None);
+            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("two-layer bokeh dof"),timestamp_writes:None,
+                color_attachments:&[attach(&v.dof_near.view,false),attach(&v.dof_far.view,false)],..Default::default()});
+            pass.set_pipeline(&p.dof_bokeh);pass.set_bind_group(0,&v.dof_bokeh_bg,&[]);pass.draw(0..3,0..1);
+        }
         if self.frame.display[3].z>0.{
             journal.add(Pass::Bloom);
             let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("bloom pyramid"),timestamp_writes:compute(8)});
-            pass.set_pipeline(&p.bloom_prefilter);pass.set_bind_group(0,&v.filter[i],&[]);
+            pass.set_pipeline(&p.bloom_prefilter);pass.set_bind_group(0,&v.filter[src_idx],&[]);
             pass.dispatch_workgroups(v.bloom.width.div_ceil(16),v.bloom.height.div_ceil(16),1);
             pass.set_pipeline(&p.bloom_down);pass.set_bind_group(0,&v.bloom_down,&[]);
             pass.dispatch_workgroups(v._bloom_mips[1].width.div_ceil(16),v._bloom_mips[1].height.div_ceil(16),1);
@@ -810,11 +890,11 @@ impl Renderer{
             pass.dispatch_workgroups(v.bloom_up1.width.div_ceil(8),v.bloom_up1.height.div_ceil(8),1);
         }
         if self.frame.display[4].z>0.5{
-            dispatch(e,"luminance histogram",&p.hist_build,&v.hist[i],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);
+            dispatch(e,"luminance histogram",&p.hist_build,&v.hist[src_idx],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);
             dispatch(e,"exposure adaptation",&p.hist_adapt,&v.adapt,1,1,None);
         }
         journal.add(Pass::Present);
-        quad(e,"color grade and transfer",&p.present,&v.out[i],display,render(9));
+        quad(e,"color grade and transfer",&p.present,&v.out[src_idx],display,render(9));
     }else if let Some(display)=display{journal.add(Pass::Debug);quad(e,"diagnostic output",&p.present,&v.debug,display,None);}
   }
 }

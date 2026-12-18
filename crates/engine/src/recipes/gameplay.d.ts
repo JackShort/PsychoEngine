@@ -143,10 +143,13 @@ interface GameFrame extends GameContext {
 interface DisplayGrade {
   curve?:"film"|"neutral"|"linear", stops?:number, whiteBalance?:Vec3,
   contrast?:number, saturation?:number, lift?:Vec3, gain?:Vec3, gamma?:number,
-  bloom?:number, bloomThreshold?:number, sharpen?:number, vignette?:number, grain?:number
+  bloom?:number, bloomThreshold?:number, sharpen?:number, vignette?:number, grain?:number,
+  autoExposure?:{key?:number, minExposure?:number, maxExposure?:number, speed?:number},
+  motionBlur?:{shutterAngle?:number, maxRadiusPx?:number}
 }
 interface LensOptics {
-  focusMeters:number, aperture:number, sensorHeightMm?:number, maxRadiusPx?:number
+  focusMeters:number, aperture:number, sensorHeightMm?:number, maxRadiusPx?:number,
+  blades?:number, shutterAngle?:number
 }
 interface LevelCarry {
   entities?:string[], state?:string[], camera?:boolean, weather?:boolean, worldTimers?:boolean,

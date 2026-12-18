@@ -133,4 +133,21 @@ impl Targets {
         }
         out
     }
+    /// Preserve every forward color, motion, and signal attachment across the
+    /// split refractive/transparent pass so opaque shading is never cleared.
+    pub(super) fn transparent_attachments(
+        &self,
+    ) -> [Option<w::RenderPassColorAttachment<'_>>; 5] {
+        let mut out = [
+            attach(&self.color.view, true),
+            attach(&self.motion.view, true),
+            None,
+            None,
+            None,
+        ];
+        for (slot, img) in out[2..].iter_mut().zip(self.signals.iter()) {
+            *slot = attach(&img.view, true);
+        }
+        out
+    }
 }

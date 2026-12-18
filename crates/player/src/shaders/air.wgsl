@@ -32,9 +32,24 @@ fn medium_phase(cosine:f32,g:f32)->f32{
     let d=1.+g*g-2.*g*cosine;
     return (1.-g*g)*.07957747*inverseSqrt(d*d*d);
 }
-// Local sources scatter only within authored volumes. Sample the emitter
-// tile at each point of integration, including volumes that cross tiles.
+// Local sources scatter in authored volumes and ambient height fog. Sample
+// the emitter tile at each point of integration, including across tiles.
+fn air_sun_shadow(p:vec3f)->f32{
+    if f.sun.w<=.001||f.sun.y<=.02{return 0.;}
+    let c0=f.sun_near*vec4f(p,1.);
+    let uv0=c0.xy/max(c0.w,.000001)*vec2f(.5,-.5)+.5;
+    if all(uv0>vec2f(.008))&&all(uv0<vec2f(.992))&&c0.z>=0.&&c0.z<=1.{
+        return textureSampleCompareLevel(sun_shadow_near,local_filter,uv0,c0.z-.0012);
+    }
+    let c1=f.sun_far*vec4f(p,1.);
+    let uv1=c1.xy/max(c1.w,.000001)*vec2f(.5,-.5)+.5;
+    if all(uv1>vec2f(.008))&&all(uv1<vec2f(.992))&&c1.z>=0.&&c1.z<=1.{
+        return textureSampleCompareLevel(sun_shadow_far,local_filter,uv1,c1.z-.0022);
+    }
+    return 1.;
+}
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
+    if f.counts.z==0u{return vec3f(0.);}
     let tile=light_tile(p);
     var light=vec3f(0.);
     for(var i=0u;i<8u;i++){
@@ -48,7 +63,7 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
         let wi=d*inverseSqrt(dd);
         let power=source_power(lamp,wi,dd)*lamp.cone.y;
         if all(power<vec3f(.002)){continue;}
-        let phase=medium_phase(dot(ray,wi),.24);
+        let phase=medium_phase(dot(ray,wi),.28);
         let visibility=local_visibility(key-1u,lamp,p,vec3f(0.));
         light+=min(power,vec3f(50.))*visibility*phase*exp(-sigma*sqrt(dd));
     }
@@ -101,6 +116,7 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
         for(var j=0u;j<steps;j++){
             let distance_along=knots[edge-1u]+(f32(j)+jitter)*stride;
             let p=f.eye.xyz+distance_along*ray;
+            let sun_vis=air_sun_shadow(p)*cloud_shadow(p);
             var extinction=0.;
             var scatter=vec3f(0.);
             var weight=vec3f(0.);
@@ -115,7 +131,7 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
                 let sun_point=p+f.sun.xyz*reach;
                 let shade=exp(-reach*(.54*air_density(volume,sun_point)+sigma*.25));
                 let powder=1.-exp(-sigma*reach*2.);
-                let lighting=ambient+illumination*(.1+.9*shade)*(.84+powder*.45);
+                let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
                 scatter+=sigma*lighting*volume.albedo.xyz;
                 weight+=sigma*volume.albedo.xyz;
                 extinction+=sigma;
@@ -131,25 +147,94 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     }
     return radiance+throughput*base;
 }
-// Each real-time ray integrates local light, sunlight and extinction into
-// front-to-back layers once. Resolve to the actual opaque/water depth (no
-// low-resolution depth test). An offline sample keeps the per-pixel integral.
+// Temporal view-aligned 3D froxel pipeline:
+// Stage 1 (inject_medium): evaluates authored volumes, ambient height-fog
+// shadowed sun shafts and local-light scattering with temporal reprojection.
+// Stage 2 (integrate_medium): front-to-back transmittance/radiance accumulation.
 @group(0) @binding(30) var medium_grid:texture_storage_3d<rgba16float,write>;
 @group(0) @binding(31) var integrated_medium:texture_3d<f32>;
+@group(0) @binding(32) var medium_prev:texture_3d<f32>;
 fn air_extent()->f32{
     return f32(max(f.air_counts.z,4u));
 }
-@compute @workgroup_size(8,8)
+@compute @workgroup_size(4,4,4)
 fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     let size=textureDimensions(medium_grid);
-    if any(id.xy>=size.xy){return;}
+    if any(id>=size){return;}
+    if id.z==0u{
+        textureStore(medium_grid,id,vec4f(0.));
+        return;
+    }
     let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
     let ray=normalize(point(uv,.9999)-f.eye.xyz);
+    let step=log2(1.+air_extent())/f32(size.z-1u);
+    let lo=exp2(f32(id.z-1u)*step)-1.;
+    let hi=exp2(f32(id.z)*step)-1.;
+    let jittered=f.settings.y==0u&&any(f.lens.yz!=vec2f(0.));
+    let jz=select(.5,fract(hash2(vec2f(id.xy)+f32(id.z)*17.31)+f32(f.counts.w&31u)*.61803399),jittered);
+    let dist=mix(lo,hi,jz);
+    let p=f.eye.xyz+ray*dist;
+    let p_center=f.eye.xyz+ray*((lo+hi)*.5);
+
     let mu=dot(ray,f.sun.xyz);
-    let phase=mix(medium_phase(mu,.52),medium_phase(mu,-.18),.29);
-    let illumination=sunlight()*(phase+.068);
-    let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))
-        +vec3f(.66,.81,1.29)*f.storm.y;
+    let vol_phase=mix(medium_phase(mu,.52),medium_phase(mu,-.18),.29);
+    let illumination=sunlight()*(vol_phase+.068);
+    let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))+vec3f(.66,.81,1.29)*f.storm.y;
+    let sun_vis=air_sun_shadow(p)*cloud_shadow(p);
+
+    var extinction=0.;
+    var scatter=vec3f(0.);
+    var weight=vec3f(0.);
+    for(var k=0u;k<f.air_counts.x;k++){
+        let volume=f.air[k];
+        let sigma=air_density(volume,p);
+        if sigma<=.00001{continue;}
+        let reach=volume.center.w*.57;
+        let shade=exp(-reach*(.54*air_density(volume,p+f.sun.xyz*reach)+sigma*.25));
+        let powder=1.-exp(-sigma*reach*2.);
+        let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
+        scatter+=sigma*lighting*volume.albedo.xyz;
+        weight+=sigma*volume.albedo.xyz;
+        extinction+=sigma;
+    }
+    if extinction>0.&&f.air_counts.y>0u{
+        scatter+=weight*air_lamps(p,ray,extinction);
+    }
+    // Global height-exponential volumetric fog: injects true 3D CSM-shadowed
+    // sun shafts and local-lamp haze cones without double-counting analytical fog.
+    let haze=sat((f.aerial.w+.5*f.aerial.x)*510.);
+    if haze>.01{
+        let h_above=max(0.,p.y-f.aerial.z)/max(.001,f.aerial.y);
+        let sigma_fog=f.aerial.x*exp(-h_above)+f.aerial.w;
+        if sigma_fog>.00002{
+            let shaft_phase=mix(medium_phase(mu,.72),medium_phase(mu,-.22),.18);
+            let shaft_gain=smoothstep(.08,.68,mu)*.52+.065;
+            scatter+=sunlight()*sun_vis*shaft_phase*sigma_fog*shaft_gain;
+            if f.counts.z>0u{
+                scatter+=air_lamps(p,ray,sigma_fog)*sigma_fog*2.6;
+            }
+        }
+    }
+    var cur=vec4f(min(scatter,vec3f(64.)),extinction);
+    // Temporal reprojection into previous frame's froxel scatter grid.
+    if f.settings.y==0u&&f.prev_eye.w>3.5{
+        let prev_clip=f.previous*vec4f(p_center,1.);
+        let prev_uv=uv_for(prev_clip);
+        let prev_d=length(p_center-f.prev_eye.xyz);
+        if prev_clip.w>.05&&all(prev_uv>vec2f(.005))&&all(prev_uv<vec2f(.995))&&prev_d<f.prev_eye.w*.99{
+            let prev_slice=sat(log2(1.+prev_d)/log2(1.+f.prev_eye.w));
+            let prev_z=(prev_slice*(f32(size.z)-1.)+.5)/f32(size.z);
+            let hist=textureSampleLevel(medium_prev,interpolate_color,vec3f(prev_uv,prev_z),0.);
+            let blend=select(.82,.87,jittered);
+            cur=mix(cur,hist,blend);
+        }
+    }
+    textureStore(medium_grid,id,cur);
+}
+@compute @workgroup_size(8,8)
+fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
+    let size=textureDimensions(medium_grid);
+    if any(id.xy>=size.xy){return;}
     let step=log2(1.+air_extent())/f32(size.z-1u);
     var throughput=1.;
     var radiance=vec3f(0.);
@@ -157,31 +242,18 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
     for(var z=1u;z<size.z;z++){
         let hi=exp2(f32(z)*step)-1.;
-        let p=f.eye.xyz+ray*((hi+lo)*.5);
         let stride=hi-lo;
         lo=hi;
-        var extinction=0.;
-        var scatter=vec3f(0.);
-        var weight=vec3f(0.);
-        for(var k=0u;k<f.air_counts.x;k++){
-            let volume=f.air[k];
-            let sigma=air_density(volume,p);
-            if sigma<=.00001{continue;}
-            let reach=volume.center.w*.57;
-            let shade=exp(-reach*(.54*air_density(volume,p+f.sun.xyz*reach)+sigma*.25));
-            let powder=1.-exp(-sigma*reach*2.);
-            let lighting=ambient+illumination*(.1+.9*shade)*(.84+powder*.45);
-            scatter+=sigma*lighting*volume.albedo.xyz;
-            weight+=sigma*volume.albedo.xyz;
-            extinction+=sigma;
-        }
-        if extinction>0.&&throughput>.001{
-            if f.air_counts.y>0u{scatter+=weight*air_lamps(p,ray,extinction);}
-            let trans=exp(-stride*extinction);
-            radiance+=throughput*(1.-trans)*scatter/extinction;
+        let cell=textureLoad(medium_prev,vec3i(vec2i(id.xy),i32(z)),0);
+        let sigma=max(0.,cell.a);
+        if sigma>1e-5&&throughput>.001{
+            let trans=exp(-stride*sigma);
+            radiance+=throughput*(1.-trans)*cell.rgb/sigma;
             throughput*=trans;
+        }else if throughput>.001{
+            radiance+=throughput*cell.rgb*stride;
         }
-        textureStore(medium_grid,vec3u(id.xy,z),vec4f(radiance,throughput));
+        textureStore(medium_grid,vec3u(id.xy,z),vec4f(min(radiance,vec3f(64.)),throughput));
     }
 }
 fn resolve_medium(base:vec3f,uv:vec2f,d:f32)->vec3f{

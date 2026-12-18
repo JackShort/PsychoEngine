@@ -1,0 +1,144 @@
+// @use scene
+// Public non-Fab v0.3.0 rendering showcase:
+// 1. glass_ssr: Binary-refined SSR (with GI probe fallback) + Snell glass refraction, Beer-Lambert absorption & frosted glass
+// 2. water_caustics: Snell water refraction, 3D world-space caustics, backlit wave-crest SSS & cellular shoreline foam
+// 3. volumetrics_clouds: Temporal froxel volumetric fog with CSM sun shafts, local-lamp haze cones & 3D raymarched clouds
+// 4. bokeh_dof: Two-layer foreground-bleed & hexagonal bokeh depth of field
+// 5. motion_blur: Opt-in McGuire/Guertin per-object + camera motion blur
+const waves=[
+ {direction:[1,.45],amplitude:.068,wavelength:3.2,speed:1.15},
+ {direction:[-.55,.85],amplitude:.034,wavelength:1.75,speed:1.55}]
+const hydrology={bodies:[
+ {id:"lagoon",kind:"lake",center:[34,0],radius:[11,10],height:0,waves,flow:[.18,.12]}]}
+const probes=[
+ {id:"gallery",center:[0,2.2,0],halfExtents:[7.2,3.0,7.2],capture:[0,1.9,.6],fade:.4,strength:.85}]
+begin("v0.3.0 Rendering Showcase","SSR, glass refraction, water caustics, froxel volumetrics, 3D clouds, bokeh DoF, and motion blur.",
+ {sun:[-.62,.42,-.66],sunStrength:4.4,clouds:.46,fog:.55,vegetation:0,wind:.55,exposure:1.08,
+  reflectionProbes:probes},
+ {state:{},controls:{move:false},sdk:{version:1},ui:{title:"v0.3.0 Showcase"}},
+ [.2,1.65,4.1],[0,1.35,-1.5],48,
+ {form:"void",water:"dry",waterColor:"#134b57",hydrology})
+
+// ---------------------------------------------------------------------------
+// Zone 1 (0, 0): Glass Refraction, Beer-Lambert Absorption & Glossy Floor SSR
+// ---------------------------------------------------------------------------
+shape("gallery_floor",[0,.02,0],{kind:"box",size:[14,.04,13],color:"#222831",roughness:.07,metallic:.16})
+shape("gallery_roof",[0,4.8,-1.5],{kind:"box",size:[14,.3,8],color:"#8c857b",roughness:.85})
+shape("gallery_wall_l",[-6.8,2.4,-1.0],{kind:"box",size:[.36,4.8,11],color:"#c4beb4",roughness:.82})
+shape("gallery_wall_r",[6.8,2.4,-1.0],{kind:"box",size:[.36,4.8,11],color:"#c4beb4",roughness:.82})
+// High-contrast vertical ribbed backdrop so Snell refraction visibly bends stripes
+for(let i=-8;i<=8;i++){
+  shape("stripe_"+(i+8),[i*.68,2.4,-4.4],{kind:"box",size:[.64,4.8,.22],color:i%2===0?"#d45832":"#244966",roughness:.68})
+}
+// Reflective brass & chrome pillars + glowing sconce for vivid floor & glass SSR
+shape("ssr_brass",[-4.0,1.9,-2.2],{kind:"cylinder",size:[.55,3.8,.55],segments:32,color:"#d8a84a",roughness:.14,metallic:.94})
+shape("ssr_chrome",[4.0,1.9,-2.2],{kind:"cylinder",size:[.55,3.8,.55],segments:32,color:"#dbe3eb",roughness:.06,metallic:.96})
+shape("ssr_beacon",[-3.0,2.75,-2.8],{kind:"sphere",size:[.48,.48,.48],segments:24,color:"#ffe2a8",emission:9.0})
+shape("ssr_beacon_r",[3.0,2.75,-2.8],{kind:"sphere",size:[.48,.48,.48],segments:24,color:"#7ce2ff",emission:8.0})
+light("gallery_warm",[-2.6,2.8,-.6],"#ffcf96",1250,11)
+light("gallery_cool",[2.8,2.6,.4],"#9cd6ff",980,10)
+// Pedestals
+for(const [tag,x] of [["clear",-2.05],["emerald",0],["frosted",2.05]]){
+  shape("ped_"+tag,[x,.22,-1.15],{kind:"box",size:[1.25,.42,1.0],bevel:.025,color:"#2c313a",roughness:.24,metallic:.25})
+}
+// Three glass archetypes: clear crystal sphere, deep emerald slab, frosted amber pane
+shape("glass_clear",[-2.05,1.32,-1.15],{kind:"sphere",size:[1.56,1.56,1.56],segments:64,color:"#f2f9ff",roughness:.02,
+  shading:{family:"glass",weight:1,roughness:.02,ior:1.52}})
+shape("glass_emerald",[0,1.48,-1.15],{kind:"box",size:[1.28,2.10,.58],bevel:.045,color:"#1ca880",roughness:.03,
+  shading:{family:"glass",weight:1,roughness:.03,ior:1.50}})
+shape("glass_frosted",[2.05,1.48,-1.15],{kind:"box",size:[1.28,2.10,.26],bevel:.03,color:"#ffcf88",roughness:.28,
+  shading:{family:"glass",weight:1,roughness:.28,ior:1.48}})
+
+// ---------------------------------------------------------------------------
+// Zone 2 (34, 0): Sunlit Lagoon (Refraction, 3D Caustics, Shoreline Foam, SSS)
+// ---------------------------------------------------------------------------
+// Sloped sandy-limestone terraced basin + shoreline wall
+shape("basin_deep",[34,-2.1,0],{kind:"box",size:[24,.4,22],color:"#b8a686",roughness:.84})
+shape("shore_bank",[34,.18,5.8],{kind:"box",size:[22,.9,3.8],bevel:.06,color:"#d2c1a0",roughness:.80})
+shape("step_1",[34,-.22,3.4],{kind:"box",size:[22,.45,2.4],bevel:.04,color:"#d8c8a8",roughness:.82})
+shape("step_2",[34,-.56,1.2],{kind:"box",size:[22,.45,2.4],bevel:.04,color:"#cfc09e",roughness:.82})
+shape("step_3",[34,-.98,-1.2],{kind:"box",size:[22,.50,2.8],bevel:.04,color:"#c4b391",roughness:.84})
+shape("basin_back",[34,1.2,-10.2],{kind:"box",size:[24,6.4,1.2],color:"#8f8574",roughness:.84})
+// Submerged & half-submerged sandstone blocks and carved pillars for caustics & foam collars
+shape("reef_a",[31.8,-.38,1.5],{kind:"box",size:[1.6,.95,1.4],bevel:.06,color:"#ddd0b4",roughness:.78})
+shape("reef_b",[36.1,-.26,2.1],{kind:"box",size:[1.8,1.05,1.3],bevel:.06,color:"#d5c6a5",roughness:.78})
+shape("reef_c",[34.0,-.72,-.8],{kind:"box",size:[2.4,.95,1.8],bevel:.06,color:"#dbceb0",roughness:.80})
+for(let i=0;i<5;i++){
+  const x=29.2+i*2.4
+  shape("lagoon_col_"+i,[x,.9,-4.4],{kind:"cylinder",size:[.72,4.4,.72],segments:28,color:"#d6cbb5",roughness:.74})
+  shape("lagoon_cap_"+i,[x,3.15,-4.4],{kind:"box",size:[.96,.24,.96],color:"#dfd6c2",roughness:.76})
+}
+shape("lagoon_lintel",[34,3.4,-4.4],{kind:"box",size:[11.6,.34,.92],color:"#cfc3ac",roughness:.78})
+shape("lagoon_buoy",[33.2,.08,1.9],{kind:"sphere",size:[.72,.72,.72],segments:32,color:"#e56b2e",roughness:.28})
+
+// ---------------------------------------------------------------------------
+// Zone 3 (-34, 0): Sun-Raked Colonnade (Froxel CSM Shafts, Lamp Haze & 3D Clouds)
+// ---------------------------------------------------------------------------
+shape("col_floor",[-34,.02,0],{kind:"box",size:[22,.04,22],color:"#9e9586",roughness:.76})
+// Tall sun-facing colonnade bays (sun comes from [-0.62, 0.42, -0.66])
+for(let i=0;i<6;i++){
+  const z=-7.5+i*3.0
+  shape("arch_col_w_"+i,[-38.2,3.4,z],{kind:"box",size:[1.05,6.8,1.05],bevel:.03,color:"#ccc3b2",roughness:.80})
+  shape("arch_col_e_"+i,[-30.2,3.4,z],{kind:"box",size:[.85,6.8,.85],bevel:.03,color:"#c6bdb0",roughness:.80})
+}
+shape("arch_beam_w",[-38.2,7.1,0],{kind:"box",size:[1.35,.9,18.2],color:"#c4baa8",roughness:.82})
+shape("arch_beam_e",[-30.2,7.1,0],{kind:"box",size:[1.15,.9,18.2],color:"#c4baa8",roughness:.82})
+// Dark shaded nave wall behind the colonnade so 3D CSM sun shafts & lantern haze cones glow dramatically
+shape("col_nave_back",[-34.2,2.8,-9.2],{kind:"box",size:[10.2,5.6,.5],color:"#282d36",roughness:.88})
+// Cross rafters casting volumetric shadow bars across the colonnade
+for(let i=0;i<5;i++){
+  shape("rafter_"+i,[-34.2,7.1,-6.0+i*3.0],{kind:"box",size:[8.4,.55,.65],color:"#b5ab99",roughness:.84})
+}
+// Warm hanging lanterns injecting local-light volumetric haze cones
+for(const [tag,p] of [["a",[-34.2,2.8,-4.5]],["b",[-34.2,2.8,1.5]]]){
+  shape("col_lamp_bulb_"+tag,p,{kind:"sphere",size:[.30,.30,.30],segments:20,color:"#ffd490",emission:11.0})
+  entity("col_lamp_"+tag,p,{Light:{shadow:"map",color:"#ffb85c",lumens:2800,radius:12,scattering:2.4}})
+}
+
+// ---------------------------------------------------------------------------
+// Zone 4 (0, 34): Two-Layer Bokeh DoF Garden (Foreground Bleed + Hex Bokeh)
+// ---------------------------------------------------------------------------
+shape("dof_floor",[0,.02,32],{kind:"box",size:[14,.04,22],color:"#5a5c56",roughness:.78})
+shape("dof_back",[0,2.8,22.2],{kind:"box",size:[16,6.0,.4],color:"#1a232e",roughness:.88})
+// Foreground close occluder at z = 36.75 (1.45 m from camera at z = 38.2)
+shape("dof_fg_post",[-.36,1.45,36.75],{kind:"cylinder",size:[.18,3.0,.18],segments:24,color:"#3a281d",roughness:.68})
+shape("dof_fg_arm",[-.18,1.76,36.75],{kind:"box",size:[.42,.10,.10],bevel:.02,color:"#4a3425",roughness:.66})
+// Crisp focal midground subject at z = 35.4 (2.8 m from camera)
+shape("dof_pedestal",[.05,.62,35.4],{kind:"box",size:[.65,1.2,.65],bevel:.03,color:"#cfc7b8",roughness:.72})
+shape("dof_subject",[.05,1.52,35.4],{kind:"sphere",size:[.66,.66,.66],segments:48,color:"#d65c36",roughness:.24,metallic:.12})
+shape("dof_ring",[.05,1.52,35.4],{kind:"box",size:[.96,.11,.11],bevel:.02,color:"#e2b857",roughness:.18,metallic:.92})
+// Background bright emissive lanterns at z = 25..27 (11..13 m from camera -> huge hex bokeh discs)
+const bokehLights=[
+ [-2.4,2.35,25.5,"#ff6b3d",18],[-1.55,1.35,26.2,"#ffd147",17],[-.75,2.55,25.0,"#42e8b8",17],
+ [.25,2.15,25.6,"#52adff",18],[1.10,2.60,25.2,"#c95cff",18],[1.70,1.45,26.4,"#ff4f9a",17],
+ [2.45,2.25,25.4,"#ff9a3d",17],[-1.95,0.85,26.8,"#75d6ff",16],[2.10,0.92,26.6,"#ffe073",16]
+]
+for(let i=0;i<bokehLights.length;i++){
+  const [x,y,z,color,emission]=bokehLights[i]
+  shape("bokeh_orb_"+i,[x,y,z],{kind:"sphere",size:[.26,.26,.26],segments:18,color,emission})
+}
+light("dof_key",[2.4,3.2,37.0],"#fff0d8",1100,10)
+
+// ---------------------------------------------------------------------------
+// Zone 5 (34, 34): High-Speed Per-Object Motion Blur Track
+// ---------------------------------------------------------------------------
+shape("mb_floor",[34,.02,34],{kind:"box",size:[18,.04,16],color:"#6e7175",roughness:.72})
+// High-contrast vertical slate & sandstone backdrop ribs
+for(let i=-8;i<=8;i++){
+  shape("mb_rib_"+(i+8),[34+i*.75,2.4,30.2],{kind:"box",size:[.70,4.8,.25],color:i%2===0?"#263442":"#b9b09f",roughness:.76})
+}
+// Static foreground cobalt reference pillar (must stay razor sharp!)
+shape("mb_static",[35.9,1.15,35.4],{kind:"box",size:[.55,2.25,.55],bevel:.03,color:"#2a64a8",roughness:.36,metallic:.12})
+// Fast-moving bright orange-gold shuttle (Driver moves rapidly across x = 34 at tick ~ 30)
+shape("mb_shuttle",[17.5,1.45,33.4],{kind:"box",size:[1.55,.72,.68],bevel:.06,color:"#f26b1d",roughness:.24,metallic:.2,gi:false},{Driver:{}})
+shape("mb_headlight",[18.30,1.45,33.4],{kind:"sphere",size:[.34,.34,.34],segments:18,color:"#fff2c6",emission:8.0,gi:false},{Driver:{}})
+
+// Named Showcase Cameras (100% v0.2.0-compatible world.json schema)
+entity("glass_ssr",[.2,1.65,4.1],{Camera:{target:[0,1.35,-1.5],fov:48}})
+entity("water_caustics",[34.4,2.35,6.2],{Camera:{target:[34.0,-.35,-1.8],fov:50}})
+entity("volumetrics_clouds",[-25.2,2.1,7.8],{Camera:{target:[-34.0,4.2,-7.5],fov:56}})
+entity("bokeh_dof",[0,1.48,38.2],{Camera:{target:[0,1.45,35.4],fov:26}})
+entity("motion_blur",[34.0,1.65,40.5],{Camera:{target:[34.0,1.35,33.0],fov:46}})
+
+route("showcase",60,[],{"state/ticks":60})
+return await assemble()

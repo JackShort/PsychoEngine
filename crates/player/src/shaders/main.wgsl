@@ -1049,23 +1049,260 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
 }
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false);}
 @fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true);}
-@fragment fn transparent(v:Varying)->Pixel{
+@group(0) @binding(37) var opaque_depth:texture_depth_2d;
+@group(0) @binding(38) var opaque_color:texture_2d<f32>;
+@group(0) @binding(39) var opaque_sampler:sampler;
+
+fn glass_z_at(uv:vec2f)->f32{
+    let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+    return textureLoad(opaque_depth,p,0);
+}
+fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
+    let film=f.aux.x<0.;
+    let steps=select(select(12,6,f.settings.x!=0u),24,film);
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+    var prev_off=0.;
+    var offset=select(.10,.05,film)*(.45+.55*jitter);
+    let sky_z=select(.99999,1.,film_depth_override());
+    for(var i=0;i<steps;i++){
+        let pos=origin+dir*offset;
+        let u=f.clip*vec4f(pos,1.);
+        let v=uv_for(u);
+        if u.w<=.12||any(abs(v-.5)>vec2f(.498)){break;}
+        let z=glass_z_at(v);
+        if z<sky_z{
+            var gap=(u.z/u.w-z)*u.w*u.w/.07;
+            if film_depth_override(){
+                if u.w<f.optics.y||u.w>f.optics.z{break;}
+                gap=u.w-film_axial(z);
+            }
+            let thick=.14+offset*.22;
+            if gap>=.0&&gap<thick{
+                // 3-step binary search refines the exact screen-space hit.
+                var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
+                for(var b=0;b<3;b++){
+                    let mid=.5*(lo+hi);
+                    let mu=f.clip*vec4f(origin+dir*mid,1.);
+                    if mu.w<=.12{lo=mid;continue;}
+                    let mv=uv_for(mu);
+                    let mz=glass_z_at(mv);
+                    var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
+                    if film_depth_override(){mg=mu.w-film_axial(mz);}
+                    if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
+                }
+                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.55,thick,best_gap));
+                return vec4f(textureSampleLevel(opaque_color,opaque_sampler,hit_uv,0.).rgb,fade*.92);
+            }
+        }
+        prev_off=offset;
+        offset=select(offset*1.32+.12,offset*1.12+.055,film);
+    }
+    return vec4f(0.);
+}
+fn sample_behind(uv:vec2f,fallback_uv:vec2f,surface_dist:f32)->vec3f{
+    let clamped=clamp(uv,vec2f(.002),vec2f(.998));
+    let cz=glass_z_at(clamped);
+    let cp=point(clamped,cz);
+    let ok=cz>=select(.99999,1.,film_depth_override())||distance(cp,f.eye.xyz)>surface_dist-.018;
+    return textureSampleLevel(opaque_color,opaque_sampler,select(fallback_uv,clamped,ok),0.).rgb;
+}
+@fragment fn transparent(@builtin(front_facing) front:bool,v:Varying)->Pixel{
    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
    let coverage=model_alpha(v.props.z,v.uv,span)*v.vertex_mask;
-   var out=shade_surface(v,true);
    let layer=coating(v.props.w);
+   if layer.family==2u&&!front{discard;}
+   var out=shade_surface(v,true);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   if coverage<v.dye.w||alpha<.005{discard;}
+   if layer.family==2u&&f.settings.z==0u{
+       let eye_vec=f.eye.xyz-v.p;
+       let dist=max(.001,length(eye_vec));
+       let V=eye_vec/dist;
+       var n=normalize(v.n+vec3f(1e-15));
+       if dot(n,V)<0.{n=-n;}
+       let nv=sat(dot(n,V));
+       let ior=1.+1.5*f32(v.props.w>>25u)/127.;
+       let pane=pane_alpha(layer,nv);
+       let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
+       let screen_uv=clamp(v.pos.xy/f.screen.xy,vec2f(.001),vec2f(.999));
+       let bg_z=glass_z_at(screen_uv);
+       let bg_p=point(screen_uv,bg_z);
+       let bg_dist=select(dist+2.5,max(dist+.02,length(bg_p-f.eye.xyz)),bg_z<select(.99999,1.,film_depth_override()));
+       let thickness=clamp(bg_dist-dist,.02,6.);
+       // Snell's Law ray-bent refraction with subtle chromatic dispersion.
+       let eta=1./max(1.01,ior);
+       let t_g=refract(-V,n,eta);
+       let ray_t=select(-V,normalize(t_g),dot(t_g,t_g)>1e-6);
+       let bend_len=min(thickness,.26+.54*layer.weight);
+       let uv_g=uv_for(f.clip*vec4f(v.p+ray_t*bend_len,1.));
+       let disp=.011*layer.weight*(1.-layer.rough);
+       let t_r=refract(-V,n,1./max(1.01,ior-disp*2.2));
+       let t_b=refract(-V,n,1./max(1.01,ior+disp*2.2));
+       let uv_r=uv_for(f.clip*vec4f(v.p+select(ray_t,normalize(t_r),dot(t_r,t_r)>1e-6)*bend_len,1.));
+       let uv_b=uv_for(f.clip*vec4f(v.p+select(ray_t,normalize(t_b),dot(t_b,t_b)>1e-6)*bend_len,1.));
+       var behind=vec3f(
+           sample_behind(uv_r,screen_uv,dist).r,
+           sample_behind(uv_g,screen_uv,dist).g,
+           sample_behind(uv_b,screen_uv,dist).b,
+       );
+       // Frosted glass micro-roughness gather (8-tap IGN-rotated disk).
+       if layer.rough>.04{
+           let blur_px=layer.rough*clamp(thickness*4.5,2.6,15.)/f.screen.xy;
+           let spin=fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715))))*6.2831853;
+           var acc=behind;
+           for(var k=0;k<8;k++){
+               let ang=spin+f32(k)*.7853982;
+               let r=select(.58,1.,(k&1)==0);
+               acc+=sample_behind(uv_g+vec2f(cos(ang),sin(ang))*blur_px*r,screen_uv,dist);
+           }
+           behind=acc*(1./9.);
+       }
+       // Beer-Lambert volumetric absorption through bounded optical thickness
+       // (lengthens realistically at grazing edges without crushing clear centers).
+       let slot=v.props.z-64u;
+       var tint_rgb=v.albedo.rgb;
+       if v.props.z>=64u&&v.props.z<192u&&loaded(slot){
+           tint_rgb*=baked(slot,v.uv,span).base;
+       }
+       let path_len=min(thickness,.55)/max(.38,nv);
+       let sigma_a=-log(clamp(tint_rgb,vec3f(.05),vec3f(.995)))*mix(.32,.78,layer.weight);
+       let absorption=exp(-sigma_a*min(path_len,1.35));
+       let transmitted=behind*absorption*(1.-fresnel)*(1.-.10*layer.rough);
+       // Un-divide shade_surface's straight-alpha pane compensation and mix glass SSR.
+       var surface_light=out.color.rgb*max(.035,pane);
+       if layer.rough<.35&&dist<64.{
+           let refl=reflect(-V,n);
+           let fwd_ok=smoothstep(-.15,.35,dot(refl,normalize(v.p-f.eye.xyz)));
+           if fwd_ok>.01{
+               let hit=glass_ssr(v.p+n*.035,refl,v.pos.xy);
+               if hit.a>0.{
+                   let ssr_w=hit.a*fwd_ok*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist));
+                   surface_light=mix(surface_light,hit.rgb*fresnel,ssr_w*.85);
+               }
+           }
+       }
+       let glass_rgb=mix(out.color.rgb,transmitted+surface_light,layer.weight);
+       out.color=vec4f(min(glass_rgb,vec3f(select(36.,65504.,f.aux.x<0.))),mix(alpha*pane,alpha,layer.weight));
+       out.motion=vec4f(out.motion.xy,.93,out.color.a);
+       return out;
+   }
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
        alpha*=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),eye)));
    }
-   if coverage<v.dye.w||alpha<.005{discard;}
+   if alpha<.005{discard;}
    out.color.a=alpha;
    out.motion=vec4f(out.motion.xy,.93,alpha);
    return out;
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
-fn painted_sky(d:vec3f)->vec3f{
+fn cloud_hash3(k:u32)->f32{
+   var a=k;
+   a=(a^(a>>16u))*0x7feb352du;
+   a=(a^(a>>15u))*0x846ca68bu;
+   return f32((a^(a>>16u))&0x00ffffffu)*(1./16777216.);
+}
+fn cloud_slice3(m:u32,t:vec2f)->f32{
+   return mix(mix(cloud_hash3(m),cloud_hash3(m+1u),t.x),
+              mix(cloud_hash3(m+199u),cloud_hash3(m+200u),t.x),t.y);
+}
+fn cloud_noise3(p:vec3f)->f32{
+   let q=bitcast<vec3u>(vec3i(floor(p)));
+   let m=q.x+q.y*199u+q.z*39119u+41u;
+   let t=smoothstep(vec3f(0.),vec3f(1.),fract(p));
+   return mix(cloud_slice3(m,t.xy),cloud_slice3(m+39119u,t.xy),t.z);
+}
+fn cloud_hg(mu:f32,g:f32)->f32{
+   let d=1.+g*g-2.*g*mu;
+   return (1.-g*g)*.07957747*inverseSqrt(d*d*d);
+}
+// 3D volumetric cumulus density inside the curved atmospheric cloud shell.
+fn cloud_density_3d(p:vec3f,h:f32,dist:f32)->f32{
+   let cov=cloud_coverage(p.xz);
+   if cov<=.002{return 0.;}
+   let h_prof=smoothstep(0.,.14,h)*(1.-smoothstep(.45,.98,h));
+   if h_prof<=.002{return 0.;}
+   let wind=max(.35,f.weather.x);
+   let shift=vec3f(4.6,-.35,-2.1)*f.eye.w*wind;
+   let u=(p-shift)*.0068;
+   let n0=1.-abs(cloud_noise3(u)*2.-1.);
+   let lod_w=1.-smoothstep(4500.,15000.,dist);
+   let n1=select(.55,1.-abs(cloud_noise3(u*2.35+vec3f(5.7,2.1,-3.4))*2.-1.),lod_w>.05);
+   let wisps=mix(n0,n0*.66+n1*.34,lod_w);
+   let shape=cov*h_prof*mix(1.,.70,h);
+   let erode=(1.-wisps)*mix(.60,.28,cov)*mix(.76,1.32,h);
+   return max(0.,shape-erode)*.026;
+}
+// Fast macro optical density along the sun shadow ray (no high-frequency 3D noise).
+fn cloud_shadow_density(p:vec3f,h:f32)->f32{
+   let cov=cloud_coverage_macro(p.xz);
+   if cov<=.002{return 0.;}
+   let h_prof=smoothstep(0.,.14,h)*(1.-smoothstep(.45,.98,h));
+   return max(0.,cov*h_prof*mix(1.,.70,h)-.14*mix(.60,.28,cov))*.024;
+}
+fn raymarch_clouds(sky:vec3f,d:vec3f,px_pos:vec2f)->vec3f{
+   if f.weather.y<=.0001||d.y<=.004{return sky;}
+   // Curved-planet shell intersection (6,371 km Earth radius).
+   let earth=6371000.;
+   let base_y=cloud_base_altitude();
+   let thick=580.;
+   let r0=earth+base_y;
+   let r1=r0+thick;
+   let oy=earth+max(0.,f.eye.y);
+   let b=oy*d.y;
+   let disc0=b*b-oy*oy+r0*r0;
+   let disc1=b*b-oy*oy+r1*r1;
+   if disc1<=0.{return sky;}
+   let t_enter=select(max(0.,-b+sqrt(max(0.,disc0))),0.,f.eye.y>=base_y);
+   let t_exit=min(-b+sqrt(disc1),min(24000.,t_enter+4400./max(.14,d.y)));
+   if t_exit<=t_enter+1.{return sky;}
+   let steps=select(18,10,f.settings.x!=0u);
+   let dt=(t_exit-t_enter)/f32(steps);
+   let ign=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715))));
+   let jitter=mix(.5,ign,smoothstep(.04,.14,d.y)*select(.65,1.,any(f.lens.yz!=vec2f(0.))));
+   let mu=dot(d,f.sun.xyz);
+   let phase=mix(cloud_hg(mu,.78),cloud_hg(mu,-.25),.25)*3.6+.32;
+   let sun_col=sunlight();
+   let amb_col=sky_ambient();
+   var trans=1.;
+   var rad=vec3f(0.);
+   var w_dist=0.;
+   var w_sum=0.;
+   for(var i=0;i<steps;i++){
+      let t=t_enter+(f32(i)+jitter)*dt;
+      let p=f.eye.xyz+d*t;
+      let alt=length(vec3f(p.x,earth+p.y,p.z))-earth;
+      let h=sat((alt-base_y)/thick);
+      let sigma=cloud_density_3d(p,h,t);
+      if sigma<=1e-5{continue;}
+      // 2-step directional macro sun self-shadowing march + Beer-Powder multi-scattering.
+      var od=sigma*(28.+(1.-h)*32.);
+      let sp0=p+f.sun.xyz*64.;
+      let sh0=sat((sp0.y-base_y)/thick);
+      if sh0>0.&&sh0<1.{od+=cloud_shadow_density(sp0,sh0)*68.;}
+      let sp1=p+f.sun.xyz*190.;
+      let sh1=sat((sp1.y-base_y)/thick);
+      if sh1>0.&&sh1<1.{od+=cloud_shadow_density(sp1,sh1)*155.;}
+      let direct_t=exp(-od)+.34*exp(-od*.24)+.08*exp(-od*.07);
+      let powder=1.-.72*exp(-od*1.85);
+      let direct_lit=sun_col*direct_t*mix(.85,1.+.58*powder,sat(mu*.5+.5))*phase;
+      let amb_lit=amb_col*mix(.34,1.18,h);
+      let step_t=exp(-sigma*dt);
+      let contrib=trans*(1.-step_t);
+      rad+=contrib*(direct_lit+amb_lit);
+      w_dist+=contrib*t;
+      w_sum+=contrib;
+      trans*=step_t;
+      if trans<.015{break;}
+   }
+   let alpha=(1.-trans)*smoothstep(.004,.075,d.y);
+   if alpha<=1e-4{return sky;}
+   let t_avg=w_dist/max(w_sum,1e-4);
+   let aerial_t=exp(-t_avg*(f.aerial.w+.000038));
+   let cloud_col=mix(sky*alpha,rad*smoothstep(.004,.075,d.y),aerial_t);
+   return sky*(1.-alpha)+cloud_col;
+}
+fn painted_sky(d:vec3f,px_pos:vec2f)->vec3f{
    if f.sky.x>1.5{return panorama_lookup(d,0.,1./f32(textureDimensions(sky_image,0).x));}
    if f.sky.x>.5{return f.zenith.xyz;}
    var sky=integrated_sky(d);
@@ -1085,24 +1322,12 @@ fn painted_sky(d:vec3f)->vec3f{
        let power=select(vec3f(.32),min(vec3f(4.),f.direct.rgb*34./max(.12,f.lunar.w)),dot(f.sun.xyz,f.lunar.xyz)>.999);
        sky+=disk*reflected*power;
    }
-   if f.weather.y>.0001&&d.y>0.{
-       let q=cloud_uv(f.eye.xyz,d);
-       // At low elevation a pixel spans whole noise cells. Filter their
-       // contribution toward the mean, fading out before cloud_uv clamps.
-       let footprint=.0025*max(24.,580.+f.aerial.z-f.eye.y)/max(1.,f.lens.x*d.y*d.y);
-       let unresolved=smoothstep(vec2f(.09),vec2f(1.12),footprint*vec2f(1.,4.21));
-       let samples=vec2f(fbm(q),fbm(q*4.21+noise(q)));
-       let field=.5+dot((samples-.5)*(1.-unresolved),vec2f(.78,.22));
-       let cover=smoothstep(.76-.47*f.weather.y,.93-.44*f.weather.y,field)*smoothstep(.05,.119,d.y);
-       let mu=sat(dot(d,f.sun.xyz));
-       let scattered=sky_ambient()+sunlight()*(.094+.25*mu*mu*mu);
-       sky=mix(sky,scattered*(1.-.55*smoothstep(.41,.88,field)),cover);
-   }
+   sky=raymarch_clouds(sky,d,px_pos);
    return sky;
 }
 @fragment fn sky(v:Quad)->Pixel{
    let d=normalize(point(v.uv,.9995)-f.eye.xyz);
-   let c=painted_sky(d);
+   let c=painted_sky(d,v.pos.xy);
    var o:Pixel;
    o.color=vec4f(select(c,vec3f(0.),f.settings.z>0u&&f.settings.z!=13u),1.);
    o.motion=vec4f(v.uv-uv_for(f.previous*vec4f(f.eye.xyz+d*480.,1.)),.236,0.);

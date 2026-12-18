@@ -96,6 +96,7 @@ impl Renderer {
                 Image::new(d, "far sun", shadows, shadows, DEPTH)
             ];
             self.bind = SteadyBindings::new(d, &self.program, &self.steady);
+            self.targets.rebind_steady(d, &self.program, &self.steady);
             // A film can choose a different atlas size from the new player's
             // default. Rebind any scene readers before the first shutter sample.
             self.extensions.lighting_changed();

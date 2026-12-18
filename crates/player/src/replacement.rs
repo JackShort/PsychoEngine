@@ -108,9 +108,11 @@ impl Renderer {
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.bind = bindings;
+        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed models".into();
+        let world = &self.steady.world;
         Ok(json!({"tick":expected_tick,"modelGeneration":world.model_generation,"oldBytes":before,"newBytes":after,
             "models":world.manifest.visuals.models.len(),"slots":world.manifest.visuals.slots.len(),
             "materials":world.manifest.materials.len(),"invalidated":["visuals","materials","motionVectors",

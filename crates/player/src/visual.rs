@@ -1321,6 +1321,9 @@ impl Visuals {
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
     }
+    pub fn has_transparent(&self) -> bool {
+        !self.planner.transparent.draws.is_empty()
+    }
     pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
         if !shadow&&!transparent&&let Some(c)=&self.cuts{
             p.set_vertex_buffer(0,self.vertices.slice(..));

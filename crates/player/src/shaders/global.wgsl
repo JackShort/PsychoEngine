@@ -66,6 +66,8 @@ struct Frame {
     solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
     domain:vec4f, // light tile xz origin, terrain heightmap xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
+    prev_eye:vec4f, // previous frame eye position and volumetric reach
+    motion_ctrl:vec4f, // shutter fraction, max blur px, aperture blades, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -134,15 +136,42 @@ fn sky_ambient()->vec3f{
     let avg=select(vec3f(1.),max(vec3f(0.),f.sky_diffuse[0].xyz),(oe_has(oe_sky_image)&&f.sky.w>.5));
     return f.zenith.rgb*avg*f.sky.z;
 }
-// Intersect the same moving high cloud layer for overhead coverage, visible
-// sky and light shafts. Keep the broad first octave for receiver shading.
+// Shared macro cumulus coverage field synced between the 3D raymarched cloud
+// shell and ground/water cloud_shadow() projection.
+fn cloud_base_altitude()->f32{return max(780.,960.+f.aerial.z);}
+fn cloud_coverage_macro(xz:vec2f)->f32{
+    let wind=max(.35,f.weather.x);
+    let drift=vec2f(4.6,-2.1)*f.eye.w*wind;
+    let q=(xz-drift)*.00145;
+    let raw=noise(q)*.66+noise(q*2.13+vec2f(4.7,-3.1))*.34;
+    let w=sat(f.weather.y);
+    let thr=mix(.74,.24,w);
+    return smoothstep(thr,min(.98,thr+.20),raw)*smoothstep(.0,.14,w);
+}
+fn cloud_coverage(xz:vec2f)->f32{
+    let wind=max(.35,f.weather.x);
+    let drift=vec2f(4.6,-2.1)*f.eye.w*wind;
+    let q=(xz-drift)*.00145;
+    let n0=noise(q);
+    let n1=noise(q*2.13+vec2f(4.7,-3.1));
+    let n2=noise(q*4.41+vec2f(-7.3,5.9));
+    let raw=n0*.56+n1*.29+n2*.15;
+    let w=sat(f.weather.y);
+    let thr=mix(.74,.24,w);
+    return smoothstep(thr,min(.98,thr+.20),raw)*smoothstep(.0,.14,w);
+}
 fn cloud_uv(p:vec3f,d:vec3f)->vec2f{
-    let hit=p.xz+d.xz*max(24.,580.+f.aerial.z-p.y)/max(.05,d.y);
-    return (hit-vec2f(2.05,-.89)*f.eye.w*f.weather.x)*.0025;
+    let hit=p.xz+d.xz*max(24.,cloud_base_altitude()-p.y)/max(.05,d.y);
+    return (hit-vec2f(4.6,-2.1)*f.eye.w*max(.35,f.weather.x))*.00145;
 }
 fn cloud_shadow(p:vec3f)->f32{
-    let field=noise(cloud_uv(p,f.sun.xyz));
-    var shadow=1.-smoothstep(.58-.4*f.weather.y,.86,field)*f.weather.y*.52-f.weather.z*.24;
+    var shadow=1.-f.weather.z*.24;
+    if f.weather.y>.0001&&f.sun.y>.02{
+        let hit_xz=p.xz+f.sun.xyz.xz*max(24.,cloud_base_altitude()-p.y)/max(.06,f.sun.y);
+        let cov=cloud_coverage_macro(hit_xz);
+        shadow-=cov*mix(.12,.54,sat(f.weather.y));
+    }
+    shadow=max(.18,shadow);
     // Cheap sun-ray chord for probe and forward illumination. The view
     // integral uses the eroded 3D density field in the composition pass.
     for(var i=0u;oe_has(oe_air_cells)&&i<f.air_counts.x;i++){

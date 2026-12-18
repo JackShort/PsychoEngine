@@ -143,8 +143,11 @@ pub fn z_attach(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'
  Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Clear(1.),store:w::StoreOp::Store}),stencil_ops:None})
 }
 pub fn dispatch(e:&mut w::CommandEncoder,name:&str,p:&w::ComputePipeline,bindings:&w::BindGroup,x:u32,y:u32,timestamp_writes:Option<w::ComputePassTimestampWrites<'_>>){
+ dispatch_3d(e,name,p,bindings,x,y,1,timestamp_writes)
+}
+pub fn dispatch_3d(e:&mut w::CommandEncoder,name:&str,p:&w::ComputePipeline,bindings:&w::BindGroup,x:u32,y:u32,z:u32,timestamp_writes:Option<w::ComputePassTimestampWrites<'_>>){
  let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some(name),timestamp_writes});
- pass.set_pipeline(p);pass.set_bind_group(0,bindings,&[]);if x!=0&&y!=0{pass.dispatch_workgroups(x,y,1)}
+ pass.set_pipeline(p);pass.set_bind_group(0,bindings,&[]);if x!=0&&y!=0&&z!=0{pass.dispatch_workgroups(x,y,z)}
 }
 pub fn quad(e:&mut w::CommandEncoder,name:&str,p:&w::RenderPipeline,bindings:&w::BindGroup,view:&TextureView,timestamp_writes:Option<w::RenderPassTimestampWrites<'_>>){
  let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(name),timestamp_writes,color_attachments:&[attach(view,false)],..Default::default()});
