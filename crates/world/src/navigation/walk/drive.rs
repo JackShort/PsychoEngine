@@ -1,6 +1,7 @@
 //! One held movement intent. Plans resumably and follows floor spans with
 //! one MoveAndSlide per simulation tick. No path may teleport a character.
 use super::*;
+use avoid::{Mover, Steer};
 use live::{Block, View};
 use search::{Outcome, Search};
 
@@ -9,6 +10,12 @@ fn speed() -> f32 {
 }
 fn acceptance() -> f32 {
     0.04
+}
+fn priority() -> f32 {
+    1.
+}
+fn standard(v: &f32) -> bool {
+    *v == 1.
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -20,6 +27,12 @@ pub struct Goal {
     pub speed: f32,
     #[serde(default = "acceptance")]
     pub acceptance: f32,
+    /// Steer around other agents. A goal that opts out is still avoided.
+    #[serde(default = "enabled", skip_serializing_if = "Clone::clone")]
+    pub avoid: bool,
+    /// A larger value takes a smaller share of each mutual correction.
+    #[serde(default = "priority", skip_serializing_if = "standard")]
+    pub priority: f32,
 }
 impl Goal {
     fn validate(&self) -> Result<()> {
@@ -27,8 +40,9 @@ impl Goal {
             || !finite(self.to)
             || !(0.02..=18.).contains(&self.speed)
             || !(0.002..=1.).contains(&self.acceptance)
+            || !(0.01..=100.).contains(&self.priority)
         {
-            return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s and acceptance 0.002–1 m".into());
+            return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m and priority 0.01–100".into());
         }
         Ok(())
     }
@@ -70,6 +84,8 @@ struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board_offset: Option<Point>,
     last: Point,
+    #[serde(default, skip_serializing_if = "Steer::is_idle")]
+    steer: Steer,
 }
 impl Agent {
     fn new(goal: &Goal) -> Self {
@@ -80,6 +96,7 @@ impl Agent {
             search: None,
             board_offset: None,
             last: [0.; 3],
+            steer: Steer::default(),
         }
     }
     fn report(&self) -> Value {
@@ -87,6 +104,11 @@ impl Agent {
         r["target"] = json!(self.goal.to);
         r["profile"] = json!(self.goal.profile);
         r["speed"] = json!(self.goal.speed);
+        if !self.steer.is_idle() {
+            let s = &self.steer;
+            r["avoidance"] = json!({"neighbors":s.neighbors,"nearest":s.nearest,
+                "steering":s.pressed,"yielding":s.give>0,"stalled":s.stall});
+        }
         r
     }
     fn fail(&mut self, block: Block) {
@@ -122,6 +144,7 @@ impl Agent {
                 self.invalidate(Block::new("actorMoved", None, None));
             } else if self.route.is_some()
                 && self.track.status == "moving"
+                && !self.steer.crowded
                 && shift < self.goal.speed / crate::HZ as f32 * 0.03
             {
                 self.track.stuck += 1;
@@ -204,9 +227,32 @@ impl Agent {
         Ok(())
     }
 
+    /// Pushed off its corridor with no joined cell leading back onto it.
+    fn astray(&self, v: &View<'_>, at: Point) -> bool {
+        let (Some(path), Some(here)) = (&self.route, v.layer.pick(at)) else {
+            return false;
+        };
+        let from = self.track.index.min(path.cells.len() - 1);
+        let near = from.saturating_sub(1)..(from + 4).min(path.cells.len());
+        !path.cells[near].contains(&here)
+            && !v.layer.spans[here as usize]
+                .edges
+                .iter()
+                .any(|e| e.link.is_none() && e.to == path.cells[from])
+    }
     fn direct(&mut self, v: &View<'_>, at: Point) -> Result<CharacterMove> {
         let profile = v.profile();
         let stationary = || profile.controller([0.; 3]);
+        if self.steer.loose > 0
+            && !self.steer.crowded
+            && self.track.phase == Phase::Ground
+            && self.astray(v, at)
+        {
+            // Giving way can end rooms away from the plan. Start again here.
+            self.invalidate(Block::new("displaced", None, None));
+            self.track.status = "planning".into();
+            return Ok(stationary());
+        }
         let Some(path) = &self.route else {
             return Ok(stationary());
         };
@@ -216,6 +262,21 @@ impl Agent {
         let mut target = self.goal.to;
         self.track.status = "moving".into();
         self.track.link = None;
+        self.steer.free = true;
+        // After a sidestep the walker is beside its corridor. Standing in a
+        // route cell counts as passing it, as long as no link starts there.
+        if self.steer.loose > 0
+            && let Some(here) = v.layer.pick(at)
+        {
+            let from = self.track.index;
+            let ahead = (from + 4).min(path.cells.len());
+            let plain = |k: usize| !path.links.contains_key(&k) && (k == 0 || !path.links.contains_key(&(k - 1)));
+            if let Some(k) = (from..ahead).rev().find(|&k| path.cells[k] == here)
+                && (from..=k).all(plain)
+            {
+                self.track.index = k + 1;
+            }
+        }
         while self.track.index < path.cells.len() {
             let i = self.track.index;
             let next = v.at(path.cells[i]);
@@ -227,6 +288,7 @@ impl Agent {
                 let link = &v.mesh.config.links[index as usize];
                 self.track.link = Some(link.id.clone());
                 if let Some(ride) = &link.ride {
+                    self.steer.free = false;
                     let pair = v.layer.links[index as usize]
                         .as_ref()
                         .map_err(Clone::clone)?;
@@ -332,6 +394,7 @@ impl Agent {
         {
             self.track.next = None;
             self.track.status = "arrived".into();
+            self.steer.free = false;
             return Ok(stationary());
         }
         self.track.next = Some(target);
@@ -344,9 +407,9 @@ impl Agent {
         if self.goal.profile != goal.profile || self.goal.to != goal.to {
             *self = Self::new(goal);
         } else {
-            self.goal.speed = goal.speed;
-            self.goal.acceptance = goal.acceptance;
+            self.goal.clone_from(goal);
         }
+        self.steer.free = false;
         let at = v
             .profile()
             .check_actor(v.physics, v.actor.as_deref().unwrap())?;
@@ -453,6 +516,88 @@ impl Agents {
             _ => Err("expected route or routeCheck".into()),
         }
     }
+    /// Second pass over one frozen frame: the wishes of every follower and
+    /// the accepted motion of every other round body. Order does not matter.
+    fn steer(
+        &mut self,
+        mesh: &Mesh,
+        physics: &Physics,
+        goals: &BTreeMap<String, Goal>,
+        others: Vec<Mover>,
+        result: &mut BTreeMap<String, CharacterMove>,
+    ) -> Result<()> {
+        let hz = crate::HZ as f32;
+        let mut movers = Vec::with_capacity(goals.len());
+        for (id, goal) in goals {
+            let profile = &mesh.layer(&goal.profile)?.profile;
+            let state = &self.followers[id];
+            let [x, y, z] = state.last;
+            let d = result[id].displacement;
+            let moved = physics
+                .pose(id)
+                .and_then(|p| p.movement.as_ref())
+                .map_or([0.; 3], |m| m.displacement);
+            movers.push(Mover {
+                id: id.clone(),
+                at: vec2(x, z),
+                span: [y, y + profile.height],
+                radius: profile.radius,
+                velocity: vec2(moved[0], moved[2]) * hz,
+                wish: vec2(d[0], d[2]) * hz,
+                priority: goal.priority,
+                layer: profile.layer,
+                mask: profile.mask,
+                steer: goal.avoid && state.steer.free,
+                give: state.steer.give > 0,
+            });
+        }
+        if !movers.iter().any(|m| m.steer) {
+            for state in self.followers.values_mut() {
+                state.steer = Steer {
+                    sent: state.steer.sent,
+                    ..Default::default()
+                };
+            }
+            return Ok(());
+        }
+        let followers = movers.len();
+        movers.extend(others);
+        for i in 0..followers {
+            let id = &movers[i].id;
+            let goal = &goals[id];
+            let state = self.followers.get_mut(id).unwrap();
+            let moved = movers[i].velocity.length() / hz;
+            if !movers[i].steer {
+                let d = result[id].displacement;
+                state.steer = Steer {
+                    sent: [d[0], d[2]],
+                    ..Default::default()
+                };
+                continue;
+            }
+            let layer = mesh.layer(&goal.profile)?;
+            let at = state.last;
+            let here = layer.pick(at);
+            let allowed = |v: Vec2| here.is_none_or(|cell| avoid::onto(layer, cell, at, v / hz));
+            let free = |_: Vec2| true;
+            // Without a neighbour the route's own step is kept bit for bit.
+            let bound: &dyn Fn(Vec2) -> bool = if state.steer.loose > 0 { &allowed } else { &free };
+            let mut out = avoid::solve(i, &movers, &mesh.config.avoidance, goal.speed, bound);
+            if out.pressed && state.steer.loose == 0 {
+                out = avoid::solve(i, &movers, &mesh.config.avoidance, goal.speed, &allowed);
+            }
+            state.steer.settle(&out, moved, movers[i].wish.length() / hz);
+            state.steer.nearest = out.nearest.map(|j| movers[j].id.clone());
+            let step = out.velocity / hz;
+            state.steer.sent = [step.x, step.y];
+            if out.pressed {
+                let intent = result.get_mut(id).unwrap();
+                intent.displacement[0] = step.x;
+                intent.displacement[2] = step.y;
+            }
+        }
+        Ok(())
+    }
     pub fn moves(
         &mut self,
         mesh: &Mesh,
@@ -471,9 +616,48 @@ impl Agents {
             return Ok(result);
         }
         let start = tick as usize % goals.len();
+        let steering = mesh.config.avoidance.enabled;
+        // Followers that are under way resolve each other by steering. One
+        // that has stopped is an obstacle again and routes plan around it.
+        let mut crowds = BTreeMap::new();
+        let mut others = vec![];
+        if steering {
+            let mut mobile = goals
+                .keys()
+                .filter(|id| {
+                    self.followers.get(*id).is_none_or(|a| {
+                        !matches!(a.track.status.as_str(), "arrived" | "blocked")
+                    })
+                })
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            // A round body under way is steered around like a peer. Once it
+            // rests, it blocks cells and the planner routes around it.
+            for (id, _) in physics.poses() {
+                if !goals.contains_key(id)
+                    && let Some(other) = Mover::other(mesh, physics, id)
+                {
+                    if other.velocity.length_squared() > 0.0025 {
+                        mobile.insert(other.id.clone());
+                    }
+                    others.push(other);
+                }
+            }
+            for goal in goals.values() {
+                if !crowds.contains_key(&goal.profile) {
+                    crowds.insert(
+                        goal.profile.clone(),
+                        View::crowd(mesh, physics, &goal.profile, &mobile)?,
+                    );
+                }
+            }
+        }
         for (id, goal) in goals.iter().cycle().skip(start).take(goals.len()) {
             goal.validate()?;
-            let view = View::new(mesh, t, physics, &goal.profile, Some(id))?;
+            let view = match crowds.get(&goal.profile) {
+                Some(shared) => View::member(shared, mesh, t, physics, &goal.profile, id)?,
+                None => View::new(mesh, t, physics, &goal.profile, Some(id))?,
+            };
             let state = self
                 .followers
                 .entry(id.clone())
@@ -482,6 +666,9 @@ impl Agents {
             let intent = state.step(&view, goal, budget)?;
             self.spent += state.track.expansions;
             result.insert(id.clone(), intent);
+        }
+        if steering {
+            self.steer(mesh, physics, goals, others, &mut result)?;
         }
         Ok(result)
     }

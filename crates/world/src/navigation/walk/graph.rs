@@ -7,7 +7,7 @@ use bake::{Context, Layer, Span};
 pub(super) struct Edge {
     pub to: Cell,
     pub cost: u32,
-    pub link: Option<u8>,
+    pub link: Option<u16>,
     pub sides: Option<[Cell; 2]>,
 }
 #[derive(Debug, Serialize)]
@@ -219,7 +219,7 @@ impl Layer {
                     let edge = Edge {
                         to: b,
                         cost,
-                        link: Some(i as u8),
+                        link: Some(i as u16),
                         sides: None,
                     };
                     self.spans[a as usize].edges.push(edge);

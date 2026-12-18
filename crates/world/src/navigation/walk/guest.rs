@@ -36,7 +36,7 @@ impl Work {
     // Do not let a single moving bridge hide 192 casts behind one row.
     fn charge(&mut self, v: &View<'_>, n: u32) -> Result<()> {
         self.checks += n;
-        self.candidate_bound += n * v.moved.len() as u32;
+        self.candidate_bound += n * v.moved().len() as u32;
         if self.checks > 4096 || self.candidate_bound > 2_097_152 {
             return Err("navigation live query budget exceeded".into());
         }
@@ -243,7 +243,7 @@ impl Page<'_, '_> {
             let mut blocked_by = 0;
             if let Some(v) = self.view {
                 work.charge(v, link_work(link))?;
-                blocked_by = mark(v.link(i as u8)?, &mut flags);
+                blocked_by = mark(v.link(i as u16)?, &mut flags);
                 if let Some(r) = &link.ride {
                     if v.dock(link, r.board, r.tolerance)? {
                         flags |= w::NAV_DOCKED_FROM;

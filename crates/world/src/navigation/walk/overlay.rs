@@ -80,7 +80,7 @@ impl Mesh {
         }
         let mut closed = 0;
         for (i, link) in self.config.links.iter().enumerate() {
-            let mark = if v.link(i as u8)?.is_some() {
+            let mark = if v.link(i as u16)?.is_some() {
                 closed += 1;
                 Mark::Closed
             } else {

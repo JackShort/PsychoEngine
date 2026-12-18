@@ -42,7 +42,7 @@ pub struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
     pub cells: Vec<Cell>,
-    pub links: BTreeMap<usize, u8>,
+    pub links: BTreeMap<usize, u16>,
     pub to: Point,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -136,7 +136,7 @@ impl Ticket {
 struct Label {
     cost: u32,
     parent: Cell,
-    link: Option<u8>,
+    link: Option<u16>,
     closed: bool,
 }
 type Rank = (u32, u32, Cell);

@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+mod avoid;
 mod bake;
 mod drive;
 mod graph;
@@ -28,6 +29,7 @@ mod search;
 pub use proof::{Action, Proof};
 #[cfg(test)]
 mod tests;
+pub use avoid::Avoidance;
 pub use bake::Mesh;
 pub use drive::{Agents, Goal};
 pub use search::{Check, Request, Ticket};
@@ -40,7 +42,7 @@ const MAX_PROFILES: usize = 4;
 const MAX_LINKS: usize = 64;
 const MAX_ROUTE: usize = 1024;
 const MAX_SEARCH: usize = 8192;
-const MAX_FOLLOWERS: usize = 32;
+const MAX_FOLLOWERS: usize = 128;
 const UNIT: [f32; 4] = [0., 0., 0., 1.];
 
 fn horizontal(p: Point) -> Vec2 {
@@ -87,6 +89,9 @@ pub struct Config {
     pub blockers: Vec<String>,
     #[serde(default = "budget")]
     pub expansions_per_tick: usize,
+    /// Steering between followers and around other round moving bodies.
+    #[serde(default, skip_serializing_if = "Avoidance::is_default")]
+    pub avoidance: Avoidance,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -265,6 +270,7 @@ impl Config {
         {
             return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096".into());
         }
+        self.avoidance.validate()?;
         let grid = bake::Grid::new(self);
         if grid.width > 1024 || grid.height > 1024 || grid.count() * self.profiles.len() > MAX_CELLS
         {
