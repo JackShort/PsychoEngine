@@ -165,6 +165,9 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         ensure!(raw.len()==1,"invalid network worker");
         engine::network::serve()?;return Ok(None)
     }
+    if raw.first().is_some_and(|x|x=="relay"){
+        engine::network::run_relay_cli(&raw[1..])?;return Ok(None)
+    }
     if raw.first().is_some_and(|x|x=="__worker"){
         ensure!(raw.len()==6,"invalid build worker");
         jobs::worker(Path::new(&raw[1]),&raw[2],&raw[3],&raw[4],&raw[5])?;return Ok(None)

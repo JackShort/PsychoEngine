@@ -1,8 +1,8 @@
-# Local multiplayer
+# Multiplayer
 
-The Rust authority advances the same fixed-step world as local play. Every native client has a confirmed world and a separate speculative world. Browser players can join an exported local game with its sealed WebAssembly simulation, WebGPU renderer, compiled interface, audio and controls. The host supports replaceable transports. The built-in choices are loopback HTTP and message-only TCP. Only the server commits input.
+The Rust authority advances the same fixed-step world as local play. Every native client has a confirmed world and a separate speculative world. Browser players can join an exported game with its sealed WebAssembly simulation, WebGPU renderer, compiled interface, audio and controls. The host supports replaceable transports: loopback HTTP (`http`), message-only TCP (`tcp-json`), direct LAN/reverse-proxied WebSocket with server push (`ws`), and an outbound NAT-friendly room relay (`relay` paired with standalone `pe relay`). Only the server commits input.
 
-The host can step explicitly or grant a local listener a bounded interval of real-time play. This release targets local game development and deterministic tests. It has no hosted matchmaking, public relay or account service. Standalone single-player exports contain no listening endpoint.
+The host can step explicitly or grant a listener a bounded interval of real-time play. Standalone single-player exports contain no listening endpoint. Hosted matchmaking and public account services remain outside the engine; `pe relay` provides a self-hostable zero-trust room relay for LAN and online play.
 
 See [verification against P0-07 and chapter 18](#verification-against-p0-07-and-chapter-18) for measured results and open deployment requirements.
 
@@ -133,7 +133,7 @@ With no seat declaration a scripted game gets one seat using its declared contro
 | `network.disconnect`, `network.reconnect` | Release controls, reserve the seat through the grace interval, then restore a fresh confirmed baseline with a new invitation generation. In-flight proposals are discarded and acknowledged inputs never run twice. |
 | `network.recording` | Return the committed input record and event digest from an authority or confirmed client. Pass this recording and the same build to `sequence.validate` or `film.plan`. Request `lossless: true` for exact `recordingText` when crossing a JavaScript boundary. |
 | `network.export`, `network.verify` | Export or check a local game with `network` and `path`. Export accepts optional `effects` and `seatMenus`. Verification returns the manifest SHA-256 and file count. |
-| `network.listen`, `network.close` | Listen for selected `clients` with an optional `ttlSeconds`. Choose `transport` as `http` or `tcp-json`. HTTP accepts a verified `package` for a playable game, or `presentation:true` for an SDK renderer. Close ends the room and leaves its diagnostics in the session. |
+| `network.listen`, `network.close` | Listen for selected `clients` with an optional `ttlSeconds` (`5..=900` for loopback `http`/`tcp-json`, `5..=3600` for `ws`/`relay`). Choose `transport` as `http`, `ws`, `relay` or `tcp-json`. Pass `bind`, `publicUrl` and `allowOrigins` with `ws`, or `relay` (`ws://` / `wss://`) and optional `relayToken` with `relay`. Browser transports accept a verified `package` or `presentation:true`. Close ends the room and leaves its diagnostics in the session. |
 
 ## What crosses the wire
 
@@ -153,7 +153,28 @@ The [public Rust host contract](../crates/engine/src/network/host.rs) exposes `e
 
 A Rust host calls `run_local_host(db, session, args, adapter, ready)` with the same arguments as `network.listen`. The ready callback receives private listener information once. The runtime retains invitation checks, seat generations, the 32 KiB message bound, game logic, replay, pacing, package checks and expiry. The [HTTP adapter](../crates/engine/src/network/http.rs) and [TCP adapter](../crates/engine/src/network/tcp.rs) both use this contract.
 
-With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON, such as `{"invitation":"<private>","message":{"op":"sync","handshake":{...}}}`, followed by a newline. The response contains `status` and `body`, followed by a newline and connection close. TCP mode serves messages only. For a reconnect send `disconnect`, then `rejoin` with the handshake and a new random `attempt` string. If that reply is lost, repeat the exact request with the original attempt ID to recover the rotated invitation. All supplied listeners bind to loopback. Public hosting and wide-area latency remain unqualified.
+With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON, such as `{"invitation":"<private>","message":{"op":"sync","handshake":{...}}}`, followed by a newline. The response contains `status` and `body`, followed by a newline and connection close. TCP mode serves messages only. For a reconnect send `disconnect`, then `rejoin` with the handshake and a new random `attempt` string. If that reply is lost, repeat the exact request with the original attempt ID to recover the rotated invitation.
+
+### Direct WebSocket (`transport: "ws"`) and Room Relay (`pe relay` + `transport: "relay"`)
+
+For cross-machine LAN, Tailscale, or reverse-proxied online play, use `transport: "ws"` or `transport: "relay"` on `network.listen`. Both use RFC 6455 WebSockets (`ws://` or `wss://`), binary-framed media transfers, RTT pings, and non-blocking **server-pushed authoritative tick deltas** (eliminating client HTTP polling latency while keeping `HostTransport` isolated from sessions and databases):
+
+- **Direct LAN / Reverse-Proxy WebSocket (`transport: "ws"`):** Defaults to `bind: "127.0.0.1:0"` for safety. Pass an explicit interface such as `bind: "0.0.0.0:0"` or `bind: "100.x.x.x:7800"` (plus optional `publicUrl: "https://..."` behind Caddy/Nginx/Tailscale Serve and `allowOrigins`) to accept remote browser peers on a single port serving static files, `transport.json`, HTTP fallback, and `GET /<prefix>/ws`.
+- **Zero-Trust Room Relay (`pe relay` + `transport: "relay"`):** Run `pe relay --bind 0.0.0.0:7777 [--public-url https://...] [--token <secret>]` on any reachable machine or VPS. The game host connects **outbound** via `network.listen` with `transport: "relay"`, `relay: "ws://..."` (or `"wss://..."` via `rustls`), and optional `relayToken` — requiring zero open inbound ports on the host. The relay holds no game state, sessions, or authoring authority; it enforces bounded room/peer/frame limits and forwards opaque peer frames, HTTP asset reads, binary media, and server-pushed deltas until the host closes or TTL expires.
+- **Browser SecureContext on plain LAN (no TLS certs required):** Browsers require a secure context (`https://` or `http://127.0.0.1`) for WebGPU (`navigator.gpu`). Remote LAN peers without TLS can serve the exported `dist/` bundle locally on `http://127.0.0.1:<port>` and pass `?ws=ws://<host-or-relay>:<port>/.../ws` (or enter the WebSocket URL under *Remote host or relay URL* on the join screen). Static core assets load locally while live RPCs, server pushes, and `media/*` stream directly over the remote WebSocket.
+
+```sh
+# 1. Start the standalone relay on a LAN box or VPS
+pe relay --bind 0.0.0.0:7777 --token "$RELAY_SECRET"
+
+# 2. On the host machine (behind NAT), attach a room outbound
+pe --session "$SESSION" network.listen \
+  --network "$NETWORK" --clients '["pilot","systems"]' \
+  --transport relay --relay ws://relay.example.com:7777 --relay-token "$RELAY_SECRET" \
+  --package dist/local-flight --ttl-seconds 600 --key flight/listen
+```
+
+Run `node tests/network-ws.mjs` to exercise direct WebSocket (`transport: "ws"`), server-pushed ticks, key-rotated reconnects, standalone `pe relay`, token enforcement, and cross-origin SecureContext binary media streaming in headless WebGPU Chromium.
 
 ## Browser transport
 
@@ -275,7 +296,7 @@ node tests/network-caption.mjs "$AFTER_HOURS_BUILD"
 | Prediction, reconciliation and rollback | Verified locally | Scripted browsers rewind to a local checkpoint and reapply confirmed commands and pending input. Army and walker recovery uses the verified recording. A stalled client retains its last acknowledgment, stops at the configured prediction bound and reports `degraded`. The packaged player displays **Catching up**. The server never rewrites committed history. |
 | Event delivery | Verified locally in five games | The client deduplicates by committed event ID. A resync can recover up to 4,096 missed IDs and reports a gap beyond that limit. The package tests checked Web Audio scheduling, basketball goals, army morale and the absence of repeat events after corrections. |
 | Lag compensation | Verified for historical queries and range checks | The authority reconstructs a tick in its configured window. It accepted a valid historical check and rejected a stale observation, an out-of-range target and an unowned observer. A caller can add a range condition. The game must define its own mandatory resource costs, distance limits and legal actions on the server. |
-| Replaceable transport | Verified locally | The host contract runs both bundled HTTP and TCP adapters. The simulated loopback, browser replacement exchange and reconnect retries are tested. Internet hosting remains outside this test. |
+| Replaceable transport | Verified locally and cross-machine | The host contract runs HTTP, TCP, direct WebSocket (`ws`), and outbound room relay (`relay` + `pe relay`) adapters. Verified in `tests/network.mjs`, `tests/network-ws.mjs`, and live Mac (Apple M2 Max Metal 3) ↔ Linux (`omarchy` AMD RDNA 3 Vulkan) Tailscale matches with server-pushed tick deltas, binary WebSocket media, and key-rotated reconnects. |
 | Diagnostic scope | Verified locally | `network.inspect`, `network.history`, `network.compare` and `network.recording` expose each world, errors, bytes, corrections and authority history. Fault injection runs in a private native replica. The browser independently checks each digest and stops on an unexpected committed mismatch. It does not upload field-level browser state. Historical comparison retains up to 512 divergences. The general history retains 8,192 rows. |
 | Independent single-player and network exports | Verified locally | Five standalone games omit the network runtime. The optional browser packages reuse their cooked assets, interface and audio. Local multiplayer requires a separate active host. No public service or host credential ships in a game. |
 | Optional services | Verified with [local adapters](network-services.md) | Identity labels, occupied lobby seats, scores, verified content delivery, a persistent queue and divergent saves from two local device IDs are covered. Public identity, cloud infrastructure, distributed trust and external recording delivery remain unavailable. |

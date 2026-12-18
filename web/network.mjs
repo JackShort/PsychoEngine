@@ -2,16 +2,20 @@
 // games and local developer listeners. Peers submit intent, never state.
 import init,{Game} from './player.js'
 
+const MEDIA_PATTERN=/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/
+const ASSET_PATTERN=/^(world\.json|orders\.psbc|player_bg\.wasm)$/
+const INVITATION_PATTERN=/^peer_[a-f0-9]{32}$/
+
 export class ReliableTransport{
   #key
-  counters={requests:0,sent:0,received:0}
+  counters={transport:'http',requests:0,sent:0,received:0}
   constructor(key){this.authorize(key)}
   authorize(key){
-    if(typeof key!=='string'||!/^peer_[a-f0-9]{32}$/.test(key))throw Error('Enter the private invitation from your host.')
+    if(typeof key!=='string'||!INVITATION_PATTERN.test(key))throw Error('Enter the private invitation from your host.')
     this.#key=key
   }
   async media(name){
-    if(!/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/.test(name))
+    if(!MEDIA_PATTERN.test(name))
       throw Error('Unknown renderer asset')
     const reply=await fetch(new URL('media/'+name,import.meta.url),{
       credentials:'omit',mode:'same-origin',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(20000),
@@ -50,6 +54,224 @@ export class ReliableTransport{
   }
 }
 
+function defaultWsUrl(){
+  const u=new URL('./ws',import.meta.url)
+  u.protocol=u.protocol==='https:'?'wss:':'ws:'
+  return u.href
+}
+
+export class WebSocketTransport{
+  #key
+  #url
+  #socket=null
+  #opening=null
+  #nextId=1
+  #pending=new Map()
+  #pings=new Map()
+  #closed=false
+  onpush=null
+  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,mediaBytes:0,rttMs:null}
+  constructor(key,options={}){
+    this.authorize(key)
+    const raw=options.url||defaultWsUrl()
+    let parsed
+    try{parsed=new URL(raw,location.href)}catch{throw Error('Enter a valid ws:// or wss:// host URL.')}
+    if(parsed.protocol==='http:')parsed.protocol='ws:'
+    else if(parsed.protocol==='https:')parsed.protocol='wss:'
+    if(!['ws:','wss:'].includes(parsed.protocol)||parsed.username||parsed.password)
+      throw Error('Enter a valid ws:// or wss:// host URL.')
+    this.#url=parsed.href
+  }
+  get url(){return this.#url}
+  authorize(key){
+    if(typeof key!=='string'||!INVITATION_PATTERN.test(key))throw Error('Enter the private invitation from your host.')
+    this.#key=key
+  }
+  #failPending(reason,retryable=true){
+    const err=Object.assign(Error(reason),{retryable})
+    for(const entry of this.#pending.values()){
+      clearTimeout(entry.timer)
+      entry.reject(err)
+    }
+    this.#pending.clear()
+    for(const entry of this.#pings.values()){
+      clearTimeout(entry.timer)
+      entry.resolve(null)
+    }
+    this.#pings.clear()
+  }
+  #open(){
+    if(this.#closed)return Promise.reject(Error('WebSocket transport closed'))
+    if(this.#socket&&this.#socket.readyState===WebSocket.OPEN)return Promise.resolve(this.#socket)
+    if(this.#opening)return this.#opening
+    this.#opening=new Promise((resolve,reject)=>{
+      let settled=false
+      const ws=new WebSocket(this.#url)
+      ws.binaryType='arraybuffer'
+      const timer=setTimeout(()=>{
+        if(settled)return
+        settled=true
+        this.#opening=null
+        try{ws.close()}catch{}
+        reject(Object.assign(Error('Timed out connecting to multiplayer host'),{retryable:true}))
+      },10000)
+      ws.addEventListener('open',()=>{
+        if(settled)return
+        settled=true
+        clearTimeout(timer)
+        this.#socket=ws
+        this.#opening=null
+        resolve(ws)
+      })
+      ws.addEventListener('error',()=>{
+        if(!settled){
+          settled=true
+          clearTimeout(timer)
+          this.#opening=null
+          reject(Object.assign(Error('Could not connect to multiplayer host'),{retryable:true}))
+        }
+      })
+      ws.addEventListener('close',()=>{
+        if(this.#socket===ws)this.#socket=null
+        if(!settled){
+          settled=true
+          clearTimeout(timer)
+          this.#opening=null
+          reject(Object.assign(Error('Host connection closed'),{retryable:true}))
+        }
+        this.#failPending('Host connection interrupted',!this.#closed)
+      })
+      ws.addEventListener('message',event=>this.#onMessage(event.data))
+    })
+    return this.#opening
+  }
+  #onMessage(data){
+    if(data instanceof ArrayBuffer){
+      this.counters.received+=data.byteLength
+      if(data.byteLength<8)return
+      const view=new DataView(data)
+      const id=view.getUint32(0,false)
+      const status=view.getUint16(4,false)
+      const mimeLen=view.getUint16(6,false)
+      if(data.byteLength<8+mimeLen)return
+      const bytes=new Uint8Array(data,8+mimeLen)
+      const pending=this.#pending.get(id)
+      if(!pending)return
+      this.#pending.delete(id)
+      clearTimeout(pending.timer)
+      if(status!==200){
+        const err=status===503?Object.assign(Error('Host media queue busy'),{retryable:true}):Error('Presentation unavailable for this invitation')
+        pending.reject(err)
+      }else{
+        this.counters.mediaBytes+=bytes.byteLength
+        pending.resolve(new Uint8Array(bytes))
+      }
+      return
+    }
+    if(typeof data!=='string')return
+    this.counters.received+=new TextEncoder().encode(data).length
+    let frame
+    try{frame=JSON.parse(data)}catch{return}
+    if(frame.type==='push'&&frame.body){
+      this.counters.pushes++
+      this.onpush?.(frame.body)
+      return
+    }
+    if(frame.type==='pong'){
+      const p=this.#pings.get(frame.t)
+      if(p){
+        this.#pings.delete(frame.t)
+        clearTimeout(p.timer)
+        const rtt=Math.max(0,Math.round((performance.now()-p.start)*10)/10)
+        this.counters.rttMs=rtt
+        p.resolve(rtt)
+      }
+      return
+    }
+    if(frame.type==='res'){
+      const pending=this.#pending.get(frame.id)
+      if(!pending)return
+      this.#pending.delete(frame.id)
+      clearTimeout(pending.timer)
+      if(frame.status>=200&&frame.status<300){
+        pending.resolve(frame.body)
+      }else if(frame.status===503){
+        pending.reject(Object.assign(Error('Host reply queue busy'),{retryable:true}))
+      }else{
+        pending.reject(Error(frame.body?.message||'Peer disconnected or invitation expired'))
+      }
+    }
+  }
+  async exchange(message){
+    const ws=await this.#open()
+    const id=this.#nextId++
+    const wire=JSON.stringify({type:'req',id,invitation:this.#key,message})
+    this.counters.requests++
+    this.counters.sent+=new TextEncoder().encode(wire).length
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        this.#pending.delete(id)
+        reject(Object.assign(Error('Host response timed out'),{retryable:true}))
+      },10000)
+      this.#pending.set(id,{resolve,reject,timer})
+      try{ws.send(wire)}catch(cause){
+        clearTimeout(timer)
+        this.#pending.delete(id)
+        reject(Object.assign(Error('Host connection interrupted',{cause}),{retryable:true}))
+      }
+    })
+  }
+  async #fetchBinary(path){
+    const ws=await this.#open()
+    const id=this.#nextId++
+    const wire=JSON.stringify({type:'media',id,invitation:this.#key,path})
+    this.counters.sent+=new TextEncoder().encode(wire).length
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        this.#pending.delete(id)
+        reject(Object.assign(Error('Media fetch timed out'),{retryable:true}))
+      },25000)
+      this.#pending.set(id,{resolve,reject,timer})
+      try{ws.send(wire)}catch(cause){
+        clearTimeout(timer)
+        this.#pending.delete(id)
+        reject(Object.assign(Error('Media fetch interrupted',{cause}),{retryable:true}))
+      }
+    })
+  }
+  async media(name){
+    if(!MEDIA_PATTERN.test(name))throw Error('Unknown renderer asset')
+    return this.#fetchBinary('media/'+name)
+  }
+  async asset(name,text=false){
+    if(!ASSET_PATTERN.test(name))throw Error('Unknown sealed simulation file '+name)
+    const bytes=await this.#fetchBinary(name)
+    return text?new TextDecoder().decode(bytes):bytes
+  }
+  async ping(){
+    if(this.#closed)return null
+    let ws
+    try{ws=await this.#open()}catch{return null}
+    const token=this.#nextId++
+    const start=performance.now()
+    const wire=JSON.stringify({type:'ping',t:token})
+    return new Promise(resolve=>{
+      const timer=setTimeout(()=>{this.#pings.delete(token);resolve(null)},5000)
+      this.#pings.set(token,{start,resolve,timer})
+      try{ws.send(wire)}catch{clearTimeout(timer);this.#pings.delete(token);resolve(null)}
+    })
+  }
+  close(){
+    this.#closed=true
+    this.onpush=null
+    this.#failPending('WebSocket transport closed',false)
+    if(this.#socket){
+      try{this.#socket.close(1000)}catch{}
+      this.#socket=null
+    }
+  }
+}
+
 async function load(name,text=false){
   const result=await fetch(new URL(name,import.meta.url),{mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(20000)})
   if(!result.ok)throw Error('Missing sealed simulation file '+name)
@@ -83,16 +305,32 @@ export class NetworkPeer{
   #view
   #previous={}
   #actors={}
-  static async connect(invitation,handshake){
-    const link=typeof invitation==='string'?new ReliableTransport(invitation):invitation
+  static async connect(invitation,handshake,options={}){
+    const link=typeof invitation==='string'
+      ?(options?.transport==='ws'||options?.wsUrl?new WebSocketTransport(invitation,{url:options.wsUrl}):new ReliableTransport(invitation))
+      :invitation
     // Resolve the lightweight handshake before loading the player binary.
     const peer=new NetworkPeer()
     peer.#transport=link
+    peer.onupdate=null
     const initial=await peer.#exchange({op:'sync',handshake})
-    const [world,code]=await Promise.all([load('world.json',true),load('orders.psbc')])
-    await init({module_or_path:new Request(new URL('player_bg.wasm',import.meta.url),{
-      mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(30000)
-    })})
+    const fetchAsset=async(name,text=false)=>{
+      if(options?.remoteAssets&&typeof link.asset==='function')return link.asset(name,text)
+      try{return await load(name,text)}
+      catch(e){
+        if(typeof link.asset==='function')return link.asset(name,text)
+        throw e
+      }
+    }
+    const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchAsset('orders.psbc')])
+    if(options?.remoteAssets&&typeof link.asset==='function'){
+      const wasmBytes=await link.asset('player_bg.wasm')
+      await init({module_or_path:wasmBytes})
+    }else{
+      await init({module_or_path:new Request(new URL('player_bg.wasm',import.meta.url),{
+        mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(30000)
+      })})
+    }
     if(initial.protocol!=='engine-local-v1'||initial.handshake.tickRate!==60)throw Error('Unsupported peer protocol')
     peer.#verified=new Game(world,code)
     peer.game=new Game(world,code)
@@ -111,7 +349,38 @@ export class NetworkPeer{
     peer.eventGap=0
     peer.#apply(initial)
     peer.#previous=peer.#actors
+    if(typeof link==='object'&&link&&'onpush' in link){
+      link.onpush=snapshot=>peer.#onPush(snapshot)
+    }
     return peer
+  }
+  get pushEnabled(){return Boolean(this.#transport&&'onpush' in this.#transport)}
+  ping(){return typeof this.#transport?.ping==='function'?this.#transport.ping():Promise.resolve(null)}
+  #onPush(snapshot){
+    if(this.#closed||this.#disconnected)return
+    this.#queue(async()=>{
+      if(this.#closed||this.#disconnected)return
+      if(snapshot.client!==this.client||snapshot.seat!==this.seat||
+         snapshot.generation!==this.generation||snapshot.network!==this.network)return
+      if(!snapshot.recording&&snapshot.to<=this.tick){
+        this.serverTick=Math.max(this.serverTick,snapshot.serverTick??this.serverTick)
+        this.clock=snapshot.clock??this.clock
+        this.status=snapshot.status??this.status
+        this.onupdate?.(snapshot)
+        return
+      }
+      if(!snapshot.recording&&snapshot.from>this.tick){
+        // Dropped push under backpressure: fall back cleanly to an ordered sync.
+        const fresh=await this.#exchange({op:'sync',after:this.tick,handshake:this.handshake})
+        if(!this.#closed&&!this.#disconnected){
+          this.#apply(fresh)
+          this.onupdate?.(fresh)
+        }
+        return
+      }
+      this.#apply(snapshot)
+      this.onupdate?.(snapshot)
+    }).catch(()=>{})
   }
   get retries(){return this.#retries}
   get disconnected(){return this.#disconnected}
@@ -228,7 +497,9 @@ export class NetworkPeer{
        snapshot.generation!==this.generation||snapshot.network!==this.network)throw Error('The host returned a different seat or room.')
     const head=this.game.tick()
     let mismatch
+    const startTick=this.tick
     const baseline=snapshot.recording?null:this.digest
+    let appliedCommits=snapshot.commits
     if(snapshot.recording){
       this.#verified.restore(typeof snapshot.recording==='string'?snapshot.recording:JSON.stringify(snapshot.recording))
       this.#work.baselines++
@@ -242,12 +513,21 @@ export class NetworkPeer{
         this.eventOrigin=this.#eventCount
       }
     }else{
-      if(snapshot.from!==this.tick)throw Error('Missing snapshot interval')
+      if(snapshot.to<this.tick)return
+      if(snapshot.to===this.tick&&snapshot.from<=this.tick){
+        this.serverTick=Math.max(this.serverTick,snapshot.serverTick??this.serverTick)
+        this.clock=snapshot.clock??this.clock
+        this.status=snapshot.status??this.status
+        return
+      }
+      if(snapshot.from>this.tick)throw Error('Missing snapshot interval')
+      // Full-duplex push + sync can deliver an overlapping prefix; apply only new commits.
+      appliedCommits=snapshot.from<this.tick?snapshot.commits.filter(c=>c.tick>this.tick):snapshot.commits
       // A normal host update often overtakes a short prediction by a tick
       // or two. Extend the intact visible simulation with those commands.
       // Replaying from tick zero here stalls long matches and resets GI.
       if(head===this.tick&&this.game.digest()!==baseline)mismatch=head
-      for(const commit of snapshot.commits){
+      for(const commit of appliedCommits){
         if(commit.tick!==this.tick+1)throw Error('Commit sequence gap')
         const commands=commit.commands.map(cmd=>typeof cmd==='string'?cmd:JSON.stringify(cmd))
         for(const cmd of commands)this.#verified.command(cmd)
@@ -282,7 +562,8 @@ export class NetworkPeer{
     }
     this.#pending=this.#pending.filter(p=>p.sequence==null||p.sequence>this.ack)
     if(snapshot.recording||mismatch!==undefined||this.game.tick()<this.tick){
-      this.#restore(snapshot,baseline)
+      const repair=snapshot.recording?snapshot:{from:startTick,commits:appliedCommits}
+      this.#restore(repair,baseline)
       if(mismatch!==undefined)this.corrections.push({firstTick:mismatch,restoreTick:this.tick,from:head,ack:this.ack})
       this.predict(head)
     }
@@ -429,6 +710,8 @@ export class NetworkPeer{
   close(){
     if(this.#closed)return
     this.#closed=true
+    this.onupdate=null
+    this.#transport?.close?.()
     this.#view?.close()
     this.game.free()
     this.#verified.free()
