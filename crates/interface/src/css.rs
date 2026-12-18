@@ -31,6 +31,8 @@ pub struct Target {
     pub hover: bool,
     pub disabled: bool,
     pub selected: bool,
+    pub dragging: bool,
+    pub dragover: bool,
 }
 fn identifier(x: &str) -> bool {
     !x.is_empty()
@@ -61,6 +63,8 @@ fn simple(sel: &str, t: &Target, root: bool) -> bool {
                 "disabled" => t.disabled,
                 "active" => t.active,
                 "selected" => t.selected,
+                "dragging" => t.dragging,
+                "dragover" => t.dragover,
                 _ => false,
             },
             _ => val == "*" || val == t.tag,
@@ -266,7 +270,16 @@ impl Sheet {
                     for v in raw.split(':').skip(1) {
                         if !matches!(
                             v.split(['.', '#', ' ', ':', '\n', '\t']).next(),
-                            Some("hover" | "root" | "active" | "focus" | "selected" | "disabled")
+                            Some(
+                                "hover"
+                                    | "root"
+                                    | "active"
+                                    | "focus"
+                                    | "selected"
+                                    | "disabled"
+                                    | "dragging"
+                                    | "dragover"
+                            )
                         ) {
                             return Err(format!("line {line} unknown state in selector {raw}"));
                         }

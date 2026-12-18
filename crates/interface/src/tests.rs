@@ -1,4 +1,5 @@
 use super::*;
+mod dragging;
 mod groups;
 mod interaction;
 mod panels;

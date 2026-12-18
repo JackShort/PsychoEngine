@@ -128,6 +128,17 @@ impl Tree {
                 row["position"] = json!(index + 1);
                 row["setSize"] = n.props["optionCount"].clone();
             }
+            if n.flag("draggable") {
+                row["draggable"] = json!(true);
+                row["grabbed"] = json!(self.drag[0] == n.id);
+            }
+            if n.drop_target() {
+                row["dropTarget"] = json!(true);
+                if let Some(source) = self.get(&self.drag[0]).filter(|s| s.id != n.id) {
+                    row["dropEffect"] = json!(if n.accepts(source) { "move" } else { "none" });
+                    row["dragOver"] = json!(self.drag[1] == n.id);
+                }
+            }
             if n.tabs.is_some() {
                 row["orientation"] = json!(n.attr("orientation").unwrap_or("horizontal"));
                 row["owns"] = json!(

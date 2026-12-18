@@ -17,6 +17,7 @@ pub mod layout;
 mod panel;
 pub mod pick;
 pub mod plane;
+mod drag;
 mod tabs;
 fn one() -> f32 {
     1.
@@ -163,6 +164,12 @@ impl Surface {
             })
             || interaction.composing.len() > editing::MAX_BYTES
             || interaction.popup.len() > 192
+            || interaction.carry.len() > 192
+            || interaction.over.len() > 192
+            || interaction
+                .contacts
+                .values()
+                .any(|c| c.origin.iter().any(|v| !v.is_finite()))
             || interaction.highlight > 256
             || interaction.typed.len() > 256
             || !interaction.typed_at.is_finite()

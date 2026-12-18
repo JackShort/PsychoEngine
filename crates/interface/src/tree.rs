@@ -184,6 +184,15 @@ struct Kept {
 pub struct Contact {
     pub target: String,
     pub drag: bool,
+    /// Where the contact went down, and whether it has since travelled far
+    /// enough from there to be a drag.
+    #[serde(default, skip_serializing_if = "rest")]
+    pub origin: [f32; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
+}
+fn rest(v: &[f32; 2]) -> bool {
+    *v == [0.; 2]
 }
 #[derive(Default, Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -218,6 +227,12 @@ pub struct Interaction {
     pub typed: String,
     #[serde(skip_serializing_if = "still")]
     pub typed_at: f32,
+    /// The item a keyboard or controller picked up and is carrying.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub carry: String,
+    /// The drop target under the dragged or carried item.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub over: String,
 }
 fn zero(v: &usize) -> bool {
     *v == 0
@@ -232,6 +247,9 @@ pub struct Tree {
     pub stack: Vec<usize>,
     pub modal: Option<usize>,
     pub order: Vec<usize>,
+    /// The dragged or carried element and the drop target under it, as the
+    /// last resolve saw them.
+    pub(crate) drag: [String; 2],
     layout: TaffyTree<Measure>,
     root: NodeId,
     retained: Map<String, Kept>,
@@ -250,6 +268,7 @@ impl Default for Tree {
             stack: vec![],
             modal: None,
             order: vec![],
+            drag: Default::default(),
             lookup: Map::new(),
             layout,
             root,
@@ -437,6 +456,9 @@ impl Tree {
             active: ctx.input.active == id || ctx.input.contacts.values().any(|c| c.target == id),
             disabled,
             selected: props["selected"] == true,
+            dragging: ctx.input.carry == id
+                || ctx.input.contacts.values().any(|c| c.target == id && c.drag && c.moved),
+            dragover: ctx.input.over == id,
         };
         let empty = Fields::new();
         let inherited = parent.map(|i| &self.nodes[i].style).unwrap_or(&empty);
@@ -705,6 +727,15 @@ impl Tree {
         self.modal = None;
         self.updated = 0;
         self.time = time;
+        self.drag = [
+            input
+                .contacts
+                .values()
+                .find(|c| c.drag && c.moved)
+                .map_or(&input.carry, |c| &c.target)
+                .clone(),
+            input.over.clone(),
+        ];
         view.validate()?;
         let [width, height] = view.logical();
         let safe = view.safe_area.map(|v| v / view.scale);

@@ -255,7 +255,7 @@ impl Router {
             _ => Err("use an integer or short string pointer id".into()),
         }
     }
-    fn primary(&mut self, preferred: &str) {
+    pub(crate) fn primary(&mut self, preferred: &str) {
         let pad = self
             .input
             .contacts
@@ -266,7 +266,7 @@ impl Router {
         self.input.drag = pad
             .filter(|p| p.drag)
             .map(|p| p.target.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.input.carry.clone());
     }
     pub(crate) fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, detail: Value) {
         let route = tree.ancestors(id);
@@ -283,6 +283,10 @@ impl Router {
             "pointerDown" => "onPointerDown",
             "pointerUp" => "onPointerUp",
             "dismiss" => "onDismiss",
+            "dragstart" => "onDragStart",
+            "dragend" => "onDragEnd",
+            "dragenter" => "onDragEnter",
+            "dragleave" => "onDragLeave",
             "scroll" => "onScroll",
             "wheel" => "onWheel",
             "cancel" => "onCancel",
@@ -313,7 +317,12 @@ impl Router {
             }
             // A dismissal belongs to the one dialog it was raised on. An
             // outer dialog must not close because an inner one did.
-            if node.flag("stopPropagation") || kind == "dismiss" {
+            // A drop likewise has one receiver: the nearest handler at or
+            // above the target that accepted it.
+            if node.flag("stopPropagation")
+                || kind == "dismiss"
+                || (handled && matches!(kind, "drop" | "dragenter" | "dragleave"))
+            {
                 break;
             }
         }
@@ -343,6 +352,8 @@ impl Router {
             self.input.focus = self.saved_focus.remove(&self.scope).unwrap_or_default();
             self.input.composing.clear();
             self.input.drag.clear();
+            self.input.carry.clear();
+            self.input.over.clear();
             self.input.capture.clear();
             self.input.active.clear()
         }
@@ -405,6 +416,7 @@ impl Router {
                 );
             }
         }
+        self.drag_reconcile(tree);
         self.primary("");
         for key in [
             &mut self.input.active,
@@ -453,7 +465,8 @@ impl Router {
             if !prev.is_empty() {
                 self.send(t, &prev, "blur", e, json!({"next":id}))
             }
-            self.send(t, id, "focus", e, json!({"previous":prev}))
+            self.send(t, id, "focus", e, json!({"previous":prev}));
+            self.carry_focus(t, e)
         }
         Ok(())
     }
@@ -556,6 +569,9 @@ impl Router {
                     return Ok(true);
                 }
                 if let Some(done) = self.choose_key(t, e, key) {
+                    return Ok(done);
+                }
+                if let Some(done) = self.carry_key(t, e, key) {
                     return Ok(done);
                 }
                 if let Some(done) = self.tab_key(t, e, key)? {
@@ -782,6 +798,8 @@ impl Router {
                 let point = json!({"point":p.to_array(),"hit":id,"button":e["button"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],
                     "shift":e["shift"],"control":e["control"],"device":e["device"],"pointer":e["id"]});
                 if matches!(kind, "pointerdown" | "touchstart") {
+                    // A press takes over from the keyboard: what it carried goes back.
+                    self.carry_cancel(t, e);
                     if let Some(old) = self.input.contacts.remove(&contact) {
                         self.primary("");
                         self.send(t, &old.target, "cancel", e, json!({"pointer":contact}))
@@ -799,6 +817,8 @@ impl Router {
                             Contact {
                                 target: id.to_owned(),
                                 drag: n.flag("draggable"),
+                                origin: p.to_array(),
+                                moved: false,
                             },
                         );
                         self.primary(&contact);
@@ -808,29 +828,22 @@ impl Router {
                         self.send(t, id, "pointerDown", e, point)
                     }
                 } else if matches!(kind, "pointerup" | "touchend") {
-                    if let Some(Contact { target: from, drag }) =
-                        self.input.contacts.remove(&contact)
+                    // A lift far from the press is a drag even with no move between.
+                    self.drag_move(t, e, &contact, p, id);
+                    if let Some(Contact {
+                        target: from,
+                        drag,
+                        moved,
+                        ..
+                    }) = self.input.contacts.remove(&contact)
                     {
                         self.primary("");
                         self.send(t, &from, "pointerUp", e, point.clone());
-                        if from == id {
+                        if drag && moved {
+                            // A drag never also presses what it started on.
+                            self.drag_release(t, e, &from, p, id)
+                        } else if from == id {
                             self.press(t, id, e)?
-                        } else if drag {
-                            let dest = t.ancestors(id).into_iter().map(|i| &t.nodes[i]).find(|n| {
-                                !n.disabled
-                                    && (n.flag("dropTarget") || n.props.get("onDrop").is_some())
-                            });
-                            if let Some(n) = dest {
-                                self.send(
-                                    t,
-                                    &n.id,
-                                    "drop",
-                                    e,
-                                    json!({"from":from,"to":n.id,"point":p.to_array(),"pointer":e["id"],"surface":e["surface"],"world":e["world"]}),
-                                )
-                            } else {
-                                self.send(t, &from, "cancel", e, point)
-                            }
                         }
                     }
                 } else if let Some(source) = self.input.contacts.get(&contact) {
@@ -842,6 +855,8 @@ impl Router {
                     if let Some(change) = t.get(&id).and_then(|n| n.range_at(p)) {
                         self.send(t, &id, "change", e, change)
                     }
+                    let hit = point["hit"].as_str().unwrap_or("").to_owned();
+                    self.drag_move(t, e, &contact, p, &hit);
                     self.send(t, &id, "drag", e, point)
                 }
             }
@@ -849,7 +864,8 @@ impl Router {
                 let id = Self::pointer(e)?;
                 if let Some(c) = self.input.contacts.remove(&id) {
                     self.primary("");
-                    self.send(t, &c.target, "cancel", e, json!({"pointer":id}))
+                    self.send(t, &c.target, "cancel", e, json!({"pointer":id}));
+                    self.drag_abandon(t, e, &c)
                 } else {
                     consumed = false
                 }
@@ -864,8 +880,10 @@ impl Router {
         self.primary("");
         self.input.composing.clear();
         self.close_popup();
+        self.carry_cancel(t, e);
         for (id, c) in contacts {
-            self.send(t, &c.target, "cancel", e, json!({"pointer":id}))
+            self.send(t, &c.target, "cancel", e, json!({"pointer":id}));
+            self.drag_abandon(t, e, &c)
         }
     }
 }
