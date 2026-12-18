@@ -78,6 +78,7 @@ impl Box2 {
 #[derive(Clone, Debug, PartialEq)]
 enum Measure {
     Text(String, Text),
+    Rich(Vec<crate::text::Run>, Text),
     Image([u32; 2]),
 }
 #[derive(Clone)]
@@ -117,6 +118,8 @@ pub struct Node {
     /// Layout owns this node's scroll offset to keep a caret or option in view.
     pub(crate) follows: bool,
     pub paragraph: Option<Rc<Paragraph>>,
+    /// Inline runs of a text element with spans or icons. Empty otherwise.
+    pub(crate) rich: Vec<crate::text::Run>,
     pub handle: NodeId,
 }
 impl Node {
@@ -289,7 +292,7 @@ struct Context<'a> {
     /// Open tab lists as (owner node, ordinal of its next tab).
     tablists: Vec<(usize, usize)>,
 }
-fn inline(props: &Value) -> Result<Fields> {
+pub(crate) fn inline(props: &Value) -> Result<Fields> {
     let Some(style) = props.get("style") else {
         return Ok(Fields::new());
     };
@@ -576,6 +579,31 @@ impl Tree {
                 _ => {}
             }
         }
+        let mut rich = vec![];
+        if let Some(list) = value["runs"].as_array().filter(|_| field.is_none()) {
+            let mut parents = ctx.ancestors.clone();
+            parents.push(target.clone());
+            let mut spans = crate::spans::Inline {
+                sheet: &ctx.package.sheet,
+                images: &ctx.package.images,
+                strings: ctx.strings,
+                view: &self.viewport,
+                parents,
+                runs: vec![],
+                plain: String::new(),
+            };
+            let own = crate::text::Style {
+                text: paint.text.clone(),
+                color: paint.color,
+                icon: None,
+                tint: false,
+            };
+            spans
+                .flatten(list, &id, &style, &own, 0)
+                .map_err(|e| format!("{path} {id} {e}"))?;
+            text = spans.plain;
+            rich = spans.runs;
+        }
         if text.len() > 8192 {
             return Err(format!("{path} {id} text exceeds 8192 bytes"));
         }
@@ -587,6 +615,8 @@ impl Tree {
                     .ok_or_else(|| format!("{path} unknown image {src}"))?
                     .size,
             ))
+        } else if !rich.is_empty() {
+            Some(Measure::Rich(rich.clone(), paint.text.clone()))
         } else if !text.is_empty() || field.is_some() {
             Some(Measure::Text(text.clone(), paint.text.clone()))
         } else {
@@ -683,6 +713,7 @@ impl Tree {
             scroll_limit: 0.,
             follows: false,
             paragraph: None,
+            rich,
             handle,
         });
         ctx.ancestors.push(target);
@@ -806,6 +837,12 @@ impl Tree {
                             package
                                 .fonts
                                 .paragraph(text, style, known.width.unwrap_or(cap))
+                                .size
+                        }
+                        Some(Measure::Rich(runs, style)) => {
+                            package
+                                .fonts
+                                .rich(runs, style, known.width.unwrap_or(cap))
                                 .size
                         }
                         Some(Measure::Image([w, h])) => {
@@ -1017,7 +1054,9 @@ impl Tree {
                     n.scroll = n.scroll.clamp(0., n.scroll_limit);
                 }
             }
-            if !n.text.is_empty() || n.field.is_some() {
+            if !n.rich.is_empty() {
+                n.paragraph = Some(package.fonts.rich(&n.rich, &n.paint.text, n.content.width));
+            } else if !n.text.is_empty() || n.field.is_some() {
                 let paragraph = package
                     .fonts
                     .paragraph(&n.text, &n.paint.text, n.content.width);
@@ -1140,6 +1179,18 @@ impl Tree {
             if let Some(field) = &n.field {
                 row["value"] = json!(n.edit_value);
                 row["selection"] = field.inspect(n);
+            }
+            if !n.rich.is_empty() {
+                row["runs"] = n
+                    .rich
+                    .iter()
+                    .map(|r| {
+                        json!({"id":r.id,"text":if r.style.icon.is_some() { "" } else { r.text.as_str() },
+                            "icon":r.style.icon,"color":r.style.color,"size":r.style.text.size,
+                            "weight":r.style.text.weight,"family":r.style.text.family})
+                    })
+                    .collect();
+                row["lines"] = json!(text.map(|t| t.lines.iter().map(|l| [l.width, l.height]).collect::<Vec<_>>()));
             }
             rows.push(row);
         }

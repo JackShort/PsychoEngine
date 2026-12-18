@@ -7,7 +7,7 @@ use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 mod atlas;
 mod rich;
-pub use rich::{Run, Style};
+pub use rich::{OBJECT, Run, Style};
 pub use atlas::Raster;
 #[cfg(feature = "compiler")]
 pub use atlas::bake;

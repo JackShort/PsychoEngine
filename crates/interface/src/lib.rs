@@ -18,6 +18,7 @@ mod panel;
 pub mod pick;
 pub mod plane;
 mod drag;
+mod spans;
 mod tabs;
 fn one() -> f32 {
     1.

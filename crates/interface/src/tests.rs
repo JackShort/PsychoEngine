@@ -3,6 +3,7 @@ mod dragging;
 mod groups;
 mod interaction;
 mod panels;
+mod rich;
 mod select;
 mod text_area;
 mod text_field;
