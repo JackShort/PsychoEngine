@@ -6,6 +6,10 @@ An agent-first engine for **games, real-time simulation, and film**. Agents writ
 
 [Try the interactive bunker demo at psychoengine.ai](https://psychoengine.ai/) or [explore the source and run it locally](landing/bunker/).
 
+### Engine Trailer — rendered in-engine
+
+[![Psycho Engine Trailer](https://img.youtube.com/vi/1MDqYNEf3Xg/maxresdefault.jpg)](https://youtu.be/1MDqYNEf3Xg)
+
 No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and one deterministic 60 Hz 3D world with three outputs:
 
 - **Play it** — real-time WebGPU games exported as standalone static browser builds (interpolated up to 120 FPS; no backend or LLM required).
