@@ -17,6 +17,7 @@ pub(super) enum Pass {
     Volume,
     Pyramid,
     Particles,
+    Occlusion,
     Compose,
     GeometryInputs,
     Deformation,
@@ -28,10 +29,17 @@ pub(super) enum Pass {
     Overlay,
     Debug,
 }
-#[derive(Default)]
 pub(super) struct Journal {
-    order: [Pass; 32],
+    order: [Pass; 48],
     used: usize,
+}
+impl Default for Journal {
+    fn default() -> Self {
+        Self {
+            order: [Pass::default(); 48],
+            used: 0,
+        }
+    }
 }
 impl Journal {
     pub fn add(&mut self, pass: Pass) {
@@ -161,6 +169,7 @@ impl Renderer {
             ("opaque", &t.color),
             ("motion", &t.motion),
             ("depth", &t.depth),
+            ("contactTrace", &t.contact_trace),
             ("contact", &t.contact),
             ("scene", &t.water),
             ("bloom", &t.bloom),
@@ -300,6 +309,16 @@ impl Renderer {
                     &[],
                     &["particle states", "collision proxies"],
                 ),
+                Pass::Occlusion => {
+                    out.stage(
+                        "contactTrace",
+                        "compute",
+                        &["depth", "shadowNear"],
+                        &["contactTrace"],
+                        &[],
+                    );
+                    out.stage("contactFilter", "compute", &["contactTrace"], &["contact"], &[])
+                }
                 Pass::Compose => out.stage(
                     "atmosphere",
                     "render",

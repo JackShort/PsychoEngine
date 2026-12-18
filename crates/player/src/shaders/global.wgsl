@@ -66,6 +66,9 @@ struct Frame {
     solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
     domain:vec4f, // light tile xz origin, terrain heightmap xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
+    shading:vec4u,       // enabled lighting features, reserved
+    occlusion:vec4f,     // ambient occlusion radius in metres, strength, slices, steps per side
+    occlusion_range:vec4f, // fade start and end in metres, largest footprint in pixels, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

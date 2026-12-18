@@ -17,6 +17,7 @@ use frame_graph::{Journal,Pass};
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
+use super::quality;
 #[path="level_render.rs"]
 mod level_render;
 #[path="replacement.rs"]
@@ -30,6 +31,7 @@ struct Camera{
     #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
     grade:Option<world::grading::Grade>,optics:Option<world::grading::Optics>,
     measure_draw:Option<extensions::Coverage>,
+    shading:quality::Overrides,
     cluster_error:Option<f32>,cluster_depth:bool,
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
     mask:[u32;4],selected:Vec<usize>,cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
@@ -40,7 +42,7 @@ struct Camera{
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
-      grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,shading:Default::default(),cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false}}
 }
@@ -88,7 +90,7 @@ struct Programs{
     signals:opaque::Demand,
     graph:graphics::Modules,
     medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
-    contact_half:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
+    contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,present:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
@@ -107,7 +109,7 @@ impl Programs{
        forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
-       contact_half:cs(d,&post,"contact_half"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
+       contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
        compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),
@@ -182,13 +184,18 @@ impl SteadyBindings{
          scenery:std::array::from_fn(|i|forward(i,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,&p.figures,Some((7,&r.world.poses))))}
  }
 }
+/// The composition pass reads one frame's targets and one world's steady
+/// resources. Resizing replaces the former, a level change the latter.
+fn compose_group(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image)->BindGroup{
+    group(d,&p.compose,&[buf(0,&r.uniform),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)])
+}
 struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
-    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,water:Image,history:[Image;2],
+    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,water:Image,history:[Image;2],
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
-    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
+    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
     hist:[BindGroup;2],adapt:BindGroup,out:[BindGroup;2],debug:BindGroup,
 }
 impl Targets{
@@ -201,6 +208,7 @@ impl Targets{
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
     let contact=Image::storage(d,"contact",w.div_ceil(2).max(1),h.div_ceil(2).max(1),TextureFormat::R32Uint);
+    let contact_trace=Image::storage(d,"contact trace",contact.width,contact.height,TextureFormat::R32Uint);
     let water=Image::new(d,"water and particles",w,h,HDR);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
@@ -221,8 +229,9 @@ impl Targets{
     let u=&r.uniform;let s=&r.world;
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact.view),sample(34,&p.shadow_filter)]);
-    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
+    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
+    let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
+    let compose=compose_group(d,p,r,&color,&motion,&depth,&contact);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let filter=std::array::from_fn(|i|group(d,&p.bloom_prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler),tex(12,&bloom.view),tex(16,&bloom_m1.view)]));
@@ -232,11 +241,11 @@ impl Targets{
     let out=std::array::from_fn(|i|output(&history[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,water,history,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,compose,dust,taa,filter,hist,adapt,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
- fn allocations(&self)->[&Image;10]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.water,&self.history[0],&self.history[1],&self.bloom]}
+ fn allocations(&self)->[&Image;11]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.water,&self.history[0],&self.history[1],&self.bloom]}
 }
 
 #[wasm_bindgen]
@@ -244,7 +253,7 @@ pub struct Renderer{
    pub(crate) device:Device,queue:Queue,output:w::Surface<'static>,pub(crate) config:w::SurfaceConfiguration,
    pub(crate) overlay:Option<crate::ui::Overlay>,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
-   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
+   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
 }
@@ -359,7 +368,7 @@ impl Renderer{
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -437,7 +446,7 @@ impl Renderer{
            bytes+=img.bytes;
            allocations.push(json!({"id":img.name,"bytes":img.bytes,"width":img.width,"height":img.height,"format":format!("{:?}",img.texture.format())}))
        }
-       json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
+       let mut report=json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
           "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
               let mut info=r.report();if let Some((frame,ms))=self.clock.as_ref().and_then(|c|c.ui()){
@@ -448,7 +457,10 @@ impl Renderer{
           "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
           "pluginLights":r.lamps.published_report(r.transport.coverage.omitted(),r.transport.coverage.partial()),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
-          "mode":f.settings[3],"debug":f.settings[2]}).to_string()
+          "mode":f.settings[3],"debug":f.settings[2]});
+       // A separate member keeps the literal above inside the macro's depth.
+       report["shading"]=self.shading_report();
+       report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
@@ -537,11 +549,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let shadows=self.steady.shadow[0].width;
       let center=vec3(focus.x,focus.y.clamp(-128.,256.),focus.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
+      let quality=quality::Quality::new(self.compact,offline,&camera.shading,height);
       let mut display_params=grade.compile().params;
       if offline{display_params[4].z=0.;}
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
+          shading:[quality.features,0,0,0],occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -629,7 +643,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
-      self.grade=grade;self.optics=lens;
+      self.grade=grade;self.optics=lens;self.quality=quality;
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
@@ -653,6 +667,17 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
    }
 }
 impl Renderer{
+  /// Resolved lighting settings of the last draw. A pass timing names the
+  /// submission it was measured on, which trails the current frame.
+  fn shading_report(&self)->Value{
+      let mut report=self.quality.report();
+      let pass=|i:usize|self.clock.as_ref().and_then(|c|c.lighting(i));
+      report["ambientOcclusion"]["timing"]=match (pass(0),pass(1)){
+          (Some((frame,trace)),Some((_,filter)))=>json!({"frame":frame,"traceMs":trace,"filterMs":filter,"source":"timestamp-query","includes":"sun contact shadow"}),
+          _=>json!({"unavailable":"No completed timestamp batch for an interactive frame."}),
+      };
+      report
+  }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
@@ -776,7 +801,12 @@ impl Renderer{
         if r.fx.simulation.count>0{journal.add(Pass::Particles)}
         r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some());
         if self.film.is_none(){
-            dispatch(e,"half-res contact",&p.contact_half,&v.contact_pass,v.contact.width.div_ceil(8),v.contact.height.div_ceil(8),None);
+            // The filter samples what the trace stored. Separate passes keep
+            // that order explicit and give each its own timer pair.
+            journal.add(Pass::Occlusion);
+            let (x,y)=(v.contact.width.div_ceil(8),v.contact.height.div_ceil(8));
+            dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
+            dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
         }
         {
             journal.add(Pass::Compose);

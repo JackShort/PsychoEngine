@@ -940,7 +940,11 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
    let brdf=local.glossy+specular(n,V,f.sun.xyz,f0,spec_rough)*sun*shade;
-   var spec=(brdf+split*env_ref*ao)*select(1.,.244+wetness*.648,kind==1u||organic);
+   let spec_scale=select(1.,.244+wetness*.648,kind==1u||organic);
+   // Reflected sky and probe light, kept apart from lamp and sun highlights
+   // so the composition pass can occlude ambient light alone.
+   var ambient_spec=split*env_ref*ao*spec_scale;
+   var spec=brdf*spec_scale+ambient_spec;
    // Thin layers are evaluated in the lighting pass. Their contributions
    // stay separate in the direct, indirect and specular diagnostics.
    if model_slot&&layer.family==1u {
@@ -958,6 +962,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        direct*=beneath;
        gi*=beneath;
        spec=spec*beneath+layer.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
+       ambient_spec=ambient_spec*beneath+layer.weight*sky_coat*coat_weight*ao;
    }else if model_slot&&layer.family==2u{
        // The transparent pipeline uses straight alpha. Preserve the
        // reflected lobe as the destination shows through at grazing angles.
@@ -965,6 +970,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        direct*=1.-.86*layer.weight;
        gi*=1.-.76*layer.weight;
        spec/=max(.035,pane);
+       ambient_spec/=max(.035,pane);
    }else if model_slot&&layer.family==3u{
        // Channel-dependent wrap approximates shallow subsurface scattering.
        let width=vec3f(.48,.23,.16)*(.65+layer.rough);
@@ -972,6 +978,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        let rim=vec3f(.34,.073,.028)*sat(-ndl)*pow(sat(dot(-f.sun.xyz,V)),4.);
        direct+=diffuse*sun*shade*.31831*layer.weight*(wrap-vec3f(sat(ndl))+rim);
        spec*=1.-.19*layer.weight;
+       ambient_spec*=1.-.19*layer.weight;
    }
    if model_slot&&layer.family==4u {
        // The V axis follows fibers. A broad, pigment-tinted secondary
@@ -986,11 +993,13 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        let wide=exp2(-sq(facing+.18)*mix(41.,5.,layer.rough));
        let strand_light=sun*shade*(.28+.72*sat(ndl))+.37*local.diffuse;
        spec=spec*(1.-.48*layer.weight)+layer.weight*strand_light*(sharp*layer.reflectance+wide*sqrt(max(vec3f(0.),base))*.071);
+       ambient_spec*=1.-.48*layer.weight;
        direct+=layer.weight*base*sun*shade*.079*sat(-ndl);
    }else if layer.family==5u{
        // Grazing-angle fabric sheen and a soft diffuse terminator.
        let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
        spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
+       ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
        direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
    }
    var glow=vec3f(0.);
@@ -1015,7 +1024,12 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
       c+=v.data.w*(.1+.9*rim)*vec3f(.088,.043,.014);
    }
    if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
-   c=atmosphere(v.p,c,-V,dist);
+   // Same blend as atmosphere(). The transmittance also scales the share
+   // of the final pixel that screen-space ambient occlusion may darken.
+   let through=aerial_transmittance(f.eye.xyz,v.p,dist);
+   c=mix(horizon(-V),c,through);
+   var ambient_share=1.;
+   if f.settings.z==0u{ambient_share=sat(through*luma(gi+ambient_spec)/max(1e-6,luma(c)));}
    switch f.settings.z{
       case 1u:{c=direct;}
       case 2u:{c=gi;}
@@ -1038,7 +1052,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&luma(glow)>.25));
    var o:Pixel;
    let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.);
-   o.color=vec4f(min(c,vec3f(ceiling)),1.);
+   o.color=vec4f(min(c,vec3f(ceiling)),ambient_share);
    // Screen reflections are sharp. Rough models use the prefiltered sky.
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}

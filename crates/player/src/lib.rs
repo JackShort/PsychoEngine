@@ -20,6 +20,7 @@ mod levels;
 #[cfg(target_arch="wasm32")]mod timing;
 mod gpu;mod lighting;
 mod lamps;
+mod quality;
 mod shadows;
 mod rig;
 use wasm_bindgen::prelude::*;

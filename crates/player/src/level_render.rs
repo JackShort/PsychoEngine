@@ -82,22 +82,7 @@ impl Renderer {
         let u = &steady.uniform;
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
-        let compose = group(
-            d,
-            &p.compose,
-            &[
-                buf(0, u),
-                tex(1, &t.color.view),
-                tex(2, &t.motion.view),
-                tex(3, &t.depth.view),
-                sample(4, &p.sampler),
-                tex(8, &steady.shadow[0].view),
-                tex(22, &steady.dome.view),
-                sample(23, &p.tile),
-                buf(27, &steady.hydrology),
-                buf(28,&steady.transport.lights),buf(29,&steady.transport.tiles),buf(13,&steady.transport.acceleration),tex(31,&steady.medium.view),tex(33,&steady.local.image.view),sample(34,&p.shadow_filter),
-            ],
-        );
+        let compose = compose_group(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact);
         let dust = group(
             d,
             &p.dust,
