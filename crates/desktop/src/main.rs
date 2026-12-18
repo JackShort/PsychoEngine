@@ -1,78 +1,571 @@
+//! The native desktop player: a window, an event loop and device adapters
+//! around the same sealed build, simulation and renderer the browser runs.
+mod audio;
 mod bundle;
 mod input;
+mod journey;
 mod levels;
 mod pacing;
+mod platform;
+mod route;
 mod runtime;
-use runtime::{FrameArgs, Runtime, Size};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+mod storage;
+use bundle::{Bundle, Res};
+use input::Pad;
+use journey::Journey;
+use platform::{Mods, Options, Platform};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::Instant,
+};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::WindowEvent,
+    event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
 
-struct App {
-    content: PathBuf,
+const USAGE: &str = "Usage: psychoengine-player [content] [options]
+
+  content              A native export's content folder, or a web export.
+                       Defaults to the content beside this executable.
+  --data DIR           Keep saves and preferences in DIR.
+  --profile NAME       compact or standard.
+  --size WxH           Window size in logical pixels. Default 1280x720.
+  --audio MODE         device (default) or null.
+  --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
+  --script FILE        Play scripted input, captures and inspections, then exit.
+  --route FILE         No window. Play a recorded route and write --report.
+  --report FILE        Where --route writes its JSON report.
+  --version            Print the engine version.";
+
+struct Cli {
+    content: Option<PathBuf>,
+    data: Option<PathBuf>,
+    profile: Option<String>,
+    size: (f64, f64),
+    audio: audio::Mode,
+    script: Option<PathBuf>,
+    route: Option<PathBuf>,
+    report: Option<PathBuf>,
+}
+fn arguments() -> Res<Option<Cli>> {
+    let mut cli = Cli { content: None, data: None, profile: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(None);
+            }
+            "--version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "--data" => cli.data = Some(value()?.into()),
+            "--profile" => cli.profile = Some(value()?).filter(|p| p == "compact" || p == "standard").ok_or("--profile is compact or standard")?.into(),
+            "--size" => {
+                let text = value()?;
+                let size = text.split_once('x').and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
+                cli.size = size.filter(|(w, h)| (64. ..=8192.).contains(w) && (48. ..=8192.).contains(h)).ok_or("--size is WIDTHxHEIGHT")?;
+            }
+            "--audio" => {
+                cli.audio = match value()?.as_str() {
+                    "device" => audio::Mode::Device,
+                    "null" => audio::Mode::Null,
+                    _ => return Err("--audio is device or null".into()),
+                }
+            }
+            "--audio-dump" => cli.audio = audio::Mode::Dump(value()?.into()),
+            "--script" => cli.script = Some(value()?.into()),
+            "--route" => cli.route = Some(value()?.into()),
+            "--report" => cli.report = Some(value()?.into()),
+            other if other.starts_with('-') => return Err(format!("Unknown option {other}\n\n{USAGE}")),
+            _ if cli.content.is_none() => cli.content = Some(arg.into()),
+            _ => return Err(format!("Unexpected argument {arg}\n\n{USAGE}")),
+        }
+    }
+    Ok(Some(cli))
+}
+
+enum Shell {
+    Platform(Box<Platform>),
+    Journey(Box<Journey>),
+}
+impl Shell {
+    fn open(bundle: Bundle, window: Arc<Window>, options: Options) -> Res<Self> {
+        let title = window.clone();
+        let progress = move |amount: f64, caption: &str| title.set_title(&format!("{caption} · {:.0}%", amount * 100.));
+        if bundle.has("interface.pui") {
+            let shell = Platform::open(bundle, window.clone(), options, progress)?;
+            window.set_title(&shell.title());
+            Ok(Self::Platform(Box::new(shell)))
+        } else {
+            Ok(Self::Journey(Box::new(Journey::open(bundle, window, options, progress)?)))
+        }
+    }
+    fn runtime(&mut self) -> &mut runtime::Runtime {
+        match self {
+            Self::Platform(p) => &mut p.runtime,
+            Self::Journey(j) => &mut j.runtime,
+        }
+    }
+    fn key(&mut self, code: &str, down: bool, repeat: bool, mods: Mods, typed: Option<&str>) {
+        match self {
+            Self::Platform(p) => p.key(code, down, repeat, mods, typed),
+            Self::Journey(j) => j.key(code, down, repeat, mods, typed),
+        }
+    }
+    fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
+        match self {
+            Self::Platform(p) => p.pointer(kind, x, y, button, device, id, mods),
+            Self::Journey(j) => j.pointer(kind, x, y),
+        }
+    }
+    fn wheel(&mut self, x: f64, y: f64, delta: f64) {
+        match self {
+            Self::Platform(p) => p.wheel(x, y, delta),
+            Self::Journey(j) => j.wheel(delta),
+        }
+    }
+    fn focus(&mut self, focused: bool) {
+        match self {
+            Self::Platform(p) => p.focus(focused),
+            Self::Journey(j) => j.focus(focused),
+        }
+    }
+    fn visible(&mut self, visible: bool) {
+        match self {
+            Self::Platform(p) => p.visible(visible),
+            Self::Journey(j) => j.visible(visible),
+        }
+    }
+    fn resized(&mut self) {
+        match self {
+            Self::Platform(p) => p.resized(),
+            Self::Journey(j) => j.resized(),
+        }
+    }
+    fn pad(&mut self, pad: Option<Pad>) {
+        match self {
+            Self::Platform(p) => {
+                if pad.is_none() && p.pad.is_some() {
+                    p.pad_lost();
+                }
+                p.pad = pad;
+            }
+            Self::Journey(j) => j.pad = pad,
+        }
+    }
+    fn frame(&mut self, time: f64) -> Res<bool> {
+        match self {
+            Self::Platform(p) => p.frame(time),
+            Self::Journey(j) => j.frame(time),
+        }
+    }
+    fn inspect(&mut self) -> Value {
+        match self {
+            Self::Platform(p) => p.inspect(),
+            Self::Journey(j) => j.inspect(),
+        }
+    }
+    fn state(&self) -> (&str, u32) {
+        match self {
+            Self::Platform(p) => (&p.phase, p.tick),
+            Self::Journey(j) => (j.mode, j.tick),
+        }
+    }
+    fn failed(&mut self, reason: &str) {
+        match self {
+            Self::Platform(p) => p.failed(reason),
+            Self::Journey(j) => j.failed(reason),
+        }
+    }
+    fn finish(&mut self) {
+        if let Self::Platform(p) = self {
+            p.cursor.release();
+            if let Err(e) = p.output.finish() {
+                eprintln!("{e}");
+            }
+        }
+    }
+}
+
+/// Scripted input for tests. Each step waits, then acts through the same
+/// entry points the window's own events use.
+struct Script {
+    steps: Vec<Value>,
+    next: usize,
+    base: PathBuf,
+    since: Instant,
+    frames: u64,
+    release: Vec<String>,
     capture: Option<PathBuf>,
-    frames: u32,
-    window: Option<Arc<Window>>,
-    runtime: Option<Runtime>,
-    camera: Option<serde_json::Value>,
+    deadline: Instant,
+}
+impl Script {
+    fn load(path: &Path) -> Res<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let steps = match serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())? {
+            Value::Array(steps) => steps,
+            _ => return Err("A script is a JSON array of steps".into()),
+        };
+        let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        Ok(Self { steps, next: 0, base, since: Instant::now(), frames: 0, release: vec![], capture: None, deadline: Instant::now() + std::time::Duration::from_secs(180) })
+    }
+}
+
+struct Live {
+    window: Arc<Window>,
+    shell: Shell,
+    pads: Option<gilrs::Gilrs>,
+    mods: Mods,
+    at: [f64; 2],
+    held: Vec<i64>,
+    composing: bool,
+    occluded: bool,
+}
+struct Host {
+    cli: Cli,
+    live: Option<Live>,
+    script: Option<Script>,
     origin: Instant,
-    sequence: u32,
+    failure: Option<String>,
 }
-fn size(window: &Window) -> Size {
-    let s = window.inner_size();
-    Size { width: s.width.max(64), height: s.height.max(48), resolve_width: s.width.max(64), resolve_height: s.height.max(48), scale: 0.88 }
+
+fn button(b: MouseButton) -> i64 {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+        MouseButton::Other(n) => n as i64,
+    }
 }
-impl ApplicationHandler for App {
+/// The browser's standard controller layout.
+fn pad(pads: &mut Option<gilrs::Gilrs>) -> Option<Pad> {
+    use gilrs::{Axis, Button};
+    let pads = pads.as_mut()?;
+    while pads.next_event().is_some() {}
+    let (_, g) = pads.gamepads().find(|(_, g)| g.is_connected())?;
+    const BUTTONS: [Button; 16] = [
+        Button::South, Button::East, Button::West, Button::North, Button::LeftTrigger, Button::RightTrigger, Button::LeftTrigger2, Button::RightTrigger2,
+        Button::Select, Button::Start, Button::LeftThumb, Button::RightThumb, Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight,
+    ];
+    let level = |b: Button| g.button_data(b).map_or(if g.is_pressed(b) { 1. } else { 0. }, |d| (d.value() as f64).max(if d.is_pressed() { 1. } else { 0. }));
+    Some(Pad {
+        id: g.name().to_string(),
+        buttons: BUTTONS.map(level),
+        // Sticks read down and right as positive, as the page's do.
+        axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
+    })
+}
+fn png(path: &Path, image: &player::Image8) -> Res<()> {
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.write_header().and_then(|mut w| w.write_image_data(&image.rgba)).map_err(|e| e.to_string())
+}
+
+impl Host {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
+        if let Some(live) = &mut self.live {
+            live.shell.failed(&reason);
+            live.shell.finish();
+        }
+        self.failure = Some(reason);
+        event_loop.exit();
+    }
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Res<Live> {
+        let folder = bundle::locate(self.cli.content.as_deref())?;
+        let bundle = Bundle::open(&folder)?;
+        let mut attributes = Window::default_attributes().with_title("Loading").with_inner_size(LogicalSize::new(self.cli.size.0, self.cli.size.1));
+        if self.script.is_some() {
+            // A covered window is given no frames to draw or read back, so
+            // a scripted run stays above the desktop without taking focus.
+            attributes = attributes.with_window_level(winit::window::WindowLevel::AlwaysOnTop).with_active(false);
+        }
+        let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        let options = Options { data: self.cli.data.clone(), audio: self.cli.audio.clone(), profile: self.cli.profile.clone() };
+        let shell = Shell::open(bundle, window.clone(), options)?;
+        Ok(Live { window, shell, pads: gilrs::Gilrs::new().ok(), mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
+    }
+    /// Returns false when the script has finished and the player should exit.
+    fn script(&mut self, presented: bool) -> Res<bool> {
+        let (Some(script), Some(live)) = (&mut self.script, &mut self.live) else {
+            return Ok(true);
+        };
+        if presented {
+            script.frames += 1;
+            if let Some(path) = script.capture.take() {
+                let view = live.shell.runtime().view.as_mut().ok_or("no renderer")?;
+                view.pump();
+                match view.take_capture()? {
+                    Some(image) => png(&path, &image)?,
+                    None => script.capture = Some(path),
+                }
+            }
+        }
+        for code in std::mem::take(&mut script.release) {
+            live.shell.key(&code, false, false, Mods::default(), None);
+        }
+        if script.capture.is_some() {
+            return Ok(true);
+        }
+        if Instant::now() > script.deadline {
+            return Err(format!("script step {} timed out: {}", script.next, script.steps.get(script.next).unwrap_or(&Value::Null)));
+        }
+        while let Some(step) = script.steps.get(script.next).cloned() {
+            let wait = &step["wait"];
+            let (phase, tick) = live.shell.state();
+            let ready = wait["frames"].as_u64().is_none_or(|n| script.frames >= n)
+                && wait["ms"].as_f64().is_none_or(|ms| script.since.elapsed().as_secs_f64() * 1000. >= ms)
+                && wait["phase"].as_str().is_none_or(|p| p == phase)
+                && wait["tick"].as_u64().is_none_or(|t| tick as u64 >= t);
+            if !ready {
+                return Ok(true);
+            }
+            eprintln!("script {} at tick {tick} in {phase}: {step}", script.next);
+            script.next += 1;
+            script.since = Instant::now();
+            script.deadline = script.since + std::time::Duration::from_secs(120);
+            script.frames = 0;
+            let file = |v: &Value| v.as_str().map(|name| script.base.join(name));
+            let mods = Mods { shift: step["shift"] == true, control: step["control"] == true, alt: step["alt"] == true, meta: step["meta"] == true };
+            if let Some(code) = step["key"].as_str() {
+                live.shell.key(code, step["down"] != false, step["repeat"] == true, mods, step["typed"].as_str());
+            }
+            if let Some(code) = step["tap"].as_str() {
+                live.shell.key(code, true, false, mods, step["typed"].as_str());
+                script.release.push(code.into());
+            }
+            if let Some(kind) = step["pointer"].as_str() {
+                let (x, y) = (step["x"].as_f64().unwrap_or(0.), step["y"].as_f64().unwrap_or(0.));
+                live.shell.pointer(kind, x, y, step["button"].as_i64().unwrap_or(0), step["device"].as_str().unwrap_or("mouse"), 1, mods);
+            }
+            if let Some([x, y]) = step["click"].as_array().map(|a| [a[0].as_f64().unwrap_or(0.), a[1].as_f64().unwrap_or(0.)]) {
+                for kind in ["pointermove", "pointerdown", "pointerup"] {
+                    live.shell.pointer(kind, x, y, 0, "mouse", 1, mods);
+                }
+            }
+            if let Some(delta) = step["wheel"].as_f64() {
+                live.shell.wheel(step["x"].as_f64().unwrap_or(0.), step["y"].as_f64().unwrap_or(0.), delta);
+            }
+            if let (Some(motion), Shell::Platform(p)) = (step["motion"].as_array(), &mut live.shell) {
+                p.motion(motion[0].as_f64().unwrap_or(0.), motion[1].as_f64().unwrap_or(0.));
+            }
+            if let Some(state) = step.get("pad") {
+                let list = |key: &str, n: usize| (0..n).map(|i| state[key][i].as_f64().unwrap_or(0.)).collect::<Vec<_>>();
+                live.pads = None;
+                live.shell.pad(state.is_object().then(|| Pad { id: "script".into(), buttons: list("buttons", 16).try_into().unwrap_or([0.; 16]), axes: list("axes", 4).try_into().unwrap_or([0.; 4]) }));
+            }
+            if let Some(focused) = step["focus"].as_bool() {
+                live.shell.focus(focused);
+            }
+            if let Some(visible) = step["visible"].as_bool() {
+                live.shell.visible(visible);
+            }
+            if let (Some(path), Shell::Platform(p)) = (file(&step["import"]), &mut live.shell) {
+                p.import(&path);
+            }
+            if let Some(path) = file(&step["inspect"]) {
+                let report = serde_json::to_vec_pretty(&live.shell.inspect()).map_err(|e| e.to_string())?;
+                std::fs::write(&path, report).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            if let Some(path) = file(&step["capture"]) {
+                live.shell.runtime().view.as_mut().ok_or("no renderer")?.request_capture();
+                script.capture = Some(path);
+                return Ok(true);
+            }
+            if step["exit"] == true {
+                return Ok(false);
+            }
+            if step.get("wait").is_none() && step.as_object().is_some_and(|s| s.is_empty()) {
+                continue;
+            }
+        }
+        Ok(script.next < script.steps.len())
+    }
+}
+impl ApplicationHandler for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() { return }
-        let window = Arc::new(event_loop.create_window(Window::default_attributes().with_title("PsychoEngine").with_inner_size(LogicalSize::new(1280, 720))).unwrap());
-        let bundle = bundle::Bundle::open(&self.content).unwrap();
-        let (runtime, world) = Runtime::start(bundle, window.clone(), false, size(&window), |a, c| eprintln!("{a:.2} {c}")).unwrap();
-        eprintln!("cameras {:?}", world.cameras);
-        self.camera = world.cameras.first().map(|c| c.1.clone());
-        self.runtime = Some(runtime);
-        self.window = Some(window);
+        if self.live.is_some() || self.failure.is_some() {
+            return;
+        }
+        match self.open(event_loop) {
+            Ok(live) => self.live = Some(live),
+            Err(reason) => self.fail(event_loop, reason),
+        }
+    }
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if self.script.is_some() {
+            return;
+        }
+        if let (DeviceEvent::MouseMotion { delta }, Some(Live { shell: Shell::Platform(p), .. })) = (event, &mut self.live) {
+            p.motion(delta.0, delta.1);
+        }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        let scale = live.window.scale_factor();
+        let mods = live.mods;
+        // A scripted run owns its input. The desktop it happens to run on
+        // must not pause it or move its pointer.
+        let scripted = self.script.is_some();
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::DroppedFile(_)
+            | WindowEvent::Focused(_)
+            | WindowEvent::Occluded(_)
+                if scripted => {}
+            WindowEvent::CloseRequested => {
+                live.shell.finish();
+                event_loop.exit();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                live.mods = Mods { shift: s.shift_key(), control: s.control_key(), alt: s.alt_key(), meta: s.super_key() };
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                if let Some(code) = input::code(event.physical_key) {
+                    let down = event.state == ElementState::Pressed;
+                    // While an input method composes, its events carry the text.
+                    if !(down && live.composing) {
+                        live.shell.key(&code, down, event.repeat, mods, event.text.as_deref());
+                    }
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                if let Shell::Platform(p) = &mut live.shell {
+                    match ime {
+                        Ime::Preedit(text, _) => {
+                            live.composing = !text.is_empty();
+                            p.compose("composition", &text);
+                        }
+                        Ime::Commit(text) => {
+                            live.composing = false;
+                            p.compose("compositionend", &text);
+                        }
+                        _ => live.composing = false,
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                live.at = [position.x / scale, position.y / scale];
+                live.shell.pointer("pointermove", live.at[0], live.at[1], live.held.first().copied().unwrap_or(-1), "mouse", 1, mods);
+            }
+            WindowEvent::MouseInput { state, button: b, .. } => {
+                let b = button(b);
+                let down = state == ElementState::Pressed;
+                live.held.retain(|h| *h != b);
+                if down {
+                    live.held.push(b);
+                }
+                live.shell.pointer(if down { "pointerdown" } else { "pointerup" }, live.at[0], live.at[1], b, "mouse", 1, mods);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // The page's wheel delta is in pixels, down positive.
+                let delta = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y as f64 * 100.,
+                    MouseScrollDelta::PixelDelta(p) => -p.y / scale,
+                };
+                live.shell.wheel(live.at[0], live.at[1], delta);
+            }
+            WindowEvent::Touch(touch) => {
+                let kind = match touch.phase {
+                    TouchPhase::Started => "pointerdown",
+                    TouchPhase::Moved => "pointermove",
+                    TouchPhase::Ended => "pointerup",
+                    TouchPhase::Cancelled => "pointercancel",
+                };
+                live.shell.pointer(kind, touch.location.x / scale, touch.location.y / scale, 0, "touch", 2 + touch.id as i64, mods);
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Shell::Platform(p) = &mut live.shell {
+                    p.import(&path);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                live.held.clear();
+                live.shell.focus(focused);
+            }
+            WindowEvent::Occluded(occluded) => {
+                live.occluded = occluded;
+                live.shell.visible(!occluded);
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
-                let (Some(window), Some(rt)) = (&self.window, &mut self.runtime) else { return };
-                self.sequence += 1;
-                if self.sequence == self.frames { if let Some(v) = &mut rt.view { v.request_capture() } }
-                let out = rt.frame(size(window), FrameArgs { time: self.origin.elapsed().as_secs_f64(), sequence: self.sequence, menu: true, camera: self.camera.clone(), cut: self.sequence == 1, rebuild: self.sequence == 1, ..Default::default() });
-                match out { Ok(Some(_)) => {}, Ok(None) => eprintln!("skip"), Err(e) => { eprintln!("error {e}"); event_loop.exit() } }
-                for e in rt.take_events() { if let runtime::Event::Notice { text, reason } = e { eprintln!("notice {text} {reason}") } }
-                if let Some(v) = &mut rt.view {
-                    v.pump();
-                    if let Ok(Some(image)) = v.take_capture() {
-                        if let Some(path) = &self.capture {
-                            let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path).unwrap()), image.width, image.height);
-                            e.set_color(png::ColorType::Rgba);
-                            e.write_header().unwrap().write_image_data(&image.rgba).unwrap();
-                            eprintln!("captured {}x{}", image.width, image.height);
+                let state = pad(&mut live.pads);
+                if live.pads.is_some() {
+                    live.shell.pad(state);
+                }
+                let time = self.origin.elapsed().as_secs_f64() * 1000.;
+                let presented = match live.shell.frame(time) {
+                    Ok(presented) => presented,
+                    Err(reason) => return self.fail(event_loop, reason),
+                };
+                match self.script(presented) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(live) = &mut self.live {
+                            live.shell.finish();
                         }
                         event_loop.exit();
                     }
+                    Err(reason) => self.fail(event_loop, reason),
                 }
             }
             _ => {}
         }
     }
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(w) = &self.window { w.request_redraw() }
+        if let Some(live) = &self.live {
+            if live.occluded {
+                // Nothing presents while hidden. Do not spin.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            live.window.request_redraw();
+        }
     }
 }
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let content = bundle::locate(Some(std::path::Path::new(&args[1]))).unwrap();
-    let event_loop = EventLoop::new().unwrap();
+
+fn run() -> Res<()> {
+    let Some(cli) = arguments()? else {
+        return Ok(());
+    };
+    if let Some(route) = &cli.route {
+        let report = cli.report.as_deref().ok_or("--route needs --report")?;
+        return route::play(cli.content.as_deref(), route, report);
+    }
+    let script = cli.script.as_deref().map(Script::load).transpose()?;
+    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { content, capture: args.get(2).map(PathBuf::from), frames: args.get(3).and_then(|s| s.parse().ok()).unwrap_or(120), window: None, runtime: None, camera: None, origin: Instant::now(), sequence: 0 };
-    event_loop.run_app(&mut app).unwrap();
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None };
+    event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
+    match host.failure {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            eprintln!("{reason}");
+            ExitCode::FAILURE
+        }
+    }
 }
