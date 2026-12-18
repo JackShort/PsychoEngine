@@ -138,24 +138,24 @@ fn shade_water(hit:HydroHit,dir:vec3f,d:f32,opaque:vec3f,uv:vec2f,immersion:f32)
     let absorption=exp(-sigma_w*length_inside);
     let caustic_dist=exp(-.0018*hit.distance*hit.distance)*weight.z;
     let caustic=water_caustics(bed_pos,pos.y,f.eye.w,caustic_dist)*cloud_shadow(bed_pos);
-    // Wave-crest subsurface turquoise scattering when backlit by sun.
-    let crest=sat(1.-face.y)*2.4+sat(length(hit.velocity)*.25);
-    let sss_phase=pow(sat(dot(dir,f.sun.xyz)),4.)*.65+.18*sat(dot(face,f.sun.xyz));
-    let sss=sun*vec3f(.04,.34,.36)*sss_phase*sat(crest)*(1.-fresnel)*select(1.,0.,sheet||submerged);
+    // Wave-crest subsurface turquoise scattering strictly on steep backlit crests.
+    let crest=smoothstep(.03,.26,1.-face.y);
+    let sss_phase=pow(sat(dot(dir,f.sun.xyz)),5.)*.75;
+    let sss=sun*vec3f(.04,.34,.36)*sss_phase*crest*(1.-fresnel)*select(1.,0.,sheet||submerged);
     let lit_bed=transmitted*(vec3f(1.)+sun*(caustic*.75));
-    var medium=mix(tint*sky_factor()+sss,lit_bed,absorption)+sss*.35;
+    var medium=mix(tint*sky_factor()+sss,lit_bed,absorption);
     if submerged{medium=transmitted;}
     // Shoreline & contact foam: surging shallow foam ribbons + cellular lace breakup,
     // preserving simulation wake, foam envelope and waterfall sheets.
-    let shallows=1.-smoothstep(.02,.48,min(col_depth,length_inside));
+    let shallows=1.-smoothstep(.01,.24,min(col_depth,length_inside));
     let motion=length(hit.velocity)+2.6*length(tilt.xz);
-    let activity=max(hit.wake,select(smoothstep(.22,1.3,motion),1.,sheet));
+    let activity=max(hit.wake,select(smoothstep(.24,1.35,motion),1.,sheet));
     let cells=foam_cells(q,flow);
-    let surge=smoothstep(.25,.92,sin(col_depth*13.-f.eye.w*2.3+cells*4.2)*.5+.5);
-    let shore_foam=shallows*(.45+.55*surge)*smoothstep(.15,.72,cells+.28*shallows)*select(1.,0.,open&&pixel>1.2);
-    let turbulence=max(hit.foam,select(shallows*.76,.55,sheet));
-    let trail=smoothstep(.46,1.22,turbulence*activity+cells*.68);
-    let white=sat(max(trail*sqrt(activity),shore_foam*.82));
+    let surge=smoothstep(.28,.92,sin(col_depth*15.-f.eye.w*2.3+cells*4.2)*.5+.5);
+    let shore_foam=shallows*(.40+.60*surge)*smoothstep(.22,.76,cells+.22*shallows)*select(1.,0.,open&&pixel>1.2);
+    let turbulence=max(hit.foam,select(shallows*.73,.55,sheet));
+    let trail=smoothstep(.49,1.27,turbulence*activity+(.55*ripple.z+.45*ripple.y)*.69);
+    let white=sat(max(trail*sqrt(activity),shore_foam*.60));
     let focus=select(460.,74.,sheet);
     let spread=1./(1.+2.*variance*focus);
     let bright=spread*pow(sat(dot(reflection,f.sun.xyz)),focus*spread);

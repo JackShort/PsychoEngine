@@ -138,28 +138,29 @@ fn sky_ambient()->vec3f{
 }
 // Shared macro cumulus coverage field synced between the 3D raymarched cloud
 // shell and ground/water cloud_shadow() projection.
-fn cloud_base_altitude()->f32{return max(280.,420.+f.aerial.z);}
+fn cloud_base_altitude()->f32{return max(780.,960.+f.aerial.z);}
 fn cloud_coverage(xz:vec2f)->f32{
     let wind=max(.35,f.weather.x);
-    let drift=vec2f(3.2,-1.4)*f.eye.w*wind;
-    let q=(xz-drift)*.00068;
-    let warp=vec2f(noise(q*1.3+vec2f(4.1,9.7)),noise(q*1.3+vec2f(-7.3,2.9)))-.5;
-    let macro_shape=fbm(q+warp*.48);
-    let detail=noise(q*3.1-drift*.0004);
-    let raw=macro_shape*.76+detail*.24;
-    let thr=mix(.74,.22,sat(f.weather.y));
-    return smoothstep(thr,min(.98,thr+.26),raw)*smoothstep(.0,.12,f.weather.y);
+    let drift=vec2f(4.6,-2.1)*f.eye.w*wind;
+    let q=(xz-drift)*.00145;
+    let warp=vec2f(noise(q*1.4+vec2f(4.1,9.7)),noise(q*1.4+vec2f(-7.3,2.9)))-.5;
+    let macro_shape=fbm(q+warp*.42);
+    let detail=fbm(q*2.85+vec2f(11.3,-6.7)-drift*.0006);
+    let raw=macro_shape*.68+detail*.32;
+    let w=sat(f.weather.y);
+    let thr=mix(.78,.22,w);
+    return smoothstep(thr,min(.98,thr+.19),raw)*smoothstep(.0,.14,w);
 }
 fn cloud_uv(p:vec3f,d:vec3f)->vec2f{
     let hit=p.xz+d.xz*max(24.,cloud_base_altitude()-p.y)/max(.05,d.y);
-    return (hit-vec2f(3.2,-1.4)*f.eye.w*max(.35,f.weather.x))*.00068;
+    return (hit-vec2f(4.6,-2.1)*f.eye.w*max(.35,f.weather.x))*.00145;
 }
 fn cloud_shadow(p:vec3f)->f32{
     var shadow=1.-f.weather.z*.24;
     if f.weather.y>.0001&&f.sun.y>.02{
         let hit_xz=p.xz+f.sun.xyz.xz*max(24.,cloud_base_altitude()-p.y)/max(.06,f.sun.y);
         let cov=cloud_coverage(hit_xz);
-        shadow-=cov*.54;
+        shadow-=cov*mix(.12,.54,sat(f.weather.y));
     }
     shadow=max(.18,shadow);
     // Cheap sun-ray chord for probe and forward illumination. The view

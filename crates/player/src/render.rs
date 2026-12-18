@@ -820,7 +820,7 @@ impl Renderer{
             w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1},
         );
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refractive and transparent"),timestamp_writes:None,
-            color_attachments:&v.forward_attachments(true)[..p.signals.formats().len()],
+            color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
             depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
         pass.set_pipeline(&program.blend);pass.set_bind_group(0,&blend[i],&[]);
         vis.draw(&mut pass,false,true);

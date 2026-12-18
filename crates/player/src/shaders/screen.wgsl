@@ -86,7 +86,7 @@ fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
        let pos=p+dir*offset;
        let u=f.clip*vec4f(pos,1.);
        let v=uv_for(u);
-       if u.w<=.0||any(abs(v-.5)>vec2f(.499)){break;}
+       if u.w<=.12||any(abs(v-.5)>vec2f(.499)){break;}
        let z=z_at(v);
        if z<sky_z{
            var gap=(u.z/u.w-z)*u.w*u.w/.07;
@@ -97,18 +97,19 @@ fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
            let thick=.145+offset*.21;
            if gap>=.0&&gap<thick{
               // 4-step binary refinement pins the exact depth crossing without banding.
-              var lo=prev_off;var hi=offset;var hit_uv=v;
+              var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
               for(var b=0;b<4;b++){
                   let mid=.5*(lo+hi);
                   let mu=f.clip*vec4f(p+dir*mid,1.);
+                  if mu.w<=.12{lo=mid;continue;}
                   let mv=uv_for(mu);
                   let mz=z_at(mv);
                   var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
                   if film_depth_override(){mg=mu.w-film_axial(mz);}
-                  if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;}else{lo=mid;}
+                  if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
               }
               let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
-              let thick_fade=1.-smoothstep(thick*.65,thick,gap);
+              let thick_fade=1.-smoothstep(thick*.60,thick,best_gap);
               return vec4f(source(hit_uv),edge_fade*thick_fade*.94);
            }
        }
@@ -561,7 +562,8 @@ fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) 
         let uv=(vec2f(gid.xy)+.5)/f.screen.zw;
         let v_coord=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
         let raw_v=textureLoad(vectors,v_coord,0).xy;
-        let v_px=clamp_vel_px(raw_v*f.motion_ctrl.x*f.screen.zw,f.motion_ctrl.y);
+        // Half-shutter velocity vector in output pixels (clamped to max_radius_px).
+        let v_px=clamp_vel_px(raw_v*(.5*f.motion_ctrl.x)*f.screen.zw,f.motion_ctrl.y);
         let d=textureLoad(image,vec2i(gid.xy),0).w;
         entry=vec4f(v_px,length(v_px),d);
     }
@@ -583,15 +585,15 @@ fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) 
         }
     }
 }
-// Stage 2: 3x3 NeighborMax tile dilation so fast objects streak past silhouettes.
+// Stage 2: 5x5 NeighborMax tile dilation (up to 32 px reach) so fast objects streak past silhouettes.
 @compute @workgroup_size(8,8)
 fn vel_neighbor_max(@builtin(global_invocation_id) gid:vec3u){
     let dims=textureDimensions(vel_out);
     if gid.x>=dims.x||gid.y>=dims.y{return;}
     let max_i=vec2i(dims)-1;
     var best=vec4f(0.,0.,0.,1e6);
-    for(var oy=-1;oy<=1;oy++){
-        for(var ox=-1;ox<=1;ox++){
+    for(var oy=-2;oy<=2;oy++){
+        for(var ox=-2;ox<=2;ox++){
             let c=clamp(vec2i(gid.xy)+vec2i(ox,oy),vec2i(0),max_i);
             let s=textureLoad(vel_tiles,c,0);
             let pick=select(best,s,s.z>best.z);
@@ -621,18 +623,19 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
     let tile_xy=clamp(vec2i(v.pos.xy)/16,vec2i(0),td-1);
     let tile_v=textureLoad(vel_tiles,tile_xy,0).xy;
     let tile_len=length(tile_v);
-    let center_v=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,uv,0.).xy*shutter*f.screen.zw,max_r);
+    let center_v=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,uv,0.).xy*(.5*shutter)*f.screen.zw,max_r);
     let center_len=length(center_v);
     if tile_len<.5&&center_len<.5{return center;}
     let inv_res=1./f.screen.zw;
-    let samples=select(11,7,f.settings.x!=0u);
+    let samples=select(15,9,f.settings.x!=0u);
     let jitter_seed=select(v.pos.xy,v.pos.xy+vec2f(f32(f.counts.w&31u)*13.7,f32(f.counts.w&15u)*7.3),any(f.lens.yz!=vec2f(0.)));
     let jitter=fract(52.9829189*fract(dot(jitter_seed,vec2f(.06711056,.00583715))))-.5;
-    let w_center=1./max(.5,center_len);
-    var sum=center.rgb*w_center;
-    var weight=w_center;
+    var fg_sum=vec3f(0.);
+    var fg_cov=0.;
+    var bg_sum=vec3f(0.);
+    var bg_w=0.;
     for(var i=0;i<samples;i++){
-        let t=(f32(i)+.5+jitter*.65)/f32(samples)-.5;
+        let t=((f32(i)+.5+jitter*.65)/f32(samples))*2.-1.;
         // Alternate between dominant tile velocity and center velocity to preserve
         // fast foreground objects moving across a differently moving background.
         let use_center=(i&1)==1&&center_len>.5;
@@ -642,18 +645,33 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
         if dist_px<.15{continue;}
         let tc=clamp(uv+off_px*inv_res,inv_res*.5,vec2f(1.)-inv_res*.5);
         let sy=textureSampleLevel(image,interpolate_color,tc,0.);
-        let vy=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,tc,0.).xy*shutter*f.screen.zw,max_r);
+        let vy=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,tc,0.).xy*(.5*shutter)*f.screen.zw,max_r);
         let speed_y=length(vy);
         let fg=mb_soft_depth(sy.w,center.w);
         let bg=mb_soft_depth(center.w,sy.w);
         let a=fg*mb_cone(dist_px,speed_y);
         let b=bg*mb_cone(dist_px,center_len);
-        let c_w=mb_cyl(dist_px,speed_y)*mb_cyl(dist_px,center_len)*2.;
-        let w=a+b+c_w;
-        sum+=sy.rgb*w;
-        weight+=w;
+        let c_w=mb_cyl(dist_px,speed_y)*mb_cyl(dist_px,center_len);
+        if center_len<.5{
+            // Static pixel: accumulate moving foreground streak coverage without
+            // letting background objects bleed over static foreground occluders.
+            fg_sum+=sy.rgb*a;
+            fg_cov+=a;
+        }else{
+            let w=a+b+c_w*2.;
+            bg_sum+=sy.rgb*w;
+            bg_w+=w;
+        }
     }
-    return vec4f(max(vec3f(0.),sum/max(1e-5,weight)),center.w);
+    if center_len<.5{
+        let cov=sat(fg_cov/(f32(samples)*.52));
+        let fg_rgb=select(center.rgb,fg_sum/max(1e-5,fg_cov),fg_cov>1e-4);
+        return vec4f(max(vec3f(0.),mix(center.rgb,fg_rgb,cov)),center.w);
+    }
+    let w_center=1./max(.5,center_len);
+    let total=bg_sum+center.rgb*w_center;
+    let norm=bg_w+w_center;
+    return vec4f(max(vec3f(0.),total/max(1e-5,norm)),center.w);
 }
 // Half-resolution DoF prefilter: Karis-weighted HDR color + signed CoC (neg=near, pos=far).
 @fragment fn dof_prefilter(v:Quad)->@location(0) vec4f{

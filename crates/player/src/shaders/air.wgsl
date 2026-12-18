@@ -208,7 +208,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         let sigma_fog=f.aerial.x*exp(-h_above)+f.aerial.w;
         if sigma_fog>.00002{
             let shaft_phase=mix(medium_phase(mu,.72),medium_phase(mu,-.22),.18);
-            let shaft_gain=smoothstep(.15,.72,mu)*.36+.055;
+            let shaft_gain=smoothstep(.08,.68,mu)*.52+.065;
             scatter+=sunlight()*sun_vis*shaft_phase*sigma_fog*shaft_gain;
             if f.counts.z>0u{
                 scatter+=air_lamps(p,ray,sigma_fog)*sigma_fog*2.6;
