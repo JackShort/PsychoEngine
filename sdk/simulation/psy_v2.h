@@ -114,6 +114,10 @@ static inline uint32_t psy_key(const char *utf8) {
 #define PSY_NAV_PASSAGE 1u
 #define PSY_NAV_DOOR 2u
 #define PSY_NAV_PLATFORM 3u
+#define PSY_NAV_JUMP 4u
+#define PSY_NAV_DROP 5u
+#define PSY_NAV_CLIMB 6u
+#define PSY_NAV_LADDER 7u
 #define PSY_CONTROLLER_VERSION 1u
 #define PSY_CONTROLLER_PAGE 64u
 #define PSY_CONTROLLER_MAX 256u

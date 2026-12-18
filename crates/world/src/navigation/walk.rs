@@ -16,6 +16,7 @@ mod avoid;
 mod bake;
 mod drive;
 mod graph;
+mod hop;
 pub(crate) mod guest;
 mod live;
 mod overlay;
@@ -30,6 +31,7 @@ pub use proof::{Action, Proof};
 #[cfg(test)]
 mod tests;
 pub use avoid::Avoidance;
+pub use hop::Traversal;
 pub use bake::Mesh;
 pub use drive::{Agents, Goal};
 pub use search::{Check, Request, Ticket};
@@ -109,6 +111,9 @@ pub struct Profile {
     pub terrain: bool,
     pub layer: u32,
     pub mask: u32,
+    /// Jumps, drops and climbs this agent can make, and which are generated.
+    #[serde(skip_serializing_if = "Traversal::is_default")]
+    pub traversal: Traversal,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -123,6 +128,7 @@ impl Default for Profile {
             terrain: true,
             layer: 1,
             mask: u32::MAX,
+            traversal: Traversal::default(),
         }
     }
 }
@@ -141,7 +147,7 @@ impl Profile {
         {
             return Err("expected radius 0.025–5 m, height ≥ diameter through 12 m, stepHeight 0–2 m, maxSlopeDegrees 0–80, padding 0–0.5 m, supportRadius 0 through radius, wadeDepth 0–100 m and a nonzero layer".into());
         }
-        Ok(())
+        self.traversal.validate()
     }
     fn filter(&self, ignore: Option<&str>) -> QueryFilter {
         QueryFilter {
@@ -226,6 +232,14 @@ pub enum Kind {
     Passage,
     Door,
     Platform,
+    /// A ballistic arc between two landings.
+    Jump,
+    /// Off an edge and down under gravity. One way.
+    Drop,
+    /// Up or down a face between two landings.
+    Climb,
+    /// A climb along an authored ladder.
+    Ladder,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -298,7 +312,8 @@ impl Config {
                 || (Vec3::from(l.from) - Vec3::from(l.to)).length() < 0.05
                 || !(0.05..=30.).contains(&l.width)
                 || !(0.0..=1000.).contains(&l.extra_cost)
-                || (l.kind == Kind::Passage) != l.body.is_none()
+                || matches!(l.kind, Kind::Door | Kind::Platform) != l.body.is_some()
+                || l.kind == Kind::Drop && l.bidirectional
                 || l.body.as_ref().is_some_and(|id| !valid_id(id))
                 || l.ride.as_ref().is_some_and(|r| {
                     l.kind != Kind::Platform
@@ -313,7 +328,7 @@ impl Config {
                         || (l.from[1] - l.to[1]).abs() > 8.)
             {
                 return Err(format!(
-                    "invalid navigation link {}: check id, landings, width, cost, body and platform docks",
+                    "invalid navigation link {}: check id, landings, width, cost, body and platform docks. A drop is one way and needs bidirectional false",
                     l.id
                 ));
             }

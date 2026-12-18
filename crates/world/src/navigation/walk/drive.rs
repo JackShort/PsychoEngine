@@ -56,6 +56,13 @@ enum Phase {
     Board,
     Ride,
     Depart,
+    /// On the timed course of a jump, drop or climb.
+    Hop,
+    /// In the air with no course left. Falls until something holds it.
+    Fall,
+}
+fn rest(n: &u16) -> bool {
+    *n == 0
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +81,9 @@ struct Track {
     index: usize,
     points: usize,
     stuck: u8,
+    /// Ticks into the current course or fall.
+    #[serde(default, skip_serializing_if = "rest")]
+    hop: u16,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Agent {
@@ -117,6 +127,7 @@ impl Agent {
         self.track.next = None;
         self.track.link = None;
         self.track.phase = Phase::Ground;
+        self.track.hop = 0;
         self.board_offset = None;
         self.route = None;
         self.search = None;
@@ -128,6 +139,7 @@ impl Agent {
         self.track.index = 0;
         self.track.points = 0;
         self.track.phase = Phase::Ground;
+        self.track.hop = 0;
         self.board_offset = None;
         self.track.status.clear();
         self.route = None;
@@ -285,8 +297,44 @@ impl Agent {
             if i > 0
                 && let Some(&index) = path.links.get(&(i - 1))
             {
-                let link = &v.mesh.config.links[index as usize];
+                let link = v.link_at(index);
                 self.track.link = Some(link.id.clone());
+                if link.kind.hop() {
+                    self.steer.free = false;
+                    let from = v.at(path.cells[i - 1]);
+                    if self.track.phase == Phase::Ground {
+                        if let Some(hit) = v.hop(link, from, next)? {
+                            self.track.status = "waiting".into();
+                            self.track.blocked = Some(hit);
+                            self.track.next = Some(next);
+                            return Ok(stationary());
+                        }
+                        self.track.blocked = None;
+                        self.track.phase = Phase::Hop;
+                        self.track.hop = 0;
+                    }
+                    if self.track.phase == Phase::Hop {
+                        let course = hop::Course::new(&profile.traversal, link.kind, from, next)
+                            .map_err(|e| format!("{}: {e}", link.id))?;
+                        let total = course.ticks();
+                        let k = self.track.hop as u32 + 1;
+                        let lag = Vec3::from(course.at(k)) - Vec3::from(at);
+                        if k > total + 30 || lag.length() > hop::LAG {
+                            // Something stopped the body in the air. Let it
+                            // fall where it is and plan again from the floor.
+                            self.invalidate(Block::new("missedLanding", None, Some(link)));
+                            self.track.phase = Phase::Fall;
+                            self.track.status = "falling".into();
+                            return Ok(stationary());
+                        }
+                        self.track.hop = k as u16;
+                        if k <= total {
+                            self.track.status = link.kind.verb().into();
+                            self.track.next = Some(next);
+                            return Ok(hop::controller(profile, lag.to_array()));
+                        }
+                    }
+                }
                 if let Some(ride) = &link.ride {
                     self.steer.free = false;
                     let pair = v.layer.links[index as usize]
@@ -378,6 +426,7 @@ impl Agent {
                     self.track.navigation_revision.clear();
                 }
                 self.track.phase = Phase::Ground;
+                self.track.hop = 0;
                 self.board_offset = None;
                 self.track.index += 1;
                 self.track.link = None;
@@ -405,14 +454,32 @@ impl Agent {
     }
     fn step(&mut self, v: &View<'_>, goal: &Goal, budget: usize) -> Result<CharacterMove> {
         if self.goal.profile != goal.profile || self.goal.to != goal.to {
+            // A new destination in mid-air still has to come down first.
+            let airborne = matches!(self.track.phase, Phase::Hop | Phase::Fall);
             *self = Self::new(goal);
+            if airborne {
+                self.track.phase = Phase::Fall;
+            }
         } else {
             self.goal.clone_from(goal);
         }
         self.steer.free = false;
-        let at = v
-            .profile()
-            .check_actor(v.physics, v.actor.as_deref().unwrap())?;
+        let actor = v.actor.as_deref().unwrap();
+        let at = v.profile().check_actor(v.physics, actor)?;
+        if self.track.phase == Phase::Fall {
+            self.last = at;
+            self.track.expansions = 0;
+            if v.physics.pose(actor).unwrap().grounded || self.track.hop >= 600 {
+                self.track.phase = Phase::Ground;
+                self.track.hop = 0;
+            } else {
+                self.track.hop += 1;
+                self.track.status = "falling".into();
+                self.track.next = None;
+                self.track.link = None;
+                return Ok(hop::fall(v.profile(), self.track.hop as u32));
+            }
+        }
         self.update_route(v, at, budget)?;
         self.direct(v, at)
     }

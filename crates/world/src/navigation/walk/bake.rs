@@ -62,6 +62,16 @@ pub(super) struct Stats {
     pub accepted: usize,
     pub connections: usize,
     pub portals: usize,
+    /// Generated jump, drop and climb links, and candidates that failed.
+    #[serde(skip_serializing_if = "none")]
+    pub traversals: usize,
+    #[serde(skip_serializing_if = "none")]
+    pub rejected: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+fn none(n: &usize) -> bool {
+    *n == 0
 }
 #[derive(Debug)]
 pub(super) struct Span {
@@ -81,7 +91,9 @@ pub(super) struct Layer {
     pub columns: Vec<Vec<Cell>>,
     pub polygons: Vec<Polygon>,
     pub portals: Vec<Portal>,
+    /// Landing cells per link: the authored ones, then the generated ones.
     pub links: Vec<std::result::Result<[Cell; 2], String>>,
+    pub hops: Vec<Link>,
     pub stats: Stats,
 }
 impl Layer {
@@ -236,6 +248,7 @@ impl Mesh {
                 polygons: vec![],
                 portals: vec![],
                 links: vec![],
+                hops: vec![],
                 stats: Stats::default(),
             };
             let context = Context {

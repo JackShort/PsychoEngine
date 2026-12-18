@@ -83,7 +83,7 @@ impl Context<'_> {
                 return Ok(false);
             }
         }
-        if links.iter().any(|l| l.crosses(a.at, b.at, p.radius)) {
+        if links.iter().any(|l| !l.kind.hop() && l.crosses(a.at, b.at, p.radius)) {
             return Ok(false);
         }
         let samples = (dist(a.at, b.at) / 0.32).ceil().clamp(2., 20.) as usize;
@@ -206,7 +206,15 @@ impl Layer {
             if let Ok([a, b]) = pair {
                 let start = self.spans[a as usize].at;
                 let end = self.spans[b as usize].at;
-                if let Some(reason) = c.inspect_link(&self.profile, link, start, end)? {
+                let checked = if link.kind.hop() {
+                    c.inspect_hop(&self.profile, link, start, end)?.map(Some)
+                } else {
+                    match c.inspect_link(&self.profile, link, start, end)? {
+                        Some(reason) => Err(reason),
+                        None => Ok(None),
+                    }
+                };
+                if let Err(reason) = checked {
                     pair = Err(reason.into())
                 } else {
                     let d = if let Some(r) = &link.ride {
@@ -214,8 +222,9 @@ impl Layer {
                     } else {
                         mm(start, end)
                     };
-                    let cost =
-                        d.max(mm(start, end)).max(1) + (link.extra_cost * 1000.).round() as u32;
+                    let cost = checked.ok().flatten().unwrap_or_else(|| {
+                        d.max(mm(start, end)).max(1) + (link.extra_cost * 1000.).round() as u32
+                    });
                     let edge = Edge {
                         to: b,
                         cost,
@@ -232,6 +241,7 @@ impl Layer {
             }
             self.links.push(pair);
         }
+        self.traverse(c, config)?;
         let mut offset = 0;
         for span in &mut self.spans {
             span.edges.sort_by_key(|e| (e.to, e.link));

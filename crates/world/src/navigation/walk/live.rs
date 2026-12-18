@@ -192,13 +192,33 @@ impl<'a> View<'a> {
         )?;
         Ok(hit.is_some_and(|h| Some(h.id.as_str()) == link.body.as_deref()))
     }
+    pub fn link_at(&self, id: u16) -> &'a Link {
+        self.layer.link(&self.mesh.config, id)
+    }
+    /// One direction of a jump, drop or climb against the live blockers.
+    pub fn hop(&self, l: &Link, a: Point, b: Point) -> Result<Option<Block>> {
+        if self.shared.moved.is_empty() {
+            return Ok(None);
+        }
+        let course = hop::Course::new(&self.profile().traversal, l.kind, a, b)
+            .map_err(|e| format!("{}: {e}", l.id))?;
+        for w in course.path().windows(2) {
+            if let Some(hit) = self.blocked(w[0], w[1], Some(l))? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
     pub fn link(&self, id: u16) -> Result<Option<Block>> {
-        let l = &self.mesh.config.links[id as usize];
+        let l = self.link_at(id);
         let [a, b] = match &self.layer.links[id as usize] {
             Ok(v) => *v,
             Err(e) => return Ok(Some(Block::new(e, None, Some(l)))),
         };
         let (a, b) = (self.at(a), self.at(b));
+        if l.kind.hop() {
+            return self.hop(l, a, b);
+        }
         if l.kind == Kind::Platform {
             let body = l.body.as_deref().unwrap();
             if self.physics.pose(body).is_none_or(|p| !p.enabled)
@@ -236,6 +256,10 @@ impl<'a> View<'a> {
     }
     pub fn edge(&self, n: Cell, e: &Edge) -> Result<Option<Block>> {
         if let Some(l) = e.link {
+            let link = self.link_at(l);
+            if link.kind.hop() {
+                return self.hop(link, self.at(n), self.at(e.to));
+            }
             return self.link(l);
         }
         if self.shared.moved.is_empty() {

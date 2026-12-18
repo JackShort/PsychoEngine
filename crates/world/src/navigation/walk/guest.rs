@@ -194,7 +194,10 @@ impl Page<'_, '_> {
             let from = spans.partition_point(|s| s.first_edge <= i as u32) - 1;
             let s = &spans[from];
             let e = &s.edges[i - s.first_edge as usize];
-            let link = e.link.map(|k| &self.mesh.config.links[k as usize]);
+            let link = e.link.map(|k| self.layer.link(&self.mesh.config, k));
+            // A guest moves its own bodies and has no course for a jump, a
+            // drop or a climb. Those edges stay in the table, closed.
+            let hop = link.is_some_and(|l| l.kind.hop());
             let mut flags = self.flags();
             if e.sides.is_some() {
                 flags |= w::NAV_DIAGONAL;
@@ -202,8 +205,11 @@ impl Page<'_, '_> {
             if link.is_some() {
                 flags |= w::NAV_LINK;
             }
+            if hop {
+                flags |= w::NAV_UNAVAILABLE | w::NAV_BLOCKED;
+            }
             let mut blocked_by = 0;
-            if let Some(v) = self.view {
+            if let Some(v) = self.view.filter(|_| !hop) {
                 work.charge(
                     v,
                     link.map(link_work)
@@ -236,12 +242,12 @@ impl Page<'_, '_> {
             if link.ride.is_some() {
                 flags |= w::NAV_RIDE;
             }
-            if pair.is_err() {
+            if pair.is_err() || link.kind.hop() {
                 flags |= w::NAV_UNAVAILABLE | w::NAV_BLOCKED;
             }
 
             let mut blocked_by = 0;
-            if let Some(v) = self.view {
+            if let Some(v) = self.view.filter(|_| !link.kind.hop()) {
                 work.charge(v, link_work(link))?;
                 blocked_by = mark(v.link(i as u16)?, &mut flags);
                 if let Some(r) = &link.ride {
@@ -264,6 +270,10 @@ impl Page<'_, '_> {
                     Kind::Passage => w::NAV_PASSAGE,
                     Kind::Door => w::NAV_DOOR,
                     Kind::Platform => w::NAV_PLATFORM,
+                    Kind::Jump => w::NAV_JUMP,
+                    Kind::Drop => w::NAV_DROP,
+                    Kind::Climb => w::NAV_CLIMB,
+                    Kind::Ladder => w::NAV_LADDER,
                 },
                 body: link.body.as_deref().map_or(0, w::key),
                 flags,

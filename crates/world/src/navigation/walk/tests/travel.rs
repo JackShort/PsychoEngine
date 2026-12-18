@@ -28,6 +28,8 @@ pub(super) struct Trip {
     pub gap: f32,
     pub digest: String,
     pub agents: Agents,
+    /// Every status and link a follower reported on the way.
+    pub seen: BTreeSet<String>,
     /// Wall time spent in the navigation pass alone, per tick.
     pub cost: Vec<std::time::Duration>,
 }
@@ -46,6 +48,7 @@ pub(super) fn travel(
     let mut gap = f32::MAX;
     let mut hash = blake3::Hasher::new();
     let mut cost = vec![];
+    let mut seen = BTreeSet::new();
     for tick in 1..=ticks {
         if restore > 0 && tick % restore == 0 {
             agents = serde_json::from_slice(&serde_json::to_vec(&agents).unwrap()).unwrap();
@@ -64,7 +67,10 @@ pub(super) fn travel(
                 hash.update(&x.to_bits().to_le_bytes());
             }
             row.push(at);
-            if agents.report(id).unwrap()["status"] == "arrived" {
+            let r = agents.report(id).unwrap();
+            seen.extend(r["status"].as_str().map(str::to_string));
+            seen.extend(r["link"].as_str().map(str::to_string));
+            if r["status"] == "arrived" {
                 arrived.entry(id.clone()).or_insert(tick);
             }
         }
@@ -85,6 +91,7 @@ pub(super) fn travel(
         gap,
         digest: hash.finalize().to_hex().to_string(),
         agents,
+        seen,
         cost,
     }
 }
@@ -228,10 +235,8 @@ fn measure_steering_cost_per_tick() {
             let mut sorted = run.cost.clone();
             sorted.sort();
             let p99 = sorted[sorted.len() * 99 / 100].as_secs_f64() * 1e6;
-            let at = run.cost.iter().position(|c| c == sorted.last().unwrap()).unwrap();
-            println!("worst tick {} p99 {p99:.0}us", at + 1);
             row.push(format!(
-                "steering={steering} ticks={} arrived={} overlap={:.3}m mean={mean:.0}us worst={worst:.0}us",
+                "steering={steering} ticks={} arrived={} overlap={:.3}m mean={mean:.0}us p99={p99:.0}us worst={worst:.0}us",
                 run.cost.len(),
                 run.arrived.len(),
                 (-run.gap).max(0.)

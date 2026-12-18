@@ -84,7 +84,7 @@ impl Ticket {
             .collect::<Vec<_>>();
         polygons.dedup();
         let via=self.links.iter().map(|(&i,&n)|{
-            let l=&v.mesh.config.links[n as usize];
+            let l=v.link_at(n);
             let reverse=v.layer.links[n as usize].as_ref().is_ok_and(|p|p[0]!=self.cells[i]);
             json!({"index":i,"id":l.id,"kind":l.kind,"body":l.body,"reverse":reverse,"ride":l.ride})
         }).collect::<Vec<_>>();

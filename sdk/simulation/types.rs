@@ -192,6 +192,12 @@ pub const NAV_DOCKED_TO:u32=1024;
 pub const NAV_PASSAGE:u32=1;
 pub const NAV_DOOR:u32=2;
 pub const NAV_PLATFORM:u32=3;
+// Jumps, drops, climbs and ladders are listed for inspection. Their edges
+// are always NAV_BLOCKED|NAV_UNAVAILABLE: the engine runs those courses.
+pub const NAV_JUMP:u32=4;
+pub const NAV_DROP:u32=5;
+pub const NAV_CLIMB:u32=6;
+pub const NAV_LADDER:u32=7;
 record!(NavQuery {
     version:u32, table:u32, profile:u32, ignore:u32, flags:u32,
 });
