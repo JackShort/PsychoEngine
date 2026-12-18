@@ -13,8 +13,15 @@ struct ExposureRead { bins:array<u32,64>, state:vec4f }
 @group(0) @binding(15) var<storage,read> exposure_read:ExposureRead;
 struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(16) var<storage,read> gi_probes:array<SSRProbe>;
+@group(0) @binding(17) var vel_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(18) var vel_tiles:texture_2d<f32>;
+@group(0) @binding(19) var dof_near_tex:texture_2d<f32>;
+@group(0) @binding(20) var dof_far_tex:texture_2d<f32>;
+@group(0) @binding(21) var dof_tile_out:texture_storage_2d<r32float,write>;
+@group(0) @binding(24) var dof_tile_in:texture_2d<f32>;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
+var<workgroup> tile_vel:array<vec4f,256>;
 
 fn source(uv:vec2f)->vec3f{return textureSampleLevel(image,interpolate_color,uv,0.).rgb;}
 fn z_at(uv:vec2f)->f32{
@@ -537,30 +544,234 @@ fn confusion_radius(depth:f32)->f32{
     return min(f.optics.z,abs(1.-f.optics.x/depth)*f.optics.y);
 }
 
-// Approximate a circular aperture with a concentric spiral. A closer
-// sample can obscure the focus plane only within its own blur radius.
-fn lens_gather(uv:vec2f,pixel:vec4f,sharp:vec3f)->vec3f{
-    let depth=axial_depth(uv,pixel.w);
-    let radius=confusion_radius(depth);
-    if radius<.38{return sharp;}
-    let n=select(18u,10u,f.settings.x!=0u);
-    let step=1./f.screen.zw;
-    var sum=pixel.rgb;
-    var weight=1.;
-    for(var i=0u;i<n;i++){
-        let phase=f32(i)*2.399963;
-        let dist=radius*sqrt((f32(i)+.5)/f32(n));
-        let tc=uv+dist*vec2f(cos(phase),sin(phase))*step;
-        let sample=textureSampleLevel(image,interpolate_color,tc,0.);
-        let z=axial_depth(tc,sample.w);
-        var w=1.;
-        if z<depth*.98{
-            w=smoothstep(dist-.8,dist+.8,confusion_radius(z));
+fn signed_confusion(depth:f32)->f32{
+    return clamp((1.-f.optics.x/max(.001,depth))*f.optics.y,-f.optics.z,f.optics.z);
+}
+fn clamp_vel_px(v:vec2f,max_r:f32)->vec2f{
+    let l=length(v);
+    if l<=max_r||l<=1e-5{return v;}
+    return v*(max_r/l);
+}
+// Stage 1 of McGuire/Guertin reconstruction motion blur: 16x16 TileMax reduction.
+@compute @workgroup_size(16,16)
+fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){
+    let out_dims=vec2u(f.screen.zw);
+    var entry=vec4f(0.,0.,0.,1e6);
+    if gid.x<out_dims.x&&gid.y<out_dims.y{
+        let uv=(vec2f(gid.xy)+.5)/f.screen.zw;
+        let v_coord=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+        let raw_v=textureLoad(vectors,v_coord,0).xy;
+        let v_px=clamp_vel_px(raw_v*f.motion_ctrl.x*f.screen.zw,f.motion_ctrl.y);
+        let d=textureLoad(image,vec2i(gid.xy),0).w;
+        entry=vec4f(v_px,length(v_px),d);
+    }
+    tile_vel[lid]=entry;
+    workgroupBarrier();
+    for(var stride=128u;stride>0u;stride>>=1u){
+        if lid<stride{
+            let a=tile_vel[lid];
+            let b=tile_vel[lid+stride];
+            let best=select(a,b,b.z>a.z);
+            tile_vel[lid]=vec4f(best.xyz,min(a.w,b.w));
         }
-        sum+=sample.rgb*w;
+        workgroupBarrier();
+    }
+    if lid==0u{
+        let td=textureDimensions(vel_out);
+        if wid.x<td.x&&wid.y<td.y{
+            textureStore(vel_out,vec2i(wid.xy),tile_vel[0]);
+        }
+    }
+}
+// Stage 2: 3x3 NeighborMax tile dilation so fast objects streak past silhouettes.
+@compute @workgroup_size(8,8)
+fn vel_neighbor_max(@builtin(global_invocation_id) gid:vec3u){
+    let dims=textureDimensions(vel_out);
+    if gid.x>=dims.x||gid.y>=dims.y{return;}
+    let max_i=vec2i(dims)-1;
+    var best=vec4f(0.,0.,0.,1e6);
+    for(var oy=-1;oy<=1;oy++){
+        for(var ox=-1;ox<=1;ox++){
+            let c=clamp(vec2i(gid.xy)+vec2i(ox,oy),vec2i(0),max_i);
+            let s=textureLoad(vel_tiles,c,0);
+            let pick=select(best,s,s.z>best.z);
+            best=vec4f(pick.xyz,min(best.w,s.w));
+        }
+    }
+    textureStore(vel_out,vec2i(gid.xy),best);
+}
+fn mb_soft_depth(za:f32,zb:f32)->f32{
+    let ext=max(.08,.04*min(za,zb));
+    return sat(1.-(za-zb)/ext);
+}
+fn mb_cone(dist:f32,speed:f32)->f32{
+    return sat(1.-dist/max(.5,speed));
+}
+fn mb_cyl(dist:f32,speed:f32)->f32{
+    return 1.-smoothstep(.95*speed,1.05*speed+.001,dist);
+}
+// Stage 3: depth-aware per-object + camera reconstruction motion blur.
+@fragment fn motion_blur(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    let center=textureSampleLevel(image,interpolate_color,uv,0.);
+    let shutter=f.motion_ctrl.x;
+    let max_r=f.motion_ctrl.y;
+    if shutter<=.001||max_r<.5{return center;}
+    let td=vec2i(textureDimensions(vel_tiles));
+    let tile_xy=clamp(vec2i(v.pos.xy)/16,vec2i(0),td-1);
+    let tile_v=textureLoad(vel_tiles,tile_xy,0).xy;
+    let tile_len=length(tile_v);
+    let center_v=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,uv,0.).xy*shutter*f.screen.zw,max_r);
+    let center_len=length(center_v);
+    if tile_len<.5&&center_len<.5{return center;}
+    let inv_res=1./f.screen.zw;
+    let samples=select(11,7,f.settings.x!=0u);
+    let jitter_seed=select(v.pos.xy,v.pos.xy+vec2f(f32(f.counts.w&31u)*13.7,f32(f.counts.w&15u)*7.3),any(f.lens.yz!=vec2f(0.)));
+    let jitter=fract(52.9829189*fract(dot(jitter_seed,vec2f(.06711056,.00583715))))-.5;
+    let w_center=1./max(.5,center_len);
+    var sum=center.rgb*w_center;
+    var weight=w_center;
+    for(var i=0;i<samples;i++){
+        let t=(f32(i)+.5+jitter*.65)/f32(samples)-.5;
+        // Alternate between dominant tile velocity and center velocity to preserve
+        // fast foreground objects moving across a differently moving background.
+        let use_center=(i&1)==1&&center_len>.5;
+        let dir_v=select(tile_v,center_v,use_center);
+        let off_px=dir_v*t;
+        let dist_px=length(off_px);
+        if dist_px<.15{continue;}
+        let tc=clamp(uv+off_px*inv_res,inv_res*.5,vec2f(1.)-inv_res*.5);
+        let sy=textureSampleLevel(image,interpolate_color,tc,0.);
+        let vy=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,tc,0.).xy*shutter*f.screen.zw,max_r);
+        let speed_y=length(vy);
+        let fg=mb_soft_depth(sy.w,center.w);
+        let bg=mb_soft_depth(center.w,sy.w);
+        let a=fg*mb_cone(dist_px,speed_y);
+        let b=bg*mb_cone(dist_px,center_len);
+        let c_w=mb_cyl(dist_px,speed_y)*mb_cyl(dist_px,center_len)*2.;
+        let w=a+b+c_w;
+        sum+=sy.rgb*w;
         weight+=w;
     }
-    return mix(sharp,sum/weight,smoothstep(.38,1.5,radius));
+    return vec4f(max(vec3f(0.),sum/max(1e-5,weight)),center.w);
+}
+// Half-resolution DoF prefilter: Karis-weighted HDR color + signed CoC (neg=near, pos=far).
+@fragment fn dof_prefilter(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    let px=.5/f.screen.zw;
+    let s0=textureSampleLevel(image,interpolate_color,uv+vec2f(-px.x,-px.y),0.);
+    let s1=textureSampleLevel(image,interpolate_color,uv+vec2f(px.x,-px.y),0.);
+    let s2=textureSampleLevel(image,interpolate_color,uv+vec2f(-px.x,px.y),0.);
+    let s3=textureSampleLevel(image,interpolate_color,uv+vec2f(px.x,px.y),0.);
+    let c0=signed_confusion(axial_depth(uv+vec2f(-px.x,-px.y),s0.w));
+    let c1=signed_confusion(axial_depth(uv+vec2f(px.x,-px.y),s1.w));
+    let c2=signed_confusion(axial_depth(uv+vec2f(-px.x,px.y),s2.w));
+    let c3=signed_confusion(axial_depth(uv+vec2f(px.x,px.y),s3.w));
+    let w0=1./(1.+luma(s0.rgb));
+    let w1=1./(1.+luma(s1.rgb));
+    let w2=1./(1.+luma(s2.rgb));
+    let w3=1./(1.+luma(s3.rgb));
+    let rgb=(s0.rgb*w0+s1.rgb*w1+s2.rgb*w2+s3.rgb*w3)/max(1e-5,w0+w1+w2+w3);
+    let min_c=min(min(c0,c1),min(c2,c3));
+    let avg_c=(c0+c1+c2+c3)*.25;
+    let coc=select(avg_c,min_c,min_c<-.35);
+    return vec4f(max(vec3f(0.),rgb),coc);
+}
+// Dilate maximum foreground (near-field) CoC over a 3x3 neighborhood of 8x8 half-res tiles
+// so blurry foreground objects bleed softly across sharp in-focus silhouettes.
+@compute @workgroup_size(8,8)
+fn dof_near_dilate(@builtin(global_invocation_id) gid:vec3u){
+    let tdims=textureDimensions(dof_tile_out);
+    if gid.x>=tdims.x||gid.y>=tdims.y{return;}
+    let idims=vec2i(textureDimensions(image));
+    let base=vec2i(gid.xy)*8;
+    var max_near=0.;
+    for(var oy=-8;oy<16;oy+=2){
+        for(var ox=-8;ox<16;ox+=2){
+            let p=clamp(base+vec2i(ox,oy),vec2i(0),idims-1);
+            let coc=textureLoad(image,p,0).a;
+            max_near=max(max_near,-coc);
+        }
+    }
+    // Exact center-tile stride-1 pass preserves thin foreground strands.
+    for(var oy=0;oy<8;oy++){
+        for(var ox=0;ox<8;ox++){
+            let p=clamp(base+vec2i(ox,oy),vec2i(0),idims-1);
+            let coc=textureLoad(image,p,0).a;
+            max_near=max(max_near,-coc);
+        }
+    }
+    textureStore(dof_tile_out,vec2i(gid.xy),vec4f(max_near,0.,0.,0.));
+}
+struct DofOut{
+    @location(0) near:vec4f,
+    @location(1) far:vec4f,
+}
+fn aperture_scale(angle:f32,blades:f32)->f32{
+    if blades<5.{return 1.;}
+    let sector=TAU/blades;
+    let rel=angle-floor(angle/sector)*sector-sector*.5;
+    return cos(sector*.5)/max(.35,cos(rel));
+}
+// Two-layer golden-angle Vogel disk bokeh gather (separated Near and Far fields).
+@fragment fn dof_bokeh(v:Quad)->DofOut{
+    let uv=v.uv;
+    let dims=vec2f(textureDimensions(image));
+    let inv=1./dims;
+    let c0=textureSampleLevel(image,interpolate_color,uv,0.);
+    let tdims=vec2i(textureDimensions(dof_tile_in));
+    let tile_xy=clamp(vec2i(v.pos.xy)/8,vec2i(0),tdims-1);
+    let tile_near=textureLoad(dof_tile_in,tile_xy,0).r;
+    let far_r=max(0.,c0.a);
+    let near_r=max(tile_near,max(0.,-c0.a));
+    if far_r<.35&&near_r<.35{
+        return DofOut(vec4f(0.),vec4f(c0.rgb,0.));
+    }
+    let blades=f.motion_ctrl.z;
+    let n=select(32u,16u,f.settings.x!=0u);
+    let max_r=max(far_r,near_r);
+    // Half-res texels are 2 output pixels wide.
+    let half_px_scale=.5;
+    var far_sum=select(vec3f(0.),c0.rgb,far_r>=.35);
+    var far_w=select(0.,1.,far_r>=.35);
+    var near_sum=vec3f(0.);
+    var near_w=0.;
+    var near_hits=0.;
+    for(var i=0u;i<n;i++){
+        let ang=f32(i)*2.3999632;
+        let radial=sqrt((f32(i)+.5)/f32(n))*aperture_scale(ang,blades);
+        let dir=vec2f(cos(ang),sin(ang));
+        if far_r>=.35{
+            let d_out=far_r*radial;
+            let tc=clamp(uv+dir*(d_out*half_px_scale)*inv,inv*.5,vec2f(1.)-inv*.5);
+            let s=textureSampleLevel(image,interpolate_color,tc,0.);
+            if s.a>.25{
+                let coc_w=smoothstep(d_out-.85,d_out+.85,s.a);
+                let hi_w=1.+.35*sat(luma(s.rgb)-.9);
+                let w=coc_w*hi_w;
+                far_sum+=s.rgb*w;
+                far_w+=w;
+            }
+        }
+        if near_r>=.35{
+            let d_out=near_r*radial;
+            let tc=clamp(uv+dir*(d_out*half_px_scale)*inv,inv*.5,vec2f(1.)-inv*.5);
+            let s=textureSampleLevel(image,interpolate_color,tc,0.);
+            let tap_near=max(0.,-s.a);
+            if tap_near>.35{
+                let cov=smoothstep(d_out-1.15,d_out+1.15,tap_near);
+                let hi_w=1.+.35*sat(luma(s.rgb)-.9);
+                near_sum+=s.rgb*cov*hi_w;
+                near_w+=cov*hi_w;
+                near_hits+=cov;
+            }
+        }
+    }
+    let far_rgb=select(c0.rgb,far_sum/max(1e-5,far_w),far_w>1e-4);
+    let far_alpha=smoothstep(.35,1.8,far_r);
+    let near_rgb=select(vec3f(0.),near_sum/max(1e-5,near_w),near_w>1e-4);
+    let near_alpha=sat((near_hits/f32(n))*1.65)*smoothstep(.35,1.8,near_r);
+    return DofOut(vec4f(max(vec3f(0.),near_rgb),near_alpha),vec4f(max(vec3f(0.),far_rgb),far_alpha));
 }
 fn transfer(c:vec3f)->vec3f{
     if f.grid_params.w>.5{return c;}
@@ -587,7 +798,11 @@ fn soft_bloom(uv:vec2f)->vec3f{
     let blur=f.aux.x*smoothstep(.36,1.82,abs(pixel.w-distance_to_focus)/max(.1,distance_to_focus));
     var focused=sharp;
     if f.optics.x>0.{
-       focused=lens_gather(uv,pixel,sharp);
+       let coc=signed_confusion(axial_depth(uv,pixel.w));
+       let far_dof=textureSampleLevel(dof_far_tex,interpolate_color,uv,0.);
+       let near_dof=textureSampleLevel(dof_near_tex,interpolate_color,uv,0.);
+       focused=mix(sharp,far_dof.rgb,smoothstep(.35,1.8,coc)*far_dof.a);
+       focused=mix(focused,near_dof.rgb,near_dof.a);
     }else if blur>.004{
        var total=vec3f(0.);
        for(var i=0;i<10;i++){

@@ -63,6 +63,37 @@ impl AutoExposure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct MotionBlur {
+    /// Cinema shutter angle in degrees (180 = half-frame exposure, 0..=360).
+    pub shutter_angle: f32,
+    /// Maximum screen-space gather radius in output pixels (0..=64).
+    pub max_radius_px: f32,
+}
+impl Default for MotionBlur {
+    fn default() -> Self {
+        Self {
+            shutter_angle: 180.0,
+            max_radius_px: 24.0,
+        }
+    }
+}
+impl MotionBlur {
+    pub fn validate(&self) -> Result<()> {
+        range("motionBlur.shutterAngle", self.shutter_angle, 0.0, 360.0)?;
+        range("motionBlur.maxRadiusPx", self.max_radius_px, 0.0, 64.0)?;
+        Ok(())
+    }
+    pub fn blend(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a * (1. - t) + b * t;
+        Self {
+            shutter_angle: mix(self.shutter_angle, other.shutter_angle),
+            max_radius_px: mix(self.max_radius_px, other.max_radius_px),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Grade {
     pub curve: Curve,
     /// EV compensation relative to the current lighting exposure.
@@ -82,6 +113,10 @@ pub struct Grade {
     /// locked-exposure scenes and calibration tests stay exact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_exposure: Option<AutoExposure>,
+    /// Opt-in per-object and camera reconstruction motion blur for live cameras
+    /// and real-time previews. Multi-sample offline film uses physical shutter samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_blur: Option<MotionBlur>,
 }
 impl Default for Grade {
     fn default() -> Self {
@@ -100,6 +135,7 @@ impl Default for Grade {
             sharpen: 0.234,
             grain: 1.,
             auto_exposure: None,
+            motion_blur: None,
         }
     }
 }
@@ -136,6 +172,9 @@ impl Grade {
         if let Some(ae) = &self.auto_exposure {
             ae.validate()?;
         }
+        if let Some(mb) = &self.motion_blur {
+            mb.validate()?;
+        }
         Ok(())
     }
     /// Lerp continuous controls on the same curve. A curve change is a cut.
@@ -166,6 +205,10 @@ impl Grade {
                 (Some(a), Some(b)) => Some(a.blend(b, t)),
                 (a, b) => if t < 0.5 { a } else { b },
             },
+            motion_blur: match (self.motion_blur, other.motion_blur) {
+                (Some(a), Some(b)) => Some(a.blend(b, t)),
+                (a, b) => if t < 0.5 { a } else { b },
+            },
         }
     }
     pub fn auto_exposure_params(&self) -> Vec4 {
@@ -173,6 +216,17 @@ impl Grade {
             Some(ae) => vec4(ae.key, ae.min_exposure, ae.max_exposure, ae.speed),
             None => vec4(0.18, 1.0, 1.0, 0.0),
         }
+    }
+    pub fn motion_blur_params(&self, optics: Option<Optics>) -> Vec4 {
+        let (shutter_deg, max_r) = match self.motion_blur {
+            Some(mb) => (mb.shutter_angle, mb.max_radius_px),
+            None => match optics {
+                Some(o) if o.shutter_angle > 0. => (o.shutter_angle, 24.0),
+                _ => (0.0, 0.0),
+            },
+        };
+        let blades = optics.map_or(0u32, |o| o.blades) as f32;
+        vec4(shutter_deg / 360.0, max_r, blades, 0.0)
     }
 
     /// Compile once per frame, including exposure-independent constants.
@@ -286,6 +340,12 @@ pub struct Optics {
     pub sensor_height_mm: f32,
     #[serde(default = "max_radius")]
     pub max_radius_px: f32,
+    /// Optional polygonal aperture diaphragm blades (0 = circular, 5..=8 = polygon).
+    #[serde(default)]
+    pub blades: u32,
+    /// Optional real-time cinema shutter angle in degrees (0 = off, 0..=360).
+    #[serde(default)]
+    pub shutter_angle: f32,
 }
 fn sensor() -> f32 {
     24.
@@ -300,6 +360,10 @@ impl Optics {
         range("sensorHeightMm", self.sensor_height_mm, 1., 100.)?;
         range("maxRadiusPx", self.max_radius_px, 0., 24.)?;
         range("fov", vertical_degrees, 5., 155.)?;
+        range("shutterAngle", self.shutter_angle, 0., 360.)?;
+        if self.blades != 0 && !(5..=8).contains(&self.blades) {
+            return Err("blades must be 0 (circular) or 5..=8".into());
+        }
         let tan = (vertical_degrees.to_radians() * 0.5).tan();
         let sensor = self.sensor_height_mm * 0.001;
         let f = sensor / (2. * tan);
@@ -316,6 +380,8 @@ impl Optics {
             aperture: mix(self.aperture, other.aperture),
             sensor_height_mm: mix(self.sensor_height_mm, other.sensor_height_mm),
             max_radius_px: mix(self.max_radius_px, other.max_radius_px),
+            blades: if t < 0.5 { self.blades } else { other.blades },
+            shutter_angle: mix(self.shutter_angle, other.shutter_angle),
         }
     }
 }
@@ -369,6 +435,8 @@ mod tests {
             sensor_height_mm: 24.,
             max_radius_px: 12.,
             aperture: 2.,
+            blades: 0,
+            shutter_angle: 0.,
         };
         let a = q.compile(40., 1080.).unwrap();
         let b = Optics { aperture: 4., ..q }.compile(40., 1080.).unwrap();
@@ -424,5 +492,21 @@ mod tests {
             serde_json::from_str(r#"{"autoExposure":{"minExposure":3.0,"maxExposure":1.0}}"#)
                 .unwrap();
         assert!(bad.validate().is_err());
+    }
+    #[test]
+    fn opt_in_motion_blur_and_bokeh_blades_validate_bounds() {
+        let def = Grade::default();
+        assert!(def.motion_blur.is_none());
+        assert_eq!(def.motion_blur_params(None), Vec4::ZERO);
+        let on: Grade = serde_json::from_str(r#"{"motionBlur":{"shutterAngle":180,"maxRadiusPx":24}}"#).unwrap();
+        on.validate().unwrap();
+        assert_eq!(on.motion_blur_params(None), vec4(0.5, 24.0, 0.0, 0.0));
+        let bad_mb: Grade = serde_json::from_str(r#"{"motionBlur":{"shutterAngle":420}}"#).unwrap();
+        assert!(bad_mb.validate().is_err());
+        let hex: Optics = serde_json::from_str(r#"{"focusMeters":4,"aperture":2,"blades":6,"shutterAngle":90}"#).unwrap();
+        hex.compile(40., 1080.).unwrap();
+        assert_eq!(def.motion_blur_params(Some(hex)), vec4(0.25, 24.0, 6.0, 0.0));
+        let bad_blades: Optics = serde_json::from_str(r#"{"focusMeters":4,"aperture":2,"blades":3}"#).unwrap();
+        assert!(bad_blades.compile(40., 1080.).is_err());
     }
 }

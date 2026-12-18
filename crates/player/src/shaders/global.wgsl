@@ -67,6 +67,7 @@ struct Frame {
     domain:vec4f, // light tile xz origin, terrain heightmap xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
     prev_eye:vec4f, // previous frame eye position and volumetric reach
+    motion_ctrl:vec4f, // shutter fraction, max blur px, aperture blades, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
