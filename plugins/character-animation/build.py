@@ -7,7 +7,7 @@ sys.path.insert(0, str(ROOT.parents[1] / 'tools'))
 import guestbuild
 
 NAME = 'character-animation'
-VERSION = '0.4.1'
+VERSION = '0.4.2'
 GRANTS = {'time.tick', 'world.seed', 'components.read', 'components.write',
           'method.read', 'method.write','transform.read','scene.query','body.read','body.actuate','animation.read','animation.write','audio.read'}
 LIMITS = dict(fuel=3900000, hostCalls=8192, memoryPages=5, outputs=3072)

@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT.parents[1]/"tools"))
 import guestbuild as gb
 
-VERSION="0.5.2"
+VERSION="0.5.3"
 PERMISSIONS={"time.tick","body.actuate","body.read","components.read","components.write",
              "navigation.read","controller.read","controller.write","transform.read",
              "method.read","method.write","channel.write","gpu.frame","gpu.storage","gpu.channels","gpu.render","gpu.compute","gpu.scene"}

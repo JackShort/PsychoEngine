@@ -5,7 +5,7 @@ use resolve::{Pool, Request};
 fn fixture() -> Map<String, Vec<u8>> {
     let limits = json!({"fuel":10000,"memoryPages":0,"hostCalls":1,"outputs":0});
     let m = json!({"schema":1,"id":"length","version":"1.0.0","title":"Length","description":"Count arguments",
-        "license":"UNLICENSED","engine":"^0.1.0","targets":["headless","web"],"permissions":[],
+        "license":"UNLICENSED","engine":format!("^{}",env!("CARGO_PKG_VERSION")),"targets":["headless","web"],"permissions":[],
         "capabilities":["count"],"resources":limits,"dependencies":{},"docs":"README.md",
         "examples":["example.psy"],"tests":["cases.json"],"files":["src.wat","README.md","example.psy","cases.json"],
         "wasm":{"entry":"src.wat","manifest":{"abi":1,"profile":"integer-v1","version":"1.0.0",

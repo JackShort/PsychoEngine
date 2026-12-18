@@ -7,7 +7,7 @@ import guestbuild
 import records
 import declarations
 
-VERSION = "0.6.11"
+VERSION = "0.6.12"
 PERMISSIONS = {
     "animation.read","body.actuate","body.read","channel.write","components.read","components.write",
     "method.read","method.write","terrain.sample","time.tick","transform.read","weather.sample",

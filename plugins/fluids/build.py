@@ -143,7 +143,7 @@ def build(p,*,cpu=False,write=True):
                 files.append(f.relative_to(ROOT).as_posix())
     for name in ['build.py','incandescence.py','render.py','fluids.d.ts','METHODS.md']:
         if (ROOT/name).is_file():files.append(name)
-    return guestbuild.package(p,ROOT, license_id="MIT", name='fluids',version='0.3.3',title='Fluids',
+    return guestbuild.package(p,ROOT, license_id="MIT", name='fluids',version='0.3.4',title='Fluids',
         description='Local grid gas, shallow water and FLIP liquid with deterministic point, volume and visibility queries.',
         features=['fluids.gas2d','fluids.gas3d','fluids.shallow','fluids.flip2d','fluids.flip3d',
                   'fluids.thermal','fluids.visibility','fluids.contacts','fluids.transfer'],

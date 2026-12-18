@@ -125,7 +125,7 @@ def build(p):
     declarations=ROOT/"vehicles.d.ts"
     declarations.touch(exist_ok=True)
     guestbuild.package(
-        p, ROOT, license_id="MIT",  name="vehicles", version="0.5.1", title="Vehicles",
+        p, ROOT, license_id="MIT",  name="vehicles", version="0.5.2", title="Vehicles",
         description="Compose wheeled, airborne, amphibious, hover and vacuum rigs with modular force, control and telemetry components.",
         features=["vehicle.suspension","vehicle.tires","vehicle.powertrain","vehicle.brakes",
                   "vehicle.assembly","vehicle.separation","vehicle.thrusters","vehicle.aerofoils","vehicle.hover",

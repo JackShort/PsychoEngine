@@ -299,7 +299,7 @@ def package(p, folder, *, name, title, description, version, features, simulatio
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(data)
     info = dict(schema=1,id=name,version=version,title=title,description=description,
-                license=license_id,engine="^0.1.0",targets=targets,capabilities=features,
+                license=license_id,engine=">=0.1.0, <0.3.0",targets=targets,capabilities=features,
                 permissions=sorted(grants),resources=limits,dependencies={},docs="README.md",
                 examples=["examples/use.psy"],tests=["tests/cases.json"],files=sorted(payloads),
                 wasm=dict(entry=entry,manifest=manifest))

@@ -60,11 +60,11 @@ def run(out):
         for f in files:
             (out / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE / f, out / f)
-    manifest = dict(abi=2, profile="simulation-v2", version="0.3.1",
+    manifest = dict(abi=2, profile="simulation-v2", version="0.3.2",
                     targets=["headless", "web"], imports=[], capabilities=["audio.dsp"],
                     simulation=dict(stateBytes=0), dsp=read("dsp.json"),
                     limits=dict(fuel=0, memoryPages=0, hostCalls=0, outputs=0))
-    meta = dict(schema=1, id="audio", version=manifest["version"], engine="^0.1.0",
+    meta = dict(schema=1, id="audio", version=manifest["version"], engine=">=0.1.0, <0.3.0",
                 title="Audio", description="Edit WAVs, repair loops, analyze mixes, design instruments and compile adaptive scores and room acoustics.",
                 targets=manifest["targets"], license="MIT", permissions=manifest["capabilities"],
                 dependencies={}, capabilities=["audio.edit", "audio.analyze", "audio.synthesize", "audio.arrange", "audio.acoustics"],

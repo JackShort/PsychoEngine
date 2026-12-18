@@ -108,7 +108,7 @@ def run(out):
     info=json.loads(subprocess.check_output(["cargo","metadata","--format-version=1","--no-deps","--offline","--locked"],cwd=BASE/"cook"))
     # Package-only showcase revision. The cooker and its lock stay at 0.12.0.
     cooker=next(p["version"] for p in info["packages"] if p["name"]=="vfx-cook")
-    version="0.12.2" if cooker=="0.12.0" else cooker
+    version="0.12.3" if cooker=="0.12.0" else cooker
     manifest=json.loads((BASE/"sim/manifest.json").read_bytes())
     manifest.update(abi=2,profile="simulation-v2",version=version,targets=["headless","web"],
         capabilities=sorted(set(manifest["capabilities"]+render.grants())),gpu=graph)
@@ -123,7 +123,7 @@ def run(out):
         outputs=["application/json","application/octet-stream","image/png"],
         limits=dict(fuel=1000000000,memoryPages=1024),
         **({"example":example(k)} if example(k) is not None else {})) for k,v in TOOLS.items()}
-    meta=dict(schema=1,id="vfx",version=manifest["version"],engine="^0.1.0",title="Programmable visual effects",
+    meta=dict(schema=1,id="vfx",version=manifest["version"],engine=">=0.1.0, <0.3.0",title="Programmable visual effects",
         description="Editable multi-emitter systems with deterministic simulation, in-game controls and WebGPU presentation.",
         targets=manifest["targets"],license="MIT",permissions=manifest["capabilities"],dependencies={},
         capabilities=["particles.simulate","vfx.author","vfx.inspect","vfx.render"],resources=manifest["limits"],

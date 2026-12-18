@@ -197,7 +197,7 @@ def build(p):
         decl.write_text("")
     package=gb.package(p,ROOT, license_id="MIT", name="destruction",title="Destruction",
         description="Material response, structural bonds, body handoff and debris for prepared geometry.",
-        version="0.11.2",features=["destruction.prepare","destruction.apply","destruction.connections",
+        version="0.11.3",features=["destruction.prepare","destruction.apply","destruction.connections",
                "destruction.release","destruction.restore","destruction.events","destruction.preview",
                "destruction.fields","destruction.debris","destruction.simulate","destruction.bake","destruction.profile","destruction.observe"],
         simulation=schema(),grants=GRANTS,limits=LIMITS,files=sources(),gpu=debris_graph())
