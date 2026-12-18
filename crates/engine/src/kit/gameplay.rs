@@ -8,6 +8,8 @@ const INVENTORY: &str = include_str!("../../../../kits/inventory/1.0.0.json");
 const ITEMS: &str = include_str!("../../../../kits/inventory/example.json");
 const QUEST: &str = include_str!("../../../../kits/quest/1.0.0.json");
 const QUESTS: &str = include_str!("../../../../kits/quest/example.json");
+const DIALOGUE: &str = include_str!("../../../../kits/dialogue/1.0.0.json");
+const TALKS: &str = include_str!("../../../../kits/dialogue/example.json");
 
 fn manifest(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
@@ -36,7 +38,8 @@ fn invoke(p: &Project, library: &str, method: &str, args: Value) -> Result<Value
     Ok(reply["result"].clone())
 }
 /// A library whose exercise method returns {reply,state}. The state is kept
-/// between commands, and a rejected command must leave it untouched.
+/// between commands, and a rejected command must leave it untouched. A world
+/// in the tail holds other kits' states, which exercise returns by name.
 struct Ledger<'a> {
     p: &'a Project,
     library: &'a str,
@@ -54,6 +57,13 @@ impl Ledger<'_> {
         args.extend(self.tail.clone());
         let out = self.call("exercise", Value::Array(args))?;
         self.state = out["state"].clone();
+        if let Some(world) = self.tail.first_mut().filter(|world| world.is_object()) {
+            for kit in ["inventory", "quests"] {
+                if !out[kit].is_null() {
+                    world[kit]["state"] = out[kit].clone();
+                }
+            }
+        }
         Ok(out["reply"].clone())
     }
     fn accept(&mut self, cmd: Value) -> Result<Value> {
@@ -62,10 +72,10 @@ impl Ledger<'_> {
         Ok(reply)
     }
     fn reject(&mut self, cmd: Value, reason: &str) -> Result<()> {
-        let before = self.state.clone();
+        let before = (self.state.clone(), self.tail.clone());
         let reply = self.run(cmd.clone())?;
         ensure!(reply["ok"] == false && reply["reason"] == reason, "{cmd} expected {reason}: {reply}");
-        ensure!(self.state == before, "a rejected command changed the state: {cmd}");
+        ensure!((&self.state, &self.tail) == (&before.0, &before.1), "a rejected command changed the state: {cmd}");
         Ok(())
     }
 }
@@ -609,4 +619,295 @@ fn a_slot_restores_quests_and_replays() -> Result<()> {
         assert_eq!(count(&run, kind), total, "{kind}");
     }
     replays(&p, &mut run)
+}
+
+#[test]
+fn dialogue_manifest_embeds_its_source() {
+    assert_eq!(script(DIALOGUE, "dialogue.rules"), include_str!("../../../../kits/dialogue/rules.psy"));
+}
+
+/// The world a conversation reads and changes: both example catalogs with
+/// their starting states.
+fn world(p: &Project) -> Result<Value> {
+    Ok(json!({"tick":7,
+        "inventory":{"book":manifest(ITEMS),"state":invoke(p, "inventory.rules", "initial", json!([manifest(ITEMS)]))?},
+        "quests":{"book":manifest(QUESTS),"state":invoke(p, "quest.rules", "initial", json!([manifest(QUESTS)]))?}}))
+}
+
+#[test]
+fn dialogue_branches_gate_choices_and_apply_effects() -> Result<()> {
+    let p = blank(&[SAVES, INVENTORY, QUEST, DIALOGUE])?;
+    let book = manifest(TALKS);
+    let call = |method: &str, args: Value| invoke(&p, "dialogue.rules", method, args);
+    let others = json!({"inventory":manifest(ITEMS),"quests":manifest(QUESTS)});
+    assert_eq!(call("inspect", json!([book, others]))?, json!({"ok":true,"issues":[]}));
+    let mut talk = Ledger { p: &p, library: "dialogue.rules", head: vec![book.clone()], state: call("initial", json!([book]))?, tail: vec![world(&p)?] };
+    typed(call("schema", json!([book]))?, &talk.state)?;
+    let view = |talk: &Ledger, locale: &str| call("view", json!([book, talk.state, locale, talk.tail[0]]));
+    let offered = |line: &Value| -> Vec<Value> { line["choices"].as_array().unwrap().iter().map(|c| json!([c["id"], c["enabled"], c["reason"]])).collect() };
+    let pick = |talk: &Ledger, choice: &str| json!({"kind":"choose","choice":choice,"turn":talk.state["turn"]});
+    let held = |talk: &Ledger, id: &str, item: &str| invoke(&p, "inventory.rules", "count", json!([manifest(ITEMS), talk.tail[0]["inventory"]["state"], id, item]));
+    assert_eq!(view(&talk, "en")?["reason"], "closed");
+    talk.reject(json!({"kind":"choose","choice":"ask","turn":0}), "stale")?;
+    talk.reject(json!({"kind":"open","dialogue":"ghost"}), "dialogue")?;
+    let opened = talk.accept(json!({"kind":"open","dialogue":"keeper"}))?;
+    assert_eq!(opened["events"], json!([
+        {"kind":"dialogue.opened","detail":{"dialogue":"keeper","node":"greet"}},
+        {"kind":"dialogue.line","detail":{"dialogue":"keeper","node":"greet","turn":1}}]));
+    talk.reject(json!({"kind":"open","dialogue":"keeper"}), "busy")?;
+    let line = view(&talk, "en")?;
+    assert_eq!((&line["name"], &line["text"], &line["key"]), (&json!("Lamp keeper"), &json!("The lamp is nearly dry. Do you need something?"), &json!("keeper.greet")));
+    assert_eq!(json!(offered(&line)), json!([["ask",true,""],["trade",true,""],["leave",true,""]]));
+    assert_eq!(view(&talk, "es")?["choices"][2]["label"], "Adi\u{f3}s.");
+    assert_eq!(view(&talk, "fr")?["reason"], "locale");
+    // A choice names the turn it was offered on.
+    talk.reject(json!({"kind":"choose","choice":"ask","turn":0}), "stale")?;
+    talk.reject(pick(&talk, "accept"), "choice")?;
+    talk.accept(pick(&talk, "ask"))?;
+    let taken = talk.accept(pick(&talk, "accept"))?;
+    assert_eq!(kinds(&taken), ["dialogue.chosen", "quest.started", "dialogue.line"]);
+    assert_eq!((&talk.state["node"], &talk.state["flags"]["met"]), (&json!("briefed"), &json!(true)));
+    assert_eq!(talk.tail[0]["quests"]["state"]["quests"]["lamp"]["started"], 7);
+    // A node without choices offers one way on, which here ends the talk.
+    assert_eq!(view(&talk, "en")?["choices"], json!([{"id":"continue","key":"leave","label":"Goodbye.","enabled":true,"reason":"","detail":""}]));
+    let ended = talk.accept(pick(&talk, "continue"))?;
+    assert_eq!((kinds(&ended), &ended["closed"], &talk.state["dialogue"]), (vec!["dialogue.chosen", "dialogue.closed"], &json!(true), &json!("")));
+    // The entry now depends on the quest, and the delivery is not ready.
+    assert_eq!(talk.accept(json!({"kind":"open","dialogue":"keeper"}))?["node"], "waiting");
+    assert_eq!(json!(offered(&view(&talk, "en")?)), json!([["deliver",false,"stage"],["trade",true,""],["leave",true,""]]));
+    talk.reject(pick(&talk, "deliver"), "stage")?;
+    talk.accept(pick(&talk, "trade"))?;
+    // Every effect of a choice applies or none does. With an empty stall the
+    // coins would move before the herb fails, so nothing may change.
+    let stocked = talk.tail.clone();
+    let bare = invoke(&p, "inventory.rules", "exercise", json!([manifest(ITEMS), stocked[0]["inventory"]["state"], {"kind":"remove","holder":"merchant","item":"herb","count":20}]))?;
+    talk.tail[0]["inventory"]["state"] = bare["state"].clone();
+    assert_eq!(view(&talk, "en")?["choices"][0], json!({"id":"buy","key":"buy","label":"Buy a herb.","enabled":false,"reason":"insufficient","detail":"herb"}));
+    talk.reject(pick(&talk, "buy"), "insufficient")?;
+    talk.tail = stocked;
+    let bought = talk.accept(pick(&talk, "buy"))?;
+    assert_eq!(kinds(&bought), ["dialogue.chosen", "inventory.changed", "inventory.changed", "inventory.changed", "inventory.changed", "quest.progress", "dialogue.line"]);
+    talk.accept(pick(&talk, "buy"))?;
+    let third = talk.accept(pick(&talk, "buy"))?;
+    assert!(kinds(&third).contains(&"quest.stage"));
+    assert_eq!((held(&talk, "hero", "coin")?, held(&talk, "hero", "herb")?, held(&talk, "merchant", "coin")?), (json!(6), json!(3), json!(46)));
+    assert_eq!((&talk.state["counters"]["bought"], &talk.state["visits"]["keeper"]["shop"]), (&json!(3), &json!(4)));
+    talk.accept(pick(&talk, "back"))?;
+    talk.accept(json!({"kind":"open","dialogue":"keeper"}))?;
+    let paid = talk.accept(pick(&talk, "deliver"))?;
+    assert_eq!(paid["rewards"], json!([{"quest":"lamp","reward":{"coin":20}}]));
+    assert!(kinds(&paid).contains(&"quest.completed"));
+    assert_eq!((held(&talk, "hero", "herb")?, &talk.tail[0]["quests"]["state"]["quests"]["lamp"]["status"]), (json!(0), &json!("completed")));
+    // Hidden choices appear only while their condition holds.
+    assert_eq!(json!(offered(&view(&talk, "en")?)), json!([["gate",true,""],["gift",true,""],["leave",true,""]]));
+    talk.accept(pick(&talk, "gift"))?;
+    assert_eq!((held(&talk, "hero", "letter")?, &talk.state["flags"]["gifted"], &talk.state["visits"]["keeper"]["thanks"]), (json!(1), &json!(true), &json!(2)));
+    assert_eq!(json!(offered(&view(&talk, "en")?)), json!([["gate",true,""],["leave",true,""]]));
+    talk.reject(pick(&talk, "gift"), "flag")?;
+    talk.accept(pick(&talk, "gate"))?;
+    assert_eq!(talk.tail[0]["quests"]["state"]["quests"]["gate"]["status"], "active");
+    // Walking away closes the talk without choosing.
+    assert_eq!(kinds(&talk.accept(json!({"kind":"close"}))?), ["dialogue.closed"]);
+    talk.reject(json!({"kind":"close"}), "closed")?;
+    talk.reject(json!({"kind":"sing"}), "command")?;
+    let history = talk.state["history"].as_array().unwrap();
+    assert_eq!(history.len(), 11);
+    assert_eq!(history[10], json!({"tick":7,"dialogue":"keeper","node":"thanks","choice":"gate","next":"warned"}));
+    assert_eq!(talk.accept(json!({"kind":"open","dialogue":"keeper"}))?["node"], "thanks");
+    assert_eq!(json!(offered(&view(&talk, "en")?)), json!([["leave",true,""]]));
+    typed(call("schema", json!([book]))?, &talk.state)?;
+    // Without a world, a choice that needs one is closed and says so.
+    let mut alone = Ledger { p: &p, library: "dialogue.rules", head: vec![book.clone()], state: call("initial", json!([book]))?, tail: vec![] };
+    assert_eq!(alone.accept(json!({"kind":"open","dialogue":"keeper"}))?["node"], "greet");
+    alone.accept(pick(&alone, "ask"))?;
+    assert_eq!(call("view", json!([book, alone.state, "en"]))?["choices"][0]["detail"], "quests");
+    alone.reject(pick(&alone, "accept"), "world")
+}
+
+#[test]
+fn dialogue_conditions_read_flags_visits_inventory_and_quests() -> Result<()> {
+    let p = blank(&[SAVES, INVENTORY, QUEST, DIALOGUE])?;
+    let call = |method: &str, args: Value| invoke(&p, "dialogue.rules", method, args);
+    let gate = |id: &str, when: Value| json!({"id":id,"label":"go","when":when});
+    let book = json!({"version":1,"flags":{"seen":false},"counters":{"knocks":2},"locales":{"en":{"door":"A door.","go":"Go."}},
+        "dialogues":{"door":{"entry":"hall","nodes":{"hall":{"text":"door","choices":[
+            gate("flag", json!({"not":{"flag":{"id":"seen"}}})),
+            gate("counter", json!({"counter":{"id":"knocks","min":2,"max":2}})),
+            gate("few", json!({"counter":{"id":"knocks","min":3}})),
+            gate("visited", json!({"visited":{"node":"hall","min":2}})),
+            gate("item", json!({"item":{"holder":"hero","item":"coin","count":12}})),
+            gate("poor", json!({"item":{"holder":"hero","item":"coin","count":13}})),
+            {"id":"under","label":"go","effects":[{"add":{"counter":"knocks","amount":-3}}]},
+            {"id":"yard","label":"go","next":"yard"}
+        ]},"yard":{"text":"door","choices":[
+            gate("room", json!({"room":{"holder":"hero","item":"anvil"}})),
+            gate("worn", json!({"worn":{"holder":"merchant","slot":"hand","item":"sword"}})),
+            gate("bare", json!({"worn":{"holder":"hero","slot":"hand"}})),
+            gate("quest", json!({"any":[{"quest":{"id":"gate","is":"available"}},{"quest":{"id":"gate","is":"locked"}}]})),
+            gate("stage", json!({"stage":{"quest":"lamp","id":"gather"}})),
+            gate("objective", json!({"all":[{"objective":{"quest":"lamp","id":"herbs","min":2}},{"not":{"objective":{"quest":"lamp","id":"herbs"}}}]})),
+            {"id":"again","label":"go","next":"hall","effects":[{"add":{"counter":"knocks","amount":-2}},{"set":{"flag":"seen","value":true}}]}
+        ]}}}}});
+    let others = json!({"inventory":manifest(ITEMS),"quests":manifest(QUESTS)});
+    assert_eq!(call("inspect", json!([book, others]))?, json!({"ok":true,"issues":[]}));
+    let mut around = world(&p)?;
+    let lamp = json!([manifest(QUESTS), around["quests"]["state"], {"kind":"start","quest":"lamp"}, 1]);
+    around["quests"]["state"] = invoke(&p, "quest.rules", "exercise", lamp)?["state"].clone();
+    let herbs = json!([manifest(QUESTS), around["quests"]["state"], {"kind":"notify","signal":"herb.picked","amount":2}, 2]);
+    around["quests"]["state"] = invoke(&p, "quest.rules", "exercise", herbs)?["state"].clone();
+    let mut talk = Ledger { p: &p, library: "dialogue.rules", head: vec![book.clone()], state: call("initial", json!([book]))?, tail: vec![around] };
+    talk.accept(json!({"kind":"open","dialogue":"door"}))?;
+    let open = |talk: &Ledger| -> Result<Vec<String>> {
+        let line = call("view", json!([book, talk.state, "en", talk.tail[0]]))?;
+        Ok(line["choices"].as_array().unwrap().iter().map(|c| format!("{}:{}", c["id"].as_str().unwrap(), c["reason"].as_str().unwrap())).collect())
+    };
+    assert_eq!(open(&talk)?, ["flag:", "counter:", "few:counter", "visited:visited", "item:", "poor:item", "under:counter", "yard:"]);
+    talk.reject(json!({"kind":"choose","choice":"under","turn":1}), "counter")?;
+    talk.accept(json!({"kind":"choose","choice":"yard","turn":1}))?;
+    assert_eq!(open(&talk)?, ["room:room", "worn:", "bare:worn", "quest:", "stage:", "objective:", "again:"]);
+    talk.accept(json!({"kind":"choose","choice":"again","turn":2}))?;
+    assert_eq!(open(&talk)?[..4], ["flag:not", "counter:counter", "few:counter", "visited:"]);
+    // The way back would take the counter below zero, so it is closed too.
+    talk.accept(json!({"kind":"choose","choice":"yard","turn":3}))?;
+    assert_eq!(open(&talk)?[6], "again:counter");
+    Ok(())
+}
+
+#[test]
+fn dialogue_catalogs_and_saved_sections_are_checked() -> Result<()> {
+    let p = blank(&[SAVES, INVENTORY, QUEST, DIALOGUE])?;
+    let book = manifest(TALKS);
+    let call = |method: &str, args: Value| invoke(&p, "dialogue.rules", method, args);
+    let others = json!({"inventory":manifest(ITEMS),"quests":manifest(QUESTS)});
+    let codes = |edit: &dyn Fn(&mut Value)| -> Result<Vec<String>> {
+        let mut bad = book.clone();
+        edit(&mut bad);
+        let report = call("inspect", json!([bad, others]))?;
+        ensure!(report["ok"] == false, "accepted a broken catalog");
+        Ok(report["issues"].as_array().unwrap().iter().map(|i| format!("{}:{}", i["code"].as_str().unwrap(), i["path"].as_str().unwrap())).collect())
+    };
+    let nodes = |b: &mut Value| b["dialogues"]["keeper"]["nodes"].take();
+    assert_eq!(codes(&|b| b["version"] = json!(2))?, ["version:version"]);
+    assert_eq!(codes(&|b| { b["locales"]["es"].as_object_mut().unwrap().remove("keeper.shop"); })?, ["locale:keeper.shop.es"]);
+    assert_eq!(codes(&|b| b["flags"]["met"] = json!(0))?, ["flag:met"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["entry"] = json!("nowhere"))?, ["entry:keeper"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["nodes"]["greet"]["choices"][0]["next"] = json!("ghost"))?, ["target:keeper.greet.ask"]);
+    assert_eq!(codes(&|b| { let mut n = nodes(b); n["greet"]["choices"][0]["next"] = json!("shop"); n["offer"]["choices"][1]["next"] = json!("offer"); b["dialogues"]["keeper"]["nodes"] = n; })?,
+        ["unreachable:keeper.briefed", "unreachable:keeper.offer"]);
+    // A loop is fine while some path leaves it.
+    assert_eq!(codes(&|b| { let mut n = nodes(b); n["shop"]["choices"][1]["next"] = json!("shop"); b["dialogues"]["keeper"]["nodes"] = n; })?, ["no_exit:keeper.shop"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["nodes"]["greet"]["choices"][1]["id"] = json!("ask"))?, ["choice:keeper.greet.ask"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["nodes"]["briefed"]["next"] = json!("lost"))?, ["target:keeper.briefed.continue"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["nodes"]["offer"]["choices"][0]["effects"] = json!([{"start":{"quest":"ghost"}},{"set":{"flag":"ghost","value":true}},{"dance":{}}]))?,
+        ["quest:keeper.offer.accept.effects.0", "flag:keeper.offer.accept.effects.1", "effect:keeper.offer.accept.effects.2"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["nodes"]["shop"]["choices"][0]["effects"] = json!([{"move":{"from":"hero","to":"ghost","item":"gem","count":0}},{"add":{"counter":"bought","amount":0}},{"progress":{"quest":"lamp","objective":"ghost"}}]))?,
+        ["holder:keeper.shop.buy.effects.0", "item:keeper.shop.buy.effects.0", "quantity:keeper.shop.buy.effects.0", "counter:keeper.shop.buy.effects.1", "objective:keeper.shop.buy.effects.2"]);
+    assert_eq!(codes(&|b| b["dialogues"]["keeper"]["nodes"]["waiting"]["choices"][0]["when"] = json!({"all":[{"stage":{"quest":"lamp","id":"ghost"}},{"quest":{"id":"lamp","is":"done"}},{"worn":{"holder":"hero","slot":"head"}},{"flag":{"id":"met"},"extra":1}]}))?,
+        ["stage:keeper.waiting.deliver.all0", "status:keeper.waiting.deliver.all1", "slot:keeper.waiting.deliver.all2", "condition:keeper.waiting.deliver.all3"]);
+    // Without the other catalogs only the dialogue's own references are checked.
+    assert_eq!(call("inspect", json!([book]))?, json!({"ok":true,"issues":[]}));
+    let mut talk = Ledger { p: &p, library: "dialogue.rules", head: vec![book.clone()], state: call("initial", json!([book]))?, tail: vec![world(&p)?] };
+    talk.accept(json!({"kind":"open","dialogue":"keeper"}))?;
+    talk.accept(json!({"kind":"choose","choice":"trade","turn":1}))?;
+    let section = call("save", json!([talk.state]))?;
+    assert_eq!(section, json!({"version":1,"data":talk.state}));
+    assert_eq!(call("contract", json!([]))?, json!({"version":1,"migrations":[]}));
+    let back = call("restore", json!([book, section]))?;
+    assert_eq!(back["state"], talk.state);
+    assert_eq!(back["events"], json!([{"kind":"dialogue.restored","detail":{"dialogue":"keeper","node":"shop"}}]));
+    let broken = |edit: &dyn Fn(&mut Value)| -> Result<Value> {
+        let mut bad = section.clone();
+        edit(&mut bad);
+        let reply = call("restore", json!([book, bad]))?;
+        ensure!(reply["ok"] == false, "restored a broken section");
+        Ok(reply["reason"].clone())
+    };
+    assert_eq!(broken(&|s| s["version"] = json!(2))?, "newer");
+    assert_eq!(broken(&|s| s["data"] = json!([]))?, "section");
+    assert_eq!(broken(&|s| s["data"]["turn"] = json!(-1))?, "state");
+    assert_eq!(broken(&|s| s["data"]["node"] = json!("cellar"))?, "node");
+    assert_eq!(broken(&|s| s["data"]["dialogue"] = json!(""))?, "node");
+    assert_eq!(broken(&|s| s["data"]["flags"]["extra"] = json!(true))?, "flag");
+    assert_eq!(broken(&|s| s["data"]["counters"]["bought"] = json!(1.5))?, "counter");
+    assert_eq!(broken(&|s| { s["data"]["visits"]["keeper"].as_object_mut().unwrap().remove("shop"); })?, "dialogue");
+    assert_eq!(broken(&|s| s["data"]["history"][0]["tick"] = json!("soon"))?, "history");
+    Ok(())
+}
+
+#[test]
+fn a_slot_restores_inventory_quests_and_dialogue_together() -> Result<()> {
+    let mut p = blank(&[SAVES, INVENTORY, QUEST, DIALOGUE])?;
+    let game = format!("const items={ITEMS}\nconst tasks={QUESTS}\nconst book={TALKS}\n{}", include_str!("../../../../kits/dialogue/example.psy"));
+    let opening = json!({"locale":"en","last":"",
+        "inventory":invoke(&p, "inventory.rules", "initial", json!([manifest(ITEMS)]))?,
+        "quests":invoke(&p, "quest.rules", "initial", json!([manifest(QUESTS)]))?,
+        "talk":invoke(&p, "dialogue.rules", "initial", json!([manifest(TALKS)]))?,
+        "saves":invoke(&p, "saves.slots", "initial", json!([]))?});
+    let mut run = start(&mut p, &game, opening.clone())?;
+    let say = |run: &mut Run, choice: &str| -> Result<()> {
+        let turn = state(run)["talk"]["turn"].clone();
+        send(run, json!({"type":"dialogue","kind":"choose","choice":choice,"turn":turn}))?;
+        ensure!(state(run)["last"] == "ok", "{choice} was refused: {}", state(run)["last"]);
+        Ok(())
+    };
+    let greet = |run: &mut Run| send(run, json!({"type":"dialogue","kind":"open","dialogue":"keeper"}));
+    assert_eq!(ui(&run)["line"], Value::Null);
+    greet(&mut run)?;
+    for choice in ["ask", "accept", "continue"] {
+        say(&mut run, choice)?;
+    }
+    greet(&mut run)?;
+    for choice in ["trade", "buy", "buy"] {
+        say(&mut run, choice)?;
+    }
+    // Saved in the middle of the conversation, two herbs into the errand.
+    send(&mut run, json!({"type":"saves","kind":"write","slot":"stall","label":"At the stall"}))?;
+    let kept = state(&run).clone();
+    let line = ui(&run)["line"].clone();
+    assert_eq!((&line["node"], &line["text"]), (&json!("shop"), &json!("Two coins a herb.")));
+    assert_eq!(kept["quests"]["quests"]["lamp"]["counts"]["herbs"], 2);
+    for choice in ["buy", "back"] {
+        say(&mut run, choice)?;
+    }
+    greet(&mut run)?;
+    say(&mut run, "deliver")?;
+    // The reward arrives as data and this game pays it into the pack.
+    let coins = |run: &Run| ui(run)["pack"]["stacks"].as_array().unwrap().iter().find(|s| s["item"] == "coin").unwrap()["count"].clone();
+    assert_eq!(coins(&run), 26);
+    assert_eq!(ui(&run)["journal"][1]["status"], "completed");
+    say(&mut run, "gift")?;
+    send(&mut run, json!({"type":"locale","locale":"es"}))?;
+    assert_eq!(ui(&run)["line"]["name"], "Farolera");
+    let turn = state(&run)["talk"]["turn"].clone();
+    send(&mut run, json!({"type":"dialogue","kind":"choose","choice":"gift","turn":turn}))?;
+    assert_eq!(state(&run)["last"], "flag");
+    // One slot puts all three kits back where they were.
+    send(&mut run, json!({"type":"saves","kind":"load","slot":"stall"}))?;
+    for part in ["inventory", "quests", "talk"] {
+        assert_eq!(state(&run)[part], kept[part], "{part}");
+    }
+    assert_eq!((&ui(&run)["line"]["node"], coins(&run)), (&json!("shop"), json!(8)));
+    say(&mut run, "buy")?;
+    assert_eq!(ui(&run)["journal"][1]["stage"], "deliver");
+    send(&mut run, json!({"type":"saves","kind":"exportSlot","slot":"stall"}))?;
+    let document = ui(&run)["document"].clone();
+    assert_eq!(document["sections"].as_object().unwrap().keys().collect::<Vec<_>>(), ["dialogue", "inventory", "quest"]);
+    for (kind, total) in [("game.dialogue.opened", 3), ("game.dialogue.chosen", 11), ("game.dialogue.closed", 2), ("game.dialogue.restored", 1),
+        ("game.quest.started", 1), ("game.quest.completed", 1), ("game.quest.restored", 1), ("game.inventory.restored", 1), ("game.saves.loaded", 1)] {
+        assert_eq!(count(&run, kind), total, "{kind}");
+    }
+    replays(&p, &mut run)?;
+    // A second run takes the document as input and resumes the same line.
+    let mut second = start(&mut p, &game, opening)?;
+    send(&mut second, json!({"type":"saves","kind":"importSlot","document":document}))?;
+    send(&mut second, json!({"type":"saves","kind":"load","slot":"stall"}))?;
+    for part in ["inventory", "quests", "talk"] {
+        assert_eq!(state(&second)[part], kept[part], "{part}");
+    }
+    say(&mut second, "buy")?;
+    say(&mut second, "back")?;
+    greet(&mut second)?;
+    say(&mut second, "deliver")?;
+    assert_eq!(ui(&second)["journal"][1]["status"], "completed");
+    replays(&p, &mut second)
 }

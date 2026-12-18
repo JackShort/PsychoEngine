@@ -35,5 +35,6 @@ These kits ship as [libraries](libraries.md) in the same package format. Each pa
 | [saves](saves.md) | `saves.slots` | Named save slots with versioned sections, migrations and portable documents. |
 | [inventory](inventory.md) | `inventory.rules` | Items in stacks, slot and weight capacity, equipment slots and transfers between holders. |
 | [quest](quests.md) | `quest.rules` | Staged objectives, prerequisites, completion, failure, time limits and progress queries. |
+| [dialogue](dialogue.md) | `dialogue.rules` | Branching lines and choices with conditions and effects over flags, inventories and quests. |
 
 Run `python3 tests/kits.py --browser` to exercise an independent author, a conflicting project, a real consumer, replay assertions in native and browser players, validation failures, a custom override and rollback. `python3 tests/agent.py --socket --browser` also exercises CLI and MCP package management for the older declarative component and order-filter format. The local distribution path has no hosted registry dependency.
