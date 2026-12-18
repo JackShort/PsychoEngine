@@ -92,11 +92,12 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
  let shadow=fs.is_none()||fs==Some("cutout")||fs==Some("visual_cutout");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
  let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"));let transparent=fs==Some("transparent");
+ let bloom_up=fs==Some("bloom_up");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
-     let blend=slot<2&&(particles||transparent);
+     let blend=(slot<2&&(particles||transparent))||(slot==0&&bloom_up);
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
      let writes=if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};

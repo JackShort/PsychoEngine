@@ -853,6 +853,13 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    }
    base*=1.-.19*wetness;
    rough=mix(rough,max(.118,rough*.384),wetness);
+   // Tokuyoshi-Kaplanyan geometric specular anti-aliasing: widen effective
+   // specular roughness by screen-space normal variance while keeping `rough`
+   // exact for material diagnostics.
+   let dndu=dpdx(n);
+   let dndv=dpdy(n);
+   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   let spec_rough=sqrt(clamp(rough*rough+min(2.*spec_var,.18),.0016,1.));
    // Gather first so sun, shadow and local light results need not stay
    // live across the eight probe taps.
    var bounce=vec3f(.296,.321,.351);
@@ -900,41 +907,42 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    if layer.family==2u||layer.family==3u||layer.family==4u{
        f0=mix(f0,vec3f(layer.reflectance),layer.weight);
    }
-   let local=local_brdf(v.p,n,gn,V,f0,rough);
+   let local=local_brdf(v.p,n,gn,V,f0,spec_rough);
    let diffuse=base*(1.-metal*.698);
    var direct=diffuse*(sun*shade*lambert+local.diffuse)*.31831;
    var gi=diffuse*bounce*ao;
    if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);}
    let reflected=reflect(-V,n);let nv=sat(select(leaf_dot,abs(leaf_dot),canopy));
    var distant=vec3f(0.);
-   if f.sky.x>.5{distant=environment_lobe(reflected,rough);}
+   if f.sky.x>.5{distant=environment_lobe(reflected,spec_rough);}
    else{distant=sky_light(reflected);}
    let sky_visibility=select(sat(.18+reflected.y*.897),1.,f.trail.w>.5&&f.sky.w>.5);
    var env_ref=mix(bounce*.57,distant*.526,sky_visibility);
    let fresnel=f0+(1.-f0)*pow(1.-nv,5.);
-   var split=fresnel*(1.-rough*.72);
+   var split=fresnel*(1.-spec_rough*.72);
    if f.sky.w>.5{
        env_ref=mix(bounce,distant,sky_visibility);
-       split=environment_brdf(nv,rough,f0);
+       split=environment_brdf(nv,spec_rough,f0);
    }
-   let local_env=local_environment(v.p,reflected,rough);
+   let local_env=local_environment(v.p,reflected,spec_rough);
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
-   let brdf=local.glossy+specular(n,V,f.sun.xyz,f0,rough)*sun*shade;
+   let brdf=local.glossy+specular(n,V,f.sun.xyz,f0,spec_rough)*sun*shade;
    var spec=(brdf+split*env_ref*ao)*select(1.,.244+wetness*.648,kind==1u||organic);
    // Thin layers are evaluated in the lighting pass. Their contributions
    // stay separate in the direct, indirect and specular diagnostics.
    if model_slot&&layer.family==1u {
+       let coat_r=sqrt(clamp(layer.rough*layer.rough+min(2.*spec_var,.18),.0016,1.));
        let coat_f=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
        let beneath=1.-layer.weight*coat_f;
        var sky_coat=far_env;
-       if f.sky.x>.5{sky_coat=environment_lobe(reflected,layer.rough);}
-       let coat_env=local_environment(v.p,reflected,layer.rough);
+       if f.sky.x>.5{sky_coat=environment_lobe(reflected,coat_r);}
+       let coat_env=local_environment(v.p,reflected,coat_r);
        sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
-       var coat_weight=vec3f(coat_f*(1.-layer.rough*.72));
-       if f.sky.w>.5{coat_weight=environment_brdf(nv,layer.rough,vec3f(layer.reflectance));}
-       let highlight=specular(n,V,f.sun.xyz,vec3f(layer.reflectance),layer.rough)*sun*shade;
-       let lamps=local_brdf(v.p,n,gn,V,vec3f(layer.reflectance),layer.rough);
+       var coat_weight=vec3f(coat_f*(1.-coat_r*.72));
+       if f.sky.w>.5{coat_weight=environment_brdf(nv,coat_r,vec3f(layer.reflectance));}
+       let highlight=specular(n,V,f.sun.xyz,vec3f(layer.reflectance),coat_r)*sun*shade;
+       let lamps=local_brdf(v.p,n,gn,V,vec3f(layer.reflectance),coat_r);
        direct*=beneath;
        gi*=beneath;
        spec=spec*beneath+layer.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);

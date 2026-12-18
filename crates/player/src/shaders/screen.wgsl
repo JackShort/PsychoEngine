@@ -153,67 +153,190 @@ fn shafts(uv:vec2f)->vec3f{
    }
    return vec4f(max(vec3f(0.),c),select(d,air_limit,air_limit>.0&&hydro_enabled()));
 }
-fn history_bounds(c:vec4f,uv:vec2f)->mat3x4f{
-   let px=1./f.screen.xy;
-   let a=textureSampleLevel(image,interpolate_color,uv+vec2f(px.x,0.),0.);
-   let b=textureSampleLevel(image,interpolate_color,uv-vec2f(px.x,0.),0.);
-   let e=textureSampleLevel(image,interpolate_color,uv+vec2f(0.,px.y),0.);
-   let h=textureSampleLevel(image,interpolate_color,uv-vec2f(0.,px.y),0.);
-   let lo=min(c,min(min(a,b),min(e,h)));let hi=max(c,max(max(a,b),max(e,h)));
-   // Correct some of the bilinear reconstruction blur at fractional
-   // texel phases. Keep the edge sign and constrain the compensation
-   // to the actual local contrast, including thin geometry.
-   let phase=fract(uv*f.screen.xy-.5);
-   let gain=phase*(1.-phase);
-   let correction=(2.*c-a-b)*gain.x+(2.*c-e-h)*gain.y;
-   return mat3x4f(lo,hi,correction);
+fn rgb_to_ycocg(c:vec3f)->vec3f{
+    return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);
+}
+fn ycocg_to_rgb(c:vec3f)->vec3f{
+    let t=c.x-c.z;
+    return max(vec3f(0.),vec3f(t+c.y,c.x+c.z,t-c.y));
+}
+fn taa_tonemap(c:vec3f)->vec3f{
+    let m=max(c.r,max(c.g,c.b));
+    return c/(1.+m);
+}
+fn taa_untonemap(c:vec3f)->vec3f{
+    let m=max(c.r,max(c.g,c.b));
+    return c/max(1e-4,1.-m);
+}
+fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
+    let center=.5*(aabb_max+aabb_min);
+    let extent=max(.5*(aabb_max-aabb_min),vec3f(1e-5));
+    let v_clip=q-center;
+    let v_unit=v_clip/extent;
+    let a_unit=abs(v_unit);
+    let ma=max(a_unit.x,max(a_unit.y,a_unit.z));
+    if ma>1.{return center+v_clip/ma;}
+    return q;
+}
+// 5-tap optimized Catmull-Rom bicubic history lookup (preserves edge sharpness
+// across subpixel camera pans and render-scale upscaling).
+fn sample_history_cr(uv:vec2f)->vec3f{
+    let dim=f.screen.zw;
+    let inv=1./dim;
+    let pos=uv*dim;
+    let tc1=floor(pos-.5)+.5;
+    let t=pos-tc1;
+    let w0=t*(-.5+t*(1.-.5*t));
+    let w1=1.+t*t*(-2.5+1.5*t);
+    let w2=t*(.5+t*(2.-1.5*t));
+    let w3=t*t*(-.5+.5*t);
+    let w12=w1+w2;
+    let off12=w2/max(w12,vec2f(1e-5));
+    let half_px=inv*.5;
+    let tc0=clamp((tc1-1.)*inv,half_px,vec2f(1.)-half_px);
+    let tc3=clamp((tc1+2.)*inv,half_px,vec2f(1.)-half_px);
+    let tc12=clamp((tc1+off12)*inv,half_px,vec2f(1.)-half_px);
+    var r=vec3f(0.);
+    r+=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.).rgb*(w12.x*w0.y);
+    r+=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.).rgb*(w0.x*w12.y);
+    r+=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc12.y),0.).rgb*(w12.x*w12.y);
+    r+=textureSampleLevel(history,interpolate_color,vec2f(tc3.x,tc12.y),0.).rgb*(w3.x*w12.y);
+    r+=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc3.y),0.).rgb*(w12.x*w3.y);
+    let norm=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
+    return max(vec3f(0.),r/max(1e-5,norm));
 }
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
+    let px=1./f.screen.xy;
     let current=textureSampleLevel(image,interpolate_color,uv,0.);
-    let movement=textureSampleLevel(vectors,interpolate_color,uv,0.);
-    let old=uv-movement.xy-f.aux.zw*vec2f(.5,-.5);
+    // 3x3 neighborhood stats in tone-mapped YCoCg + closest-depth velocity dilation.
+    let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),current.rgb)));
+    var m1=c_y;var m2=c_y*c_y;
+    var lo_y=c_y;var hi_y=c_y;
+    var min_d=current.w;var max_d=current.w;
+    var best_uv=uv;
+    var cross_x=vec3f(0.);var cross_y=vec3f(0.);
+    var cross_lo=current.rgb;var cross_hi=current.rgb;
+    for(var oy=-1;oy<=1;oy++){
+        for(var ox=-1;ox<=1;ox++){
+            if ox==0&&oy==0{continue;}
+            let su=clamp(uv+vec2f(f32(ox),f32(oy))*px,px*.5,vec2f(1.)-px*.5);
+            let s=textureSampleLevel(image,interpolate_color,su,0.);
+            let sy=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),s.rgb)));
+            m1+=sy;m2+=sy*sy;
+            lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
+            if s.w<min_d{min_d=s.w;best_uv=su;}
+            max_d=max(max_d,s.w);
+            if oy==0{cross_x+=s.rgb;cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);}
+            if ox==0{cross_y+=s.rgb;cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);}
+        }
+    }
+    let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
+    let movement_near=textureSampleLevel(vectors,interpolate_color,best_uv,0.);
+    let velocity=movement_near.xy;
+    let reactive=max(movement_center.z,movement_near.z*.5);
+    let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
     let content=textureSampleLevel(history,interpolate_color,old,0.);
-    let bounds=history_bounds(current,uv);
-    let lo=bounds[0];let hi=bounds[1];
+    let hist_rgb=sample_history_cr(old);
 
     let screen_motion=length((old-v.uv)*f.screen.xy);
     let tolerance=max(.32,current.w*.046);
     let stale=abs(current.w-content.w)>tolerance;
-    // Geometry thinner than one pixel can alternate between two real
-    // surfaces across jitter phases. Keep only history supported by the
-    // current footprint, and only while the projection is nearly still.
-    let edge=hi.w-lo.w>tolerance;
-    // At rest the four bilinear taps can all miss the source depth of a
-    // thin edge at a previous jitter phase. Expand only by the local span.
-    // On a moving edge keep the original rejection threshold.
-    let margin=tolerance+(hi.w-lo.w)*.7*(1.-smoothstep(.012,.32,screen_motion));
-    let support=content.w>=lo.w-margin&&content.w<=hi.w+margin;
-    let adjacent=select(0.,1.-smoothstep(.25,1.45,screen_motion),edge&&support&&any(f.lens.yz!=vec2f(0.)));
-    let base=(.883-movement.z*.57)*(.394+.606*exp(-.083*screen_motion));
-    // Reduce shimmer in a stationary footprint without prolonging the
-    // history of high-reactivity, transparent or moving surfaces.
+    let edge=max_d-min_d>tolerance;
+    let margin=tolerance+(max_d-min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
+    let support=content.w>=min_d-margin&&content.w<=max_d+margin;
+    let jittered=any(f.lens.yz!=vec2f(0.));
+    let adjacent=select(0.,1.-smoothstep(.25,1.45,screen_motion),edge&&support&&jittered);
+    let base=(.89-reactive*.55)*(.42+.58*exp(-.078*screen_motion));
     let stable=select(0.,(1.-smoothstep(.012,.3,screen_motion))*
-        (1.-smoothstep(.62,.91,movement.z)),any(f.lens.yz!=vec2f(0.)));
-    let still=stable*(1.-saturate(movement.z));
-    let relaxed=.006+still*(.003+.06*(hi.rgb-lo.rgb));
-    let filtered=clamp(content.rgb,lo.rgb-relaxed,hi.rgb+relaxed);
-    let weight=mix(select(mix(base,.87,stable),0.,stale),mix(.91-.14*movement.z,.842,stable),adjacent);
+        (1.-smoothstep(.62,.91,reactive)),jittered);
+    let still=stable*(1.-saturate(reactive));
+    let weight=mix(select(mix(base,.885,stable),0.,stale),mix(.915-.14*reactive,.86,stable),adjacent);
     let k=select(weight,0.,any(abs(old-.5)>vec2f(.5))||f.settings.y>0u);
+    if k<=0.{return current;}
+
+    // Variance clipping in tone-mapped YCoCg space (Karis-weighted).
+    let mean=m1*(1./9.);
+    let sigma=sqrt(max(vec3f(0.),m2*(1./9.)-mean*mean));
     let moving=smoothstep(.05,1.7,screen_motion);
-    let reach=min(current.rgb*.30+.003,(hi.rgb-lo.rgb)*.28);
-    let delta=clamp(bounds[2].rgb*mix(.66,1.15,moving),-reach,reach);
-    let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),
-        f.settings.y==0u&&any(f.lens.yz!=vec2f(0.)));
-    // Leave rejected samples almost unsharpened near a stationary edge.
+    let gamma=mix(mix(1.25,2.35,still),.90,max(moving,reactive*.75));
+    let relax=vec3f(.003+still*.007,.0015+still*.0035,.0015+still*.0035)+still*.04*(hi_y-lo_y);
+    let box_lo=max(lo_y-relax,mean-gamma*sigma);
+    let box_hi=min(hi_y+relax,mean+gamma*sigma);
+    let hist_y=rgb_to_ycocg(taa_tonemap(hist_rgb));
+    let clipped_y=clip_aabb(box_lo,box_hi,hist_y);
+
+    // Mild fractional-phase reconstruction compensation for sub-native upscaling.
+    let phase=fract(uv*f.screen.xy-.5);
+    let gain=phase*(1.-phase);
+    let correction=(2.*current.rgb-cross_x)*gain.x+(2.*current.rgb-cross_y)*gain.y;
+    let reach=min(current.rgb*.24+.002,(cross_hi-cross_lo)*.22);
+    let upscale_boost=select(.45,.95,f.lens.w<.99);
+    let delta=clamp(correction*mix(.42,upscale_boost,moving),-reach,reach);
+    let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
     let fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
-    return vec4f(mix(fresh,filtered,k),current.w);
+    let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
+    let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
+    return vec4f(max(vec3f(0.),resolved),current.w);
 }
+fn bloom_karis_weight(c:vec3f)->f32{
+    return 1./(1.+luma(c));
+}
+fn bloom_threshold_color(c:vec3f)->vec3f{
+    let br=max(c.r,max(c.g,c.b));
+    let thr=f.display[3].w;
+    let knee=max(thr*.5,.05);
+    let soft=clamp(br-thr+knee,0.,2.*knee);
+    let contrib=max(br-thr,(soft*soft)/(4.*knee+1e-5))/max(br,1e-5);
+    return min(c*max(0.,contrib),vec3f(64.));
+}
+// Jimenez 13-tap Karis-averaged prefilter downsample (crushes single-pixel fireflies).
 @fragment fn prefilter(v:Quad)->@location(0) vec4f{
     let uv=v.uv;
-    let px=1.43/f.screen.zw;
-    let c=.25*(source(uv+px)+source(uv-px)+source(uv+vec2f(px.x,-px.y))+source(uv+vec2f(-px.x,px.y)));
-    return vec4f(c*sat((luma(c)-f.display[3].w)*.883),1.);
+    let px=1./f.screen.zw;
+    let a=source(uv+vec2f(-2.,-2.)*px);let b=source(uv+vec2f(0.,-2.)*px);let c=source(uv+vec2f(2.,-2.)*px);
+    let d=source(uv+vec2f(-1.,-1.)*px);let e=source(uv+vec2f(1.,-1.)*px);
+    let g=source(uv+vec2f(-2.,0.)*px); let h=source(uv);                  let i=source(uv+vec2f(2.,0.)*px);
+    let j=source(uv+vec2f(-1.,1.)*px); let k=source(uv+vec2f(1.,1.)*px);
+    let l=source(uv+vec2f(-2.,2.)*px); let m=source(uv+vec2f(0.,2.)*px); let n=source(uv+vec2f(2.,2.)*px);
+    let q0=bloom_threshold_color((d+e+j+k)*.25);
+    let q1=bloom_threshold_color((a+b+g+h)*.25);
+    let q2=bloom_threshold_color((b+c+h+i)*.25);
+    let q3=bloom_threshold_color((g+h+l+m)*.25);
+    let q4=bloom_threshold_color((h+i+m+n)*.25);
+    let w0=bloom_karis_weight(q0)*.5;
+    let w1=bloom_karis_weight(q1)*.125;
+    let w2=bloom_karis_weight(q2)*.125;
+    let w3=bloom_karis_weight(q3)*.125;
+    let w4=bloom_karis_weight(q4)*.125;
+    let res=(q0*w0+q1*w1+q2*w2+q3*w3+q4*w4)/max(1e-5,w0+w1+w2+w3+w4);
+    return vec4f(res,1.);
+}
+fn bloom_tap(uv:vec2f)->vec3f{return textureSampleLevel(bloom,interpolate_color,uv,0.).rgb;}
+// Jimenez 13-tap progressive mip downsample.
+@fragment fn bloom_down(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    let px=1./vec2f(textureDimensions(bloom));
+    let a=bloom_tap(uv+vec2f(-2.,-2.)*px);let b=bloom_tap(uv+vec2f(0.,-2.)*px);let c=bloom_tap(uv+vec2f(2.,-2.)*px);
+    let d=bloom_tap(uv+vec2f(-1.,-1.)*px);let e=bloom_tap(uv+vec2f(1.,-1.)*px);
+    let g=bloom_tap(uv+vec2f(-2.,0.)*px); let h=bloom_tap(uv);                  let i=bloom_tap(uv+vec2f(2.,0.)*px);
+    let j=bloom_tap(uv+vec2f(-1.,1.)*px); let k=bloom_tap(uv+vec2f(1.,1.)*px);
+    let l=bloom_tap(uv+vec2f(-2.,2.)*px); let m=bloom_tap(uv+vec2f(0.,2.)*px); let n=bloom_tap(uv+vec2f(2.,2.)*px);
+    var res=(d+e+j+k)*.125;
+    res+=(a+c+l+n)*.03125;
+    res+=(b+g+i+m)*.0625;
+    res+=h*.125;
+    return vec4f(res,1.);
+}
+// 9-tap tent upsample; hardware alpha blend mixes 0.5*up + 0.5*mip energy-conservingly.
+@fragment fn bloom_up(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    let px=1.15/vec2f(textureDimensions(bloom));
+    var c=bloom_tap(uv)*4.;
+    c+=(bloom_tap(uv+vec2f(px.x,0.))+bloom_tap(uv-vec2f(px.x,0.))+
+        bloom_tap(uv+vec2f(0.,px.y))+bloom_tap(uv-vec2f(0.,px.y)))*2.;
+    c+=bloom_tap(uv+px)+bloom_tap(uv-px)+bloom_tap(uv+vec2f(px.x,-px.y))+bloom_tap(uv+vec2f(-px.x,px.y));
+    return vec4f(c*(1./16.),.5);
 }
 fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let balance=f.display[0];
@@ -276,13 +399,9 @@ fn transfer(c:vec3f)->vec3f{
     return select(12.92*c,1.055*pow(c,vec3f(1./2.4))-.055,c>vec3f(.0031308));
 }
 fn soft_bloom(uv:vec2f)->vec3f{
-    let px=1./vec2f(textureDimensions(bloom));
-    var c=textureSampleLevel(bloom,interpolate_color,uv,0.).rgb*.24;
-    for(var i=0;i<8;i++){
-      let a=f32(i)*2.399963;
-      c+=textureSampleLevel(bloom,interpolate_color,uv+vec2f(cos(a),sin(a))*px*(1.2+f32(i)*.51),0.).rgb*.095;
-    }
-    return c;
+    // Sample the pre-accumulated 5-mip bloom pyramid at mip 0 with a 4-tap half-texel tent.
+    let px=.5/vec2f(textureDimensions(bloom));
+    return .25*(bloom_tap(uv+px)+bloom_tap(uv-px)+bloom_tap(uv+vec2f(px.x,-px.y))+bloom_tap(uv+vec2f(-px.x,px.y)));
 }
 @fragment fn present(v:Quad)->@location(0) vec4f{
     let uv=v.uv;

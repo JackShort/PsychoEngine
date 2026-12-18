@@ -88,7 +88,7 @@ struct Programs{
     signals:opaque::Demand,
     graph:graphics::Modules,
     medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,prefilter:RenderPipeline,present:RenderPipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,prefilter:RenderPipeline,bloom_down:RenderPipeline,bloom_up:RenderPipeline,present:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -108,6 +108,7 @@ impl Programs{
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
        compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),prefilter:screen(d,&post,"prefilter",HDR),
+       bloom_down:screen(d,&post,"bloom_down",HDR),bloom_up:screen(d,&post,"bloom_up",HDR),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
     }
  }
@@ -183,6 +184,7 @@ struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
     color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,water:Image,history:[Image;2],bloom:Image,
+    bloom_mips:Vec<w::TextureView>,bloom_down:Vec<BindGroup>,bloom_up:Vec<BindGroup>,
     select:scene_order::Selection,pyramid:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
     out:[BindGroup;2],debug:BindGroup,
 }
@@ -198,7 +200,18 @@ impl Targets{
     let water=Image::new(d,"water and particles",w,h,HDR);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
-    let bloom=Image::new(d,"bloom",full_w.div_ceil(4),full_h.div_ceil(4),HDR);
+    let bw=full_w.div_ceil(2).max(1);let bh=full_h.div_ceil(2).max(1);
+    let mips=(bw.min(bh).ilog2()+1).min(5);
+    let bloom_tex=d.create_texture(&w::TextureDescriptor{label:Some("bloom"),
+       size:w::Extent3d{width:bw,height:bh,depth_or_array_layers:1},mip_level_count:mips,sample_count:1,dimension:w::TextureDimension::D2,
+       format:HDR,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_SRC,
+       view_formats:&[],texture_binding_view_dimension:None});
+    let bloom_mips:Vec<_>=(0..mips).map(|level|bloom_tex.create_view(&w::TextureViewDescriptor{
+       base_mip_level:level,mip_level_count:Some(1),..Default::default()})).collect();
+    let bloom_bytes:usize=(0..mips).map(|m|(bw>>m).max(1) as usize*(bh>>m).max(1) as usize*8).sum();
+    let bloom=Image{texture:bloom_tex,view:bloom_mips[0].clone(),bytes:bloom_bytes,name:"bloom",width:bw,height:bh};
+    let bloom_down:Vec<_>=(1..mips as usize).map(|k|group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_mips[k-1])])).collect();
+    let bloom_up:Vec<_>=(0..mips.saturating_sub(1) as usize).map(|k|group(d,&p.bloom_up,&[sample(4,&p.sampler),tex(6,&bloom_mips[k+1])])).collect();
     let u=&r.uniform;let s=&r.world;
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
@@ -209,7 +222,7 @@ impl Targets{
     let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view)]);
     let out=std::array::from_fn(|i|output(&history[i]));
     let debug=output(&color);
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,select,pyramid,compose,dust,taa,filter,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,bloom_mips,bloom_down,bloom_up,select,pyramid,compose,dust,taa,filter,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -766,7 +779,15 @@ impl Renderer{
         journal.add(Pass::Temporal);
         quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
         journal.add(Pass::Bloom);
-        quad(e,"bloom separation",&p.prefilter,&v.filter[i],&v.bloom.view,render(8));
+        quad(e,"bloom prefilter",&p.prefilter,&v.filter[i],&v.bloom_mips[0],render(8));
+        for k in 1..v.bloom_mips.len(){
+            quad(e,"bloom downsample",&p.bloom_down,&v.bloom_down[k-1],&v.bloom_mips[k],None);
+        }
+        for k in (0..v.bloom_mips.len().saturating_sub(1)).rev(){
+            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("bloom upsample"),timestamp_writes:None,
+                color_attachments:&[attach(&v.bloom_mips[k],true)],..Default::default()});
+            pass.set_pipeline(&p.bloom_up);pass.set_bind_group(0,&v.bloom_up[k],&[]);pass.draw(0..3,0..1);
+        }
         journal.add(Pass::Present);
         quad(e,"color grade and transfer",&p.present,&v.out[i],display,render(9));
     }else if let Some(display)=display{journal.add(Pass::Debug);quad(e,"diagnostic output",&p.present,&v.debug,display,None);}
