@@ -36,6 +36,10 @@ mod gltf_scene;
 #[path = "obj_scene.rs"]
 mod obj_scene;
 pub use bundle::{describe, for_project, from_fab, import_local};
+/// True for a GLB or glTF with Draco, meshopt or quantized geometry.
+pub fn compressed_gltf(bytes: &[u8]) -> bool {
+    gltf_scene::needs_expansion(bytes)
+}
 type Files = BTreeMap<String, Vec<u8>>;
 
 const MAX_TRIANGLES: usize = 3_000_000;

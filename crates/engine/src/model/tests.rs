@@ -43,6 +43,8 @@ mod lightmaps;
 mod texture_detail;
 #[path = "obj_tests.rs"]
 mod obj;
+#[path = "gltf_expand_tests.rs"]
+mod compressed;
 
 #[derive(Default)]
 struct Document {

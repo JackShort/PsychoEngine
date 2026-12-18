@@ -174,6 +174,8 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         ensure!(meta.is_file()&&meta.len()<=384*1024*1024,"local model or surface source must be a regular file up to 384 MiB");
         fs::read(&path)?
     }else{read(&path)?};
+    // Compressed or quantized glTF geometry is only readable by the model pipeline.
+    let convert=convert||!surface&&matches!(format.as_str(),"glb"|"gltf")&&model::pipeline::compressed_gltf(&raw);
     let hash=digest(&raw);
     if let Some(pin)=a.opt("digest"){ensure!(pin==hash,"source digest mismatch")}
     let mut settings=a.get("settings").cloned().unwrap_or_else(||json!({}));

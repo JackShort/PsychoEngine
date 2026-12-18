@@ -42,3 +42,21 @@ Limits: 1 MiB per logical line, 9 million entries per `v`, `vt` and `vn` list, 4
 ```sh
 cargo test --locked -p engine --lib model::pipeline::tests::obj
 ```
+
+## Compressed and quantized glTF
+
+A GLB or glTF that uses any of these extensions is expanded in memory before the ordinary glTF reader validates it. Every setting, report field and budget in [Models, materials and animation](models.md) then applies unchanged. Such a file always converts to a cooked model, with or without `settings.visual`.
+
+| Extension | Support |
+|---|---|
+| `EXT_meshopt_compression` | Buffer views in `ATTRIBUTES`, `TRIANGLES` and `INDICES` mode, with the `NONE`, `OCTAHEDRAL`, `QUATERNION` and `EXPONENTIAL` filters. A fallback buffer needs no bytes. Geometry, skins, morph targets and animation samples can all sit in compressed views. |
+| `KHR_draco_mesh_compression` | Triangle-list primitives with sequential or EdgeBreaker connectivity, including streams written by older Draco versions. Positions, normals, texture coordinates, colours, joints and weights map by the extension's attribute ids. Point and face counts come from the stream, since Draco can split or merge points. |
+| `KHR_mesh_quantization` | Integer `POSITION`, `NORMAL`, `TANGENT` and `TEXCOORD_n` accessors, normalized or not, on primitives and morph targets. They become floats. The node or texture transform that carries the dequantization scale applies as usual. |
+
+Not supported: Draco point clouds and triangle strips, sparse accessors with integer geometry, and `KHR_meshopt_compression`. A file that marks another unsupported extension as required is still rejected by name.
+
+The meshopt decoders are the ones in the bundled meshoptimizer library. Draco streams decode with the pure-Rust `draco-core` crate under explicit ceilings: the shared triangle and vertex budgets, and 384 MiB for all buffers of one file after expansion. Stride, count, mode and filter are checked before a decoder runs. A stream that fails to decode reports its buffer view or its mesh and primitive.
+
+```sh
+cargo test --locked -p engine --lib model::pipeline::tests::compressed
+```

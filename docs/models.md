@@ -80,7 +80,7 @@ An entity can contain up to 2,048 Visual nodes and nest 16 levels. Repeated prim
 
 ## Import local and licensed assets
 
-Place local sources under the project's `assets/` directory outside `assets/data/`. Supply a self-contained GLB, glTF with embedded resources, FBX, OBJ or ZIP containing a model and its dependent files. [Import formats](import-formats.md) lists what OBJ and the other additional formats support. Archive references resolve in memory. The importer does not fetch URLs or follow references to host files. Pin the local source with `digest` when available.
+Place local sources under the project's `assets/` directory outside `assets/data/`. Supply a self-contained GLB, glTF with embedded resources, FBX, OBJ or ZIP containing a model and its dependent files. [Import formats](import-formats.md) lists what OBJ, Draco and meshopt compressed glTF and the other additional formats support. Archive references resolve in memory. The importer does not fetch URLs or follow references to host files. Pin the local source with `digest` when available.
 
 ```js
 const result = await call("asset.import", {
