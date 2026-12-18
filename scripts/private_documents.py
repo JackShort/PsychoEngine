@@ -26,7 +26,7 @@ LINK = re.compile(rb"(?<![\w.-])(?:docs[/\\]+design[/\\]+|private-design[/\\]+|o
 PROSE = (".md",".rst",".html",".htm",".txt",".mdx",".json",".jsonl",".xml",".svg",".yaml",".yml",".toml",
          ".mjs",".js",".d.ts",".jsx",".css",".psy",".sh",".ps1")
 LIMIT = 384 << 20
-SKILL_PAGES = {"SKILL.md","references/acceptance.md","references/directing.md","references/preview.md"}
+SKILL_PAGES = {"SKILL.md","references/acceptance.md","references/diagnostics.md","references/directing.md","references/preview.md"}
 WEB_PAGES = {"index.html","network/index.html","journey.html","platform.html","arcade.html"}
 
 def validate_path(name):
