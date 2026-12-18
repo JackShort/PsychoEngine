@@ -46,7 +46,8 @@ return report.graphs[0].states.map(s => [s.state, s.clip, s.seconds, s.to])
 |---|---|
 | `parameters` | Up to 64 named inputs. `float` takes a number within ±1e6 and an optional `default`. `bool` takes true or false. `trigger` is a bool that a transition consumes. |
 | `entry` | The state a newly bound actor starts in. |
-| `states` | 1 to 64 states by name. Each plays one `clip`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
+| `states` | 1 to 64 states by name. Each plays one `clip` or one `blend`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
+| `blends` | Up to 64 named [blend trees](#blend-trees) that states can play. |
 | `transitions` | Up to 256, in priority order. |
 
 | Transition field | Meaning and default |
@@ -95,13 +96,48 @@ Gameplay reads the cursor back as `f.actors.<id>.animation.graph` on the next ti
 | Reported field | Meaning |
 |---|---|
 | `state`, `since`, `serial` | Current state, the tick it was entered on, and a counter of state entries. |
-| `clock`, `cycles`, `ended` | Seconds into the current play, completed loops, and whether a finite state has reached its last frame. |
+| `clock`, `cycles`, `ended` | Seconds into the current play, completed loops, and whether a finite state has reached its last frame. A blend state reports `clock` as the share of one play, from 0 to 1. |
 | `params` | Every declared parameter with its current value. |
 | `fades` | Source states that are still fading out, oldest first, with `elapsed` and `duration` in seconds. |
 | `samples` | The resolved clips: `clip`, `seconds`, `weight`, `looping`, the clip time covered this tick as `step`, and a stable `key`. Weights sum to 1. |
 | `root` | Model-space root displacement of the last tick. |
 
 The existing actor fields keep working. `clip`, `clipTime`, `clipDuration` and `clipEnded` describe the destination state. `rootDelta` is the weighted sum over every sample in world axes, ready for the [character sweep](physics.md).
+
+## Blend trees
+
+A state can play a blend tree in place of a single clip. The tree weights its clips by one or two float parameters, so a gait can follow the character's speed without a transition per pace. Declare trees under `blends` and reference one with `blend` on a state.
+
+```json
+{"op":"animation.set","id":"mover","value":{
+  "parameters":{"speed":{"type":"float"},"x":{"type":"float"},"z":{"type":"float"},"aim":{"type":"bool"}},
+  "entry":"travel",
+  "states":{"travel":{"blend":"gait"},"aim":{"blend":"strafe"}},
+  "blends":{
+    "gait":{"kind":"1d","parameter":"speed","children":[
+      {"clip":"idle","at":0},{"clip":"walk","at":1.2},{"clip":"run","at":3.1}]},
+    "strafe":{"kind":"2d","parameters":["x","z"],"children":[
+      {"clip":"idle","at":[0,0]},
+      {"clip":"forward","at":[0,1.2]},{"clip":"back","at":[0,-1]},
+      {"clip":"left","at":[-1,0]},{"clip":"right","at":[1,0]}]}
+  },
+  "transitions":[
+    {"from":"travel","to":"aim","when":[{"parameter":"aim"}],"blend":0.2},
+    {"from":"aim","to":"travel","when":[{"parameter":"aim","value":false}],"blend":0.2}
+  ]
+}}
+```
+
+| Kind | Fields | Weights |
+|---|---|---|
+| `1d` | `parameter` and 1 to 12 `children` of `{clip, at}` in ascending order of `at`. | Linear between the two neighbouring children. A value outside the range plays the first or last child alone. |
+| `2d` | `parameters` as two names and 1 to 12 `children` of `{clip, at:[x,y]}` at distinct positions. | Gradient bands. A child's share falls off linearly toward every other child and its smallest share wins, then shares are normalized. A child plays alone at its own position. The result is continuous for any placement and uses no trigonometry. |
+
+Put `at` in the units gameplay measures, such as metres per second, and send that measurement as the parameter. Weights always lie in 0 to 1 and sum to 1.
+
+The children of a tree stay in phase. The state clock counts plays instead of seconds. One play lasts the weighted mean of the children's lengths, and each child shows the same share of its own clip. A 1 second walk and a 0.5 second run at equal weight complete one stride together every 0.75 seconds. Changing a parameter changes the shares and the rate on that tick and never the phase. Author clips of one tree with the same foot leading at time zero.
+
+`looping`, `speed`, `exit` and `offset` treat the tree as one clip. A fading tree keeps following its parameters under the fade weight. A child with no share is not sampled. Each child's root motion contributes by its share, so `rootDelta` follows the blended stride. The actor's `clip` reports the child with the largest share, and the first of equals.
 
 ## How a tick resolves
 
@@ -117,4 +153,4 @@ Freezing animation or one actor with `run.intervene` holds the cursor and report
 
 ## Checks
 
-Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.
+Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.

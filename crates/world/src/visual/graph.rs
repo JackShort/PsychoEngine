@@ -7,6 +7,9 @@
 //! under Wasm.
 use super::*;
 
+#[path = "graph/blend.rs"]
+mod blend;
+pub use blend::{BlendTree, Child, MAX_BLENDS, MAX_CHILDREN};
 #[cfg(test)]
 #[path = "graph/tests.rs"]
 mod tests;
@@ -154,6 +157,9 @@ pub struct Transition {
 pub struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip: Option<String>,
+    /// A blend tree from `blends`, in place of a single clip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
     #[serde(skip_serializing_if = "one")]
     pub speed: f32,
     /// A float parameter that multiplies `speed` every tick.
@@ -166,6 +172,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             clip: None,
+            blend: None,
             speed: 1.,
             speed_parameter: None,
             looping: true,
@@ -182,6 +189,8 @@ pub struct Graph {
     pub states: BTreeMap<String, State>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitions: Vec<Transition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blends: BTreeMap<String, BlendTree>,
 }
 
 fn zero(x: &f32) -> bool {
@@ -212,6 +221,16 @@ impl Graph {
                 "expected at most {MAX_PARAMETERS} parameters with stable IDs and finite defaults within ±1e6"
             ));
         }
+        if self.blends.len() > MAX_BLENDS {
+            return Err(format!("expected at most {MAX_BLENDS} blends"));
+        }
+        for (name, tree) in &self.blends {
+            if !crate::valid_id(name) {
+                return Err(format!("blends.{name}: a blend needs a stable ID"));
+            }
+            tree.validate(&self.parameters)
+                .map_err(|e| format!("blends.{name}: {e}"))?;
+        }
         if self.states.is_empty() || self.states.len() > MAX_STATES {
             return Err(format!("expected 1 to {MAX_STATES} states"));
         }
@@ -236,13 +255,14 @@ impl Graph {
     }
 
     fn validate_state(&self, state: &State) -> Result<()> {
-        let Some(clip) = &state.clip else {
-            return Err("a state needs a clip".into());
-        };
-        if !clip_name(clip) {
-            return Err(format!(
-                "a clip name needs 1 to {MAX_CLIP_NAME} bytes"
-            ));
+        match (&state.clip, &state.blend) {
+            (Some(clip), None) if clip_name(clip) => {}
+            (Some(_), None) => {
+                return Err(format!("a clip name needs 1 to {MAX_CLIP_NAME} bytes"));
+            }
+            (None, Some(blend)) if self.blends.contains_key(blend) => {}
+            (None, Some(blend)) => return Err(format!("unknown blend {blend}")),
+            _ => return Err("a state needs either a clip or a blend".into()),
         }
         if !(0.0..=32.).contains(&state.speed) {
             return Err("speed must be from 0 to 32".into());
@@ -348,12 +368,13 @@ impl Compiled {
 
     /// Every clip the graph can reach, in name order without repeats.
     pub fn clips(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self
-            .graph
-            .states
-            .values()
-            .filter_map(|s| s.clip.as_deref())
-            .collect();
+        let mut names: Vec<&str> = vec![];
+        for state in self.graph.states.values() {
+            names.extend(state.clip.as_deref());
+            if let Some(tree) = state.blend.as_ref().and_then(|k| self.graph.blends.get(k)) {
+                names.extend(tree.clips());
+            }
+        }
         names.sort_unstable();
         names.dedup();
         names
@@ -384,26 +405,55 @@ impl Compiled {
                 _ => 1.,
             }
         });
-        let clip = state.clip.as_deref().ok_or("a state needs a clip")?;
-        let seconds = clips
-            .get(clip)
-            .ok_or_else(|| format!("the model has no clip {clip}"))?
-            .seconds;
-        Ok(Source {
-            parts: vec![Part {
-                clip,
-                share: 1.,
-                child: 0,
-            }],
-            period: seconds,
+        let length = |clip: &str| {
+            clips
+                .get(clip)
+                .map(|c| c.seconds)
+                .ok_or_else(|| format!("the model has no clip {clip}"))
+        };
+        let mut source = Source {
+            parts: vec![],
+            period: 0.,
+            phased: false,
             looping: state.looping,
             speed: (state.speed * scale).clamp(0., 32.),
-        })
+        };
+        if let Some(tree) = state.blend.as_ref().and_then(|k| self.graph.blends.get(k)) {
+            let mut shares = vec![];
+            tree.weights(params, &mut shares);
+            source.phased = true;
+            for (child, (clip, share)) in tree.clips().into_iter().zip(shares).enumerate() {
+                if share > 0. {
+                    let seconds = length(clip)?;
+                    // One play of the mix lasts the weighted mean length.
+                    source.period += share * seconds;
+                    source.parts.push(Part {
+                        clip,
+                        seconds,
+                        share,
+                        child: child as u32,
+                    });
+                }
+            }
+        } else {
+            let clip = state.clip.as_deref().ok_or("a state needs a clip or a blend")?;
+            source.period = length(clip)?;
+            source.parts.push(Part {
+                clip,
+                seconds: 1.,
+                share: 1.,
+                child: 0,
+            });
+        }
+        Ok(source)
     }
 }
 
 struct Part<'g> {
     clip: &'g str,
+    /// Clip seconds per unit of the state clock: the clip's own length
+    /// under a phase clock, one under a clock that already counts seconds.
+    seconds: f32,
     share: f32,
     child: u32,
 }
@@ -412,6 +462,9 @@ struct Source<'g> {
     parts: Vec<Part<'g>>,
     /// Seconds for one play of the state.
     period: f32,
+    /// A blend counts its clock in plays so that children of different
+    /// lengths stay aligned. A single clip counts seconds.
+    phased: bool,
     looping: bool,
     speed: f32,
 }
@@ -422,40 +475,54 @@ impl Source<'_> {
     /// exactly this tick's end.
     fn advance(&self, clock: &mut f32, cycles: &mut u32, rate: f32) -> (f64, f64) {
         let from = *clock as f64;
-        let period = self.period as f64;
-        let next = advance(*clock, rate * self.speed) as f64;
+        // One play in clock units, and where an unbounded clock would land.
+        let (span, next) = if self.phased {
+            let next = if self.period > 0. {
+                from + (rate * self.speed) as f64 / crate::HZ as f64 / self.period as f64
+            } else if self.looping {
+                from
+            } else {
+                1.
+            };
+            (1f32, next)
+        } else {
+            (self.period.max(0.), advance(*clock, rate * self.speed) as f64)
+        };
         if !self.looping {
-            let end = next.clamp(0., period.max(0.));
-            *clock = end as f32;
+            *clock = next.clamp(0., span as f64) as f32;
+            let end = *clock as f64;
             return (from.min(end), end);
         }
-        if period <= 0. {
+        if span <= 0. {
             *clock = 0.;
             return (0., 0.);
         }
-        let mut wraps = (next / period).floor();
-        let mut rest = (next - wraps * period).max(0.) as f32;
-        if rest >= self.period {
+        let mut wraps = (next / span as f64).floor();
+        let mut rest = (next - wraps * span as f64).max(0.) as f32;
+        if rest >= span {
             rest = 0.;
             wraps += 1.;
         }
         *clock = rest;
         *cycles = cycles.saturating_add(wraps as u32);
-        (from, wraps * period + rest as f64)
+        (from, wraps * span as f64 + rest as f64)
+    }
+    fn span(&self) -> f32 {
+        if self.phased { 1. } else { self.period.max(0.) }
     }
     fn start(&self, offset: f32) -> f32 {
-        (offset * self.period).clamp(0., self.period.max(0.))
+        (offset * self.span()).clamp(0., self.span())
     }
     /// Plays completed, counting a zero-length clip as finished.
     fn progress(&self, clock: f32, cycles: u32) -> f32 {
-        if self.period > 0. {
-            cycles as f32 + clock / self.period
+        if self.span() > 0. {
+            cycles as f32 + clock / self.span()
         } else {
             1.
         }
     }
     fn ended(&self, clock: f32) -> bool {
-        !self.looping && clock >= self.period
+        !self.looping && clock >= self.span()
     }
 }
 
@@ -605,7 +672,8 @@ pub struct Machine {
     pub since: u32,
     /// Whole plays completed by a looping state.
     pub cycles: u32,
-    /// Seconds into the current play.
+    /// Seconds into the current play. A blend state counts the share of
+    /// one play instead, from 0 to 1.
     pub clock: f32,
     /// A finite state has reached its last frame.
     pub ended: bool,
@@ -629,6 +697,21 @@ struct Track<'g> {
     from: f64,
     to: f64,
     seconds: f32,
+}
+
+impl<'g> Track<'g> {
+    /// Convert an interval of the state clock to this clip's seconds.
+    fn new(serial: u32, looping: bool, from: f64, to: f64, clock: f32, part: Part<'g>) -> Self {
+        let scale = part.seconds as f64;
+        Self {
+            serial,
+            looping,
+            from: from * scale,
+            to: to * scale,
+            seconds: (clock as f64 * scale) as f32,
+            part,
+        }
+    }
 }
 
 /// The clip a state machine reports as the actor's own.
@@ -705,14 +788,7 @@ impl Machine {
         self.ended = source.ended(self.clock);
         let at = self.clock as f64;
         for part in source.parts {
-            tracks.push(Track {
-                serial: self.serial,
-                looping: source.looping,
-                from: at,
-                to: at,
-                seconds: self.clock,
-                part,
-            });
+            tracks.push(Track::new(self.serial, source.looping, at, at, self.clock, part));
         }
         Ok(())
     }
@@ -745,14 +821,7 @@ impl Machine {
                 let (from, to) = source.advance(&mut fade.clock, &mut fade.cycles, rate);
                 fade.elapsed = advance(fade.elapsed, 1.);
                 for part in source.parts {
-                    tracks.push(Track {
-                        serial: fade.serial,
-                        looping: source.looping,
-                        from,
-                        to,
-                        seconds: fade.clock,
-                        part,
-                    });
+                    tracks.push(Track::new(fade.serial, source.looping, from, to, fade.clock, part));
                 }
             }
             if let Some(done) = self.fades.iter().rposition(|f| f.elapsed >= f.duration) {
@@ -763,14 +832,7 @@ impl Machine {
             self.ended = source.ended(self.clock);
             progress = source.progress(self.clock, self.cycles);
             for part in source.parts {
-                tracks.push(Track {
-                    serial: self.serial,
-                    looping: source.looping,
-                    from,
-                    to,
-                    seconds: self.clock,
-                    part,
-                });
+                tracks.push(Track::new(self.serial, source.looping, from, to, self.clock, part));
             }
         }
 

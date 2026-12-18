@@ -11,9 +11,12 @@ pub(super) fn clip(seconds: f32) -> MotionClip {
 pub(super) fn motion() -> Motion {
     let mut walk = clip(1.);
     walk.root = vec![[0.; 3], [1.2, 0., 0.]];
+    let mut run = clip(0.5);
+    run.root = vec![[0.; 3], [1.5, 0., 0.]];
     [
         ("idle", clip(1.)),
         ("walk", walk),
+        ("run", run),
         ("jump", clip(0.5)),
     ]
     .into_iter()
@@ -501,4 +504,216 @@ fn a_run_rejects_graphs_it_cannot_bind() {
         .err()
         .unwrap();
     assert!(error.contains("play.animation.graphs.hero"), "{error}");
+}
+
+fn gait() -> Value {
+    json!({
+        "parameters":{"speed":{"type":"float","default":2},"x":{"type":"float"},"z":{"type":"float"}},
+        "entry":"move",
+        "states":{"move":{"blend":"gait"},"rest":{"clip":"idle"},"strafe":{"blend":"plane"}},
+        "blends":{
+            "gait":{"kind":"1d","parameter":"speed","children":[
+                {"clip":"idle","at":0},{"clip":"walk","at":1},{"clip":"run","at":3}]},
+            "plane":{"kind":"2d","parameters":["x","z"],"children":[
+                {"clip":"idle","at":[0,0]},{"clip":"walk","at":[0,1]},{"clip":"jump","at":[0,-1]},
+                {"clip":"run","at":[1,0]},{"clip":"walk","at":[-1,0]}]}
+        },
+        "transitions":[
+            {"from":"move","to":"rest","when":[{"parameter":"speed","op":"<","value":0.1}],"blend":0.2,"curve":"linear"},
+            {"from":"rest","to":"move","when":[{"parameter":"speed","op":">=","value":0.1}],"blend":0.2}
+        ]
+    })
+}
+fn shares(tree: &BlendTree, values: &[(&str, f32)]) -> Vec<f32> {
+    let params = values
+        .iter()
+        .map(|(k, v)| (k.to_string(), Param::Number(*v)))
+        .collect();
+    let mut out = vec![9.];
+    tree.weights(&params, &mut out);
+    out
+}
+
+#[test]
+fn blend_weights_are_exact_at_children_and_continuous_between() {
+    let graph = compiled(gait()).graph;
+    let line = &graph.blends["gait"];
+    for (speed, want) in [
+        (-5., [1., 0., 0.]),
+        (0., [1., 0., 0.]),
+        (0.5, [0.5, 0.5, 0.]),
+        (1., [0., 1., 0.]),
+        (2., [0., 0.5, 0.5]),
+        (2.5, [0., 0.25, 0.75]),
+        (3., [0., 0., 1.]),
+        (99., [0., 0., 1.]),
+    ] {
+        let got = shares(line, &[("speed", speed)]);
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{speed}: {got:?}");
+    }
+    let single: BlendTree =
+        serde_json::from_value(json!({"kind":"1d","parameter":"speed","children":[{"clip":"idle","at":4}]})).unwrap();
+    assert_eq!(shares(&single, &[("speed", -1.)]), [1.]);
+
+    let plane = &graph.blends["plane"];
+    let at = |x: f32, z: f32| shares(plane, &[("x", x), ("z", z)]);
+    for (i, p) in [[0., 0.], [0., 1.], [0., -1.], [1., 0.], [-1., 0.]].into_iter().enumerate() {
+        let got = at(p[0], p[1]);
+        assert!(got.iter().enumerate().all(|(j, w)| *w == if i == j { 1. } else { 0. }), "{p:?}: {got:?}");
+    }
+    assert_eq!(at(0., 0.5), [0.5, 0.5, 0., 0., 0.]);
+    assert_eq!(at(0.5, 0.), [0.5, 0., 0., 0.5, 0.]);
+    // Far outside the authored positions the nearest direction wins.
+    assert_eq!(at(0., 40.), [0., 1., 0., 0., 0.]);
+    // A diagonal mixes its two neighbours equally and never the far side.
+    let diagonal = at(0.5, 0.5);
+    assert!((diagonal[1] - diagonal[3]).abs() < 1e-6 && diagonal[2] == 0. && diagonal[4] == 0.);
+    // Sweep the plane: shares stay in range, sum to one and move gradually.
+    let mut last: Option<Vec<f32>> = None;
+    for i in -30..=30 {
+        for j in -30..=30 {
+            let got = at(i as f32 * 0.05, j as f32 * 0.05);
+            assert!(got.iter().all(|w| (0.0..=1.).contains(w)));
+            assert!((got.iter().sum::<f32>() - 1.).abs() < 1e-5);
+            if let Some(before) = last.as_ref().filter(|_| j > -30) {
+                let change = got.iter().zip(before).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(change < 0.12, "{i},{j}: {change}");
+            }
+            last = Some(got);
+        }
+    }
+
+    let graph = |edit: &dyn Fn(&mut Value)| {
+        let mut v = gait();
+        edit(&mut v);
+        serde_json::from_value::<Graph>(v).map_err(|e| e.to_string()).and_then(|g| g.validate())
+    };
+    assert!(graph(&|v| v["states"]["move"]["blend"] = json!("none")).unwrap_err().contains("unknown blend none"));
+    assert!(graph(&|v| v["states"]["move"]["clip"] = json!("walk")).unwrap_err().contains("either a clip or a blend"));
+    assert!(graph(&|v| v["blends"]["gait"]["children"][0]["at"] = json!(2)).unwrap_err().contains("ascending"));
+    assert!(graph(&|v| v["blends"]["gait"]["children"] = json!([])).unwrap_err().contains("blends.gait"));
+    assert!(graph(&|v| v["blends"]["plane"]["children"][1]["at"] = json!([0, 0])).unwrap_err().contains("distinct"));
+    assert!(graph(&|v| v["blends"]["gait"]["parameter"] = json!("pace")).unwrap_err().contains("float parameter"));
+    assert!(graph(&|v| v["blends"]["gait"]["kind"] = json!("3d")).is_err());
+    assert!(graph(&|v| v["blends"]["gait"]["children"] = json!((0..13).map(|i| json!({"clip":"idle","at":i})).collect::<Vec<_>>())).is_err());
+    let mut short = motion();
+    short.remove("run");
+    assert!(compiled(gait()).check(&short).unwrap_err().contains("no clip run"));
+}
+
+#[test]
+fn blended_clips_share_one_phase_through_parameter_changes_and_fades() {
+    let graph = compiled(gait());
+    let clips = motion();
+    let mut slot = None;
+    send(&mut slot, json!({"id":"gait"})).unwrap();
+    let mut tick = 0;
+    let mut run = |slot: &mut Option<Box<Machine>>, n: u32| {
+        let mut lead = None;
+        for _ in 0..n {
+            tick += 1;
+            lead = Some(slot.as_mut().unwrap().step(&graph, &clips, tick, 1.).unwrap());
+        }
+        lead.unwrap()
+    };
+    // Half walk (1 s), half run (0.5 s): one play of the mix lasts 0.75 s.
+    let lead = run(&mut slot, 2);
+    let m = slot.as_deref().unwrap();
+    let phase = 1. / 60. / 0.75;
+    assert!((m.clock - phase).abs() < 1e-7);
+    assert_eq!(
+        m.samples.iter().map(|s| (s.clip.as_str(), s.weight, s.key)).collect::<Vec<_>>(),
+        [("walk", 0.5, [1, 1]), ("run", 0.5, [1, 2])]
+    );
+    assert!((m.samples[0].seconds - phase).abs() < 1e-7);
+    assert!((m.samples[1].seconds - phase * 0.5).abs() < 1e-7);
+    assert!((m.samples[1].step - phase * 0.5).abs() < 1e-7);
+    // Each clip moves the root by its own stride over the shared phase.
+    assert!((m.root[0] - (0.5 * 1.2 + 0.5 * 1.5) * phase).abs() < 1e-7);
+    // Equal shares report the first child as the actor's clip.
+    assert_eq!(lead.clip, "walk");
+
+    // Both children pass the end of their loop on the same tick.
+    run(&mut slot, 43);
+    let m = slot.as_deref().unwrap();
+    assert_eq!(m.cycles, 0);
+    assert!(m.clock > 0.97);
+    run(&mut slot, 2);
+    let m = slot.as_deref().unwrap();
+    assert_eq!(m.cycles, 1);
+    assert!(m.samples.iter().all(|s| s.seconds < 0.05 && s.step > 0.), "{:?}", m.samples);
+    assert!((m.samples[0].seconds - 2. * m.samples[1].seconds).abs() < 1e-6);
+
+    // Speeding up changes the shares and the rate but never the phase.
+    let before = m.clock;
+    send(&mut slot, json!({"set":{"speed":3}})).unwrap();
+    let lead = run(&mut slot, 1);
+    let m = slot.as_deref().unwrap();
+    assert!((m.clock - before - 1. / 60. / 0.5).abs() < 1e-6);
+    assert_eq!((m.samples.len(), m.samples[0].clip.as_str(), m.samples[0].weight), (1, "run", 1.));
+    assert_eq!(lead.clip, "run");
+    assert!((lead.seconds - m.clock * 0.5).abs() < 1e-7);
+
+    // A fading blend keeps following its parameters under the fade weight.
+    send(&mut slot, json!({"set":{"speed":0}})).unwrap();
+    run(&mut slot, 1);
+    send(&mut slot, json!({"enter":{"state":"move","blend":0.2},"set":{"speed":0.5}})).unwrap();
+    run(&mut slot, 4);
+    let m = slot.as_deref().unwrap();
+    assert_eq!(m.state, "move");
+    assert_eq!(m.fades.iter().map(|f| f.state.as_str()).collect::<Vec<_>>(), ["move", "rest"]);
+    assert!((total(m) - 1.).abs() < 1e-6);
+    // The first play of `move` and the new one hold the same clips under
+    // different keys and clocks.
+    let idle: Vec<_> = m.samples.iter().filter(|s| s.clip == "idle").collect();
+    assert_eq!(idle.len(), 3);
+    assert_ne!(idle[0].key, idle[2].key);
+    assert_ne!(idle[0].seconds, idle[2].seconds);
+
+    // A finite blend stops at the end of its play and can exit there.
+    let finite = compiled(json!({
+        "parameters":{"speed":{"type":"float","default":2.1}},
+        "entry":"vault",
+        "states":{"vault":{"blend":"gait","looping":false},"rest":{"clip":"idle"}},
+        "blends":{"gait":{"kind":"1d","parameter":"speed","children":[{"clip":"walk","at":1.2},{"clip":"run","at":3}]}},
+        "transitions":[{"from":"vault","to":"rest","exit":1}]
+    }));
+    let mut slot = None;
+    send(&mut slot, json!({"id":"finite"})).unwrap();
+    let mut ticks = 0;
+    while slot.as_ref().unwrap().state != "rest" {
+        ticks += 1;
+        slot.as_mut().unwrap().step(&finite, &clips, ticks, 1.).unwrap();
+        assert!(ticks < 60);
+    }
+    assert!((46..=47).contains(&ticks), "{ticks}");
+}
+
+#[test]
+fn a_scripted_blend_replays_identically_after_seek() {
+    let mut p = project();
+    p.game.play.as_mut().unwrap().animation.graphs.insert("gait".into(), serde_json::from_value(gait()).unwrap());
+    let src = r#"function step(f){
+        const a=f.actors.actor
+        const x=(f.state.x||0)+a.rootDelta[0]
+        const speed=f.tick<20?0.6:(f.tick<90?0.6+(f.tick-20)*0.03:0)
+        return {state:{x,clip:a.clip||""},
+            actors:{actor:{translation:[x,0,0],animation:{graph:{id:"gait",set:{speed}}}}}}
+    } return {step}"#;
+    let mut run = start(&mut p, src, 7);
+    run.advance(60).unwrap();
+    let frame = run.state.play.as_ref().unwrap();
+    let machine = frame.poses["actor"].animation.as_ref().unwrap().graph.as_ref().unwrap();
+    let Param::Number(speed) = machine.params["speed"] else { panic!() };
+    assert!((speed - 1.8).abs() < 1e-6);
+    assert_eq!(machine.samples.iter().map(|s| s.clip.as_str()).collect::<Vec<_>>(), ["walk", "run"]);
+    assert_eq!(frame.state["clip"], "walk");
+    run.advance(60).unwrap();
+    let frame = run.state.play.as_ref().unwrap();
+    assert_eq!(frame.poses["actor"].clip.as_deref(), Some("idle"));
+    assert!(frame.poses["actor"].translation[0] > 1.);
+    let digest = run.state.digest();
+    run.seek(47).unwrap();
+    run.advance(73).unwrap();
+    assert_eq!(run.state.digest(), digest);
 }

@@ -76,7 +76,7 @@ fn describe(name: &str, compiled: &Compiled, clips: Option<&Motion>) -> Value {
                 .filter(|t| t.from == *key || t.from == "*" && t.to != *key)
                 .map(|t| t.to.as_str())
                 .collect::<Vec<_>>();
-            let mut row = json!({"state":key,"clip":state.clip,"speed":state.speed,
+            let mut row = json!({"state":key,"clip":state.clip,"blend":state.blend,"speed":state.speed,
                 "looping":state.looping,"entry":*key==graph.entry,"to":leaving});
             if let Some(clip) = state.clip.as_ref().and_then(|c| clips?.get(c)) {
                 row["seconds"] = json!(clip.seconds);
@@ -85,7 +85,7 @@ fn describe(name: &str, compiled: &Compiled, clips: Option<&Motion>) -> Value {
         })
         .collect();
     let mut row = json!({"id":name,"entry":graph.entry,"parameters":graph.parameters,
-        "states":states,"transitions":graph.transitions.len(),"clips":compiled.clips(),
+        "states":states,"blends":graph.blends,"transitions":graph.transitions.len(),"clips":compiled.clips(),
         "digest":world::fingerprint(graph)});
     if let Some(clips) = clips {
         let missing: Vec<&str> = compiled
@@ -194,6 +194,19 @@ mod tests {
         assert!(edit(&mut p, "animation.set", &bad).is_err());
         let preview = inspect(&p, "r1", &json!({"value":request["value"],"model":"rig"})).unwrap();
         assert_eq!((preview["preview"].as_bool(), preview["graphs"][0]["id"].as_str()), (Some(true), Some("preview")));
+
+        // A blend tree counts every child clip against the model.
+        let mut blended = request.clone();
+        blended["value"]["states"]["walk"] = json!({"blend":"gait"});
+        blended["value"]["blends"] = json!({"gait":{"kind":"1d","parameter":"speed","children":[
+            {"clip":"walk","at":1.2},{"clip":"run","at":3.1}]}});
+        let preview = inspect(&p, "r1", &json!({"value":blended["value"],"model":"rig"})).unwrap();
+        assert_eq!(preview["graphs"][0]["missing"], json!(["jump", "run"]));
+        assert_eq!(preview["graphs"][0]["states"][2]["blend"], "gait");
+        assert_eq!(preview["graphs"][0]["blends"]["gait"]["kind"], "1d");
+        blended["value"]["blends"]["gait"]["children"][0]["at"] = json!(4);
+        let error = edit(&mut p, "animation.set", &blended).unwrap_err();
+        assert!(format!("{error:#}").contains("blends.gait"), "{error:#}");
 
         let again = edit(&mut p, "animation.set", &request).unwrap();
         assert!(again["previous"].is_string());
