@@ -115,6 +115,8 @@ pub(super) struct Shot {
     pub actors: BTreeMap<String, Actor>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub lights: BTreeMap<String, lights::Fixture>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Track>,
     #[serde(default)]
     pub framing: Option<framing::Fit>,
 }
@@ -139,6 +141,7 @@ pub(super) enum Track {
 #[serde(untagged)]
 pub(super) enum Number {
     Scalar(f64),
+    Pair([f64; 2]),
     Vector([f64; 3]),
     Rotation([f64; 4]),
 }
@@ -146,6 +149,7 @@ impl Number {
     fn dim(&self) -> u8 {
         match self {
             Self::Scalar(_) => 1,
+            Self::Pair(_) => 2,
             Self::Vector(_) => 3,
             Self::Rotation(_) => 4,
         }
@@ -153,6 +157,7 @@ impl Number {
     fn unpack(self) -> DVec4 {
         match self {
             Self::Scalar(x) => DVec4::splat(x),
+            Self::Pair([x, y]) => DVec4::new(x, y, 0., 0.),
             Self::Vector([x, y, z]) => DVec4::new(x, y, z, 0.),
             Self::Rotation(r) => DVec4::from_array(r),
         }
@@ -199,7 +204,7 @@ struct Key {
 fn quat(v: DVec4) -> DQuat {
     DQuat::from_array(v.to_array()).normalize()
 }
-fn evaluate(keys: &[Key], default: Mode, t: f64) -> DVec4 {
+fn evaluate(keys: &[Key], default: Mode, t: f64, is_rotation: bool) -> DVec4 {
     let end = keys.partition_point(|k| k.frame as f64 <= t);
     if end == 0 {
         return keys[0].value.unpack();
@@ -215,7 +220,7 @@ fn evaluate(keys: &[Key], default: Mode, t: f64) -> DVec4 {
     let length = (b.frame - a.frame) as f64;
     let u = (t - a.frame as f64) / length;
     let ease = u * u * (3. - 2. * u);
-    if a.value.dim() == 4 {
+    if is_rotation && a.value.dim() == 4 {
         let rotation = quat(v).slerp(quat(w), if mode == Mode::Cubic { ease } else { u });
         return DVec4::from_array(rotation.to_array());
     }
@@ -228,16 +233,22 @@ fn evaluate(keys: &[Key], default: Mode, t: f64) -> DVec4 {
 }
 impl Track {
     pub fn value(&self, t: f64) -> DVec4 {
+        self.sample_value(t, true)
+    }
+    pub fn param_value(&self, t: f64) -> DVec4 {
+        self.sample_value(t, false)
+    }
+    fn sample_value(&self, t: f64, is_rotation: bool) -> DVec4 {
         let Self::Animated(curve) = self else {
             let Self::Constant(n) = self else {
                 unreachable!()
             };
             return n.unpack();
         };
-        let mut v = evaluate(&curve.keys, curve.interpolation, t);
+        let mut v = evaluate(&curve.keys, curve.interpolation, t, is_rotation);
         for layer in &curve.additive {
-            let add = evaluate(&layer.keys, layer.interpolation, t);
-            if curve.keys[0].value.dim() == 4 {
+            let add = evaluate(&layer.keys, layer.interpolation, t, is_rotation);
+            if is_rotation && curve.keys[0].value.dim() == 4 {
                 let q = quat(v) * DQuat::IDENTITY.slerp(quat(add), layer.weight);
                 v = DVec4::from_array(q.normalize().to_array())
             } else {
@@ -247,13 +258,19 @@ impl Track {
         v
     }
     pub(super) fn validate(&self, range: [u32; 2], dim: u8) -> Result<()> {
+        self.validate_inner(range, dim, dim == 4)
+    }
+    pub(super) fn validate_param(&self, range: [u32; 2], dim: u8) -> Result<()> {
+        self.validate_inner(range, dim, false)
+    }
+    fn validate_inner(&self, range: [u32; 2], dim: u8, is_rotation: bool) -> Result<()> {
         let check = |n: Number, tangent: bool| -> Result<()> {
             ensure!(n.dim() == dim, "expected {dim} numeric components");
             ensure!(
                 n.unpack().abs().max_element() <= 1e6,
                 "value outside numeric budget"
             );
-            if dim == 4 {
+            if is_rotation {
                 ensure!(
                     !tangent,
                     "rotation uses shortest-arc interpolation without tangent vectors"
@@ -452,6 +469,26 @@ impl Shot {
         }
         if let Some(control) = &self.stabilization { control.check(self)?; }
         lights::check(self,p)?;
+        ensure!(self.params.len() <= world::params::MAX_PARAMS, "too many parameter tracks");
+        if !self.params.is_empty() {
+            let specs = p
+                .game
+                .host()
+                .map(|h| &h.params)
+                .context("parameter tracks require a scripted host")?;
+            for (name, track) in &self.params {
+                let spec = specs
+                    .get(name)
+                    .with_context(|| format!("unknown runtime parameter {name}"))?;
+                ensure!(
+                    spec.allows(world::ParamSource::Sequence),
+                    "sequence writer not allowed for parameter {name}"
+                );
+                track
+                    .validate_param(self.range, spec.kind.dim())
+                    .with_context(|| format!("param {name}"))?;
+            }
+        }
         ensure!(self.actors.len() <= 128, "too many actor layers");
         for (id, actor) in &self.actors {
             let target = p.by_id(id).with_context(|| format!("unknown actor {id}"))?;

@@ -17,7 +17,7 @@ The [end-to-end walkthrough](tools/quickstart.py) uses a temporary directory and
 
 ## First-party packages
 
-The eleven packages below use the public extension interfaces. Follow each package's guide for source inputs, sizing, permission review and examples. Versioned files retain the SDK names used at qualification. Ten packages include a simulation guest. The Audio package adds an offline authoring guest and a DSP library for the shared mixer. No marketplace media is required for the bundled synthetic checks.
+The eleven domain packages below (part of the [catalog](CATALOG.md)'s fourteen first-party packages, alongside the three tutorial examples further down) use the public extension interfaces. Follow each package's guide for source inputs, sizing, permission review and examples. Versioned files retain the SDK names used at qualification. Ten packages include a simulation guest. The Audio package adds an offline authoring guest and a DSP library for the shared mixer. No marketplace media is required for the bundled synthetic checks.
 
 | Package | Start here |
 | --- | --- |

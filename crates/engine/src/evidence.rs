@@ -150,14 +150,77 @@ fn compare_sweep(l:&Value,r:&Value,mismatches:&mut Vec<&'static str>)->Value{
         "label":v["sample"]["label"],"digest":v["sample"]["digest"],"tick":v["sample"]["tick"],"frame":v["sample"]["frame"]});
     json!({"left":side(l),"right":side(r),"missing":missing,"matched":mismatches.is_empty()})
 }
+fn external_png(db:&Db,rel:&str)->Result<(Image,Value)>{
+    let path=project::local(&db.root,rel)?;
+    ensure!(fs::metadata(&path)?.len()<=24*1024*1024,"reference PNG exceeds 24 MiB");
+    let data=fs::read(&path)?;
+    let image=Image::decode(&data)?;
+    let meta=json!({"operation":"external.reference","path":rel,"sha256":world::digest(&data)});
+    Ok((image,meta))
+}
+fn stats_region(img:&Image,bounds:[u32;4])->(f64,f64,[f64;3],f64,f64){
+    let n=f64::from(bounds[2]*bounds[3]);
+    let mut mean=[0.;3];let mut l=0.;let mut l2=0.;let mut clipped=0.;let mut black=0.;
+    for p in pixels(img,bounds){
+        let [r,g,b,_]=p.map(f64::from);
+        for c in 0..3{mean[c]+=f64::from(p[c])/n}
+        let y=(r*0.2126+g*0.7152+b*0.0722)/255.;
+        l+=y/n;l2+=y*y/n;
+        if r.max(g).max(b)>=254.{clipped+=1.}
+        if r.max(g).max(b)<2.{black+=1.}
+    }
+    (l,(l2-l*l).max(0.).sqrt(),mean,clipped/n,black/n)
+}
+fn analyze_region(left:&Image,right:&Image,bounds:[u32;4])->Value{
+    let (ll,lr,lm,lc,lb)=stats_region(left,bounds);
+    let (rl,rr,rm,rc,rb)=stats_region(right,bounds);
+    let exposure_stops=(ll>1e-4&&rl>1e-4).then(||(ll/rl).log2());
+    let contrast_ratio=(rr>1e-6).then(||lr/rr);
+    let channel_bias=[lm[0]-rm[0],lm[1]-rm[1],lm[2]-rm[2]];
+    let [x0,y0,w,h]=bounds;
+    let luma=|img:&Image,x:u32,y:u32|{
+        let p=img.pixels[(x+y*img.w)as usize];
+        (f64::from(p[0])*0.2126+f64::from(p[1])*0.7152+f64::from(p[2])*0.0722)/255.
+    };
+    let (mut dot,mut nl,mut nr)=(0.,0.,0.);
+    if w>=2&&h>=2{
+        for y in y0..y0+h-1{
+            for x in x0..x0+w-1{
+                let glx=luma(left,x+1,y)-luma(left,x,y);
+                let gly=luma(left,x,y+1)-luma(left,x,y);
+                let grx=luma(right,x+1,y)-luma(right,x,y);
+                let gry=luma(right,x,y+1)-luma(right,x,y);
+                dot+=glx*grx+gly*gry;
+                nl+=glx*glx+gly*gly;
+                nr+=grx*grx+gry*gry;
+            }
+        }
+    }
+    let edge_alignment=if nl>1e-9&&nr>1e-9{Some(dot/(nl*nr).sqrt())}
+        else if nl<=1e-9&&nr<=1e-9{Some(1.)}else{Some(0.)};
+    json!({
+        "exposureStops":exposure_stops,
+        "contrastRatio":contrast_ratio,
+        "channelBias":channel_bias,
+        "edgeAlignment":edge_alignment,
+        "left":{"luma":ll,"rmsContrast":lr,"rgb":lm,"clippedFraction":lc,"blackFraction":lb},
+        "right":{"luma":rl,"rmsContrast":rr,"rgb":rm,"clippedFraction":rc,"blackFraction":rb},
+    })
+}
 fn compare(db:&Db,a:&Value)->Result<Value>{
-    let (l,lm)=png(db,a.text("left")?)?;let (r,rm)=png(db,a.text("right")?)?;
+    ensure!(a.opt("right").is_some()!=a.opt("reference").is_some(),"provide either right (artifact ID) or reference (project-relative PNG path)");
+    let (l,lm)=png(db,a.text("left")?)?;
+    let (r,rm,external)=if let Some(rel)=a.opt("reference"){
+        let (img,meta)=external_png(db,rel)?;(img,meta,true)
+    }else{
+        let (img,meta)=png(db,a.text("right")?)?;(img,meta,false)
+    };
     ensure!((l.w,l.h)==(r.w,r.h),"match capture sizes before comparing");
     let bounds=region(a,&l)?;let n=f64::from(bounds[2]*bounds[3]);
     let threshold=a["threshold"].as_f64().unwrap_or(2.);
     ensure!((0.0..=255.0).contains(&threshold),"threshold must be an sRGB code difference from 0 to 255");
     let mut mae=0.;let mut peak=0u8;let mut changed=0;
-    let include_alpha=lm["operation"]=="view.diagnose"||rm["operation"]=="view.diagnose";
+    let include_alpha=!external&&(lm["operation"]=="view.diagnose"||rm["operation"]=="view.diagnose");
     let mut alpha_changed=0;let mut alpha_sum=0.;
     for (p,q) in pixels(&l,bounds).zip(pixels(&r,bounds)){
         let mut high=0;
@@ -169,12 +232,20 @@ fn compare(db:&Db,a:&Value)->Result<Value>{
         peak=peak.max(high);
         if f64::from(high)>threshold{changed+=1;}
     }
-    let mut mismatches=["profile","camera","tick","debug","label"].into_iter().filter(|k|lm[*k]!=rm[*k]).collect::<Vec<_>>();
-    let sweep=compare_sweep(&lm,&rm,&mut mismatches);
-    let scopes=diagnostics::compare_conditions(&lm,&rm,&mut mismatches);
-    Ok(json!({"verdict":if changed==0{"pass"}else{"fail"},"region":bounds,"conditionsMatch":mismatches.is_empty(),"mismatches":mismatches,
-        "sweep":sweep,"scopes":scopes,"difference":{"meanAbsolute":mae/(n*3.),"alphaMeanAbsolute":alpha_sum/n,"alphaChanged":alpha_changed,
-            "includeAlpha":include_alpha,"peak":peak,"threshold":threshold,"changed":changed,"fraction":f64::from(changed)/n}}))
+    let mut mismatches=if external{vec!["externalReference"]}else{
+        ["profile","camera","tick","debug","label"].into_iter().filter(|k|lm[*k]!=rm[*k]).collect::<Vec<_>>()
+    };
+    let sweep=if external{Value::Null}else{compare_sweep(&lm,&rm,&mut mismatches)};
+    let scopes=if external{Value::Null}else{diagnostics::compare_conditions(&lm,&rm,&mut mismatches)};
+    let analysis=analyze_region(&l,&r,bounds);
+    let mut out=json!({"verdict":if changed==0{"pass"}else{"fail"},"region":bounds,"conditionsMatch":mismatches.is_empty(),"mismatches":mismatches,
+        "sweep":sweep,"scopes":scopes,"analysis":analysis,"difference":{"meanAbsolute":mae/(n*3.),"alphaMeanAbsolute":alpha_sum/n,"alphaChanged":alpha_changed,
+            "includeAlpha":include_alpha,"peak":peak,"threshold":threshold,"changed":changed,"fraction":f64::from(changed)/n}});
+    if external{
+        out["externalReference"]=json!(true);
+        out["reference"]=rm;
+    }
+    Ok(out)
 }
 fn compare_profiles(db:&Db,a:&Value)->Result<Value>{
     let l=report(db,a.text("left")?)?;let r=report(db,a.text("right")?)?;
@@ -388,4 +459,35 @@ fn measurement_accepts_only_public_fixed_cadences(){
     for bad in [json!(null),json!("90"),json!(60.5),json!(0),json!(50),json!(240)]{
         assert!(validate_workload(&json!({"frameLimit":bad})).is_err());
     }
+}
+#[test]
+fn reference_analysis_separates_exposure_and_framing_shifts(){
+    let make=|offset:u32,scale:f64|{
+        let (w,h)=(16u32,16u32);
+        let mut pixels=vec![[20u8,20,20,255];(w*h)as usize];
+        for y in 4..12{
+            for x in (4+offset)..(8+offset).min(w){
+                let v=(100.*scale).clamp(0.,255.) as u8;
+                pixels[(x+y*w)as usize]=[v,v,v,255];
+            }
+        }
+        Image{w,h,pixels}
+    };
+    let base=make(0,1.0);
+    let brighter=make(0,2.0);
+    let shifted=make(4,1.0);
+
+    let same=analyze_region(&base,&base,[0,0,16,16]);
+    assert!(same["exposureStops"].as_f64().unwrap().abs()<1e-6);
+    assert!((same["edgeAlignment"].as_f64().unwrap()-1.0).abs()<1e-6);
+
+    // Exposure offset keeps edge alignment ~1.0 while reporting positive stops
+    let exp=analyze_region(&brighter,&base,[0,0,16,16]);
+    assert!(exp["exposureStops"].as_f64().unwrap()>0.4);
+    assert!((exp["edgeAlignment"].as_f64().unwrap()-1.0).abs()<1e-5);
+
+    // Framing shift drops edge alignment sharply while exposure stops stay ~0
+    let frame=analyze_region(&shifted,&base,[0,0,16,16]);
+    assert!(frame["exposureStops"].as_f64().unwrap().abs()<1e-6);
+    assert!(frame["edgeAlignment"].as_f64().unwrap()<0.3);
 }

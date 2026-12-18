@@ -201,3 +201,51 @@ fn grade_layers_dissolve_in_linear_display_space() {
     assert!(image.pixels.iter().all(|p|p[..3]==expected));
     assert!(media::Look::from_sample(&json!({"views":[shot([1,0,0],0.25)]})).is_err());
 }
+#[test]
+fn shot_param_tracks_validate_and_match_realtime_sequence() {
+    let mut p = project::template("blank").unwrap();
+    p.game.play.as_mut().unwrap().params.insert(
+        "fuse.progress".into(),
+        serde_json::from_value(json!({"type":"number","default":0.0,"min":0.0,"max":1.0,"slot":0})).unwrap(),
+    );
+    let raw = json!({
+        "version": 1,
+        "title": "Shared Shot",
+        "fps": [24, 1],
+        "sensorMm": 36,
+        "aspect": [16, 9],
+        "shots": [{
+            "id": "hold",
+            "range": [0, 24],
+            "startTick": 0,
+            "speed": 0,
+            "muteEvents": true,
+            "tracks": {
+                "eye": {"interpolation":"linear","keys":[{"frame":0,"value":[0,2,6]},{"frame":24,"value":[6,2,6]}]},
+                "target": [0, 1, 0],
+                "focalMm": 35
+            },
+            "params": {
+                "fuse.progress": {"interpolation":"linear","keys":[{"frame":0,"value":0.0},{"frame":24,"value":1.0}]}
+            }
+        }]
+    });
+    let seq: timeline::Sequence = serde_json::from_value(raw.clone()).unwrap();
+    seq.validate(&p).unwrap();
+
+    // Same authored JSON loads and matches in world::sequence::SequencePlayer!
+    let rt_seq: world::sequence::Sequence = serde_json::from_value(raw).unwrap();
+    let code = world::cook_rules(&crate::kit::program(&p).unwrap()).unwrap();
+    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    let rt_player = world::sequence::SequencePlayer::load(&p, rt_seq).unwrap();
+    let rt_sample = rt_player.evaluate(&p, &run, 12.0).unwrap();
+
+    let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+    let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+    let film_sample = director.describe(12).unwrap();
+    let film_cam = &film_sample["views"][0]["camera"];
+    assert!((film_cam["eye"][0].as_f64().unwrap() - f64::from(rt_sample.camera.eye[0])).abs() < 1e-4);
+    assert!((film_cam["fov"].as_f64().unwrap() - f64::from(rt_sample.camera.fov)).abs() < 1e-3);
+    assert!((film_cam["params"]["fuse.progress"].as_f64().unwrap() - 0.5).abs() < 1e-5);
+    assert_eq!(rt_sample.params["fuse.progress"], world::ParamValue::Number(0.5));
+}

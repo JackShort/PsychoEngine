@@ -424,6 +424,7 @@ pub(super) struct Camera {
     pub lighting: Value,
     pub gains: Value,
     pub actors: Value,
+    pub params: Value,
 }
 impl Camera {
     fn stamp(&self, mut row: Value) -> Value {
@@ -443,6 +444,9 @@ impl Camera {
         let mut info = self.stamp(json!({"tick":self.tick,"takeTick":self.raw,"alpha":self.alpha,"eye":self.eye.to_array(),"target":self.target.to_array(),
             "roll":self.roll,"fov":self.fov,"focalMm":self.focal,"aperture":self.aperture,"focusMeters":self.focus,"shutter":self.shutter,
             "exposure":self.exposure,"grade":self.grade,"framing":self.framing,"terrainCorrectionMeters":self.correction,"lighting":self.lighting,"gains":self.gains,"actors":self.actors}));
+        if !self.params.is_null() {
+            info["params"] = self.params.clone();
+        }
         self.planes.describe(&mut info, self.focus);
         if let Some(axes) = self.steady {
             info["stabilization"] = axes.describe();
@@ -486,6 +490,9 @@ impl Camera {
         self.planes.wire(&mut c);
         if !self.actors.is_null() {
             c["filmActors"] = self.actors.clone();
+        }
+        if !self.params.is_null() {
+            c["filmParams"] = self.params.clone();
         }
         c
     }
@@ -764,6 +771,23 @@ impl Director<'_> {
                 "actor {id} unavailable at tick {tick}");
             actors[id] = scene.rigs.actor(id,layer,shot,frame)?;
         }
+        let mut params = Value::Null;
+        if !shot.params.is_empty()
+            && let Some(host) = project.game.host()
+        {
+            let mut map = serde_json::Map::new();
+            for (name, track) in &shot.params {
+                let spec = host
+                    .params
+                    .get(name)
+                    .with_context(|| format!("unknown runtime parameter {name}"))?;
+                let val = world::ParamValue::from_dvec4(spec.kind, track.param_value(frame));
+                let json_val = val.to_json();
+                spec.parse_value(name, &json_val).map_err(anyhow::Error::msg)?;
+                map.insert(name.clone(), json_val);
+            }
+            params = Value::Object(map);
+        }
         Ok(Camera {
             tick,
             entry: self.take.levels.entry(tick),
@@ -789,6 +813,7 @@ impl Director<'_> {
             lighting,
             gains,
             actors,
+            params,
         })
     }
     pub fn describe(&self, frame: u32) -> Result<Value> {

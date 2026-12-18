@@ -54,6 +54,8 @@ pub struct Play{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub bindings:BTreeMap<String,crate::plugins::simulation::Attachments>,
     #[serde(skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Config>,
     #[serde(skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Config>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub params:BTreeMap<String,crate::params::ParamSpec>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub triggers:BTreeMap<String,crate::params::TriggerSpec>,
     pub state:Value,
     pub ui:Value,pub controls:Value,pub audio:Value,
     pub physics:PhysicsConfig,
@@ -67,6 +69,7 @@ impl Play {
         crate::audio::validate_play(self)?;
         crate::audio::EventBank::compile(&self.audio)?;
         if let Some(npc)=&self.npc{npc.validate()?}
+        crate::params::validate_specs(&self.params,&self.triggers)?;
         for (k,v) in [("state",&self.state),("ui",&self.ui),("controls",&self.controls),("audio",&self.audio)]{
             let kib=if k=="audio"&&v.get("graphs").is_some(){128}else{32};
             if !v.is_null()&&(!v.is_object()||v.to_string().len()>kib*1024){return Err(format!("play.{k} must be an object up to {kib} KiB"))}
@@ -88,6 +91,8 @@ pub struct Stage{
     pub day_cycle:f32,
     pub plan:Option<crate::sdk::Plan>,
     pub timelines:crate::visual::Timelines,
+    pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
+    pub trigger_specs:BTreeMap<String,crate::params::TriggerSpec>,
     pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
 }
 impl Stage{
@@ -102,7 +107,8 @@ impl Stage{
             crate::visual::ensemble::placements(p).unwrap_or_default()
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors}
+        let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors}
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -172,6 +178,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="crate::visual::ensemble::Tracks::is_empty")]
     pub ensemble:crate::visual::ensemble::Tracks,
     pub hits:Value,
+    #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
 }
 // Only finite validated numbers enter an authoritative frame.
@@ -185,6 +192,8 @@ struct Changes{
     npc:Option<crate::npc::Changes>,
     weather:Option<crate::climate::WeatherEdit>,
     state:Option<Value>,camera:Option<Lens>,ui:Option<Value>,
+    params:BTreeMap<String,Value>,
+    triggers:Vec<Value>,
     actors:BTreeMap<String,Change>,
     events:Vec<Signal>,
     sounds:Vec<Value>,
@@ -326,8 +335,9 @@ impl Arcade{
         config.cell_solids.install(&mut physics)?;
         physics.validate()?;
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
+        let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,state,
-            ui:json!({}),controls:Default::default(),hits:json!({})};
+            ui:json!({}),controls:Default::default(),hits:json!({}),params};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -474,6 +484,17 @@ pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
             if events.len()>MAX_UI_EVENTS||events.iter().any(|v|!v.is_object())||v.to_string().len()>MAX_UI_EVENTS_BYTES{return Err("invalid UI event list".into())}
             continue
         }
+        if name=="params"{
+            let map=v.as_object().ok_or("params must be an object")?;
+            if map.len()>crate::params::MAX_PARAMS||v.to_string().len()>8192{return Err("invalid params map".into())}
+            continue
+        }
+        if name=="triggers"{
+            let list=v.as_array().ok_or("triggers must be a list")?;
+            if list.len()>crate::params::MAX_TRIGGERS_PER_TICK||v.to_string().len()>8192{return Err("invalid triggers list".into())}
+            for item in list{crate::params::parse_trigger_item(item)?;}
+            continue
+        }
         let value=v.as_f64().ok_or("input action must be a number")?;
         if !valid_id(name)||!(-1.0..=1.).contains(&value){return Err("invalid control or range, expected -1..1".into())}
         let n=(value*1000.).round()as i16;
@@ -490,10 +511,27 @@ impl State{
         let tick=self.tick+1;
         let held=game.controls.clone();
         let mut step=Step::default();
+        let mut fired_triggers=Vec::new();
         for cmd in commands{
             let accepted=cmd.seat==self.player&&cmd.action==Action::Input;
             let reason=if cmd.seat!=self.player{"foreign"}else if !accepted{"invalid_action"}else{"accept"};
-            if accepted{game.controls=controls(&cmd.input)?}
+            if accepted{
+                let axes=controls(&cmd.input)?;
+                let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")));
+                if !params_only{game.controls=axes;}
+                if let Some(map)=cmd.input.get("params").and_then(Value::as_object){
+                    for (k,v) in map{game.params.set(&stage.param_specs,k,v,crate::params::ParamSource::Host,tick)?;}
+                }
+                if let Some(list)=cmd.input.get("triggers").and_then(Value::as_array){
+                    for item in list{
+                        if fired_triggers.len()>=crate::params::MAX_TRIGGERS_PER_TICK{return Err("trigger budget exceeded".into())}
+                        let (name,detail)=crate::params::parse_trigger_item(item)?;
+                        let fired=game.params.fire(&stage.trigger_specs,name,detail,crate::params::ParamSource::Host,tick)?;
+                        step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),None,None,None,&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
+                        fired_triggers.push(fired);
+                    }
+                }
+            }
             step.receipts.push(Receipt{tick,id:cmd.id.clone(),accepted,reason:reason.to_string(),per_group:vec![],groups:vec![]});
         }
         if !game.locks.as_ref().is_some_and(|v|v.has("weather")) { game.advance_weather(); }
@@ -511,6 +549,8 @@ impl State{
             if messages.len()>MAX_UI_EVENTS{return Err("UI event budget exceeded".into())}
             view["uiEvents"]=json!(messages);
         }
+        if !game.params.values.is_empty(){view["params"]=game.params.to_frame_json();}
+        if !fired_triggers.is_empty(){view["triggers"]=json!(fired_triggers);}
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
@@ -521,6 +561,17 @@ impl State{
             game.physics.consume_paused_contacts();
         }
         let mut changes:Changes=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
+        for (k,v) in std::mem::take(&mut changes.params){
+            game.params.set(&stage.param_specs,&k,&v,crate::params::ParamSource::Script,tick)?;
+        }
+        if fired_triggers.len()+changes.triggers.len()>crate::params::MAX_TRIGGERS_PER_TICK{
+            return Err("trigger budget exceeded".into());
+        }
+        for item in std::mem::take(&mut changes.triggers){
+            let (name,detail)=crate::params::parse_trigger_item(&item)?;
+            let fired=game.params.fire(&stage.trigger_specs,name,detail,crate::params::ParamSource::Script,tick)?;
+            step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),None,None,None,&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
+        }
         if let Some(state)=changes.state.take(){
             if !state.is_object()||state.to_string().len()>65536{return Err("state must be an object up to 64 KiB".into())}
             game.state=state;
@@ -758,5 +809,100 @@ mod tests{
     assert!(t3[0].abs()<1e-6 && (t3[1]-1.).abs()<1e-6 && (t3[2]-b64).abs()<1e-6,"{t3:?}");
     r.step().unwrap();
     assert_eq!(r.state.presentation("mover",1.).unwrap().tint,[0.5,0.25,0.125]);
+ }
+ #[test]fn runtime_params_triggers_gpu_and_replay(){
+    let mut p=fixtures::example();
+    p.game.armies.clear();
+    let mut play=Play::default();
+    play.params.insert("fuse.progress".into(),serde_json::from_value(json!({
+        "type":"number","default":0.0,"min":0.0,"max":1.0,"unit":"fraction","slot":0
+    })).unwrap());
+    play.params.insert("beacon.color".into(),serde_json::from_value(json!({
+        "type":"color","default":"#ffffff","writers":["script"]
+    })).unwrap());
+    play.triggers.insert("explosion".into(),serde_json::from_value(json!({
+        "description":"Detonate the charge","slot":0
+    })).unwrap());
+    p.game.play=Some(play);
+    p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
+     "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"mover","name":"Actor","components":{"Driver":{"data":{"rate":2}}}}]})).unwrap();
+    let src=r##"return {step(f){
+        const blasts=(f.state.blasts||0)+(f.triggers||[]).filter(t=>t.name==="explosion").length;
+        const x=(f.state.x||0)+(f.input.right||0);
+        const progress=f.params["fuse.progress"];
+        const out={state:{x,blasts,progress},camera:{eye:[0,4,7],target:[0,0,0],fov:45}};
+        if(blasts>0)out.params={"beacon.color":"#ff8000"};
+        return out;
+    }}"##;
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    let mut r=Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap();
+    // Schema discovery
+    let desc=r.describe_params(None);
+    assert_eq!(desc["params"]["fuse.progress"]["slot"],0);
+    assert_eq!(desc["triggers"]["explosion"]["gpuSlot"],64);
+    // Validation errors: out of range, wrong writer, unknown param
+    assert!(r.set_param("fuse.progress",json!(1.5)).is_err());
+    assert!(r.set_param("beacon.color",json!("#ff0000")).is_err());
+    assert!(r.set_param("missing",json!(1)).is_err());
+    // Hold an axis, then set param + fire trigger on tick 2 without losing held axis
+    r.enqueue(input(1,"go",1.)).unwrap();
+    r.step().unwrap();
+    r.set_param("fuse.progress",json!(0.65)).unwrap();
+    r.trigger("explosion",json!({"force":2})).unwrap();
+    r.step().unwrap();
+    let s=&r.state.play.as_ref().unwrap().state;
+    assert_eq!(s["x"],2); // held axis stayed active!
+    assert_eq!(s["blasts"],1);
+    assert!((s["progress"].as_f64().unwrap()-0.65).abs()<1e-5);
+    assert_eq!(r.state.play.as_ref().unwrap().camera.fov,45.); // camera FOV independent!
+    // GPU buffer packing at tick 2 (exact trigger tick)
+    let gpu2=r.gpu_params(None);
+    assert!((gpu2[0][0]-0.65).abs()<1e-6);
+    assert_eq!(gpu2[64],[1.,2.,0.,1.]);
+    // Advance 3 more ticks: trigger does NOT re-fire, elapsed ticks advances
+    r.advance(3).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["blasts"],1);
+    assert_eq!(r.events.iter().filter(|e|e.kind=="trigger.explosion").count(),1);
+    let gpu5=r.gpu_params(None);
+    assert_eq!(gpu5[64],[1.,2.,3.,0.]);
+    // Pause preview override updates GPU buffer without changing committed digest
+    let d5=r.state.digest();
+    let mut preview=BTreeMap::new();
+    preview.insert("fuse.progress".into(),ParamValue::Number(0.25));
+    assert!((r.gpu_params(Some(&preview))[0][0]-0.25).abs()<1e-6);
+    assert_eq!(r.state.digest(),d5);
+    // Recording, seek, restore and branch all reproduce identically with 1 blast
+    let rec=r.recording();
+    r.seek(1).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["blasts"],0);
+    r.advance(4).unwrap();
+    assert_eq!(r.state.digest(),d5);
+    assert_eq!(r.events.iter().filter(|e|e.kind=="trigger.explosion").count(),1);
+    r.restore(&rec).unwrap();
+    assert_eq!(r.state.digest(),d5);
+    let mut fork=r.branch(2).unwrap();
+    fork.set_param("fuse.progress",json!(0.9)).unwrap();
+    fork.advance(3).unwrap();
+    assert_ne!(fork.state.digest(),d5);
+    assert!((fork.gpu_params(None)[0][0]-0.9).abs()<1e-6);
+    // GPU extension shader binding `@params` validates and compiles via Naga
+    let graph:crate::extension_gpu::Graph=serde_json::from_value(json!({
+        "abi":1,
+        "budget":{"bytes":4096,"invocations":64,"vertices":0},
+        "resources":{"out":{"kind":"buffer","format":"f32","bytes":16}},
+        "passes":[{
+            "id":"read_params","stage":"compute","groups":[1,1,1],"workgroup":[1,1,1],
+            "bindings":[
+                {"resource":"@params","name":"params"},
+                {"resource":"out","name":"dst","access":"readWrite"}
+            ],
+            "source":"@compute @workgroup_size(1) fn cs_main(){dst[0]=params[0].x+params[64].x;}"
+        }]
+    })).unwrap();
+    let grants=["gpu.frame","gpu.storage","gpu.compute"].into_iter().map(String::from).collect();
+    crate::extension_gpu::validate(&graph,&grants,&grants,&Default::default()).unwrap();
  }
 }

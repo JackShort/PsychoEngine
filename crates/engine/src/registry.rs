@@ -113,7 +113,7 @@ commands!{
  "asset.list" "read" "read" "revision? search? limit?:integer cursor?" => "rows:array total:integer" "Search local sources, usage rights, formats and content digests.";
  "asset.import" "stage" "edit" "base id path license author distribute:boolean settings?:object digest?" => "revision details:object" "Import bounded local content with a provenance record and stable asset ID. For a GLB surface use settings.kind=surface, settings.material (zero-based), and optional settings.file within a ZIP.";
  "models.preflight" "read" "read" "fromBuild build keepCollider?:boolean" => "fromBuild modelBuild compatible:boolean issues:array changed:array" "Verify two sealed builds before live model replacement. Inspect rig, replay timing, collider and reference differences.";
- "models.swap" "execute" "live" "attachment fromBuild build expectedTick?:integer keepCollider?:boolean requestKey" => "instance modelBuild modelRevision tick:integer modelGeneration:integer rollback:object audit:integer" "Publish compatible meshes, animations and PBR textures to a control attachment at a safe tick. Swap the returned build IDs to roll back.";
+ "models.swap" "execute" "live" "attachment fromBuild build expectedTick?:integer keepCollider?:boolean requestKey" => "instance modelBuild modelRevision tick:integer modelGeneration:integer rollback:object audit:integer" "Publish compatible meshes, animations and PBR textures to a control attachment at a safe tick. Swap the returned build IDs for rollback.";
  "models.compatibility" "read" "read" "revision? id replacement mode? keepCollider?:boolean" => "revision compatible:boolean issues:array models:array" "Check a stable model or surface ID against a donor. Modes are all, mesh, materials, textures and animations. Check rigs, timing and collider fit before a change.";
  "models.replace" "stage" "edit" "base id replacement mode? keepCollider?:boolean" => "revision details:object" "Adopt compatible render data under the current ID and keep the donor. Mesh and material subsets map by piece index. Roll back with revision.revert.";
  "models.refinement" "stage" "edit" "base id digest mode settings?:object" => "revision details:object" "Change streaming layout on a prepared model, static prototype or leaf cutout surface. Cutout sheets accept only nearSupportKiB. Preserve exact bytes, grants, mappings and users. Pin asset.digest from asset.inspect.";
@@ -318,7 +318,7 @@ commands!{
  "view.records" "read" "read" "evidence table tag?:integer query? limit?:integer cursor?" => "rows:array total:integer" "Page a view.diagnose report. Tables include visuals, roster, contacts, batches, regions, clusters, pages, joints, bounds, occluders, colliders, constraints, navigation, labels, draws, submissions, coverage, materials, assets and conditions.";
  "view.sheet" "execute" "test" "tiles:array columns?:integer tileWidth?:integer requestKey" => "image width:integer height:integer" "Arrange up to 36 retained PNGs into a private, labelled review sheet. Tiles are {artifact,label}. Use it for matched light, pose and material previews.";
  "view.visibility" "execute" "test" "build entity shot? camera?:object tick?:integer profile? part? minimum?:number width?:integer height?:integer requestKey" => "verdict evidence visibleFraction:number" "Find objects blocking a banner or formation using paired object masks.";
- "view.compare" "read" "read" "left right region?:array threshold?:number" => "verdict difference:object" "Compare matching PNG captures and measure changed pixels in a region.";
+ "view.compare" "read" "read" "left right? reference? region?:array threshold?:number" => "verdict difference:object analysis:object" "Compare matching PNG captures (or a capture against a project-relative external reference PNG) and measure pixel error, exposure stops, contrast ratio, channel bias and edge alignment.";
  "material.measure" "read" "read" "artifact region?:array" => "rgb:array pixels:integer" "Measure display color, contrast and clipping in a screenshot region.";
  "gi.inspect" "execute" "test" "build shot? camera?:object tick?:integer profile? requestKey" => "verdict evidence" "Inspect the radiance field, probe ages and indirect frame in a WebGPU capture.";
  "gi.cost" "execute" "test" "build shot? camera?:object tick?:integer profile? width?:integer height?:integer scale?:number pairs?:integer requestKey" => "verdict evidence" "Compare GI integration in matched WebGPU forward passes. Probe updates stay active. Use 16–256 even pairs, default 48, scale 0.46–1. This is a separate cost sample, not release cadence.";
@@ -461,6 +461,12 @@ pub fn search(a:&Value)->Result<Value>{
     let mut tokens:Vec<_>=phrase.split(|c:char|!c.is_ascii_alphanumeric()).filter(|t|t.len()>1&&!["the","of","it","to","and","in","how","for"].contains(t)).collect();
     if tokens.iter().any(|w|["hides","hidden","occluded","occluder","occlusion","blocks","blocking"].contains(w)){tokens.extend(["visibility","blocking"])}
     if tokens.iter().any(|w|["light","lighting","illumination","gi","bounce"].contains(w)){tokens.extend(["gi","probe"])}
+    if tokens.iter().any(|w|["rollback","revert","undo","restore","recover","recovery"].contains(w)){tokens.extend(["undo","revert","rollback","restore","snapshot"])}
+    if tokens.iter().any(|w|["reload","swap","hotreload","hot","live"].contains(w)){tokens.extend(["reload","swap","live","preflight","intervene"])}
+    if tokens.iter().any(|w|["parameter","parameters","param","params","uniform","channel","channels","signal"].contains(w)){tokens.extend(["parameter","param","channel","control","input"])}
+    if tokens.iter().any(|w|["timeline","cutscene","sequence","keyframe","keyframes","scrub"].contains(w)){tokens.extend(["sequence","film","shot","timeline"])}
+    if tokens.iter().any(|w|["blender","gltf","glb","fbx","lightmap","rig","skeleton"].contains(w)){tokens.extend(["model","models","import","prepare","uv"])}
+    if tokens.iter().any(|w|["vfx","particle","particles","fire","smoke","explosion","ocean","cloth","destruction","fluids","vehicles","crowds","vegetation","atmosphere","package","packages"].contains(w)){tokens.extend(["package","plugin","emitter"])}
     let mut ranks=vec![];
     let kind=a.opt("kind");
     for cmd in COMMANDS.iter().filter(|_|kind.is_none_or(|k|k=="operation")){
@@ -502,9 +508,10 @@ pub fn script_allowed(name:&str)->bool{
     !matches!(name,"script.run"|"script.submit"|"project.create"|"session.open"|"session.list"|"session.close")
 }
 pub fn guide(topic:&str)->Result<Value>{
-    let sections=["start","preview","directing","psychoengine","authoring","scripts","gameplay","ui","lighting","ground","particles","graphics","replay","build","network","cinema","evidence","kits","coordinates","access","fab","geometry","models","plugins","native","packages","levels","water","audio","navigation"];
+    let sections=["start","preview","directing","diagnostics","psychoengine","authoring","scripts","gameplay","ui","lighting","ground","particles","graphics","replay","build","network","cinema","evidence","kits","coordinates","access","fab","geometry","models","plugins","native","packages","levels","water","audio","navigation"];
     let text=match topic{
         "directing"=>include_str!("../skills/psychoengine/references/directing.md"),
+        "diagnostics"=>include_str!("../skills/psychoengine/references/diagnostics.md"),
         "preview"=>include_str!("../skills/psychoengine/references/preview.md"),
         "psychoengine"|"outerengine"=>include_str!("../skills/psychoengine/SKILL.md"),
         "start"|""=>"Open an absolute project path with session.open and a unique requestKey. The default branch is private. Reconnect with session.list and session.attach. Use search and describe to find typed operations. Pass session explicitly on every project call. All output is JSON. Read guide psychoengine for the agent workflow and guide preview for edit, capture and undo.",
@@ -537,4 +544,26 @@ pub fn guide(topic:&str)->Result<Value>{
         _=>{ensure!(!topic.is_empty(),"missing topic");return crate::topics::describe(topic)}
     };
     Ok(json!({"topic":topic,"guide":text,"sections":sections,"schema":&*DIGEST,"operations":COMMANDS.len()}))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn search_surfaces_rollback_reload_timeline_and_interchange(){
+        let hit=|q:&str,want:&str|{
+            let res=search(&json!({"query":q,"limit":20})).unwrap();
+            let names:Vec<&str>=res["matches"].as_array().unwrap().iter().filter_map(|m|m["name"].as_str()).collect();
+            assert!(names.contains(&want),"query {q:?} missing {want:?}; got {names:?}");
+        };
+        hit("rollback","revision.revert");
+        hit("rollback","models.swap");
+        hit("rollback","plugin.swap");
+        hit("reload","models.swap");
+        hit("reload","plugin.swap");
+        hit("reload","ui.reload");
+        hit("reload","run.reload");
+        hit("timeline","sequence.create");
+        hit("blender","models.prepare");
+        hit("vfx","plugin.package.search");
+    }
 }

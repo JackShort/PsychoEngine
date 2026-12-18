@@ -283,7 +283,9 @@ pub(super) fn validate_seats(seats: &[Seat], state: &State) -> Result<()> {
         }
         for axis in &seat.axes {
             ensure!(
-                world::valid_id(axis) && axis != "uiEvents" && axes.insert(axis),
+                world::valid_id(axis)
+                    && !matches!(axis.as_str(), "uiEvents" | "params" | "triggers")
+                    && axes.insert(axis),
                 "invalid or multiply assigned axis {axis}"
             );
         }

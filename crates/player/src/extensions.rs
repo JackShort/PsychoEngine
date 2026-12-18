@@ -103,6 +103,7 @@ fn ty(g: &Graph, b: &Binding) -> Ty {
         "@ids" | "@materialIds" => sampled(w::TextureSampleType::Uint),
         "@depth" => sampled(w::TextureSampleType::Depth),
         "@repeat" | "@clamp" => Ty::Sampler(w::SamplerBindingType::Filtering),
+        "@params" => buffer(w::BufferBindingType::Storage { read_only: true }),
         id => match &g.resources[id] {
             Resource::Texture { format: f, .. } if b.access == Access::Write => {
                 Ty::StorageTexture {
@@ -279,6 +280,7 @@ impl Program {
             entries.push(match b.resource.as_str() {
                 "@repeat" => sample(slot, &p.tile),
                 "@clamp" => sample(slot, &p.sampler),
+                "@params" => buf(slot, &host.params),
                 "@sky" => tex(slot, &steady.dome.view),
                 input if abi::material(input).is_some() => tex(slot, &host.layers[input].0),
                 "@scene" => tex(slot, &host.images[0].as_ref().unwrap().view),
@@ -387,6 +389,7 @@ struct Host {
     lighting:Option<illumination::Scene>,
     coverage: Option<coverage::Meter>,
     uniform: Buffer,
+    params: Buffer,
     images: [Option<Image>; 2],
     needs: [bool; 2],
     layers: Map<String, (w::TextureView, u32)>,
@@ -565,6 +568,12 @@ impl Runtime {
                     B::UNIFORM | B::COPY_DST,
                     abi::FRAME_BYTES as usize,
                 ),
+                params: empty(
+                    d,
+                    "extension params",
+                    B::STORAGE | B::COPY_DST,
+                    abi::PARAMS_BYTES as usize,
+                ),
                 images: [None, None],
                 layers: Map::new(),
                 reload: false,
@@ -645,6 +654,7 @@ impl Runtime {
         t: &Targets,
         r: &Persistent,
         measure: Option<&Coverage>,
+        film_params: Option<&Map<String, Value>>,
     ) -> Result<(), String> {
         let Some(host) = &mut self.host else {
             if measure.is_some(){return Err("no draw passes to measure".into())}
@@ -701,6 +711,8 @@ impl Runtime {
             history.stamp(&mut u);
         }
         q.write_buffer(&host.uniform, 0, bytemuck::bytes_of(&u));
+        let packed_params = game.gpu_params(film_params);
+        q.write_buffer(&host.params, 0, bytemuck::cast_slice(&packed_params));
         if let Some(l)=&mut host.lighting {l.upload(q,f,r);}
         for item in &mut self.packages {
             // Seeking can restore another immutable product without a live

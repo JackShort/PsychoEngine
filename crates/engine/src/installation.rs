@@ -485,12 +485,24 @@ pub fn doctor() -> Result<Value> {
     let web = home.join("web/runtime.mjs");
     let player_ready =
         player.is_file() && web.is_file() && home.join("target/client/player.js").is_file();
+    let mode = if packaged {
+        "distribution"
+    } else if home.join("sdk.json").is_file() {
+        "sdk"
+    } else {
+        "checkout"
+    };
     let mut result = json!({"name":"PsychoEngine","version":version,"api":world::ENGINE_API,
-        "schema":&*engine::registry::DIGEST,"mode":if packaged{"distribution"}else if home.join("sdk.json").is_file(){"sdk"}else{"checkout"},
+        "schema":&*engine::registry::DIGEST,"mode":mode,
         "home":home,"state":engine::service::Service::local().state,
         "inventory":inventory,"player":{"ready":player_ready,"wasm":player},
         "skill":skill.parent(),"skillReady":skill.is_file(),"mcp":{"name":"psychoengine","command":"pe","args":["mcp"]},
         "ready":player_ready && skill.is_file()});
+    if mode == "checkout"
+        && let Ok(exe) = env::current_exe()
+    {
+        result["checkout"] = checkout_freshness(&home, &exe, &player);
+    }
     if let Some(dir) = project_root(None)?
         && dir.join(PIN).try_exists()?
     {
@@ -523,6 +535,91 @@ pub fn doctor() -> Result<Value> {
         }
     }
     Ok(result)
+}
+
+fn newest_source_in(root: &Path, dir: &Path, best: &mut Option<(std::time::SystemTime, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if entry.file_name() == "target" {
+                continue;
+            }
+            newest_source_in(root, &path, best);
+            continue;
+        }
+        let tracked = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == "Cargo.toml"
+                || n == "Cargo.lock"
+                || n.ends_with(".rs")
+                || n.ends_with(".psy")
+                || n.ends_with(".d.ts")
+                || n.ends_with(".wgsl")
+        });
+        if !tracked {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified()
+            && best.as_ref().is_none_or(|(prev, _)| mtime > *prev)
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            *best = Some((mtime, rel));
+        }
+    }
+}
+
+fn checkout_freshness(home: &Path, binary: &Path, player: &Path) -> Value {
+    let mut all_newest = None;
+    for top in ["Cargo.toml", "Cargo.lock"] {
+        let p = home.join(top);
+        if let Ok(mtime) = fs::metadata(&p).and_then(|m| m.modified())
+            && all_newest.as_ref().is_none_or(|(prev, _)| mtime > *prev)
+        {
+            all_newest = Some((mtime, top.to_string()));
+        }
+    }
+    newest_source_in(home, &home.join("crates"), &mut all_newest);
+
+    let mut player_newest = None;
+    if let Ok(mtime) = fs::metadata(home.join("Cargo.lock")).and_then(|m| m.modified()) {
+        player_newest = Some((mtime, "Cargo.lock".to_string()));
+    }
+    for sub in ["player", "world", "interface", "art"] {
+        newest_source_in(home, &home.join("crates").join(sub), &mut player_newest);
+    }
+
+    let bin_mtime = fs::metadata(binary).and_then(|m| m.modified()).ok();
+    let player_mtime = fs::metadata(player).and_then(|m| m.modified()).ok();
+    let binary_stale = match (bin_mtime, &all_newest) {
+        (Some(b), Some((s, _))) => *s > b,
+        _ => false,
+    };
+    let player_stale = match (player_mtime, &player_newest) {
+        (Some(p), Some((s, _))) => *s > p,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let mut info = json!({
+        "binary": binary,
+        "binaryStale": binary_stale,
+        "playerStale": player_stale,
+    });
+    if let Some((_, rel)) = all_newest {
+        info["newestSource"] = json!(rel);
+    }
+    if binary_stale || player_stale {
+        info["action"] = json!("Run ./scripts/build.sh to rebuild the checkout CLI and Wasm player");
+    }
+    info
 }
 
 fn version_pin(dir: &Path) -> Result<String> {
@@ -791,5 +888,36 @@ mod tests {
                     && selected.session.is_none()
             );
         }
+    }
+
+    #[test]
+    fn checkout_freshness_detects_newer_sources() {
+        let dir = env::temp_dir().join(format!("pe-freshness-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("crates/engine/src")).unwrap();
+        fs::create_dir_all(dir.join("crates/player/src")).unwrap();
+        let src = dir.join("crates/engine/src/lib.rs");
+        let psrc = dir.join("crates/player/src/lib.rs");
+        fs::write(&src, "// v1").unwrap();
+        fs::write(&psrc, "// p1").unwrap();
+        let bin = dir.join("engine");
+        let wasm = dir.join("player_bg.wasm");
+        // Build artifacts newer than sources -> fresh
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&bin, "bin").unwrap();
+        fs::write(&wasm, "wasm").unwrap();
+        let fresh = checkout_freshness(&dir, &bin, &wasm);
+        assert_eq!(fresh["binaryStale"], false);
+        assert_eq!(fresh["playerStale"], false);
+        assert!(fresh.get("action").is_none());
+        // Modify engine source after build -> binaryStale true, playerStale false
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&src, "// v2").unwrap();
+        let stale = checkout_freshness(&dir, &bin, &wasm);
+        assert_eq!(stale["binaryStale"], true);
+        assert_eq!(stale["playerStale"], false);
+        assert_eq!(stale["newestSource"], "crates/engine/src/lib.rs");
+        assert!(stale["action"].as_str().unwrap().contains("scripts/build.sh"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

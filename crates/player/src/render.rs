@@ -36,13 +36,13 @@ struct Camera{
     lights:Option<Vec<Radiance>>,boxes:Vec<BoxProxy>,film_lights:Vec<crate::lamps::Cue>,
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
-    film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_previous:bool,
+    film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
       grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_previous:false}}
+      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false}}
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
@@ -522,7 +522,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Tick-only extension graphs need the exact camera and atmospheric
       // uniforms, but no meshes, rasterization, shadow maps, GI or resolve.
       if offline && self.extensions.compute_history() {
-          self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,true,&f,&self.program,&self.targets,&self.steady,None).map_err(err)?;
+          self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,true,&f,&self.program,&self.targets,&self.steady,None,(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;
           self.extensions.dispatch_history(&self.device,&self.queue,&self.targets);
           return Ok(true);
       }
@@ -579,7 +579,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }else if self.generation==0{
           self.queue.write_buffer(&r.hydrology,0,&[0u8;32]);
       }
-      if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref()).map_err(err)?;}
+      if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
       self.grade=grade;self.optics=lens;
       let i=(self.frames%2)as usize;
