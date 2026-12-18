@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PEERS_PER_ROOM: usize = 16;
+const MAX_PEERS_PER_ROOM: usize = 32;
 /// Live connections allowed beyond one host and a full set of peers per room:
 /// handshakes in progress and short HTTP requests.
 const TRANSIENT_CONNECTIONS: usize = 256;
@@ -48,6 +48,8 @@ struct HttpWaiterReply {
 struct RelayRoom {
     host_tx: SyncSender<RelayOut>,
     expires: Instant,
+    lobby: bool,
+    spectators: bool,
     next_cid: AtomicU32,
     next_http_id: AtomicU32,
     peers: Mutex<HashMap<u32, SyncSender<RelayOut>>>,
@@ -284,10 +286,17 @@ fn handle_host_ws(mut stream: TcpStream, leftover: Vec<u8>, state: Arc<RelayStat
         .unwrap_or(120)
         .clamp(5, u64::from(state.max_ttl)) as u32;
 
+    let lobby = open_msg.get("lobby").and_then(Value::as_bool).unwrap_or(false);
+    let spectators = open_msg
+        .get("spectators")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let room_id = new_room_id();
     let room = Arc::new(RelayRoom {
         host_tx: host_tx.clone(),
         expires: Instant::now() + Duration::from_secs(u64::from(req_ttl)),
+        lobby,
+        spectators,
         next_cid: AtomicU32::new(1),
         next_http_id: AtomicU32::new(1),
         peers: Mutex::new(HashMap::new()),
@@ -542,7 +551,9 @@ fn handle_http_or_ws(stream: TcpStream, state: Arc<RelayState>) {
                 "wsPath": "./ws",
                 "wsUrl": format!("{}/r/{room_id}/ws", state.base_ws),
                 "push": true,
-                "relayed": true
+                "relayed": true,
+                "lobby": room.lobby,
+                "spectators": room.spectators
             })
             .to_string();
             let _ = write_http_response(&mut s, 200, "application/json", &headers, body.as_bytes());

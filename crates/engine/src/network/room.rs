@@ -29,7 +29,7 @@ impl Room {
     pub fn tick(&self) -> u32 {
         self.server.run.state.tick
     }
-    fn peers_at(&self, seat: usize) -> Option<&Peer> {
+    pub(super) fn peers_at(&self, seat: usize) -> Option<&Peer> {
         self.peers
             .values()
             .find(|p| p.seat == seat && p.status.is_none_or(|until| until > self.tick()))
@@ -408,7 +408,7 @@ impl Room {
         ensure!(start <= end, "cursor beyond last confirmed tick");
         let baseline = after.is_none() || end - start > 180;
         let settings = &self.config.seats[p.seat];
-        let mut response = json!({"protocol":PROTOCOL,"client":id,"generation":generation,"seat":p.seat,
+        let mut response = json!({"protocol":PROTOCOL,"role":"player","spectator":false,"client":id,"generation":generation,"seat":p.seat,
             "handshake":self.config.handshake(),"slot":settings,"ownership":self.ownership(),"serverTick":self.tick(),
             "status":p.summary(&self.config,self.tick())["status"],"from":start,"to":end,"ack":p.ack,"next":p.next,
             "maxPrediction":self.config.max_prediction,"lastRequested":p.last_requested,"digest":p.confirmed.state.digest()});
@@ -469,5 +469,94 @@ impl Room {
         }
         response["commandEncoding"] = json!("json-text");
         Ok(response)
+    }
+
+    // Read-only spectator sync directly from the authoritative server run and
+    // committed tick log. Never mutates room state, seats or the input journal.
+    pub fn sync_spectator(
+        &self,
+        id: &str,
+        after: Option<u32>,
+        previous_actors: &Actors,
+        previous_tick: u32,
+    ) -> Result<(Value, Actors)> {
+        ensure!(!self.closed, "network is closed");
+        let end = self.tick();
+        let start = after.unwrap_or(0);
+        ensure!(start <= end, "cursor beyond last confirmed tick");
+        let baseline = after.is_none() || end - start > 180;
+        let actors = Interest::default().collect(&self.server.run.state, &Seat::default());
+        let mut response = json!({
+            "protocol": PROTOCOL,
+            "role": "spectator",
+            "spectator": true,
+            "client": id,
+            "generation": 1,
+            "seat": Value::Null,
+            "handshake": self.config.handshake(),
+            "slot": Seat::default(),
+            "ownership": self.ownership(),
+            "serverTick": end,
+            "status": "spectating",
+            "from": start,
+            "to": end,
+            "ack": 0,
+            "next": 1,
+            "maxPrediction": 0,
+            "lastRequested": 0,
+            "digest": self.server.run.state.digest()
+        });
+        if !baseline && (start == end || start == previous_tick) {
+            let mut changed = Actors::new();
+            let mut removed = Vec::new();
+            if start != end {
+                changed.extend(
+                    actors
+                        .iter()
+                        .filter(|(aid, pose)| previous_actors.get(*aid) != Some(*pose))
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+                removed.extend(
+                    previous_actors
+                        .keys()
+                        .filter(|aid| !actors.contains_key(*aid))
+                        .cloned(),
+                );
+            }
+            response["changed"] = json!(changed);
+            response["removed"] = json!(removed);
+        } else {
+            response["actors"] = json!(actors);
+        }
+        if baseline {
+            response["recording"] = json!(serde_json::to_string(&self.server.run.recording())?);
+            if after.is_some() {
+                let commits = &self.server.commits[start as usize..end as usize];
+                let total = commits.iter().map(|c| c.events.len()).sum::<usize>();
+                let keep = total.min(4096);
+                let events = commits
+                    .iter()
+                    .flat_map(|c| &c.events)
+                    .skip(total - keep)
+                    .collect::<Vec<_>>();
+                response["eventIds"] = json!(events);
+                response["eventGap"] = json!(total - keep);
+            }
+        } else {
+            let mut commits = Vec::new();
+            for c in &self.server.commits[start as usize..end as usize] {
+                let commands = c
+                    .commands
+                    .iter()
+                    .map(serde_json::to_string)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                commits.push(
+                    json!({"tick":c.tick,"digest":c.digest,"commands":commands,"events":c.events}),
+                );
+            }
+            response["commits"] = json!(commits);
+        }
+        response["commandEncoding"] = json!("json-text");
+        Ok((response, actors))
     }
 }
