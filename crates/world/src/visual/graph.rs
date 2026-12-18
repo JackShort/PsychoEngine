@@ -15,7 +15,7 @@ mod events;
 pub use events::{ClipEvent, EventMode, Fired, MAX_CLIP_EVENTS, MAX_EVENT_CLIPS, MAX_FIRED};
 #[cfg(test)]
 #[path = "graph/tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub const MAX_GRAPHS: usize = 64;
 pub const MAX_STATES: usize = 64;

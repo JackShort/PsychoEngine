@@ -195,6 +195,114 @@ Under blending the rule is that only clips the character is committed to can fir
 
 Events are part of the saved cursor for one tick. A seek or a restored snapshot replays them on the same ticks with the same `at`. Freezing animation holds the cursor, and gameplay sees each event only on the tick after it fired.
 
+## Ragdoll blending
+
+A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is complete and tested with synthetic poses. The physics ragdoll that feeds it is separate work, and [its contract](#what-physics-provides) is below. Until it lands, gameplay can supply the bones itself.
+
+A physics pose is a list of bones in world space.
+
+```json
+{"node":"hips","rotation":[-0.7071068,0,0,0.7071068],"translation":[4.2,0.2,1.0]}
+```
+
+| Field | Meaning |
+|---|---|
+| `node` | A rig node by unique name, or `#index`. |
+| `rotation` | World rotation of the node's frame as a unit XYZW quaternion. |
+| `translation` | Optional world position of the node's origin in metres. Without it the bone keeps its animated offset from its parent, which preserves bone lengths. Give it for the root bone at least. |
+
+A pose takes up to 128 bones and names each node once. Bones that are not listed keep their animated pose relative to their parent, so supplying one arm makes a partial ragdoll.
+
+Gameplay controls the blend under `animation.ragdoll`.
+
+| Field | Meaning |
+|---|---|
+| `active` | `true` starts the ragdoll, or keeps it going. `false` lets go and starts the recovery. |
+| `bones` | This tick's pose, when gameplay supplies it. Ignored during the recovery. |
+| `blendIn` | Seconds to ease from the animated pose into the physics pose, 0 to 10. The default 0 switches at once, which suits a hit. |
+| `blendOut` | Seconds to ease back to animation after letting go, 0 to 10. The default is 0.4. |
+| `getUp` | With `active:false`. Chooses the state to recover through. |
+| `enabled` | `false` drops the ragdoll with no blend. |
+
+`getUp` reads how the body lies from one supplied bone.
+
+| Field | Meaning |
+|---|---|
+| `node` | The reference bone, usually the pelvis. It must be in the pose. |
+| `axis` | The bone's local axis that points out of the chest. The default is `[0,0,1]`. |
+| `spine` | The bone's local axis toward the head. The default is `[0,1,0]`. |
+| `up`, `down` | Graph states to enter when the chest faces the sky or the ground. Either can be left out. |
+
+On the tick gameplay lets go, the last physics pose is frozen, the graph enters the chosen state at its start with no fade, and the frozen pose eases out over `blendOut`. The get-up clip therefore plays from its first frame underneath the blend, and the graph's own transitions carry on from there, for example with an exit time back to `idle`.
+
+```json
+"states":{"rise":{"clip":"getUpBack","looping":false},"roll":{"clip":"getUpFront","looping":false}},
+"transitions":[
+  {"from":"rise","to":"idle","exit":1,"blend":0.2},
+  {"from":"roll","to":"idle","exit":1,"blend":0.2}
+]
+```
+
+Gameplay reads the blend in `f.actors.<id>.animation.ragdoll`. The bones themselves stay out of the frame.
+
+| Field | Meaning |
+|---|---|
+| `phase` | `simulated` while physics drives the bones, `recovering` after letting go. |
+| `weight` | Share of the physics pose, 0 to 1. |
+| `elapsed`, `blendIn`, `blendOut` | Seconds in the current phase and the two blend times. |
+| `recovery` | After letting go: `faceUp`, the `state` entered, the reference bone's world `position`, and `heading`, the world XZ direction from hips to head. |
+
+The ragdoll leaves the actor's state on the tick after its weight reaches zero.
+
+```js
+function step(f) {
+  const hero = f.actors.hero
+  const ragdoll = hero.animation ? hero.animation.ragdoll : null
+  const animation = {graph:{id:"hero"}}
+  const down = f.state.down || 0
+  if (f.state.hit) animation.ragdoll = {active:true}
+  if (ragdoll && ragdoll.phase === "simulated" && down > 90)
+    animation.ragdoll = {active:false, blendOut:0.5, getUp:{node:"hips", up:"rise", down:"roll"}}
+  // Stand the actor where the body came to rest before the clip moves it.
+  const rest = ragdoll && ragdoll.recovery ? ragdoll.recovery.position : null
+  const translation = rest ? [rest[0], 0, rest[2]] : hero.translation
+  return {state:{down:ragdoll ? down + 1 : 0}, actors:{hero:{translation, animation}}}
+}
+return {step}
+```
+
+Three rules keep the result predictable.
+
+- The physics pose applies last, after layers, look targets, IK and joint writes. At full weight a supplied bone is exactly where physics put it. The blend is a shortest-arc rotation and a straight line for position, in the frame of the bone's final parent.
+- Bones are in world space, so moving the actor does not move a simulated or frozen body. Move the actor to `recovery.position` on the tick after letting go, and turn it by `heading` if the get-up clips need a direction. Keep the actor near the body while it is simulated, because bounds, shadows and cameras follow the actor.
+- The graph keeps running under a ragdoll. Its clocks, transitions, events and `rootDelta` continue. Enter a quiet state when the ragdoll starts, or ignore `rootDelta` while `phase` is `simulated`.
+
+The supplied pose is part of the actor's saved state. A seek, a restored snapshot and a replay reproduce the blend without rerunning physics, and freezing animation holds the blend where it is. Between two ticks the renderer moves each bone and the weight along the path from the previous tick.
+
+### What physics provides
+
+The hookup is one trait and one call. Both live in `crates/world/src/visual/ragdoll.rs`, which has no dependency on the physics module.
+
+```rust
+pub trait PoseSource {
+    /// Write this tick's bones for `actor` into `out` and return true.
+    /// Return false to leave the actor's last supplied pose in place.
+    fn bones(&self, actor: &str, out: &mut Vec<Bone>) -> bool;
+}
+pub fn supply(poses: &mut BTreeMap<String, Presentation>, source: &dyn PoseSource, locks: &Locks) -> Result<usize>;
+pub fn capture(rig: &Rig, pose: &Pose, model: Mat4, nodes: impl IntoIterator<Item = &str>, out: &mut Vec<Bone>) -> usize;
+```
+
+The physics side has to do five things.
+
+1. Implement `PoseSource` for its ragdoll set. For each simulated bone report the rig node, the world rotation of the node's frame and the world position of the node's origin. A body's frame is rarely the node's frame, so multiply by the fixed body-to-node offset recorded when the bodies were created. The position is the node origin, not the centre of mass. Report the root bone with a position. The others may omit it to keep bone lengths exact under joint drift. Rotations must be unit quaternions within 1 percent, positions within ±100000, at most 128 bones, each node once. Return `false` for an actor with no bodies.
+2. Call `supply(&mut game.poses, &source, &locks)?` once per tick in `script_tick` in `crates/world/src/arcade.rs`, after `step_bodies` and before `stage.timelines.locomote`. It writes only to actors whose ragdoll is in the `simulated` phase and are not frozen. An error names the actor and leaves its stored pose alone.
+3. Create the bodies when `animation.ragdoll.active` turns true, from the animated pose. `capture` converts an evaluated `Pose` and the actor's model matrix to the same world-space bones, so the first physics pose equals the animated one. Two captures one tick apart give starting velocities. The simulation host already evaluates final poses in `crates/world/src/plugins/simulation/bones.rs`.
+4. Remove or disable the bodies when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
+5. Keep the bones a deterministic result of the physics step. They are stored in state and hashed with it.
+
+Model scale must be uniform, and bone scale is never driven. Not built here: the bodies, constraints, limits and collision of the ragdoll, starting one automatically from an impact, per-bone weights, and motors that pull a simulated body toward the animation.
+
 ## How a tick resolves
 
 1. Gameplay changes apply, including the graph request. Physics and controllers move the actor.
@@ -209,4 +317,4 @@ Freezing animation or one actor with `run.intervene` holds the cursor and report
 
 ## Checks
 
-Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. For events alone use `cargo test --locked -p world --features compiler --lib graph::tests::events`: boundary and seam markers, sub-tick positions, rate changes, transitions, jumps, blend modes, and one delivery per event through seek, restore and freeze. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.
+Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. For events alone use `cargo test --locked -p world --features compiler --lib graph::tests::events`: boundary and seam markers, sub-tick positions, rate changes, transitions, jumps, blend modes, and one delivery per event through seek, restore and freeze. Run `cargo test --locked -p world --features compiler --lib ragdoll` for ragdoll requests and their errors, exact blend ticks, the get-up choice, world-space bones through the evaluator under a moved and turned actor, the capture round trip, a synthetic `PoseSource`, and a scripted fall that recovers through the graph and replays after seek and restore. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.

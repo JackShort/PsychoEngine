@@ -14,6 +14,8 @@ mod fades;
 pub use fades::FadeHistory;
 #[path = "graph.rs"]
 pub mod graph;
+#[path = "ragdoll.rs"]
+pub mod ragdoll;
 
 /// Allows signed, exaggerated expressions while bounding malformed input.
 pub const MORPH_LIMIT: f32 = 32.;
@@ -126,6 +128,9 @@ pub struct Animation {
     /// An authored state machine that owns the base pose in place of `clip`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<Box<graph::Machine>>,
+    /// A physics pose blended over everything else. See `ragdoll.rs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ragdoll: Option<Box<ragdoll::Ragdoll>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
     #[serde(skip_serializing_if = "FadeHistory::is_empty")]
@@ -142,6 +147,7 @@ impl Default for Animation {
             morphs: vec![],
             locomotion: None,
             graph: None,
+            ragdoll: None,
             transition: None,
             history: FadeHistory::default(),
         }
@@ -158,6 +164,7 @@ pub struct AnimationChange {
     pub morphs: Option<Vec<MorphControl>>,
     pub locomotion: Option<LocomotionRequest>,
     pub graph: Option<graph::Request>,
+    pub ragdoll: Option<ragdoll::Request>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -249,6 +256,10 @@ impl Animation {
                 "animation.graph and animation.locomotion both own the base pose. Disable one before enabling the other"
                     .into(),
             );
+        }
+        // After the graph request, so a get-up state wins over `enter`.
+        if let Some(request) = changes.ragdoll {
+            request.apply(&mut self.ragdoll, &mut self.graph)?;
         }
         if let Some(layers) = changes.layers {
             self.layers = layers
@@ -347,6 +358,9 @@ pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option
     if let Some(machine) = pose.graph.as_deref_mut() {
         let before = old.animation.as_ref().and_then(|a| a.graph.as_deref());
         machine.subframe(before, t);
+    }
+    if let Some(ragdoll) = pose.ragdoll.as_deref_mut() {
+        ragdoll.subframe(old.animation.as_ref().and_then(|a| a.ragdoll.as_deref()), t);
     }
     let Some(last) = &old.animation else {
         return Some(pose);
@@ -466,6 +480,9 @@ impl Presentation {
                 }
             }
             a.history.step(a.transition.is_some());
+            if a.ragdoll.as_deref_mut().is_some_and(|r| !r.step()) {
+                a.ragdoll = None;
+            }
             for layer in &mut a.layers {
                 layer.seconds = advance(layer.seconds, layer.speed);
             }
@@ -577,6 +594,13 @@ impl Timelines {
     ) -> Result<()> {
         if let Some(error) = &self.invalid {
             return Err(error.clone());
+        }
+        // Gameplay reads the blend. The bones stay out of its frame.
+        if let Some(view) = actor
+            .pointer_mut("/animation/ragdoll")
+            .and_then(Value::as_object_mut)
+        {
+            view.remove("bones");
         }
         let Some(binding) = self.actors.get(id) else {
             return Ok(());

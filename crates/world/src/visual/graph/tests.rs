@@ -5,13 +5,13 @@ use glam::Mat4;
 #[path = "events_tests.rs"]
 mod events;
 
-pub(super) fn clip(seconds: f32) -> MotionClip {
+pub(crate) fn clip(seconds: f32) -> MotionClip {
     MotionClip {
         seconds,
         ..Default::default()
     }
 }
-pub(super) fn motion() -> Motion {
+pub(crate) fn motion() -> Motion {
     let marks = |list: &[(&str, f32)]| {
         list.iter()
             .map(|(name, time)| Marker {
@@ -38,7 +38,7 @@ pub(super) fn motion() -> Motion {
     .map(|(k, v)| (k.to_string(), v))
     .collect()
 }
-pub(super) fn hero() -> Value {
+pub(crate) fn hero() -> Value {
     json!({
         "parameters":{
             "speed":{"type":"float"},
@@ -435,10 +435,10 @@ fn project() -> crate::Project {
     );
     p
 }
-pub(super) fn scripted() -> crate::Project {
+pub(crate) fn scripted() -> crate::Project {
     project()
 }
-pub(super) fn start(p: &mut crate::Project, src: &str, limit: u32) -> crate::Run {
+pub(crate) fn start(p: &mut crate::Project, src: &str, limit: u32) -> crate::Run {
     p.scripts.insert(p.game.rules.clone(), src.into());
     crate::Run::new(p, &crate::cook_rules(src).unwrap(), limit, 0).unwrap()
 }
