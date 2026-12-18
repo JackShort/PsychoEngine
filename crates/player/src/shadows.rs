@@ -188,10 +188,11 @@ impl Plan {
                     .previous
                     .iter()
                     .find(|e| e.key.lamp == k && e.key.face == face);
-                let face_direction = (forward * range * 0.6 - delta).normalize_or_zero();
+                let face_direction = (forward * (distance + range * 0.5) - delta).normalize_or_zero();
+                let starved = prev.is_some_and(|e| !e.valid);
                 let score = importance
                     * (1.3 + axis.dot(face_direction))
-                    * if prev.is_some() { 1.1 } else { 1. };
+                    * if starved { 1.18 } else if prev.is_some() { 1.1 } else { 1. };
                 let valid = prev.is_some_and(|e| e.valid && e.key == key);
                 self.pool.push(Entry {
                     key,

@@ -6,7 +6,7 @@ struct OESceneNode { lo:vec4f,hi:vec4f,reflectance:vec4f }
 struct OEVisibility { value:f32, complete:bool }
 fn oe_lamp_square(v:f32)->f32{return v*v;}
 fn oe_lamp_cell(p:vec3f)->u32{
-    let c=vec2u(clamp(floor((p.xz+64.)/8.),vec2f(0.),vec2f(15.)));
+    let c=vec2u(clamp(floor((p.xz-oe_tile_origin()+64.)/8.),vec2f(0.),vec2f(15.)));
     return c.y*16u+c.x;
 }
 fn oe_lamp_index(tile:OELightTile,i:u32)->u32{

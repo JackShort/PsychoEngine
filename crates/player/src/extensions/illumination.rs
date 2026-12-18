@@ -70,7 +70,7 @@ impl Scene {
         let data = Metadata {
             near: f.sun_near,
             far: f.sun_far,
-            pitch: vec4(f.grade.z, f.grade.w, 0., 0.),
+            pitch: vec4(f.grade.z, f.grade.w, f.domain.x, f.domain.y),
             counts: self.counts,
             slots: f.shadow_slots,
             clip: f.shadow_clip,

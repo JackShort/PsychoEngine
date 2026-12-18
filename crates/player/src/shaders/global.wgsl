@@ -64,6 +64,7 @@ struct Frame {
     display:array<vec4f,5>, // world::grading::Transform
     optics:vec4f, // realtime lens or film depth override (0, near, far, -1)
     solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
+    domain:vec4f, // light tile xz origin, terrain heightmap xz origin
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

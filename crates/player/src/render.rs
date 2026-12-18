@@ -215,7 +215,7 @@ impl Targets{
     let u=&r.uniform;let s=&r.world;
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
+    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let filter=std::array::from_fn(|i|group(d,&p.prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler)]));
@@ -518,16 +518,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let t=game.project.game.terrain();
       let sun=sky.sun;
       let sun_position=sun.truncate();
-      let near_size=(eye.distance(focus)*0.895).clamp(21.,68.);
+      let near_size=(eye.distance(focus)*0.895).clamp(18.,56.);
       let shadows=self.steady.shadow[0].width;
-      let center=vec3(focus.x,focus.y.clamp(0.,6.),focus.z);
+      let center=vec3(focus.x,focus.y.clamp(-128.,256.),focus.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
       let mut f=Frame{
           display:grade.compile().params,optics,
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
-          sun_far:shadow_matrix(Vec3::ZERO,sun_position,148.,shadows),
+          sun_far:shadow_matrix(center,sun_position,148.,shadows),
           eye:eye.extend(camera.seconds),view:focus.extend(if reset{camera.seconds}else{last.eye.w}),sun,weather,
           grade:vec4(camera.fog.unwrap_or(weather_state.fog),camera.exposure.unwrap_or(exposure),near_size/shadows as f32,148./shadows as f32),
           screen:vec4(width,height,size[2]as f32,size[3]as f32),lens:vec4(px,jitter.x,jitter.y,camera.scale),
@@ -589,7 +589,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           dynamic.as_slice()
       }else{r.cast.proxies.as_slice()};
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
-      r.transport.update(&self.queue,&mut f,center,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes));
+      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
       let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
       let skip_maps=offline&&matches!(f.settings[2],4|12);

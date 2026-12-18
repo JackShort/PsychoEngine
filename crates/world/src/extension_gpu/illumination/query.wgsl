@@ -4,6 +4,7 @@ fn oe_face_entries(i:u32)->u32{return oe_lighting.shadowSlots[i/4u][i%4u];}
 fn oe_lamp_maps()->bool{return oe_lighting.shadowPitch.x>0.;}
 fn oe_lamp_clip(i:u32)->mat4x4f{return oe_lighting.shadowClip[i];}
 fn oe_lamp_pitch()->vec4f{return oe_lighting.shadowPitch;}
+fn oe_tile_origin()->vec2f{return oe_lighting.pitch.zw;}
 fn oe_sample_lamp(uv:vec2f,layer:i32,z:f32)->f32{
     return textureSampleCompareLevel(oe_atlas,oe_shadow_compare,uv,layer,z);
 }

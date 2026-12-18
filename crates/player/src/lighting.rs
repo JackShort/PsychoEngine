@@ -34,6 +34,7 @@ pub struct Frame {
     pub shadow_slots:[[u32;4];16],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
     pub display:[Vec4;5],pub optics:Vec4,
     pub solar:Vec4,pub lunar:Vec4,pub direct:Vec4,pub aerial:Vec4,
+    pub domain:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
@@ -148,10 +149,32 @@ pub struct Transport{
  pub lights:Buffer,pub tiles:Buffer,pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
- pub old_center:Vec4,pub bytes:usize,
+ pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,probes:Vec<world::reflections::ReflectionProbe>,pub reflection_rays:u32,
 }
 fn dim(w:u32,h:u32)->[u32;4]{[w,h,w,w*h*w]}
+fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
+   let mut terrain=Vec::with_capacity(if t.surfaces.is_some(){2*129*129}else{129*129});
+   for z in -64..=64{for x in -64..=64{
+       terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(ox+x as f32,oz+z as f32)});
+   }}
+   if t.surfaces.is_some(){
+       // Additional region weights share the height index. Updating a
+       // material only replaces its mean albedo in the frame uniform.
+       let water=world::water::Field::new(t,water_y,None);
+       for z in -64..=64{for x in -64..=64{
+           let i=((z+64)*129+x+64)as usize;
+           let (wx,wz)=(ox+x as f32,oz+z as f32);
+           let trail=1.-world::terrain::smooth(0.05,1.08,t.road(wx,wz)*0.79);
+           let sand=water.sand_fraction(wx,wz,terrain[i],world::terrain::noise(wx*0.09,wz*0.09));
+           let cliff=1.-world::terrain::smooth(0.54,0.92,t.normal(wx,wz).y);
+           let patch=world::terrain::smooth(0.18,0.83,world::terrain::noise(wx*0.073,wz*0.073));
+           let q=|n:f32|(n.clamp(0.,1.)*31.).round()as u32;
+           terrain.push((q(trail)|(q(sand)<<5)|(q(cliff)<<10)|(q(patch)<<15))as f32);
+       }}
+   }
+   terrain
+}
 impl Transport{
  pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment)->Self{
    let water_y=env.water_y;
@@ -174,42 +197,26 @@ impl Transport{
    let reflection_map=Image{texture,view,bytes:(side*side*layers*8) as usize,name,width:side,height:side};
    let dims=if compact{[dim(18,5),dim(14,6)]}else{[dim(24,6),dim(20,8)]};
    let count=(dims[0][3]+dims[1][3])as usize;
-   let mut terrain=Vec::with_capacity(129*129);
-   for z in -64..=64{for x in -64..=64{terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(x as f32,z as f32)});}}
-   if t.surfaces.is_some(){
-       // Additional region weights share the height index. Updating a
-       // material only replaces its mean albedo in the frame uniform.
-       let water=world::water::Field::new(t,water_y,None);
-       for z in -64..=64{for x in -64..=64{
-           let i=((z+64)*129+x+64)as usize;
-           let (x,z)=(x as f32,z as f32);
-           let trail=1.-world::terrain::smooth(0.05,1.08,t.road(x,z)*0.79);
-           let sand=water.sand_fraction(x,z,terrain[i],world::terrain::noise(x*0.09,z*0.09));
-           let cliff=1.-world::terrain::smooth(0.54,0.92,t.normal(x,z).y);
-           let patch=world::terrain::smooth(0.18,0.83,world::terrain::noise(x*0.073,z*0.073));
-           let q=|n:f32|(n.clamp(0.,1.)*31.).round()as u32;
-           terrain.push((q(trail)|(q(sand)<<5)|(q(cliff)<<10)|(q(patch)<<15))as f32);
-       }}
-   }
+   let terrain=sample_terrain(t,water_y,0.,0.);
    let common=B::STORAGE|B::COPY_DST;
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
    let acceleration=empty(d,"occluder hierarchy",common,rigid::ROWS*48);
    let lights=empty(d,"local lights",common|B::UNIFORM,64*std::mem::size_of::<Radiance>());
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
-   let heights=upload(d,"terrain heights",B::STORAGE,&terrain);
+   let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"GI dirty cells",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let mut statics=Vec::new();flatten(&mut statics,&mut manifest.proxies.clone(),0);
    Self{rigid:rigid::Records::default(),probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
-       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,bytes}
+       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes}
  }
  pub fn assign(&mut self,q:&w::Queue,lights:&[Radiance]){
     self.coverage=tiles::Coverage::default();
     let mut cells=[[0u32;8];256];
     for (i,l) in lights.iter().take(64).enumerate(){
-       if l.color_watts[3]!=0.{self.coverage.insert(&mut cells,i,l.pos_radius)}
+       if l.color_watts[3]!=0.{self.coverage.insert_at(&mut cells,i,l.pos_radius,self.tile_origin)}
     }
     q.write_buffer(&self.tiles,0,bytemuck::cast_slice(&cells));
     // Clear stale records when the list shrinks. A gpu.scene reader is
@@ -222,21 +229,37 @@ impl Transport{
     self.bright.truncate(lights.len());
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)])){
+ pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)])){
     let step=if self.compact{1.65}else{1.22};
-    let center=vec3(focus.x.clamp(-56.,56.),0.,focus.z.clamp(-56.,56.));
+    let y_step=if self.compact{1.36}else{1.04};
+    // Unpinned camera-relative fine & coarse GI grids and 8 m-snapped light tiles.
+    let center=vec3(focus.x,0.,focus.z);
     let width=self.dims[1][0]as f32;
-    let mut org=((center/step).round()-Vec3::splat(width*0.5))*step;org.y= -0.42;
+    let mut org=((center/step).round()-Vec3::splat(width*0.5))*step;
+    org.y=if focus.y>3.5||focus.y< -1.5{(focus.y/y_step).floor()*y_step-0.42}else{-0.42};
     let size=if self.compact{6.6}else{4.91};
-    f.grid0=vec4(-0.5*(self.dims[0][0]-1)as f32*size,-0.23,-0.5*(self.dims[0][2]-1)as f32*size,size);
+    let anchor_step=4.*size;
+    let coarse_origin=[(focus.x/anchor_step).round()*anchor_step,(focus.z/anchor_step).round()*anchor_step];
+    let coarse_shifted=coarse_origin!=self.coarse_origin;
+    self.coarse_origin=coarse_origin;
+    if (coarse_origin[0]-self.terrain_origin[0]).abs()>=32.||(coarse_origin[1]-self.terrain_origin[1]).abs()>=32.{
+        self.terrain_origin=[(focus.x/16.).round()*16.,(focus.z/16.).round()*16.];
+        let terrain=sample_terrain(t,water_y,self.terrain_origin[0],self.terrain_origin[1]);
+        q.write_buffer(&self.heights,0,bytemuck::cast_slice(&terrain));
+    }
+    let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
+    let tiles_shifted=tile_origin!=self.tile_origin;
+    self.tile_origin=tile_origin;
+    f.domain=vec4(tile_origin[0],tile_origin[1],self.terrain_origin[0],self.terrain_origin[1]);
+    f.grid0=vec4(coarse_origin[0]-0.5*(self.dims[0][0]-1)as f32*size,-0.23,coarse_origin[1]-0.5*(self.dims[0][2]-1)as f32*size,size);
     f.grid1=org.extend(step);
     f.old_grid1=if self.old_center.w==0.{f.grid1}else{self.old_center};
     self.old_center=f.grid1;
     f.dims0=self.dims[0];f.dims1=self.dims[1];
-    f.grid_params.x=if self.compact{2.63}else{2.16};f.grid_params.y=if self.compact{1.36}else{1.04};
+    f.grid_params.x=if self.compact{2.63}else{2.16};f.grid_params.y=y_step;
     let mut dynamic=Vec::with_capacity(actors.len()+extra.len());
     dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
-    let changed=dynamic.len()!=self.last.len()||invalidate;
+    let changed=dynamic.len()!=self.last.len()||invalidate||coarse_shifted;
     let relight=self.bright!=lights;
     if relight||changed{
         self.history=4;
@@ -253,7 +276,7 @@ impl Transport{
     if relight&&!changed{
         dirty_lamps(&mut self.pending,f,&self.bright,lights)
     }
-    if relight||changed{self.assign(q,lights)}
+    if relight||changed||tiles_shifted{self.assign(q,lights)}
     let previous_nodes=self.nodes.len()+self.rigid.rows.len();
     self.rigid.prepare(self.statics.len(),&mut dynamic,offset,planes);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);

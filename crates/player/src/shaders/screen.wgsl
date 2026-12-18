@@ -5,6 +5,7 @@
 @group(0) @binding(4) var interpolate_color:sampler;
 @group(0) @binding(5) var history:texture_2d<f32>;
 @group(0) @binding(6) var bloom:texture_2d<f32>;
+@group(0) @binding(8) var sun_shadow_near:texture_depth_2d;
 
 fn source(uv:vec2f)->vec3f{return textureSampleLevel(image,interpolate_color,uv,0.).rgb;}
 fn z_at(uv:vec2f)->f32{
@@ -77,6 +78,64 @@ fn contact(uv:vec2f,d:f32,z:f32)->f32{
    }
    return 1.-.138*total;
 }
+// Directional screen-space contact shadow: closes shadow-map bias gaps on
+// sun-lit ground contacts without darkening already-shadowed interiors.
+fn sun_contact_shadow(uv:vec2f,p:vec3f,d:f32,px_pos:vec2f)->f32{
+   if f.sun.w<=.01||f.sun.y<=.04||d>=48.{return 1.;}
+   // Depth-discontinuity-safe geometric normal from four neighbor taps.
+   let px=1./f.screen.xy;
+   let p_r=point(uv+vec2f(px.x,0.),z_at(uv+vec2f(px.x,0.)));
+   let p_l=point(uv-vec2f(px.x,0.),z_at(uv-vec2f(px.x,0.)));
+   let p_u=point(uv+vec2f(0.,px.y),z_at(uv+vec2f(0.,px.y)));
+   let p_d=point(uv-vec2f(0.,px.y),z_at(uv-vec2f(0.,px.y)));
+   let dx=select(p-p_l,p_r-p,dot(p_r-p,p_r-p)<dot(p-p_l,p-p_l));
+   let dy=select(p-p_d,p_u-p,dot(p_u-p,p_u-p)<dot(p-p_d,p-p_d));
+   let raw_n=cross(dy,dx);
+   let nn=dot(raw_n,raw_n);
+   if nn<1e-12{return 1.;}
+   let gn=raw_n*inverseSqrt(nn);
+   let ndl=dot(gn,f.sun.xyz);
+   if ndl<=.05{return 1.;}
+   // Skip surfaces already occluded by the sun shadow map (e.g. indoor rooms).
+   let sc=f.sun_near*vec4f(p+gn*(.55*f.grade.z)+f.sun.xyz*(.35*f.grade.z),1.);
+   let suv=sc.xy/max(sc.w,.000001)*vec2f(.5,-.5)+.5;
+   if all(suv>vec2f(.005))&&all(suv<vec2f(.995))&&sc.z>=0.&&sc.z<=1.{
+      if textureSampleCompareLevel(sun_shadow_near,local_filter,suv,sc.z)<.18{return 1.;}
+   }
+   let steps=select(8,5,f.settings.x!=0u);
+   let reach=clamp(d*.032,.16,.58);
+   let dt=reach/f32(steps);
+   let jitter=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715))));
+   let bias=clamp(.008+d*.0015,.008,.055);
+   var occ=.0;
+   for(var i=0;i<steps;i++){
+      let dist=(f32(i)+.35+jitter*.65)*dt;
+      let q=p+f.sun.xyz*dist;
+      let u=f.clip*vec4f(q,1.);
+      let v=uv_for(u);
+      if u.w<=.0||any(abs(v-.5)>vec2f(.498)){break;}
+      let sz=z_at(v);
+      if sz>=select(.99999,1.,film_depth_override()){continue;}
+      var gap=(u.z/u.w-sz)*u.w*u.w/.07;
+      if film_depth_override(){
+         if u.w<f.optics.y||u.w>f.optics.z{break;}
+         gap=u.w-film_axial(sz);
+      }
+      let thick=clamp(.045+dist*.32,.045,.28);
+      if gap>bias&&gap<thick{
+         let edge_fade=sat((.5-max(abs(v.x-.5),abs(v.y-.5)))*16.);
+         let depth_fade=1.-smoothstep(thick*.62,thick,gap);
+         let ray_fade=1.-smoothstep(.58,1.,dist/reach);
+         occ=max(occ,edge_fade*depth_fade*ray_fade);
+         if occ>.95{break;}
+      }
+   }
+   let sun_l=luma(sunlight())*ndl;
+   let amb_l=luma(sky_ambient())+.18;
+   let share=sat(sun_l/(sun_l+amb_l));
+   let dist_fade=1.-smoothstep(34.,48.,d);
+   return 1.-occ*share*.78*dist_fade;
+}
 fn shafts(uv:vec2f)->vec3f{
    let sun_ndc=f.clip*vec4f(f.eye.xyz+f.sun.xyz*252.,1.);
    if sun_ndc.w<=0.{return vec3f(0.);}
@@ -118,7 +177,7 @@ fn shafts(uv:vec2f)->vec3f{
           c=shade_water(hit,ray,d,c,uv,immersed);
           air_limit=hit.distance;
       }else if solid && d<105. {
-          c*=contact(uv,d,z);
+          c*=contact(uv,d,z)*sun_contact_shadow(uv,p,d,v.pos.xy);
       }
       if immersed>0. {
           c=submerged_medium(c,ray,air_limit,immersed);
@@ -132,7 +191,7 @@ fn shafts(uv:vec2f)->vec3f{
          air_limit=distance(f.eye.xyz,surface_p);
       }
    }else if solid{
-      if d<112.{c*=contact(uv,d,z);}
+      if d<112.{c*=contact(uv,d,z)*sun_contact_shadow(uv,p,d,v.pos.xy);}
       if data.w>.16&&d<41. {
          let px=1./f.screen.xy;
          let dx=uv+vec2f(px.x,0.);let dy=uv+vec2f(0.,px.y);

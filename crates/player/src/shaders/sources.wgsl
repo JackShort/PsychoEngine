@@ -11,8 +11,20 @@ fn oe_face_entries(i:u32)->u32{return f.shadow_slots[i/4u][i%4u];}
 fn oe_lamp_maps()->bool{return oe_has(oe_local_depth);}
 fn oe_lamp_clip(i:u32)->mat4x4f{return f.shadow_clip[i];}
 fn oe_lamp_pitch()->vec4f{return f.shadow_pitch;}
+fn oe_tile_origin()->vec2f{return f.domain.xy;}
 fn oe_sample_lamp(uv:vec2f,layer:i32,z:f32)->f32{
-    return textureSampleCompareLevel(local_depth,local_filter,uv,layer,z);
+    if f.settings.x!=0u{return textureSampleCompareLevel(local_depth,local_filter,uv,layer,z);}
+    // 22.5-degree rotated 4-tap PCF clamped inside the face border (16 depth taps).
+    let p=f.shadow_pitch.x;
+    let r=1.1*p;
+    let d0=vec2f(.3827,-.9239)*r;
+    let d1=vec2f(.9239,.3827)*r;
+    let lo=vec2f(p*.5);let hi=vec2f(1.)-lo;
+    let a=textureSampleCompareLevel(local_depth,local_filter,clamp(uv+d0,lo,hi),layer,z);
+    let b=textureSampleCompareLevel(local_depth,local_filter,clamp(uv-d0,lo,hi),layer,z);
+    let c=textureSampleCompareLevel(local_depth,local_filter,clamp(uv+d1,lo,hi),layer,z);
+    let e=textureSampleCompareLevel(local_depth,local_filter,clamp(uv-d1,lo,hi),layer,z);
+    return (a+b+c+e)*.25;
 }
 fn light_tile(p:vec3f)->OELightTile{return tiles[oe_lamp_cell(p)];}
 fn tile_index(tile:OELightTile,i:u32)->u32{return oe_lamp_index(tile,i);}

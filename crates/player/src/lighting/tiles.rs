@@ -8,15 +8,26 @@ pub struct Coverage {
     accepted: u64,
     rejected: u64,
 }
-fn edge(position: f32) -> usize {
-    ((position + 64.) * 0.125).floor().clamp(0., 15.) as usize
+fn edge(position: f32, origin: f32) -> usize {
+    ((position - origin + 64.) * 0.125).floor().clamp(0., 15.) as usize
 }
 impl Coverage {
+    #[cfg(test)]
     #[inline]
-    pub fn insert(&mut self, cells: &mut Grid, index: usize, [x, _, z, r]: [f32; 4]) {
+    pub fn insert(&mut self, cells: &mut Grid, index: usize, light: [f32; 4]) {
+        self.insert_at(cells, index, light, [0., 0.])
+    }
+    #[inline]
+    pub fn insert_at(
+        &mut self,
+        cells: &mut Grid,
+        index: usize,
+        [x, _, z, r]: [f32; 4],
+        [ox, oz]: [f32; 2],
+    ) {
         let bit = 1u64 << index;
-        for a in edge(x - r)..=edge(x + r) {
-            for b in edge(z - r)..=edge(z + r) {
+        for a in edge(x - r, ox)..=edge(x + r, ox) {
+            for b in edge(z - r, oz)..=edge(z + r, oz) {
                 let tile = &mut cells[a + b * 16];
                 if let Some(n) = tile.iter_mut().find(|n| **n == 0) {
                     *n = index as u32 + 1;
@@ -50,7 +61,7 @@ mod tests {
                     let mut capture = Coverage::default();
                     let mut cells = [[0; 8]; 256];
                     capture.insert(&mut cells, i, [sx, 0., sz, 0.45]);
-                    assert_eq!(cells[edge(sx) + 16 * edge(sz)][0], i as u32 + 1);
+                    assert_eq!(cells[edge(sx, 0.) + 16 * edge(sz, 0.)][0], i as u32 + 1);
                     assert_eq!(cells.iter().filter(|tile| tile[0] > 0).count(), 1);
                     assert_eq!(capture.accepted, 1 << i);
                     assert_eq!(capture.overflow, 0);
@@ -64,6 +75,18 @@ mod tests {
         for i in 0..256 {
             assert_eq!(cells[i][0] == 1, cells[255 - i][0] == 2);
         }
+    }
+
+    #[test]
+    fn shifted_origin_centers_far_world_lamps_in_interior_tiles() {
+        let origin = [88., -72.];
+        let mut capture = Coverage::default();
+        let mut cells = [[0; 8]; 256];
+        capture.insert_at(&mut cells, 0, [88., 2., -72., 2.], origin);
+        assert_eq!(edge(88., origin[0]), 8);
+        assert_eq!(edge(-72., origin[1]), 8);
+        assert_eq!(cells[8 + 16 * 8][0], 1);
+        assert_eq!(capture.overflow, 0);
     }
 
     #[test]

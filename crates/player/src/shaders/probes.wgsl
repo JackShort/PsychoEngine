@@ -5,13 +5,13 @@
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
 struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32}
 fn floor_at(p:vec2f)->f32{
-    let uv=clamp(p+64.,vec2f(0.),vec2f(127.9999));
+    let uv=clamp(p-f.domain.zw+64.,vec2f(0.),vec2f(127.9999));
     let u=vec2u(floor(uv));let w=fract(uv);
     let i=u.x+u.y*129u;
     return mix(mix(floor_samples[i],floor_samples[i+1u],w.x),mix(floor_samples[i+129u],floor_samples[i+130u],w.x),w.y);
 }
 fn ground_reflectance(xz:vec2f)->vec3f{
-    let u=vec2u(clamp(round(xz)+64.,vec2f(0.),vec2f(128.)));
+    let u=vec2u(clamp(round(xz-f.domain.zw)+64.,vec2f(0.),vec2f(128.)));
     let packed=u32(floor_samples[16641u+u.x+u.y*129u]);
     let w=vec4f((vec4u(packed)>>vec4u(0u,5u,10u,15u))&vec4u(31u))/31.;
     let tiles=f.ground_albedo;

@@ -90,6 +90,7 @@ impl Renderer {
                 tex(2, &t.motion.view),
                 tex(3, &t.depth.view),
                 sample(4, &p.sampler),
+                tex(8, &steady.shadow[0].view),
                 tex(22, &steady.dome.view),
                 sample(23, &p.tile),
                 buf(27, &steady.hydrology),
