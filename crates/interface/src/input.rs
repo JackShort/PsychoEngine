@@ -268,7 +268,7 @@ impl Router {
             .map(|p| p.target.clone())
             .unwrap_or_default();
     }
-    fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, detail: Value) {
+    pub(crate) fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, detail: Value) {
         let route = tree.ancestors(id);
         let handler = match kind {
             "press" => "onPress",
@@ -360,6 +360,16 @@ impl Router {
             .is_some_and(|n| n.field.is_some())
         {
             self.input.composing.clear();
+            self.input.column = None;
+        }
+        if !self.input.popup.is_empty() {
+            let open = tree
+                .get(&self.input.popup)
+                .and_then(|n| n.select.as_ref().filter(|_| n.id == self.input.focus));
+            match open {
+                Some(select) => self.input.highlight = select.highlight,
+                None => self.close_popup(),
+            }
         }
         self.input.selections.retain(|id, selection| {
             if let Some(field) = tree.get(id).and_then(|n| n.field.as_ref()) {
@@ -434,6 +444,8 @@ impl Router {
         }
         if id != self.input.focus {
             self.input.composing.clear();
+            self.input.column = None;
+            self.close_popup();
             let prev = std::mem::replace(&mut self.input.focus, id.into());
             if !prev.is_empty() {
                 self.send(t, &prev, "blur", e, json!({"next":id}))
@@ -467,6 +479,9 @@ impl Router {
         }
         if n.focusable {
             self.focus(t, id, e)?
+        }
+        if self.choose_press(t, e, n) {
+            return Ok(());
         }
         if let Some(change) = n.toggled() {
             self.send(t, id, "change", e, change)
@@ -535,6 +550,9 @@ impl Router {
                 if let Some(change) = target.and_then(|n| n.range_key(key)) {
                     self.send(t, &focused, "change", e, change);
                     return Ok(true);
+                }
+                if let Some(done) = self.choose_key(t, e, key) {
+                    return Ok(done);
                 }
                 let editing = target.is_some_and(Node::editable);
                 let multiline = target.is_some_and(Node::multiline);
@@ -710,6 +728,18 @@ impl Router {
                     self.input.hover = id.to_string();
                     self.send(t, id, "hover", e, json!({"point":p.to_array()}))
                 }
+                if !self.input.popup.is_empty() {
+                    // A press anywhere else only closes the open list.
+                    if matches!(kind, "pointerdown" | "touchstart")
+                        && !target.is_some_and(|n| self.in_popup(n))
+                    {
+                        self.close_popup();
+                        return Ok(true);
+                    }
+                    if let Some(n) = target {
+                        self.choose_hover(n)
+                    }
+                }
                 let point = json!({"point":p.to_array(),"hit":id,"button":e["button"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],
                     "shift":e["shift"],"control":e["control"],"device":e["device"],"pointer":e["id"]});
                 if matches!(kind, "pointerdown" | "touchstart") {
@@ -794,6 +824,7 @@ impl Router {
         let contacts = std::mem::take(&mut self.input.contacts);
         self.primary("");
         self.input.composing.clear();
+        self.close_popup();
         for (id, c) in contacts {
             self.send(t, &c.target, "cancel", e, json!({"pointer":id}))
         }

@@ -88,6 +88,7 @@ pub struct Node {
     pub text: String,
     pub edit_value: Option<String>,
     pub(crate) field: Option<Box<editing::Field>>,
+    pub(crate) select: Option<Box<crate::choice::Select>>,
     pub semantic_hidden: bool,
     pub props: Value,
     pub parent: Option<usize>,
@@ -157,6 +158,8 @@ impl Node {
             || self.props.get("onDrag").is_some()
             || self.props.get("onPress").is_some()
             || self.props.get("onDrop").is_some()
+            || self.props.get("optionOf").is_some()
+            || self.props.get("listOf").is_some()
     }
     pub fn editable(&self) -> bool {
         self.field.is_some()
@@ -204,6 +207,22 @@ pub struct Interaction {
     /// next caret or highlight movement follows it again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// The select whose list is open, and the option its highlight is on.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub popup: String,
+    #[serde(skip_serializing_if = "zero")]
+    pub highlight: usize,
+    /// Type-ahead letters and the presentation time of the last one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub typed: String,
+    #[serde(skip_serializing_if = "still")]
+    pub typed_at: f32,
+}
+fn zero(v: &usize) -> bool {
+    *v == 0
+}
+fn still(v: &f32) -> bool {
+    *v == 0.
 }
 pub struct Tree {
     pub nodes: Vec<Node>,
@@ -304,6 +323,10 @@ fn role(tag: &str) -> &str {
         "checkbox" => "checkbox",
         "switch" => "switch",
         "radio" => "radio",
+        "select" => "combobox",
+        "option" => "option",
+        "listbox" => "listbox",
+        "value" => "text",
         _ => "group",
     }
 }
@@ -402,7 +425,7 @@ impl Tree {
             tag: tag.into(),
             id: id.clone(),
             class: props["class"].as_str().unwrap_or("").into(),
-            focus: ctx.input.focus == id,
+            focus: ctx.input.focus == id || props["active"] == true,
             hover: ctx.input.hover == id,
             active: ctx.input.active == id || ctx.input.contacts.values().any(|c| c.target == id),
             disabled,
@@ -411,7 +434,7 @@ impl Tree {
         let empty = Fields::new();
         let inherited = parent.map(|i| &self.nodes[i].style).unwrap_or(&empty);
         let props_inline = inline(props).map_err(|e| format!("{path} {id} {e}"))?;
-        let base = ctx
+        let mut base = ctx
             .package
             .sheet
             .resolve(
@@ -422,6 +445,9 @@ impl Tree {
                 &self.viewport,
             )
             .map_err(|e| format!("{path} {id} {e}"))?;
+        for (k, v) in crate::choice::defaults(tag) {
+            base.entry((*k).into()).or_insert_with(|| (*v).into());
+        }
         let kept = self.retained.entry(id.clone()).or_insert_with(|| Kept {
             handle: self.layout.new_leaf(Style::default()).unwrap(),
             measure: None,
@@ -547,6 +573,7 @@ impl Tree {
                     role,
                     "button"
                         | "textbox"
+                        | "combobox"
                         | "slider"
                         | "link"
                         | "option"
@@ -569,6 +596,14 @@ impl Tree {
         let layer = paint
             .layer
             .saturating_add(parent.map_or(0, |p| self.nodes[p].layer));
+        let mut replaced = None;
+        let mut select = None;
+        if tag == "select" {
+            let (control, kids) = crate::choice::Select::read(&id, value, ctx.input, ctx.strings)
+                .map_err(|e| format!("{path} {id} {e}"))?;
+            select = Some(Box::new(control));
+            replaced = Some(kids);
+        }
         self.nodes.push(Node {
             id: id.clone(),
             tag: tag.into(),
@@ -576,6 +611,7 @@ impl Tree {
             text,
             edit_value,
             field,
+            select,
             semantic_hidden,
             props: props.clone(),
             parent,
@@ -606,7 +642,7 @@ impl Tree {
         });
         ctx.ancestors.push(target);
         let mut children = vec![];
-        if let Some(kids) = value["children"].as_array() {
+        if let Some(kids) = replaced.as_ref().or(value["children"].as_array()) {
             for (i, child) in kids.iter().enumerate() {
                 children.push(self.mount(child, Some(ix), i, ctx)?);
             }
@@ -752,7 +788,10 @@ impl Tree {
             });
             n.alpha = parent.map_or(1., |p| p.alpha) * n.paint.alpha;
             n.picking = n.paint.interactive && parent.is_none_or(|p| p.picking);
-            n.clip = parent.map_or(screen, |p| {
+            // An open list is drawn over everything, so the overflow of the
+            // containers around its select never cuts it off.
+            let popup = n.props.get("listOf").is_some();
+            n.clip = parent.filter(|_| !popup).map_or(screen, |p| {
                 if p.paint.clip {
                     p.clip.intersect(p.bounds)
                 } else {
@@ -775,7 +814,9 @@ impl Tree {
                     ));
                 }
                 n.panel = p.panel.clone();
-                n.panel_clip = if p.paint.clip {
+                n.panel_clip = if popup {
+                    p.panel.as_ref().map_or(p.panel_clip, |s| s.extent())
+                } else if p.paint.clip {
                     p.panel_clip.intersect(p.local.transformed(p.matrix))
                 } else {
                     p.panel_clip
@@ -840,6 +881,19 @@ impl Tree {
                     projected = false
                 }
             }
+            if let Some(p) = parent.filter(|_| {
+                popup && n.style.get("top").is_some_and(|v| v == "100%")
+                    && !n.style.contains_key("bottom")
+            }) {
+                // Open upwards when the list would leave its screen or
+                // surface below the select and there is room above it.
+                let floor = p.panel.as_ref().map_or(height, |s| s.extent().height);
+                let top = p.matrix.transform_point2(Vec2::ZERO).y;
+                let bottom = p.matrix.transform_point2(p.local.size()).y;
+                if bottom + size.y > floor && top - size.y >= 0. {
+                    translate.y -= p.local.height + size.y
+                }
+            }
             n.matrix = parent_matrix
                 * Affine2::from_scale_angle_translation(
                     Vec2::from_array(tr.scale),
@@ -883,6 +937,28 @@ impl Tree {
             );
             n.scroll_limit = (b.content_size.height - b.size.height + b.border.bottom).max(0.);
             n.scroll = n.scroll.clamp(0., n.scroll_limit);
+            if popup {
+                // Keyboard and controller movement keeps the highlighted
+                // option inside a scrolling list.
+                n.follows = true;
+                let kids = self.layout.children(n.handle).map_err(failure)?;
+                if let Some(kid) = n.props["highlight"]
+                    .as_u64()
+                    .and_then(|i| kids.get(i as usize))
+                    .filter(|_| !input.pinned)
+                {
+                    let item = self.layout.layout(*kid).map_err(failure)?;
+                    let above = item.location.y - (b.padding.top + b.border.top);
+                    let below = item.location.y + item.size.height
+                        - (b.size.height - b.padding.bottom - b.border.bottom);
+                    if above < n.scroll {
+                        n.scroll = above
+                    } else if below > n.scroll {
+                        n.scroll = below
+                    }
+                    n.scroll = n.scroll.clamp(0., n.scroll_limit);
+                }
+            }
             if !n.text.is_empty() || n.field.is_some() {
                 let paragraph = package
                     .fonts

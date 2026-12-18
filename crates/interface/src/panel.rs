@@ -146,6 +146,10 @@ impl Panel {
         let local = Self::map(self.inverse, p)?;
         (local.cmpge(Vec2::ZERO).all() && local.cmplt(self.size).all()).then_some(local)
     }
+    /// The whole authored rectangle in surface coordinates.
+    pub fn extent(&self) -> Box2 {
+        Box2::from_min(Vec2::ZERO, self.size)
+    }
     pub fn corners(&self, b: Box2, transform: Affine2) -> Option<[[f32; 2]; 4]> {
         let lo = b.lo();
         let hi = b.hi();

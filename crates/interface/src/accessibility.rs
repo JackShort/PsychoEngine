@@ -121,6 +121,22 @@ impl Tree {
             if n.role == "heading" {
                 row["level"] = json!(n.props["level"].as_u64().unwrap_or(2).clamp(1, 6))
             }
+            if let Some(select) = &n.select {
+                select.semantics(n, &mut row)
+            }
+            if let Some(index) = n.props["optionIndex"].as_u64() {
+                row["position"] = json!(index + 1);
+                row["setSize"] = n.props["optionCount"].clone();
+            }
+            if n.props.get("listOf").is_some() {
+                row["owns"] = json!(
+                    self.nodes[index + 1..]
+                        .iter()
+                        .filter(|c| c.parent == Some(index))
+                        .map(|c| &c.id)
+                        .collect::<Vec<_>>()
+                );
+            }
             if let Some(index) = n.props["virtualIndex"].as_u64() {
                 row["position"] = json!(index + 1);
                 row["setSize"] = n.props["virtualCount"].clone();

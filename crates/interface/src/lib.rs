@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub type Fields = Map<String, String>;
 pub type Color = [f32; 4];
 mod accessibility;
+mod choice;
 pub mod controls;
 pub mod css;
 mod editing;
@@ -160,6 +161,11 @@ impl Surface {
                     || selection.caret > editing::MAX_BYTES
             })
             || interaction.composing.len() > editing::MAX_BYTES
+            || interaction.popup.len() > 192
+            || interaction.highlight > 256
+            || interaction.typed.len() > 256
+            || !interaction.typed_at.is_finite()
+            || interaction.column.is_some_and(|x| !x.is_finite())
             || interaction
                 .text
                 .values()
