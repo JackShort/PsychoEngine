@@ -10,16 +10,59 @@ pub(super) struct Playback {
     filter: Filter,
     rise: f32,
     keys: [Location; 2],
+    pub spatial: Option<Box<Renderer>>,
+    velocity: Vec3,
+    travelled: f64,
 }
 impl Playback {
+    /// Rendered in 3D, outside the listener's own room send.
+    pub fn placed(&self) -> bool {
+        self.spatial.is_some()
+    }
     pub fn orient(&mut self, left: &Key, right: &Key) {
+        if self.spatial.is_some() {
+            return;
+        }
         let at = self.voice.at;
         let range = self.voice.range;
         self.keys = [left.locate(at, range), right.locate(at, range)];
     }
-    pub fn mix(&mut self, i: u32, alpha: f32, tension: f32, metered: bool) -> Vec2 {
+    pub fn mix(
+        &mut self,
+        i: u32,
+        alpha: f32,
+        tension: f32,
+        metered: bool,
+        keys: &[Key],
+        rooms: Option<&mut Rooms>,
+    ) -> Vec2 {
         let s = &mut self.voice;
         let power = s.gain * (1. + tension * self.rise);
+        if let Some(r) = &mut self.spatial {
+            if i == s.start || i % BLOCK == 0 {
+                let (origin, velocity, start) = (Vec3::from(s.at.unwrap_or_default()), self.velocity, s.start);
+                let place = |t: u32| origin + velocity * ((t - start) as f32 / HZ);
+                if i == start {
+                    r.retarget(&Key::at(keys, i), place(i), velocity, i.into(), 0);
+                    s.initial_pan = Vec2::from_angle(r.placed.azimuth.to_radians()).y;
+                    s.initial_attenuation = r.placed.attenuation;
+                }
+                let next = (i / BLOCK + 1) * BLOCK;
+                r.retarget(&Key::at(keys, next), place(next), velocity, i.into(), next - i);
+            }
+            let dry = if r.moving() {
+                let dry = self.source.at(&self.clip, self.travelled);
+                self.travelled += self.source.speed() * f64::from(r.rate());
+                dry
+            } else {
+                self.source.sample(&self.clip, self.origin + i - s.start)
+            };
+            let frame = r.frame(dry * power, s.bus, rooms);
+            if metered {
+                self.meter.measure(frame)
+            }
+            return frame;
+        }
         let mut frame = self.source.sample(&self.clip, self.origin + i - s.start) * power;
         if s.at.is_some() {
             let location = self.keys[0].interpolate(self.keys[1], alpha);
@@ -44,6 +87,7 @@ struct Pending {
     at: Option<[f32; 3]>,
     rise: Option<f32>,
     window: Option<SourceWindow>,
+    velocity: Vec3,
 }
 impl Pending {
     fn new(event: &Trigger, i: usize, bank: &Bank) -> Result<Self> {
@@ -70,10 +114,15 @@ impl Pending {
             || event.range.is_some_and(|v| !(0.1..=10000.).contains(&v))
             || event.pitch.is_some_and(|v| !(0.22..=4.).contains(&v))
             || event.priority.is_some_and(|v| v > 5)
+            || event.velocity.is_some_and(|v| !v.iter().all(|x| x.abs() <= 1000.))
         {
             return Err(format!(
-                "invalid position, gain, pitch, range or priority on {key}"
+                "invalid position, velocity, gain, pitch, range or priority on {key}"
             ));
+        }
+        if let Some(spatial) = &event.spatial {
+            spatial.validate().map_err(|e| format!("{key}: {e}"))?;
+            options.spatial = spatial.over(&options.spatial);
         }
         options.bus = event.bus.unwrap_or(options.bus);
         options.gain = (event.gain.unwrap_or(1.) * options.gain).min(3.);
@@ -99,6 +148,7 @@ impl Pending {
             at: event.at,
             window: event.window,
             rise: None,
+            velocity: event.velocity.unwrap_or_default().into(),
             options,
         })
     }
@@ -117,9 +167,23 @@ pub(super) fn schedule(
     bank: &mut Bank,
     request: &Request,
     stop: u32,
+    scene: Option<&Arc<Scene>>,
+    keys: &[Key],
 ) -> Result<(Vec<Playback>, Vec<Drop>)> {
     if request.events.len() > MAX_EVENTS {
         return Err("at most 1024 cues per mix".into());
+    }
+    let listener_speed = scene.map_or(0., |_| Key::speed(keys));
+    let mut measured = BTreeMap::<&str, Vec<(u64, [f32; 4])>>::new();
+    for row in &request.acoustics {
+        let entry = measured.entry(&row.voice).or_default();
+        entry.push((when(row.sample, row.tick)?.into(), row.row()?));
+    }
+    for rows in measured.values_mut() {
+        rows.sort_by_key(|r| r.0);
+        if rows.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("mix.acoustics repeats a sample for one voice".into());
+        }
     }
     let mut pending = vec![];
     if request.loops {
@@ -131,6 +195,7 @@ pub(super) fn schedule(
                 at: None,
                 rise: Some(b.rise),
                 window: None,
+                velocity: Vec3::ZERO,
                 options: b.binding.clone(),
             });
         }
@@ -187,8 +252,26 @@ pub(super) fn schedule(
             return Err(format!("source window starts after {} ends", next.cue));
         }
         let rate = next.window.map_or(f64::from(cue.pitch), |w| w.rate);
-        let reader = Reader::new(rate, looping, offset);
-        let n = ((clip.samples.len() as f64 - offset) / rate).ceil() as u32;
+        // A sound cursor keeps its own source clock, so it is never shifted.
+        let spatial = scene.filter(|_| next.at.is_some()).map(|scene| {
+            let (source, listener) = if next.window.is_some() {
+                (0., 0.)
+            } else {
+                (next.velocity.length(), listener_speed)
+            };
+            let mut r = Renderer::new(scene, &cue.spatial, cue.range, source, listener);
+            for &(sample, row) in measured.get(next.id.as_str()).into_iter().flatten() {
+                r.obstruct(sample, row)
+            }
+            Box::new(r)
+        });
+        let [slowest, fastest] = spatial.as_ref().map_or([1.; 2], |r| r.bounds());
+        let reader = if slowest == 1. && fastest == 1. {
+            Reader::new(rate, looping, offset)
+        } else {
+            Reader::moving(rate, rate * f64::from(fastest), looping, offset)
+        };
+        let n = ((clip.samples.len() as f64 - offset) / (rate * f64::from(slowest))).ceil() as u32;
         let end = if looping { stop } else { next.start + n };
         let voice = Voice {
             id: next.id,
@@ -206,6 +289,7 @@ pub(super) fn schedule(
             initial_pan: 0.,
             initial_attenuation: 1.,
             levels: Levels::default(),
+            spatial: None,
         };
         live.push(jobs.len());
         jobs.push(Playback {
@@ -222,13 +306,19 @@ pub(super) fn schedule(
             filter: Filter::new(Mode::Lowpass, std::f32::consts::FRAC_1_SQRT_2),
             rise: next.rise.unwrap_or(0.),
             keys: [Location::default(); 2],
+            spatial,
+            velocity: next.velocity,
+            travelled: 0.,
         });
     }
     let work: u64 = jobs
         .iter()
         .map(|p| {
             let v = &p.voice;
-            let rate = 1 + u64::from(v.at.is_some()) * 2 + u64::from(p.source.interpolated()) * 12;
+            let rate = 1
+                + u64::from(v.at.is_some()) * 2
+                + u64::from(p.source.interpolated()) * 12
+                + u64::from(p.spatial.is_some()) * 8;
             u64::from(v.end.min(stop) - v.start) * rate
         })
         .sum();

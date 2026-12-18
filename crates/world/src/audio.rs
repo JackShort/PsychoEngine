@@ -25,6 +25,11 @@ mod transport;
 pub use transport::{Cursor, FRACTIONS, SoundSpan, Sources, Status, Transport, sound_spans};
 mod zone;
 pub use zone::{Reverb, Zone, zone_impulse};
+mod acoustics;
+pub use acoustics::{
+    Acoustic, Distance, Emitter, Material, Model, Obstruction, Occlusion, Panning, Placed, Portal,
+    Probe, Spatial, Tracer,
+};
 
 pub use bank::{Bank, Binding, Clip};
 pub use mix::{Drop, Listener, Mix, Report, Request, SourceWindow, Trigger, Voice, render};
@@ -149,6 +154,9 @@ pub struct Routing {
     pub gains: Gains,
     pub duck: f32,
     pub zones: Vec<Zone>,
+    /// Opt in to the 3D renderer for positional voices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<Spatial>,
 }
 impl Default for Routing {
     fn default() -> Self {
@@ -157,6 +165,7 @@ impl Default for Routing {
             gains: Default::default(),
             duck: 0.34,
             zones: vec![],
+            spatial: None,
         }
     }
 }

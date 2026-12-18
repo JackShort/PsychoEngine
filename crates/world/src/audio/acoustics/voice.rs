@@ -1,0 +1,274 @@
+//! Per-voice state of the spatial renderer. The owner calls `retarget` on the
+//! control lattice and `frame` once per sample.
+use super::head::Shadow;
+use super::path::{Aim, Path};
+use super::*;
+use std::sync::Arc;
+
+/// Immutable context shared by every voice of one mix or stream.
+pub struct Scene {
+    pub spatial: Spatial,
+    pub zones: Vec<Zone>,
+    pub shadow: Shadow,
+    pub(super) links: Vec<[usize; 2]>,
+}
+impl Scene {
+    pub fn new(routing: &Routing) -> Option<Arc<Self>> {
+        let spatial = routing.spatial.clone()?;
+        Some(Arc::new(Self {
+            shadow: Shadow::new(spatial.head_radius, spatial.speed_of_sound),
+            links: Self::link(&spatial, &routing.zones),
+            zones: routing.zones.clone(),
+            spatial,
+        }))
+    }
+    /// Level, corner and direction of one path as the renderer's controls.
+    pub(super) fn aim(&self, panning: Panning, head: &Head, dir: Vec3, gain: f32, hz: f32) -> Aim {
+        let (x, y, z) = (dir.dot(head.right), dir.dot(head.up()), dir.dot(head.forward));
+        match panning {
+            Panning::Binaural => {
+                let s = &self.spatial;
+                let ears = head::ears(x, y, z, s.head_radius, s.speed_of_sound);
+                Aim::new(gain, hz, 0., Some(ears))
+            }
+            Panning::Pan => {
+                let behind = (-z).clamp(0., 1.);
+                let rear = if behind == 0. { OPEN } else { OPEN * (1. - 0.78 * behind) };
+                Aim::new(
+                    gain * (1. - 0.14 * behind),
+                    air::series(hz, rear),
+                    x.clamp(-0.97, 0.97),
+                    None,
+                )
+            }
+        }
+    }
+}
+
+/// Where a voice was first heard, for the mix report.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Placed {
+    pub panning: Panning,
+    /// Degrees to the listener's right and above the horizon.
+    pub azimuth: f32,
+    pub elevation: f32,
+    pub distance: f32,
+    pub attenuation: f32,
+    /// Lowest direct transmission and loudest bent path heard so far.
+    pub transmission: f32,
+    pub routed: f32,
+    pub rate: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Ramp {
+    now: f32,
+    step: f32,
+    to: f32,
+}
+impl Ramp {
+    fn aim(&mut self, to: f32, frames: u32) {
+        self.to = to;
+        if frames == 0 {
+            self.now = to;
+            self.step = 0.;
+        } else {
+            self.step = (to - self.now) / frames as f32
+        }
+    }
+}
+
+pub struct Renderer {
+    scene: Arc<Scene>,
+    source: Source,
+    bounds: [f32; 2],
+    direct: Path,
+    bent: Option<Box<Path>>,
+    rate: Ramp,
+    send: Ramp,
+    zone: usize,
+    left: u32,
+    keys: Vec<(u64, [f32; 4])>,
+    cursor: usize,
+    heard: [f32; 4],
+    time: u64,
+    fresh: bool,
+    pub placed: Placed,
+}
+const CLEAR: [f32; 4] = [1., OPEN, 1., OPEN];
+impl Renderer {
+    /// `source` and `listener` are the greatest speeds either will reach.
+    pub fn new(scene: &Arc<Scene>, emitter: &Emitter, range: f32, source: f32, listener: f32) -> Self {
+        let resolved = scene.spatial.source(emitter, range);
+        let flat = Ramp { now: 0., step: 0., to: 0. };
+        Self {
+            bounds: resolved.rates(scene.spatial.speed_of_sound, source, listener),
+            source: resolved,
+            scene: scene.clone(),
+            direct: Path::new(Aim::new(0., OPEN, 0., None)),
+            bent: None,
+            rate: Ramp { now: 1., to: 1., ..flat },
+            send: flat,
+            zone: 0,
+            left: 0,
+            keys: vec![],
+            cursor: 0,
+            heard: CLEAR,
+            time: 0,
+            fresh: true,
+            placed: Placed { panning: resolved.panning, transmission: 1., rate: [1.; 2], ..Default::default() },
+        }
+    }
+    pub fn bounds(&self) -> [f32; 2] {
+        self.bounds
+    }
+    pub fn moving(&self) -> bool {
+        self.bounds != [1.; 2]
+    }
+    /// Playback-rate ratio of the sample about to be rendered.
+    pub fn rate(&self) -> f32 {
+        self.rate.now
+    }
+    /// Measured obstruction of the direct and bent paths from `sample` on.
+    /// Rows arrive in time order: transmission, corner, then the same for the
+    /// bent path.
+    pub fn obstruct(&mut self, sample: u64, row: [f32; 4]) {
+        if self.cursor > 0 {
+            self.keys.drain(..self.cursor);
+            self.cursor = 0;
+        }
+        self.keys.push((sample, row))
+    }
+    fn keyed(&mut self, sample: u64) -> [f32; 4] {
+        while self.cursor + 1 < self.keys.len() && self.keys[self.cursor + 1].0 <= sample {
+            self.cursor += 1
+        }
+        let Some(&(start, a)) = self.keys.get(self.cursor) else {
+            return CLEAR;
+        };
+        match self.keys.get(self.cursor + 1) {
+            Some(&(end, b)) if sample > start => {
+                let t = (sample - start) as f32 / (end - start) as f32;
+                std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+            }
+            _ => a,
+        }
+    }
+    /// Aim every control at the listener and source `frames` samples after
+    /// `sample`. The first call places the voice without a ramp.
+    pub fn retarget(&mut self, head: &Head, at: Vec3, velocity: Vec3, sample: u64, frames: u32) {
+        let scene = self.scene.clone();
+        let s = &scene.spatial;
+        let frames = if self.fresh { 0 } else { frames };
+        let due = sample + u64::from(frames);
+        let offset = at - head.eye;
+        let d = offset.length();
+        let dir = if d > 1e-4 { offset / d } else { head.forward };
+
+        // Probe keys, declared zone walls and the source's own sensitivity.
+        let mut o = self.keyed(due);
+        let (wall, corner) = scene.walls(at, head.eye);
+        o[0] *= wall;
+        o[1] = air::series(o[1], corner);
+        let k = self.source.occlusion;
+        for i in [0, 2] {
+            o[i] = 1. - k * (1. - o[i]);
+            o[i + 1] += (OPEN - o[i + 1]) * (1. - k);
+        }
+        if self.fresh {
+            self.heard = o
+        } else {
+            // Glide toward a new measurement so an edge never switches.
+            let elapsed = due.saturating_sub(self.time) as f32;
+            let k = 1. - Vec2::splat(-elapsed / (s.occlusion.smooth_ms * 48.).max(1.)).exp().x;
+            for i in 0..4 {
+                self.heard[i] += (o[i] - self.heard[i]) * k
+            }
+        }
+        self.time = due;
+        let o = self.heard;
+
+        let level = self.source.distance.gain(d, self.source.range);
+        let panning = self.source.panning;
+        let hz = air::series(air::cutoff(d, self.source.air), o[1]);
+        self.direct.aim(scene.aim(panning, head, dir, level * o[0], hz), frames);
+
+        // The same source again, bent through the openings toward it. It
+        // takes over as the direct path closes and leaves as it clears.
+        let mut routed = 0.;
+        match scene.route(at, head.eye) {
+            Some(route) if o[0] < 1. => {
+                let near = route.point - head.eye;
+                let dir = near.try_normalize().unwrap_or(head.forward);
+                routed = self.source.distance.gain(route.length, self.source.range)
+                    * route.gain
+                    * o[2]
+                    * (1. - o[0]);
+                let hz = air::series(air::series(air::cutoff(route.length, self.source.air), route.hz), o[3]);
+                let aim = scene.aim(panning, head, dir, routed, hz);
+                match &mut self.bent {
+                    Some(path) => path.aim(aim, frames),
+                    None => {
+                        let mut path = Path::new(aim.muted());
+                        path.aim(aim, frames);
+                        self.bent = Some(Box::new(path))
+                    }
+                }
+            }
+            _ => {
+                if let Some(path) = &mut self.bent {
+                    path.aim(path.target().muted(), frames)
+                }
+            }
+        }
+
+        let ratio = doppler::ratio(s.speed_of_sound, self.source.doppler, -dir, velocity, head.velocity, self.bounds);
+        self.rate.aim(ratio, frames);
+        let (zone, send) = scene.excites(at).unwrap_or((self.zone, 0.));
+        if zone != self.zone {
+            self.send.now = 0.;
+            self.zone = zone;
+        }
+        self.send.aim(send * self.source.reverb, frames);
+        self.left = frames;
+
+        let p = &mut self.placed;
+        if self.fresh {
+            let (x, y, z) = (dir.dot(head.right), dir.dot(head.up()), dir.dot(head.forward));
+            p.azimuth = vec2(z, x).to_angle().to_degrees();
+            p.elevation = vec2((x * x + z * z).sqrt(), y).to_angle().to_degrees();
+            p.distance = d;
+            p.attenuation = level;
+            p.rate = [ratio; 2];
+        }
+        p.transmission = p.transmission.min(o[0]);
+        p.routed = p.routed.max(routed);
+        p.rate = [p.rate[0].min(ratio), p.rate[1].max(ratio)];
+        self.fresh = false;
+    }
+    pub fn frame(&mut self, x: Vec2, bus: Bus, rooms: Option<&mut Rooms>) -> Vec2 {
+        let (panning, shadow) = (self.source.panning, &self.scene.shadow);
+        let mut out = self.direct.frame(x, panning, shadow);
+        if let Some(path) = &mut self.bent {
+            out += path.frame(x, panning, shadow)
+        }
+        let send = self.send.now;
+        if self.left > 0 {
+            self.left -= 1;
+            if self.left == 0 {
+                self.rate.now = self.rate.to;
+                self.send.now = self.send.to;
+            } else {
+                self.rate.now += self.rate.step;
+                self.send.now += self.send.step;
+            }
+        }
+        if let Some(rooms) = rooms
+            && send > 0.
+        {
+            rooms.feed(self.zone, bus, (x.x + x.y) * 0.5 * send)
+        }
+        out
+    }
+}

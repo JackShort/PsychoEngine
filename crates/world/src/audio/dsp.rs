@@ -243,7 +243,11 @@ pub(super) struct Room {
 }
 impl Room {
     pub(super) fn zone() -> Self {
-        Self::new(0.42, 0.45, Lane::Fixed(1.))
+        Self::sized(zone::ROOM, zone::DAMPING)
+    }
+    /// A fully wet return of the given size and damping.
+    pub(super) fn sized(room: f32, damp: f32) -> Self {
+        Self::new(room, damp, Lane::Fixed(1.))
     }
     fn new(room: f32, damp: f32, mix: Lane) -> Self {
         Self {

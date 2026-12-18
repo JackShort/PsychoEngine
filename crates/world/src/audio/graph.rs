@@ -154,6 +154,8 @@ pub(super) struct Graph {
     pub range: f32,
     #[serde(default)]
     pub priority: Option<u8>,
+    #[serde(default)]
+    pub spatial: Emitter,
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub output: Option<String>,
