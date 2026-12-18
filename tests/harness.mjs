@@ -90,8 +90,12 @@ export async function openGPU({headless=true,args=[],browserName='chromium'}={})
   const libs=entry?pathToFileURL(entry).href:'playwright'
   const pw=await import(libs)
   if(/^(1|true|yes|on)$/i.test(process.env.HEADLESS||''))headless=true
-  const flags=browserName==='chromium'&&process.env.CHROMIUM&&!process.env.DEFAULT_GPU?
-    ['--enable-unsafe-webgpu',...(process.platform==='darwin'?['--use-angle=metal']:[]),'--ignore-gpu-blocklist']:[]
+  const defaultGpu=/^(1|true|yes|on)$/i.test(process.env.DEFAULT_GPU||'')
+  const flags=browserName==='chromium'&&!defaultGpu&&(process.env.CHROMIUM||process.platform==='linux')?
+    ['--enable-unsafe-webgpu',
+     ...(process.platform==='darwin'?['--use-angle=metal']:
+         process.platform==='linux'?['--enable-features=Vulkan','--use-gl=angle','--use-angle=vulkan']:[]),
+     '--ignore-gpu-blocklist']:[]
   const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?process.env.CHROMIUM:undefined,args:[...flags,...args]})
   return browser
 }

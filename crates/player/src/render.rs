@@ -627,11 +627,13 @@ impl Renderer{
         let geo=&r.world;
         let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
         let k=if ids{2}else{0};
-        pass.set_pipeline(&p.coverage[k+1]);pass.set_bind_group(0,&b.coverage[k+1],&[]);geo.draw_actors(pass,&r.cast);
+        // Match the forward pass submission order (scenery, instances, actors, models)
+        // so equal-depth ties resolve identically between coverage and shading.
         pass.set_pipeline(&p.coverage[k]);pass.set_bind_group(0,&b.coverage[k],&[]);
         pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));pass.set_index_buffer(geo.sorted.slice(..),w::IndexFormat::Uint32);
         pass.draw_indexed_indirect(&geo.commands,0);
         geo.instances.draw(pass,&geo.source,false);
+        pass.set_pipeline(&p.coverage[k+1]);pass.set_bind_group(0,&b.coverage[k+1],&[]);geo.draw_actors(pass,&r.cast);
         if let Some(((v,program),bind))=models{
             let layer=ids as usize;
             pass.set_pipeline(&program.coverage[layer]);pass.set_bind_group(0,&bind.coverage[layer],&[]);
@@ -698,11 +700,11 @@ impl Renderer{
         drop(pass);
         for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}
         journal.add(Pass::Refine);
+        // Split storage-texture writes (hiz, wide) from subsequent sampled reads into
+        // separate compute passes to guarantee explicit cross-pass synchronization on Metal/Vulkan.
+        dispatch(e,"depth pyramid",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),None);
+        dispatch(e,"coarse depth pyramid",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("current conservative depth"),timestamp_writes:compute(5)});
-        pass.set_pipeline(&p.pyramid);pass.set_bind_group(0,&v.pyramid,&[]);
-        pass.dispatch_workgroups(v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),1);
-        pass.set_pipeline(&p.reduce);pass.set_bind_group(0,&v.reduce,&[]);
-        pass.dispatch_workgroups(v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),1);
         for (cut,source) in geo.cuts(){
             cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true);
         }
