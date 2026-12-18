@@ -22,7 +22,9 @@ interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<strin
   viewport: Viewport
   focus: string
   hover: string
+  /** The element being dragged or carried, and the drop target under it. */
   drag: string
+  over: string
   pointer: Point
   scroll: Record<string, number>
   strings: Record<string, string>
@@ -41,6 +43,8 @@ interface TextSelection {
   /** Directed extended grapheme offsets in the committed input value. */
   anchor: number
   caret: number
+  /** At a soft wrap, the caret stays at the end of the upper line. */
+  upstream?: boolean
 }
 interface InterfaceEvent {
   id: string
@@ -53,8 +57,15 @@ interface InterfaceEvent {
   value?: unknown
   detail: { point?: Point, key?: string, text?: string, from?: string, to?: string,
     selection?: TextSelection, anchor?: number, caret?: number,
-    checked?: boolean, value?: number | boolean, previous?: number | boolean | string,
-    fraction?: number, delta?: number, offset?: number, hit?: string, device?: string,
+    checked?: boolean, value?: unknown, previous?: unknown,
+    /** A slider's position, or [x, y] inside the element a drop landed on. */
+    fraction?: number | Point, delta?: number, offset?: number, hit?: string, device?: string,
+    /** select and tabs changes. */
+    index?: number, label?: string, tab?: string,
+    /** onDismiss: what asked the dialog to close. */
+    reason?: "escape" | "back" | "backdrop",
+    /** Drag and drop: the source's dragKind and dragData, how it was moved, and whether it landed. */
+    kind?: string | null, data?: unknown, input?: "pointer" | "touch" | "keyboard" | "gamepad", dropped?: boolean,
     world?: Position3, ray?: { origin: Position3, direction: Position3 },
     surface?: { id: string, uv: Point, local: Point, point: Position3 }, [field: string]: unknown }
 }
@@ -74,15 +85,34 @@ interface ElementProps {
   tabIndex?: number
   selected?: boolean
   checked?: boolean
-  value?: string | number | boolean
+  value?: string | number | boolean | Record<string, unknown> | unknown[]
+  /** input and textarea: shown while the value is empty. */
+  placeholder?: string
+  /** textarea: "enter" submits on Enter and breaks the line on Shift+Enter. */
+  submit?: "enter"
   min?: number
   max?: number
   step?: number
   orientation?: "horizontal" | "vertical"
   modal?: boolean
+  /** dialog: a press on the dialog's own surface also asks to dismiss it. */
+  backdrop?: boolean
+  /** Arrows and the D-pad move focus by position among the controls inside. */
+  spatial?: boolean
+  /** tabs: "manual" moves focus with the arrows and selects on Enter. */
+  activation?: "auto" | "manual"
+  /** tabpanel: the id of its tabs element. `value` names its tab. */
+  tabs?: string
   stopPropagation?: boolean
   draggable?: boolean
   dropTarget?: boolean
+  /** A draggable's category and payload, and the categories a drop target takes. */
+  dragKind?: string
+  dragData?: unknown
+  accepts?: string | string[]
+  /** icon: text read in place of the image, and whether it takes the text colour. */
+  alt?: string
+  tint?: boolean
   src?: string
   slice?: number
   world?: Position3
@@ -104,12 +134,19 @@ interface ElementProps {
   onComposition?: string
   onDrop?: string
   onDrag?: string
+  onDragStart?: string
+  onDragEnd?: string
+  onDragEnter?: string
+  onDragLeave?: string
+  onDismiss?: string
   onCancel?: string
   onHover?: string
   [name: string]: unknown
 }
 declare namespace JSX {
-  interface Element { tag: string, props: ElementProps, children: Element[], text: string, source: string }
+  interface Element { tag: string, props: ElementProps, children: Element[], text: string, source: string,
+    /** Inline content of rich text: strings and span, icon or br elements in order. */
+    runs?: (string | Element)[] }
   interface IntrinsicAttributes { key?: Key }
   interface IntrinsicElements { [name: string]: ElementProps }
   interface ElementChildrenAttribute { children: {} }

@@ -389,7 +389,7 @@ impl Surface {
             }
             let frame = json!({"game":model,"state":self.state,"local":self.local,"events":self.router.events,
           "scroll":self.router.input.scroll,"focus":self.router.input.focus,"hover":self.router.input.hover,
-          "drag":self.router.input.drag,"pointer":self.router.input.pointer,"strings":strings,"viewport":view,
+          "drag":self.router.input.drag,"over":self.router.input.over,"pointer":self.router.input.pointer,"strings":strings,"viewport":view,
           "rtl":view.rtl(),"reducedMotion":view.reduced_motion});
             let mut result = self.vm.bounded(&frame, 500000)?;
             window::validate(&result["windows"])?;

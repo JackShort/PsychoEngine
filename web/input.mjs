@@ -139,7 +139,8 @@ export class PadAdapter {
       })
     }
     if(!device)return analog
-    const keys={0:'Accept',1:'Back',9:menu?'Accept':'Back',12:'DPadUp',13:'DPadDown',14:'DPadLeft',15:'DPadRight'}
+    // X lifts and drops a draggable item. The shoulders change tabs.
+    const keys={0:'Accept',1:'Back',2:'Grab',4:'TabPrevious',5:'TabNext',9:menu?'Accept':'Back',12:'DPadUp',13:'DPadDown',14:'DPadLeft',15:'DPadRight'}
     for(let i=0;i<Math.max(pad.buttons.length,this.pressed.length);i++){
       const b=pad.buttons[i]
       const down=!!b&&(b.pressed||b.value>=map.trigger)
