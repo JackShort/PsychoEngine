@@ -8,10 +8,10 @@ const el=id=>document.getElementById(id)
 const dialog=document.querySelector('dialog')
 const entry=document.querySelector('textarea')
 let surface=el('world')
-let manifest,peer,view,description,effects,controls
+let manifest,peer,view,description,effects,controls,transportInfo=null
 let phase='join',frames=0,lastFrame=0,viewport,resize=true,cut=true,camera,selection=[]
 let residentScene
-let pendingSync=false,nextSync,grace,failed,orders=0,receipts=0,lastReceipt,animation=0
+let pendingSync=false,nextSync,grace,failed,orders=0,receipts=0,lastReceipt,animation=0,lastPingAt=0
 const errors=[]
 const settings={locale:'',theme:'',scale:1,textScale:1,variables:{},
   reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches}
@@ -85,7 +85,11 @@ function clockLabel(){
 function updateStatus(){
   text('status',clockLabel())
   document.body.dataset.lag=String(peer.status==='degraded')
-  if(dialog.open)text('clock',clockLabel()+' · Tick '+peer.tick+' · '+(peer.serverTick-peer.tick)+' ticks behind')
+  if(dialog.open){
+    const rtt=peer.traffic?.rttMs
+    const link=peer.pushEnabled?(rtt!=null?'WebSocket · '+rtt+' ms':'WebSocket'):'HTTP'
+    text('clock',clockLabel()+' · '+link+' · Tick '+peer.tick+' · '+(peer.serverTick-peer.tick)+' ticks behind')
+  }
 }
 function session(){
   if(!active())return
@@ -159,10 +163,15 @@ async function poll(){
     if(phase!=='playing')return
     effects.consume(peer)
     predict()
+    if(peer.pushEnabled&&performance.now()-lastPingAt>=2000){
+      lastPingAt=performance.now()
+      peer.ping().then(()=>{if(phase==='playing')updateStatus()}).catch(()=>{})
+    }
     updateStatus()
     // Background tabs may not draw frames. Release controls on focus loss.
     if(document.hidden)sample()
-    nextSync=setTimeout(poll,running()||peer.pending?28:76)
+    const interval=peer.pushEnabled?300:(running()||peer.pending?28:76)
+    nextSync=setTimeout(poll,interval)
   }catch(e){connectionError(e)}
   finally{pendingSync=false}
 }
@@ -260,10 +269,20 @@ function start(){
   updateStatus()
   effects.consume(peer)
   effects.mixer.unlock()
+  peer.onupdate=()=>{
+    if(phase!=='playing')return
+    effects.consume(peer)
+    predict()
+    updateStatus()
+  }
+  if(peer.pushEnabled){
+    lastPingAt=performance.now()
+    peer.ping().then(()=>{if(phase==='playing')updateStatus()}).catch(()=>{})
+  }
   cut=true
   focusGame()
   animation=requestAnimationFrame(frame)
-  nextSync=setTimeout(poll,0)
+  nextSync=setTimeout(poll,peer.pushEnabled?300:0)
 }
 function prepare(){
   text('player',peer.client)
@@ -285,10 +304,14 @@ async function join(event){
   if(phase!=='join'||!manifest)return
   const invitation=el('invitation').value.trim()
   el('invitation').value=''
+  const endpointInput=el('endpoint')?.value.trim()||''
+  const connectOpts=endpointInput
+    ?{transport:'ws',wsUrl:endpointInput}
+    :(transportInfo?.transport==='ws'?{transport:'ws',wsUrl:transportInfo.wsPath||'./ws'}:{})
   show('joining','Checking your invitation…')
   const context=openAudio()
   try{
-    peer=await NetworkPeer.connect(invitation,manifest.handshake)
+    peer=await NetworkPeer.connect(invitation,manifest.handshake,connectOpts)
     description=peer.description
     effects=new NetworkEffects(peer,manifest,description,context)
     controls=new SeatControls(peer,{layout:manifest.presentation?.controls??description.controls,
@@ -358,6 +381,7 @@ export function inspect(){
     graceUntil:grace,status:peer?.status,tick:peer?.tick,serverTick:peer?.serverTick,
     digest:peer?.digest,predicted:peer?.game.digest(),predictedTick:peer?.game.tick(),ack:peer?.ack,
     clock:peer?.clock,pending:peer?.pending,retries:peer?.retries,traffic:peer?.traffic,
+    pushEnabled:peer?.pushEnabled??false,transport:peer?.traffic?.transport??transportInfo?.transport??'http',
     reconciliation:peer?.reconciliation,corrections:peer?.corrections.length,eventGap:peer?.eventGap,
     eventOrigin:peer?.eventOrigin,frames,report,receipts,lastReceipt,orders,selected:selection,
     ...controls?.report(),effects:effects?.report(),errors,failure:failed})
@@ -394,15 +418,27 @@ document.addEventListener('visibilitychange',()=>{
   }
 })
 try{
-  if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('Use a browser with WebGPU on localhost.')
+  if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('Use a browser with WebGPU in a secure context (localhost or HTTPS).')
   const reply=await fetch('./manifest.json',{cache:'no-store',mode:'same-origin',redirect:'error'})
   if(!reply.ok)throw Error('The local game package was not found.')
   manifest=await reply.json()
   if(manifest.kind!=='local-network-game'||manifest.schema!==1)throw Error('Unsupported local game package.')
-  document.title=manifest.title+' · Local multiplayer'
+  try{
+    const tr=await fetch('./transport.json',{cache:'no-store',mode:'same-origin',redirect:'error'})
+    if(tr.ok)transportInfo=await tr.json()
+  }catch{}
+  const params=new URLSearchParams(location.search)
+  const queryWs=params.get('ws')||params.get('relay')||''
+  if(queryWs&&el('endpoint')){
+    el('endpoint').value=queryWs
+    const details=el('remoteDetails')
+    if(details)details.open=true
+  }
+  const remote=Boolean(queryWs||transportInfo?.transport==='ws')
+  document.title=manifest.title+(remote?' · Multiplayer':' · Local multiplayer')
   text('heading',manifest.title)
   show('join','Enter the invitation your host gave you.')
   el('invitation').focus()
 }catch(error){
-  show('error','The local game could not start.',message(error))
+  show('error','The game could not start.',message(error))
 }

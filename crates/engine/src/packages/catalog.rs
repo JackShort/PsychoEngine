@@ -7,6 +7,30 @@ use bundle::{
 use github::{Gh, Remote};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedRegistry<'a> {
+    pub id: &'a str,
+    pub source: &'a str,
+    pub commit: &'a str,
+    pub sha256: &'a str,
+    pub layout: &'a str,
+    pub prefix: &'a str,
+}
+
+/// Pinned official first-party plugin registry snapshot.
+/// Update `commit` and `sha256` together after publishing every indexed release
+/// and verifying the canonical `index.json` SHA-256 at that commit.
+pub const OFFICIAL: PinnedRegistry<'static> = PinnedRegistry {
+    id: "official",
+    source: "github:JackShort/PsychoEngine",
+    commit: "a6cef3fc25a08fba38277e2e6f4d042e2c28e780",
+    sha256: "b2359aa9af9d022a56311d3adf8b651c03d86ce3a6337ee95e2aaedf555d78ec",
+    layout: "index",
+    prefix: "",
+};
+
+const OFFICIAL_CONFLICTS: &[&str] = &["source", "commit", "sha256", "prefix", "layout"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Index {
@@ -111,7 +135,7 @@ pub fn from_path(path: &Path) -> Result<Bundle> {
         Bundle::open(read(path, MAX_ARCHIVE)?)
     }
 }
-fn local(vault: &Vault, root: &Path, layout: &str) -> Result<Index> {
+fn local(vault: &Vault, root: &Path, layout: &str, expected_sha: Option<&str>) -> Result<Index> {
     let layout = if layout == "auto" {
         if root.is_file() || root.join("plugin.json").is_file() {
             "package"
@@ -127,6 +151,12 @@ fn local(vault: &Vault, root: &Path, layout: &str) -> Result<Index> {
         "package" => one(vault, from_path(root)?),
         "index" => {
             let i = Index::parse(&read(&project::local(root, "index.json")?, MAX_INDEX)?)?;
+            if let Some(expected) = expected_sha {
+                ensure!(
+                    sha(&i.bytes()?) == expected,
+                    "registry index SHA-256 mismatch"
+                );
+            }
             i.snapshot(vault, |r| {
                 read(&project::local(root, &r.archive)?, MAX_ARCHIVE)
             })?;
@@ -169,15 +199,58 @@ fn local(vault: &Vault, root: &Path, layout: &str) -> Result<Index> {
     }
 }
 pub fn add(vault: &Vault, service: &Service, a: &Value) -> Result<Value> {
-    let id = name(a.text("id")?)?;
+    add_with(vault, service, a, &Gh::default(), OFFICIAL)
+}
+pub(crate) fn add_with(
+    vault: &Vault,
+    service: &Service,
+    a: &Value,
+    transport: &dyn github::Transport,
+    official: PinnedRegistry<'_>,
+) -> Result<Value> {
+    let official_mode = a.flag("official");
+    if official_mode {
+        for field in OFFICIAL_CONFLICTS {
+            ensure!(
+                a.get(field).is_none(),
+                "official:true pins source, commit, sha256, prefix and layout; omit {field}"
+            );
+        }
+    }
+    let id = if official_mode && a.get("id").is_none() {
+        name(official.id)?
+    } else {
+        name(a.text("id").context("provide id or official:true")?)?
+    };
     ensure!(id != "local", "local is reserved for direct packages");
-    let source = a.text("source")?;
+    let source = if official_mode {
+        official.source
+    } else {
+        a.text("source").context("provide source or official:true")?
+    };
+    let expected_sha = if official_mode {
+        Some(official.sha256)
+    } else {
+        a.opt("sha256")
+    };
     let (snapshot, provenance) = if source.starts_with("github:") || source.starts_with("https://")
     {
         let repo = github::repository(source)?;
-        let commit = github::commit(a.text("commit")?)?;
-        let layout = a.opt("layout").unwrap_or("index");
-        let prefix = a.opt("prefix").unwrap_or("");
+        let commit = github::commit(if official_mode {
+            official.commit
+        } else {
+            a.text("commit")?
+        })?;
+        let layout = if official_mode {
+            official.layout
+        } else {
+            a.opt("layout").unwrap_or("index")
+        };
+        let prefix = if official_mode {
+            official.prefix
+        } else {
+            a.opt("prefix").unwrap_or("")
+        };
         if !prefix.is_empty() {
             relative(prefix)?;
         }
@@ -185,37 +258,53 @@ pub fn add(vault: &Vault, service: &Service, a: &Value) -> Result<Value> {
             matches!(layout, "package" | "index"),
             "GitHub registries require an index or a single package at a pinned commit"
         );
+        let mirror = a.get("mirror").map(|_| a.text("mirror")).transpose()?;
         ensure!(
-            a.flag("online") != a.get("mirror").is_some(),
+            a.flag("online") != mirror.is_some(),
             "choose an explicit local mirror or online:true"
         );
-        let index = if let Some(path) = a.opt("mirror") {
+        let provenance = json!({"kind":"github","repository":repo,"commit":commit,"prefix":prefix,"layout":layout,"mirror":mirror.is_some()});
+        let index = if let Some(path) = mirror {
             let root = location(service, path, false)?;
             let base = if prefix.is_empty() {
                 root
             } else {
                 project::local(&root, prefix)?
             };
-            local(vault, &base, layout)?
+            local(vault, &base, layout, expected_sha)?
+        } else if layout == "index"
+            && let Some(expected) = expected_sha
+            && let Ok(Some((old_source, old_digest, old_index))) = vault.read_registry(id)
+            && old_source == provenance
+            && old_digest == expected
+            && old_index
+                .packages
+                .iter()
+                .all(|r| vault.load(&r.sha256).is_ok_and(|b| b.release == *r))
+        {
+            old_index
         } else {
             let remote = Remote {
                 repo: &repo,
                 commit,
                 prefix,
-                transport: &Gh,
+                transport,
             };
             if layout == "package" {
                 one(vault, Bundle::load(|file, n| remote.file(file, n))?)?
             } else {
                 let index = Index::parse(&remote.file("index.json", MAX_INDEX)?)?;
+                if let Some(expected) = expected_sha {
+                    ensure!(
+                        sha(&index.bytes()?) == expected,
+                        "registry index SHA-256 mismatch"
+                    );
+                }
                 index.snapshot(vault, |r| remote.release(r))?;
                 index
             }
         };
-        (
-            index,
-            json!({"kind":"github","repository":repo,"commit":commit,"prefix":prefix,"layout":layout,"mirror":a.get("mirror").is_some()}),
-        )
+        (index, provenance)
     } else {
         ensure!(
             !a.flag("online")
@@ -226,11 +315,16 @@ pub fn add(vault: &Vault, service: &Service, a: &Value) -> Result<Value> {
         );
         let root = location(service, source, false)?;
         (
-            local(vault, &root, a.opt("layout").unwrap_or("auto"))?,
+            local(
+                vault,
+                &root,
+                a.opt("layout").unwrap_or("auto"),
+                expected_sha,
+            )?,
             json!({"kind":"directory","sourceId":world::fingerprint(&root)}),
         )
     };
-    if let Some(expected) = a.opt("sha256") {
+    if let Some(expected) = expected_sha {
         ensure!(
             sha(&snapshot.bytes()?) == expected,
             "registry index SHA-256 mismatch"

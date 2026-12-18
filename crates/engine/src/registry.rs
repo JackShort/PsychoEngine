@@ -1,8 +1,9 @@
 //! The registry is shared by CLI parsing, MCP discovery, PS declarations and dispatch.
-use crate::error::{fault,Args};
-use anyhow::{Result,ensure};
+use crate::error::{self,fault,Args};
+use crate::service::GRANTS;
+use anyhow::{Context,Result,bail,ensure};
 use serde_json::{Value,json,Map};
-use std::sync::LazyLock;
+use std::{fs,io::{self,Read},path::PathBuf,sync::LazyLock};
 
 pub struct Command{
     pub name:&'static str, pub grant:&'static str, pub effect:&'static str,
@@ -158,7 +159,7 @@ commands!{
  "network.recording" "execute" "read" "network client? lossless?:boolean" => "network recording:object recordingText? eventHash diagnostic:boolean" "Export a committed server or client recording for verification, replay or film. Set lossless to keep exact JSON input tokens for recordingText.";
  "network.export" "execute" "export" "network path effects?:object seatMenus?:array requestKey" => "path build revision manifestSha256 files:integer bytes:integer verified:boolean seats:array requiresHost:boolean" "Package the room's sealed browser player, controls, portable interface, audio and network runtime beneath dist. Map event names to label, cue and durationMs through effects. Optional seatMenus lists local activation node IDs per seat. Serve with network.listen.";
  "network.verify" "execute" "read" "network path" => "path build revision manifestSha256 files:integer bytes:integer verified:boolean requiresHost:boolean" "Verify the multiplayer package, its sealed build, seat layout and every file against the local export receipt.";
- "network.listen" "execute" "network" "network clients:array ttlSeconds?:integer transport? package? presentation?:boolean requestKey" => "network url listener invitations:object handshake:object expiresAt:integer presentation:boolean transport playable:boolean" "Start a short-lived local listener. Choose http for a browser or tcp-json for native peers. Pass the path from network.export for a playable browser. Keep each invitation private. The host controls time.";
+ "network.listen" "execute" "network" "network clients:array ttlSeconds?:integer transport? package? presentation?:boolean bind? publicUrl? allowOrigins?:array relay? relayToken? requestKey" => "network url wsUrl? room? listener invitations:object handshake:object expiresAt:integer presentation:boolean transport playable:boolean" "Start a multiplayer listener. Choose http for loopback browser play, ws for direct LAN or reverse-proxied WebSocket with server push (optional bind, publicUrl, allowOrigins), relay for outbound NAT-friendly room relay (pass relay ws:// or wss:// URL), or tcp-json for native peers. Pass the path from network.export for a playable browser. Keep each invitation private. The host controls time.";
  "network.play" "execute" "network" "network listener ticks:integer version?:integer requestKey" => "network clock:object" "Grant a live local listener 1–3600 ticks of host-paced simulation at 60 Hz. Returns immediately. Read clock on network.inspect to see the target and progress.";
  "network.pause" "execute" "network" "network clock? version?:integer requestKey" => "network clock?:any" "Stop the active local clock between complete tick batches. Pass its clock ID to avoid stopping a replacement. Resume with network.play or use network.advance.";
  "network.close" "execute" "network" "network version?:integer requestKey" => "network closed:boolean tick:integer" "End local multiplayer and its browser listener. Existing diagnostics remain readable.";
@@ -245,7 +246,7 @@ commands!{
  "level.clear" "stage" "edit" "base" => "revision details:object" "Disable partitioning and reactivate every scene root together.";
  "level.inspect" "read" "read" "revision? id? source?:boolean segment?:object" => "revision enabled:boolean initial scenes:array" "Inspect each level's opening camera, actors, physics, navigation, assets, visual stand-ins, terrain cost and package folder. Include source for the catalog. For a cell grid, give id and segment {from:[x,y,z],to:[x,y,z]} to measure ownership intervals.";
  "level.members" "read" "read" "revision? id limit?:integer cursor?" => "revision rows:array total:integer" "List the effective entities, ownership, shared roots and capabilities of one level.";
- "registry.add" "acquire" "acquire" "id source layout? prefix? commit? online?:boolean mirror? expected? sha256? requestKey" => "id source:object digest releases:integer" "Register a local package, monorepo, immutable index or GitHub owner/repo snapshot. GitHub requires a pinned commit plus mirror or explicit online access. Requires commit.";
+ "registry.add" "acquire" "acquire" "id? source? official?:boolean layout? prefix? commit? online?:boolean mirror? expected? sha256? requestKey" => "id source:object digest releases:integer" "Register a local package, monorepo, immutable index, GitHub owner/repo snapshot, or the engine-pinned official first-party registry (official:true). GitHub and official registries require mirror or explicit online:true. Requires commit.";
  "registry.list" "read" "read" "" => "registries:array count:integer" "List private registry snapshot digests for this actor and service root.";
  "registry.remove" "commit" "checkout" "id expected requestKey" => "id removed:boolean digest" "Forget a registry at its expected snapshot digest. Retain pinned, installed archives.";
  "plugin.package.search" "read" "read" "query? registry? compatible?:boolean limit?:integer cursor?" => "rows:array total:integer" "Find independently versioned releases by capability, package name, license, permission or description in offline registry snapshots.";
@@ -391,6 +392,13 @@ impl Command{
         if self.name.starts_with("native."){crate::native_extensions::guide::schema(self.name,&mut result);}
         if self.name.starts_with("models."){crate::model::pipeline::prep::guide::schema(self.name,&mut result);}
         if self.name.starts_with("view."){crate::evidence::diagnostic_guide::schema(self.name,&mut result);}
+        if self.name=="registry.add"{
+            result["properties"]["official"]["description"]=json!("Use the engine's pinned official first-party plugin registry (defaults id to 'official'; requires online:true or mirror and rejects explicit source, commit, sha256, prefix or layout overrides).");
+            result["anyOf"]=json!([
+                {"required":["id","source"]},
+                {"properties":{"official":{"const":true}},"required":["official"]}
+            ]);
+        }
         if self.effect=="edit"||self.name=="workspace.import"{
             result["anyOf"]=json!([{"required":["requestKey"]},{"properties":{"dryRun":{"const":true}},"required":["dryRun"]}]);
         }
@@ -526,7 +534,7 @@ pub fn guide(topic:&str)->Result<Value>{
         "particles"=>"Add an Emitter component {kind:'embers',rate:100,color:'#ff8040',simulation:{capacity:64,lifetime:2,velocity:[0,3,0],spread:[1,1,1],acceleration:[0,-9.81,0],collision:{floor:0,restitution:0.6},wind:0.5,rain:1}}. Query particles.inspect with seconds=4 to see 64 active of 200 requested and 272 dropped since start. A GPU kernel reconstructs ballistic motion at any frame, including offline samples. Inspect effects.simulation for asynchronous GPU counters with frame IDs. See component.describe Emitter for units.",
         "graphics"=>"Use gpu.validate with graph {version:1,budget:{width:1920,height:1200,bytes:20000000,operationsPerPixel:256},passes:[{id:'grade',stage:'post',inputs:['scene'],output:'graded',source:'return p.color * vec3f(0.88,0.96,1.);'}]}. Inputs are earlier output names or linear scene. A compute or post body reads p.color, p.layer, p.left/right/up/down, p.uv, p.size, p.depth in metres, p.seconds and p.params. Return vec3f. A materials row has id, entities or terrain, params and a source returning SurfaceOutput(p.base,p.roughness,p.metallic,vec3f(0.)). gpu.install takes graph, base, requestKey. Use gpu.inspect for estimates and live renderer inspection for measured pass times.",
         "replay"=>"run.start with seat 0 or 255. Use run.input with expectedTick and a stable command ID. run.step advances fixed 60 Hz ticks. Use run.events, trace.explain, run.recording, run.seek, run.fork and state.diff. A recording pins seed, inputs and simulation fingerprint.",
-        "network"=>"Pin a build with network.open. Declare seats with separate axes for game.play or use army ownership from the build. Join independent clients with network.join. Schedule a network.input for each client and use network.advance with settle:true. Inspect network.history for traffic, prediction and rollback. Use network.compare for committed mismatches. Use network.export with a fresh path under dist for a browser game. Pass its path as package to network.listen, then open the returned local URL and enter the appropriate private invitation. Use transport tcp-json for native messages. Start the host clock with network.play using its listener ID, then network.pause. Close the room with network.close.",
+        "network"=>"Pin a build with network.open. Declare seats with separate axes for game.play or use army ownership from the build. Join independent clients with network.join. Schedule a network.input for each client and use network.advance with settle:true. Inspect network.history for traffic, prediction and rollback. Use network.compare for committed mismatches. Use network.export with a fresh path under dist for a browser game. Pass its path as package to network.listen with transport http (loopback), ws (direct LAN/reverse-proxy WebSocket with server push; optional bind, publicUrl, allowOrigins), relay (outbound NAT-friendly connection to a standalone `pe relay` room relay via relay ws:// or wss:// URL), or tcp-json (native messages). Start the host clock with network.play using its listener ID, then network.pause. Close the room with network.close.",
         "cinema"=>"Read guide directing for studio().film and the one-call film.direct workflow. Use sequence.create and sequence.patch for a revisioned timeline, or pass an inline object. Use sequence.validate and sequence.sample to check cuts and camera placement. Set stabilization:{version:1,mode:'transport'} per shot to carry the horizon through vertical moves and hold damping at cuts. Bank with tracks.roll in radians. Omit for legacy framing. Key tracks.nearMeters and tracks.farMeters to direct each lens depth range. Use focusTolerancePx:1 with subjects to inspect depth of field, anchor blur and shared focus suggestions in output pixels. Pin the verified WebGPU build and optional take or recording in film.plan or film.preview. Inspect film.preflight before a new job or repair. Queue film.render with the returned plan, then job.wait. Inspect film.schedule for shutter samples, film.metrics for trends and film.diff for changed dependencies. Interrupted jobs can resume using film.resume. Check film.verify, film.inspect and film.compare before film.encode. Each mutation takes its own stable requestKey.",
         "build"=>"Check project.validate and build.plan. Queue build.create, then job.wait with its id. build.verify reads all digests. Use export.web with a fresh path under dist. Serve the directory on localhost or HTTPS. Only the player and game content are needed.",
         "evidence"=>"route.play verifies a named or inline route. Use a build ID with view.capture, view.visibility, geometry.residency and gi.measure. Pair gi.cost with profile.measure for a separate estimate of GI shading cost. For spatial inspection, call view.diagnose with an optional recorded run, entity, tick and camera. Read its retained channels with view.buffer, page joints and draw counts with view.records and arrange PNGs with view.sheet. See docs/visual-diagnostics.md for pass names, units and limits. Use artifact.read for any evidence handle. Browser checks need WebGPU, Node and Playwright. Unavailable checks have no passing verdict.",
@@ -546,6 +554,229 @@ pub fn guide(topic:&str)->Result<Value>{
         _=>{ensure!(!topic.is_empty(),"missing topic");return crate::topics::describe(topic)}
     };
     Ok(json!({"topic":topic,"guide":text,"sections":sections,"schema":&*DIGEST,"operations":COMMANDS.len()}))
+}
+pub struct CliRun {
+    pub data: Value,
+    pub domains: Vec<String>,
+    pub output: bool,
+    pub scope: Option<PathBuf>,
+    pub actor: Option<String>,
+    pub socket: Option<PathBuf>,
+    pub allowed: Option<Vec<String>>,
+}
+pub enum CliAction {
+    Help,
+    Version,
+    Run(CliRun),
+}
+fn read_stdin() -> Result<String> {
+    let mut out = String::new();
+    io::stdin().take(2 * 1024 * 1024 + 1).read_to_string(&mut out)?;
+    ensure!(out.len() <= 2 * 1024 * 1024, "stdin exceeds 2 MiB");
+    Ok(out)
+}
+pub fn read_file(path: &str) -> Result<String> {
+    if path == "-" {
+        return read_stdin();
+    }
+    ensure!(fs::metadata(path)?.len() <= 2 * 1024 * 1024, "input exceeds 2 MiB");
+    Ok(fs::read_to_string(path)?)
+}
+fn merge(data: &mut Value, other: Value) -> Result<()> {
+    let obj = other.as_object().context("expected an arguments object")?;
+    for (k, v) in obj {
+        ensure!(data.get(k).is_none(), "duplicate argument {k}");
+        data[k] = v.clone();
+    }
+    Ok(())
+}
+fn camel(key: &str) -> String {
+    let mut out = String::new();
+    let mut cap = false;
+    for c in key.chars() {
+        if c == '-' || c == '_' {
+            cap = true;
+            continue;
+        }
+        out.push(if cap { c.to_ascii_uppercase() } else { c });
+        cap = false;
+    }
+    if out == "heapMib" {
+        return "heapMiB".into();
+    }
+    out
+}
+fn positional(op: &str, value: &str) -> Result<Value> {
+    if value.starts_with('{') || value == "-" && !matches!(op, "script.run" | "script.submit") {
+        let text = if value == "-" { read_stdin()? } else { value.into() };
+        return Ok(serde_json::from_str(&text)?);
+    }
+    let key = match op {
+        _ if op.starts_with("fork.") => "path",
+        "guide" => "topic",
+        "search" | "fab.search" | "fab.sellers" => "query",
+        "describe" | "schema.describe" => "name",
+        "rule.explain" => "rule",
+        "session.open" => "project",
+        "project.create" | "serve" | "verify" | "export.web" => "path",
+        "route.play" => "route",
+        "cook" | "export" | "dev.route" => "project",
+        "job.wait" | "job.status" | "job.cancel" => "job",
+        "fab.inspect" => "uid",
+        "fab.contents" => "digest",
+        "script.run" | "script.submit" => return Ok(json!({"source":read_file(value)?})),
+        "plugin.package.search" => "query",
+        "plugin.package.rollback" => "to",
+        "plugin.package.publish" => "path",
+        "registry.remove" => "id",
+        "registry.add" if value.starts_with("github:") || value.contains('/') => "source",
+        "registry.add" => "id",
+        _ if op.starts_with("plugin.package.")
+            && (value.contains('/') || value == "." || value.ends_with(".zip")) =>
+        {
+            "path"
+        }
+        "plugin.preflight"
+        | "plugin.swap"
+        | "plugin.budget"
+        | "plugin.bind"
+        | "plugin.tools"
+        | "plugin.cook"
+        | "plugin.apply"
+        | "plugin.bake"
+        | "plugin.documents" => "id",
+        _ if op.starts_with("plugin.package.") => "id",
+        _ => bail!("unexpected positional argument. Use --help or describe"),
+    };
+    Ok(json!({(key):value}))
+}
+fn typed(op: &str, key: &str, text: &str) -> Result<Value> {
+    let spec = get(op).ok().map(|c| c.input()).unwrap_or(Value::Null);
+    let kind = spec["properties"][key].opt("type");
+    if kind == Some("array")
+        && !text.trim_start().starts_with('[')
+        && matches!(key, "fields" | "tags" | "capabilities" | "domains")
+    {
+        return Ok(json!(text.split(',').collect::<Vec<_>>()));
+    }
+    if matches!(key, "port" | "maxFileBytes")
+        || matches!(kind, Some("array" | "integer" | "object" | "number" | "boolean"))
+        || (op == "export" && key == "compressedOnly")
+        || (op == "verify" && key == "hosted")
+    {
+        return serde_json::from_str(text).with_context(|| format!("expected JSON for --{key}"));
+    }
+    if spec["properties"].get(key).is_some() && kind.is_none() {
+        return Ok(serde_json::from_str(text).unwrap_or_else(|_| json!(text)));
+    }
+    Ok(json!(text))
+}
+pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result<CliAction> {
+    let mut data = json!({});
+    let mut domains = vec![];
+    let mut output = true;
+    let mut scope = None;
+    let mut actor = None;
+    let mut socket = None;
+    let mut allowed = None;
+    let mut args = raw.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => return Ok(CliAction::Help),
+            "--version" | "-V" if !crate::packages::operation(op) => return Ok(CliAction::Version),
+            "--json" => continue,
+            "--pretty" => {
+                *pretty = true;
+                continue;
+            }
+            "--no-output-schema" => {
+                output = false;
+                continue;
+            }
+            "--direct" => {
+                domains.push("*".to_string());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(flag) = arg.strip_prefix("--") {
+            let (k, fixed) = flag.split_once('=').map_or((flag, None), |(a, b)| (a, Some(b)));
+            let key = camel(k);
+            let key = if matches!(op.as_str(), "export" | "export.web" | "verify") && key == "profile"
+            {
+                "deliveryProfile".to_owned()
+            } else {
+                key
+            };
+            let is_bool = (op == "export" && key == "compressedOnly")
+                || (op == "verify" && key == "hosted")
+                || get(op).is_ok_and(|c| c.input()["properties"][&key]["type"] == "boolean");
+            let text = if let Some(v) = fixed {
+                v.to_string()
+            } else if op == "verify"
+                && key == "hosted"
+                && args.peek().is_none_or(|n| !matches!(n.as_str(), "true" | "false"))
+            {
+                "true".into()
+            } else if is_bool && args.peek().is_none_or(|n| n.starts_with("--")) {
+                "true".into()
+            } else {
+                args.next().with_context(|| format!("missing value for --{k}"))?
+            };
+            match key.as_str() {
+                "root" => scope = Some(fs::canonicalize(text)?),
+                "actor" => actor = Some(error::id(&text)?.to_string()),
+                "socket" => socket = Some(text.into()),
+                "tools" => domains.extend(text.split(',').map(String::from)),
+                "grants" => {
+                    let grants = text.split(',').collect::<Vec<_>>();
+                    ensure!(
+                        grants.contains(&"read") && grants.iter().all(|s| GRANTS.contains(s)),
+                        "unknown grant or missing read grant"
+                    );
+                    allowed = Some(grants.iter().map(|x| x.to_string()).collect());
+                }
+                "args" => merge(&mut data, serde_json::from_str(&read_file(&text)?)?)?,
+                _ => merge(&mut data, json!({(&key):typed(op,&key,&text)?}))?,
+            }
+        } else if op.is_empty() {
+            *op = arg;
+        } else if op == "fork" {
+            *op = format!("fork.{arg}");
+        } else if op == "plugin" {
+            *op = if matches!(
+                arg.as_str(),
+                "run"
+                    | "budget"
+                    | "bind"
+                    | "subjects"
+                    | "tools"
+                    | "cook"
+                    | "apply"
+                    | "bake"
+                    | "documents"
+            ) {
+                format!("plugin.{arg}")
+            } else {
+                format!("plugin.package.{arg}")
+            };
+        } else if op == "registry" {
+            *op = format!("registry.{arg}");
+        } else if op == "registry.add" && data.get("id").is_some() && !arg.starts_with('{') && arg != "-" {
+            merge(&mut data, json!({"source":arg}))?;
+        } else {
+            merge(&mut data, positional(op, &arg)?)?;
+        }
+    }
+    Ok(CliAction::Run(CliRun {
+        data,
+        domains,
+        output,
+        scope,
+        actor,
+        socket,
+        allowed,
+    }))
 }
 #[cfg(test)]
 mod tests{

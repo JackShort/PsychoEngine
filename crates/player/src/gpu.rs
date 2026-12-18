@@ -19,6 +19,13 @@ impl Image{
  pub fn new(d:&Device,name:&'static str,width:u32,height:u32,format:F)->Self{
    Self::with_usage(d,name,width,height,format,T::empty())
  }
+ pub fn storage(d:&Device,name:&'static str,width:u32,height:u32,format:F)->Self{
+   let texture=d.create_texture(&w::TextureDescriptor{label:Some(name),
+      size:w::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,
+      format,usage:T::TEXTURE_BINDING|T::STORAGE_BINDING,view_formats:&[],texture_binding_view_dimension:None});
+   let view=texture.create_view(&Default::default());
+   Self{texture,view,bytes:(width*height*if format==HDR{8}else{4})as usize,name,width,height}
+ }
  pub fn with_usage(d:&Device,name:&'static str,width:u32,height:u32,format:F,extra:T)->Self{
    let usage=extra|if format==F::R32Float{T::STORAGE_BINDING|T::TEXTURE_BINDING}else{T::TEXTURE_BINDING|T::RENDER_ATTACHMENT|T::COPY_SRC};
    let texture=d.create_texture(&w::TextureDescriptor{label:Some(name),
@@ -75,6 +82,11 @@ pub fn shader(d:&Device,name:&str,src:&str,lighting:bool)->ShaderModule{
  let code=shader_source::link(src,lighting);
  d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(Cow::Owned(code))})
 }
+pub fn shader_f16(d:&Device,name:&str,src:&str,lighting:bool)->ShaderModule{
+ let f16=d.features().contains(w::Features::SHADER_F16);
+ let code=shader_source::link_with_f16(src,lighting,f16);
+ d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(Cow::Owned(code))})
+}
 pub fn cs(d:&Device,shader:&ShaderModule,entry:&str)->w::ComputePipeline{
  d.create_compute_pipeline(&w::ComputePipelineDescriptor{label:Some(entry),layout:None,module:shader,entry_point:Some(entry),compilation_options:Default::default(),cache:None})
 }
@@ -92,12 +104,11 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
  let shadow=fs.is_none()||fs==Some("cutout")||fs==Some("visual_cutout");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
  let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"));let transparent=fs==Some("transparent");
- let bloom_up=fs==Some("bloom_up");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
-     let blend=(slot<2&&(particles||transparent))||(slot==0&&bloom_up);
+     let blend=slot<2&&(particles||transparent);
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
      let writes=if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};

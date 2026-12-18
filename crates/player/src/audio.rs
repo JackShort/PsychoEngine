@@ -17,7 +17,7 @@ impl SoundBank {
         if config.len() > 262144 {
             return Err(err("audio config exceeds 256 KiB"));
         }
-        let audio = serde_json::from_str(config).map_err(err)?;
+        let audio = world::parse_json(config).map_err(err)?;
         let bank = Bank::compile(&audio).map_err(err)?;
         let stream = audio::Stream::new(&bank);
         Ok(Self {
@@ -34,8 +34,8 @@ impl SoundBank {
                 "audio config exceeds 256 KiB or DSP libraries exceed 2 MiB",
             ));
         }
-        let audio = serde_json::from_str(config).map_err(err)?;
-        let libraries = serde_json::from_str(libraries).map_err(err)?;
+        let audio = world::parse_json(config).map_err(err)?;
+        let libraries = world::parse_json(libraries).map_err(err)?;
         let raw = audio::link_libraries(&audio, &libraries)
             .map_err(err)?
             .to_string();
@@ -88,7 +88,7 @@ impl SoundBank {
         if schedule.len() > 2 * 1024 * 1024 {
             return Err(err("mix input exceeds 2 MiB"));
         }
-        let request: Request = serde_json::from_str(schedule).map_err(err)?;
+        let request: Request = world::parse_json(schedule).map_err(err)?;
         let mix = audio::render(&mut self.bank, &request).map_err(err)?;
         let pcm = mix.interleaved().to_vec();
         self.last = Some(mix.report);
@@ -108,7 +108,7 @@ impl SoundBank {
             ));
         }
         if !events.is_empty() {
-            let packet: Vec<audio::StreamEvent> = serde_json::from_str(events).map_err(err)?;
+            let packet: Vec<audio::StreamEvent> = world::parse_json(events).map_err(err)?;
             self.stream.schedule(&packet).map_err(err)?;
         }
         self.stream.render(frames, buses).map_err(err)

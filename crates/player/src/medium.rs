@@ -63,7 +63,7 @@ impl Grid {
                     buf(0, u),
                     sample(4, sampler),
                     tex(8, &shadow[0].view),
-                    tex(9, &shadow[1].view),
+                    tex(25, &shadow[1].view),
                     buf(13, &t.acceleration),
                     buf(28, &t.lights),
                     buf(29, &t.tiles),

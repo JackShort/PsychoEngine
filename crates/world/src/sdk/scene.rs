@@ -239,7 +239,7 @@ impl Scene {
         }
         let terrain = &stage.terrain;
         match kind {
-            "terrain" | "atmosphere" | "previewMove" => match Extra::deserialize(request)
+            "terrain" | "atmosphere" | "previewMove" => match crate::parse_json_value::<Extra>(request)
                 .map_err(|e| e.to_string())?
             {
                 Extra::Atmosphere { point, to } => {
@@ -297,8 +297,8 @@ impl Scene {
                     .query(mesh, terrain, &self.physics, self.tick, request)
             }
             _ => {
-                let q =
-                    PhysicsQuery::deserialize(request).map_err(|e| format!("scene query: {e}"))?;
+                let q: PhysicsQuery =
+                    crate::parse_json_value(request).map_err(|e| format!("scene query: {e}"))?;
                 let hits = self.reservation.cache.cast(&self.physics, terrain, &q)?;
                 self.count_hits(hits.len())?;
                 Ok(json!(hits))

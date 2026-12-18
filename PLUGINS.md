@@ -37,6 +37,18 @@ The eleven domain packages below (part of the [catalog](CATALOG.md)'s fourteen f
 
 The [eleven-package route](tests/harbour/README.md#eleven-active-packages) adds a live waterfall and a changing sound to that fixture. Its [Core 212 checks](docs/evidence/sdk212/README.md) compare the native run with both browser rendering profiles and the exported audio graph.
 
+## Register the official registry
+
+Register the engine-pinned official first-party registry (`github:JackShort/PsychoEngine`, verified against the commit and canonical `index.json` SHA-256 built into the engine) with one flag plus explicit `--online` (or `--mirror DIR` offline):
+
+```sh
+"$ENGINE" registry add --official --online --key official-1
+"$ENGINE" plugin search ocean
+"$ENGINE" plugin inspect ocean
+```
+
+`--official` defaults the registry ID to `official` (or pass a custom ID before `--official`), requires explicit `--online` or `--mirror`, and rejects conflicting `--source`, `--commit`, `--sha256`, `--prefix` or `--layout` overrides. Works without GitHub CLI sign-in via bounded public HTTPS fallback, or uses an authenticated `gh` session when available. In MCP or Psychoscript, pass `{"official": true, "online": true, "requestKey": "official-1"}` to `registry.add`.
+
 ## Try the local registry
 
 ```sh

@@ -98,8 +98,9 @@ def publish(args, revision, assets, expected):
     destination = assets.parent / "downloaded"
     destination.mkdir()
     create, download = publication_commands(tag, assets, destination, args.prerelease)
-    run(*create)
-    run(*download)
+    gh_env = {**os.environ, "GODEBUG": "http2client=0"}
+    run(*create, env=gh_env)
+    run(*download, env=gh_env)
     require(check(destination,TRUST)==expected,"GitHub release contents differ from the local signed files")
     return read("gh","release","view",tag,"--repo",REPO,"--json","url","--jq",".url")
 def tests(out):

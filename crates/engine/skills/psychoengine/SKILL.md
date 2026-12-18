@@ -36,7 +36,7 @@ Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable sty
 | Visual & look-dev diagnostics | `view.diagnose`, `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
 | Video & audio clip capture | `render.capture` (`frames` or `duration`, `fps`, `audio: true`, `format: "mp4" \| "webm"`, optional `pass`), `runtime.capture` / `render.capture({source:"live"})` live video+audio clips, `film.direct` (see [preview](references/preview.md)) |
 | Blender / glTF / FBX models | `asset.import` (`lightmap: true` for UV2 lightmaps; optional `tools/blender/bake_lightmap_glb.py` helper), `models.prepare`, `models.replace`, `models.swap` (`guide models`, `docs/blender-lightmaps.md`) |
-| First-party packages & native tools | `pe plugin search <term>`, `pe plugin inspect`, `guide packages`, `guide native` (operator-approved CPU extensions) |
+| First-party packages & native tools | `pe registry add --official --online --key official-1`, `pe plugin search <term>`, `pe plugin inspect`, `guide packages`, `guide native` (operator-approved CPU extensions) |
 | Source checkout freshness | Check `checkout.binaryStale` / `checkout.playerStale` in `./pe doctor`; rebuild with `./scripts/build.sh` if stale |
 
 ## Iterate visually

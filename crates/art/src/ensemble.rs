@@ -22,7 +22,7 @@ impl Outfit{
         if data.len()<8||&data[..4]!=b"ACT1"{return Err("invalid actor asset".into())}
         let max=u32::from_le_bytes(data[4..8].try_into().unwrap())as usize;
         let (text,mut data)=data[8..].split_at_checked(max).ok_or("truncated actor header")?;
-        let info:Info=serde_json::from_slice(text).map_err(|e|e.to_string())?;
+        let info:Info=world::parse_json_slice(text)?;
         let n=info.names.len();
         if !(1..=PALETTE).contains(&n)||info.rest.len()!=n||info.rest.iter().flatten().any(|v|!v.is_finite())||info.clips.len()>32{return Err("invalid actor rig".into())}
         fn read<T:Pod>(src:&mut &[u8],n:usize)->Result<Vec<T>,String>{

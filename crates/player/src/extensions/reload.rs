@@ -203,7 +203,7 @@ impl Renderer {
             input_revision,
             review,
             input,
-        } = serde_json::from_str(&descriptor).map_err(err)?;
+        } = world::parse_json(&descriptor).map_err(err)?;
         if game.run.revision_at(&from_revision) != from_revision {
             return Err(err("Stale input revision"));
         }

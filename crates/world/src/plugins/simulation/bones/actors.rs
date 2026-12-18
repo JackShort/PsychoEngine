@@ -57,7 +57,7 @@ pub fn inspect(binding: &Value) -> Result<Vec<Value>> {
 fn read_info(v: &Value, total: &mut usize) -> Result<ensemble::Info> {
     let raw = asset::blob(v, "rig", asset::MAX_RIG_BYTES, total)?;
     let info: ensemble::Info =
-        serde_json::from_slice(&raw).map_err(|e| format!("invalid ACT1 profile: {e}"))?;
+        crate::parse_json_slice(&raw).map_err(|e| format!("invalid ACT1 profile: {e}"))?;
     info.parents()?;
     if info.rest.len() != info.names.len()
         || info.clips.len() > 32

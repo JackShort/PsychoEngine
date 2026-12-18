@@ -83,7 +83,7 @@ impl Renderer {
                 "diagnostics require a committed real-time frame at the requested tick",
             ));
         }
-        let options: Options = serde_json::from_str(text).map_err(err)?;
+        let options: Options = world::parse_json(text).map_err(err)?;
         let [w, h, _, _] = self.targets.dimensions();
         options.validate(w as usize * h as usize)?;
         let result = js_sys::Object::new();

@@ -29,7 +29,7 @@ pub struct HostReply {
     pub body: Arc<[u8]>,
 }
 impl HostReply {
-    fn json(status: u16, value: Value) -> Self {
+    pub(super) fn json(status: u16, value: Value) -> Self {
         Self {
             status,
             content_type: "application/json",
@@ -50,8 +50,24 @@ pub trait HostTransport {
     type Ticket;
     fn name(&self) -> &str;
     fn address(&self) -> String;
+    fn ws_address(&self) -> Option<String> {
+        None
+    }
+    fn room_id(&self) -> Option<String> {
+        None
+    }
     fn receive(&mut self, wait: Duration) -> Result<Option<(Self::Ticket, HostRequest)>>;
     fn respond(&mut self, ticket: Self::Ticket, reply: HostReply);
+    fn supports_push(&self) -> bool {
+        false
+    }
+    fn has_subscriber(&self, _invitation: &str) -> bool {
+        false
+    }
+    fn rekey_subscriber(&mut self, _old_invitation: &str, _new_invitation: &str) {}
+    fn push(&mut self, _invitation: &str, _reply: HostReply) -> bool {
+        false
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +77,10 @@ struct Invitation {
     key: String,
     #[serde(skip)]
     retry: Option<(String, String, Value)>,
+    #[serde(skip)]
+    synced_tick: Option<u32>,
+    #[serde(skip)]
+    synced_clock: Option<Value>,
 }
 #[derive(Serialize, Deserialize)]
 struct Startup {
@@ -74,21 +94,37 @@ struct Startup {
     listener: String,
     ttl: u32,
     presentation: bool,
+    #[serde(default)]
+    bind: Option<String>,
+    #[serde(default)]
+    public_url: Option<String>,
+    #[serde(default)]
+    allow_origins: Vec<String>,
+    #[serde(default)]
+    relay: Option<String>,
+    #[serde(default)]
+    relay_token: Option<String>,
     seats: Vec<Invitation>,
 }
 fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Value)> {
     ensure!(!n.room.closed, "network is closed");
+    let transport: String = a.opt("transport").unwrap_or("http").into();
+    let max_ttl = if matches!(transport.as_str(), "ws" | "relay") {
+        3600
+    } else {
+        900
+    };
     let ttl = a.int("ttlSeconds", 120)?;
     ensure!(
-        (5..=900).contains(&ttl),
-        "loopback listener TTL is 5 to 900 seconds"
+        (5..=max_ttl).contains(&ttl),
+        "listener TTL is 5 to {max_ttl} seconds"
     );
     let ids = a["clients"]
         .as_array()
         .context("provide a list of already joined clients")?;
     ensure!(
         (1..=8).contains(&ids.len()),
-        "choose one to eight local clients"
+        "choose one to eight clients"
     );
     let mut seats = Vec::new();
     let mut keys = json!({});
@@ -106,7 +142,30 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
             generation: p.generation,
             key,
             retry: None,
+            synced_tick: None,
+            synced_clock: None,
         });
+    }
+    let bind = a.opt("bind").map(str::to_owned);
+    let public_url = a.opt("publicUrl").map(str::to_owned);
+    let relay = a.opt("relay").map(str::to_owned);
+    let relay_token = a.opt("relayToken").map(str::to_owned);
+    let mut allow_origins = Vec::new();
+    if let Some(list) = a.get("allowOrigins") {
+        let arr = list.as_array().context("allowOrigins must be an array")?;
+        ensure!(arr.len() <= 16, "at most 16 allowed origins");
+        for item in arr {
+            let origin = item
+                .as_str()
+                .context("each allowOrigins entry must be a string")?;
+            ensure!(
+                (origin.starts_with("http://") || origin.starts_with("https://"))
+                    && origin.len() <= 256
+                    && !origin.chars().any(|c| c.is_control() || c.is_whitespace()),
+                "invalid allowOrigins entry"
+            );
+            allow_origins.push(origin.to_owned());
+        }
     }
     let init = Startup {
         root: db.root.clone(),
@@ -117,8 +176,13 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         listener: store::token(&db.sql, "listener")?,
         ttl,
         presentation: a.flag("presentation") || a.get("package").is_some(),
-        transport: a.opt("transport").unwrap_or("http").into(),
+        transport,
         package: a.opt("package").map(str::to_owned),
+        bind,
+        public_url,
+        allow_origins,
+        relay,
+        relay_token,
         seats,
     };
     Ok((init, keys))
@@ -126,13 +190,29 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
 pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Value> {
     let (init, keys) = settings(db, s, n, a)?;
     ensure!(
-        matches!(init.transport.as_str(), "http" | "tcp-json"),
-        "choose http or tcp-json for the built-in listener"
+        matches!(init.transport.as_str(), "http" | "tcp-json" | "ws" | "relay"),
+        "choose http, tcp-json, ws or relay for the built-in listener"
     );
     ensure!(
-        init.transport == "http" || !init.presentation,
-        "TCP carries simulation messages. Choose HTTP for a browser game."
+        init.transport != "tcp-json" || !init.presentation,
+        "TCP carries simulation messages. Choose http, ws or relay for a browser game."
     );
+    ensure!(
+        init.transport == "ws"
+            || (init.bind.is_none() && init.public_url.is_none() && init.allow_origins.is_empty()),
+        "bind, publicUrl and allowOrigins are supported only with transport ws"
+    );
+    ensure!(
+        init.transport == "relay" || (init.relay.is_none() && init.relay_token.is_none()),
+        "relay and relayToken are supported only with transport relay"
+    );
+    if init.transport == "relay" {
+        let url = init
+            .relay
+            .as_deref()
+            .context("transport relay requires a ws:// or wss:// relay URL")?;
+        rfc6455::WsUrl::parse(url)?;
+    }
     let mut child = Process::new(std::env::current_exe()?)
         .arg("__network")
         .stdin(Stdio::piped())
@@ -204,8 +284,13 @@ fn peer_message(
                 .map(|_| data.int("after", 0))
                 .transpose()?;
             let mut result = n.room.sync(&seat.client, generation, after)?;
-            result["clock"] = pace::status(&db.sql, &n.id)?;
+            let clock = pace::status(&db.sql, &n.id)?;
+            result["clock"] = clock.clone();
             result["network"] = json!(n.id);
+            if let Some(to) = result.get("to").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) {
+                seat.synced_tick = Some(to);
+                seat.synced_clock = Some(clock);
+            }
             Ok(result)
         }
         "input" => {
@@ -224,7 +309,10 @@ fn peer_message(
             // A lost reply can be re-read before the seat reconnects.
             let args = json!({"session":s.id,"network":n.id,"client":seat.client,
                 "generation":generation,"requestKey":request("leave")});
-            n.submit(db, s, "network.disconnect", &args)
+            let res = n.submit(db, s, "network.disconnect", &args)?;
+            seat.synced_tick = None;
+            seat.synced_clock = None;
+            Ok(res)
         }
         "rejoin" => {
             let nonce = error::id(data.text("attempt")?)?.to_owned();
@@ -242,10 +330,50 @@ fn peer_message(
             seat.retry = Some((world::digest(seat.key.as_bytes()), nonce, result.clone()));
             seat.key = next;
             seat.generation = info.int("generation", 0)?;
+            seat.synced_tick = None;
+            seat.synced_clock = None;
             Ok(result)
         }
         _ => bail!("unsupported peer message"),
     }
+}
+
+fn push_updates<T: HostTransport>(
+    db: &Db,
+    network: &Network,
+    seats: &mut [Invitation],
+    adapter: &mut T,
+) -> Result<()> {
+    let clock = pace::status(&db.sql, &network.id)?;
+    for seat in seats.iter_mut() {
+        let Some(last) = seat.synced_tick else {
+            continue;
+        };
+        if !adapter.has_subscriber(&seat.key) {
+            continue;
+        }
+        let Ok(peer) = network.room.peer(&seat.client) else {
+            continue;
+        };
+        if peer.status.is_some() || peer.generation != seat.generation {
+            continue;
+        }
+        let confirmed = peer.confirmed.state.tick;
+        let clock_changed = seat.synced_clock.as_ref() != Some(&clock);
+        if confirmed <= last && !clock_changed {
+            continue;
+        }
+        let Ok(mut delta) = network.room.sync(&seat.client, seat.generation, Some(last)) else {
+            continue;
+        };
+        delta["clock"] = clock.clone();
+        delta["network"] = json!(network.id);
+        if adapter.push(&seat.key, HostReply::json(200, delta)) {
+            seat.synced_tick = Some(confirmed);
+            seat.synced_clock = Some(clock.clone());
+        }
+    }
+    Ok(())
 }
 
 fn dispatch(
@@ -255,9 +383,9 @@ fn dispatch(
     n: &mut Network,
     seats: &mut [Invitation],
     files: &package::Media,
-) -> HostReply {
+) -> (HostReply, Option<(String, String)>) {
     match req {
-        HostRequest::Invalid => HostReply::invalid(),
+        HostRequest::Invalid => (HostReply::invalid(), None),
         HostRequest::Read { invitation, path } => {
             let active = seats.iter().any(|i| {
                 Some(i.key.as_str()) == invitation.as_deref()
@@ -265,21 +393,22 @@ fn dispatch(
                         .peer(&i.client)
                         .is_ok_and(|p| p.status.is_none() && p.generation == i.generation)
             });
-            match files.get(&path, active) {
+            let reply = match files.get(&path, active) {
                 Some((status, content_type, body)) => HostReply {
                     status,
                     content_type,
                     body,
                 },
                 None => HostReply::invalid(),
-            }
+            };
+            (reply, None)
         }
         HostRequest::Message { invitation, body } => {
             if body.len() > 32768 || invitation.len() > 128 {
-                return HostReply::invalid();
+                return (HostReply::invalid(), None);
             }
             let Ok(data) = serde_json::from_slice::<Value>(&body) else {
-                return HostReply::invalid();
+                return (HostReply::invalid(), None);
             };
             let Some(seat) = seats.iter_mut().find(|i| i.key == invitation) else {
                 // Rejoining rotates the invitation. Replay just the transition
@@ -295,15 +424,23 @@ fn dispatch(
                                 p.generation == entry.generation && p.status.is_none()
                             })
                         {
-                            return HostReply::json(200, result.clone());
+                            return (HostReply::json(200, result.clone()), None);
                         }
                     }
                 }
-                return HostReply::invalid();
+                return (HostReply::invalid(), None);
             };
+            let old_key = seat.key.clone();
             match peer_message(&data, db, s, n, seat) {
-                Ok(value) => HostReply::json(200, value),
-                Err(e) => HostReply::json(400, json!({"message":e.to_string()})),
+                Ok(value) => {
+                    let rotated = if seat.key != old_key {
+                        Some((old_key, seat.key.clone()))
+                    } else {
+                        None
+                    };
+                    (HostReply::json(200, value), rotated)
+                }
+                Err(e) => (HostReply::json(400, json!({"message":e.to_string()})), None),
             }
         }
     }
@@ -330,10 +467,16 @@ fn drive<T: HostTransport>(
         init.presentation,
         init.package.as_deref(),
     )?;
-    let result = json!({"ready":true,"url":adapter.address(),"transport":adapter.name(),
+    let mut result = json!({"ready":true,"url":adapter.address(),"transport":adapter.name(),
         "presentation":init.presentation,"playable":init.package.is_some(),"package":init.package,"packageSha256":files.seal,
         "ttlSeconds":init.ttl,"expiresAt":store::now()+i64::from(init.ttl),
         "handshake":network.room.config.handshake(),"authority":"host","listener":init.listener});
+    if let Some(ws_url) = adapter.ws_address() {
+        result["wsUrl"] = json!(ws_url);
+    }
+    if let Some(room) = adapter.room_id() {
+        result["room"] = json!(room);
+    }
     ready(&db, &s, result)?;
     let until = Instant::now() + Duration::from_secs(init.ttl as u64);
     let mut pacer = pace::Pacer::new(&init.listener);
@@ -344,6 +487,9 @@ fn drive<T: HostTransport>(
             break;
         }
         let wait = pacer.poll(&db, &s, &mut network)?;
+        if adapter.supports_push() {
+            push_updates(&db, &network, &mut seats, &mut adapter)?;
+        }
         let Some((ticket, req)) = adapter.receive(wait)? else {
             continue;
         };
@@ -362,8 +508,11 @@ fn drive<T: HostTransport>(
             adapter.respond(ticket, ended());
             break;
         }
-        let result = dispatch(req, &db, &s, &mut network, &mut seats, &files);
-        adapter.respond(ticket, result);
+        let (reply, rotated) = dispatch(req, &db, &s, &mut network, &mut seats, &files);
+        adapter.respond(ticket, reply);
+        if let Some((old_key, new_key)) = rotated {
+            adapter.rekey_subscriber(&old_key, &new_key);
+        }
     }
     Ok(())
 }
@@ -404,6 +553,24 @@ pub fn serve() -> Result<()> {
         "http" => {
             let http = http::Http::new(&init.path)?;
             drive(init, http, ready)
+        }
+        "ws" => {
+            let ws = ws::WsHost::new(
+                &init.path,
+                init.bind.as_deref(),
+                init.public_url.as_deref(),
+                init.allow_origins.clone(),
+            )?;
+            drive(init, ws, ready)
+        }
+        "relay" => {
+            let url = init
+                .relay
+                .as_deref()
+                .context("transport relay requires a relay URL")?;
+            let relay_host =
+                relay_client::RelayHost::connect(url, init.relay_token.as_deref(), init.ttl)?;
+            drive(init, relay_host, ready)
         }
         "tcp-json" => drive(init, tcp::JsonLines::new()?, ready),
         _ => bail!("unknown built-in listener"),

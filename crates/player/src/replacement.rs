@@ -75,7 +75,7 @@ impl Renderer {
         if let Some(reason) = self.fault.lock().unwrap().as_ref() {
             return Err(err(reason));
         }
-        let manifest: Manifest = serde_json::from_str(&manifest_text).map_err(err)?;
+        let manifest: Manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let staged = self.stage_models(game, &manifest, &base, &coarse);
