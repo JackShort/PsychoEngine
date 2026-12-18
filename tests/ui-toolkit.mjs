@@ -62,6 +62,16 @@ try {
       }
     return n
   }
+  // The semantic packet can lead the presented frame, so retry the picture.
+  const seen=async(name,box,match,least,label)=>{
+    let n=0
+    for(let i=0;i<20;i++){
+      n=count(await shot(name),box,match)
+      if(n>least)return n
+      await page.waitForTimeout(100)
+    }
+    assert.fail(label+': '+n)
+  }
   const press=key=>page.keyboard.press(key)
   const result={devices:[]}
 
@@ -74,9 +84,8 @@ try {
   assert.equal(view.rows['tab-pack'].selected,true)
   assert.equal(view.rows.pack.role,'tabpanel')
   assert.match(view.rows.purse.name,/^You carry coins: 30 gold and 5 things\./)
-  const start=await shot('pack')
-  const gold=count(start,view.rows.purse.bounds,(r,g,b)=>r>200&&g>150&&g<230&&b<140)
-  assert.ok(gold>150,'Gold span and coin icon missing from the rendered paragraph: '+gold)
+  const gold=await seen('pack',view.rows.purse.bounds,(r,g,b)=>r>200&&g>150&&g<230&&b<140,150,
+    'Gold span and coin icon missing from the rendered paragraph')
   const snapshot=await page.locator('body').ariaSnapshot()
   assert.match(snapshot,/tab "Pack" \[selected\]/)
   assert.match(snapshot,/tabpanel "Pack"/)
@@ -91,9 +100,7 @@ try {
   const hover=await until('drag over belt',rows=>rows['belt-1'].dragOver===true&&rows['bag-0'].grabbed===true&&rows['belt-1'].dropEffect)
   assert.equal(hover.value,'move')
   assert.equal(await page.locator('[data-node="bag-0"]').getAttribute('aria-grabbed'),'true')
-  const lit=await shot('dragging')
-  const accent=count(lit,hover.rows['belt-1'].bounds,(r,g,b)=>r>200&&g>170&&b>100&&b<170)
-  assert.ok(accent>1500,'Drop target highlight missing: '+accent)
+  await seen('dragging',hover.rows['belt-1'].bounds,(r,g,b)=>r>200&&g>170&&b>100&&b<170,1500,'Drop target highlight missing')
   await page.mouse.up()
   view=await until('mouse drop',rows=>rows.log?.name==='rope moved to the belt'&&rows['belt-1'].name==='rope')
   result.devices.push('mouse drag')
@@ -176,9 +183,8 @@ try {
   assert.equal(entry[0],view.value)
   assert.equal(entry[3],'backward')
   await press('Control+a')
-  const marked=await shot('journal')
-  const band=count(marked,view.rows.note.bounds,(r,g,b)=>b>150&&b>r+40)
-  assert.ok(band>2000,'Multi-line selection missing from the rendered editor: '+band)
+  await until('select all',rows=>rows.note.selection.anchor===0&&rows.note.selection.caret===rows.note.selection.length)
+  await seen('journal',view.rows.note.bounds,(r,g,b)=>b>120&&b>r+60,6000,'Multi-line selection missing from the rendered editor')
   result.note=view.value
   result.devices.push('multi-line keyboard and IME')
 
@@ -200,10 +206,7 @@ try {
   view=await until('theme list',rows=>rows['theme/option1'])
   await page.mouse.click(...middle(view.rows['theme/option1'].bounds))
   view=await until('theme chosen',rows=>rows.theme.valueText==='Noon'&&!rows['theme/list'])
-  await page.waitForTimeout(300)
-  const noon=await shot('options')
-  const paper=count(noon,{x:0,y:0,width:60,height:60},(r,g,b)=>r>220&&g>220&&b>200)
-  assert.ok(paper>3000,'Theme did not change the rendered ground: '+paper)
+  await seen('options',{x:0,y:0,width:60,height:60},(r,g,b)=>r>220&&g>220&&b>200,3000,'Theme did not change the rendered ground')
   result.devices.push('select by keyboard and mouse')
 
   assert.deepEqual(errors,[])

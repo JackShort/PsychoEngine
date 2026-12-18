@@ -2,6 +2,7 @@
 ui.test, then check the exported game in a browser with real devices."""
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -118,12 +119,12 @@ def headless(p):
     assert chosen["ui"]["state"]["theme"] == "noon"
 
     # The same screen under the player's settings: nothing overflows.
-    for name, view in dict(contrast=dict(contrast=True), large=dict(textScale=1.5),
+    for name, view in dict(plain={}, contrast=dict(contrast=True), large=dict(textScale=1.5),
                            phone=dict(size=[640, 900], scale=1.6)).items():
         trial = p.call("ui.test", viewport={**VIEW, **view})
         assert trial["draw"]["dropCount"] == 0, name
         wide = [r["id"] for r in trial["ui"]["rows"] if r["visible"] and r.get("overflow") and r["id"] != "log"]
-        assert not wide, (name, wide)
+        assert not wide, (name, [(r["id"], r["textSize"], r["bounds"]) for r in trial["ui"]["rows"] if r["id"] in wide])
     restored = p.mcp("ui.test", snapshot=chosen["snapshot"])
     assert restored["ui"]["digest"] == chosen["ui"]["digest"]
     return dict(digest=chosen["ui"]["digest"], steps=sum(frames), state=chosen["ui"]["state"])
@@ -131,7 +132,11 @@ def headless(p):
 
 def check(p, browser, out):
     base = p.call("session.attach")["revision"]
-    with_icon = p.call("asset.import", base=base, id="toolkit-coin", path=str(FOLDER / "coin.svg"),
+    # An import reads from the project's own assets folder.
+    icon = p.root / "assets" / "coin.svg"
+    icon.parent.mkdir(exist_ok=True)
+    shutil.copyfile(FOLDER / "coin.svg", icon)
+    with_icon = p.call("asset.import", base=base, id="toolkit-coin", path=str(icon),
                        license="Original engine test data", author="Engine fixtures", distribute=True,
                        requestKey="coin")["revision"]
     revision = p.call("ui.set", base=with_icon, source=source(), requestKey="screen")["revision"]
