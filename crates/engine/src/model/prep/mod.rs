@@ -20,6 +20,7 @@ mod live;
 mod replace;
 pub use inspect::inspect;
 pub use live::dispatch;
+pub(crate) use live::compare as compare_live;
 pub use replace::{compatibility, replace};
 pub(crate) use replace::validate_preserved;
 

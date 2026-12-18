@@ -21,6 +21,7 @@ use std::{
 };
 
 mod audio;
+mod update;
 
 const JOURNAL: &str = r#"
 CREATE TABLE IF NOT EXISTS development_games(
@@ -499,6 +500,8 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                 Ok(json!({"instance":h.instance,"build":h.build,"closed":true}))
             });
         }
+        "preflight" => return update::preflight(db, a),
+        "apply" => return update::apply(db, s, a),
         _ => {}
     }
     if matches!(op, "subscribe" | "input" | "capture" | "trace" | "detach")
@@ -627,7 +630,7 @@ pub(crate) fn intervene(
     ensure!(
         matches!(
             op,
-            "modelSwap" | "uiSwap" | "pluginSwap" | "gpuSwap" | "resourceSwap" | "environmentSwap"
+            "modelSwap" | "uiSwap" | "pluginSwap" | "paramSwap" | "gpuSwap" | "resourceSwap" | "environmentSwap"
         ),
         "unsupported runtime replacement"
     );

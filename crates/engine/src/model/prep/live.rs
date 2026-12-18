@@ -36,7 +36,7 @@ fn compare_entities(review: &mut Review, old: &Project, next: &Project) {
         "Keep the same entities, references and components for a live model swap",
     );
 }
-pub(super) fn compare(root: &DiskPath, old: &Project, next: &Project, keep: bool) -> Result<Value> {
+pub(crate) fn compare(root: &DiskPath, old: &Project, next: &Project, keep: bool) -> Result<Value> {
     let mut review = Review::default();
     compare_entities(&mut review, old, next);
     review.fits(old, next, keep);

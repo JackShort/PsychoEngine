@@ -52,6 +52,47 @@ import * as observedPlayerTypes from './player.js'
      interfacePack=bytes
      return {...result,tick:g.tick(),afterFrame:ordinal}
   }
+  globalThis.__applyParams=plan=>{
+     const {values={},preview=false,clearPreview=[]}=plan||{}
+     if(typeof g.set_param!=='function'||typeof g.describe_params!=='function')
+       throw Error('Rebuild the game with a player supporting typed runtime parameters')
+     const before=JSON.parse(g.describe_params()).params||{}
+     const applied=[]
+     const rollback={}
+     const toClear=[]
+     try{
+       const cleared=new Set(clearPreview)
+       for(const name of cleared){
+         if(typeof g.clear_param_preview==='function')g.clear_param_preview(name)
+       }
+       for(const [name,val] of Object.entries(values)){
+         if(cleared.has(name))continue
+         const prev=Object.hasOwn(before,name)?before[name]:null
+         if(prev){
+           rollback[name]=prev.value
+           if(preview&&prev.source!=='preview')toClear.push(name)
+         }
+         const encoded=JSON.stringify(val)
+         if(preview)g.set_param_preview(name,encoded)
+         else g.set_param(name,encoded)
+         applied.push(name)
+       }
+     }catch(err){
+       for(const name of [...applied].reverse()){
+         try{
+           if(toClear.includes(name)&&typeof g.clear_param_preview==='function')g.clear_param_preview(name)
+           else if(Object.hasOwn(rollback,name)){
+             const encoded=JSON.stringify(rollback[name])
+             if(preview)g.set_param_preview(name,encoded)
+             else g.set_param(name,encoded)
+           }
+         }catch{}
+       }
+       throw err
+     }
+     mustRefresh=true
+     return {applied,preview:!!preview,tick:g.tick(),afterFrame:ordinal,rollback,clearPreview:toClear}
+  }
   // A build can be restored by seeking over an epoch or by publishing an
   // explicit reverse transition. Query the edition at draw time in both cases.
   const inputEditions=new Map()

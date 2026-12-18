@@ -237,6 +237,15 @@ async function dispatch({op,args:a={},token}){
       receipts.set(a.requestKey,job)
       return {...await job,sourceBuild:a.sourceBuild}
     }
+    case 'paramSwap':{
+      if(!config.controls||!a.requestKey)throw Error('Control attachment required')
+      if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
+      const task=controls.then(()=>worker.evaluate(plan=>globalThis.__applyParams(plan),a))
+      controls=task.catch(()=>{})
+      receipts.set(a.requestKey,task)
+      if(receipts.size>512)receipts.delete(receipts.keys().next().value)
+      return task
+    }
     case 'subscribe':{
       const unique=new Set([...watching].filter(([k])=>k!==a.attachment).flatMap(([,v])=>v.entities||[]).concat(a.entities||[]))
       if(unique.size>16)throw Error('At most 16 watched entities per game')
