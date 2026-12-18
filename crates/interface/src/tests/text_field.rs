@@ -1,6 +1,6 @@
 use super::*;
 
-fn editor(value: &str, style: &str) -> Surface {
+pub(super) fn editor(value: &str, style: &str) -> Surface {
     let doc = json!({"jsx":r#"
         function view(u){return <screen>
           <input id="line" aria-label="Name" value={u.state.value} placeholder="Name"

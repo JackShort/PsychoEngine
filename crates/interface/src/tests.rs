@@ -1,6 +1,7 @@
 use super::*;
 mod interaction;
 mod panels;
+mod text_area;
 mod text_field;
 fn source() -> Value {
     json!({"jsx":r#"

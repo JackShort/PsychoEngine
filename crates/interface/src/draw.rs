@@ -284,12 +284,16 @@ impl Atlas {
             };
             let content = n.content;
             if let Some(field) = &n.field {
+                // The contrast preference trades the translucent wash for a
+                // solid band chosen against the text colour.
+                let light = p.color[0] * 0.2126 + p.color[1] * 0.7152 + p.color[2] * 0.0722 > 0.5;
+                let marked = match (s.tree.viewport.contrast, light) {
+                    (false, _) => [0.22, 0.51, 0.94, 0.45],
+                    (true, true) => [0.04, 0.26, 0.78, 1.],
+                    (true, false) => [0.62, 0.82, 1., 1.],
+                };
                 for &band in &field.bands {
-                    let color = if field.composing() {
-                        p.color
-                    } else {
-                        [0.22, 0.51, 0.94, 0.45]
-                    };
+                    let color = if field.composing() { p.color } else { marked };
                     self.push(n, band, None, color, [0.; 4], 0., 0.);
                 }
             }
@@ -300,11 +304,12 @@ impl Atlas {
             {
                 y += ((content.height - para.size[1]) * 0.5).max(0.)
             }
-            for line in &para.lines {
-                let x = n.field.as_ref().map_or_else(
-                    || content.x + (content.width - line.width) * text.alignment(),
-                    |field| field.x,
-                );
+            for (row, line) in para.lines.iter().enumerate() {
+                let mut x = content.x + (content.width - line.width) * text.alignment();
+                if let Some([left, top]) = n.field.as_ref().and_then(|f| f.origin(row)) {
+                    x = left;
+                    y = top;
+                }
                 for g in &line.glyphs {
                     if self.quads.len() >= MAX_QUADS {
                         self.dropped += 1;
@@ -362,7 +367,7 @@ impl Atlas {
                     self.letter(n, b, tile.region, p.color, exact);
                     self.text += 1;
                 }
-                y += text.line;
+                y += line.height;
             }
             if let Some(caret) = n.field.as_ref().and_then(|f| f.caret) {
                 self.push(n, caret, None, p.color, [0.; 4], 0., 0.);

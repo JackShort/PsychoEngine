@@ -280,9 +280,16 @@ impl Surface {
                 self.overlays.pop().ok_or("no test screen")?;
                 Ok(true)
             }
-            _ => self
-                .router
-                .route(&self.tree, e, &self.package.config.hot_keys),
+            _ => {
+                let routed = self
+                    .router
+                    .route(&self.tree, e, &self.package.config.hot_keys);
+                let raised = std::mem::take(&mut self.router.outbox);
+                if self.commands.len() + raised.len() <= 128 {
+                    self.commands.extend(raised)
+                }
+                routed
+            }
         }
     }
     pub fn take_commands(&mut self) -> Vec<Value> {

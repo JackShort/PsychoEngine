@@ -305,7 +305,7 @@ pub fn compute(props: &Fields, v: &Viewport, tag: &str) -> Result<(Style, Paint)
             n => n.parse().map_err(|_| "expected font weight")?,
         },
         wrap: tag != "input" && val!("white-space", "normal") != "nowrap",
-        editable: tag == "input",
+        editable: tag == "input" || tag == "textarea",
         rtl,
         align: val!(
             "text-align",
@@ -413,7 +413,11 @@ pub fn compute(props: &Fields, v: &Viewport, tag: &str) -> Result<(Style, Paint)
     }
     s.grid_row = grid_line(val!("grid-row", "auto"))?;
     s.grid_column = grid_line(val!("grid-column", "auto"))?;
-    let overflow = match val!("overflow", "visible") {
+    // A textarea is its own scroll owner unless the author says otherwise.
+    let overflow = match val!(
+        "overflow",
+        if tag == "textarea" { "auto" } else { "visible" }
+    ) {
         "hidden" | "clip" => Overflow::Hidden,
         "visible" => Overflow::Visible,
         "auto" | "scroll" => Overflow::Scroll,

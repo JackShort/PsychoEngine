@@ -251,7 +251,7 @@ impl Overlay {
         let key = world::fingerprint(&(&sem, focus));
         let mut packet = json!({"focus":focus,"locale":tree.viewport.locale,"autofocusPending":autofocus_pending,"input":results,"errors":errors,"modal":tree.modal.is_some(),
         "stack":tree.stack.iter().filter(|i|tree.nodes[**i].visible).map(|i|&tree.nodes[*i].id).collect::<Vec<_>>(),
-        "editing":tree.get(focus).is_some_and(|n|n.tag=="input"),"digest":self.surface.digest()});
+        "editing":tree.get(focus).is_some_and(|n|n.edit_value.is_some()),"digest":self.surface.digest()});
         if key != self.last {
             packet["semantics"] = json!(sem);
             self.last = key

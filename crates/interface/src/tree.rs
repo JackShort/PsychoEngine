@@ -112,6 +112,8 @@ pub struct Node {
     pub depth: Option<f32>,
     pub scroll: f32,
     pub scroll_limit: f32,
+    /// Layout owns this node's scroll offset to keep a caret or option in view.
+    pub(crate) follows: bool,
     pub paragraph: Option<Rc<Paragraph>>,
     pub handle: NodeId,
 }
@@ -156,6 +158,12 @@ impl Node {
             || self.props.get("onPress").is_some()
             || self.props.get("onDrop").is_some()
     }
+    pub fn editable(&self) -> bool {
+        self.field.is_some()
+    }
+    pub fn multiline(&self) -> bool {
+        self.field.as_ref().is_some_and(|f| f.multiline)
+    }
     pub fn label(&self) -> &str {
         self.attr("aria-label")
             .or_else(|| self.attr("label"))
@@ -189,6 +197,13 @@ pub struct Interaction {
     pub scroll: Map<String, f32>,
     pub pointer: [f32; 2],
     pub composing: String,
+    /// Horizontal position that Up and Down aim for in a wrapped field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<f32>,
+    /// A wheel moved a field or list away from its caret or highlight. The
+    /// next caret or highlight movement follows it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 pub struct Tree {
     pub nodes: Vec<Node>,
@@ -277,7 +292,7 @@ fn role(tag: &str) -> &str {
         "screen" => "region",
         "text" => "text",
         "heading" => "heading",
-        "input" => "textbox",
+        "input" | "textarea" => "textbox",
         "image" => "img",
         "list" => "list",
         "item" => "listitem",
@@ -469,12 +484,14 @@ impl Tree {
         let transform = style.get("text-transform").map(String::as_str);
         let mut edit_value = None;
         let mut field = None;
-        if tag == "input" {
-            let value = editing::single_line(
+        if tag == "input" || tag == "textarea" {
+            let multiline = tag == "textarea";
+            let value = editing::clean(
                 props["value"]
                     .as_str()
                     .or_else(|| ctx.input.text.get(&id).map(String::as_str))
                     .unwrap_or(""),
+                multiline,
             );
             if value.len() > editing::MAX_BYTES {
                 return Err(format!("{path} {id} text input exceeds 4 KiB"));
@@ -486,6 +503,7 @@ impl Tree {
                 &ctx.input.composing,
                 props["placeholder"].as_str().unwrap_or_default(),
                 transform,
+                multiline,
             );
             text = display;
             edit_value = Some(value);
@@ -582,6 +600,7 @@ impl Tree {
             depth: None,
             scroll: ctx.input.scroll.get(&id).copied().unwrap_or(0.),
             scroll_limit: 0.,
+            follows: false,
             paragraph: None,
             handle,
         });
@@ -869,12 +888,14 @@ impl Tree {
                     .fonts
                     .paragraph(&n.text, &n.paint.text, n.content.width);
                 if let Some(field) = &mut n.field {
-                    field.layout(
-                        &paragraph.lines[0],
-                        &n.paint.text,
-                        n.content,
-                        paragraph.size[1],
-                    );
+                    let follow = !input.pinned && input.focus == n.id;
+                    let (scroll, limit) =
+                        field.layout(&paragraph, &n.paint.text, n.content, n.scroll, follow);
+                    if field.multiline {
+                        n.scroll = scroll;
+                        n.scroll_limit = limit;
+                        n.follows = true;
+                    }
                 }
                 n.paragraph = Some(paragraph);
             }

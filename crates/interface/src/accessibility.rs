@@ -25,7 +25,7 @@ impl Node {
             .or_else(|| self.attr("label"))
             .or_else(|| self.attr("alt"))
             .unwrap_or_else(|| {
-                if self.tag == "input" {
+                if self.editable() {
                     self.attr("placeholder").unwrap_or("")
                 } else {
                     &self.text
@@ -113,7 +113,10 @@ impl Tree {
                 row["value"] = json!(v)
             }
             if let Some(field) = &n.field {
-                row["selection"] = field.semantics()
+                row["selection"] = field.semantics();
+                if field.multiline {
+                    row["multiline"] = json!(true)
+                }
             }
             if n.role == "heading" {
                 row["level"] = json!(n.props["level"].as_u64().unwrap_or(2).clamp(1, 6))

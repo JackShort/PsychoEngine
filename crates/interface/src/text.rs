@@ -4,7 +4,10 @@ use super::{Map, Result, Set, layout::Text};
 use rustybuzz::{Direction, Face, UnicodeBuffer};
 use std::{ops::Range, rc::Rc};
 use unicode_bidi::{BidiInfo, Level};
+use unicode_segmentation::UnicodeSegmentation;
 mod atlas;
+mod rich;
+pub use rich::{Run, Style};
 pub use atlas::Raster;
 #[cfg(feature = "compiler")]
 pub use atlas::bake;
@@ -17,15 +20,31 @@ pub struct Font {
 pub struct Glyph {
     pub font: usize,
     pub index: u16,
+    /// Index into the paragraph's inline styles. Plain text uses zero.
+    pub run: u16,
     pub pos: [f32; 2],
 }
 #[derive(Clone, Default, Debug)]
 pub struct Line {
     pub width: f32,
+    pub height: f32,
     pub glyphs: Vec<Glyph>,
+    /// Inline images of a rich paragraph, positioned like glyphs.
+    pub icons: Vec<Icon>,
     /// Logical UTF-8 offsets with visual pen coordinates. Only editable
     /// lines retain this data. The leading edge is on the right in RTL runs.
+    /// Offsets are absolute within the paragraph.
     pub(crate) clusters: Vec<Cluster>,
+    /// Source bytes this visual line owns, without its hard line break. A
+    /// soft wrap keeps the hanging spaces after `shaped` in the range.
+    pub(crate) range: Range<usize>,
+    pub(crate) shaped: usize,
+}
+#[derive(Clone, Debug)]
+pub struct Icon {
+    pub run: u16,
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Cluster {
@@ -38,6 +57,8 @@ pub struct Paragraph {
     pub size: [f32; 2],
     pub lines: Vec<Line>,
     pub missing: Set<char>,
+    /// Per-run paint for rich text. Empty for a single-style paragraph.
+    pub styles: Vec<Style>,
 }
 #[derive(Default)]
 pub struct Fonts {
@@ -169,6 +190,7 @@ impl Fonts {
                             line.glyphs.push(Glyph {
                                 font: idx,
                                 index: g.glyph_id as u16,
+                                run: 0,
                                 pos: [px, py],
                             });
                             if p.x_advance != 0 {
@@ -211,9 +233,19 @@ impl Fonts {
             line
         };
         for hard in text.split('\n') {
+            let base = hard.as_ptr() as usize - text.as_ptr() as usize;
+            let mut push = |mut line: Line, part: Range<usize>, shaped: usize| {
+                for c in &mut line.clusters {
+                    c.byte += base + part.start
+                }
+                line.range = base + part.start..base + part.end;
+                line.shaped = base + shaped;
+                line.height = style.line;
+                result.lines.push(line);
+            };
             let full = shape(hard);
             if full.width <= w + 0.01 || hard.is_empty() {
-                result.lines.push(full);
+                push(full, 0..hard.len(), hard.len());
                 continue;
             }
             let mut start = 0;
@@ -228,15 +260,34 @@ impl Fonts {
                     0.
                 };
                 if advance + piece.width - end_space > w + 0.01 && start < previous {
-                    result.lines.push(shape(hard[start..previous].trim_end()));
+                    let kept = hard[start..previous].trim_end();
+                    push(shape(kept), start..previous, start + kept.len());
                     start = previous;
                     advance = 0.;
                 }
-                advance += piece.width;
+                if style.editable && piece.width - end_space > w + 0.01 {
+                    // An editor must keep its caret in view, so one unbroken
+                    // word wider than the field wraps between graphemes.
+                    // Labels keep overflowing, as they always have.
+                    advance = 0.;
+                    for (j, g) in unit.grapheme_indices(true) {
+                        let step = shape(g).width + style.letter;
+                        let at = previous + j;
+                        if advance + step > w + 0.01 && start < at && !g.trim_end().is_empty() {
+                            push(shape(&hard[start..at]), start..at, at);
+                            start = at;
+                            advance = 0.;
+                        }
+                        advance += step;
+                    }
+                } else {
+                    advance += piece.width;
+                }
                 previous = i;
             }
             if start < hard.len() {
-                result.lines.push(shape(hard[start..].trim_end()))
+                let kept = hard[start..].trim_end();
+                push(shape(kept), start..hard.len(), start + kept.len())
             }
         }
         result.missing = missing;
