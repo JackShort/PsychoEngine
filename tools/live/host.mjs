@@ -89,6 +89,72 @@ async function inspect(args,capture){
   item.viewTick=main.screen?.tick
   return item
 }
+async function captureClip(a){
+  const frames=a.frames,fps=a.fps
+  if(!Number.isInteger(frames)||frames<2||frames>300||!Number.isInteger(fps)||fps<1||fps>60)
+    throw Error('Invalid live clip parameters')
+  if(typeof a.work!=='string'||!a.work)throw Error('Missing live clip scratch folder')
+  const stat=await fs.stat(a.work)
+  if(!stat.isDirectory())throw Error('Invalid live clip scratch folder')
+  const pngDir=path.join(a.work,'png')
+  await fs.mkdir(pngDir,{recursive:true})
+  let audioTask=null,audioPrep=null
+  if(a.audio){
+    audioPrep=await gameAudio('audioPrepare',{attachment:a.attachment,listener:'camera'})
+    if(audioPrep?.available&&Number.isFinite(audioPrep.sampleRate)){
+      const audioFrames=Math.max(1,Math.min(audioPrep.sampleRate*11,Math.round((frames/fps)*audioPrep.sampleRate)))
+      audioTask=gameAudio('audioTap',{
+        attachment:a.attachment,listener:'camera',buses:a.buses||['master'],
+        frames:audioFrames,leadSamples:0,events:[]
+      })
+    }
+  }
+  const intervalMs=1000/fps
+  const started=performance.now()
+  let firstItem=null,lastItem=null
+  const timeline=[]
+  for(let i=0;i<frames;i++){
+    const wait=started+i*intervalMs-performance.now()
+    if(i>0&&wait>1)await delay(wait)
+    const parts=i===0||i===frames-1?a.parts:[]
+    const item=await inspect({...a,parts,hdrPoints:i===0?a.hdrPoints:undefined,gpuRanges:i===0?a.gpuRanges:undefined,extensionQueries:i===0?a.extensionQueries:undefined},true)
+    const png=Buffer.from(item.png,'base64')
+    delete item.png
+    await fs.writeFile(path.join(pngDir,String(i).padStart(6,'0')+'.png'),png)
+    timeline.push({
+      index:i,tick:item.stamp?.tick??null,frame:item.stamp?.frame??null,
+      gpuFrame:item.stamp?.gpuFrame??null,wallMs:Math.round((performance.now()-started)*100)/100
+    })
+    if(i===0)firstItem=item
+    lastItem=item
+  }
+  const wallDurationMs=Math.max(1,performance.now()-started)
+  let audioCapture=null
+  if(a.audio){
+    if(audioTask){
+      const res=await audioTask
+      if(res?.available&&typeof res.pcm==='string'){
+        const raw=Buffer.from(res.pcm,'base64')
+        await fs.writeFile(path.join(a.work,'audio.f32'),raw)
+        const {pcm:_,...meta}=res
+        audioCapture=meta
+      }else{
+        audioCapture={available:false,unavailable:res?.unavailable||'No committed live audio samples'}
+      }
+    }else{
+      audioCapture={available:false,unavailable:audioPrep?.unavailable||'Live audio unavailable'}
+    }
+  }
+  return {
+    ...firstItem,
+    lastStamp:lastItem.stamp,
+    frames,fps,
+    actualFps:Math.round((frames*1000/wallDurationMs)*100)/100,
+    wallDurationMs:Math.round(wallDurationMs*100)/100,
+    frameTimeline:timeline,
+    ...(audioCapture?{audioCapture}:{})
+  }
+}
 async function control(c){
   const start=await status()
   const key=String(c.key||'').slice(0,50)
@@ -207,6 +273,7 @@ async function dispatch({op,args:a={},token}){
     }
     case 'status':return {...await status(),errors}
     case 'query':case 'capture':return inspect(a,op==='capture')
+    case 'captureClip':return captureClip(a)
     case 'audio':case 'audioCapture':case 'audition':return gameAudio(op,a)
     case 'ui':{
       const tree=await worker.evaluate(q=>globalThis.__interfaceTree(q),a)
@@ -314,7 +381,9 @@ const ipc=net.createServer(client=>{
     if(!request.includes('\n'))return
     busy=true
     try{
-      const result=await dispatch(JSON.parse(request))
+      const packet=JSON.parse(request)
+      if(packet.op==='captureClip')client.setTimeout(100000,()=>client.destroy())
+      const result=await dispatch(packet)
       client.end(JSON.stringify({ok:true,instance,build,result})+'\n')
     }catch(e){client.end(JSON.stringify({ok:false,error:String(e).slice(0,1350)})+'\n')}
   })

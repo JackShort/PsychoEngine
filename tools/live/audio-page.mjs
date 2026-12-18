@@ -356,8 +356,16 @@ export function installGameAudio(readMixer,mainUrl,worklet,sealed){
     }
     const info=inspect(m,a.listener)
     if(op==='audio')return info
+    if(op==='audioPrepare'){
+      if(!info.available)return info
+      try{await setup(m.ctx)}catch(e){
+        return {...info,available:false,unavailable:'Capture worklet unavailable: '+error(e)}
+      }
+      return info
+    }
     if(!info.available)return {...info,missingFrames:a.frames,droppedRanges:a.range?[a.range]:[]}
     if(op==='audioCapture')return capture(m,a,info)
+    if(op==='audioTap')return capture(m,{...a,events:[]},info)
     if(a.action==='preview')return replace(m,a,media)
     if(a.action==='play'){
       const queue=validate(m,a.events,m.ctx.sampleRate*8)

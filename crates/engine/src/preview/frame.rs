@@ -67,7 +67,17 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let mut args =
         json!({"requestKey":format!("capture/{}",world::fingerprint(&(&s.id,store::request(a)?)))});
     let allowed: &[&str] = if live {
-        &["attachment", "hdrPoints"]
+        &[
+            "attachment",
+            "hdrPoints",
+            "frames",
+            "duration",
+            "durationMs",
+            "fps",
+            "audio",
+            "buses",
+            "format",
+        ]
     } else {
         &[
             "revision",
@@ -87,13 +97,46 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         } else if !matches!(k.as_str(), "session" | "requestKey" | "passes" | "source")
             && !(k == "resolution" && !live)
         {
+            if !live && matches!(k.as_str(), "frames" | "duration" | "fps" | "audio" | "format") {
+                bail!(
+                    "{k} cannot be combined with multi-pass diagnostic buffers; use pass (singular) with render.capture for video clips, or omit {k} for single-frame diagnostic buffers"
+                );
+            }
             bail!("{k} is not a {source} capture option")
         }
     }
     let mut result = if live {
         args["parts"] = json!(["camera"]);
         let r = crate::live::dispatch(db, s, "runtime.capture", &args)?;
-        json!({"source":source,"tick":r["stamp"]["tick"],"instance":r["instance"],"build":r["build"],"revision":r["artifact"]["revision"],"frameStamp":r["stamp"],"camera":r["camera"],"presentation":r["presentation"],"hdr":r["hdr"],"captures":{"beauty":r["artifact"]["id"]},"buffers":{},"unavailable":passes.iter().map(|p|public(p)).collect::<Vec<_>>()})
+        let mut out = json!({"source":source,"tick":r["stamp"]["tick"],"instance":r["instance"],"build":r["build"],"revision":r["artifact"]["revision"],"frameStamp":r["stamp"],"camera":r["camera"],"presentation":r["presentation"],"hdr":r["hdr"],"captures":{"beauty":r["artifact"]["id"]},"buffers":{},"unavailable":passes.iter().map(|p|public(p)).collect::<Vec<_>>()});
+        for field in [
+            "frames",
+            "fps",
+            "actualFps",
+            "duration",
+            "wallDurationMs",
+            "format",
+            "hasAudio",
+            "audioUnavailable",
+            "video",
+            "videoPath",
+            "audioPath",
+            "audioAnalysis",
+            "encoding",
+            "thumbnails",
+        ] {
+            if let Some(v) = r.get(field)
+                && !v.is_null()
+            {
+                out[field] = v.clone();
+            }
+        }
+        if let Some(v) = r.get("audioArtifact")
+            && !v.is_null()
+        {
+            out["audio"] = v.clone();
+        }
+        out
     } else {
         let [w, h]: [u32; 2] =
             serde_json::from_value(a.get("resolution").cloned().unwrap_or(json!([960, 540])))?;
@@ -120,7 +163,11 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     };
     let beauty = result["captures"].text("beauty")?.to_owned();
     result["image"] = evidence::descriptor(db, &beauty)?;
-    result["thumbnails"] = json!([beauty]);
+    if let Some(thumbs) = result.get("thumbnails").cloned().filter(|v| v.is_array()) {
+        result["thumbnails"] = thumbs;
+    } else {
+        result["thumbnails"] = json!([beauty]);
+    }
     let doc = evidence::retain(
         db,
         result.text("revision")?,

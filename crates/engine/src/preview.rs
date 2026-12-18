@@ -152,6 +152,46 @@ pub(crate) fn build(db: &Db, s: &Session, a: &Value, rev: &str) -> Result<String
     Ok(result.text("build")?.into())
 }
 
+fn pass_code(name: &str) -> Result<(&'static str, u32)> {
+    Ok(match name {
+        "beauty" => ("beauty", 0),
+        "direct" => ("direct", 1),
+        "indirect" => ("indirect", 2),
+        "specular" => ("specular", 3),
+        "normals" => ("normals", 5),
+        "shadow" | "shadows" => ("shadows", 6),
+        "albedo" => ("albedo", 7),
+        "bounce" => ("bounce", 8),
+        "emission" => ("emission", 10),
+        "fog" => ("fog", 13),
+        "material" => ("material", 15),
+        "localRadiance" => ("localRadiance", 17),
+        "airVisibility" => ("airVisibility", 18),
+        other => bail!(
+            "unsupported preview pass {other}. Choose beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance or airVisibility"
+        ),
+    })
+}
+
+fn clip_frames(a: &Value, fps: u32) -> Result<u32> {
+    if let Some(duration) = a.get("duration") {
+        ensure!(a.get("frames").is_none(), "choose frames or duration");
+        let seconds = duration
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 60.0)
+            .context("duration must be a number of seconds in (0, 60]")?;
+        let frames = (seconds * f64::from(fps)).round() as u32;
+        ensure!(
+            (2..=600).contains(&frames),
+            "duration must span 2..600 frames at the chosen fps"
+        );
+        return Ok(frames);
+    }
+    let frames = a.int("frames", 1)?;
+    ensure!((1..=600).contains(&frames), "frames must be 1..600");
+    Ok(frames)
+}
+
 fn retain(
     db: &Db,
     rev: &str,
@@ -167,7 +207,13 @@ fn retain(
     );
     let data = fs::read(path)?;
     let item = evidence::retain(db, rev, kind, &data, meta.clone())?;
-    let ext = if kind == "image/png" { "png" } else { "webm" };
+    let ext = match kind {
+        "image/png" => "png",
+        "video/webm" => "webm",
+        "video/mp4" => "mp4",
+        "audio/wav" => "wav",
+        _ => "bin",
+    };
     let dest = project::local(
         &db.root,
         &format!(".engine/previews/{}.{}", item.text("id")?, ext),
@@ -234,12 +280,54 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     );
     let tick = a.int("tick", 0)?;
     let warmup = a.int("warmup", if sweep { 1 } else { 16 })?;
-    let frames = a.int("frames", 1)?;
     let fps = a.int("fps", 24)?;
     ensure!(
-        warmup <= 96 && (1..=60).contains(&fps) && (1..=600).contains(&frames),
-        "warmup 0..96, fps 1..60, frames 1..600"
+        warmup <= 96 && (1..=60).contains(&fps),
+        "warmup 0..96, fps 1..60"
     );
+    let frames = clip_frames(a, fps)?;
+    let audio = match a.get("audio") {
+        Some(v) => v.as_bool().context("audio must be a boolean")?,
+        None => false,
+    };
+    let format = match a.get("format") {
+        Some(v) => {
+            let fmt = v.as_str().context("format must be webm or mp4")?;
+            ensure!(matches!(fmt, "webm" | "mp4"), "choose webm or mp4");
+            Some(fmt)
+        }
+        None => None,
+    };
+    let (pass_name, pass_debug) = match a.get("pass") {
+        Some(v) => pass_code(v.as_str().context("pass must be a string")?)?,
+        None => ("beauty", 0),
+    };
+    if sweep {
+        ensure!(
+            frames == 1 && !audio && format.is_none() && pass_debug == 0,
+            "render.sweep captures still beauty tiles, not clips or audio"
+        );
+    }
+    if audio {
+        ensure!(
+            frames > 1,
+            "audio requires a multi-frame clip (set frames > 1 or duration)"
+        );
+    }
+    if format.is_some() {
+        ensure!(
+            frames > 1,
+            "video format requires a multi-frame clip (set frames > 1 or duration)"
+        );
+    }
+    let clip_format = format.unwrap_or("webm");
+    if frames > 1 && clip_format == "mp4" {
+        ensure!(
+            w % 2 == 0 && h % 2 == 0,
+            "mp4 clips require even width and height"
+        );
+    }
+    let audio_samples = (u64::from(frames) * 48000 + u64::from(fps) / 2) / u64::from(fps);
     ensure!(
         tick.saturating_add(((frames - 1) * 60 + fps / 2) / fps) <= world::MAX_TICKS as u32
             && u64::from(w) * u64::from(h) * u64::from(frames) <= 300_000_000,
@@ -280,11 +368,15 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
         json!({"build":build,"seal":seal,"dir":dir,"work":scratch.0,"width":w,"height":h,
        "series":a["series"],"columns":a["columns"],"ranges":a["gpuRanges"],"measureDraw":a["measureDraw"],"extensionQueries":a["extensionQueries"],"candidate":candidate,"compact":profile=="compact",
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
-       "views":views,"tick":tick,"warmup":warmup,"recording":a["recording"],"frames":frames,"fps":fps}),
+       "views":views,"tick":tick,"warmup":warmup,"recording":a["recording"],"frames":frames,"fps":fps,
+       "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug}),
     )?;
     meta["camera"] = meta["lenses"].clone();
     meta["profile"] = json!({"mode":"preview","warmup":warmup,"quality":profile});
     meta["operation"] = json!(op);
+    if a.get("pass").is_some() {
+        meta["pass"] = json!(pass_name);
+    }
     if !candidate.is_null() {
         meta["candidate"] = candidate.clone()
     }
@@ -351,7 +443,62 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     )?;
     out["thumbnails"] = json!([artifact["id"]]);
     if frames > 1 {
-        let (video, path) = retain(db, &rev, &scratch.0, "delivery.webm", "video/webm", &meta)?;
+        let clip_file = format!("delivery.{clip_format}");
+        let clip_dest = scratch.0.join(&clip_file);
+        if audio {
+            let wav_bytes = fs::read(scratch.0.join("mix.wav"))
+                .context("preview worker did not produce mix.wav")?;
+            crate::cinema::validate_wav(&wav_bytes, audio_samples)?;
+            let audio_meta = json!({
+                "operation": op,
+                "build": build,
+                "revision": rev,
+                "tick": tick,
+                "frames": frames,
+                "fps": fps,
+                "rate": 48000,
+                "channels": 2,
+                "samples": audio_samples,
+                "report": meta["audioReport"]
+            });
+            let (audio_item, audio_path) =
+                retain(db, &rev, &scratch.0, "mix.wav", "audio/wav", &audio_meta)?;
+            out["audio"] = audio_item;
+            out["audioPath"] = json!(audio_path);
+        }
+        let mut encoding = crate::cinema::encode_clip(
+            db,
+            &crate::cinema::ClipSpec {
+                input_dir: &scratch.0,
+                format: clip_format,
+                adapter: None,
+                width: w,
+                height: h,
+                source_width: w,
+                source_height: h,
+                frames: frames as usize,
+                start: 0,
+                fps: [fps, 1],
+                audio_samples: audio.then_some(audio_samples),
+            },
+            &clip_dest,
+            || store::check_active(&db.sql, s),
+        )?;
+        encoding["codec"] = encoding["video"].clone();
+        out["encoding"] = encoding.clone();
+        out["format"] = json!(clip_format);
+        out["hasAudio"] = json!(audio);
+        out["duration"] = json!(f64::from(frames) / f64::from(fps));
+        out["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+        meta["encoding"] = encoding;
+        meta["format"] = json!(clip_format);
+        meta["hasAudio"] = json!(audio);
+        let mime = if clip_format == "mp4" {
+            "video/mp4"
+        } else {
+            "video/webm"
+        };
+        let (video, path) = retain(db, &rev, &scratch.0, &clip_file, mime, &meta)?;
         out["video"] = video;
         out["videoPath"] = json!(path);
     }
@@ -359,4 +506,26 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
         store::check_active(tx, s)?;
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_frames_and_passes_validate_cleanly() {
+        assert_eq!(clip_frames(&json!({}), 24).unwrap(), 1);
+        assert_eq!(clip_frames(&json!({"frames": 48}), 24).unwrap(), 48);
+        assert_eq!(clip_frames(&json!({"duration": 2.0}), 24).unwrap(), 48);
+        assert!(clip_frames(&json!({"frames": 10, "duration": 1.0}), 24).is_err());
+        assert!(clip_frames(&json!({"duration": 0.0}), 24).is_err());
+        assert!(clip_frames(&json!({"duration": 61.0}), 24).is_err());
+        assert!(clip_frames(&json!({"duration": 0.01}), 24).is_err());
+        assert_eq!(pass_code("beauty").unwrap(), ("beauty", 0));
+        assert_eq!(pass_code("normals").unwrap(), ("normals", 5));
+        assert_eq!(pass_code("shadow").unwrap(), ("shadows", 6));
+        assert_eq!(pass_code("shadows").unwrap(), ("shadows", 6));
+        assert_eq!(pass_code("indirect").unwrap(), ("indirect", 2));
+        assert!(pass_code("unknown").is_err());
+    }
 }

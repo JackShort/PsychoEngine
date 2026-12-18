@@ -33,6 +33,10 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
     let profile=if pinned.is_some(){"background"}else{"interactive"};
     let preview_paths=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let previews=preview_paths.clone();
+    let video_paths=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let videos=video_paths.clone();
+    let audio_paths=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let audios=audio_paths.clone();
     let thumbnails=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let thumbs=thumbnails.clone();
     let task=request(a)?.to_string();let actor=s.actor.clone();let root=db.root.clone();
@@ -82,10 +86,16 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             };
             ensure!(bytes.fetch_add(reply.len(),Ordering::Relaxed)+reply.len()<=8*1024*1024,"host results exceed budget, request a smaller page");
             let result:Value=serde_json::from_str(&reply)?;
-            if matches!(op,"render.capture"|"render.sweep"|"film.direct"|"film.preview"|"job.wait"){
+            if matches!(op,"render.capture"|"render.sweep"|"runtime.capture"|"film.direct"|"film.preview"|"film.encode"|"job.wait"){
                 let media=if op=="job.wait"{&result["result"]}else{&result};
                 thumbs.lock().unwrap().extend(media["thumbnails"].as_array().into_iter().flatten().cloned());
                 previews.lock().unwrap().extend(media["previews"].as_array().into_iter().flatten().cloned());
+                if let Some(v)=media.get("videoPath").filter(|v|v.is_string()){
+                    videos.lock().unwrap().push(v.clone());
+                }
+                if let Some(a)=media.get("audioPath").filter(|v|v.is_string()){
+                    audios.lock().unwrap().push(a.clone());
+                }
             }
             Ok(result)
         })();
@@ -113,7 +123,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             "hostLines":prelude.lines().count(),"calls":calls,"context":{"task":task,"revision":context["revision"],"session":s.id},"logs":outcome.log_lines()}))
     };
     normalize(&mut value);
-    let out=json!({"result":value,"usage":usage,"thumbnails":*thumbnails.lock().unwrap(),"previews":*preview_paths.lock().unwrap(),"calls":calls,"revision":context["revision"],"task":task,"logs":outcome.log_lines(),"truncated":outcome.truncated});
+    let out=json!({"result":value,"usage":usage,"thumbnails":*thumbnails.lock().unwrap(),"previews":*preview_paths.lock().unwrap(),"videos":*video_paths.lock().unwrap(),"audios":*audio_paths.lock().unwrap(),"calls":calls,"revision":context["revision"],"task":task,"logs":outcome.log_lines(),"truncated":outcome.truncated});
     db.sql.execute("update programs set result=? where actor=? and task=? and result is null",params![out.to_string(),actor,task])?;
     let saved:String=db.sql.query_row("select result from programs where actor=? and task=?",params![actor,task],|r|r.get(0))?;
     Ok(serde_json::from_str(&saved)?)

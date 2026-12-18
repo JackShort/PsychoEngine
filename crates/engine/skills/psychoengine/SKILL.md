@@ -34,6 +34,7 @@ Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable sty
 | Runtime controls & GPU data | `game.play` `params`/`controls`/`uiEvents`, GPU channels (`docs/extension-gpu.md`), `soundParameter` |
 | Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff` (`guide cinema`, `guide directing`) |
 | Visual & look-dev diagnostics | `view.diagnose`, `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
+| Video & audio clip capture | `render.capture` (`frames` or `duration`, `fps`, `audio: true`, `format: "mp4" \| "webm"`, optional `pass`), `runtime.capture` / `render.capture({source:"live"})` live video+audio clips, `film.direct` (see [preview](references/preview.md)) |
 | Blender / glTF / FBX models | `asset.import` (`lightmap: true` for UV2 lightmaps; optional `tools/blender/bake_lightmap_glb.py` helper), `models.prepare`, `models.replace`, `models.swap` (`guide models`, `docs/blender-lightmaps.md`) |
 | First-party packages & native tools | `pe plugin search <term>`, `pe plugin inspect`, `guide packages`, `guide native` (operator-approved CPU extensions) |
 | Source checkout freshness | Check `checkout.binaryStale` / `checkout.playerStale` in `./pe doctor`; rebuild with `./scripts/build.sh` if stale |
@@ -53,7 +54,7 @@ await scene.undo()
 return {diff, revision:scene.snapshot()}
 ```
 
-Inspect the returned preview images. Check the tick, lens and changes before keeping an edit. CLI results list PNG paths in `previews`. MCP includes JPEGs. Use [preview and job details](references/preview.md) for named cameras, contact sheets, clips, large generators, checkpoints and retries. The same reference is available through `pe guide preview`.
+Inspect the returned preview images or clips. Check the tick, lens and changes before keeping an edit. CLI results list PNG paths in `previews`, plus `videoPath` (`.webm` / `.mp4`) and `audioPath` (`.wav`) when capturing multi-frame clips with `audio: true`. MCP includes JPEG thumbnails plus `resource_link` entries for video and audio files (on MCP 2025-06-18+). For multimodal video/audio models, capture short `mp4`/`webm` clips with `audio: true` to review motion, animation, VFX, camera timing and audio sync natively; use single frames with `passes` and `view.buffer` when you need exact pixel-level float measurements. Use [preview and job details](references/preview.md) for named cameras, contact sheets, clips, live clips, large generators, checkpoints and retries. The same reference is available through `pe guide preview`.
 
 ## Direct a film
 

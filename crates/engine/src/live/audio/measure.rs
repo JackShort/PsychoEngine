@@ -230,7 +230,7 @@ fn inspect(pcm: &[[f64; 2]], rate: u32) -> Result<(Value, Vec<u8>)> {
     ))
 }
 
-pub(super) fn analyze(bytes: &[u8], rate: u32) -> Result<(Value, Vec<u8>, Vec<u8>)> {
+pub(crate) fn analyze(bytes: &[u8], rate: u32) -> Result<(Value, Vec<u8>, Vec<u8>)> {
     let started = Instant::now();
     ensure!(
         bytes.len() % 8 == 0 && !bytes.is_empty(),

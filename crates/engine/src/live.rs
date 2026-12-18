@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use ::image::codecs::jpeg::JpegEncoder;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -70,6 +71,8 @@ impl Host {
         stream.set_write_timeout(Some(Duration::from_secs(4)))?;
         stream.set_read_timeout(Some(Duration::from_secs(if op == "status" {
             3
+        } else if op == "captureClip" {
+            90
         } else {
             20
         })))?;
@@ -265,6 +268,310 @@ fn associated(db: &Db, s: &Session, key: &str) -> Result<(Host, String)> {
     };
     Ok((Host::get(db, s, &instance)?, access))
 }
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ClipArgs {
+    frames: u32,
+    fps: u32,
+    audio: bool,
+    buses: Vec<String>,
+    format: &'static str,
+}
+
+fn clip_request(a: &Value) -> Result<Option<ClipArgs>> {
+    let has_clip_arg = ["frames", "durationMs", "duration", "fps", "audio", "buses", "format"]
+        .iter()
+        .any(|k| a.get(*k).is_some());
+    if !has_clip_arg {
+        return Ok(None);
+    }
+    let fps = a.int("fps", 24)?;
+    ensure!((1..=60).contains(&fps), "fps must be 1..60");
+    let count_specs = ["frames", "durationMs", "duration"]
+        .iter()
+        .filter(|k| a.get(**k).is_some())
+        .count();
+    ensure!(
+        count_specs <= 1,
+        "choose at most one of frames, durationMs or duration"
+    );
+    let frames = if a.get("frames").is_some() {
+        let n = a.int("frames", 1)?;
+        ensure!((1..=300).contains(&n), "live clip frames must be 1..300");
+        n
+    } else if a.get("durationMs").is_some() {
+        let ms = a.int("durationMs", 0)?;
+        ensure!(
+            (100..=10000).contains(&ms),
+            "durationMs must be 100..10000"
+        );
+        ((f64::from(ms) * f64::from(fps) / 1000.0).round() as u32).clamp(2, 300)
+    } else if let Some(dur) = a.get("duration") {
+        let seconds = dur
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.1 && *v <= 10.0)
+            .context("duration must be 0.1..10.0 seconds")?;
+        ((seconds * f64::from(fps)).round() as u32).clamp(2, 300)
+    } else {
+        1
+    };
+    let audio = match a.get("audio") {
+        Some(v) => v.as_bool().context("audio must be a boolean")?,
+        None => false,
+    };
+    let format = match a.get("format") {
+        Some(v) => match v.as_str().context("format must be webm or mp4")? {
+            "webm" => "webm",
+            "mp4" => "mp4",
+            _ => bail!("choose webm or mp4"),
+        },
+        None => "webm",
+    };
+    if frames == 1 && !audio && a.get("format").is_none() && a.get("buses").is_none() {
+        return Ok(None);
+    }
+    ensure!(
+        frames >= 2,
+        "live clip capture requires frames >= 2, durationMs or duration"
+    );
+    ensure!(
+        f64::from(frames) / f64::from(fps) <= 10.0 + 1e-6,
+        "live clip duration cannot exceed 10 seconds"
+    );
+    if a.get("buses").is_some() {
+        ensure!(audio, "buses requires audio: true");
+    }
+    let buses = if audio {
+        audio::buses(a)?
+    } else {
+        vec!["master".into()]
+    };
+    Ok(Some(ClipArgs {
+        frames,
+        fps,
+        audio,
+        buses,
+        format,
+    }))
+}
+
+fn retain_preview_file(
+    db: &Db,
+    rev: &str,
+    kind: &str,
+    data: &[u8],
+    meta: Value,
+) -> Result<(Value, PathBuf)> {
+    let item = evidence::retain(db, rev, kind, data, meta)?;
+    let ext = match kind {
+        "image/png" => "png",
+        "video/webm" => "webm",
+        "video/mp4" => "mp4",
+        "audio/wav" => "wav",
+        _ => "bin",
+    };
+    let dest = project::local(
+        &db.root,
+        &format!(".engine/previews/{}.{}", item.text("id")?, ext),
+    )?;
+    project::atomic(&dest, data)?;
+    Ok((item, dest))
+}
+
+fn make_thumbnail(db: &Db, rev: &str, png: &[u8], preview_of: &str) -> Result<Value> {
+    let img = ::image::load_from_memory_with_format(png, ::image::ImageFormat::Png)?;
+    let mut jpeg = Vec::new();
+    for width in [768, 512, 320] {
+        jpeg.clear();
+        let small = img.thumbnail(width, 512).to_rgb8();
+        JpegEncoder::new_with_quality(&mut jpeg, 81).encode_image(&small)?;
+        if jpeg.len() <= 262144 {
+            break;
+        }
+    }
+    evidence::retain(
+        db,
+        rev,
+        "image/jpeg",
+        &jpeg,
+        json!({"previewOf":preview_of}),
+    )
+}
+
+fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> {
+    ensure!(
+        a.get("measureDraw").is_none(),
+        "measureDraw requires a single-frame capture"
+    );
+    let scratch = Scratch(project::local(
+        &db.root,
+        &format!(".engine/work/{}", store::token(&db.sql, "liveclip")?),
+    )?);
+    store::private_dir(&scratch.0)?;
+    fs::create_dir(scratch.0.join("png"))?;
+    let mut req = a.clone();
+    req["frames"] = json!(clip.frames);
+    req["fps"] = json!(clip.fps);
+    req["audio"] = json!(clip.audio);
+    req["buses"] = json!(clip.buses);
+    req["work"] = json!(scratch.0);
+    let mut result = h.request("captureClip", &req)?;
+    let png_dir = scratch.0.join("png");
+    let first_png = fs::read(png_dir.join("000000.png")).context("missing first live frame")?;
+    ensure!(
+        first_png.starts_with(b"\x89PNG\r\n\x1a\n") && first_png.len() >= 24,
+        "host wrote an invalid live frame"
+    );
+    let dim = |buf: &[u8], i: usize| u32::from_be_bytes(buf[i..i + 4].try_into().unwrap());
+    let (w, h_px) = (dim(&first_png, 16), dim(&first_png, 20));
+    ensure!(
+        (64..=4096).contains(&w) && (64..=4096).contains(&h_px),
+        "unsupported live frame dimensions"
+    );
+    for i in 1..clip.frames {
+        let path = png_dir.join(format!("{i:06}.png"));
+        let mut head = [0u8; 24];
+        fs::File::open(&path)
+            .with_context(|| format!("missing live clip frame {i}"))?
+            .read_exact(&mut head)?;
+        ensure!(
+            head.starts_with(b"\x89PNG\r\n\x1a\n") && dim(&head, 16) == w && dim(&head, 20) == h_px,
+            "live frame {i} is invalid or changed dimensions during capture"
+        );
+    }
+    let stamp = &result["stamp"];
+    let input_build = stamp.opt("inputBuild").unwrap_or(&h.build);
+    let input_revision = match stamp.opt("inputRevision") {
+        Some(revision) => revision,
+        None if input_build == h.build => &h.revision,
+        None => bail!("capture from changed input lacks a revision"),
+    };
+    let base_meta = json!({
+        "source": "WebGPU live output",
+        "instance": h.instance,
+        "build": h.build,
+        "inputBuild": input_build,
+        "inputRevision": input_revision,
+        "tick": stamp["tick"],
+        "lastTick": result["lastStamp"]["tick"],
+        "frame": stamp["frame"],
+        "width": w,
+        "height": h_px,
+        "frames": clip.frames,
+        "fps": clip.fps
+    });
+    let (artifact, poster_path) =
+        retain_preview_file(db, &h.revision, "image/png", &first_png, base_meta.clone())?;
+    let thumb = make_thumbnail(db, &h.revision, &first_png, artifact.text("id")?)?;
+    let audio_samples =
+        (u64::from(clip.frames) * 48000 + u64::from(clip.fps) / 2) / u64::from(clip.fps);
+    let mut has_audio = false;
+    if clip.audio {
+        if result["audioCapture"]["available"] == true {
+            let rate = result["audioCapture"].int("sampleRate", 0)?;
+            let captured = result["audioCapture"].int("frames", 0)?;
+            ensure!(
+                (8000..=192000).contains(&rate) && captured >= 1 && captured <= rate * 12,
+                "invalid live audio capture dimensions"
+            );
+            let raw = fs::read(scratch.0.join("audio.f32")).context("missing live audio samples")?;
+            ensure!(raw.len() == captured as usize * 8, "incomplete live audio PCM");
+            let (analysis, _, _) = audio::measure::analyze(&raw, rate)?;
+            let mut floats = Vec::with_capacity(captured as usize * 2);
+            for chunk in raw.chunks_exact(4) {
+                floats.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            let wav_bytes = crate::cinema::resample_stereo_wav(&floats, rate, audio_samples)?;
+            crate::cinema::validate_wav(&wav_bytes, audio_samples)?;
+            fs::write(scratch.0.join("mix.wav"), &wav_bytes)?;
+            let audio_meta = json!({
+                "source": "live Web Audio game mix",
+                "instance": h.instance,
+                "build": h.build,
+                "revision": h.revision,
+                "rate": 48000,
+                "sourceRate": rate,
+                "capturedFrames": captured,
+                "samples": audio_samples,
+                "channels": 2,
+                "buses": clip.buses,
+                "tick": stamp["tick"],
+                "lastTick": result["lastStamp"]["tick"]
+            });
+            let (audio_item, audio_path) =
+                retain_preview_file(db, &h.revision, "audio/wav", &wav_bytes, audio_meta)?;
+            result["audioArtifact"] = audio_item;
+            result["audioPath"] = json!(audio_path);
+            result["audioAnalysis"] = analysis;
+            has_audio = true;
+        } else {
+            let reason = result["audioCapture"]
+                .opt("unavailable")
+                .unwrap_or("Live audio unavailable");
+            result["audioUnavailable"] = json!(reason);
+        }
+    }
+    let (enc_w, enc_h) = if clip.format == "mp4" {
+        (w & !1, h_px & !1)
+    } else {
+        (w, h_px)
+    };
+    ensure!(enc_w >= 64 && enc_h >= 64, "live frame too small to encode");
+    let clip_file = format!("delivery.{}", clip.format);
+    let clip_dest = scratch.0.join(&clip_file);
+    let mut encoding = crate::cinema::encode_clip(
+        db,
+        &crate::cinema::ClipSpec {
+            input_dir: &scratch.0,
+            format: clip.format,
+            adapter: None,
+            width: enc_w,
+            height: enc_h,
+            source_width: w,
+            source_height: h_px,
+            frames: clip.frames as usize,
+            start: 0,
+            fps: [clip.fps, 1],
+            audio_samples: has_audio.then_some(audio_samples),
+        },
+        &clip_dest,
+        || Ok(()),
+    )?;
+    encoding["codec"] = encoding["video"].clone();
+    let video_bytes = fs::read(&clip_dest)?;
+    ensure!(
+        video_bytes.len() <= 64 * 1024 * 1024,
+        "Live clip exceeds 64 MiB. Use fewer frames or a smaller viewport"
+    );
+    let mime = if clip.format == "mp4" {
+        "video/mp4"
+    } else {
+        "video/webm"
+    };
+    let mut video_meta = base_meta;
+    video_meta["format"] = json!(clip.format);
+    video_meta["hasAudio"] = json!(has_audio);
+    video_meta["encoding"] = encoding.clone();
+    let (video_item, video_path) =
+        retain_preview_file(db, &h.revision, mime, &video_bytes, video_meta)?;
+    result["artifact"] = artifact.clone();
+    result["image"] = artifact;
+    result["previews"] = json!([poster_path]);
+    result["thumbnails"] = json!([thumb["id"]]);
+    result["video"] = video_item;
+    result["videoPath"] = json!(video_path);
+    result["format"] = json!(clip.format);
+    result["hasAudio"] = json!(has_audio);
+    result["duration"] = json!(f64::from(clip.frames) / f64::from(clip.fps));
+    result["encoding"] = encoding;
+    Ok(result)
+}
+
 fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
     if a.get("limit").is_some() {
         ensure!(
@@ -356,6 +663,11 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             |r| r.get(0),
         )?;
         ensure!(watching, "call runtime.subscribe before polling");
+    }
+    if op == "capture"
+        && let Some(clip) = clip_request(a)?
+    {
+        return capture_clip(db, h, a, &clip);
     }
     let mut result = h.request(op, a)?;
     if let Some(selection)=a.get("measureDraw"){
@@ -700,4 +1012,26 @@ fn plugin_change_survives_old_and_new_worker_envelopes() {
         assert_eq!(result["epoch"], change);
         assert_eq!(result["receipt"]["key"], "k");
     }
+}
+
+#[test]
+fn live_clip_request_validates_modes_and_budgets() {
+    assert!(clip_request(&json!({"attachment":"watch_1"})).unwrap().is_none());
+    assert!(clip_request(&json!({"frames":1})).unwrap().is_none());
+    let by_frames = clip_request(&json!({"frames":24,"fps":12,"audio":true,"format":"mp4"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_frames.frames, 24);
+    assert_eq!(by_frames.fps, 12);
+    assert!(by_frames.audio);
+    assert_eq!(by_frames.format, "mp4");
+    let by_ms = clip_request(&json!({"durationMs":1500,"fps":20})).unwrap().unwrap();
+    assert_eq!(by_ms.frames, 30);
+    let by_sec = clip_request(&json!({"duration":2.0,"fps":24})).unwrap().unwrap();
+    assert_eq!(by_sec.frames, 48);
+    assert!(clip_request(&json!({"frames":20,"durationMs":1000})).is_err());
+    assert!(clip_request(&json!({"audio":true})).is_err());
+    assert!(clip_request(&json!({"format":"mp4"})).is_err());
+    assert!(clip_request(&json!({"frames":10,"buses":["music"]})).is_err());
+    assert!(clip_request(&json!({"frames":300,"fps":10})).is_err()); // 30s > 10s limit
 }

@@ -68,15 +68,26 @@ fn invoke(
         thread::sleep(Duration::from_millis(20));
     }
 }
-fn external(
-    dir: &Path,
-    work: &Path,
-    fmt: &str,
-    plan: &Plan,
-    [width, height]: [u32; 2],
-) -> Result<Value> {
-    let s = &plan.settings;
-    let [p, q] = plan.sequence.fps;
+pub(crate) struct ClipSpec<'a> {
+    pub input_dir: &'a Path,
+    pub format: &'a str,
+    pub adapter: Option<&'a str>,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub frames: usize,
+    pub start: u32,
+    pub fps: [u32; 2],
+    pub audio_samples: Option<u64>,
+}
+
+fn external(work: &Path, spec: &ClipSpec<'_>) -> Result<Value> {
+    let [p, q] = spec.fps;
+    let fmt = spec.format;
+    let width = spec.width;
+    let height = spec.height;
+    let has_audio = spec.audio_samples.is_some();
     let ffmpeg = std::env::var_os("ENGINE_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let ffprobe = std::env::var_os("ENGINE_FFPROBE").unwrap_or_else(|| "ffprobe".into());
     let mut preflight = Command::new(&ffprobe);
@@ -91,7 +102,7 @@ fn external(
         ("libvpx-vp9", "libopus")
     };
     ensure!(
-        codecs.contains(video) && (!s.has("wav") || codecs.contains(audio)),
+        codecs.contains(video) && (!has_audio || codecs.contains(audio)),
         "ffmpeg build lacks {video} or {audio}. Master files are intact"
     );
     let mut cmd = Command::new(&ffmpeg);
@@ -104,18 +115,18 @@ fn external(
         "-framerate",
         &format!("{p}/{q}"),
         "-start_number",
-        &s.range[0].to_string(),
+        &spec.start.to_string(),
         "-i",
     ])
-    .arg(dir.join("png/%06d.png"));
-    if s.has("wav") {
+    .arg(spec.input_dir.join("png/%06d.png"));
+    if has_audio {
         cmd.arg("-i")
-            .arg(dir.join("mix.wav"))
+            .arg(spec.input_dir.join("mix.wav"))
             .args(["-c:a", audio, "-ar", "48000", "-b:a", "192k"]);
     }
     cmd.args([
         "-frames:v",
-        &s.frames.len().to_string(),
+        &spec.frames.to_string(),
         "-c:v",
         video,
         "-pix_fmt",
@@ -151,11 +162,11 @@ fn external(
     let decoded = stream.text("nb_read_frames")?.parse::<usize>()?;
     let seconds = report["format"].text("duration")?.parse::<f64>()?;
     ensure!(
-        decoded == s.frames.len() && stream["width"] == width && stream["height"] == height,
+        decoded == spec.frames && stream["width"] == width && stream["height"] == height,
         "bad decoded frame count or extent"
     );
     let mut samples = None;
-    if s.has("wav") {
+    if has_audio {
         let sound = streams
             .iter()
             .find(|v| v["codec_type"] == "audio")
@@ -192,12 +203,154 @@ fn external(
         samples = Some(fs::metadata(work.join("decoded.raw"))?.len() / 4);
     }
     Ok(
-        json!({"format":fmt,"adapter":"ffmpeg","decoded":decoded,"video":video,"audio":s.has("wav").then_some(audio),
+        json!({"format":fmt,"adapter":"ffmpeg","decoded":decoded,"video":video,"audio":has_audio.then_some(audio),
         "width":stream["width"],"height":stream["height"],"sampleRate":samples.map(|_|48000),"channels":samples.map(|_|2),
         "delayCompensation":samples.map(|_|"FFmpeg demux and PCM decode"),
         "seconds":seconds,"samples":samples,"colors":"BT.709 primaries, sRGB transfer, limited YUV","probe":report}),
     )
 }
+
+pub(crate) fn encode_clip(
+    db: &Db,
+    spec: &ClipSpec<'_>,
+    dest: &Path,
+    active: impl FnOnce() -> Result<()>,
+) -> Result<Value> {
+    let fmt = spec.format;
+    ensure!(matches!(fmt, "webm" | "mp4"), "choose webm or mp4");
+    ensure!(spec.frames >= 2, "video clip requires at least 2 frames");
+    ensure!(
+        spec.width >= 64 && spec.height >= 64 && spec.source_width >= 64 && spec.source_height >= 64,
+        "video dimensions must be at least 64x64"
+    );
+    if fmt == "mp4" {
+        ensure!(
+            spec.width % 2 == 0 && spec.height % 2 == 0,
+            "mp4 encoding requires even width and height"
+        );
+    }
+    let [p, q] = spec.fps;
+    ensure!(p > 0 && q > 0, "invalid video frame rate");
+    let default = if fmt == "webm" {
+        "webcodecs"
+    } else if cfg!(target_os = "macos") && std::env::var_os("ENGINE_FFMPEG").is_none() {
+        "avfoundation"
+    } else {
+        "ffmpeg"
+    };
+    let adapter = spec.adapter.unwrap_or(default);
+    let work = Scratch(project::local(
+        &db.root,
+        &format!(".engine/work/{}", store::token(&db.sql, "encode")?),
+    )?);
+    store::private_dir(&work.0)?;
+    let frame_seconds = q as f64 / p as f64;
+    let duration = spec.frames as f64 * frame_seconds;
+    let samples = spec.audio_samples.unwrap_or(0);
+    let has_audio = spec.audio_samples.is_some();
+    if has_audio {
+        let wav_path = spec.input_dir.join("mix.wav");
+        let wav_bytes = fs::read(&wav_path).context("missing mix.wav for audio encoding")?;
+        media::validate_wav(&wav_bytes, samples)?;
+    }
+    let settings = json!({
+        "frames": spec.frames,
+        "start": spec.start,
+        "width": spec.width,
+        "height": spec.height,
+        "sourceWidth": spec.source_width,
+        "sourceHeight": spec.source_height,
+        "fps": [p, q],
+        "audio": has_audio,
+        "samples": samples
+    });
+    let mut report = match adapter {
+        "webcodecs" => {
+            ensure!(fmt == "webm", "the WebCodecs adapter supports WebM");
+            let mut cmd = crate::browser::command()?;
+            cmd.arg(pack::root().canonicalize()?.join("tests/cinema-encode.mjs"))
+                .arg(spec.input_dir)
+                .arg(&work.0);
+            let value: Value =
+                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "WebCodecs")?)?;
+            ensure!(value["ok"] == true, "delivery decoder rejected video");
+            value
+        }
+        #[cfg(target_os = "macos")]
+        "avfoundation" => {
+            ensure!(fmt == "mp4", "the AVFoundation adapter supports MP4");
+            let script = work.0.join("delivery.swift");
+            fs::write(&script, include_bytes!("mp4.swift"))?;
+            let mut cmd = Command::new("/usr/bin/swift");
+            cmd.args([
+                "-swift-version",
+                "5",
+                "-suppress-warnings",
+                "-module-cache-path",
+            ])
+            .arg(work.0.join("modules"))
+            .arg(&script)
+            .arg(spec.input_dir.join("png"));
+            if has_audio {
+                cmd.arg(spec.input_dir.join("mix.wav"));
+            }
+            let value: Value =
+                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "AVFoundation")?)?;
+            ensure!(value["ok"] == true, "AVFoundation rejected video");
+            value
+        }
+        "ffmpeg" => external(&work.0, spec)?,
+        _ => bail!(
+            "unsupported encoder. Choose webcodecs, avfoundation on macOS or ffmpeg. Masters are intact"
+        ),
+    };
+    ensure!(
+        report["decoded"] == spec.frames
+            && report["width"] == spec.width
+            && report["height"] == spec.height,
+        "delivery decoder rejected frame count or extent"
+    );
+    if has_audio {
+        ensure!(
+            report["sampleRate"] == 48000 && report["channels"] == 2,
+            "delivery decoder rejected audio layout"
+        );
+        ensure!(
+            report["samples"]
+                .as_u64()
+                .is_some_and(|n| n.abs_diff(samples) <= (48000. * frame_seconds).ceil() as u64),
+            "decoded audio drift exceeds one video frame"
+        );
+        let decoded = report["samples"]
+            .as_u64()
+            .context("missing delivery sample count")?;
+        report["waveform"] = audio_match::compare(
+            &spec.input_dir.join("mix.wav"),
+            &work.0.join("decoded.raw"),
+            samples,
+            decoded,
+            (48000. * frame_seconds).ceil() as u32,
+        )?;
+    }
+    ensure!(
+        report["seconds"]
+            .as_f64()
+            .is_some_and(|t| (t - duration).abs() <= frame_seconds),
+        "encoded duration mismatch"
+    );
+    let name = format!("delivery.{fmt}");
+    let src = project::local(&work.0, &name)?;
+    ensure!(
+        src.is_file() && src.metadata()?.len() > 0,
+        "missing delivery output"
+    );
+    active()?;
+    fs::rename(src, dest)?;
+    report["fps"] = json!(spec.fps);
+    report["verified"] = json!(true);
+    Ok(report)
+}
+
 pub(super) fn encode(db: &Db, id: &str, plan: &Plan, a: &Value) -> Result<Value> {
     encode_checked(db, id, plan, a, || Ok(()))
 }
@@ -233,122 +386,38 @@ pub(super) fn encode_checked(
         s.has("png") && s.frames.len() == (s.range[1] - s.range[0]) as usize,
         "encode a complete, contiguous PNG sequence. Selected review images remain available"
     );
-    let default = if fmt == "webm" {
-        "webcodecs"
-    } else if cfg!(target_os = "macos") && std::env::var_os("ENGINE_FFMPEG").is_none() {
-        "avfoundation"
-    } else {
-        "ffmpeg"
-    };
-    let adapter = a.opt("adapter").unwrap_or(default);
     let dir = plan::folder(db, id)?;
-    let work = Scratch(project::local(
-        &db.root,
-        &format!(".engine/work/{}", store::token(&db.sql, "encode")?),
-    )?);
-    store::private_dir(&work.0)?;
-    let [p, q] = plan.sequence.fps;
-    let frame_seconds = q as f64 / p as f64;
-    let duration = s.frames.len() as f64 * frame_seconds;
     let samples = plan.sequence.sample(s.range[1]) - plan.sequence.sample(s.range[0]);
-    let settings = json!({"frames":s.frames.len(),"start":s.range[0],"width":width,"height":height,"sourceWidth":s.width,"sourceHeight":s.height,"fps":[p,q],
-        "audio":s.has("wav"),"samples":if s.has("wav"){samples}else{0}});
-    let mut report = match adapter {
-        "webcodecs" => {
-            ensure!(fmt == "webm", "the WebCodecs adapter supports WebM");
-            let mut cmd = crate::browser::command()?;
-            cmd.arg(pack::root().canonicalize()?.join("tests/cinema-encode.mjs"))
-                .arg(&dir)
-                .arg(&work.0);
-            let value: Value =
-                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "WebCodecs")?)?;
-            ensure!(value["ok"] == true, "delivery decoder rejected video");
-            value
-        }
-        #[cfg(target_os = "macos")]
-        "avfoundation" => {
-            ensure!(fmt == "mp4", "the AVFoundation adapter supports MP4");
-            let script = work.0.join("delivery.swift");
-            fs::write(&script, include_bytes!("mp4.swift"))?;
-            let mut cmd = Command::new("/usr/bin/swift");
-            cmd.args([
-                "-swift-version",
-                "5",
-                "-suppress-warnings",
-                "-module-cache-path",
-            ])
-            .arg(work.0.join("modules"))
-            .arg(&script)
-            .arg(dir.join("png"));
-            if s.has("wav") {
-                cmd.arg(dir.join("mix.wav"));
-            }
-            let value: Value =
-                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "AVFoundation")?)?;
-            ensure!(value["ok"] == true, "AVFoundation rejected video");
-            value
-        }
-        "ffmpeg" => external(&dir, &work.0, fmt, plan, [width, height])?,
-        _ => bail!(
-            "unsupported encoder. Choose webcodecs, avfoundation on macOS or ffmpeg. Masters are intact"
-        ),
-    };
-    ensure!(
-        report["decoded"] == s.frames.len()
-            && report["width"] == width
-            && report["height"] == height,
-        "delivery decoder rejected frame count or extent"
-    );
-    if s.has("wav") {
-        ensure!(
-            report["sampleRate"] == 48000 && report["channels"] == 2,
-            "delivery decoder rejected audio layout"
-        );
-        ensure!(
-            report["samples"]
-                .as_u64()
-                .is_some_and(|n| n.abs_diff(samples) <= (48000. * frame_seconds).ceil() as u64),
-            "decoded audio drift exceeds one video frame"
-        );
-        let decoded = report["samples"]
-            .as_u64()
-            .context("missing delivery sample count")?;
-        report["waveform"] = audio_match::compare(
-            &dir.join("mix.wav"),
-            &work.0.join("decoded.raw"),
-            samples,
-            decoded,
-            (48000. * frame_seconds).ceil() as u32,
-        )?;
-    }
-    ensure!(
-        report["seconds"]
-            .as_f64()
-            .is_some_and(|t| (t - duration).abs() <= frame_seconds),
-        "encoded duration mismatch"
-    );
-    let name = format!("delivery.{fmt}");
-    let src = project::local(&work.0, &name)?;
-    ensure!(
-        src.is_file() && src.metadata()?.len() > 0,
-        "missing delivery output"
-    );
     let name = if reduced {
         format!("delivery-{width}x{height}.{fmt}")
     } else {
-        name
+        format!("delivery.{fmt}")
     };
     let dest = project::local(&dir, &name)?;
-    active()?;
-    fs::rename(src, dest)?;
+    let spec = ClipSpec {
+        input_dir: &dir,
+        format: fmt,
+        adapter: a.opt("adapter"),
+        width,
+        height,
+        source_width: s.width,
+        source_height: s.height,
+        frames: s.frames.len(),
+        start: s.range[0],
+        fps: plan.sequence.fps,
+        audio_samples: s.has("wav").then_some(samples),
+    };
+    let mut report = encode_clip(db, &spec, &dest, active)?;
     report["sourceSize"] = json!([s.width, s.height]);
     report["downsampled"] = json!(reduced);
     report["plan"] = json!(id);
     report["build"] = json!(plan.build);
     report["path"] = json!(format!("{}/{name}", plan::root(id)));
+    report["videoPath"] = json!(dest);
+    if s.has("wav") {
+        report["audioPath"] = json!(project::local(&dir, "mix.wav")?);
+    }
     report["media"] = records::audit_file(&dir, &name)?;
-    report["fps"] = json!(plan.sequence.fps);
-    report["verified"] = json!(true);
     records::json_file(&dir, &format!("{name}.json"), &report)?;
     Ok(report)
 }

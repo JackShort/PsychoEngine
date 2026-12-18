@@ -31,7 +31,7 @@ export function audioHost(page,config){
     return page.evaluate(packet=>globalThis.__developmentAudio(packet),{op,args,media})
   }
   return async(op,args)=>{
-    if(op==='audio')return invoke(op,args)
+    if(op==='audio'||op==='audioPrepare'||op==='audioTap')return invoke(op,args)
     if(op!=='detach'&&(!config.controls||!args.requestKey))throw Error('Control attachment required')
     const key=JSON.stringify([op,args.attachment,args.requestKey])
     if(receipts.has(key))return receipts.get(key)

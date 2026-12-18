@@ -102,6 +102,13 @@ with tempfile.TemporaryDirectory(prefix="pe-author-") as tmp:
         assert len(sheet["lenses"]) == 2 and sheet["warm"]
         clip = call("render.capture",frames=4,tick=160,resolution=[640,360],requestKey="video")
         assert clip["encoding"]["decoded"] == 4 and Path(clip["videoPath"]).is_file()
+        av = call("render.capture",duration=0.25,fps=16,tick=160,audio=True,format="webm",
+                  resolution=[320,180],requestKey="video-audio")
+        assert av["encoding"]["decoded"] == 4 and av["hasAudio"] and av["format"] == "webm"
+        assert Path(av["videoPath"]).is_file() and Path(av["audioPath"]).is_file()
+        normals = cli("render.capture",session=sid,frames=2,fps=12,tick=160,**{"pass":"normals"},
+                      resolution=[320,180],requestKey="video-normals")
+        assert normals["pass"] == "normals" and normals["encoding"]["decoded"] == 2 and Path(normals["videoPath"]).is_file()
         job = call("script.submit",requestKey="background-shot",source="""
             await checkpoint(50,{shot:1})
             return await studio().render.capture({tick:160,resolution:[640,360]})

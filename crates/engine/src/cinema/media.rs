@@ -7,7 +7,7 @@ use std::io::Cursor;
 #[path = "exr_header.rs"]
 mod exr_header;
 
-pub(super) fn wav(pcm: &[[f32; 2]]) -> Result<Vec<u8>> {
+pub(crate) fn wav(pcm: &[[f32; 2]]) -> Result<Vec<u8>> {
     let len = u32::try_from(pcm.len() * 4)?;
     let mut bytes = Vec::with_capacity(44 + len as usize);
     bytes.extend(b"RIFF");
@@ -28,7 +28,59 @@ pub(super) fn wav(pcm: &[[f32; 2]]) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(super) fn validate_wav(bytes: &[u8], samples: u64) -> Result<()> {
+pub(crate) fn resample_stereo_wav(
+    interleaved_f32: &[f32],
+    source_rate: u32,
+    target_frames: u64,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (8000..=192000).contains(&source_rate),
+        "unsupported audio sample rate {source_rate}"
+    );
+    ensure!(
+        target_frames > 0 && target_frames <= 48000 * 600,
+        "invalid target audio sample count"
+    );
+    ensure!(
+        interleaved_f32.len() % 2 == 0,
+        "interleaved stereo audio must have even sample count"
+    );
+    let src_frames = interleaved_f32.len() / 2;
+    let out_len = usize::try_from(target_frames)?;
+    let mut pcm = vec![[0.0f32; 2]; out_len];
+    if src_frames > 0 {
+        if source_rate == 48000 {
+            for (dst, pair) in pcm.iter_mut().zip(interleaved_f32.chunks_exact(2)) {
+                ensure!(
+                    pair[0].is_finite() && pair[1].is_finite(),
+                    "non-finite audio sample"
+                );
+                *dst = [pair[0], pair[1]];
+            }
+        } else {
+            let ratio = source_rate as f64 / 48000.0;
+            let last = src_frames - 1;
+            for (i, dst) in pcm.iter_mut().enumerate() {
+                let pos = i as f64 * ratio;
+                let idx = pos.floor() as usize;
+                if idx >= src_frames {
+                    break;
+                }
+                let next = (idx + 1).min(last);
+                let frac = (pos - idx as f64) as f32;
+                let a = [interleaved_f32[idx * 2], interleaved_f32[idx * 2 + 1]];
+                let b = [interleaved_f32[next * 2], interleaved_f32[next * 2 + 1]];
+                ensure!(
+                    a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite(),
+                    "non-finite audio sample"
+                );
+                *dst = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
+            }
+        }
+    }
+    wav(&pcm)
+}
+pub(crate) fn validate_wav(bytes: &[u8], samples: u64) -> Result<()> {
     ensure!(
         bytes.len() as u64 == 44 + samples * 4,
         "wrong PCM sample count"
@@ -293,4 +345,46 @@ pub(super) fn exr_bytes(
     let mut bytes = out.into_inner();
     exr_header::canonical(&mut bytes).map_err(anyhow::Error::msg)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn resample_stereo_wav_preserves_48k_and_resamples_44100() {
+        let src48: Vec<f32> = (0..480)
+            .flat_map(|i| {
+                let s = (0.5 * (TAU * 1000.0 * i as f64 / 48000.0).sin()) as f32;
+                [s, -s]
+            })
+            .collect();
+        let wav48 = resample_stereo_wav(&src48, 48000, 480).unwrap();
+        validate_wav(&wav48, 480).unwrap();
+        let l1 = i16::from_le_bytes([wav48[44 + 48], wav48[45 + 48]]);
+        let r1 = i16::from_le_bytes([wav48[46 + 48], wav48[47 + 48]]);
+        assert_eq!(l1, -r1);
+        assert!(l1.abs() > 10000);
+
+        let src44: Vec<f32> = (0..4410)
+            .flat_map(|i| {
+                let s = (0.4 * (TAU * 440.0 * i as f64 / 44100.0).sin()) as f32;
+                [s, s]
+            })
+            .collect();
+        let wav44 = resample_stereo_wav(&src44, 44100, 4800).unwrap();
+        validate_wav(&wav44, 4800).unwrap();
+        let mut crossings = 0usize;
+        let mut prev = 0i16;
+        for frame in wav44[44..].chunks_exact(4) {
+            let cur = i16::from_le_bytes([frame[0], frame[1]]);
+            if prev <= 0 && cur > 0 {
+                crossings += 1;
+            }
+            prev = cur;
+        }
+        assert!((42..=46).contains(&crossings), "expected ~44 cycles in 0.1s, got {crossings}");
+        assert!(resample_stereo_wav(&[f32::NAN, 0.0], 48000, 1).is_err());
+    }
 }

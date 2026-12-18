@@ -3,11 +3,20 @@ declare function checkpoint(percent:number, data?:unknown):Promise<{percent:numb
 type PreviewCamera = string | {eye:number[], target:number[], fov?:number, roll?:number}
 interface PreviewOptions {
   camera?:PreviewCamera, views?:PreviewCamera[], resolution?:[number,number], warmup?:number,
-  revision?:string, build?:string, tick?:number, recording?:object, frames?:number, fps?:number
+  revision?:string, build?:string, tick?:number, recording?:object,
+  frames?:number, duration?:number, durationMs?:number, fps?:number,
+  audio?:boolean, buses?:string[], format?:"webm"|"mp4",
+  pass?:"beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility",
+  source?:"replay"|"live", attachment?:string, passes?:string[]|"all",
+  hdrPoints?:[number,number][], previewStops?:Record<string,number>
 }
 interface PreviewResult {
-  revision:string, build:string, tick:number, digest:string, image:{id:string},
-  previews:string[], thumbnails:string[], videoPath?:string, warm:boolean, loaded:boolean, reloaded?:boolean
+  revision:string, build:string, tick:number, digest?:string, image:{id:string},
+  previews?:string[], thumbnails:string[],
+  video?:{id:string}, videoPath?:string, audio?:{id:string}, audioPath?:string,
+  hasAudio?:boolean, audioUnavailable?:string, format?:"webm"|"mp4", duration?:number,
+  encoding?:{decoded:number,verified:boolean,video?:string,audio?:string|null},
+  warm?:boolean, loaded?:boolean, reloaded?:boolean
 }
 interface FilmShot {
   camera?:string|(Exclude<PreviewCamera,string> & {nearMeters?:number, farMeters?:number}),
@@ -29,7 +38,7 @@ interface FilmSource extends FilmShot {
   revision?:string, build?:string, fromPreview?:string
 }
 interface FilmResult {
-  plan:string, build:string, state?:string, job?:string, error?:object, imagePath?:string, videoPath?:string,
+  plan:string, build:string, state?:string, job?:string, error?:object, imagePath?:string, videoPath?:string, audioPath?:string,
   apertureSampling?:{limitPx:number, samplesPerView:number, pupilSampled:boolean, mode:string},
   previews?:string[], thumbnails?:string[], encoding?:{decoded:number,verified:boolean}, estimate?:object
 }

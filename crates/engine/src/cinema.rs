@@ -23,6 +23,7 @@ pub(crate) use clearance::camera_arm;
 mod clip;
 mod clock;
 mod delivery;
+pub(crate) use delivery::{ClipSpec, encode_clip};
 mod depth_of_field;
 mod diagnostics;
 mod direct;
@@ -32,6 +33,7 @@ mod inspection;
 mod levels;
 mod lights;
 mod media;
+pub(crate) use media::{resample_stereo_wav, validate_wav};
 mod metrics;
 mod plan;
 mod preflight;
@@ -88,7 +90,12 @@ pub(crate) fn run_detailed(
                 progress(&json!({"phase":"publish","plan":id,"completed":p.settings.frames.len(),"total":p.settings.frames.len()}))
             })?;
             out["videoPath"] = json!(project::local(&db.root, movie.text("path")?)?);
+            if p.settings.has("wav") {
+                out["audioPath"] = json!(project::local(&db.root, &format!("{}/mix.wav", plan::root(id)))?);
+            }
             out["encoding"] = movie;
+        } else if p.settings.has("wav") {
+            out["audioPath"] = json!(project::local(&db.root, &format!("{}/mix.wav", plan::root(id)))?);
         }
     }
     Ok(out)

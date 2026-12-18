@@ -4,12 +4,12 @@
 use super::*;
 use std::collections::BTreeSet;
 mod bindings;
-mod measure;
+pub(super) mod measure;
 
 const LIMIT: u32 = 384000;
 const BUSES: [&str; 6] = ["master", "music", "ambient", "effects", "dialogue", "ui"];
 
-fn buses(a: &Value) -> Result<Vec<String>> {
+pub(super) fn buses(a: &Value) -> Result<Vec<String>> {
     let rows: Vec<String> =
         serde_json::from_value(a.get("buses").cloned().unwrap_or_else(|| json!(["master"])))?;
     let mut keys = BTreeSet::new();

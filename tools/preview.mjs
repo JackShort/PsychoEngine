@@ -5,12 +5,12 @@ import net from 'node:net'
 import path from 'node:path'
 import fs from 'node:fs'
 import {createHash} from 'node:crypto'
-import {spawn} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 import {initFixture,listenLocal,openGPU} from '../tests/harness.mjs'
 
 const dir=process.argv[2], channel=path.basename(dir)
-let browser, active, timer, closing=false
+const engineRoot=fileURLToPath(new URL('..',import.meta.url))
+let browser, active, timer, closing=false, mixSink=null
 const hash=data=>createHash('sha256').update(data).digest('hex')
 const origin='http://127.0.0.1/'
 async function loadScene(q){
@@ -71,10 +71,26 @@ async function loadScene(q){
     await page.route('**/*',async route=>{
       const url=route.request().url()
       if(url===origin)return route.fulfill({contentType:'text/html',body:'<!doctype html><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style><canvas></canvas>'})
+      if(url===origin+'__mix_chunk'&&route.request().method()==='POST'&&mixSink){
+        const chunk=route.request().postDataBuffer()
+        if(!chunk||chunk.length%4!==0||mixSink.written+chunk.length>mixSink.limit)return route.fulfill({status:400,body:'bad audio chunk'})
+        fs.writeSync(mixSink.fd,chunk,0,chunk.length)
+        mixSink.written+=chunk.length
+        return route.fulfill({status:204,body:''})
+      }
       const prefix=origin+'app-'+build+'/'
       if(!url.startsWith(prefix))return route.abort()
       const name=url.slice(prefix.length)
+      if(name==='mix.mjs'){
+        return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'tests/cinema-mix.mjs')),contentType:'text/javascript'})
+      }
+      if(name==='manifest.json'){
+        return route.fulfill({body:manifest,contentType:'application/json'})
+      }
       const file=Object.hasOwn(files,name)&&files[name]
+      if(!file&&(name==='audio.mjs'||name==='audio-graphs.mjs')){
+        return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'web',name)),contentType:'text/javascript'})
+      }
       if(!file||file.path!=='app-'+build+'/'+name||name.includes('..'))return route.abort()
       try {
         const body=read(name)
@@ -91,7 +107,7 @@ async function loadScene(q){
       window.openingLevel=g.levelStatus?JSON.parse(g.levelStatus())?.id:null
     })
     await active?.page.close()
-    active={page,key,signature,width,height,code:read("orders.psbc")}
+    active={page,key,signature,width,height,code:read("orders.psbc"),build}
     return {warm,loaded:true}
   }catch(e){await page.close();throw e}
 }
@@ -108,7 +124,7 @@ async function pose({tick,recording}){
   if(g.tick()!==tick)throw Error('Run ended at '+g.tick()+', requested '+tick)
   return g.digest()
 }
-async function drawView({spec,tick,count,first,jitter=true,measureDraw}){
+async function drawView({spec,tick,count,first,jitter=true,measureDraw,debug=0}){
   if(tick!==g.tick())g.advance(tick-g.tick())
   if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
   if(g.levelStatus&&JSON.parse(g.levelStatus())?.id!==openingLevel)throw Error('Level changed. Use view.diagnose for a level transition.')
@@ -129,20 +145,171 @@ async function drawView({spec,tick,count,first,jitter=true,measureDraw}){
   for(let i=0;i<count;i++){
     await new Promise(requestAnimationFrame)
     const reset=first&&i===0
-    if(!r.draw(g,JSON.stringify({...lens,measureDraw:measureDraw??undefined,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
+    if(!r.draw(g,JSON.stringify({...lens,measureDraw:measureDraw??undefined,...(debug?{debug}:{}),scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
   }
   return lens
 }
-async function encode(work,settings){
-  const adapter=fileURLToPath(new URL('../tests/cinema-encode.mjs',import.meta.url))
-  const child=spawn(process.execPath,[adapter,work,work],{stdio:['pipe','pipe','ignore'],timeout:120000})
-  child.stdin.on('error',()=>{})
-  child.stdin.end(JSON.stringify(settings))
-  let result=''
-  for await(const part of child.stdout)result+=part
-  const data=JSON.parse(result)
-  if(!data.ok)throw Error(data.error)
-  return {frames:data.frames,decoded:data.decoded,seconds:data.seconds,codec:data.video}
+function wavHeader(samples){
+  const len=samples*4
+  const h=Buffer.alloc(44)
+  h.write('RIFF',0)
+  h.writeUInt32LE(len+36,4)
+  h.write('WAVEfmt ',8)
+  h.writeUInt32LE(16,16)
+  h.writeUInt16LE(1,20)
+  h.writeUInt16LE(2,22)
+  h.writeUInt32LE(48000,24)
+  h.writeUInt32LE(192000,28)
+  h.writeUInt16LE(4,32)
+  h.writeUInt16LE(16,34)
+  h.write('data',36)
+  h.writeUInt32LE(len,40)
+  return h
+}
+async function renderClipAudio({spec,tick,samples,recording,build,app}){
+  const prerollTicks=tick<=1800?tick:300
+  const baseTick=tick-prerollTicks
+  const offset=prerollTicks*800
+  const totalSamples=offset+samples
+  const targetEndTick=tick+Math.ceil(samples/800)
+  const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
+  if(recording){
+    g.restore(JSON.stringify(recording))
+    if(g.digest()!==recording.digest)throw Error('Recording digest mismatch')
+    g.seek(baseTick)
+  }else{
+    g.restore(opening)
+    if(baseTick)g.advance(baseTick)
+  }
+  const [{soundtrack},{audioConfig}]=await Promise.all([
+    import('./'+app+'/mix.mjs'),
+    import('./'+app+'/audio.mjs')
+  ])
+  const baseAudio=audioConfig(world.game.play?.audio,world.ui?.presentation?.audio)||{}
+  const cameras=world.scene.entities.filter(e=>e.components.Camera)
+  const resolveLens=()=>{
+    let cam
+    if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
+    if(!cam&&typeof spec==='object'&&spec!==null)cam=spec
+    if(!cam){
+      const c=spec==null?cameras[0]:cameras.find(e=>e.id===spec)
+      if(!c)throw Error('Unknown camera '+spec)
+      cam={...c.components.Camera,eye:c.components.Transform.translation}
+    }
+    return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0}
+  }
+  const listeners=[]
+  const events=[]
+  const seenCooldown=new Map()
+  const cursors=new Map()
+  let eventCursor=0
+  if(baseTick>0){
+    const prior=JSON.parse(g.events(0))
+    for(const e of prior){
+      if(e.tick>=baseTick)break
+      eventCursor++
+      if(e.kind!=='audio')continue
+      try{
+        const d=JSON.parse(e.detail)
+        if(d?.cursor){
+          if(d.cursor.playing)cursors.set(d.cursor.instance,d.cursor)
+          else cursors.delete(d.cursor.instance)
+        }
+      }catch{}
+    }
+  }
+  const flushCursor=(inst,endSample)=>{
+    const row=cursors.get(inst)
+    if(!row||!row.playing)return
+    const startTick=Math.max(baseTick,row.tick)
+    const startSample=(startTick-baseTick)*800
+    const untilSample=Math.min(endSample,totalSamples)
+    if(untilSample<=startSample||startSample>=totalSamples)return
+    const elapsedTicks=startTick-row.tick
+    const rate=row.rate||1
+    const srcRate=row.sourceRate||48000
+    const pos=(row.sourceSample||0)+(row.sourceFraction||0)+elapsedTicks*srcRate/60*rate
+    const wrapped=row.loop&&row.frames>0?((pos%row.frames)+row.frames)%row.frames:pos
+    if(!row.loop&&row.frames>0&&wrapped>=row.frames)return
+    const whole=Math.floor(wrapped)
+    const frac=wrapped-whole
+    events.push({
+      id:'cursor-'+inst+'-'+row.generation+'-'+row.revision+'-'+startSample,
+      cue:row.cue,sample:startSample,untilSample,tick:row.tick,
+      cursor:{...row,sourceSample:whole,sourceFraction:frac,rate}
+    })
+  }
+  for(let t=baseTick;t<=maxTick;t++){
+    if(t>baseTick){
+      g.advance(1)
+      if(g.tick()!==t)break
+    }
+    const lens=resolveLens()
+    let tension=0
+    try{
+      const hud=JSON.parse(g.hud())
+      if(typeof hud?.tension==='number')tension=Math.max(0,Math.min(1,hud.tension))
+    }catch{}
+    listeners.push({
+      sample:(t-baseTick)*800,
+      eye:lens.eye,target:lens.target,roll:lens.roll,
+      cut:t===baseTick,tension
+    })
+    const batch=JSON.parse(g.events(eventCursor))
+    eventCursor+=batch.length
+    for(let idx=0;idx<batch.length;idx++){
+      const e=batch[idx]
+      const mapped=baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)?baseAudio.events[e.kind]:null
+      if(e.kind!=='audio'&&!mapped)continue
+      let data
+      if(e.kind==='audio'){
+        try{data=JSON.parse(e.detail)}catch{continue}
+      }else if(typeof mapped==='string'){
+        data={cue:mapped}
+      }else if(mapped&&typeof mapped==='object'){
+        const spacing=mapped.minTicks||0
+        const prev=seenCooldown.get(e.kind)
+        if(prev!=null&&e.tick-prev<spacing)continue
+        seenCooldown.set(e.kind,e.tick)
+        data={...mapped}
+        delete data.minTicks
+      }else continue
+      if(!data||typeof data!=='object')continue
+      if(data.cursor){
+        const inst=data.cursor.instance
+        const curSample=(e.tick-baseTick)*800
+        if(cursors.has(inst))flushCursor(inst,curSample)
+        if(data.cursor.playing)cursors.set(inst,data.cursor)
+        else cursors.delete(inst)
+        continue
+      }
+      const delta=Number.isInteger(data.offsetSamples)&&data.offsetSamples>=0&&data.offsetSamples<800?data.offsetSamples:0
+      const sample=(e.tick-baseTick)*800+delta
+      if(sample<0||sample>=totalSamples)continue
+      const clean={...data}
+      delete clean.offsetSamples
+      clean.id='ev-'+e.tick+'-'+(eventCursor-batch.length+idx)
+      clean.tick=e.tick
+      clean.sample=sample
+      events.push(clean)
+    }
+  }
+  for(const inst of cursors.keys())flushCursor(inst,totalSamples)
+  events.sort((a,b)=>a.sample-b.sample)
+  const send=async interleaved=>{
+    const pcm16=new Int16Array(interleaved.length)
+    for(let i=0;i<interleaved.length;i++){
+      const v=interleaved[i]
+      pcm16[i]=Math.max(-32768,Math.min(32767,Math.round(v*32768)))
+    }
+    const res=await fetch('/__mix_chunk',{method:'POST',body:pcm16.buffer})
+    if(!res.ok)throw Error('Failed to write preview audio chunk')
+  }
+  const report=await soundtrack(
+    {samples,offset,events,listeners,audio:{}},
+    baseAudio,build,send,world.game.play?.plugins
+  )
+  return {...report,eventCount:events.length,listenerCount:listeners.length,prerollTicks}
 }
 // Each series gets its own command stream and temporal state. A second
 // view of a fixed tick must not generate a second simulation advance.
@@ -275,10 +442,26 @@ async function capture(q){
   for(const spec of views){
     for(let i=0;i<frames;i++){
       const t=tick+Math.round(i*60/fps)
-      const lens=await page.evaluate(drawView,{spec,tick:t,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter})
+      const lens=await page.evaluate(drawView,{spec,tick:t,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter,debug:q.debug||0})
       const image=await page.screenshot({type:'png',timeout:15000})
       if(i===0){images.push(image.toString('base64'));lenses.push(lens)}
       if(frames>1)fs.writeFileSync(path.join(work,'png',String(i).padStart(6,'0')+'.png'),image)
+    }
+  }
+  let audioReport=null
+  if(frames>1&&q.audio){
+    const wavPath=path.join(work,'mix.wav')
+    const fd=fs.openSync(wavPath,'wx',0o600)
+    try{
+      fs.writeSync(fd,wavHeader(q.audioSamples))
+      mixSink={fd,written:0,limit:q.audioSamples*4}
+      audioReport=await page.evaluate(renderClipAudio,{
+        spec:views[0],tick,samples:q.audioSamples,recording:q.recording,build:active.build,app:'app-'+active.build
+      })
+      if(mixSink.written!==mixSink.limit)throw Error('Incomplete audio mix: '+mixSink.written+' vs '+mixSink.limit)
+    }finally{
+      mixSink=null
+      fs.closeSync(fd)
     }
   }
   const {sheet,thumb}=await page.evaluate(async({images,width,height})=>{
@@ -301,8 +484,7 @@ async function capture(q){
   },{images,width,height})
   fs.writeFileSync(path.join(work,'image.png'),sheet??images[0],'base64')
   fs.writeFileSync(path.join(work,'thumb.jpg'),thumb,'base64')
-  const video=frames>1?await encode(work,{width,height,frames,fps:[fps,1],start:0,audio:false,samples:0}):null
-  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],encoding:video}
+  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(audioReport?{audioReport}:{})}
 }
 async function shutdown(){
   if(closing)return

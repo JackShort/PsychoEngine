@@ -14,21 +14,24 @@ const sheet = await render.capture({
     views:["camera","$game",bow,{eye:[0,24,18],target:[0,0,0]}],
     tick:160, resolution:[640,360]
 })
-const clip = await render.capture({camera:bow,tick:80,frames:48,fps:24})
+const clip = await render.capture({
+    camera:bow, tick:80, duration:2, fps:24, audio:true, format:"mp4"
+})
 await render.close()
-return {image:shot.image.id, sheet:sheet.image.id, video:clip.videoPath}
+return {image:shot.image.id, sheet:sheet.image.id, video:clip.videoPath, audio:clip.audioPath}
 ```
 
 A camera ID uses its authored transform. $game uses the gameplay camera. Omit camera to use gameplay with an opening camera fallback. Use an inline lens for a temporary view, fov in degrees. Name additional cameras by creating entities with a Camera component. Captures start at the opening state or use a supplied recording. Ticks are absolute at 60 Hz. Clips sample the nearest tick for each frame. Verify digest and tick before comparing.
 
 The first capture checks the build inputs and seals a build if necessary. Subsequent calls reuse a private session renderer. Compatible script and environment edits reload in place. Other changes can replace the page. Check warm, loaded, reloaded, build and elapsedMs. The worker expires after three idle minutes. render.close releases it early. For cross-level playback use view.diagnose.
 
-Resolution defaults to 1280×720 per view, min 64×64 and max 3840×2160. Warmup defaults to 16 draws at the same tick and accepts 0–96. Choose 1–8 still views up to 16 million combined pixels or one camera with up to 600 frames at 1–60 fps and 300 million total pixels. A clip includes a PNG poster and a silent VP9 WebM with decoded frame count in encoding. Each artifact is capped at 64 MiB. Use film.render for larger deliveries.
+Resolution defaults to 1280×720 per view, min 64×64 and max 3840×2160. Warmup defaults to 16 draws at the same tick and accepts 0–96. Choose 1–8 still views up to 16 million combined pixels or one camera with up to 600 frames (`frames: 2..600` or `duration` in seconds up to 60 s) at 1–60 fps and 300 million total pixels. Clips encode to verified VP9 WebM (`format: "webm"`, default) or H.264 MP4 (`format: "mp4"`, even width/height required, using AVFoundation on macOS or FFmpeg elsewhere) with a PNG poster and JPEG thumbnail. Set `audio: true` on any clip to synthesize the deterministic 48 kHz stereo simulation mix (music, ambient beds, cues, procedural DSP graphs, continuous streams and spatial listener movement), mux it into the video (Opus in WebM, AAC in MP4) with verified waveform alignment, and retain the standalone WAV in `audioPath`. Set optional `pass` (`beauty`, `direct`, `indirect`, `specular`, `normals`, `shadows`, `albedo`, `bounce`, `emission`, `fog`, `material`, `localRadiance`, `airVisibility`) on any still or video clip to inspect lighting or G-buffer behavior in motion. Each artifact is capped at 64 MiB. Use `film.render` / `film.direct` for larger deliveries.
 
-Use `await render.compare(before,after)` for equal-size images. A fail verdict reports visible differences, which may be intended. Check conditionsMatch, mismatches and difference.changed. CLI preview paths point to project-local evidence. MCP includes up to four recent thumbnails. Use artifact.read for original bytes. Direct CLI example follows.
+Use `await render.compare(before,after)` for equal-size images. A fail verdict reports visible differences, which may be intended. Check `conditionsMatch`, `mismatches` and `difference.changed`. CLI preview paths point to project-local evidence (`previews`, `videoPath`, `audioPath`). MCP includes up to four recent JPEG thumbnails for image-only models plus `resource_link` references (`video/mp4`, `video/webm`, `audio/wav`) on MCP 2025-06-18+ so native video/audio models can consume clips directly. Use `artifact.read` for original bytes. Direct CLI examples follow.
 
 ```sh
 pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key preview-1
+pe --session "$SID" render.capture --camera camera --tick 80 --duration 2 --fps 24 --audio true --format mp4 --resolution '[960,540]' --key clip-1
 ```
 
 ## Budget and recovery
@@ -72,3 +75,5 @@ The PNGs are under `captures`. Read the raw `buffers` handles with `view.buffer`
 CLI and MCP use `render.capture` and `render.export` with a session and unique request keys. Export takes the returned `manifest` ID and a fresh single folder name. It writes PNGs, zlib-compressed numeric buffers and frame.json with channel layouts and checksums under the project's private .engine/captures directory.
 
 For a running instance use `render.capture({source:"live",attachment:ctx.input.attachment,passes:"all",hdrPoints:[[0.5,0.5]]})`. This captures the next presented image, frame stamp, camera and requested normalized HDR samples on the attached instance. Replay-only channels appear in `unavailable`. Live capture never starts a replay, changes the camera or pauses gameplay.
+
+To capture a synchronized live video + audio clip from a running development game (for motion, gameplay feel, VFX, UI transitions and live Web Audio inspection), pass `frames` (`2..300`), `durationMs` (`100..10000`) or `duration` (`0.1..10` s) with optional `fps` (`1..60`, default 24), `audio: true`, `buses` (default `["master"]`) and `format: "mp4" | "webm"` to either `runtime.capture` or `render.capture({source:"live", attachment, ...})`. If the game's `AudioContext` is not active yet (for example before a user gesture unlocks playback), the video still captures cleanly and reports `hasAudio: false` with the exact reason in `audioUnavailable`.
