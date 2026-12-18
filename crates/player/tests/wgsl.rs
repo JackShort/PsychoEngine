@@ -29,6 +29,20 @@ fn validate_shaders() {
         println!(
             "{} entry points valid for {file}",
             module.entry_points.len()
-        )
+        );
+        if file == "screen" {
+            let code_f16 = shader_source::link_with_f16(&src, false, true);
+            let module_f16 = naga::front::wgsl::parse_str(&code_f16)
+                .unwrap_or_else(|e| panic!("{file} (f16)\n{}", e.emit_to_string(&code_f16)));
+            let mut validator_f16 =
+                Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16);
+            validator_f16
+                .validate(&module_f16)
+                .unwrap_or_else(|e| panic!("{file} (f16)\n{}\n{e:?}", e.emit_to_string(&code_f16)));
+            println!(
+                "{} entry points valid for {file} (f16)",
+                module_f16.entry_points.len()
+            );
+        }
     }
 }
