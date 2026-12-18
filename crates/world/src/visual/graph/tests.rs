@@ -2,6 +2,9 @@ use super::*;
 use crate::visual::evaluator::{Channel, Clip, Curve as Easing, Key, Node, Path, Playback, Pose, Rig};
 use glam::Mat4;
 
+#[path = "events_tests.rs"]
+mod events;
+
 pub(super) fn clip(seconds: f32) -> MotionClip {
     MotionClip {
         seconds,
@@ -9,15 +12,27 @@ pub(super) fn clip(seconds: f32) -> MotionClip {
     }
 }
 pub(super) fn motion() -> Motion {
+    let marks = |list: &[(&str, f32)]| {
+        list.iter()
+            .map(|(name, time)| Marker {
+                name: name.to_string(),
+                time: *time,
+            })
+            .collect()
+    };
     let mut walk = clip(1.);
     walk.root = vec![[0.; 3], [1.2, 0., 0.]];
+    walk.markers = marks(&[("left", 0.25), ("right", 0.75)]);
     let mut run = clip(0.5);
     run.root = vec![[0.; 3], [1.5, 0., 0.]];
+    run.markers = marks(&[("left", 0.1), ("right", 0.35)]);
+    let mut jump = clip(0.5);
+    jump.markers = marks(&[("apex", 0.25), ("land", 0.5)]);
     [
         ("idle", clip(1.)),
         ("walk", walk),
         ("run", run),
-        ("jump", clip(0.5)),
+        ("jump", jump),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -419,6 +434,9 @@ fn project() -> crate::Project {
         .unwrap(),
     );
     p
+}
+pub(super) fn scripted() -> crate::Project {
+    project()
 }
 pub(super) fn start(p: &mut crate::Project, src: &str, limit: u32) -> crate::Run {
     p.scripts.insert(p.game.rules.clone(), src.into());

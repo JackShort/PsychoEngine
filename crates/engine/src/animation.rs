@@ -85,7 +85,8 @@ fn describe(name: &str, compiled: &Compiled, clips: Option<&Motion>) -> Value {
         })
         .collect();
     let mut row = json!({"id":name,"entry":graph.entry,"parameters":graph.parameters,
-        "states":states,"blends":graph.blends,"transitions":graph.transitions.len(),"clips":compiled.clips(),
+        "states":states,"blends":graph.blends,"events":graph.events,
+        "transitions":graph.transitions.len(),"clips":compiled.clips(),
         "digest":world::fingerprint(graph)});
     if let Some(clips) = clips {
         let missing: Vec<&str> = compiled

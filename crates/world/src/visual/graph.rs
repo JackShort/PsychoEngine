@@ -10,6 +10,9 @@ use super::*;
 #[path = "graph/blend.rs"]
 mod blend;
 pub use blend::{BlendTree, Child, MAX_BLENDS, MAX_CHILDREN};
+#[path = "graph/events.rs"]
+mod events;
+pub use events::{ClipEvent, EventMode, Fired, MAX_CLIP_EVENTS, MAX_EVENT_CLIPS, MAX_FIRED};
 #[cfg(test)]
 #[path = "graph/tests.rs"]
 mod tests;
@@ -191,6 +194,9 @@ pub struct Graph {
     pub transitions: Vec<Transition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blends: BTreeMap<String, BlendTree>,
+    /// Markers by clip name, in addition to those imported with the model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, Vec<ClipEvent>>,
 }
 
 fn zero(x: &f32) -> bool {
@@ -251,7 +257,21 @@ impl Graph {
             self.validate_transition(t)
                 .map_err(|e| format!("transitions[{i}]: {e}"))?;
         }
-        Ok(())
+        events::validate(&self.events, &self.clips())
+    }
+
+    /// Every clip a state can play, in name order without repeats.
+    pub fn clips(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = vec![];
+        for state in self.states.values() {
+            names.extend(state.clip.as_deref());
+            if let Some(tree) = state.blend.as_ref().and_then(|k| self.blends.get(k)) {
+                names.extend(tree.clips());
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     fn validate_state(&self, state: &State) -> Result<()> {
@@ -366,26 +386,25 @@ impl Compiled {
         Ok(Self { graph, routes })
     }
 
-    /// Every clip the graph can reach, in name order without repeats.
     pub fn clips(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = vec![];
-        for state in self.graph.states.values() {
-            names.extend(state.clip.as_deref());
-            if let Some(tree) = state.blend.as_ref().and_then(|k| self.graph.blends.get(k)) {
-                names.extend(tree.clips());
-            }
-        }
-        names.sort_unstable();
-        names.dedup();
-        names
+        self.graph.clips()
     }
 
     /// A graph is authored once and bound to any model with these clips.
     pub fn check(&self, clips: &Motion) -> Result<()> {
-        match self.clips().into_iter().find(|c| !clips.contains_key(*c)) {
-            Some(missing) => Err(format!("the model has no clip {missing}")),
-            None => Ok(()),
+        if let Some(missing) = self.clips().into_iter().find(|c| !clips.contains_key(*c)) {
+            return Err(format!("the model has no clip {missing}"));
         }
+        for (clip, list) in &self.graph.events {
+            let seconds = clips[clip].seconds;
+            if let Some(late) = list.iter().find(|e| e.time > seconds) {
+                return Err(format!(
+                    "event {} at {} s is past the end of clip {clip} ({seconds} s)",
+                    late.name, late.time
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn source<'g>(
@@ -432,8 +451,19 @@ impl Compiled {
                         seconds,
                         share,
                         child: child as u32,
+                        fires: tree.events() == EventMode::All,
                     });
                 }
+            }
+            if tree.events() == EventMode::Dominant {
+                // The largest share, and the first of equals.
+                let mut best = 0;
+                for (i, part) in source.parts.iter().enumerate() {
+                    if part.share > source.parts[best].share {
+                        best = i;
+                    }
+                }
+                source.parts[best].fires = true;
             }
         } else {
             let clip = state.clip.as_deref().ok_or("a state needs a clip or a blend")?;
@@ -443,6 +473,7 @@ impl Compiled {
                 seconds: 1.,
                 share: 1.,
                 child: 0,
+                fires: true,
             });
         }
         Ok(source)
@@ -456,6 +487,8 @@ struct Part<'g> {
     seconds: f32,
     share: f32,
     child: u32,
+    /// Whether this clip reports its markers while its state is current.
+    fires: bool,
 }
 /// What one state plays this tick, with its parameters already applied.
 struct Source<'g> {
@@ -681,6 +714,9 @@ pub struct Machine {
     pub fades: Vec<Fade>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub samples: Vec<Sample>,
+    /// Markers the destination state passed during the last step.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Fired>,
     /// Model-space root displacement of the last step.
     #[serde(skip_serializing_if = "still")]
     pub root: [f32; 3],
@@ -693,6 +729,8 @@ fn still(v: &[f32; 3]) -> bool {
 struct Track<'g> {
     serial: u32,
     part: Part<'g>,
+    /// Created by entering a state on this tick, with no time played yet.
+    entered: bool,
     looping: bool,
     from: f64,
     to: f64,
@@ -705,6 +743,7 @@ impl<'g> Track<'g> {
         let scale = part.seconds as f64;
         Self {
             serial,
+            entered: false,
             looping,
             from: from * scale,
             to: to * scale,
@@ -788,7 +827,9 @@ impl Machine {
         self.ended = source.ended(self.clock);
         let at = self.clock as f64;
         for part in source.parts {
-            tracks.push(Track::new(self.serial, source.looping, at, at, self.clock, part));
+            let mut track = Track::new(self.serial, source.looping, at, at, self.clock, part);
+            track.entered = true;
+            tracks.push(track);
         }
         Ok(())
     }
@@ -804,6 +845,7 @@ impl Machine {
     ) -> Result<Lead> {
         self.bind(&graph.graph)?;
         self.root = [0.; 3];
+        self.events.clear();
         if self.fades.len() > MAX_FADES {
             let extra = self.fades.len() - MAX_FADES;
             self.fades.drain(..extra);
@@ -820,7 +862,8 @@ impl Machine {
                 let source = graph.source(&fade.state, &self.params, clips)?;
                 let (from, to) = source.advance(&mut fade.clock, &mut fade.cycles, rate);
                 fade.elapsed = advance(fade.elapsed, 1.);
-                for part in source.parts {
+                for mut part in source.parts {
+                    part.fires = false;
                     tracks.push(Track::new(fade.serial, source.looping, from, to, fade.clock, part));
                 }
             }
@@ -861,7 +904,10 @@ impl Machine {
                 (t.to.clone(), t.blend, t.curve, t.offset)
             })
         };
+        // The state that played through this tick, when another replaces it.
+        let mut left = None;
         if let Some((to, blend, curve, offset)) = jump {
+            left = Some((self.serial, self.state.clone()));
             if blend > 0. {
                 if self.fades.len() == MAX_FADES {
                     self.fades.remove(0);
@@ -925,6 +971,53 @@ impl Machine {
         }
         self.root = root.to_array();
         let lead = lead.ok_or("a state resolved to no clip")?;
+
+        // The destination fires, never a fading source. A state left on
+        // this tick still reports what it passed before the transition, and
+        // the state entered reports a marker at its starting time.
+        let mut fired: Vec<Fired> = vec![];
+        for track in tracks.iter().filter(|t| t.part.fires) {
+            let state = match &left {
+                Some((serial, name)) if *serial == track.serial => name,
+                _ => &self.state,
+            };
+            let Some(clip) = clips.get(track.part.clip) else {
+                continue;
+            };
+            let share = weight(track.serial) * track.part.share;
+            let imported = clip.markers.iter().map(|m| (m.name.as_str(), m.time));
+            let authored = graph
+                .graph
+                .events
+                .get(track.part.clip)
+                .into_iter()
+                .flatten()
+                .map(|e| (e.name.as_str(), e.time));
+            for (name, time) in imported.chain(authored) {
+                events::crossings(
+                    time as f64,
+                    track.from,
+                    track.to,
+                    clip.seconds as f64,
+                    track.looping,
+                    track.entered,
+                    |at| {
+                        fired.push(Fired {
+                            name: name.into(),
+                            state: state.clone(),
+                            clip: track.part.clip.into(),
+                            time,
+                            at,
+                            weight: share,
+                        })
+                    },
+                );
+            }
+        }
+        // Earliest first. Markers at one instant keep their listed order.
+        fired.sort_by(|a, b| a.at.total_cmp(&b.at));
+        fired.truncate(MAX_FIRED);
+        self.events = fired;
         Ok(Lead {
             clip: lead.part.clip.into(),
             seconds: lead.seconds,

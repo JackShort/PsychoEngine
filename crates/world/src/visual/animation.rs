@@ -607,7 +607,21 @@ impl Timelines {
             actor["clipDuration"] = json!(duration);
             actor["clipEnded"] = json!(machine.ended);
             actor["rootDelta"] = json!(world.to_array());
-            actor["markers"] = json!([]);
+            let fired: Vec<&str> = machine
+                .events
+                .iter()
+                .filter(|_| stepped)
+                .map(|e| e.name.as_str())
+                .collect();
+            actor["markers"] = json!(fired);
+            if !stepped
+                && let Some(view) = actor
+                    .pointer_mut("/animation/graph")
+                    .and_then(Value::as_object_mut)
+            {
+                view.remove("events");
+                view.remove("root");
+            }
             return Ok(());
         }
         let mut displacement = Vec3::ZERO;

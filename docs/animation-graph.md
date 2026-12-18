@@ -48,6 +48,7 @@ return report.graphs[0].states.map(s => [s.state, s.clip, s.seconds, s.to])
 | `entry` | The state a newly bound actor starts in. |
 | `states` | 1 to 64 states by name. Each plays one `clip` or one `blend`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
 | `blends` | Up to 64 named [blend trees](#blend-trees) that states can play. |
+| `events` | Extra [markers](#animation-events) by clip name, as arrays of `{name, time}` in clip seconds. |
 | `transitions` | Up to 256, in priority order. |
 
 | Transition field | Meaning and default |
@@ -100,9 +101,10 @@ Gameplay reads the cursor back as `f.actors.<id>.animation.graph` on the next ti
 | `params` | Every declared parameter with its current value. |
 | `fades` | Source states that are still fading out, oldest first, with `elapsed` and `duration` in seconds. |
 | `samples` | The resolved clips: `clip`, `seconds`, `weight`, `looping`, the clip time covered this tick as `step`, and a stable `key`. Weights sum to 1. |
+| `events` | [Markers](#animation-events) passed during the last tick. |
 | `root` | Model-space root displacement of the last tick. |
 
-The existing actor fields keep working. `clip`, `clipTime`, `clipDuration` and `clipEnded` describe the destination state. `rootDelta` is the weighted sum over every sample in world axes, ready for the [character sweep](physics.md).
+The existing actor fields keep working. `clip`, `clipTime`, `clipDuration` and `clipEnded` describe the destination state. `rootDelta` is the weighted sum over every sample in world axes, ready for the [character sweep](physics.md). `markers` lists the names of the events fired.
 
 ## Blend trees
 
@@ -139,6 +141,60 @@ The children of a tree stay in phase. The state clock counts plays instead of se
 
 `looping`, `speed`, `exit` and `offset` treat the tree as one clip. A fading tree keeps following its parameters under the fade weight. A child with no share is not sampled. Each child's root motion contributes by its share, so `rootDelta` follows the blended stride. The actor's `clip` reports the child with the largest share, and the first of equals.
 
+## Animation events
+
+An event is a named marker on a clip. It fires into the simulation on the tick whose clock interval contains it. Markers come from two places and are treated alike:
+
+- `settings.markers` when a model is imported or prepared, as described under [cues and displacement](models.md#cues-and-displacement). These travel with the model.
+- `events` on the graph, keyed by clip name. Use this for markers that belong to one character's logic, or on models you cannot re-import.
+
+```json
+"events":{
+  "walk":[{"name":"footL","time":0.25},{"name":"footR","time":0.75}],
+  "attack":[{"name":"hit","time":0.3}]
+}
+```
+
+A graph event must name a clip that some state plays. A time past the end of the clip is rejected when the graph first binds to a model. Each clip takes up to 64 graph events.
+
+Gameplay receives events on the next tick in two forms. `f.actors.<id>.markers` lists the names, exactly as for a plain clip, and SDK modules that read `Animation` get the same list. `f.actors.<id>.animation.graph.events` adds one row per event:
+
+| Field | Meaning |
+|---|---|
+| `name`, `clip`, `state` | The marker, its clip and the state that played it. |
+| `time` | The marker's time on its clip in seconds. |
+| `at` | Position inside the tick, above 0 and up to 1. The marker passed at `tick − 1 + at` ticks, which places a sound or an impact between two simulation steps. |
+| `weight` | The clip's share of the pose at the end of the tick. |
+
+```js
+function step(f) {
+  const hero = f.actors.hero
+  const events = hero.animation && hero.animation.graph ? hero.animation.graph.events || [] : []
+  const sounds = events
+    .filter(e => (e.name === "footL" || e.name === "footR") && e.weight > 0.3)
+    .map(e => ({cue:"step", at:hero.translation}))
+  const hits = (f.state.hits || 0) + hero.markers.filter(n => n === "hit").length
+  return {state:{hits}, sounds, actors:{hero:{animation:{graph:{id:"hero"}}}}}
+}
+return {step}
+```
+
+Timing is exact and never duplicated.
+
+- Intervals are half open in playback direction. A marker on a tick boundary fires on the tick that reaches it, with `at` equal to 1, and not again on the next. A marker at 0.25 s on a clip that starts on tick 1 fires on tick 16.
+- A marker on the loop seam fires once per loop. A marker at time 0 also fires on entering the state.
+- A fast clip that passes a marker several times in one tick reports every pass, earliest first. One actor reports at most 64 events per tick.
+- A finished clip holds its last frame and does not repeat its end marker. A stopped clock fires nothing.
+
+Under blending the rule is that only clips the character is committed to can fire.
+
+- The current state fires. A source that is fading out keeps animating but never fires, like the outgoing clip of a plain crossfade. Put an exit time after any marker that must fire before a state is left.
+- On the tick a transition is taken, the state that played through the tick still reports what it passed, and the state entered reports a marker that sits exactly on its starting time.
+- `enter`, a transition `offset` and `reset` jump the clock. Markers in the skipped range do not fire. A marker exactly on the entry point does.
+- In a blend tree the child with the largest share fires, and the first of equals. Set `"events":"all"` on the tree to report every child with a share, each with its `weight`, or `"none"` to silence the tree. With the default, a stride of walk and run markers is reported once per step and not once per clip. When the largest share passes from one child to another between their two marker times, that marker can fire from both or from neither. Use `all` and filter by weight where that matters.
+
+Events are part of the saved cursor for one tick. A seek or a restored snapshot replays them on the same ticks with the same `at`. Freezing animation holds the cursor, and gameplay sees each event only on the tick after it fired.
+
 ## How a tick resolves
 
 1. Gameplay changes apply, including the graph request. Physics and controllers move the actor.
@@ -153,4 +209,4 @@ Freezing animation or one actor with `run.intervene` holds the cursor and report
 
 ## Checks
 
-Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.
+Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. For events alone use `cargo test --locked -p world --features compiler --lib graph::tests::events`: boundary and seam markers, sub-tick positions, rate changes, transitions, jumps, blend modes, and one delivery per event through seek, restore and freeze. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.

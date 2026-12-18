@@ -22,12 +22,16 @@ pub enum BlendTree {
     Linear {
         parameter: String,
         children: Vec<Child<f32>>,
+        #[serde(default, skip_serializing_if = "EventMode::is_default")]
+        events: EventMode,
     },
     /// Freely placed children, for example strafing by local X and Z speed.
     #[serde(rename = "2d")]
     Planar {
         parameters: [String; 2],
         children: Vec<Child<[f32; 2]>>,
+        #[serde(default, skip_serializing_if = "EventMode::is_default")]
+        events: EventMode,
     },
 }
 
@@ -39,6 +43,11 @@ fn float(params: &BTreeMap<String, Param>, key: &str) -> f32 {
 }
 
 impl BlendTree {
+    pub fn events(&self) -> EventMode {
+        match self {
+            Self::Linear { events, .. } | Self::Planar { events, .. } => *events,
+        }
+    }
     pub fn clips(&self) -> Vec<&str> {
         match self {
             Self::Linear { children, .. } => children.iter().map(|c| c.clip.as_str()).collect(),
@@ -96,6 +105,7 @@ impl BlendTree {
             Self::Linear {
                 parameter,
                 children,
+                ..
             } => {
                 out.resize(children.len(), 0.);
                 let last = children.len() - 1;
@@ -114,6 +124,7 @@ impl BlendTree {
             Self::Planar {
                 parameters,
                 children,
+                ..
             } => {
                 // Gradient bands: a child's share falls off linearly toward
                 // every other child and the smallest such share wins. Each
