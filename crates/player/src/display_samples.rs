@@ -13,7 +13,7 @@ impl Renderer {
         {
             return Err(err("expected a presented game frame"));
         }
-        let input: Vec<[f64; 2]> = serde_json::from_str(points).map_err(err)?;
+        let input: Vec<[f64; 2]> = world::parse_json(points).map_err(err)?;
         if !(1..=128).contains(&input.len())
             || input.iter().flatten().any(|v| !(0.0..=1.).contains(v))
         {

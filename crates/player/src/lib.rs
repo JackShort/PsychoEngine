@@ -90,7 +90,7 @@ impl Game{
     #[wasm_bindgen(constructor)]
     pub fn new(project:&str,code:&[u8])->JsResult<Game>{
         std::panic::set_hook(Box::new(|info|web_sys::console::error_1(&info.to_string().into())));
-        let project:Project=serde_json::from_str(project).map_err(err)?;
+        let project:Project=world::parse_json(project).map_err(err)?;
         let mut run=Run::new(&project,code,project.game.seed,PLAYER_NONE).map_err(err)?;
         run.rules.preflight().map_err(err)?;
         let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
@@ -100,8 +100,8 @@ impl Game{
     pub fn reset(&mut self,seed:u32,seat:u8)->JsResult<()> { let current=self.edition();self.run.restart(seed,seat).map_err(err)?;self.base_revision=current;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sequence=None;self.sync_level() }
     /// Return a checked binding proposal without changing the simulation.
     pub fn bindings(&self,source:&str,overrides:&str)->JsResult<String>{
-        let layout=serde_json::from_str(source).map_err(err)?;
-        let remap=serde_json::from_str(overrides).map_err(err)?;
+        let layout=world::parse_json(source).map_err(err)?;
+        let remap=world::parse_json(overrides).map_err(err)?;
         interface::controls::resolve(&layout,&remap).map(|p|p.to_string()).map_err(err)
     }
     /// Record only changes. The same sampled axis values drive a native run and
@@ -142,7 +142,7 @@ impl Game{
     /// Same pure query methods visible to gameplay. No direct storage access.
     pub fn extension_queries(&self,queries:&str)->JsResult<String>{
         if queries.len()>65536{return Err(err("extensionQueries exceeds 64 KiB"))}
-        let requests=serde_json::from_str(queries).map_err(err)?;
+        let requests=world::parse_json(queries).map_err(err)?;
         self.run.extension_queries(&requests).map(|r|r.to_string()).map_err(err)
     }
     pub fn game_camera(&self,alpha:f32)->String{
@@ -153,7 +153,7 @@ impl Game{
     }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{
-        let seq:world::sequence::Sequence=serde_json::from_str(text).map_err(err)?;
+        let seq:world::sequence::Sequence=world::parse_json(text).map_err(err)?;
         let mut player=world::sequence::SequencePlayer::load(&self.project,seq).map_err(err)?;
         player.seek_frame(&self.project,&mut self.run,0.0).map_err(err)?;
         self.sync_level()?;
@@ -209,7 +209,7 @@ impl Game{
         self.sequence=None;
     }
     pub fn command(&mut self,text:&str)->JsResult<u32>{
-        let cmd:Command=serde_json::from_str(text).map_err(err)?;
+        let cmd:Command=world::parse_json(text).map_err(err)?;
         self.run.enqueue(cmd).map_err(err)
     }
     pub fn advance(&mut self,ticks:u32)->JsResult<u32>{let tick=self.run.advance(ticks).map_err(err)?;self.sync_level()?;Ok(tick)}
@@ -240,7 +240,7 @@ impl Game{
     pub fn seat(&self)->u8{self.run.state.player}
     pub fn seek(&mut self,tick:u32)->JsResult<u32>{let tick=self.run.seek(tick).map_err(err)?;self.sync_level()?;Ok(tick)}
     pub fn restore(&mut self,text:&str)->JsResult<()>{
-        let r:Recording=serde_json::from_str(text).map_err(err)?;
+        let r:Recording=world::parse_json(text).map_err(err)?;
         self.run.restore_known(&r).map_err(err)?;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()
     }
     pub fn save(&self)->String{serde_json::to_string(&self.run.recording()).unwrap()}
@@ -253,7 +253,7 @@ impl Game{
     pub fn receipts(&self)->String{serde_json::to_string(&self.run.receipts).unwrap()}
     /// Select just the poses needed for a live, read-only trajectory sample.
     pub fn motion_sample(&self,ids:&str,alpha:f32)->JsResult<String>{
-        let ids:Vec<String>=serde_json::from_str(ids).map_err(err)?;
+        let ids:Vec<String>=world::parse_json(ids).map_err(err)?;
         if ids.len()>16{return Err(err("at most 16 selected actors"))}
         let s=&self.run.state;
         let mut actors=serde_json::Map::new();
@@ -309,7 +309,7 @@ impl Game {
      data
   }
   pub fn preview(&self,batch:&str)->JsResult<String>{
-      let cmd:Command=serde_json::from_str(batch).map_err(err)?;
+      let cmd:Command=world::parse_json(batch).map_err(err)?;
       let mut r=self.run.branch(self.run.state.tick).map_err(err)?;
       r.enqueue(cmd.clone()).map_err(err)?;r.step().map_err(err)?;
       let paths=cmd.groups.iter().filter_map(|i|r.state.groups.get(*i)).map(|g|&g.path).collect::<Vec<_>>();

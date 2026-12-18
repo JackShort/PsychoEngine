@@ -93,13 +93,13 @@ impl Data {
         }
         let mesh = words(v["meshId"].as_str().ok_or("pose binding needs meshId")?)?;
         let correction: Option<[f32; 16]> =
-            Deserialize::deserialize(&v["correction"]).map_err(|_| "invalid pose correction")?;
+            crate::parse_json_value(&v["correction"]).map_err(|_| "invalid pose correction")?;
         if correction.is_some_and(|c| !Mat4::from_cols_array(&c).is_finite()) {
             return Err("nonfinite pose correction".into());
         }
         let rig_bytes = blob(v, "rig", MAX_RIG_BYTES, total)?;
         let rig: Rig =
-            serde_json::from_slice(&rig_bytes).map_err(|e| format!("invalid pose rig: {e}"))?;
+            crate::parse_json_slice(&rig_bytes).map_err(|e| format!("invalid pose rig: {e}"))?;
         let bytes = blob(v, "keys", MAX_KEYS_BYTES, total)?;
         check_sizes(rig_bytes.len(), bytes.len())?;
         if !bytes.len().is_multiple_of(size_of::<Key>())

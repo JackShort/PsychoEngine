@@ -394,7 +394,7 @@ macro_rules! interface_api {
             }
             pub fn interface_frame(&mut self, data: &str) -> JsResult<()> {
                 let layer = self.overlay.as_mut().ok_or_else(|| err("no UI loaded"))?;
-                let f: Frame = serde_json::from_str(data).map_err(err)?;
+                let f: Frame = world::parse_json(data).map_err(err)?;
                 if !f.model.is_object() || f.events.len() + layer.events.len() > 128 {
                     return Err(err("invalid UI frame"));
                 }
@@ -421,7 +421,7 @@ macro_rules! interface_api {
                 let layer = self.overlay.as_ref().ok_or_else(|| err("no UI loaded"))?;
                 let item = layer
                     .surface
-                    .item(&serde_json::from_str(data).map_err(err)?)
+                    .item(&world::parse_json(data).map_err(err)?)
                     .map_err(err)?;
                 Ok(item.to_string())
             }
@@ -435,7 +435,7 @@ macro_rules! interface_api {
                 let layer = self.overlay.as_mut().ok_or_else(|| err("no UI loaded"))?;
                 layer
                     .surface
-                    .restore(&serde_json::from_str(data).map_err(err)?)
+                    .restore(&world::parse_json(data).map_err(err)?)
                     .map_err(err)?;
                 layer.last.clear();
                 Ok(())

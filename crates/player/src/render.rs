@@ -303,7 +303,7 @@ impl Renderer{
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
    pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
-      let manifest:Manifest=serde_json::from_str(&manifest_text).map_err(err)?;
+      let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
       let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
@@ -445,7 +445,7 @@ impl Renderer{
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
-      let camera:Camera=serde_json::from_str(options).map_err(err)?;
+      let camera:Camera=world::parse_json(options).map_err(err)?;
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>64){return Err(err("presentation capacity exceeded"))}
       if (camera.scale-self.frame.lens.w).abs()>0.002{

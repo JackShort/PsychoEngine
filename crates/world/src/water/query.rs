@@ -45,7 +45,7 @@ impl<'a> Queries<'a> {
         provider: Option<crate::plugins::simulation::providers::Water<'_>>,
     ) -> Result<Value> {
         let Request::Water { point } =
-            Request::deserialize(query).map_err(|e| format!("water request: {e}"))?;
+            crate::parse_json_value(query).map_err(|e| format!("water request: {e}"))?;
         validate_point(point)?;
         let (field, seconds) = self.field(stage, physics, tick);
         serde_json::to_value(field.sample_with(point, seconds, provider)?)
