@@ -1,7 +1,6 @@
 //! Non-blocking optional pass timestamps. Query results are drained in short batches.
 //! Every resolve slot has a 256-byte aligned offset. No image copy or CPU wait is required.
-use crate::gpu::empty;
-use std::{cell::RefCell, rc::Rc};
+use crate::{gpu::empty, shared::Shared};
 use wgpu::{self as w, Buffer, BufferUsages as B, Device, QuerySet};
 const BATCH: u32 = 32;
 const PAIRS: u32 = 10;
@@ -19,10 +18,10 @@ pub(crate) struct Timer {
     count: u32,
     frames: Vec<u32>,
     period: f32,
-    overlay: Rc<RefCell<Option<(u32, f32)>>>,
-    extensions: Rc<RefCell<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>>,
-    ready: Rc<RefCell<Vec<f32>>>,
-    detail: Option<Rc<RefCell<Vec<f64>>>>,
+    overlay: Shared<Option<(u32, f32)>>,
+    extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
+    ready: Shared<Vec<f32>>,
+    detail: Option<Shared<Vec<f64>>>,
 }
 impl Timer {
     pub fn new(d: &Device, q: &w::Queue) -> Option<Self> {
@@ -46,10 +45,10 @@ impl Timer {
             count: 0,
             frames: vec![],
             period: q.get_timestamp_period(),
-            ready: Rc::default(),
+            ready: Shared::default(),
             detail: None,
-            overlay: Rc::default(),
-            extensions: Rc::default(),
+            overlay: Shared::default(),
+            extensions: Shared::default(),
         })
     }
     pub fn compute(&self, i: u32) -> w::ComputePassTimestampWrites<'_> {
@@ -183,7 +182,7 @@ impl Timer {
     }
     pub fn instrument(&mut self, enabled: bool) {
         if self.detail.is_some() != enabled {
-            self.detail = enabled.then(Rc::default);
+            self.detail = enabled.then(Shared::default);
         }
     }
     pub const fn span_width()->u32{TIMELINE_QUERIES+2}

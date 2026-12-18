@@ -14,6 +14,7 @@ mod cinema;
 use frame_graph::{Journal,Pass};
 #[path="medium.rs"]mod medium;
 #[path="local_shadow.rs"]mod local_shadow;
+#[cfg(target_arch="wasm32")]
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
@@ -21,6 +22,11 @@ use frame_graph::{Journal,Pass};
 mod level_render;
 #[path="replacement.rs"]
 mod replacement;
+#[cfg(not(target_arch="wasm32"))]
+#[path="native.rs"]
+pub mod native;
+#[cfg(not(target_arch="wasm32"))]
+pub use level_render::PreparedLevel;
 use serde_json::{json,Value};
 
 #[derive(Deserialize)]
@@ -247,6 +253,7 @@ pub struct Renderer{
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -265,9 +272,15 @@ struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
 }
-async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<Context>{
+#[cfg(target_arch="wasm32")]
+type Canvas=web_sys::OffscreenCanvas;
+#[cfg(target_arch="wasm32")]
+fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::OffscreenCanvas(canvas)}
+#[cfg(not(target_arch="wasm32"))]
+use native::{Canvas,surface_target};
+async fn connect_surface(canvas:Canvas,w:u32,h:u32)->JsResult<Context>{
       let instance=w::Instance::default();
-      let output=instance.create_surface(w::SurfaceTarget::OffscreenCanvas(canvas)).map_err(err)?;
+      let output=instance.create_surface(surface_target(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
@@ -282,7 +295,10 @@ async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
          let text=e.to_string();
+         #[cfg(target_arch="wasm32")]
          web_sys::console::error_1(&text.clone().into());
+         #[cfg(not(target_arch="wasm32"))]
+         eprintln!("{text}");
          *errors.lock().unwrap()=Some(text);
       }));
       let loss=fault.clone();
@@ -291,6 +307,8 @@ async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<
       });
       let dim=dims(w,h,1.);
       let config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
+      #[cfg(not(target_arch="wasm32"))]
+      let config=native::surface_config(&output,&adapter,config);
       output.configure(&device,&config);
       Ok(Context{device,queue,output,config,device_info,clock,fault})
 }
@@ -307,10 +325,23 @@ impl Renderer{
         (&self.steady.world.manifest,self.targets.dimensions(),self.steady.world.model_generation)
     }
 }
+#[cfg(target_arch="wasm32")]
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
    pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
+      Self::assemble(canvas,game,manifest_text,base,human,horse,compact,w,h,scale,fixed_products,resolve_w,resolve_h).await
+   }
+   #[wasm_bindgen(js_name=backgroundSlice)]
+   pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{self.background_rows(data,offset)}
+   /// A JS-owned prepared packet, not a Rust slice. No full-pyramid copy.
+   /// Return the byte offset for the next turn, or zero when published.
+   #[wasm_bindgen(js_name=materialSlice)]
+   pub fn material_slice(&mut self,slot:u32,edge:u32,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{self.material_rows(slot,edge,data,offset)}
+}
+impl Renderer{
+   #[allow(clippy::too_many_arguments)]
+   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
       let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
@@ -359,18 +390,26 @@ impl Renderer{
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),
+         #[cfg(not(target_arch="wasm32"))]capture:None})
    }
+   fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
+       let (next,publish)=self.steady.dome.background_slice(&self.device,&self.queue,data,offset).map_err(err)?;
+       if publish {self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);}
+       Ok(next)
+   }
+   fn material_rows(&mut self,slot:u32,edge:u32,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
+      let (next,rebind)=self.steady.materials.material_slice(&self.device,&self.queue,slot,edge,data,offset).map_err(err)?;
+      if next==0{self.material_ready(rebind)}
+      Ok(next)
+   }
+}
+#[wasm_bindgen]
+impl Renderer{
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
        self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);
        Ok(())
-   }
-   #[wasm_bindgen(js_name=backgroundSlice)]
-   pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{
-       let (next,publish)=self.steady.dome.background_slice(&self.device,&self.queue,data,offset).map_err(err)?;
-       if publish {self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);}
-       Ok(next)
    }
    #[wasm_bindgen(js_name=materialDemand)]
    pub fn material_demand(&self)->Vec<f32>{
@@ -382,14 +421,6 @@ impl Renderer{
       let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
       self.material_ready(rebind);
       Ok(())
-   }
-   /// A JS-owned prepared packet, not a Rust slice. No full-pyramid copy.
-   /// Return the byte offset for the next turn, or zero when published.
-   #[wasm_bindgen(js_name=materialSlice)]
-   pub fn material_slice(&mut self,slot:u32,edge:u32,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{
-      let (next,rebind)=self.steady.materials.material_slice(&self.device,&self.queue,slot,edge,data,offset).map_err(err)?;
-      if next==0{self.material_ready(rebind)}
-      Ok(next)
    }
    fn material_ready(&mut self,rebind:bool){
       if rebind {
@@ -643,6 +674,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1))}else{None};
       self.queue.submit([commands.finish()]);
+      #[cfg(not(target_arch="wasm32"))]
+      if let Some(tex)=&tex{self.record_capture(&tex.texture)}
       self.extensions.collect();
       self.journal=journal;
       if let (Some(data),Some(clock))=(sample,&mut self.clock){clock.collect(data)}
@@ -826,6 +859,9 @@ fn halton(n:u32)->Vec2{
     vec2(radical(2),radical(3))
 }
 // All readbacks are local, on demand and independent of the game state.
+#[cfg(not(target_arch="wasm32"))]
+use native::mapped;
+#[cfg(target_arch="wasm32")]
 async fn mapped(buffer:&Buffer)->JsResult<Vec<u8>>{
     let ready=js_sys::Promise::new(&mut |ok,fail|{
         buffer.map_async(w::MapMode::Read,..,move|result|{
