@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const AMBIENT_OCCLUSION: u32 = 1;
+pub const LIGHT_CLUSTERS: u32 = 2;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -12,6 +13,7 @@ pub const AMBIENT_OCCLUSION: u32 = 1;
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Overrides {
     pub ambient_occlusion: Option<bool>,
+    pub light_clusters: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,6 +31,9 @@ impl Quality {
         let mut features = 0;
         if request.ambient_occlusion.unwrap_or(true) {
             features |= AMBIENT_OCCLUSION;
+        }
+        if request.light_clusters.unwrap_or(true) {
+            features |= LIGHT_CLUSTERS;
         }
         let (slices, steps, reach) = if offline {
             (6., 6., 0.2)
@@ -82,8 +87,11 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (0, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
+        let fixed: Overrides = serde_json::from_value(json!({"lightClusters":false})).unwrap();
+        let q = Quality::new(false, false, &fixed, 720.);
+        assert!(q.has(AMBIENT_OCCLUSION) && !q.has(LIGHT_CLUSTERS));
     }
 }

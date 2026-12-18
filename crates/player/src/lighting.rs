@@ -4,6 +4,7 @@ use super::gpu::*;
 use bytemuck::{Pod,Zeroable};
 use serde_json::{json,Value};
 mod tiles;
+pub(crate) mod clusters;
 mod rigid;
 mod partition;
 
@@ -31,11 +32,12 @@ pub struct Frame {
     pub storm:Vec4,pub air_counts:[u32;4],pub air:[AirCell;world::climate::MAX_VOLUMES],pub material_ids:[[u32;4];4],
     pub ground_layers:[[u32;4];2],pub ground_rates:[[f32;4];2],pub ground_albedo:[Vec4;5],pub sky_diffuse:[Vec4;9],
     pub reflection_counts:[u32;4],pub reflections:[ReflectionBox;world::reflections::MAX_PROBES],
-    pub shadow_slots:[[u32;4];16],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
+    pub shadow_slots:[[[u32;4];32];clusters::MAX_LAMPS/128],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
     pub display:[Vec4;5],pub optics:Vec4,
     pub solar:Vec4,pub lunar:Vec4,pub direct:Vec4,pub aerial:Vec4,
     pub domain:Vec4,pub exposure_ctrl:Vec4,
     pub shading:[u32;4],pub occlusion:Vec4,pub occlusion_range:Vec4,
+    pub cluster:[u32;4],pub cluster_grid:[[f32;4];clusters::LEVELS],
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
@@ -187,7 +189,7 @@ fn dirty_lamps(pending:&mut [u32],frame:&Frame,old:&[Radiance],now:&[Radiance]){
 pub struct Transport{
  rigid:rigid::Records,
  pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
- pub lights:Buffer,pub tiles:Buffer,pub heights:Buffer,pub changes:Buffer,
+ pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;2],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
@@ -243,23 +245,29 @@ impl Transport{
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
    let acceleration=empty(d,"occluder hierarchy",common,rigid::ROWS*48);
-   let lights=empty(d,"local lights",common|B::UNIFORM,64*std::mem::size_of::<Radiance>());
+   let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
+   let cluster_words=empty(d,"light clusters",common,clusters::WORDS*4);
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
    let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"GI dirty cells",common,count*4);
-   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
+   let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let mut statics=Vec::new();flatten(&mut statics,&mut manifest.proxies.clone(),0);
-   Self{rigid:rigid::Records::default(),probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,heights,changes,statics,
+   Self{rigid:rigid::Records::default(),probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes}
  }
  pub fn assign(&mut self,q:&w::Queue,lights:&[Radiance]){
+    let lights=&lights[..lights.len().min(clusters::MAX_LAMPS)];
+    // GPU extensions keep the fixed grid over the first 64 rows.
     self.coverage=tiles::Coverage::default();
     let mut cells=[[0u32;8];256];
-    for (i,l) in lights.iter().take(64).enumerate(){
+    for (i,l) in lights.iter().take(clusters::TILE_LAMPS).enumerate(){
        if l.color_watts[3]!=0.{self.coverage.insert_at(&mut cells,i,l.pos_radius,self.tile_origin)}
     }
     q.write_buffer(&self.tiles,0,bytemuck::cast_slice(&cells));
+    let reach:Vec<[f32;4]>=lights.iter().map(|l|{let [x,y,z,r]=l.pos_radius;[x,y,z,if l.color_watts[3]!=0.{r}else{0.}]}).collect();
+    self.clusters.build(self.layout,self.cluster_focus,&reach);
+    q.write_buffer(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
     // Clear stale records when the list shrinks. A gpu.scene reader is
     // authorized for this presentation, not a tail from an earlier frame.
     let prior=self.bright.len();
@@ -289,8 +297,10 @@ impl Transport{
         q.write_buffer(&self.heights,0,bytemuck::cast_slice(&terrain));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
-    let tiles_shifted=tile_origin!=self.tile_origin;
+    let focus_xz=[focus.x,focus.z];
+    let tiles_shifted=tile_origin!=self.tile_origin||self.layout!=self.clusters.layout||self.layout.grids(focus_xz)!=self.clusters.grids;
     self.tile_origin=tile_origin;
+    self.cluster_focus=focus_xz;
     f.domain=vec4(tile_origin[0],tile_origin[1],self.terrain_origin[0],self.terrain_origin[1]);
     f.grid0=vec4(coarse_origin[0]-0.5*(self.dims[0][0]-1)as f32*size,-0.23,coarse_origin[1]-0.5*(self.dims[0][2]-1)as f32*size,size);
     f.grid1=org.extend(step);
@@ -318,6 +328,7 @@ impl Transport{
         dirty_lamps(&mut self.pending,f,&self.bright,lights)
     }
     if relight||changed||tiles_shifted{self.assign(q,lights)}
+    f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;
     let previous_nodes=self.nodes.len()+self.rigid.rows.len();
     self.rigid.prepare(self.statics.len(),&mut dynamic,offset,planes);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
@@ -404,10 +415,10 @@ impl Transport{
            "resolution":self.reflection_map.width.saturating_sub(2),"storage":[self.reflection_map.width,self.reflection_map.height,self.reflection_map.texture.depth_or_array_layers()],
            "source":"box-projected scene proxies, terrain and live lighting","timing":"included in indirect"},
         "grids":self.dims,"probeStride":PROBE_SIZE,"probes":self.count,"raysScheduled":self.rays,"dynamicBounds":self.last.len(),
-        "orientedLeaves":self.rigid.rows.len(),"orientedFallbacks":self.rigid.fallbacks,"nodes":self.nodes.len(),"maskedBounds":self.nodes.iter().filter(|n|n.max[3]>0.&&n.max[3]<1.).count(),"invalidated":self.changed,"bytes":self.bytes,"lightOverflow":self.coverage.overflow,"lights":self.bright.len()});
-    if self.coverage.overflow>0{
-       report["partialLightSlots"]=json!(tiles::Coverage::indices(self.coverage.partial()));
-       report["omittedLightSlots"]=json!(tiles::Coverage::indices(self.coverage.omitted()));
+        "orientedLeaves":self.rigid.rows.len(),"orientedFallbacks":self.rigid.fallbacks,"nodes":self.nodes.len(),"maskedBounds":self.nodes.iter().filter(|n|n.max[3]>0.&&n.max[3]<1.).count(),"invalidated":self.changed,"bytes":self.bytes,"lightOverflow":self.clusters.overflow,"lights":self.bright.len(),"lightClusters":self.clusters.report()});
+    if self.clusters.overflow>0{
+       report["partialLightSlots"]=json!(self.clusters.partial);
+       report["omittedLightSlots"]=json!(self.clusters.omitted);
     }
     report
  }

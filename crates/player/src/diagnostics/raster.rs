@@ -218,7 +218,7 @@ impl Stages {
                     tex(2, &s.shadow[1].view),
                     sample(3, &p.shadow_filter),
                     buf(28, &t.lights),
-                    buf(29, &t.tiles),
+                    buf(29, &t.cluster_words),
                     buf(6, &t.buffers[last]),
                     tex(8, &s.noise),
                     tex(11, &s.materials.maps[1]),

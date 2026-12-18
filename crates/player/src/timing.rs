@@ -228,6 +228,13 @@ impl Timer {
         });
         Some((row[0] as u32, times))
     }
+    /// One pass of the last completed public trace row, under the same terms.
+    pub fn recent_pass(&self, i: usize) -> Option<(u32, f32)> {
+        let ready = self.ready.borrow();
+        let row = ready.chunks_exact(PAIRS as usize + 2).next_back()?;
+        let v = row[2 + i];
+        (v.is_finite() && v > 0.).then_some((row[0] as u32, v))
+    }
     pub fn ui(&self) -> Option<(u32, f32)> {
         *self.overlay.borrow()
     }

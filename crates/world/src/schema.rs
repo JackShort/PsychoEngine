@@ -417,7 +417,7 @@ impl Project {
                 }
             }
         }
-        check(lights<=64||crate::levels::config(self).is_some(),"light.capacity","scene","Scene has more than 64 local lights");
+        check(lights<=256||crate::levels::config(self).is_some(),"light.capacity","scene","Scene has more than 256 local lights");
         for (id,instance) in &self.scene.instances{
             check(self.by_id(id).is_some()&&self.scene.prefabs.contains_key(&instance.prefab),"prefab.binding",id,"Missing prefab or instance");
         }

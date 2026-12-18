@@ -39,11 +39,9 @@ fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{
 fn lamps(p:vec3f,n:vec3f)->vec3f{
    if f.counts.z==0u{return vec3f(0.);}
    var total=vec3f(0.);
-   let tile=light_tile(p);
-   for(var i=0u;i<8u;i++){
-      let key=tile_index(tile,i);
-      if key==0u{break;}
-      let sample=local_light(key-1u,p,n,n);
+   let list=lamp_list(p);
+   for(var i=0u;i<list.count;i++){
+      let sample=local_light(lamp_at(list,i),p,n,n);
       total+=sample.radiance*sample.cosine;
    }
    return total;

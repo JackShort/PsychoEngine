@@ -160,7 +160,7 @@ impl Atlas {
             for j in 0..6 {
                 v |= ((row[j / 4] >> (8 * (j % 4))) & 15) << (4 * j);
             }
-            f.shadow_slots[i / 4][i % 4] = v;
+            f.shadow_slots[i / 128][i / 4 % 32][i % 4] = v;
         }
         for (u, face) in self.uniforms.iter().zip(&self.plan.updates) {
             let mut data = *f;

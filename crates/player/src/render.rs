@@ -151,12 +151,12 @@ impl SteadyBindings{
     let t=&r.transport;
     let gi=std::array::from_fn(|i|group(d,&p.update,&[
         buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
-        buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
+        buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
         buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
     ]));
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
-            buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
@@ -187,7 +187,7 @@ impl SteadyBindings{
 /// The composition pass reads one frame's targets and one world's steady
 /// resources. Resizing replaces the former, a level change the latter.
 fn compose_group(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image)->BindGroup{
-    group(d,&p.compose,&[buf(0,&r.uniform),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)])
+    group(d,&p.compose,&[buf(0,&r.uniform),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)])
 }
 struct Targets{
     signals:opaque::Maps,
@@ -455,7 +455,7 @@ impl Renderer{
           }),"device":self.device_info,"profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
           "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
-          "pluginLights":r.lamps.published_report(r.transport.coverage.omitted(),r.transport.coverage.partial()),"localShadows":r.local.report(self.clock.as_ref()),
+          "pluginLights":r.lamps.published_report(&r.transport.clusters.omitted,&r.transport.clusters.partial),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
           "mode":f.settings[3],"debug":f.settings[2]});
        // A separate member keeps the literal above inside the macro's depth.
@@ -467,7 +467,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
       let camera:Camera=world::parse_json(options).map_err(err)?;
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
-      if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>64){return Err(err("presentation capacity exceeded"))}
+      if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
       if (camera.scale-self.frame.lens.w).abs()>0.002{
           let (rw,rh)=self.resolve.map_or((None,None),|[x,y]|(Some(x),Some(y)));
           self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
@@ -550,6 +550,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let center=vec3(focus.x,focus.y.clamp(-128.,256.),focus.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height);
+      self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
       let mut display_params=grade.compile().params;
       if offline{display_params[4].z=0.;}
       let mut f=Frame{
@@ -627,8 +628,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       r.local.prepare(&self.queue,&mut f,lights,shadow_keys,deforming,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps);
       if offline && !camera.film_lights.is_empty()
-        && let Some(id)=r.lamps.film_slots(r.transport.coverage.omitted()).next(){
-         return Err(err(format!("film light {id} occluded by the eight-source tile limit")));
+        && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
+         return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
       }
       r.medium.setup(&mut f);
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
@@ -676,6 +677,16 @@ impl Renderer{
           (Some((frame,trace)),Some((_,filter)))=>json!({"frame":frame,"traceMs":trace,"filterMs":filter,"source":"timestamp-query","includes":"sun contact shadow"}),
           _=>json!({"unavailable":"No completed timestamp batch for an interactive frame."}),
       };
+      let mut clusters=self.steady.transport.clusters.report();
+      clusters["enabled"]=json!(self.quality.has(quality::LIGHT_CLUSTERS));
+      // Lamps are evaluated inside these passes, so compare them between
+      // a draw with clusters and one that requests the fixed grid.
+      let recent=|i:usize|self.clock.as_ref().and_then(|c|c.recent_pass(i));
+      clusters["timing"]=match (recent(4),recent(3),recent(6)){
+          (Some((frame,forward)),indirect,compose)=>json!({"frame":frame,"forwardMs":forward,"indirectMs":indirect.map(|v|v.1),"composeMs":compose.map(|v|v.1),"source":"timestamp-query","includes":"all shading in each pass"}),
+          _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
+      };
+      report["lightClusters"]=clusters;
       report
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){

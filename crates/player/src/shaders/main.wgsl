@@ -445,11 +445,9 @@ struct Reflections { diffuse:vec3f, glossy:vec3f }
 fn local_brdf(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32)->Reflections{
    var reflected:Reflections;
    if f.counts.z==0u{return reflected;}
-   let tile=light_tile(p);
-   for(var i=0u;i<8u;i++){
-      let key=tile_index(tile,i);
-      if key==0u{break;}
-      let sample=local_light(key-1u,p,n,gn);
+   let list=lamp_list(p);
+   for(var i=0u;i<list.count;i++){
+      let sample=local_light(lamp_at(list,i),p,n,gn);
       if sample.cosine<=0.{continue;}
       reflected.diffuse+=sample.radiance*sample.cosine;
       reflected.glossy+=sample.radiance*specular(n,v,sample.wi,f0,rough);

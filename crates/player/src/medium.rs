@@ -50,7 +50,7 @@ impl Grid {
                 buf(0, u),
                 buf(13, &t.acceleration),
                 buf(28, &t.lights),
-                buf(29, &t.tiles),
+                buf(29, &t.cluster_words),
                 tex(30, &self.view),
                 tex(33,&local.image.view),
                 sample(34,filter),

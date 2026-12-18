@@ -58,7 +58,7 @@ struct Frame {
     sky_diffuse:array<vec4f,9>, // cosine-weighted, normalized by pi
     reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, reserved
     reflections:array<ReflectionBox,4>,
-    shadow_slots:array<vec4u,16>, // 64 lamps. 6 4-bit face slots + mode per lamp
+    shadow_slots:array<vec4u,64>, // 256 lamps. 6 4-bit face slots + mode per lamp
     shadow_clip:array<mat4x4f,12>,
     shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved
     display:array<vec4f,5>, // world::grading::Transform
@@ -69,6 +69,8 @@ struct Frame {
     shading:vec4u,       // enabled lighting features, reserved
     occlusion:vec4f,     // ambient occlusion radius in metres, strength, slices, steps per side
     occlusion_range:vec4f, // fade start and end in metres, largest footprint in pixels, reserved
+    cluster:vec4u,       // light cluster levels, lights per cell, lights assigned, list words
+    cluster_grid:array<vec4f,3>, // per level: origin xz, cell size, half extent
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
