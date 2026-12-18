@@ -1847,3 +1847,5 @@ mod mass_tests;
 mod inertia_tests;
 #[path = "joint_tests.rs"]
 mod joint_tests;
+#[path = "ragdoll_tests.rs"]
+mod ragdoll_tests;

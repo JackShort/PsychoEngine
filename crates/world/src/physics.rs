@@ -15,6 +15,7 @@ mod geometry;
 mod inertia_frame;
 mod joints;
 pub use joints::JointReading;
+pub mod ragdoll;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
