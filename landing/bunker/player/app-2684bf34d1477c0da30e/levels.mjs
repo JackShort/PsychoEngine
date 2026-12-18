@@ -1,0 +1,259 @@
+// Optional worker-side streaming for scripted games. Network and GPU timing
+// are observations only. A level can become active at one recorded tick.
+const message = e => String(e?.message || e)
+const text = bytes => new TextDecoder().decode(bytes)
+const empty = new Uint8Array()
+
+export class LevelStream {
+  constructor(index,files,{asset,send,publish,now,timeoutMs=10000}){
+    const folders=Object.values(index?.scenes||{})
+    if(index?.version!==1 || !folders.length || folders.length>32 ||
+       !Object.hasOwn(index.scenes,index.initial) || index.scenes[index.initial]!=='' ||
+       new Set(folders).size!==folders.length ||
+       folders.some(v=>v!=='' && (typeof v!=='string'||!/^levels\/[0-9a-f]{20}\/$/.test(v)))){
+      throw Error('Invalid level index')
+    }
+    this.index=index
+    this.files=files
+    this.asset=asset
+    this.send=send
+    this.publish=publish
+    this.now=now
+    this.timeoutMs=timeoutMs
+    this.warm=null
+    this.job=null
+  }
+  async fetch(id,controller,job){
+    const started=this.now()
+    const prefix=this.index.scenes[id]
+    if(!Object.hasOwn(this.index.scenes,id) || id!==this.index.initial && !/^levels\/[0-9a-f]{20}\/$/.test(prefix)){
+      throw Error('Unknown level '+id)
+    }
+    const deadline=setTimeout(()=>controller.abort(),this.timeoutMs)
+    const get=(name,optional=false)=>{
+      const key=prefix+name
+      return optional && !this.files[key]?null:this.asset(key,false,controller.signal)
+    }
+    try{
+      const [meta,base,materials,sky]=await Promise.all([
+        get('scenery.json'),get('scenery/foundation.mesh'),get('materials/coarse.mat',true),get('world.sky',true)
+      ])
+      if(controller.signal.aborted)throw Error('Level request timed out')
+      const received=this.now()
+      const raw=text(meta)
+      const scenery=JSON.parse(raw)
+      if(job){
+        job.fetchMs=received-started
+        job.decodeMs=this.now()-received
+        job.bytes=meta.byteLength+base.byteLength+(materials?.byteLength||0)+(sky?.byteLength||0)
+      }
+      return {id,prefix,raw,scenery,base,materials,sky}
+    }catch(error){
+      if(controller.signal.aborted)throw Error('Level request timed out or cancelled')
+      controller.abort()
+      throw error
+    }finally{clearTimeout(deadline)}
+  }
+  report(job,phase,reason=null){
+    const end=this.now()
+    this.send('level',{phase,reason,from:job.from,to:job.to,at:job.at,attempt:job.attempt,
+      elapsedMs:end-job.start,waitMs:job.wait==null?0:end-job.wait,prepareMs:job.prepareMs||0,
+      fetchMs:job.fetchMs||0,decodeMs:job.decodeMs||0,cpuMs:job.cpuMs||0,
+      activateMs:job.activateMs||0,commitMs:job.commitMs||0,
+      ...(job.bytes!=null?{bytes:job.bytes,reused:!!job.reused}:{})})
+  }
+  evict(){
+    const hint=this.warm
+    this.warm=null
+    if(hint){
+      hint.controller?.abort()
+      hint.ready=null
+      if(hint.controller)this.report(hint,'evicted')
+    }
+  }
+  prefetch(game,status){
+    const to=status.cell?.warm
+    if(!to||to===status.id||!Object.hasOwn(this.index.scenes,to)){
+      this.evict()
+      return
+    }
+    if(this.warm?.to===to&&this.warm.from===status.id)return
+    this.evict()
+    const hint=this.warm={from:status.id,to,at:null,start:this.now(),attempt:0}
+    const cap=this.index.cells?.maxBytes
+    const pkg=this.index.cells?.packages?.[to]
+    const folder=this.index.scenes[to]
+    // Price the precise set that fetch() will request. An absent or stale
+    // estimate disables speculation and leaves activation checks intact.
+    const required=['scenery.json','scenery/foundation.mesh','materials/coarse.mat','world.sky']
+      .map(name=>folder+name).filter((name,i)=>i<2||this.files[name])
+    const lengths=required.map(key=>this.files[key]?.bytes)
+    const measured=lengths.every(n=>Number.isSafeInteger(n)&&n>0)
+    hint.bytes=measured?lengths.reduce((sum,n)=>sum+n,0):0
+    if(!Number.isInteger(cap)||cap<1024||cap>64*1024*1024||
+       !Array.isArray(pkg?.foundation)||pkg.foundation.length!==required.length||
+       !required.every(name=>pkg.foundation.includes(name))||
+       !measured||hint.bytes!==pkg.foundationBytes||
+       hint.bytes>cap){
+      this.report(hint,'prefetchSkipped','unverified or over budget')
+      return
+    }
+    this.begin(hint,true)
+    this.prepareSimulation(game,hint)
+  }
+  discard(){
+    this.evict()
+    this.job?.controller?.abort()
+    this.job?.prepared?.free()
+    this.job=null
+  }
+  retry(job,error){
+    if(job!==this.job)return
+    job.ready=null
+    job.retryAt=this.now()+Math.min(8000,1000*job.attempt)
+    this.report(job,'retrying',message(error))
+    if(job.attempt===1)this.send('notice',{text:'Waiting for the next level. Retrying…',reason:message(error)})
+  }
+  begin(job,speculative=false){
+    job.retryAt=null
+    job.controller=new AbortController()
+    job.attempt++
+    this.report(job,speculative?'prefetching':'loading')
+    this.fetch(job.to,job.controller,job).then(bundle=>{
+      if(job===this.warm){job.ready=bundle;this.report(job,'prefetched')}
+      else if(job===this.job){job.ready=bundle;this.report(job,'resident')}
+    }).catch(e=>{
+      if(job===this.warm){job.failed=true;this.report(job,'prefetchFailed',message(e))}
+      else this.retry(job,e)
+    })
+  }
+  observe(game,status){
+    const p=status.pending
+    if(game.ended()){this.discard();return}
+    if(!p){
+      if(this.job)this.discard()
+      this.prefetch(game,status)
+      return
+    }
+    if(this.job && this.job.at===p.at && this.job.to===p.to)return
+    const hint=this.warm
+    if(hint?.controller&&!hint.failed&&hint.to===p.to&&hint.from===status.id){
+      // Promote an in-flight request without starting a second fetch. A late
+      // response can satisfy this job only while it is still the same object.
+      this.warm=null
+      this.discard()
+      this.job=hint
+      hint.at=p.at
+      hint.reused=true
+      this.report(hint,hint.ready?'resident':'loading')
+      return
+    }
+    this.discard()
+    const job=this.job={from:status.id,to:p.to,at:p.at,start:this.now(),attempt:0}
+    if(job.to!==job.from)this.begin(job)
+    // Native runs start a background loader. The browser already has a
+    // dedicated game worker and can prepare while the fetch is in flight.
+    this.prepareSimulation(game,job)
+  }
+  prepareSimulation(game,job){
+    const start=this.now()
+    game.prepareLevel()
+    job.cpuMs=this.now()-start
+  }
+  prepare(renderer,game,bundle){
+    return renderer.prepareLevel(game,bundle.id,bundle.raw,bundle.base,bundle.materials||empty,bundle.sky||empty)
+  }
+  async tick(game,renderer,input,advance){
+    const before=JSON.parse(game.levelStatus())
+    this.observe(game,before)
+    const job=this.job
+    const due=job && job.at===game.tick()+1
+    const key=this.index.cancelInput
+    const cancel=input===undefined?before.cancelling:!!key&&Math.round((input[key]||0)*1000)>0
+    if(job && job.retryAt!=null && job.retryAt<=this.now() && !(due&&cancel))this.begin(job)
+    if(due && !cancel && job.to!==job.from){
+      if(!job.ready){
+        if(job.wait==null){job.wait=this.now();this.report(job,'waiting')}
+        return 'held'
+      }
+      const start=this.now()
+      try{job.prepared=await this.prepare(renderer,game,job.ready)}
+      catch(error){
+        const reason=message(error)
+        if(reason.includes('device_lost')||reason.includes('Device was lost'))throw error
+        job.wait??=start
+        this.retry(job,error)
+        return 'held'
+      }
+      job.prepareMs=this.now()-start
+    }
+    try{
+      const activation=due?this.now():0
+      advance()
+      if(due)job.activateMs=this.now()-activation
+      const after=JSON.parse(game.levelStatus())
+      const changed=before.serial!==after.serial
+      if(changed){
+        if(!due || after.id!==job.to)throw Error('Level boundary mismatch')
+        const commit=this.now()
+        if(job.prepared){
+          const resource=job.prepared
+          job.prepared=null
+          renderer.commitLevel(game,resource)
+        }
+        this.publish(job.ready,game)
+        job.commitMs=this.now()-commit
+        this.report(job,'loaded')
+        this.discard()
+      }else if(job && (due||!after.pending)){
+        this.report(job,after.last?.status||'cancelled',after.last?.reason)
+        this.discard()
+      }
+      this.observe(game,after)
+      return changed?'loaded':'advanced'
+    }catch(error){
+      this.discard()
+      throw error
+    }
+  }
+
+  // Reset, restore and seek are two-phase. Decode and replay on a private
+  // cursor, then replace the old recorder only after required data is valid.
+  async navigate(game,renderer,mutate,beforeCommit){
+    const next=game.navigationCopy()
+    const from=JSON.parse(game.levelStatus()).id
+    let staged=null,job
+    try{
+      mutate(next)
+      const status=JSON.parse(next.levelStatus())
+      let bundle
+      if(status.id!==from){
+        const start=this.now()
+        job={from,to:status.id,at:next.tick(),start,attempt:1,wait:start}
+        this.report(job,'restoring')
+        bundle=await this.fetch(status.id,new AbortController(),job)
+        const prepare=this.now()
+        staged=await this.prepare(renderer,next,bundle)
+        job.prepareMs=this.now()-prepare
+      }
+      beforeCommit?.()
+      const commit=this.now()
+      if(staged){
+        const resource=staged
+        staged=null
+        renderer.commitLevel(next,resource)
+      }
+      this.discard()
+      this.publish(bundle,next)
+      if(job){job.commitMs=this.now()-commit;this.report(job,'restored')}
+      this.observe(next,status)
+      game.free()
+      return next
+    }catch(error){
+      staged?.free()
+      next.free()
+      if(job)this.report(job,'rollback',message(error))
+      throw error
+    }
+  }
+}
