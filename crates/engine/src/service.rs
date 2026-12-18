@@ -123,7 +123,22 @@ impl Service{
         match op{
             "guide"=>return registry::guide(a.opt("topic").unwrap_or("start")),
             "describe"=>return crate::topics::describe(a.text("name")?),
-            "search"=>return registry::search(&a),
+            "search"=>{
+                let mut out=registry::search(&a)?;
+                if a.opt("kind").is_none_or(|k|k=="package"){
+                    let limit=a.int("limit",8)?.clamp(1,20);
+                    if let Ok(pkg)=crate::packages::dispatch(self,"plugin.package.search",&json!({"query":a.text("query")?,"limit":limit}))
+                        && let Some(rows)=pkg.get("rows").and_then(Value::as_array)
+                        && !rows.is_empty()
+                    {
+                        out["packages"]=json!(rows);
+                        out["packagesTotal"]=pkg["total"].clone();
+                    }else{
+                        out["packageSearch"]=json!("plugin.package.search");
+                    }
+                }
+                return Ok(out)
+            }
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":env!("CARGO_PKG_VERSION"),
                 "protocol":world::ENGINE_API,"commands":registry::COMMANDS.len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],

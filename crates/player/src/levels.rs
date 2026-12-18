@@ -49,6 +49,8 @@ impl Game {
             metrics: Vec::new(),
             monitoring: self.monitoring,
             spans: Vec::new(),
+            preview_params: self.preview_params.clone(),
+            sequence: self.sequence.clone(),
         })
     }
 }

@@ -131,8 +131,12 @@ type ActorSnapshot = Data & Partial<BodySnapshot> & {
   tint?:Vec3, emission?:number, opacity?:number, light?:LightSnapshot, emitter?:EmitterSnapshot,
   animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
 }
+interface RuntimeTrigger {
+  name:string, source:"host"|"script"|"sequence", tick:number, count:number, detail?:unknown
+}
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
+  params?:Data, triggers?:RuntimeTrigger[],
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[]},
   plugins?:Record<string,{plugin:string,value:number,output:number[]}>
 }

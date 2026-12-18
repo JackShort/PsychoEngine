@@ -39,6 +39,7 @@ pub const MAX_VERTICES: u64 = 8 * 1024 * 1024;
 pub const MAX_PASSES: usize = 80;
 pub const MAX_RESOURCES: usize = 64;
 pub const FRAME_BYTES: u64 = 400;
+pub const PARAMS_BYTES: u64 = crate::params::GPU_PARAMS_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -665,6 +666,7 @@ impl Graph {
                     }
                     match r {
                         "@clamp" | "@repeat" => (),
+                        "@params" => nbuf += 1,
                         input if material(input).is_some()=>{require("gpu.materials")?;nread+=1;},
                         "@scene" | "@sky" | "@depth" | "@normals" | "@ids" | "@materialIds" => {
                             require("gpu.scene")?;
@@ -790,6 +792,7 @@ fn oe_scene_normal(code:vec4f)->vec3f {
                 "@ids" | "@materialIds" => format!("var {label}:texture_2d<u32>"),
                 "@depth" => format!("var {label}:texture_depth_2d"),
                 "@clamp" | "@repeat" => format!("var {label}:sampler"),
+                "@params" => format!("var<storage,read> {label}:array<vec4f>"),
                 _ => {
                     let resource = self.resources.get(r).ok_or("binding resource missing")?;
                     let qualifier = if mode == Access::Read {

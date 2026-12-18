@@ -44,6 +44,33 @@ pub struct Game{
     renderer_epoch:u32,
     base_revision:String,
     project:Project,run:Run,metrics:Vec<f32>,monitoring:bool,spans:Vec<f64>,
+    preview_params:std::collections::BTreeMap<String,world::ParamValue>,
+    sequence:Option<world::sequence::SequencePlayer>,
+}
+impl Game{
+    #[allow(dead_code)]
+    pub(crate) fn gpu_params(&self,extra:Option<&std::collections::BTreeMap<String,Value>>)->[[f32;4];world::params::GPU_PARAM_SLOTS*2]{
+        let seq_params=self.sequence.as_ref().and_then(world::sequence::SequencePlayer::active_params);
+        if extra.is_none()&&self.preview_params.is_empty()&&seq_params.is_none(){
+            return self.run.gpu_params(None);
+        }
+        let mut merged=seq_params.cloned().unwrap_or_default();
+        for (k,v) in &self.preview_params{
+            merged.insert(k.clone(),v.clone());
+        }
+        if let Some(overrides)=extra
+            && let Some(host)=self.project.game.host()
+        {
+            for (k,v) in overrides{
+                if let Some(spec)=host.params.get(k)
+                    && let Ok(parsed)=spec.parse_value(k,v)
+                {
+                    merged.insert(k.clone(),parsed);
+                }
+            }
+        }
+        self.run.gpu_params(Some(&merged))
+    }
 }
 #[wasm_bindgen]
 impl Game{
@@ -53,11 +80,11 @@ impl Game{
         let project:Project=serde_json::from_str(project).map_err(err)?;
         let mut run=Run::new(&project,code,project.game.seed,PLAYER_NONE).map_err(err)?;
         run.rules.preflight().map_err(err)?;
-        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![]};
+        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
         game.sync_level()?;
         Ok(game)
     }
-    pub fn reset(&mut self,seed:u32,seat:u8)->JsResult<()> { let current=self.edition();self.run.restart(seed,seat).map_err(err)?;self.base_revision=current;self.renderer_epoch=scene_epoch();self.sync_level() }
+    pub fn reset(&mut self,seed:u32,seat:u8)->JsResult<()> { let current=self.edition();self.run.restart(seed,seat).map_err(err)?;self.base_revision=current;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sequence=None;self.sync_level() }
     /// Return a checked binding proposal without changing the simulation.
     pub fn bindings(&self,source:&str,overrides:&str)->JsResult<String>{
         let layout=serde_json::from_str(source).map_err(err)?;
@@ -70,6 +97,41 @@ impl Game{
         let input:serde_json::Value=serde_json::from_str(text).map_err(err)?;
         self.run.control(input).map_err(err)
     }
+    /// Inspect declared runtime parameters, triggers, ranges, GPU slots and live values.
+    pub fn describe_params(&self)->String{
+        let preview=(!self.preview_params.is_empty()).then_some(&self.preview_params);
+        self.run.describe_params(preview).to_string()
+    }
+    /// Return current values, sources, ticks and trigger counters.
+    pub fn params(&self)->String{
+        let preview=(!self.preview_params.is_empty()).then_some(&self.preview_params);
+        self.run.params_snapshot(preview).to_string()
+    }
+    /// Record a typed runtime parameter write in the deterministic input journal for the next tick.
+    pub fn set_param(&mut self,name:&str,value_json:&str)->JsResult<u32>{
+        let value:Value=serde_json::from_str(value_json).map_err(err)?;
+        self.preview_params.remove(name);
+        self.run.set_param(name,value).map_err(err)
+    }
+    /// Apply an immediate presentation-only parameter override for paused frames without mutating committed simulation state.
+    pub fn set_param_preview(&mut self,name:&str,value_json:&str)->JsResult<()>{
+        let value:Value=serde_json::from_str(value_json).map_err(err)?;
+        let host=self.project.game.host().ok_or_else(||err("set_param_preview requires a scripted scene"))?;
+        let spec=host.params.get(name).ok_or_else(||err(format!("unknown runtime parameter {name:?}")))?;
+        if !spec.allows(world::ParamSource::Host){return Err(err(format!("host writer not allowed for parameter {name:?}")))}
+        let parsed=spec.parse_value(name,&value).map_err(err)?;
+        self.preview_params.insert(name.to_string(),parsed);
+        Ok(())
+    }
+    /// Clear one presentation-only parameter override (or all overrides when name is empty).
+    pub fn clear_param_preview(&mut self,name:&str){
+        if name.is_empty(){self.preview_params.clear();}else{self.preview_params.remove(name);}
+    }
+    /// Record a one-shot named trigger in the deterministic input journal for the next tick.
+    pub fn trigger(&mut self,name:&str,detail_json:&str)->JsResult<u32>{
+        let detail:Value=if detail_json.trim().is_empty(){Value::Null}else{serde_json::from_str(detail_json).map_err(err)?};
+        self.run.trigger(name,detail).map_err(err)
+    }
     /// Same pure query methods visible to gameplay. No direct storage access.
     pub fn extension_queries(&self,queries:&str)->JsResult<String>{
         if queries.len()>65536{return Err(err("extensionQueries exceeds 64 KiB"))}
@@ -77,7 +139,67 @@ impl Game{
         self.run.extension_queries(&requests).map(|r|r.to_string()).map_err(err)
     }
     pub fn game_camera(&self,alpha:f32)->String{
+        if let Some(sample)=self.sequence.as_ref().and_then(|s|s.last_sample.as_ref()){
+            return json!(sample.camera).to_string();
+        }
         self.run.state.play.as_ref().map(|g|json!(g.camera.interpolated(&g.previous_camera,alpha.clamp(0.,1.))).to_string()).unwrap_or("null".into())
+    }
+    /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
+    pub fn load_sequence(&mut self,text:&str)->JsResult<String>{
+        let seq:world::sequence::Sequence=serde_json::from_str(text).map_err(err)?;
+        let mut player=world::sequence::SequencePlayer::load(&self.project,seq).map_err(err)?;
+        player.seek_frame(&self.project,&mut self.run,0.0).map_err(err)?;
+        self.sync_level()?;
+        let status=player.status().to_string();
+        self.sequence=Some(player);
+        Ok(status)
+    }
+    pub fn sequence_play(&mut self)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        player.play();
+        Ok(player.status().to_string())
+    }
+    pub fn sequence_pause(&mut self)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        player.pause();
+        Ok(player.status().to_string())
+    }
+    pub fn sequence_set_speed(&mut self,rate:f64)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        player.set_speed(rate).map_err(err)?;
+        Ok(player.status().to_string())
+    }
+    pub fn sequence_set_looping(&mut self,looping:bool)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        player.set_looping(looping);
+        Ok(player.status().to_string())
+    }
+    pub fn sequence_seek(&mut self,seconds:f64)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        let sample=player.seek_seconds(&self.project,&mut self.run,seconds).map_err(err)?;
+        self.sync_level()?;
+        Ok(sample.to_json().to_string())
+    }
+    pub fn sequence_seek_frame(&mut self,frame:f64)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        let sample=player.seek_frame(&self.project,&mut self.run,frame).map_err(err)?;
+        self.sync_level()?;
+        Ok(sample.to_json().to_string())
+    }
+    pub fn sequence_step(&mut self,dt_seconds:f64)->JsResult<String>{
+        let player=self.sequence.as_mut().ok_or_else(||err("no sequence loaded"))?;
+        let sample=player.step(&self.project,&mut self.run,dt_seconds).map_err(err)?;
+        self.sync_level()?;
+        Ok(sample.to_json().to_string())
+    }
+    pub fn sequence_status(&self)->String{
+        match &self.sequence{
+            Some(player)=>player.status().to_string(),
+            None=>json!({"loaded":false}).to_string(),
+        }
+    }
+    pub fn sequence_clear(&mut self){
+        self.sequence=None;
     }
     pub fn command(&mut self,text:&str)->JsResult<u32>{
         let cmd:Command=serde_json::from_str(text).map_err(err)?;
@@ -112,7 +234,7 @@ impl Game{
     pub fn seek(&mut self,tick:u32)->JsResult<u32>{let tick=self.run.seek(tick).map_err(err)?;self.sync_level()?;Ok(tick)}
     pub fn restore(&mut self,text:&str)->JsResult<()>{
         let r:Recording=serde_json::from_str(text).map_err(err)?;
-        self.run.restore_known(&r).map_err(err)?;self.renderer_epoch=scene_epoch();self.sync_level()
+        self.run.restore_known(&r).map_err(err)?;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()
     }
     pub fn save(&self)->String{serde_json::to_string(&self.run.recording()).unwrap()}
     pub fn status(&self)->String{serde_json::to_string(&self.run.inspect()).unwrap()}

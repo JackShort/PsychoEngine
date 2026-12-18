@@ -25,6 +25,19 @@ For existing work use `pe session.list` and attach. Connect the `psychoengine` M
 
 Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable styles, or `pe guide packages` to inspect available plugin capabilities and permissions. Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
 
+### Quick task-to-tool map
+
+| Goal | Existing operations / guides |
+| --- | --- |
+| Undo or roll back | `tx.stage`/`tx.commit`, `revision.revert`, `scene.undo()`, `models.swap`/`plugin.swap` rollback receipts, `run.snapshot`/`run.seek` |
+| Live edit / hot reload | `models.swap`, `plugin.swap`, `ui.reload`, `run.reload`, `run.intervene` (see `guide models`, `guide plugins`, `docs/live.md`) |
+| Runtime controls & GPU data | `game.play` `params`/`controls`/`uiEvents`, GPU channels (`docs/extension-gpu.md`), `soundParameter` |
+| Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff` (`guide cinema`, `guide directing`) |
+| Visual & look-dev diagnostics | `view.diagnose`, `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
+| Blender / glTF / FBX models | `asset.import`, `models.prepare`, `models.replace`, `models.swap` (`guide models`) |
+| First-party packages & native tools | `pe plugin search <term>`, `pe plugin inspect`, `guide packages`, `guide native` (operator-approved CPU extensions) |
+| Source checkout freshness | Check `checkout.binaryStale` / `checkout.playerStale` in `./pe doctor`; rebuild with `./scripts/build.sh` if stale |
+
 ## Iterate visually
 
 Write a Psychoscript function body in a .psy file. Run `pe --session "$SID" script.run light.psy --key light-1`. Use one studio per program. This example leaves the project restored.

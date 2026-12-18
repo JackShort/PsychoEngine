@@ -65,9 +65,63 @@ impl Run{
         self.keys.retain(|_,t|*t<=tick);
         self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
     }
-    if current.controls==held&&input.get("uiEvents").is_none(){return Ok(tick)}
+    if current.controls==held&&input.get("uiEvents").is_none()&&input.get("params").is_none()&&input.get("triggers").is_none(){return Ok(tick)}
     let next=tick+1;
-    self.enqueue(Command{action:Action::Input,seat:0,id:format!("axes-{next}"),input,..Default::default()})
+    let seq=self.inputs.get(&next).map_or(0,Vec::len);
+    let id=if seq==0{format!("axes-{next}")}else{format!("axes-{next}-{seq}")};
+    self.enqueue(Command{action:Action::Input,seat:0,id,input,..Default::default()})
+ }
+ pub fn set_param(&mut self,name:&str,value:Value)->Result<u32>{
+    let stage=self.nav.stage.as_deref().ok_or("set_param requires a scripted scene")?;
+    let spec=stage.param_specs.get(name).ok_or_else(||format!("unknown runtime parameter {name:?}"))?;
+    if !spec.allows(crate::params::ParamSource::Host){return Err(format!("host writer not allowed for parameter {name:?}"))}
+    let parsed=spec.parse_value(name,&value)?;
+    if self.state.result.is_some(){return Err("match_finished".into())}
+    let tick=self.state.tick;
+    if tick<self.horizon{
+        self.inputs.retain(|&t,_|t<=tick);
+        self.keys.retain(|_,t|*t<=tick);
+        self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
+    }
+    let next=tick+1;
+    let seq=self.inputs.get(&next).map_or(0,Vec::len);
+    self.enqueue(Command{
+        action:Action::Input,seat:0,id:format!("param-{next}-{seq}"),
+        input:serde_json::json!({"params":{name:parsed.to_json()}}),..Default::default()
+    })
+ }
+ pub fn trigger(&mut self,name:&str,detail:Value)->Result<u32>{
+    let stage=self.nav.stage.as_deref().ok_or("trigger requires a scripted scene")?;
+    let spec=stage.trigger_specs.get(name).ok_or_else(||format!("unknown runtime trigger {name:?}"))?;
+    if !spec.allows(crate::params::ParamSource::Host){return Err(format!("host writer not allowed for trigger {name:?}"))}
+    if detail.to_string().len()>1024{return Err(format!("trigger {name:?} detail exceeds 1024 bytes"))}
+    if self.state.result.is_some(){return Err("match_finished".into())}
+    let tick=self.state.tick;
+    if tick<self.horizon{
+        self.inputs.retain(|&t,_|t<=tick);
+        self.keys.retain(|_,t|*t<=tick);
+        self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
+    }
+    let next=tick+1;
+    let seq=self.inputs.get(&next).map_or(0,Vec::len);
+    self.enqueue(Command{
+        action:Action::Input,seat:0,id:format!("trigger-{next}-{seq}"),
+        input:serde_json::json!({"triggers":[{"name":name,"detail":detail}]}),..Default::default()
+    })
+ }
+ pub fn describe_params(&self,preview:Option<&BTreeMap<String,crate::params::ParamValue>>)->Value{
+    let Some(stage)=self.nav.stage.as_deref() else{return serde_json::json!({"params":{},"triggers":{},"gpuBinding":"@params","gpuParamSlots":crate::params::GPU_PARAM_SLOTS,"gpuTriggerOffset":crate::params::GPU_PARAM_SLOTS})};
+    let empty=crate::params::RuntimeParams::default();
+    let active=self.state.play.as_ref().map_or(&empty,|p|&p.params);
+    active.describe(&stage.param_specs,&stage.trigger_specs,preview)
+ }
+ pub fn params_snapshot(&self,preview:Option<&BTreeMap<String,crate::params::ParamValue>>)->Value{
+    let empty=crate::params::RuntimeParams::default();
+    self.state.play.as_ref().map_or(&empty,|p|&p.params).snapshot(preview)
+ }
+ pub fn gpu_params(&self,preview:Option<&BTreeMap<String,crate::params::ParamValue>>)->[[f32;4];crate::params::GPU_PARAM_SLOTS*2]{
+    let empty=crate::params::RuntimeParams::default();
+    self.state.play.as_ref().map_or(&empty,|p|&p.params).pack_gpu(self.state.tick,preview)
  }
  pub fn enqueue(&mut self,mut input:Command)->Result<u32>{
     if input.action==Action::Input{

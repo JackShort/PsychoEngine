@@ -1,0 +1,944 @@
+//! Portable real-time and headless evaluator for PsychoEngine v1 film sequences.
+//! Shares the same shot, track, Hermite interpolation, speed-ramp and parameter
+//! model as offline film so one authored sequence evaluates identically across
+//! browser playback, headless simulation, and offline rendering.
+use crate::{ParamSource, ParamSpec, ParamValue, Project, Result, Run, TriggerSpec};
+use glam::{DQuat, DVec3, DVec4};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn one() -> f64 {
+    1.
+}
+fn rate() -> [u32; 2] {
+    [24, 1]
+}
+fn sensor() -> f64 {
+    36.
+}
+fn default_crop() -> [f64; 4] {
+    [0., 0., 1., 1.]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sequence {
+    pub version: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "rate")]
+    pub fps: [u32; 2],
+    #[serde(default = "sensor", alias = "sensorWidthMm")]
+    pub sensor_mm: f64,
+    #[serde(default = "default_crop")]
+    pub crop: [f64; 4],
+    #[serde(default)]
+    pub aspect: Option<[u32; 2]>,
+    #[serde(default)]
+    pub start_tick: f64,
+    pub shots: Vec<Shot>,
+    #[serde(default)]
+    pub cues: Vec<Cue>,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    #[serde(default)]
+    pub triggers: Vec<SequenceTrigger>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub frame: u32,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cue {
+    pub frame: u32,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default = "one")]
+    pub gain: f64,
+    #[serde(default = "one")]
+    pub pitch: f64,
+    #[serde(default)]
+    pub bus: Option<String>,
+    #[serde(default)]
+    pub at: Option<[f32; 3]>,
+    #[serde(default)]
+    pub caption: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SequenceTrigger {
+    pub frame: u32,
+    pub name: String,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shot {
+    pub id: String,
+    pub range: [u32; 2],
+    #[serde(default)]
+    pub camera: Option<String>,
+    #[serde(default)]
+    pub start_tick: Option<f64>,
+    #[serde(default = "one")]
+    pub speed: f64,
+    #[serde(default)]
+    pub mute_events: bool,
+    #[serde(default)]
+    pub dissolve: u32,
+    #[serde(default)]
+    pub tracks: BTreeMap<String, Track>,
+    #[serde(default)]
+    pub actors: BTreeMap<String, Actor>,
+    #[serde(default)]
+    pub params: BTreeMap<String, Track>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Actor {
+    #[serde(default)]
+    pub clip: Option<String>,
+    #[serde(default)]
+    pub tracks: BTreeMap<String, Track>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Track {
+    Constant(Number),
+    Animated(Curve),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Number {
+    Scalar(f64),
+    Pair([f64; 2]),
+    Vector([f64; 3]),
+    Rotation([f64; 4]),
+}
+
+impl Number {
+    pub fn dim(self) -> u8 {
+        match self {
+            Self::Scalar(_) => 1,
+            Self::Pair(_) => 2,
+            Self::Vector(_) => 3,
+            Self::Rotation(_) => 4,
+        }
+    }
+    pub fn unpack(self) -> DVec4 {
+        match self {
+            Self::Scalar(x) => DVec4::splat(x),
+            Self::Pair([x, y]) => DVec4::new(x, y, 0., 0.),
+            Self::Vector([x, y, z]) => DVec4::new(x, y, z, 0.),
+            Self::Rotation(r) => DVec4::from_array(r),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    #[serde(alias = "step")]
+    Hold,
+    #[default]
+    Linear,
+    Cubic,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Curve {
+    #[serde(default)]
+    pub interpolation: Mode,
+    pub keys: Vec<Key>,
+    #[serde(default)]
+    pub additive: Vec<Layer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    pub weight: f64,
+    #[serde(default)]
+    pub interpolation: Mode,
+    pub keys: Vec<Key>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Key {
+    pub frame: u32,
+    pub value: Number,
+    #[serde(default)]
+    pub interpolation: Option<Mode>,
+    #[serde(default)]
+    pub in_tangent: Option<Number>,
+    #[serde(default)]
+    pub out_tangent: Option<Number>,
+}
+
+fn quat(v: DVec4) -> DQuat {
+    DQuat::from_array(v.to_array()).normalize()
+}
+
+fn eval_keys(keys: &[Key], default: Mode, t: f64, is_rotation: bool) -> DVec4 {
+    let end = keys.partition_point(|k| k.frame as f64 <= t);
+    if end == 0 {
+        return keys[0].value.unpack();
+    }
+    let a = &keys[end - 1];
+    let v = a.value.unpack();
+    let mode = a.interpolation.unwrap_or(default);
+    if end == keys.len() || mode == Mode::Hold {
+        return v;
+    }
+    let b = &keys[end];
+    let w = b.value.unpack();
+    let length = (b.frame - a.frame) as f64;
+    let u = (t - a.frame as f64) / length;
+    let ease = u * u * (3. - 2. * u);
+    if is_rotation && a.value.dim() == 4 {
+        let rotation = quat(v).slerp(quat(w), if mode == Mode::Cubic { ease } else { u });
+        return DVec4::from_array(rotation.to_array());
+    }
+    if mode == Mode::Linear {
+        return v.lerp(w, u);
+    }
+    let out = a.out_tangent.map_or(DVec4::ZERO, Number::unpack);
+    let input = b.in_tangent.map_or(DVec4::ZERO, Number::unpack);
+    v.lerp(w, ease) + length * (out * u * (u - 1.).powi(2) + input * u * u * (u - 1.))
+}
+
+impl Track {
+    pub fn value(&self, t: f64) -> DVec4 {
+        self.sample_value(t, true)
+    }
+    pub fn param_value(&self, t: f64) -> DVec4 {
+        self.sample_value(t, false)
+    }
+    fn sample_value(&self, t: f64, is_rotation: bool) -> DVec4 {
+        let Self::Animated(curve) = self else {
+            let Self::Constant(n) = self else {
+                unreachable!()
+            };
+            return n.unpack();
+        };
+        let mut v = eval_keys(&curve.keys, curve.interpolation, t, is_rotation);
+        for layer in &curve.additive {
+            let add = eval_keys(&layer.keys, layer.interpolation, t, is_rotation);
+            if is_rotation && curve.keys[0].value.dim() == 4 {
+                let q = quat(v) * DQuat::IDENTITY.slerp(quat(add), layer.weight);
+                v = DVec4::from_array(q.normalize().to_array());
+            } else {
+                v += add * layer.weight;
+            }
+        }
+        v
+    }
+    fn validate(&self, range: [u32; 2], dim: u8, is_rotation: bool) -> Result<()> {
+        let check = |n: Number, tangent: bool| -> Result<()> {
+            if n.dim() != dim {
+                return Err(format!("expected {dim} numeric components"));
+            }
+            if !n.unpack().is_finite() || n.unpack().abs().max_element() > 1e6 {
+                return Err("value outside numeric budget".into());
+            }
+            if is_rotation {
+                if tangent {
+                    return Err("rotation uses shortest-arc interpolation without tangents".into());
+                }
+                if (n.unpack().length() - 1.).abs() >= 0.001 {
+                    return Err("expected a unit quaternion".into());
+                }
+            }
+            Ok(())
+        };
+        let check_keys = |keys: &[Key]| -> Result<()> {
+            if !(1..=4096).contains(&keys.len()) {
+                return Err("expected 1–4096 keys".into());
+            }
+            let mut prev = None;
+            for k in keys {
+                if !(range[0]..=range[1]).contains(&k.frame) {
+                    return Err(format!("key at frame {} lies outside shot", k.frame));
+                }
+                if prev.is_some_and(|p| p >= k.frame) {
+                    return Err(format!("keys must be strictly ordered at frame {}", k.frame));
+                }
+                check(k.value, false)?;
+                for n in [k.in_tangent, k.out_tangent].into_iter().flatten() {
+                    check(n, true)?;
+                }
+                prev = Some(k.frame);
+            }
+            Ok(())
+        };
+        match self {
+            Self::Constant(n) => check(*n, false),
+            Self::Animated(c) => {
+                check_keys(&c.keys)?;
+                if c.additive.len() > 8 {
+                    return Err("at most eight additive layers".into());
+                }
+                for layer in &c.additive {
+                    if !(0.0..=1.0).contains(&layer.weight) {
+                        return Err("layer weight must be 0–1".into());
+                    }
+                    check_keys(&layer.keys)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Integrate `tracks.speed` continuously using exact 2-point Gauss-Legendre quadrature
+/// per frame interval (exact for cubic Hermite speed curves).
+fn integrate_speed(track: &Track, start_frame: f64, target_frame: f64) -> f64 {
+    if (target_frame - start_frame).abs() < 1e-12 {
+        return 0.0;
+    }
+    let sign = if target_frame >= start_frame { 1.0 } else { -1.0 };
+    let lo = start_frame.min(target_frame);
+    let hi = start_frame.max(target_frame);
+    let steps = ((hi - lo).ceil() as usize).max(1).min(4096);
+    let h = (hi - lo) / steps as f64;
+    let g = 0.5 / 3.0_f64.sqrt();
+    let mut sum = 0.0;
+    for i in 0..steps {
+        let mid = lo + (i as f64 + 0.5) * h;
+        let a = track.value(mid - g * h).x;
+        let b = track.value(mid + g * h).x;
+        sum += 0.5 * (a + b) * h;
+    }
+    sum * sign
+}
+
+impl Shot {
+    pub fn number(&self, key: &str, t: f64, default: f64) -> f64 {
+        self.tracks.get(key).map_or(default, |c| c.value(t).x)
+    }
+    pub fn vector(&self, key: &str, t: f64, default: DVec3) -> DVec3 {
+        self.tracks
+            .get(key)
+            .map_or(default, |c| c.value(t).truncate())
+    }
+    pub fn origin(&self, seq: &Sequence) -> f64 {
+        self.start_tick
+            .unwrap_or_else(|| seq.start_tick + seq.ticks(self.range[0] as f64))
+    }
+    pub fn take_tick(&self, seq: &Sequence, frame: f64) -> f64 {
+        let distance = if let Some(track) = self.tracks.get("speed") {
+            seq.ticks(integrate_speed(track, self.range[0] as f64, frame))
+        } else {
+            seq.ticks(frame - self.range[0] as f64) * self.speed
+        };
+        (self.origin(seq) + distance).max(0.0)
+    }
+}
+
+impl Sequence {
+    pub fn fps_f64(&self) -> f64 {
+        self.fps[0] as f64 / self.fps[1] as f64
+    }
+    pub fn ticks(&self, frames: f64) -> f64 {
+        frames * self.fps[1] as f64 * crate::HZ as f64 / self.fps[0] as f64
+    }
+    pub fn end_frame(&self) -> u32 {
+        self.shots.last().map_or(0, |s| s.range[1])
+    }
+    pub fn duration_seconds(&self) -> f64 {
+        self.end_frame() as f64 / self.fps_f64()
+    }
+    pub fn frame_from_seconds(&self, seconds: f64) -> f64 {
+        (seconds * self.fps_f64()).clamp(0.0, self.end_frame() as f64)
+    }
+    pub fn seconds_from_frame(&self, frame: f64) -> f64 {
+        frame / self.fps_f64()
+    }
+    pub fn validate(&self, project: &Project) -> Result<()> {
+        if self.version != 1 {
+            return Err("expected sequence version 1".into());
+        }
+        let [n, d] = self.fps;
+        if d == 0 || d > 100_000 || n < d || n > 120 * d {
+            return Err("fps is a rational pair from 1 to 120 fps".into());
+        }
+        if !(1..=256).contains(&self.shots.len()) {
+            return Err("expected 1–256 shots".into());
+        }
+        if !(4.0..=120.0).contains(&self.sensor_mm) {
+            return Err("sensorMm outside 4–120 mm".into());
+        }
+        let param_specs = project.game.host().map(|h| &h.params);
+        let trig_specs = project.game.host().map(|h| &h.triggers);
+        let mut ids = BTreeSet::new();
+        let mut end = 0u32;
+        for (i, shot) in self.shots.iter().enumerate() {
+            if !crate::valid_id(&shot.id) || !ids.insert(&shot.id) {
+                return Err(format!("invalid or repeated shot {}", shot.id));
+            }
+            let [start, next] = shot.range;
+            if start.checked_add(shot.dissolve) != Some(end)
+                || next <= end
+                || (i > 0 && start <= self.shots[i - 1].range[0])
+                || (i >= 2 && start < self.shots[i - 2].range[1])
+            {
+                return Err(format!(
+                    "shot {} must cover frame {end} without gaps or undeclared overlap",
+                    shot.id
+                ));
+            }
+            if !(-8.0000001..=8.0000001).contains(&shot.speed) {
+                return Err(format!("shot {} speed outside -8..8", shot.id));
+            }
+            if shot.speed <= 0.0 && !shot.mute_events && !shot.tracks.contains_key("speed") {
+                return Err(format!("shot {} requires muteEvents=true for hold or reverse", shot.id));
+            }
+            if !shot.params.is_empty() {
+                let specs = param_specs.ok_or("parameter tracks require a scripted host")?;
+                for (name, track) in &shot.params {
+                    let spec = specs
+                        .get(name)
+                        .ok_or_else(|| format!("unknown runtime parameter {name}"))?;
+                    if !spec.allows(ParamSource::Sequence) {
+                        return Err(format!("sequence writer not allowed for parameter {name}"));
+                    }
+                    track
+                        .validate(shot.range, spec.kind.dim(), false)
+                        .map_err(|e| format!("shot {} param {name}: {e}", shot.id))?;
+                }
+            }
+            for (k, track) in &shot.tracks {
+                let (dim, is_rot) = match k.as_str() {
+                    "eye" | "target" | "sun" | "focusOffset" | "grade.gain" | "grade.lift"
+                    | "grade.whiteBalance" => (3, false),
+                    "rotation" => (4, true),
+                    _ => (1, false),
+                };
+                track
+                    .validate(shot.range, dim, is_rot)
+                    .map_err(|e| format!("shot {} track {k}: {e}", shot.id))?;
+            }
+            for (id, actor) in &shot.actors {
+                for (k, track) in &actor.tracks {
+                    let (dim, is_rot) = match k.as_str() {
+                        "translation" | "scale" | "tint" => (3, false),
+                        "rotation" => (4, true),
+                        _ => (1, false),
+                    };
+                    track
+                        .validate(shot.range, dim, is_rot)
+                        .map_err(|e| format!("shot {} actor {id}.{k}: {e}", shot.id))?;
+                }
+            }
+            end = next;
+        }
+        if self.cues.len() > 4096 || self.markers.len() > 4096 || self.triggers.len() > 4096 {
+            return Err("too many cues, markers or triggers".into());
+        }
+        for trig in &self.triggers {
+            if trig.frame >= end {
+                return Err(format!("trigger {} at frame {} outside sequence", trig.name, trig.frame));
+            }
+            let specs = trig_specs.ok_or("sequence triggers require a scripted host")?;
+            let spec = specs
+                .get(&trig.name)
+                .ok_or_else(|| format!("unknown runtime trigger {}", trig.name))?;
+            if !spec.allows(ParamSource::Sequence) {
+                return Err(format!("sequence writer not allowed for trigger {}", trig.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn active_views(&self, frame: f64) -> Vec<(&Shot, f64)> {
+        let clamped = frame.clamp(0.0, (self.end_frame() as f64 - 1e-6).max(0.0));
+        let mut views = self
+            .shots
+            .iter()
+            .filter(|s| clamped >= s.range[0] as f64 && clamped < s.range[1] as f64)
+            .map(|s| (s, 1.0))
+            .collect::<Vec<_>>();
+        if views.is_empty()
+            && let Some(last) = self.shots.last()
+        {
+            views.push((last, 1.0));
+        }
+        if views.len() == 2 {
+            let b = views[1].0;
+            let w = ((clamped - b.range[0] as f64) / b.dissolve.max(1) as f64).clamp(0.0, 1.0);
+            views[0].1 = 1.0 - w;
+            views[1].1 = w;
+        }
+        views
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SequenceSample {
+    pub frame: f64,
+    pub seconds: f64,
+    pub shot: String,
+    pub take_tick: f64,
+    pub tick: u32,
+    pub alpha: f32,
+    pub camera: crate::Lens,
+    pub lighting: Value,
+    pub params: BTreeMap<String, ParamValue>,
+    pub actors: BTreeMap<String, Value>,
+    pub cues: Vec<Cue>,
+    pub markers: Vec<Marker>,
+    pub triggers: Vec<SequenceTrigger>,
+}
+
+impl SequenceSample {
+    pub fn to_json(&self) -> Value {
+        let params: serde_json::Map<String, Value> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_json()))
+            .collect();
+        json!({
+            "frame": self.frame,
+            "seconds": self.seconds,
+            "shot": self.shot,
+            "takeTick": self.take_tick,
+            "tick": self.tick,
+            "alpha": self.alpha,
+            "camera": self.camera,
+            "lighting": self.lighting,
+            "params": params,
+            "actors": self.actors,
+            "cues": self.cues,
+            "markers": self.markers,
+            "triggers": self.triggers,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SequencePlayer {
+    pub sequence: Sequence,
+    pub frame: f64,
+    pub playing: bool,
+    pub rate: f64,
+    pub looping: bool,
+    pub last_sample: Option<SequenceSample>,
+}
+
+impl SequencePlayer {
+    pub fn load(project: &Project, sequence: Sequence) -> Result<Self> {
+        sequence.validate(project)?;
+        Ok(Self {
+            sequence,
+            frame: 0.0,
+            playing: false,
+            rate: 1.0,
+            looping: false,
+            last_sample: None,
+        })
+    }
+
+    pub fn play(&mut self) {
+        self.playing = true;
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+    }
+
+    pub fn set_speed(&mut self, rate: f64) -> Result<()> {
+        if !rate.is_finite() || !(-8.0..=8.0).contains(&rate) {
+            return Err("sequence speed must be between -8 and 8".into());
+        }
+        self.rate = rate;
+        Ok(())
+    }
+
+    pub fn set_looping(&mut self, looping: bool) {
+        self.looping = looping;
+    }
+
+    /// Evaluate the sequence at `frame` without advancing playback state.
+    pub fn evaluate(&self, project: &Project, run: &Run, frame: f64) -> Result<SequenceSample> {
+        let end = self.sequence.end_frame() as f64;
+        let t = frame.clamp(0.0, end);
+        let views = self.sequence.active_views(t);
+        let (shot, _) = views
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or("empty sequence")?;
+        let take_tick = shot.take_tick(&self.sequence, t);
+        let tick = take_tick.floor() as u32;
+        let alpha = (take_tick - f64::from(tick)).clamp(0.0, 1.0) as f32;
+
+        // Compute camera lens matching cinema::clock
+        let aspect = self
+            .sequence
+            .aspect
+            .map_or(16.0 / 9.0, |[w, h]| w as f64 / h as f64);
+        let sensor_height =
+            self.sequence.sensor_mm * (self.sequence.crop[2] - self.sequence.crop[0]) / aspect;
+        let mut eye = DVec3::new(0., 4., 7.);
+        let mut target = DVec3::ZERO;
+        let mut fov = 49.0_f64;
+        let mut roll = 0.0_f64;
+        if let Some(cam_id) = shot.camera.as_deref() {
+            if cam_id == "game"
+                && let Some(play) = &run.state.play
+            {
+                let lens = play.camera.interpolated(&play.previous_camera, alpha);
+                eye = glam::Vec3::from_array(lens.eye).as_dvec3();
+                target = glam::Vec3::from_array(lens.target).as_dvec3();
+                fov = f64::from(lens.fov);
+                roll = f64::from(lens.roll);
+            } else if let Some(ent) = project.by_id(cam_id)
+                && let Some(cam) = &ent.components.camera
+            {
+                eye = glam::Vec3::from_array(project.position(ent)).as_dvec3();
+                target = glam::Vec3::from_array(cam.target).as_dvec3();
+                fov = f64::from(cam.fov);
+            }
+        }
+        if shot.tracks.contains_key("eye") {
+            eye = shot.vector("eye", t, eye);
+        }
+        if let Some(rot_track) = shot.tracks.get("rotation") {
+            let q = quat(rot_track.value(t));
+            target = eye + q * DVec3::NEG_Z;
+        } else if shot.tracks.contains_key("target") {
+            target = shot.vector("target", t, target);
+        }
+        if shot.tracks.contains_key("focalMm") {
+            let focal = shot.number("focalMm", t, 35.0).clamp(4.0, 400.0);
+            let crop_h = (self.sequence.crop[3] - self.sequence.crop[1]).max(0.01);
+            fov = (2.0 * (0.5 * sensor_height / (crop_h * focal)).atan()).to_degrees();
+        } else if shot.tracks.contains_key("fov") {
+            fov = shot.number("fov", t, fov);
+        }
+        roll = shot.number("roll", t, roll);
+        let focus = shot.number("focusMeters", t, 0.0).max(0.0);
+        let camera = crate::Lens {
+            eye: eye.as_vec3().to_array(),
+            target: target.as_vec3().to_array(),
+            fov: fov.clamp(5.0, 155.0) as f32,
+            roll: roll as f32,
+            cut: false,
+            focus: focus as f32,
+            grade: None,
+            optics: None,
+            arm: None,
+        };
+        camera.validate()?;
+
+        let env = &project.game.environment;
+        let sun = shot.vector("sun", t, glam::Vec3::from_array(env.sun).as_dvec3());
+        let lighting = json!({
+            "sun": if sun.length() > 1e-4 { sun.normalize().to_array() } else { env.sun.map(f64::from) },
+            "strength": shot.number("strength", t, f64::from(env.sun_strength)),
+            "rain": shot.number("rain", t, f64::from(env.rain)),
+            "wind": shot.number("wind", t, f64::from(env.wind)),
+            "fog": shot.number("fog", t, f64::from(env.fog)),
+            "exposure": shot.number("exposure", t, f64::from(env.exposure)),
+        });
+
+        let mut params = BTreeMap::new();
+        if let Some(host) = project.game.host() {
+            for (name, track) in &shot.params {
+                if let Some(spec) = host.params.get(name) {
+                    let val = ParamValue::from_dvec4(spec.kind, track.param_value(t));
+                    let parsed = spec.parse_value(name, &val.to_json())?;
+                    params.insert(name.clone(), parsed);
+                }
+            }
+        }
+
+        let mut actors = BTreeMap::new();
+        for (id, layer) in &shot.actors {
+            let mut obj = serde_json::Map::new();
+            if let Some(clip) = &layer.clip {
+                obj.insert("clip".into(), json!(clip));
+            }
+            for (k, track) in &layer.tracks {
+                let v = track.value(t);
+                let j = match k.as_str() {
+                    "translation" | "scale" | "tint" => json!([v.x, v.y, v.z]),
+                    "rotation" => json!(quat(v).to_array()),
+                    _ => json!(v.x),
+                };
+                obj.insert(k.clone(), j);
+            }
+            actors.insert(id.clone(), Value::Object(obj));
+        }
+
+        Ok(SequenceSample {
+            frame: t,
+            seconds: self.sequence.seconds_from_frame(t),
+            shot: shot.id.clone(),
+            take_tick,
+            tick,
+            alpha,
+            camera,
+            lighting,
+            params,
+            actors,
+            cues: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    fn sync_run(&self, run: &mut Run, sample: &SequenceSample) -> Result<()> {
+        let target_tick = sample.take_tick.ceil() as u32;
+        if target_tick == run.state.tick {
+            return Ok(());
+        }
+        if target_tick < run.state.tick {
+            run.seek(target_tick)?;
+        } else if target_tick <= run.horizon {
+            run.seek(target_tick)?;
+        } else {
+            let limit = run.state.limit;
+            let clamped = target_tick.min(limit);
+            if clamped > run.state.tick {
+                run.advance(clamped - run.state.tick)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Seek to an exact sequence time in seconds without firing intermediate cues.
+    pub fn seek_seconds(&mut self, project: &Project, run: &mut Run, seconds: f64) -> Result<SequenceSample> {
+        let frame = self.sequence.frame_from_seconds(seconds);
+        self.seek_frame(project, run, frame)
+    }
+
+    /// Seek to an exact fractional frame without firing intermediate cues.
+    pub fn seek_frame(&mut self, project: &Project, run: &mut Run, frame: f64) -> Result<SequenceSample> {
+        if !frame.is_finite() {
+            return Err("sequence seek frame must be finite".into());
+        }
+        self.frame = frame.clamp(0.0, self.sequence.end_frame() as f64);
+        let pre = self.evaluate(project, run, self.frame)?;
+        self.sync_run(run, &pre)?;
+        let sample = self.evaluate(project, run, self.frame)?;
+        self.last_sample = Some(sample.clone());
+        Ok(sample)
+    }
+
+    /// Advance the sequence by `dt_seconds`, firing cues/markers/triggers crossed
+    /// in `(prev, next]` (forward) or `[next, prev)` (reverse unless `muteEvents`).
+    pub fn step(&mut self, project: &Project, run: &mut Run, dt_seconds: f64) -> Result<SequenceSample> {
+        if !dt_seconds.is_finite() || dt_seconds < 0.0 || dt_seconds > 10.0 {
+            return Err("sequence dt must be between 0 and 10 seconds".into());
+        }
+        let end = self.sequence.end_frame() as f64;
+        let prev = self.frame;
+        if self.playing && dt_seconds > 0.0 && self.rate != 0.0 && end > 0.0 {
+            let mut next = prev + dt_seconds * self.sequence.fps_f64() * self.rate;
+            if self.looping {
+                next = next.rem_euclid(end);
+            } else if next >= end {
+                next = end;
+                self.playing = false;
+            } else if next <= 0.0 {
+                next = 0.0;
+                self.playing = false;
+            }
+            self.frame = next;
+        }
+        let pre = self.evaluate(project, run, self.frame)?;
+        self.sync_run(run, &pre)?;
+        let mut sample = self.evaluate(project, run, self.frame)?;
+
+        // Collect events crossed during this step
+        if (self.frame - prev).abs() > 1e-12 {
+            let forward = self.frame > prev;
+            let muted = self
+                .sequence
+                .active_views(self.frame)
+                .first()
+                .is_some_and(|(s, _)| s.mute_events);
+            let crossed = |f: u32| {
+                let x = f as f64;
+                if forward {
+                    x > prev && x <= self.frame
+                } else {
+                    !muted && x >= self.frame && x < prev
+                }
+            };
+            for cue in &self.sequence.cues {
+                if crossed(cue.frame) {
+                    sample.cues.push(cue.clone());
+                }
+            }
+            for marker in &self.sequence.markers {
+                if crossed(marker.frame) {
+                    sample.markers.push(marker.clone());
+                }
+            }
+            for trig in &self.sequence.triggers {
+                if crossed(trig.frame) {
+                    sample.triggers.push(trig.clone());
+                }
+            }
+        }
+        self.last_sample = Some(sample.clone());
+        Ok(sample)
+    }
+
+    pub fn active_params(&self) -> Option<&BTreeMap<String, ParamValue>> {
+        self.last_sample
+            .as_ref()
+            .filter(|s| !s.params.is_empty())
+            .map(|s| &s.params)
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "loaded": true,
+            "title": self.sequence.title,
+            "playing": self.playing,
+            "frame": self.frame,
+            "seconds": self.sequence.seconds_from_frame(self.frame),
+            "durationFrames": self.sequence.end_frame(),
+            "durationSeconds": self.sequence.duration_seconds(),
+            "fps": self.sequence.fps,
+            "rate": self.rate,
+            "looping": self.looping,
+            "sample": self.last_sample.as_ref().map(SequenceSample::to_json),
+        })
+    }
+}
+
+pub fn param_specs_from(project: &Project) -> Option<&BTreeMap<String, ParamSpec>> {
+    project.game.host().map(|h| &h.params)
+}
+pub fn trigger_specs_from(project: &Project) -> Option<&BTreeMap<String, TriggerSpec>> {
+    project.game.host().map(|h| &h.triggers)
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod tests {
+    use super::*;
+    use crate::{Play, Terrain, cook_rules, fixtures};
+
+    fn test_world() -> (Project, Run) {
+        let mut p = fixtures::example();
+        p.game.armies.clear();
+        let mut play = Play::default();
+        play.params.insert(
+            "fuse.progress".into(),
+            serde_json::from_value(json!({"type":"number","default":0.0,"min":0.0,"max":1.0,"slot":0})).unwrap(),
+        );
+        play.triggers.insert(
+            "explosion".into(),
+            serde_json::from_value(json!({"description":"Detonate","slot":0})).unwrap(),
+        );
+        p.game.play = Some(play);
+        p.game.terrain = Some(Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": [
+                {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+                {"id":"mover","name":"Actor","components":{"Driver":{"data":{"rate":1}}}}
+            ]
+        }))
+        .unwrap();
+        let src = "return {step(f){return {state:{t:f.tick}}}}";
+        p.scripts.insert(p.game.rules.clone(), src.into());
+        let run = Run::new(&p, &cook_rules(src).unwrap(), 17, 0).unwrap();
+        (p, run)
+    }
+
+    #[test]
+    fn realtime_sequence_hold_seek_reverse_and_cue_crossings() {
+        let (project, mut run) = test_world();
+        run.advance(10).unwrap();
+        let seq: Sequence = serde_json::from_value(json!({
+            "version": 1,
+            "title": "Bunker Freeze",
+            "fps": [24, 1],
+            "sensorMm": 36,
+            "aspect": [16, 9],
+            "shots": [{
+                "id": "freeze_pan",
+                "range": [0, 24],
+                "startTick": 5,
+                "speed": 0,
+                "muteEvents": true,
+                "tracks": {
+                    "eye": {"interpolation":"linear","keys":[{"frame":0,"value":[0,2,6]},{"frame":24,"value":[6,2,6]}]},
+                    "target": [0, 1, 0],
+                    "focalMm": 35
+                },
+                "params": {
+                    "fuse.progress": {"interpolation":"linear","keys":[{"frame":0,"value":0.0},{"frame":24,"value":1.0}]}
+                }
+            }],
+            "cues": [{"frame": 12, "cue": "spark"}],
+            "markers": [{"frame": 12, "label": "halfway"}],
+            "triggers": [{"frame": 12, "name": "explosion", "detail": {"stage": 1}}]
+        }))
+        .unwrap();
+
+        let mut player = SequencePlayer::load(&project, seq).unwrap();
+        // Hold world at tick 5 while camera and fuse.progress move cleanly
+        let s0 = player.seek_frame(&project, &mut run, 0.0).unwrap();
+        assert_eq!(run.state.tick, 5);
+        assert_eq!(s0.camera.eye[0], 0.0);
+        let digest_at_5 = run.state.digest();
+
+        // Seek to non-keyframe 12.5 from below (0 -> 12.5)
+        let from_below = player.seek_frame(&project, &mut run, 12.5).unwrap();
+        assert_eq!(run.state.tick, 5);
+        assert_eq!(run.state.digest(), digest_at_5);
+        assert!((from_below.camera.eye[0] - 3.125).abs() < 1e-4);
+        assert_eq!(from_below.params["fuse.progress"], ParamValue::Number(12.5 / 24.0));
+        assert!(from_below.cues.is_empty()); // seeking never fires intermediate cues
+
+        // Seek to end (24) then back down to 12.5 (from above) -> identical result
+        player.seek_frame(&project, &mut run, 24.0).unwrap();
+        let from_above = player.seek_frame(&project, &mut run, 12.5).unwrap();
+        assert_eq!(from_above.camera, from_below.camera);
+        assert_eq!(from_above.params, from_below.params);
+        assert_eq!(run.state.digest(), digest_at_5);
+
+        // Restart and step across frame 12 twice -> crosses cue/trigger exactly once each run
+        let mut total_cues = 0usize;
+        let mut total_triggers = 0usize;
+        for _ in 0..2 {
+            player.seek_frame(&project, &mut run, 0.0).unwrap();
+            player.play();
+            for _ in 0..24 {
+                let s = player.step(&project, &mut run, 1.0 / 24.0).unwrap();
+                total_cues += s.cues.len();
+                total_triggers += s.triggers.len();
+            }
+            // Extra step while paused at end does not double-fire
+            let end_step = player.step(&project, &mut run, 1.0 / 24.0).unwrap();
+            assert!(end_step.cues.is_empty());
+            assert!(end_step.triggers.is_empty());
+        }
+        assert_eq!(total_cues, 2);
+        assert_eq!(total_triggers, 2);
+    }
+}
