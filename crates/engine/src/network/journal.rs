@@ -133,7 +133,7 @@ impl Network {
             self.room.overview()
         } else {
             ensure!(
-                self.document.log.len() < 10000,
+                self.document.log.len() < self.room.config.journal_operations(),
                 "network input journal is full"
             );
             let mut args = a.clone();

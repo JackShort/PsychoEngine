@@ -31,6 +31,8 @@ mod rfc6455;
 mod room;
 pub mod services;
 mod tcp;
+#[cfg(test)]
+mod testing;
 mod trace;
 mod wire;
 mod ws;

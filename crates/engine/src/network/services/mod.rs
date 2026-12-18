@@ -7,6 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod local;
 pub use local::LocalServices;
 
+/// A service lobby reserves the same number of seats a room can open.
+const MAX_LOBBY_SEATS: u8 = MAX_SEATS as u8;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Change {
@@ -117,7 +120,10 @@ impl Change {
                 seats,
                 build,
             } => {
-                ensure!((1..=8).contains(seats), "choose one to eight seats");
+                ensure!(
+                    (1..=MAX_LOBBY_SEATS).contains(seats),
+                    "choose one to {MAX_LOBBY_SEATS} seats"
+                );
                 vec![lobby, host, build]
             }
             Join {
@@ -125,7 +131,7 @@ impl Change {
                 profile,
                 seat,
             } => {
-                ensure!(*seat < 8, "seat out of range");
+                ensure!(*seat < MAX_LOBBY_SEATS, "seat out of range");
                 vec![lobby, profile]
             }
             Leave { lobby, profile } => vec![lobby, profile],
@@ -429,6 +435,26 @@ mod tests {
         fn read(&self, _: &Query, state: &Value) -> Result<Value> {
             Ok(state.clone())
         }
+    }
+
+    #[test]
+    fn lobby_reserves_as_many_seats_as_a_room_can_open() {
+        let lobby = |seats: u8| Change::Lobby {
+            lobby: "arena".into(),
+            host: "host".into(),
+            seats,
+            build: "build".into(),
+        };
+        let join = |seat: u8| Change::Join {
+            lobby: "arena".into(),
+            profile: "guest".into(),
+            seat,
+        };
+        assert!(lobby(16).validate().is_ok());
+        assert!(lobby(17).validate().is_err());
+        assert!(lobby(0).validate().is_err());
+        assert!(join(15).validate().is_ok());
+        assert!(join(16).validate().is_err());
     }
 
     #[test]

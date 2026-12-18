@@ -62,7 +62,10 @@ impl Room {
                 old.is_none(),
                 "client already exists, reconnect the disconnected identifier"
             );
-            ensure!(self.peers.len() < 32, "network peer history is full");
+            ensure!(
+                self.peers.len() < self.config.client_history(),
+                "network peer history is full"
+            );
             let index = a.int("seat", u32::MAX)? as usize;
             ensure!(index < self.config.seats.len(), "unknown seat");
             if let Some(owner) = self.peers_at(index) {
@@ -558,5 +561,108 @@ impl Room {
         }
         response["commandEncoding"] = json!("json-text");
         Ok((response, actors))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    #[test]
+    fn sixteen_seats_commit_simultaneous_input_and_converge() {
+        let source = scripted_source(AXIS_SCRIPT);
+        let state = source.run(7).unwrap().state;
+        assert!(validate_seats(&axis_seats(MAX_SEATS), &state).is_ok());
+        for count in [0, MAX_SEATS + 1] {
+            let error = validate_seats(&axis_seats(count), &state).unwrap_err();
+            assert_eq!(error.to_string(), "assign one to 16 seats");
+        }
+
+        let mut room = scripted_room(&source, MAX_SEATS);
+        for seat in 0..MAX_SEATS {
+            join(&mut room, &source, &format!("player-{seat}"), seat).unwrap();
+        }
+        // The seat count does not loosen ownership: seat 15 cannot move seat 0.
+        assert!(
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client":"player-15","sequence":1,"tick":1,"input":{"p0":1}}),
+            )
+            .is_err()
+        );
+        // Submit in reverse so the commit order comes from the seat index.
+        // Controls are fixed point in thousandths, so use exact hundredths.
+        for seat in (0..MAX_SEATS).rev() {
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client":format!("player-{seat}"),"sequence":1,"tick":1,
+                    "input":{format!("p{seat}"):(seat as f64 + 1.) / 100.}}),
+            )
+            .unwrap();
+        }
+        let step = room
+            .apply(&source, "network.advance", &json!({"ticks":3,"settle":true}))
+            .unwrap();
+        assert_eq!(step["converged"], true);
+        assert_eq!(step["ownership"].as_array().unwrap().len(), MAX_SEATS);
+
+        let play = room.server.run.state.play.as_ref().unwrap();
+        for seat in 0..MAX_SEATS {
+            assert_eq!(play.state[format!("p{seat}")], (seat as f64 + 1.) / 100.);
+        }
+        // All sixteen proposals for tick 1 became one canonical control record.
+        assert_eq!(room.server.commits[0].commands.len(), 1);
+        let digest = room.server.run.state.digest();
+        assert_eq!(room.peers.len(), MAX_SEATS);
+        for peer in room.peers.values() {
+            assert_eq!(peer.confirmed.state.digest(), digest);
+            assert_eq!(peer.predicted.state.digest(), digest);
+            assert_eq!(peer.ack, 1);
+        }
+    }
+
+    #[test]
+    fn client_history_and_journal_budgets_grow_only_past_eight_seats() {
+        let source = scripted_source(AXIS_SCRIPT);
+        for (seats, history, operations) in
+            [(1, 32, 10_000), (8, 32, 10_000), (9, 36, 20_000), (16, 64, 20_000)]
+        {
+            let config = scripted_config(&source, axis_seats(seats));
+            assert_eq!(config.client_history(), history, "{seats} seats");
+            assert_eq!(config.journal_operations(), operations, "{seats} seats");
+        }
+
+        // Fill every seat, let each reservation lapse and seat new clients
+        // until the room refuses another identifier.
+        let fill = |seats: usize| {
+            let mut room = scripted_room(&source, seats);
+            let mut joined = 0;
+            loop {
+                for seat in 0..seats {
+                    let client = format!("client-{joined}");
+                    if join(&mut room, &source, &client, seat).is_err() {
+                        return joined;
+                    }
+                    joined += 1;
+                }
+                for id in room
+                    .peers
+                    .values()
+                    .filter(|p| p.status.is_none())
+                    .map(|p| p.id.clone())
+                    .collect::<Vec<_>>()
+                {
+                    room.apply(&source, "network.disconnect", &json!({"client":id}))
+                        .unwrap();
+                }
+                room.apply(&source, "network.advance", &json!({"ticks":3}))
+                    .unwrap();
+            }
+        };
+        assert_eq!(fill(8), 32);
+        assert_eq!(fill(16), 64);
     }
 }

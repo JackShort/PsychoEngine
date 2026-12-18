@@ -194,9 +194,15 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         bail!("provide a list of already joined clients or enable lobby");
     };
     if lobby_enabled {
-        ensure!(ids.len() <= 8, "choose at most eight pre-joined clients");
+        ensure!(
+            ids.len() <= MAX_SEATS,
+            "choose at most {MAX_SEATS} pre-joined clients"
+        );
     } else {
-        ensure!((1..=8).contains(&ids.len()), "choose one to eight clients");
+        ensure!(
+            (1..=MAX_SEATS).contains(&ids.len()),
+            "choose one to {MAX_SEATS} clients"
+        );
     }
     let mut seats = Vec::new();
     let mut keys = json!({});
