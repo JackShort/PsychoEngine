@@ -755,7 +755,7 @@ impl<'g> Track<'g> {
 
 /// The clip a state machine reports as the actor's own.
 #[derive(Debug)]
-pub(super) struct Lead {
+pub struct Lead {
     pub clip: String,
     pub seconds: f32,
 }
@@ -836,7 +836,9 @@ impl Machine {
 
     /// Advance one fixed tick: move every clock, take at most one
     /// transition, then resolve the weighted clip list and root motion.
-    pub(super) fn step(
+    /// The simulation calls this for every bound actor. A host that owns
+    /// its own loop, such as the parity example, may call it directly.
+    pub fn step(
         &mut self,
         graph: &Compiled,
         clips: &Motion,
