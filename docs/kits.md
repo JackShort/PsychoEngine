@@ -26,4 +26,12 @@ Use `sdk.components`, `sdk.events`, `sdk.queries`, `sdk.behaviors`, [shared game
 
 [Cadence 2.0.0](../kits/cadence/2.0.0.json) renames the clock field and changes the marker default. Each migration names `from`, `to`, `component` and a `target` of `component`, `state` or `params`. State and parameter conversions match the binding module ID. A `rename` map moves existing fields, and `defaults` fills absent values. These migrations affect authored source. For an already running behavior, use the SDK reload and replay epoch APIs. Commit a successful change or use `revision.revert` with the upgrade revision to roll it back.
 
+## Gameplay kits
+
+These kits ship as [libraries](libraries.md) in the same package format. Each page ends with its test commands.
+
+| Kit | Library | Use |
+| --- | --- | --- |
+| [saves](saves.md) | `saves.slots` | Named save slots with versioned sections, migrations and portable documents. |
+
 Run `python3 tests/kits.py --browser` to exercise an independent author, a conflicting project, a real consumer, replay assertions in native and browser players, validation failures, a custom override and rollback. `python3 tests/agent.py --socket --browser` also exercises CLI and MCP package management for the older declarative component and order-filter format. The local distribution path has no hosted registry dependency.
