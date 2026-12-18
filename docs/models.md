@@ -98,7 +98,7 @@ return result.details
 
 FBX, OBJ, ZIP, a request for preparation, and sources larger than 24 MiB select conversion automatically. Set `settings.visual:true` for predictable conversion of smaller GLB and glTF files. Small unconverted glTF assets can also serve older `Prop` references.
 
-For a named local PBR surface, call `asset.import` with the same author, license and distribution fields and `settings:{kind:"surface"}`. Supply one PNG, JPEG, TGA or WebP as the base color, or a ZIP with `settings.maps` such as `{color:"oak.png",normal:"oak_n.png",orm:"oak_orm.png"}`. ZIP map names follow the table below except for emission. The report lists the source dimensions, channels, assigned slot and mip levels. Use the asset ID as `Visual.material` or `models.prepare`'s `settings.surface`.
+For a named local PBR surface, call `asset.import` with the same author, license and distribution fields and `settings:{kind:"surface"}`. Supply one PNG, JPEG, TGA, WebP or KTX2 as the base color, or a ZIP with `settings.maps` such as `{color:"oak.png",normal:"oak_n.png",orm:"oak_orm.png"}`. ZIP map names follow the table below except for emission. The report lists the source dimensions, channels, assigned slot and mip levels. Use the asset ID as `Visual.material` or `models.prepare`'s `settings.surface`.
 
 An automatic slot is reserved for named Visual references. An explicit `settings.slot` from 0 through 127 can also bind the material to a global scene role. Include `visual:true` with the slot to keep it exclusive to Visuals. `flags` defaults to 1 for cutout alpha and 0 otherwise. Set it explicitly to disable or enable masking. Use `roughness`, `metallic`, `gain` or `flipGreen` to adjust the conversion.
 

@@ -45,6 +45,8 @@ mod texture_detail;
 mod obj;
 #[path = "gltf_expand_tests.rs"]
 mod compressed;
+#[path = "ktx_tests.rs"]
+mod ktx2;
 
 #[derive(Default)]
 struct Document {

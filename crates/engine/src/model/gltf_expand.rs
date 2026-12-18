@@ -1,7 +1,8 @@
-//! Compressed and quantized glTF geometry. A document that uses one of the
-//! extensions below is rewritten in memory as a plain GLB with one buffer and
-//! float geometry, then read by the ordinary validated path. A document that
-//! uses none is returned untouched, byte for byte.
+//! Compressed and quantized glTF geometry, and KTX2 texture references. A
+//! document that uses one of the extensions below is rewritten in memory as a
+//! plain GLB with one buffer and float geometry, then read by the ordinary
+//! validated path. A document that uses none is returned untouched, byte for
+//! byte.
 use super::*;
 use draco_core::{
     DataType, DecodeLimits, DecoderBuffer, FaceIndex, Mesh as DracoMesh, MeshDecoder,
@@ -10,6 +11,10 @@ use draco_core::{
 const MESHOPT: &str = "EXT_meshopt_compression";
 const DRACO: &str = "KHR_draco_mesh_compression";
 const QUANTIZED: &str = "KHR_mesh_quantization";
+/// A texture extension rather than geometry, but the validating reader rejects
+/// it as a required extension and cannot follow its image reference.
+const BASISU: &str = "KHR_texture_basisu";
+const NAMES: [&str; 4] = [MESHOPT, DRACO, QUANTIZED, BASISU];
 /// Matches the total buffer allowance of the plain reader.
 const LIMIT: usize = 384 * 1024 * 1024;
 const MAX_VIEWS: usize = 262_144;
@@ -359,7 +364,7 @@ fn dequantize(target: &mut Value, out: &mut Expanded) -> Result<()> {
 /// A cheap scan of the JSON text. A hit still needs `extensionsUsed` to agree.
 fn mentioned(text: &[u8]) -> bool {
     let mentions = |name: &str| text.windows(name.len()).any(|w| w == name.as_bytes());
-    [MESHOPT, DRACO, QUANTIZED].into_iter().any(mentions)
+    NAMES.into_iter().any(mentions)
 }
 /// Whether a GLB or glTF needs this pass. Such a file always takes the model
 /// conversion path, because the legacy inline mesh reader cannot decode it.
@@ -381,7 +386,7 @@ pub(super) fn expand(files: &Files, file: &str) -> Result<Option<Vec<u8>>> {
                 .is_some_and(|list| list.iter().any(|v| v == name))
         })
     };
-    if ![MESHOPT, DRACO, QUANTIZED].into_iter().any(|name| used(&doc, name)) {
+    if !NAMES.into_iter().any(|name| used(&doc, name)) {
         return Ok(None);
     }
     ensure!(doc.is_object(), "invalid glTF document");
@@ -533,11 +538,31 @@ pub(super) fn expand(files: &Files, file: &str) -> Result<Option<Vec<u8>>> {
             dequantize(target, &mut out).with_context(|| format!("accessor {index}"))?;
         }
     }
+    // A texture that offers a KTX2 image uses it. The texture decoder reads
+    // the container, so only the image reference has to move.
+    if let Some(textures) = doc.get_mut("textures").and_then(Value::as_array_mut) {
+        ensure!(textures.len() <= 4096, "too many glTF textures");
+        for (i, texture) in textures.iter_mut().enumerate() {
+            let Some(ext) = texture
+                .get_mut("extensions")
+                .and_then(|e| e.as_object_mut())
+                .and_then(|e| e.remove(BASISU))
+            else {
+                continue;
+            };
+            let source = uint(&ext, "source", None)
+                .with_context(|| format!("texture {i} {BASISU}"))?;
+            if texture["extensions"].as_object().is_some_and(|e| e.is_empty()) {
+                texture.as_object_mut().unwrap().remove("extensions");
+            }
+            texture["source"] = json!(source);
+        }
+    }
     for key in ["extensionsUsed", "extensionsRequired"] {
         let Some(list) = doc.get_mut(key).and_then(Value::as_array_mut) else {
             continue;
         };
-        list.retain(|v| ![MESHOPT, DRACO, QUANTIZED].iter().any(|name| v == name));
+        list.retain(|v| !NAMES.iter().any(|name| v == name));
         if list.is_empty() {
             doc.as_object_mut().unwrap().remove(key);
         }

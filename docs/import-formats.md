@@ -60,3 +60,24 @@ The meshopt decoders are the ones in the bundled meshoptimizer library. Draco st
 ```sh
 cargo test --locked -p engine --lib model::pipeline::tests::compressed
 ```
+
+## KTX2 and Basis Universal textures
+
+A `.ktx2` file is accepted wherever a PNG, JPEG, TGA or WebP texture is: as a named surface, as a map in a ZIP, as an FBX or OBJ material texture, and as a glTF image. Only the base level is decoded, to RGBA8. It then follows the ordinary path through `crates/art`, so the cooked tiles, sizes and budgets are the same as for a PNG of the same pixels.
+
+| Content | Support |
+|---|---|
+| Basis Universal ETC1S | BasisLZ supercompression, with or without an alpha slice. |
+| Basis Universal UASTC | LDR 4x4 blocks, plain or Zstandard supercompressed. |
+| Uncompressed | `R8`, `R8G8`, `R8G8B8`, `B8G8R8`, `R8G8B8A8` and `B8G8R8A8` in `UNORM` and `SRGB`, and `R16`, `R16G16`, `R16G16B16` and `R16G16B16A16` in `UNORM`, reduced to 8 bits. Plain, Zstandard or zlib supercompressed. |
+| glTF `KHR_texture_basisu` | A texture that names a KTX2 image uses it, also when a PNG or JPEG fallback is present. Such a file always converts to a cooked model. |
+
+Colour values keep the encoding they were stored with, as they do for PNG, so the map's role decides between sRGB and linear. `KTXorientation` is honoured, and premultiplied alpha is divided out. A one-channel texture is grey. A two-channel texture, including the red-green layouts of ETC1S and UASTC, is read as a tangent-space normal and its Z is rebuilt.
+
+Not supported: mip levels other than the base, array, cube and 3D textures, video, float and packed formats, GPU block formats stored directly (BC1 to BC7, ETC2, ASTC), UASTC HDR and the newer Basis codecs, and KTX version 1. A `.basis` file is not read. Each is rejected by name, for example `unsupported KTX2 texture: ... (vkFormat 145)`.
+
+Limits: 8,192 texels per edge, 14 levels in the index and 256 MiB of decoded pixels. Every offset and length in the header, level index, data format descriptor and metadata must lie inside the file, and a level must have exactly the size its dimensions imply before and after inflation. Basis Universal data decodes with the pure-Rust `basisu` crate, Zstandard with `ruzstd`.
+
+```sh
+cargo test --locked -p engine --lib ktx
+```

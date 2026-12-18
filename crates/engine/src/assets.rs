@@ -165,7 +165,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let format=path.extension().and_then(|s|s.to_str()).context("missing file extension")?.to_ascii_lowercase();
     let surface=a["settings"].opt("kind")==Some("surface");
     if surface{
-        ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"zip"|"glb"),"use a PNG, JPEG, WebP, TGA, GLB or ZIP for a named surface");
+        ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"ktx2"|"zip"|"glb"),"use a PNG, JPEG, WebP, TGA, KTX2, GLB or ZIP for a named surface");
         ensure!(!a["settings"].flag("interface"),"import UI images and PBR surfaces separately");
     }
     let convert=matches!(format.as_str(),"fbx"|"obj"|"zip")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);

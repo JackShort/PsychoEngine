@@ -218,7 +218,7 @@ pub(super) fn fallback<'a>(
         };
         if !matches!(
             ext.to_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "webp" | "tga"
+            "jpg" | "jpeg" | "png" | "webp" | "tga" | "ktx2"
         ) {
             continue;
         }
