@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from author import Client, root
+from author import Client, await_build, root
 
 
 class Bench:
@@ -61,8 +61,7 @@ class Bench:
         if schema is not None:
             ops.append(dict(op="game.set",field="play.sdk.stateSchema",value=schema))
         rev=self.put("scene.patch",base=self.head(),ops=ops)["revision"]
-        job=self.put("build.create",revision=rev)
-        done=self.c("job.wait",job=job["id"])
+        done=await_build(self.c,self.put("build.create",revision=rev))
         assert done["state"]=="succeeded",done
         return done["build"]
 

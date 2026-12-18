@@ -6,6 +6,8 @@ use world::{OrderPolicy, Run};
 const SAVES: &str = include_str!("../../../../kits/saves/1.0.0.json");
 const INVENTORY: &str = include_str!("../../../../kits/inventory/1.0.0.json");
 const ITEMS: &str = include_str!("../../../../kits/inventory/example.json");
+const QUEST: &str = include_str!("../../../../kits/quest/1.0.0.json");
+const QUESTS: &str = include_str!("../../../../kits/quest/example.json");
 
 fn manifest(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
@@ -40,6 +42,7 @@ struct Ledger<'a> {
     library: &'a str,
     head: Vec<Value>,
     state: Value,
+    tail: Vec<Value>,
 }
 impl Ledger<'_> {
     fn call(&self, method: &str, args: Value) -> Result<Value> {
@@ -48,6 +51,7 @@ impl Ledger<'_> {
     fn run(&mut self, cmd: Value) -> Result<Value> {
         let mut args = self.head.clone();
         args.extend([self.state.clone(), cmd]);
+        args.extend(self.tail.clone());
         let out = self.call("exercise", Value::Array(args))?;
         self.state = out["state"].clone();
         Ok(out["reply"].clone())
@@ -274,7 +278,7 @@ fn inventory_stacks_capacity_equipment_and_transfers() -> Result<()> {
     let book = manifest(ITEMS);
     let call = |method: &str, args: Value| invoke(&p, "inventory.rules", method, args);
     assert_eq!(call("inspect", json!([book]))?, json!({"ok":true,"issues":[]}));
-    let mut bag = Ledger { p: &p, library: "inventory.rules", head: vec![book.clone()], state: call("initial", json!([book]))? };
+    let mut bag = Ledger { p: &p, library: "inventory.rules", head: vec![book.clone()], state: call("initial", json!([book]))?, tail: vec![] };
     let stacks = |bag: &Ledger, id: &str| bag.state["holders"][id]["stacks"].clone();
     assert_eq!(stacks(&bag, "chest"), json!([{"item":"anvil","count":1},{"item":"herb","count":10},{"item":"herb","count":4},{"item":"sword","count":1}]));
     assert_eq!(bag.state["holders"]["merchant"]["equip"], json!({"hand":"sword"}));
@@ -337,7 +341,7 @@ fn inventory_stacks_capacity_equipment_and_transfers() -> Result<()> {
     // A full pack refuses a swap that needs one more stack.
     let tight = json!({"version":1,"items":{"a":{"stack":2},"b":{}},
         "holders":{"h":{"slots":1,"equip":{"hand":[]},"start":{"a":2},"worn":{"hand":"b"}}}});
-    let mut small = Ledger { p: &p, library: "inventory.rules", head: vec![tight.clone()], state: call("initial", json!([tight]))? };
+    let mut small = Ledger { p: &p, library: "inventory.rules", head: vec![tight.clone()], state: call("initial", json!([tight]))?, tail: vec![] };
     small.reject(json!({"kind":"equip","holder":"h","slot":"hand","item":"a"}), "capacity")?;
     small.reject(json!({"kind":"unequip","holder":"h","slot":"hand"}), "capacity")?;
     small.accept(json!({"kind":"remove","holder":"h","item":"a"}))?;
@@ -429,6 +433,179 @@ fn a_slot_restores_an_inventory_and_replays() -> Result<()> {
     assert_eq!((&state(&run)["inventory"], &state(&run)["last"]), (&kept, &json!("ok")));
     assert_eq!(ui(&run)["pack"]["equip"][1]["item"], "sword");
     for (kind, total) in [("game.inventory.changed", 7), ("game.inventory.equipped", 2), ("game.inventory.restored", 1), ("game.saves.loaded", 1)] {
+        assert_eq!(count(&run, kind), total, "{kind}");
+    }
+    replays(&p, &mut run)
+}
+
+#[test]
+fn quest_manifest_embeds_its_source() {
+    assert_eq!(script(QUEST, "quest.rules"), include_str!("../../../../kits/quest/rules.psy"));
+}
+
+#[test]
+fn quests_advance_complete_fail_and_report_progress() -> Result<()> {
+    let p = blank(&[SAVES, QUEST])?;
+    let book = manifest(QUESTS);
+    let call = |method: &str, args: Value| invoke(&p, "quest.rules", method, args);
+    assert_eq!(call("inspect", json!([book]))?, json!({"ok":true,"issues":[]}));
+    let mut log = Ledger { p: &p, library: "quest.rules", head: vec![book.clone()], state: call("initial", json!([book]))?, tail: vec![json!(0)] };
+    let status = |log: &Ledger, id: &str| call("status", json!([book, log.state, id])).unwrap();
+    assert_eq!((status(&log, "lamp"), status(&log, "gate"), status(&log, "ghost")), (json!("available"), json!("locked"), json!("unknown")));
+    assert_eq!(call("available", json!([book, log.state]))?, json!(["lamp", "rounds"]));
+    log.tail = vec![json!(5)];
+    log.reject(json!({"kind":"start","quest":"gate"}), "locked")?;
+    let begun = log.accept(json!({"kind":"start","quest":"lamp"}))?;
+    assert_eq!((&begun["stage"], kinds(&begun)), (&json!("gather"), vec!["quest.started"]));
+    for (cmd, reason) in [
+        (json!({"kind":"start","quest":"lamp"}), "active"),
+        (json!({"kind":"progress","quest":"lamp","objective":"keeper"}), "stage"),
+        (json!({"kind":"progress","quest":"lamp","objective":"ghost"}), "objective"),
+        (json!({"kind":"progress","quest":"rounds","objective":"posts"}), "inactive"),
+        (json!({"kind":"progress","quest":"lamp","objective":"herbs","amount":0}), "quantity"),
+        (json!({"kind":"start","quest":"ghost"}), "quest"),
+        (json!({"kind":"dance","quest":"lamp"}), "command"),
+    ] {
+        log.reject(cmd, reason)?;
+    }
+    log.tail = vec![json!(6)];
+    let heard = log.accept(json!({"kind":"notify","signal":"herb.picked","amount":2}))?;
+    assert_eq!(heard["events"], json!([{"kind":"quest.progress","detail":{"quest":"lamp","objective":"herbs","count":2,"target":3}}]));
+    assert_eq!(call("stage", json!([book, log.state, "lamp"]))?, "gather");
+    // Progress stops at the target, and a finished stage hands over to the next.
+    let filled = log.accept(json!({"kind":"notify","signal":"herb.picked","amount":5}))?;
+    assert_eq!(filled["events"][0]["detail"]["count"], 3);
+    assert_eq!(filled["events"][1], json!({"kind":"quest.stage","detail":{"quest":"lamp","stage":"gather","next":"deliver"}}));
+    log.reject(json!({"kind":"progress","quest":"lamp","objective":"herbs"}), "stage")?;
+    let unheard = log.accept(json!({"kind":"notify","signal":"oil.found"}))?;
+    assert_eq!((&unheard["matched"], &unheard["events"]), (&json!(0), &json!([])));
+    log.tail = vec![json!(9)];
+    let done = log.accept(json!({"kind":"progress","quest":"lamp","objective":"keeper"}))?;
+    assert_eq!(kinds(&done), ["quest.progress", "quest.stage", "quest.completed"]);
+    assert_eq!((&done["completed"], &done["rewards"]), (&json!(["lamp"]), &json!([{"quest":"lamp","reward":{"coin":20}}])));
+    log.reject(json!({"kind":"start","quest":"lamp"}), "completed")?;
+    assert_eq!(status(&log, "gate"), "available");
+    log.tail = vec![json!(10)];
+    log.accept(json!({"kind":"start","quest":"gate"}))?;
+    log.tail = vec![json!(11)];
+    log.accept(json!({"kind":"notify","signal":"guard.alerted"}))?;
+    let rows = call("journal", json!([book, log.state, {"status":"active","tick":11}]))?;
+    assert_eq!(rows, json!([{"quest":"gate","status":"active","stage":"cross","index":0,"stages":1,"done":0,"required":1,
+        "started":10,"ended":0,"runs":0,"reason":"","remaining":-1,"objectives":[
+            {"id":"light","count":0,"target":1,"done":false,"optional":false,"fail":false},
+            {"id":"alarm","count":1,"target":2,"done":false,"optional":false,"fail":true}]}]));
+    log.tail = vec![json!(101)];
+    assert_eq!(log.accept(json!({"kind":"expire"}))?["failed"], json!([]));
+    // An objective marked fail ends the quest when it reaches its target.
+    let lost = log.accept(json!({"kind":"notify","signal":"guard.alerted"}))?;
+    assert_eq!(lost["events"][1], json!({"kind":"quest.failed","detail":{"quest":"gate","reason":"alarm"}}));
+    log.reject(json!({"kind":"start","quest":"gate"}), "failed")?;
+    log.tail = vec![json!(200)];
+    log.accept(json!({"kind":"start","quest":"rounds"}))?;
+    assert_eq!(log.accept(json!({"kind":"notify","signal":"post.checked","amount":2}))?["completed"], json!(["rounds"]));
+    // A repeatable quest starts again from zero and keeps its run count.
+    log.accept(json!({"kind":"start","quest":"rounds"}))?;
+    assert_eq!(call("objective", json!([book, log.state, "rounds", "posts"]))?["count"], 0);
+    assert_eq!(kinds(&log.accept(json!({"kind":"abandon","quest":"rounds"}))?), ["quest.abandoned"]);
+    log.reject(json!({"kind":"abandon","quest":"rounds"}), "inactive")?;
+    log.tail = vec![json!(220)];
+    log.accept(json!({"kind":"start","quest":"rounds"}))?;
+    assert_eq!(call("describe", json!([book, log.state, "rounds", 230]))?["remaining"], 40);
+    log.tail = vec![json!(269)];
+    assert_eq!(log.accept(json!({"kind":"expire"}))?["failed"], json!([]));
+    log.tail = vec![json!(270)];
+    let late = log.accept(json!({"kind":"expire"}))?;
+    assert_eq!(late["events"], json!([{"kind":"quest.failed","detail":{"quest":"rounds","reason":"timeout"}}]));
+    log.tail = vec![json!(300)];
+    log.accept(json!({"kind":"start","quest":"rounds"}))?;
+    log.accept(json!({"kind":"fail","quest":"rounds","reason":"caught"}))?;
+    log.reject(json!({"kind":"fail","quest":"rounds"}), "inactive")?;
+    let rows = call("journal", json!([book, log.state]))?;
+    let brief: Vec<_> = rows.as_array().unwrap().iter().map(|r| json!([r["quest"], r["status"], r["done"], r["runs"], r["reason"], r["ended"]])).collect();
+    assert_eq!(json!(brief), json!([["gate","failed",0,0,"alarm",101],["lamp","completed",2,1,"",9],["rounds","failed",0,1,"caught",300]]));
+    typed(call("schema", json!([book]))?, &log.state)?;
+    Ok(())
+}
+
+#[test]
+fn quest_catalogs_and_saved_sections_are_checked() -> Result<()> {
+    let p = blank(&[SAVES, QUEST])?;
+    let book = manifest(QUESTS);
+    let call = |method: &str, args: Value| invoke(&p, "quest.rules", method, args);
+    let codes = |edit: &dyn Fn(&mut Value)| -> Result<Vec<String>> {
+        let mut bad = book.clone();
+        edit(&mut bad);
+        let report = call("inspect", json!([bad]))?;
+        ensure!(report["ok"] == false, "accepted a broken catalog");
+        Ok(report["issues"].as_array().unwrap().iter().map(|i| format!("{}:{}", i["code"].as_str().unwrap(), i["path"].as_str().unwrap())).collect())
+    };
+    assert_eq!(codes(&|b| b["version"] = json!(3))?, ["version:version"]);
+    assert_eq!(codes(&|b| b["quests"]["gate"]["requires"] = json!(["ghost"]))?, ["requires:gate.ghost"]);
+    assert_eq!(codes(&|b| b["quests"]["lamp"]["requires"] = json!(["gate"]))?, ["cycle:gate"]);
+    assert_eq!(codes(&|b| b["quests"]["lamp"]["stages"][1]["objectives"][0]["id"] = json!("herbs"))?, ["objective:lamp.deliver.herbs"]);
+    assert_eq!(codes(&|b| b["quests"]["rounds"]["stages"][0]["objectives"][0]["optional"] = json!(true))?, ["unwinnable:rounds.walk"]);
+    assert_eq!(codes(&|b| b["quests"]["lamp"]["stages"][0]["objectives"][0]["target"] = json!(0))?, ["target:lamp.gather.herbs"]);
+    assert_eq!(codes(&|b| b["quests"]["rounds"]["limit"] = json!(0))?, ["limit:rounds"]);
+    assert_eq!(codes(&|b| b["quests"]["gate"]["stages"] = json!([]))?, ["quest:gate"]);
+    let mut state = call("initial", json!([book]))?;
+    state = call("exercise", json!([book, state, {"kind":"start","quest":"lamp"}, 4]))?["state"].clone();
+    state = call("exercise", json!([book, state, {"kind":"notify","signal":"herb.picked"}, 5]))?["state"].clone();
+    let section = call("save", json!([state]))?;
+    let back = call("restore", json!([book, section]))?;
+    assert_eq!(back["state"], state);
+    assert_eq!(back["events"], json!([{"kind":"quest.restored","detail":{"quests":3}}]));
+    let broken = |edit: &dyn Fn(&mut Value)| -> Result<Value> {
+        let mut bad = section.clone();
+        edit(&mut bad);
+        let reply = call("restore", json!([book, bad]))?;
+        ensure!(reply["ok"] == false, "restored a broken section");
+        Ok(reply["reason"].clone())
+    };
+    assert_eq!(broken(&|s| s["version"] = json!(2))?, "newer");
+    assert_eq!(broken(&|s| s["data"]["quests"]["lamp"]["status"] = json!("won"))?, "status");
+    assert_eq!(broken(&|s| s["data"]["quests"]["lamp"]["stage"] = json!(9))?, "stage");
+    assert_eq!(broken(&|s| s["data"]["quests"]["lamp"]["counts"]["herbs"] = json!(4))?, "quantity");
+    assert_eq!(broken(&|s| { s["data"]["quests"]["lamp"]["counts"].as_object_mut().unwrap().remove("oil"); })?, "objective");
+    assert_eq!(broken(&|s| { s["data"]["quests"].as_object_mut().unwrap().remove("gate"); })?, "quest");
+    Ok(())
+}
+
+#[test]
+fn a_slot_restores_quests_and_replays() -> Result<()> {
+    let mut p = blank(&[SAVES, QUEST])?;
+    let game = format!("const book={QUESTS}\n{}", include_str!("../../../../kits/quest/example.psy"));
+    let opening = json!({"last":"",
+        "quests":invoke(&p, "quest.rules", "initial", json!([manifest(QUESTS)]))?,
+        "saves":invoke(&p, "saves.slots", "initial", json!([]))?});
+    let mut run = start(&mut p, &game, opening)?;
+    send(&mut run, json!({"type":"quest","kind":"start","quest":"lamp"}))?;
+    send(&mut run, json!({"type":"happened","signal":"herb.picked"}))?;
+    send(&mut run, json!({"type":"happened","signal":"herb.picked"}))?;
+    send(&mut run, json!({"type":"saves","kind":"write","slot":"two"}))?;
+    let kept = state(&run)["quests"].clone();
+    assert_eq!(kept["quests"]["lamp"]["counts"]["herbs"], 2);
+    send(&mut run, json!({"type":"happened","signal":"herb.picked"}))?;
+    send(&mut run, json!({"type":"happened","signal":"keeper.met"}))?;
+    send(&mut run, json!({"type":"quest","kind":"start","quest":"gate"}))?;
+    assert_eq!(state(&run)["last"], "ok");
+    let rows: Vec<_> = ui(&run)["journal"].as_array().unwrap().iter().map(|r| json!([r["quest"], r["status"], r["stage"]])).collect();
+    assert_eq!(json!(rows), json!([["gate","active","cross"],["lamp","completed",""],["rounds","available",""]]));
+    send(&mut run, json!({"type":"saves","kind":"load","slot":"two"}))?;
+    assert_eq!((&state(&run)["quests"], &state(&run)["last"]), (&kept, &json!("ok")));
+    // Loading undid the finished quest, so its dependant is locked again.
+    send(&mut run, json!({"type":"quest","kind":"start","quest":"gate"}))?;
+    assert_eq!(state(&run)["last"], "locked");
+    // The time limit runs on ticks alone.
+    send(&mut run, json!({"type":"quest","kind":"start","quest":"rounds"}))?;
+    let begun = run.state.tick;
+    run.advance(49).map_err(anyhow::Error::msg)?;
+    assert_eq!(state(&run)["quests"]["quests"]["rounds"]["status"], "active");
+    assert_eq!(ui(&run)["journal"][2]["remaining"], 1);
+    run.advance(1).map_err(anyhow::Error::msg)?;
+    let rounds = &state(&run)["quests"]["quests"]["rounds"];
+    assert_eq!((&rounds["status"], &rounds["reason"], &rounds["ended"]), (&json!("failed"), &json!("timeout"), &json!(begun + 50)));
+    for (kind, total) in [("game.quest.started", 3), ("game.quest.progress", 4), ("game.quest.stage", 2),
+        ("game.quest.completed", 1), ("game.quest.failed", 1), ("game.quest.restored", 1)] {
         assert_eq!(count(&run, kind), total, "{kind}");
     }
     replays(&p, &mut run)
