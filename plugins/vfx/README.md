@@ -33,6 +33,41 @@ For MCP use `engine mcp --session SESSION --tools plugin`, discover `pkg_vfx__de
 
 Omit `topic` for discovery. `asset`, `emitters`, `motion`, `modules`, `presentation`, `contacts`, `quality`, `graphics` and `runtime` explain the input contract and return current limits. `quickstart`, `resources`, `grid`, `decals`, `sheet` and `comparison` return Psychoscript programs. `workflow` includes a repair program and the matching `input`. The `examples` directory contains these programs and full project scripts. For files tagged `// @use`, use `with_libraries` in the SDK's `scripts/author.py` to include the local helper or the SDK scene library.
 
+## Try a timed blast or a burning monogram
+
+Use a separate blank project with VFX installed for each example. Load the scene with the SDK's `with_libraries` and pass its matching `.game.psy` source as `input.gameplay` to `script.run`. Both examples use 60 Hz gameplay time, fixed seeds and the standard VFX graph. They replace the gameplay script and stage geometry.
+
+| Scene | Cue | Particle budget |
+| --- | --- | --- |
+| [Industrial blast](examples/industrial-blast.psy) and [trigger](examples/industrial-blast.game.psy) | Tick 30 starts two composed members. A flash and two waves of fire illuminate a split seam. Sparks sample five weighted points and expire on the floor. Smoke follows the flash. | 151 slots, one light, no ongoing emission |
+| [PE monogram](examples/trace-mark.psy) and [input](examples/trace-mark.game.psy) | Hold H to ignite five strokes, one every nine ticks. Each spline shares its points with the metal inlay. The fire persists while held. Release to clear it immediately, then press again to start at the first stroke. | 64 slots per stroke, 320 total |
+
+To drive the monogram from a host page, use the embedded player's frame input. Give the host a visible size and keyboard focus. Pass the export root as `url`. The held action reaches gameplay on the next simulation step.
+
+```js
+import {mount} from "./embed.mjs"
+
+const host = document.querySelector("#monogram")
+host.tabIndex = 0
+const player = mount(host, {
+  url: "./mark/",
+  camera: {eye: [0, 1.05, 3.1], target: [0, 1.05, 0], fov: 44},
+  frame: () => ({input: {hover: Number(host.matches(":hover, :focus-visible"))}})
+})
+await player.ready
+// Call player.destroy() when removing the host.
+```
+
+From a source checkout with the CLI and WebGPU player built, run the following with a fresh output directory.
+
+```sh
+out=$(mktemp -d)
+./scripts/with-env python3 -B plugins/vfx/tests/showcases.py plugins/vfx "$out"
+./scripts/with-env node plugins/vfx/tests/showcases.mjs "$out"
+```
+
+The first command installs the local package in two private projects, builds and exports the scenes, checks per-emitter live counts and loss counters, then repeats a seek twice per scene. The second renders the recordings in Standard and Compact at 640 × 360. It compares each sampled tick with native simulation and checks for identical pixels when restoring the same active frame within each profile. Inspect `showcase.json` for slot and graph costs and each profile's JSON for projected quad area. The area estimate counts overlap and is independent of GPU timing.
+
 ## Project decals onto selected materials
 
 Ask `view.diagnose` for `passes:["materialIds"]` in the target view. In Psychoscript, read exact integer samples at internal pixel coordinates measured from the top left. A diagnostic preview uses false colors, so use the raw channel for ID selection.

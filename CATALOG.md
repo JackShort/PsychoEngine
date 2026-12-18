@@ -17,7 +17,7 @@ Generated from the source manifests. Release hashes are SHA-256 checksums of ind
 | [rhythm](plugins/rhythm/README.md) | 1.0.1 | ^0.1.0 | request.read, result.write | rhythm-v1.0.1 |
 | [vegetation](plugins/vegetation/README.md) | 0.6.2 | ^0.1.0 | components.read, components.write, method.read, method.write, terrain.sample, time.tick, transform.read, weather.sample, world.seed | vegetation-v0.6.2 |
 | [vehicles](plugins/vehicles/README.md) | 0.5.1 | ^0.1.0 | body.actuate, body.mass, body.read, components.read, components.write, method.read, method.write, scene.query, time.tick, weather.sample | vehicles-v0.5.1 |
-| [vfx](plugins/vfx/README.md) | 0.12.1 | ^0.1.0 | animation.read, channel.write, config.read, gpu.channels, gpu.compute, gpu.frame, gpu.particles, gpu.render, gpu.scene, gpu.storage, lights.write, method.read, method.write, scene.query, terrain.sample, time.tick, transform.read, weather.sample | vfx-v0.12.1 |
+| [vfx](plugins/vfx/README.md) | 0.12.2 | ^0.1.0 | animation.read, channel.write, config.read, gpu.channels, gpu.compute, gpu.frame, gpu.particles, gpu.render, gpu.scene, gpu.storage, lights.write, method.read, method.write, scene.query, terrain.sample, time.tick, transform.read, weather.sample | vfx-v0.12.2 |
 
 ## Atmosphere
 
@@ -127,6 +127,6 @@ SHA-256 22ddd5cf4f6183fa001230f38cf92239a07a597a3faf96ca035d78ce68793a19
 
 Editable multi-emitter systems with deterministic simulation, in-game controls and WebGPU presentation.
 
-SHA-256 8c36441d2ec4000f5f682a96460738b22d075c2dee9f9e489b66168b4a1aafd2
+SHA-256 8baab140ac7bf6543c2495ae4fb6948c6d35ec8439304f0b6526201fea7cf206
 
 [examples/probe.psy](plugins/vfx/examples/probe.psy) · [tests/cases.json](plugins/vfx/tests/cases.json)

@@ -106,9 +106,9 @@ def run(out):
     shutil.copyfile(TARGET/"wasm32-unknown-unknown/release/vfx_cook.wasm",product/"cook.wasm")
     for file in ["guest.wasm","cook.wasm"]:release_env.verify(product/file)
     info=json.loads(subprocess.check_output(["cargo","metadata","--format-version=1","--no-deps","--offline","--locked"],cwd=BASE/"cook"))
-    # Package-only notice revision. The cooker and its lock stay at 0.12.0.
+    # Package-only showcase revision. The cooker and its lock stay at 0.12.0.
     cooker=next(p["version"] for p in info["packages"] if p["name"]=="vfx-cook")
-    version="0.12.1" if cooker=="0.12.0" else cooker
+    version="0.12.2" if cooker=="0.12.0" else cooker
     manifest=json.loads((BASE/"sim/manifest.json").read_bytes())
     manifest.update(abi=2,profile="simulation-v2",version=version,targets=["headless","web"],
         capabilities=sorted(set(manifest["capabilities"]+render.grants())),gpu=graph)
