@@ -1,0 +1,123 @@
+# Embedding a web export
+
+Serve the exported directory over HTTPS or localhost on the same origin as the host page. The module is in the export's versioned app directory. You can also copy just `web/embed.mjs` into your site's own JavaScript bundle and supply the export directory in `url`. Keep the complete worker module tree in the export.
+
+```html
+<div id="game" style="width: 100%; aspect-ratio: 16/9"></div>
+<script type="module">
+  import {mount} from '/scripts/embed.mjs'
+
+  const container = document.querySelector('#game')
+  const player = mount(container, {
+    url: '/games/demo/',
+    quality: 'standard',
+    speed: 0,
+    readyWhen: 'detail',
+    onDeviceLost({tick}) { console.warn('Restoring graphics at tick', tick) },
+    onEvent(event) {
+      if (event.type === 'notice') console.warn(event.text)
+      if (event.type === 'error') container.textContent = event.reason
+    }
+  })
+  try {
+    await player.ready
+    player.setSpeed(1)
+  } catch (error) {
+    console.error(error)
+  }
+  // In a component, call player.destroy() when unmounting.
+</script>
+```
+
+To use the export's own SDK, load its manifest, then import the versioned module. The module resolves its worker relative to itself when no URL is provided.
+
+```js
+const root = new URL('/games/demo/', location.href)
+const manifest = await (await fetch(new URL('manifest.json', root))).json()
+const {mount} = await import(new URL(manifest.files['embed.mjs'].path, root))
+const player = mount(document.querySelector('#game'))
+await player.ready
+```
+
+## Lifecycle
+
+Each mount creates an independent module worker, transfers one canvas and allows one frame in flight. WebGPU and `transferControlToOffscreen` are required. The SDK leaves input mapping, menus, audio and fallback UI to the host.
+
+- `player.canvas` is created and removed by the SDK by default. To supply your own unused canvas, pass `canvas` and size it in CSS. The host owns that element after teardown. Use a fresh canvas for a new mount because the original surface has already been transferred.
+- `player.ready` resolves with `{build, device, quality, frame, tick}` after a successful draw. The raw worker `ready` event arrives earlier, after renderer initialization. The default `readyWhen: 'frame'` permits coarse assets. Use `'detail'` to wait for a draw after the current view's detail stream settles. Optional asset failures can leave lower-resolution data resident and emit `notice`. Startup timeout defaults to 60000 ms and can be set with `timeout`.
+- `player.resize(width, height)` sets the viewport in CSS pixels and returns its backing dimensions. The SDK respects device pixel ratio and the chosen profile's bounds. Call `resize()` to resume automatic container sizing. Set `scale` in (0, 1] at mount to adjust internal resolution.
+- `await player.setQuality('compact')` waits for graphics reconnection on the same game. `player.quality` reports the last confirmed profile, either `standard` or `compact`. Detail can continue streaming afterward.
+- `player.setSpeed(0)` keeps drawing with simulation paused. The speed range is 0–2, default 1. `player.setActive(false)` suspends scheduling after startup. Resume with `setActive(true)` without advancing by the whole hidden interval.
+- Supply a fixed `camera` with `eye`, `target` and `fov`, or use the synchronous `frame({now, elapsed, width, height})` callback. Return any of `camera`, `cut`, `input`, `pulse`, `interface` and `time`. Use the exported project's input and UI schemas. `now` is the animation timestamp in milliseconds. `elapsed` and an optional explicit presentation `time` are seconds. Omit `time` to use simulation time.
+- `onEvent` receives worker events including `load`, `world`, `ready`, `state`, `frame`, `statistics`, `notice`, `recovering`, `recovered` and terminal `error`. `onDeviceLost` runs when graphics recovery begins. A graphics profile change can also emit `recovered`. The worker attempts at most two device recoveries. Terminal failures release resources and reject outstanding requests.
+- `player.destroy()` cancels startup, detaches resize and animation callbacks, terminates the worker and rejects pending operations. It is safe to call repeatedly.
+
+## Game controls
+
+The following bridge is conditional on a matching Wasm player. Older builds can render while rejecting unavailable controls. The SDK reports errors directly. It does not synthesize parameter values or simulate sequence playback on the page.
+
+| Async SDK method | Synchronous Wasm Game call | SDK result |
+| --- | --- | --- |
+| `describeParams()` | `describe_params()` | Parsed parameter and trigger declarations, slots and live values |
+| `setParam(name, value)` | `set_param(name, valueJson)` | Accepted tick |
+| `setParamPreview(name, value)` | `set_param_preview(name, valueJson)` | Immediate presentation override |
+| `clearParamPreview(name?)` | `clear_param_preview(name)` | Removes an override, or all overrides when omitted |
+| `trigger(name, payload = null)` | `trigger(name, payloadJson)` | Accepted tick |
+| `sequence(request)` | Native sequence methods below | Parsed status or sample |
+
+Use finite JSON values. The game validates the project-specific names, types and supported operations. Requests issued before readiness wait for `player.ready`. Await acceptance before scheduling dependent work. An accepted tick alone does not indicate that a frame has been presented.
+
+For example, a project declaring a host-writable `fuse.progress` parameter and an `explosion` trigger can preview the fuse while paused. Commit and trigger once when playback resumes.
+
+```js
+player.setSpeed(0)
+await player.setParamPreview('fuse.progress', 0.75)
+// During scrubbing, send the next preview value on each change.
+// To cancel, call await player.clearParamPreview('fuse.progress').
+await player.setParam('fuse.progress', 1)
+const tick = await player.trigger('bunker.ignite', {source: 'host'})
+player.setSpeed(1)
+```
+
+Preview writes update the following draw without advancing the simulation or entering replay history. A committed write clears that parameter's preview. Both committed writes and triggers enter the journal for the next simulation tick, so a paused game must advance to apply them.
+
+For a host that already owns a Wasm Game instance, `import {gameControls} from './embed.mjs'` and call `gameControls(game)` to get the same methods without mounting a canvas.
+
+## Sequence playback
+
+Pass one request object to `await player.sequence(request)`. Wasm owns the sequence clock, interpolation and event evaluation. The SDK translates requests to these methods.
+
+| Request | Game method | Result |
+| --- | --- | --- |
+| `{op:'load', sequence:doc}` | `load_sequence(JSON.stringify(doc))` | Paused status at frame zero |
+| `{op:'play'}` or `{op:'pause'}` | `sequence_play()` or `sequence_pause()` | Status |
+| `{op:'status'}` | `sequence_status()` | Status, or `{loaded:false}` |
+| `{op:'seek', seconds:0.5}` | `sequence_seek(0.5)` | Sample |
+| `{op:'seek', frame:12.5}` | `sequence_seek_frame(12.5)` | Sample |
+| `{op:'speed', rate:-1}` | `sequence_set_speed(-1)` | Status, signed rate from −8 to 8 |
+| `{op:'loop', looping:true}` | `sequence_set_looping(true)` | Status |
+| `{op:'step', seconds:0.025}` | `sequence_step(0.025)` | Sample, delta from 0 to 10 seconds |
+| `{op:'clear'}` | `sequence_clear()`, then `sequence_status()` | `{loaded:false}` |
+
+```js
+const doc = {
+  version: 1,
+  fps: [24, 1],
+  shots: [{id:'opening', range:[0, 96]}],
+  markers: [{frame:48, label:'midpoint'}]
+}
+await player.sequence({op:'load', sequence:doc})
+await player.sequence({op:'seek', frame:12})
+player.setSpeed(1)
+await player.sequence({op:'play'})
+```
+
+While loaded, the sequence owns the simulation even during a pause or after reaching the end. The worker uses the evaluated camera, lighting, alpha and seconds for each draw. Ordinary gameplay stepping resumes after clearing. Successful worker resets and restores also clear playback.
+
+In a mount, the worker automatically steps a playing sequence once per scheduled draw, using elapsed time multiplied by the host speed. For manual stepping, set `player.setSpeed(0)`, keep the sequence playing, and call `step` with the desired delta. The direct `gameControls(game)` adapter always leaves scheduling to the caller. Use `seek` for exact positioning while paused. Supply either seconds or a frame, never both.
+
+Status contains the current `sample` when loaded. Samples include track values and arrays of `cues`, `markers` and `triggers`. Mounted hosts receive `onEvent({type:'sequence', frame, seconds, cues, markers, triggers, finished})` when a step crosses events or finishes playback. Seeking and reading status do not dispatch these events. The host decides how to present cues.
+
+## Verification
+
+Run `./scripts/with-env node --test tests/embed.test.mjs` for the bridge, worker dispatch and lifecycle tests. Run `./scripts/with-env node tests/embed-browser.mjs /absolute/path/to/spatial/export` on a WebGPU machine with Playwright. That test injects a single draw failure in the browser to exercise device recovery and checks resize, quality change, rejection of an unknown parameter, playback across a sequence marker and teardown. It leaves the export untouched.

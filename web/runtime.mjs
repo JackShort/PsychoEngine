@@ -4,6 +4,7 @@ let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, quality, scale
+let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
@@ -215,6 +216,8 @@ async function navigate(mutate,beforeCommit){
      try{mutate(next);beforeCommit()}catch(e){next.free();throw e}
      g.free();g=next
   }else mutate(g)
+  // Only successful navigation replaces the current sequence.
+  if(timeline){g.sequence_clear();timeline=null}
   changed()
 }
 async function connect() {
@@ -227,7 +230,12 @@ async function connect() {
   renderer = null
   const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts)
   if (generation !== loadGeneration) { next.free(); return }
-  if(interfacePack){next.interface_load(interfacePack);if(restoreUI)next.interface_restore(restoreUI)}
+  if(interfacePack){
+    next.interface_load(interfacePack)
+    // A host drawing just the scene never submitted a UI model. Replaying
+    // the empty snapshot would run the UI scripts against a null game.
+    if(restoreUI&&JSON.parse(restoreUI).model!=null)next.interface_restore(restoreUI)
+  }
   if(skyMap)next.sky(skyMap)
   if(coarseMaterials)next.materials(coarseMaterials)
   // The coarse packet can already contain full Compact layers.
@@ -350,10 +358,11 @@ async function start(data) {
   const mapping=interfacePack?resolveControls({},true):undefined
   send('world',{game:source.game,mapping,presentation:manifest.presentation,audioModule,groups:tags,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
   progress(.66,planar?'Preparing sprites':'Preparing lighting')
-  await connect()
+  try { await connect() }
+  catch(e) { if(!await recover(e,data))return }
   const ready = now()
   const report = JSON.parse(renderer.report())
-  send('ready',{device:report.device,profile:quality,roster:manifest.counts,
+  send('ready',{embed:1,build:manifest.build,device:report.device,profile:quality,roster:manifest.counts,
        metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength}})
 }
 function backgroundError(e){
@@ -451,11 +460,33 @@ async function stepLevels(data,steps){
     carry-=1
   }
 }
+// Wasm evaluates time, input replay, track values, and crossed events. Keep
+// one status for paused redraws. Reading status must never repeat a cue.
+function syncSequence(op,status){
+  const prior=timeline
+  timeline=status.loaded?status:null
+  const sample=timeline?.sample
+  if(op==='load'||op==='clear'||op==='seek'){
+    carry=0;controlKey=null;cutTick=-1;mustRefresh=true
+  }
+  if(op!=='step'||!sample)return
+  if(sample.shot!==prior?.sample.shot)mustRefresh=true
+  const finished=!!prior?.playing&&!timeline.playing
+  const {frame,seconds,cues,markers,triggers}=sample
+  if(finished||cues.length||markers.length||triggers.length)
+    send('sequence',{frame,seconds,cues,markers,triggers,finished})
+}
 async function render(data) {
   if (!renderer || suspended) { send('skip'); return }
   const before = now()
   const rate = normal(data.speed,0,2)
-  if (rate && !g.ended()) {
+  if(timeline){
+    const seconds=normal(data.elapsed,0,.24)*rate
+    if(timeline.playing&&seconds>0){
+      g.sequence_step(seconds)
+      syncSequence('step',JSON.parse(g.sequence_status()))
+    }
+  }else if (rate && !g.ended()) {
     carry += normal(data.elapsed,0,.24)*60*rate
     const steps = Math.min(30,Math.floor(carry),data.stopAtTick===undefined?30:Math.max(0,data.stopAtTick-g.tick()))
     if(steps&&levels)await stepLevels(data,steps)
@@ -479,16 +510,17 @@ async function render(data) {
     renderer.resize(width,height,scale)
   }
   const drawn = now()
-  const alpha=rate && !levelHeld && !g.ended() ? Math.min(1,carry) : 1
-  const lens = data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
+  const sample=timeline?.sample
+  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? Math.min(1,carry) : 1)
+  const lens = sample?.camera ?? data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
   const cut = lens?.cut && cutTick !== g.tick()
   if(cut)cutTick=g.tick()
-  if (lens && source.game.play && !data.menu) {
+  if (!sample && lens && source.game.play && !data.menu) {
     lens.fov *= normal(data.fovScale ?? 1,.6,1.5)
     if (data.reducedMotion) lens.roll=0
   }
-  const opts = {...lens, scale, alpha,
-     seconds:data.menu?data.time:g.tick()/60+(rate?carry/60:0),
+  const opts = {...lens, ...sample?.lighting, scale, alpha,
+     seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
   const cameraArm=resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
@@ -497,9 +529,13 @@ async function render(data) {
   const submitted=now()
   // The complete coarse scene is already present. Wait for the opening
   // controls to be usable before fetching or decoding close-up detail.
+  // A completed upload affects the next draw. Sample before and after dispatch
+  // so this frame cannot claim detail while applying or requesting more work.
+  const settled=()=>!materialRequests.length&&!activeLoads&&!complete.length&&!backgroundRequest
+  const detail=!data.deferDetail&&settled()
   if(!data.deferDetail)stream()
   const streamed=now()
-  if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state(false,cameraArm?.resolved)
+  if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state(!!timeline&&g.tick()<lastHud,cameraArm?.resolved)
   mustRefresh = false
   const matrix = renderer.matrix()
   const breakdown=renderer.cpu()
@@ -517,7 +553,7 @@ async function render(data) {
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(cameraArm&&{cameraArm}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
-      complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},[matrix.buffer])
+      detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},[matrix.buffer])
 }
 function checkpoint(id) {
   if (!g) return
@@ -539,6 +575,20 @@ async function handle(data) {
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
+    case 'embed': {
+      try {
+        const {gameControls}=await import('./embed.mjs')
+        const api=gameControls(g)
+        if(!Object.hasOwn(api,data.method))throw Error('Unsupported embedding operation')
+        const value=await api[data.method](...data.args)
+        if(data.method==='sequence'){
+          const action=data.args[0].op
+          syncSequence(action,action==='step'||action==='seek'?JSON.parse(g.sequence_status()):value)
+        }
+        send('embedResult',{id,value})
+      } catch(e) { send('embedResult',{id,error:message(e)}) }
+      return
+    }
     case 'rebind':{
       try{
         let proposal=data.reset?{}:{...remap,...data.remap}
@@ -588,27 +638,27 @@ async function handle(data) {
       catch(e){send('invalid',{id,reason:message(e)})}
       return
     case 'quality':
-      if (quality===data.quality) return send('recovered',{quality,tick:g.tick()})
+      if (quality===data.quality) return send('recovered',{id,quality,tick:g.tick()})
       quality=data.quality
       suspended=true
       await connect()
       suspended=false
-      send('recovered',{quality,tick:g.tick()})
+      send('recovered',{id,quality,tick:g.tick()})
       return
   }
 }
-async function recover(e){
+async function recover(e,request){
    const reason = message(e)
    if (g && (reason.includes('device_lost') || reason.includes('Device was lost')) && recoveryCount<2){
        recoveryCount++
        suspended=true
        checkpoint('recovery')
-       send('recovering',{tick:g.tick()})
+       send('recovering',{reason,tick:g.tick()})
        try{
            await connect()
            suspended=false
-           send('recovered',{quality,tick:g.tick()})
-           return
+           send('recovered',{id:request.op==='quality'?request.id:undefined,quality,tick:g.tick()})
+           return true
        }catch(second){return fatal(message(second))}
    }
    fatal(reason)
@@ -619,4 +669,4 @@ function fatal(reason){
    send('error',{reason,tick:g?.tick()??0})
 }
 let work=Promise.resolve()
-self.onmessage=e=>{work=work.then(()=>handle(e.data)).catch(recover)}
+self.onmessage=e=>{work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))}
