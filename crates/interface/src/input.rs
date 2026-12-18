@@ -14,6 +14,8 @@ pub struct Router {
     pub serial: u64,
     pub(crate) saved_focus: Map<String, String>,
     pub(crate) scope: String,
+    /// Platform commands raised by routing itself, such as a clipboard write.
+    pub(crate) outbox: Vec<Value>,
 }
 fn key<'a>(e: &'a Value, k: &str) -> &'a str {
     e[k].as_str().unwrap_or("")
@@ -38,8 +40,15 @@ impl Router {
             .unwrap_or_default()
             .to_owned()
     }
+    fn pending(&self, id: &str) -> bool {
+        self.events
+            .iter()
+            .any(|e| e["kind"] == "input" && e["id"] == id)
+    }
     fn select(&mut self, t: &Tree, e: &Value, id: &str, selection: Selection) {
         self.input.composing.clear();
+        self.input.column = None;
+        self.input.pinned = false;
         self.input.selections.insert(id.into(), selection);
         self.send(t, id, "selection", e, json!(selection));
     }
@@ -48,14 +57,31 @@ impl Router {
         if n.id != self.input.focus || n.flag("draggable") {
             return;
         }
-        if let Some(caret) = field.hit(n, p) {
+        if let Some((caret, upstream)) = field.hit(n, p) {
             let current = self
                 .input
                 .selections
                 .get(&n.id)
                 .copied()
                 .unwrap_or(field.selection);
-            let next = current.clamp(field.length).move_to(caret, extend);
+            let mut next = current.clamp(field.length).move_to(caret, extend);
+            next.upstream = upstream && next.anchor == next.caret;
+            // A second and third press in place widen to the word and line.
+            let clicks = e["clicks"].as_u64().unwrap_or(1);
+            if clicks > 1 && !extend {
+                let text = self.editing_value(t, &n.id);
+                let content = Content::new(&text, Some(next));
+                next = if clicks == 2 {
+                    content.word_at(next.caret)
+                } else {
+                    let (anchor, caret) = content.hard_line(next.caret);
+                    Selection {
+                        anchor,
+                        caret,
+                        upstream: false,
+                    }
+                };
+            }
             if next != current {
                 self.select(t, e, &n.id, next);
             }
@@ -63,9 +89,13 @@ impl Router {
     }
     fn edit(&mut self, t: &Tree, e: &Value, id: &str, key: &str) -> Result<()> {
         let text = self.editing_value(t, id);
+        let node = t.get(id);
+        let multiline = node.is_some_and(Node::multiline);
         let content = Content::new(&text, self.input.selections.get(id).copied());
         let selected = content.selection;
         let length = content.len();
+        let extend = e["shift"] == true;
+        let word = e["control"] == true || e["alt"] == true || e["word"] == true;
         let (range, insert) = match key {
             "selection" => {
                 let offset = |name: &str| {
@@ -84,26 +114,47 @@ impl Router {
                     Selection {
                         anchor: offset("anchor")?,
                         caret: offset("caret")?,
+                        upstream: false,
                     },
                 );
                 return Ok(());
             }
+            "copy" | "cut" => {
+                // The host owns the clipboard. Routing only names the text.
+                let chosen = content.text(selected);
+                if chosen.is_empty() {
+                    return Ok(());
+                }
+                self.outbox
+                    .push(json!({"kind":"platform","name":"clipboard","data":{"text":chosen}}));
+                if key == "copy" {
+                    return Ok(());
+                }
+                (selected, String::new())
+            }
             "Backspace" | "Delete" => {
-                let range = selected.delete_range(key == "Backspace", length);
+                let back = key == "Backspace";
+                let range = if word && selected.anchor == selected.caret {
+                    selected.move_to(content.word(selected.caret, !back), true)
+                } else {
+                    selected.delete_range(back, length)
+                };
                 if range.anchor == range.caret {
                     return Ok(());
                 }
                 (range, String::new())
             }
-            "text" | "composition" | "compositionend" => {
+            "Enter" => (selected, "\n".to_owned()),
+            "text" | "paste" | "composition" | "compositionend" => {
                 let value = e["text"].as_str().ok_or("expected text input")?;
                 if value.len() > editing::MAX_BYTES {
                     return Err("text event exceeds 4 KiB".into());
                 }
-                let value = editing::single_line(value);
+                let value = editing::clean(value, multiline);
                 if key == "composition" {
                     content.replace(selected, &value)?;
                     self.input.composing = value.clone();
+                    self.input.pinned = false;
                     self.send(
                         t,
                         id,
@@ -120,15 +171,70 @@ impl Router {
                 (selected, value)
             }
             _ => {
-                let rtl = t.get(id).is_some_and(|node| node.paint.text.rtl);
-                let next = selected.navigate(key, length, e["shift"] == true, rtl);
+                let rtl = node.is_some_and(|node| node.paint.text.rtl);
+                // Wrapped lines belong to the last layout. A batch which has
+                // already changed this value moves by authored lines instead.
+                let fresh = !self.pending(id);
+                let field = node
+                    .and_then(|n| n.field.as_deref())
+                    .filter(|f| multiline && fresh && f.length == length && !f.composing());
+                let mut column = None;
+                let next = match key {
+                    "ArrowLeft" | "ArrowRight" if word => {
+                        let forward = (key == "ArrowRight") != rtl;
+                        selected.move_to(content.word(selected.caret, forward), extend)
+                    }
+                    "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" if multiline && !word => {
+                        let page = field.map_or(1, |f| f.page());
+                        let lines = match key {
+                            "ArrowUp" => -1,
+                            "ArrowDown" => 1,
+                            "PageUp" => -page,
+                            _ => page,
+                        };
+                        if let Some(f) = field {
+                            let (caret, upstream, x) = f.vertical(
+                                selected.caret,
+                                selected.upstream,
+                                lines,
+                                self.input.column,
+                            );
+                            column = Some(x);
+                            Selection {
+                                upstream: upstream && !extend,
+                                ..selected.move_to(caret, extend)
+                            }
+                        } else {
+                            selected.move_to(content.line_step(selected.caret, lines), extend)
+                        }
+                    }
+                    "Home" | "End" if multiline && !word => {
+                        let end = key == "End";
+                        if let Some(f) = field {
+                            let (caret, upstream) = f.edge(selected.caret, selected.upstream, end);
+                            Selection {
+                                upstream,
+                                ..selected.move_to(caret, extend)
+                            }
+                        } else {
+                            let (a, b) = content.hard_line(selected.caret);
+                            selected.move_to(if end { b } else { a }, extend)
+                        }
+                    }
+                    "PageUp" => selected.navigate("Home", length, extend, rtl),
+                    "PageDown" => selected.navigate("End", length, extend, rtl),
+                    _ => selected.navigate(key, length, extend, rtl),
+                };
                 if next != selected {
                     self.select(t, e, id, next);
                 }
+                self.input.column = column;
                 return Ok(());
             }
         };
         let (text, selection) = content.replace(range, &insert)?;
+        self.input.column = None;
+        self.input.pinned = false;
         self.input.selections.insert(id.into(), selection);
         self.input.text.insert(id.into(), text.clone());
         self.send(
@@ -149,7 +255,7 @@ impl Router {
             _ => Err("use an integer or short string pointer id".into()),
         }
     }
-    fn primary(&mut self, preferred: &str) {
+    pub(crate) fn primary(&mut self, preferred: &str) {
         let pad = self
             .input
             .contacts
@@ -160,9 +266,9 @@ impl Router {
         self.input.drag = pad
             .filter(|p| p.drag)
             .map(|p| p.target.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.input.carry.clone());
     }
-    fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, detail: Value) {
+    pub(crate) fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, detail: Value) {
         let route = tree.ancestors(id);
         let handler = match kind {
             "press" => "onPress",
@@ -176,6 +282,11 @@ impl Router {
             "key" => "onKey",
             "pointerDown" => "onPointerDown",
             "pointerUp" => "onPointerUp",
+            "dismiss" => "onDismiss",
+            "dragstart" => "onDragStart",
+            "dragend" => "onDragEnd",
+            "dragenter" => "onDragEnter",
+            "dragleave" => "onDragLeave",
             "scroll" => "onScroll",
             "wheel" => "onWheel",
             "cancel" => "onCancel",
@@ -204,7 +315,14 @@ impl Router {
                 self.events.push(json!({"kind":kind,"id":id,"current":node.id,"action":action,"detail":detail,"value":node.props["value"],
                 "serial":self.serial,"source":source,"phase":if depth==0{"target"}else{"bubble"}}));
             }
-            if node.flag("stopPropagation") {
+            // A dismissal belongs to the one dialog it was raised on. An
+            // outer dialog must not close because an inner one did.
+            // A drop likewise has one receiver: the nearest handler at or
+            // above the target that accepted it.
+            if node.flag("stopPropagation")
+                || kind == "dismiss"
+                || (handled && matches!(kind, "drop" | "dragenter" | "dragleave"))
+            {
                 break;
             }
         }
@@ -234,6 +352,8 @@ impl Router {
             self.input.focus = self.saved_focus.remove(&self.scope).unwrap_or_default();
             self.input.composing.clear();
             self.input.drag.clear();
+            self.input.carry.clear();
+            self.input.over.clear();
             self.input.capture.clear();
             self.input.active.clear()
         }
@@ -254,6 +374,16 @@ impl Router {
             .is_some_and(|n| n.field.is_some())
         {
             self.input.composing.clear();
+            self.input.column = None;
+        }
+        if !self.input.popup.is_empty() {
+            let open = tree
+                .get(&self.input.popup)
+                .and_then(|n| n.select.as_ref().filter(|_| n.id == self.input.focus));
+            match open {
+                Some(select) => self.input.highlight = select.highlight,
+                None => self.close_popup(),
+            }
         }
         self.input.selections.retain(|id, selection| {
             if let Some(field) = tree.get(id).and_then(|n| n.field.as_ref()) {
@@ -286,6 +416,7 @@ impl Router {
                 );
             }
         }
+        self.drag_reconcile(tree);
         self.primary("");
         for key in [
             &mut self.input.active,
@@ -308,11 +439,18 @@ impl Router {
                 false
             }
         });
+        // Layout moved these to keep a caret or highlight in view. Remember
+        // the offset so the next frame scrolls from here instead of the top.
+        for n in &tree.nodes {
+            if n.follows && n.scroll != 0. {
+                self.input.scroll.insert(n.id.clone(), n.scroll);
+            }
+        }
         if self.saved_focus.len() > 64 {
             self.saved_focus.clear()
         }
     }
-    fn focus(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
+    pub(crate) fn focus(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
         if !t
             .get(id)
             .is_some_and(|n| n.focusable && !n.disabled && n.visible && t.in_scope(n))
@@ -321,11 +459,14 @@ impl Router {
         }
         if id != self.input.focus {
             self.input.composing.clear();
+            self.input.column = None;
+            self.close_popup();
             let prev = std::mem::replace(&mut self.input.focus, id.into());
             if !prev.is_empty() {
                 self.send(t, &prev, "blur", e, json!({"next":id}))
             }
-            self.send(t, id, "focus", e, json!({"previous":prev}))
+            self.send(t, id, "focus", e, json!({"previous":prev}));
+            self.carry_focus(t, e)
         }
         Ok(())
     }
@@ -355,6 +496,10 @@ impl Router {
         if n.focusable {
             self.focus(t, id, e)?
         }
+        if self.choose_press(t, e, n) {
+            return Ok(());
+        }
+        self.tab_press(t, e, n);
         if let Some(change) = n.toggled() {
             self.send(t, id, "change", e, change)
         }
@@ -379,7 +524,15 @@ impl Router {
         // into a different editor, even within one input batch.
         if matches!(
             kind,
-            "text" | "composition" | "compositionend" | "selection" | "key" | "keydown"
+            "text"
+                | "paste"
+                | "copy"
+                | "cut"
+                | "composition"
+                | "compositionend"
+                | "selection"
+                | "key"
+                | "keydown"
         ) && !node.is_empty()
             && node != focused
         {
@@ -415,7 +568,17 @@ impl Router {
                     self.send(t, &focused, "change", e, change);
                     return Ok(true);
                 }
-                let editing = target.is_some_and(|n| n.tag == "input");
+                if let Some(done) = self.choose_key(t, e, key) {
+                    return Ok(done);
+                }
+                if let Some(done) = self.carry_key(t, e, key) {
+                    return Ok(done);
+                }
+                if let Some(done) = self.tab_key(t, e, key)? {
+                    return Ok(done);
+                }
+                let editing = target.is_some_and(Node::editable);
+                let multiline = target.is_some_and(Node::multiline);
                 if editing
                     && !self.input.composing.is_empty()
                     && matches!(
@@ -426,6 +589,8 @@ impl Router {
                             | "ArrowRight"
                             | "ArrowUp"
                             | "ArrowDown"
+                            | "PageUp"
+                            | "PageDown"
                             | "Home"
                             | "End"
                             | "Enter"
@@ -448,11 +613,40 @@ impl Router {
                         break;
                     }
                 }
+                // A modal with a dismiss handler takes Escape and Back before
+                // the game's own shortcuts. The author decides what closing means.
+                let dismiss = t
+                    .modal
+                    .map(|i| &t.nodes[i])
+                    .filter(|n| n.props.get("onDismiss").is_some());
+                let directed = if key.starts_with("DPad") || (!editing && !key_handler) {
+                    self.spatial(t, key)
+                } else {
+                    None
+                };
                 match key {
+                    _ if directed.is_some() => {
+                        let to = directed.unwrap();
+                        if to != focused {
+                            self.focus(t, &to, e)?
+                        }
+                    }
                     "Tab" | "Next" | "DPadDown" | "DPadRight" => {
                         self.traverse(t, e, e["shift"] == true)?
                     }
                     "Previous" | "DPadUp" | "DPadLeft" => self.traverse(t, e, true)?,
+                    // A textarea breaks the line and submits on Control+Enter.
+                    // With submit="enter" it sends, and Shift+Enter breaks.
+                    "Enter"
+                        if multiline
+                            && if target.and_then(|n| n.attr("submit")) == Some("enter") {
+                                e["shift"] == true
+                            } else {
+                                e["control"] != true && e["meta"] != true
+                            } =>
+                    {
+                        self.edit(t, e, &focused, "Enter")?
+                    }
                     "Enter" if editing => self.send(
                         t,
                         &focused,
@@ -464,7 +658,12 @@ impl Router {
                         self.press(t, &focused, e)?
                     }
                     "Escape" | "Back" if !self.input.capture.is_empty() => self.cancel(t, e),
+                    "Escape" | "Back" if dismiss.is_some() => {
+                        let reason = if kind == "gamepad" { "back" } else { "escape" };
+                        self.send(t, &dismiss.unwrap().id, "dismiss", e, json!({"reason":reason}))
+                    }
                     "Backspace" | "Delete" if editing => self.edit(t, e, &focused, key)?,
+                    "PageUp" | "PageDown" if multiline => self.edit(t, e, &focused, key)?,
                     "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End"
                         if editing =>
                     {
@@ -483,6 +682,9 @@ impl Router {
                         if editing && (e["control"] == true || e["meta"] == true) =>
                     {
                         self.edit(t, e, &focused, "SelectAll")?;
+                    }
+                    "KeyC" | "KeyX" if editing && (e["control"] == true || e["meta"] == true) => {
+                        self.edit(t, e, &focused, if key == "KeyC" { "copy" } else { "cut" })?;
                     }
                     s if hot.contains_key(s) && (!editing || s == "Escape") => {
                         let name = hot.get(s).unwrap();
@@ -510,8 +712,8 @@ impl Router {
                     }
                 }
             }
-            "text" | "composition" | "compositionend" | "selection" => {
-                if !t.get(&focused).is_some_and(|n| n.tag == "input") {
+            "text" | "paste" | "copy" | "cut" | "composition" | "compositionend" | "selection" => {
+                if !t.get(&focused).is_some_and(Node::editable) {
                     return Ok(false);
                 }
                 self.edit(t, e, &focused, kind)?;
@@ -549,6 +751,7 @@ impl Router {
                     + delta / t.viewport.scale)
                     .clamp(0., n.scroll_limit);
                 self.input.scroll.insert(id.clone(), value);
+                self.input.pinned = true;
                 self.send(t, &id, "scroll", e, json!({"offset":value,"delta":delta}))
             }
             "pointerdown" | "pointerup" | "pointermove" | "touchstart" | "touchend"
@@ -569,9 +772,34 @@ impl Router {
                     self.input.hover = id.to_string();
                     self.send(t, id, "hover", e, json!({"point":p.to_array()}))
                 }
+                if matches!(kind, "pointerdown" | "touchstart")
+                    && self.input.popup.is_empty()
+                    && let Some(modal) = t.modal.map(|i| &t.nodes[i])
+                    && modal.props.get("onDismiss").is_some()
+                    && target.is_none_or(|n| n.id == modal.id && modal.flag("backdrop"))
+                {
+                    // A press on nothing, or on a dialog that declares itself
+                    // the backdrop, asks to close it and reaches nothing else.
+                    self.send(t, &modal.id, "dismiss", e, json!({"reason":"backdrop","point":p.to_array()}));
+                    return Ok(true);
+                }
+                if !self.input.popup.is_empty() {
+                    // A press anywhere else only closes the open list.
+                    if matches!(kind, "pointerdown" | "touchstart")
+                        && !target.is_some_and(|n| self.in_popup(n))
+                    {
+                        self.close_popup();
+                        return Ok(true);
+                    }
+                    if let Some(n) = target {
+                        self.choose_hover(n)
+                    }
+                }
                 let point = json!({"point":p.to_array(),"hit":id,"button":e["button"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],
                     "shift":e["shift"],"control":e["control"],"device":e["device"],"pointer":e["id"]});
                 if matches!(kind, "pointerdown" | "touchstart") {
+                    // A press takes over from the keyboard: what it carried goes back.
+                    self.carry_cancel(t, e);
                     if let Some(old) = self.input.contacts.remove(&contact) {
                         self.primary("");
                         self.send(t, &old.target, "cancel", e, json!({"pointer":contact}))
@@ -589,6 +817,8 @@ impl Router {
                             Contact {
                                 target: id.to_owned(),
                                 drag: n.flag("draggable"),
+                                origin: p.to_array(),
+                                moved: false,
                             },
                         );
                         self.primary(&contact);
@@ -598,29 +828,22 @@ impl Router {
                         self.send(t, id, "pointerDown", e, point)
                     }
                 } else if matches!(kind, "pointerup" | "touchend") {
-                    if let Some(Contact { target: from, drag }) =
-                        self.input.contacts.remove(&contact)
+                    // A lift far from the press is a drag even with no move between.
+                    self.drag_move(t, e, &contact, p, id);
+                    if let Some(Contact {
+                        target: from,
+                        drag,
+                        moved,
+                        ..
+                    }) = self.input.contacts.remove(&contact)
                     {
                         self.primary("");
                         self.send(t, &from, "pointerUp", e, point.clone());
-                        if from == id {
+                        if drag && moved {
+                            // A drag never also presses what it started on.
+                            self.drag_release(t, e, &from, p, id)
+                        } else if from == id {
                             self.press(t, id, e)?
-                        } else if drag {
-                            let dest = t.ancestors(id).into_iter().map(|i| &t.nodes[i]).find(|n| {
-                                !n.disabled
-                                    && (n.flag("dropTarget") || n.props.get("onDrop").is_some())
-                            });
-                            if let Some(n) = dest {
-                                self.send(
-                                    t,
-                                    &n.id,
-                                    "drop",
-                                    e,
-                                    json!({"from":from,"to":n.id,"point":p.to_array(),"pointer":e["id"],"surface":e["surface"],"world":e["world"]}),
-                                )
-                            } else {
-                                self.send(t, &from, "cancel", e, point)
-                            }
                         }
                     }
                 } else if let Some(source) = self.input.contacts.get(&contact) {
@@ -632,6 +855,8 @@ impl Router {
                     if let Some(change) = t.get(&id).and_then(|n| n.range_at(p)) {
                         self.send(t, &id, "change", e, change)
                     }
+                    let hit = point["hit"].as_str().unwrap_or("").to_owned();
+                    self.drag_move(t, e, &contact, p, &hit);
                     self.send(t, &id, "drag", e, point)
                 }
             }
@@ -639,7 +864,8 @@ impl Router {
                 let id = Self::pointer(e)?;
                 if let Some(c) = self.input.contacts.remove(&id) {
                     self.primary("");
-                    self.send(t, &c.target, "cancel", e, json!({"pointer":id}))
+                    self.send(t, &c.target, "cancel", e, json!({"pointer":id}));
+                    self.drag_abandon(t, e, &c)
                 } else {
                     consumed = false
                 }
@@ -653,8 +879,11 @@ impl Router {
         let contacts = std::mem::take(&mut self.input.contacts);
         self.primary("");
         self.input.composing.clear();
+        self.close_popup();
+        self.carry_cancel(t, e);
         for (id, c) in contacts {
-            self.send(t, &c.target, "cancel", e, json!({"pointer":id}))
+            self.send(t, &c.target, "cancel", e, json!({"pointer":id}));
+            self.drag_abandon(t, e, &c)
         }
     }
 }

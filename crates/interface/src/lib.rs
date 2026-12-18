@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub type Fields = Map<String, String>;
 pub type Color = [f32; 4];
 mod accessibility;
+mod choice;
 pub mod controls;
 pub mod css;
 mod editing;
@@ -16,6 +17,9 @@ pub mod layout;
 mod panel;
 pub mod pick;
 pub mod plane;
+mod drag;
+mod spans;
+mod tabs;
 fn one() -> f32 {
     1.
 }
@@ -160,6 +164,17 @@ impl Surface {
                     || selection.caret > editing::MAX_BYTES
             })
             || interaction.composing.len() > editing::MAX_BYTES
+            || interaction.popup.len() > 192
+            || interaction.carry.len() > 192
+            || interaction.over.len() > 192
+            || interaction
+                .contacts
+                .values()
+                .any(|c| c.origin.iter().any(|v| !v.is_finite()))
+            || interaction.highlight > 256
+            || interaction.typed.len() > 256
+            || !interaction.typed_at.is_finite()
+            || interaction.column.is_some_and(|x| !x.is_finite())
             || interaction
                 .text
                 .values()
@@ -280,9 +295,16 @@ impl Surface {
                 self.overlays.pop().ok_or("no test screen")?;
                 Ok(true)
             }
-            _ => self
-                .router
-                .route(&self.tree, e, &self.package.config.hot_keys),
+            _ => {
+                let routed = self
+                    .router
+                    .route(&self.tree, e, &self.package.config.hot_keys);
+                let raised = std::mem::take(&mut self.router.outbox);
+                if self.commands.len() + raised.len() <= 128 {
+                    self.commands.extend(raised)
+                }
+                routed
+            }
         }
     }
     pub fn take_commands(&mut self) -> Vec<Value> {
@@ -367,7 +389,7 @@ impl Surface {
             }
             let frame = json!({"game":model,"state":self.state,"local":self.local,"events":self.router.events,
           "scroll":self.router.input.scroll,"focus":self.router.input.focus,"hover":self.router.input.hover,
-          "drag":self.router.input.drag,"pointer":self.router.input.pointer,"strings":strings,"viewport":view,
+          "drag":self.router.input.drag,"over":self.router.input.over,"pointer":self.router.input.pointer,"strings":strings,"viewport":view,
           "rtl":view.rtl(),"reducedMotion":view.reduced_motion});
             let mut result = self.vm.bounded(&frame, 500000)?;
             window::validate(&result["windows"])?;

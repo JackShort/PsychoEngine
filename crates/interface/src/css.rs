@@ -18,8 +18,15 @@ struct Rule {
     max: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     height: Option<[f32; 2]>,
+    /// The player preferences a media query asked for: more contrast, then
+    /// reduced motion. `None` does not care.
+    #[serde(default, skip_serializing_if = "indifferent")]
+    prefers: [Option<bool>; 2],
     props: Fields,
     line: usize,
+}
+fn indifferent(v: &[Option<bool>; 2]) -> bool {
+    *v == [None; 2]
 }
 #[derive(Clone, Default, Debug)]
 pub struct Target {
@@ -31,6 +38,8 @@ pub struct Target {
     pub hover: bool,
     pub disabled: bool,
     pub selected: bool,
+    pub dragging: bool,
+    pub dragover: bool,
 }
 fn identifier(x: &str) -> bool {
     !x.is_empty()
@@ -61,6 +70,8 @@ fn simple(sel: &str, t: &Target, root: bool) -> bool {
                 "disabled" => t.disabled,
                 "active" => t.active,
                 "selected" => t.selected,
+                "dragging" => t.dragging,
+                "dragover" => t.dragover,
                 _ => false,
             },
             _ => val == "*" || val == t.tag,
@@ -73,10 +84,13 @@ fn simple(sel: &str, t: &Target, root: bool) -> bool {
     true
 }
 impl Rule {
-    fn matches(&self, t: &Target, ancestors: &[Target], [width, height]: [f32; 2]) -> bool {
-        if self
-            .height
-            .is_some_and(|[lo, hi]| height < lo || height > hi)
+    fn matches(&self, t: &Target, ancestors: &[Target], view: &Viewport) -> bool {
+        let [width, height] = view.logical();
+        if self.prefers[0].is_some_and(|more| more != view.contrast)
+            || self.prefers[1].is_some_and(|reduce| reduce != view.reduced_motion)
+            || self
+                .height
+                .is_some_and(|[lo, hi]| height < lo || height > hi)
             || width < self.min
             || width > self.max
             || !simple(self.selector.last().unwrap(), t, ancestors.is_empty())
@@ -185,7 +199,7 @@ impl Sheet {
         let mut sheet = Self::default();
         let text = uncomment(text)?;
         sheet
-            .parse_at(&text, 1, 0., 1e6, None, 0)
+            .parse_at(&text, 1, 0., 1e6, None, [None; 2], 0)
             .map_err(|e| format!("ui/game.css {e}"))?;
         if sheet.rules.len() > 512 || sheet.frames.len() > 64 {
             return Err("excessive rules or animations".into());
@@ -200,6 +214,7 @@ impl Sheet {
         min: f32,
         max: f32,
         height: Option<[f32; 2]>,
+        prefers: [Option<bool>; 2],
         depth: usize,
     ) -> Result<()> {
         if depth > 3 {
@@ -212,22 +227,43 @@ impl Sheet {
                     .strip_prefix('(')
                     .and_then(|v| v.strip_suffix(')'))
                     .ok_or_else(|| format!("line {line} expected media query"))?;
-                let (mut lo, mut hi, mut range) = (min, max, height);
+                let (mut lo, mut hi, mut range, mut wants) = (min, max, height, prefers);
                 for clause in s.split(") and (") {
                     let (k, v) = clause
                         .split_once(':')
                         .ok_or("expected viewport constraint")?;
-                    let n = number(v.trim().trim_end_matches("px"))?;
+                    let (k, v) = (k.trim(), v.trim());
+                    // The player's accessibility settings, as the platform
+                    // or the game's own options screen reports them.
+                    let asked = match (k, v) {
+                        ("prefers-contrast", "more") => Some((0, true)),
+                        ("prefers-contrast", "no-preference") => Some((0, false)),
+                        ("prefers-reduced-motion", "reduce") => Some((1, true)),
+                        ("prefers-reduced-motion", "no-preference") => Some((1, false)),
+                        ("prefers-contrast" | "prefers-reduced-motion", _) => {
+                            return Err(format!("line {line} unsupported value for {k}"));
+                        }
+                        _ => None,
+                    };
+                    if let Some((which, value)) = asked {
+                        wants[which] = Some(value);
+                        continue;
+                    }
+                    let n = number(v.trim_end_matches("px"))?;
                     let [low, high] = range.unwrap_or([0., 1e6]);
-                    match k.trim() {
+                    match k {
                         "max-width" => hi = hi.min(n),
                         "min-width" => lo = lo.max(n),
                         "max-height" => range = Some([low, high.min(n)]),
                         "min-height" => range = Some([low.max(n), high]),
-                        _ => return Err(format!("line {line} expected min/max width or height")),
+                        _ => {
+                            return Err(format!(
+                                "line {line} expected min/max width or height, prefers-contrast or prefers-reduced-motion"
+                            ));
+                        }
                     }
                 }
-                self.parse_at(src, first, lo, hi, range, depth + 1)?;
+                self.parse_at(src, first, lo, hi, range, wants, depth + 1)?;
             } else if let Some(s) = header.strip_prefix("@keyframes ") {
                 let mut frames = vec![];
                 for (name, field, row, begin) in blocks(src, first)? {
@@ -266,7 +302,16 @@ impl Sheet {
                     for v in raw.split(':').skip(1) {
                         if !matches!(
                             v.split(['.', '#', ' ', ':', '\n', '\t']).next(),
-                            Some("hover" | "root" | "active" | "focus" | "selected" | "disabled")
+                            Some(
+                                "hover"
+                                    | "root"
+                                    | "active"
+                                    | "focus"
+                                    | "selected"
+                                    | "disabled"
+                                    | "dragging"
+                                    | "dragover"
+                            )
                         ) {
                             return Err(format!("line {line} unknown state in selector {raw}"));
                         }
@@ -283,6 +328,7 @@ impl Sheet {
                         min,
                         max,
                         height,
+                        prefers,
                         props: props.clone(),
                         line,
                     });
@@ -324,7 +370,7 @@ impl Sheet {
             }
         }
         for rule in &self.rules {
-            if rule.matches(t, parents, view.logical()) {
+            if rule.matches(t, parents, view) {
                 out.extend(rule.props.clone());
             }
         }

@@ -78,6 +78,7 @@ impl Box2 {
 #[derive(Clone, Debug, PartialEq)]
 enum Measure {
     Text(String, Text),
+    Rich(Vec<crate::text::Run>, Text),
     Image([u32; 2]),
 }
 #[derive(Clone)]
@@ -88,6 +89,8 @@ pub struct Node {
     pub text: String,
     pub edit_value: Option<String>,
     pub(crate) field: Option<Box<editing::Field>>,
+    pub(crate) select: Option<Box<crate::choice::Select>>,
+    pub(crate) tabs: Option<Box<crate::tabs::TabList>>,
     pub semantic_hidden: bool,
     pub props: Value,
     pub parent: Option<usize>,
@@ -112,7 +115,11 @@ pub struct Node {
     pub depth: Option<f32>,
     pub scroll: f32,
     pub scroll_limit: f32,
+    /// Layout owns this node's scroll offset to keep a caret or option in view.
+    pub(crate) follows: bool,
     pub paragraph: Option<Rc<Paragraph>>,
+    /// Inline runs of a text element with spans or icons. Empty otherwise.
+    pub(crate) rich: Vec<crate::text::Run>,
     pub handle: NodeId,
 }
 impl Node {
@@ -155,6 +162,14 @@ impl Node {
             || self.props.get("onDrag").is_some()
             || self.props.get("onPress").is_some()
             || self.props.get("onDrop").is_some()
+            || self.props.get("optionOf").is_some()
+            || self.props.get("listOf").is_some()
+    }
+    pub fn editable(&self) -> bool {
+        self.field.is_some()
+    }
+    pub fn multiline(&self) -> bool {
+        self.field.as_ref().is_some_and(|f| f.multiline)
     }
     pub fn label(&self) -> &str {
         self.attr("aria-label")
@@ -172,6 +187,15 @@ struct Kept {
 pub struct Contact {
     pub target: String,
     pub drag: bool,
+    /// Where the contact went down, and whether it has since travelled far
+    /// enough from there to be a drag.
+    #[serde(default, skip_serializing_if = "rest")]
+    pub origin: [f32; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
+}
+fn rest(v: &[f32; 2]) -> bool {
+    *v == [0.; 2]
 }
 #[derive(Default, Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -189,6 +213,35 @@ pub struct Interaction {
     pub scroll: Map<String, f32>,
     pub pointer: [f32; 2],
     pub composing: String,
+    /// Horizontal position that Up and Down aim for in a wrapped field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<f32>,
+    /// A wheel moved a field or list away from its caret or highlight. The
+    /// next caret or highlight movement follows it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// The select whose list is open, and the option its highlight is on.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub popup: String,
+    #[serde(skip_serializing_if = "zero")]
+    pub highlight: usize,
+    /// Type-ahead letters and the presentation time of the last one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub typed: String,
+    #[serde(skip_serializing_if = "still")]
+    pub typed_at: f32,
+    /// The item a keyboard or controller picked up and is carrying.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub carry: String,
+    /// The drop target under the dragged or carried item.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub over: String,
+}
+fn zero(v: &usize) -> bool {
+    *v == 0
+}
+fn still(v: &f32) -> bool {
+    *v == 0.
 }
 pub struct Tree {
     pub nodes: Vec<Node>,
@@ -197,6 +250,9 @@ pub struct Tree {
     pub stack: Vec<usize>,
     pub modal: Option<usize>,
     pub order: Vec<usize>,
+    /// The dragged or carried element and the drop target under it, as the
+    /// last resolve saw them.
+    pub(crate) drag: [String; 2],
     layout: TaffyTree<Measure>,
     root: NodeId,
     retained: Map<String, Kept>,
@@ -215,6 +271,7 @@ impl Default for Tree {
             stack: vec![],
             modal: None,
             order: vec![],
+            drag: Default::default(),
             lookup: Map::new(),
             layout,
             root,
@@ -232,8 +289,10 @@ struct Context<'a> {
     strings: &'a Fields,
     time: f32,
     ancestors: Vec<Target>,
+    /// Open tab lists as (owner node, ordinal of its next tab).
+    tablists: Vec<(usize, usize)>,
 }
-fn inline(props: &Value) -> Result<Fields> {
+pub(crate) fn inline(props: &Value) -> Result<Fields> {
     let Some(style) = props.get("style") else {
         return Ok(Fields::new());
     };
@@ -277,7 +336,7 @@ fn role(tag: &str) -> &str {
         "screen" => "region",
         "text" => "text",
         "heading" => "heading",
-        "input" => "textbox",
+        "input" | "textarea" => "textbox",
         "image" => "img",
         "list" => "list",
         "item" => "listitem",
@@ -289,6 +348,13 @@ fn role(tag: &str) -> &str {
         "checkbox" => "checkbox",
         "switch" => "switch",
         "radio" => "radio",
+        "select" => "combobox",
+        "option" => "option",
+        "listbox" => "listbox",
+        "value" => "text",
+        "tabs" => "tablist",
+        "tab" => "tab",
+        "tabpanel" => "tabpanel",
         _ => "group",
     }
 }
@@ -354,7 +420,8 @@ impl Tree {
         let tag = value["tag"]
             .as_str()
             .ok_or("view should return JSX elements")?;
-        let props = &value["props"];
+        let derived = crate::tabs::derive(self, tag, &value["props"], &mut ctx.tablists);
+        let props = derived.as_ref().unwrap_or(&value["props"]);
         let path = value["source"].as_str().unwrap_or("injected");
         let key = props["key"]
             .as_str()
@@ -387,16 +454,19 @@ impl Tree {
             tag: tag.into(),
             id: id.clone(),
             class: props["class"].as_str().unwrap_or("").into(),
-            focus: ctx.input.focus == id,
+            focus: ctx.input.focus == id || props["active"] == true,
             hover: ctx.input.hover == id,
             active: ctx.input.active == id || ctx.input.contacts.values().any(|c| c.target == id),
             disabled,
             selected: props["selected"] == true,
+            dragging: ctx.input.carry == id
+                || ctx.input.contacts.values().any(|c| c.target == id && c.drag && c.moved),
+            dragover: ctx.input.over == id,
         };
         let empty = Fields::new();
         let inherited = parent.map(|i| &self.nodes[i].style).unwrap_or(&empty);
         let props_inline = inline(props).map_err(|e| format!("{path} {id} {e}"))?;
-        let base = ctx
+        let mut base = ctx
             .package
             .sheet
             .resolve(
@@ -407,6 +477,9 @@ impl Tree {
                 &self.viewport,
             )
             .map_err(|e| format!("{path} {id} {e}"))?;
+        for (k, v) in crate::choice::defaults(tag) {
+            base.entry((*k).into()).or_insert_with(|| (*v).into());
+        }
         let kept = self.retained.entry(id.clone()).or_insert_with(|| Kept {
             handle: self.layout.new_leaf(Style::default()).unwrap(),
             measure: None,
@@ -422,8 +495,14 @@ impl Tree {
                 self.viewport.reduced_motion,
             )
             .map_err(|e| format!("{path} {id} {e}"))?;
-        let (mut box_style, paint) =
+        let (mut box_style, mut paint) =
             layout::compute(&style, &self.viewport, tag).map_err(|e| format!("{path} {id} {e}"))?;
+        if props["panelHidden"] == true {
+            // Panels of unselected tabs keep their place in the source and
+            // take none on the screen.
+            box_style.display = Display::None;
+            paint.visible = false;
+        }
         if props.get("world").is_some() || props.get("surface").is_some() {
             if props.get("surface").is_some()
                 && (props.get("world").is_some() || ctx.package.config.plane.is_some())
@@ -469,12 +548,14 @@ impl Tree {
         let transform = style.get("text-transform").map(String::as_str);
         let mut edit_value = None;
         let mut field = None;
-        if tag == "input" {
-            let value = editing::single_line(
+        if tag == "input" || tag == "textarea" {
+            let multiline = tag == "textarea";
+            let value = editing::clean(
                 props["value"]
                     .as_str()
                     .or_else(|| ctx.input.text.get(&id).map(String::as_str))
                     .unwrap_or(""),
+                multiline,
             );
             if value.len() > editing::MAX_BYTES {
                 return Err(format!("{path} {id} text input exceeds 4 KiB"));
@@ -486,6 +567,7 @@ impl Tree {
                 &ctx.input.composing,
                 props["placeholder"].as_str().unwrap_or_default(),
                 transform,
+                multiline,
             );
             text = display;
             edit_value = Some(value);
@@ -496,6 +578,31 @@ impl Tree {
                 Some("lowercase") => text = text.to_lowercase(),
                 _ => {}
             }
+        }
+        let mut rich = vec![];
+        if let Some(list) = value["runs"].as_array().filter(|_| field.is_none()) {
+            let mut parents = ctx.ancestors.clone();
+            parents.push(target.clone());
+            let mut spans = crate::spans::Inline {
+                sheet: &ctx.package.sheet,
+                images: &ctx.package.images,
+                strings: ctx.strings,
+                view: &self.viewport,
+                parents,
+                runs: vec![],
+                plain: String::new(),
+            };
+            let own = crate::text::Style {
+                text: paint.text.clone(),
+                color: paint.color,
+                icon: None,
+                tint: false,
+            };
+            spans
+                .flatten(list, &id, &style, &own, 0)
+                .map_err(|e| format!("{path} {id} {e}"))?;
+            text = spans.plain;
+            rich = spans.runs;
         }
         if text.len() > 8192 {
             return Err(format!("{path} {id} text exceeds 8192 bytes"));
@@ -508,6 +615,8 @@ impl Tree {
                     .ok_or_else(|| format!("{path} unknown image {src}"))?
                     .size,
             ))
+        } else if !rich.is_empty() {
+            Some(Measure::Rich(rich.clone(), paint.text.clone()))
         } else if !text.is_empty() || field.is_some() {
             Some(Measure::Text(text.clone(), paint.text.clone()))
         } else {
@@ -529,6 +638,7 @@ impl Tree {
                     role,
                     "button"
                         | "textbox"
+                        | "combobox"
                         | "slider"
                         | "link"
                         | "option"
@@ -551,6 +661,23 @@ impl Tree {
         let layer = paint
             .layer
             .saturating_add(parent.map_or(0, |p| self.nodes[p].layer));
+        let mut replaced = None;
+        let mut select = None;
+        if tag == "select" {
+            let (control, kids) = crate::choice::Select::read(&id, value, ctx.input, ctx.strings)
+                .map_err(|e| format!("{path} {id} {e}"))?;
+            select = Some(Box::new(control));
+            replaced = Some(kids);
+        }
+        let tabs = if tag == "tabs" {
+            ctx.tablists.push((ix, 0));
+            Some(Box::new(
+                crate::tabs::TabList::read(value, ctx.strings)
+                    .map_err(|e| format!("{path} {id} {e}"))?,
+            ))
+        } else {
+            None
+        };
         self.nodes.push(Node {
             id: id.clone(),
             tag: tag.into(),
@@ -558,6 +685,8 @@ impl Tree {
             text,
             edit_value,
             field,
+            select,
+            tabs,
             semantic_hidden,
             props: props.clone(),
             parent,
@@ -582,17 +711,22 @@ impl Tree {
             depth: None,
             scroll: ctx.input.scroll.get(&id).copied().unwrap_or(0.),
             scroll_limit: 0.,
+            follows: false,
             paragraph: None,
+            rich,
             handle,
         });
         ctx.ancestors.push(target);
         let mut children = vec![];
-        if let Some(kids) = value["children"].as_array() {
+        if let Some(kids) = replaced.as_ref().or(value["children"].as_array()) {
             for (i, child) in kids.iter().enumerate() {
                 children.push(self.mount(child, Some(ix), i, ctx)?);
             }
         }
         ctx.ancestors.pop();
+        if tag == "tabs" {
+            ctx.tablists.pop();
+        }
         let kept = self.retained.get_mut(&id).unwrap();
         if kept.children != children {
             self.layout
@@ -624,6 +758,15 @@ impl Tree {
         self.modal = None;
         self.updated = 0;
         self.time = time;
+        self.drag = [
+            input
+                .contacts
+                .values()
+                .find(|c| c.drag && c.moved)
+                .map_or(&input.carry, |c| &c.target)
+                .clone(),
+            input.over.clone(),
+        ];
         view.validate()?;
         let [width, height] = view.logical();
         let safe = view.safe_area.map(|v| v / view.scale);
@@ -638,6 +781,7 @@ impl Tree {
             strings,
             time,
             ancestors: vec![],
+            tablists: vec![],
         };
         let mut screens = vec![];
         for (idx, v) in tree
@@ -695,6 +839,12 @@ impl Tree {
                                 .paragraph(text, style, known.width.unwrap_or(cap))
                                 .size
                         }
+                        Some(Measure::Rich(runs, style)) => {
+                            package
+                                .fonts
+                                .rich(runs, style, known.width.unwrap_or(cap))
+                                .size
+                        }
                         Some(Measure::Image([w, h])) => {
                             let ar = *w as f32 / *h as f32;
                             let w = known
@@ -733,7 +883,10 @@ impl Tree {
             });
             n.alpha = parent.map_or(1., |p| p.alpha) * n.paint.alpha;
             n.picking = n.paint.interactive && parent.is_none_or(|p| p.picking);
-            n.clip = parent.map_or(screen, |p| {
+            // An open list is drawn over everything, so the overflow of the
+            // containers around its select never cuts it off.
+            let popup = n.props.get("listOf").is_some();
+            n.clip = parent.filter(|_| !popup).map_or(screen, |p| {
                 if p.paint.clip {
                     p.clip.intersect(p.bounds)
                 } else {
@@ -756,7 +909,9 @@ impl Tree {
                     ));
                 }
                 n.panel = p.panel.clone();
-                n.panel_clip = if p.paint.clip {
+                n.panel_clip = if popup {
+                    p.panel.as_ref().map_or(p.panel_clip, |s| s.extent())
+                } else if p.paint.clip {
                     p.panel_clip.intersect(p.local.transformed(p.matrix))
                 } else {
                     p.panel_clip
@@ -821,6 +976,19 @@ impl Tree {
                     projected = false
                 }
             }
+            if let Some(p) = parent.filter(|_| {
+                popup && n.style.get("top").is_some_and(|v| v == "100%")
+                    && !n.style.contains_key("bottom")
+            }) {
+                // Open upwards when the list would leave its screen or
+                // surface below the select and there is room above it.
+                let floor = p.panel.as_ref().map_or(height, |s| s.extent().height);
+                let top = p.matrix.transform_point2(Vec2::ZERO).y;
+                let bottom = p.matrix.transform_point2(p.local.size()).y;
+                if bottom + size.y > floor && top - size.y >= 0. {
+                    translate.y -= p.local.height + size.y
+                }
+            }
             n.matrix = parent_matrix
                 * Affine2::from_scale_angle_translation(
                     Vec2::from_array(tr.scale),
@@ -864,17 +1032,43 @@ impl Tree {
             );
             n.scroll_limit = (b.content_size.height - b.size.height + b.border.bottom).max(0.);
             n.scroll = n.scroll.clamp(0., n.scroll_limit);
-            if !n.text.is_empty() || n.field.is_some() {
+            if popup {
+                // Keyboard and controller movement keeps the highlighted
+                // option inside a scrolling list.
+                n.follows = true;
+                let kids = self.layout.children(n.handle).map_err(failure)?;
+                if let Some(kid) = n.props["highlight"]
+                    .as_u64()
+                    .and_then(|i| kids.get(i as usize))
+                    .filter(|_| !input.pinned)
+                {
+                    let item = self.layout.layout(*kid).map_err(failure)?;
+                    let above = item.location.y - (b.padding.top + b.border.top);
+                    let below = item.location.y + item.size.height
+                        - (b.size.height - b.padding.bottom - b.border.bottom);
+                    if above < n.scroll {
+                        n.scroll = above
+                    } else if below > n.scroll {
+                        n.scroll = below
+                    }
+                    n.scroll = n.scroll.clamp(0., n.scroll_limit);
+                }
+            }
+            if !n.rich.is_empty() {
+                n.paragraph = Some(package.fonts.rich(&n.rich, &n.paint.text, n.content.width));
+            } else if !n.text.is_empty() || n.field.is_some() {
                 let paragraph = package
                     .fonts
                     .paragraph(&n.text, &n.paint.text, n.content.width);
                 if let Some(field) = &mut n.field {
-                    field.layout(
-                        &paragraph.lines[0],
-                        &n.paint.text,
-                        n.content,
-                        paragraph.size[1],
-                    );
+                    let follow = !input.pinned && input.focus == n.id;
+                    let (scroll, limit) =
+                        field.layout(&paragraph, &n.paint.text, n.content, n.scroll, follow);
+                    if field.multiline {
+                        n.scroll = scroll;
+                        n.scroll_limit = limit;
+                        n.follows = true;
+                    }
                 }
                 n.paragraph = Some(paragraph);
             }
@@ -985,6 +1179,18 @@ impl Tree {
             if let Some(field) = &n.field {
                 row["value"] = json!(n.edit_value);
                 row["selection"] = field.inspect(n);
+            }
+            if !n.rich.is_empty() {
+                row["runs"] = n
+                    .rich
+                    .iter()
+                    .map(|r| {
+                        json!({"id":r.id,"text":if r.style.icon.is_some() { "" } else { r.text.as_str() },
+                            "icon":r.style.icon,"color":r.style.color,"size":r.style.text.size,
+                            "weight":r.style.text.weight,"family":r.style.text.family})
+                    })
+                    .collect();
+                row["lines"] = json!(text.map(|t| t.lines.iter().map(|l| [l.width, l.height]).collect::<Vec<_>>()));
             }
             rows.push(row);
         }

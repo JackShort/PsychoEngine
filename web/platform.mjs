@@ -23,7 +23,8 @@ let presentation={},controls={},cameras={},baseCamera,previousMode='playing',rep
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
 let pending={},pendingCount=0,speed=1,aim=[0,0],pointer,selection=[],nextId=1
-let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches}
+let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
+  contrast:matchMedia('(prefers-contrast:more)').matches}
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
 const input=new ActionQueue((source,binding,down,value)=>{
   device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
@@ -141,6 +142,7 @@ function aria(el,name,value){
   if(value==null||value==='')el.removeAttribute('aria-'+name)
   else if(el.getAttribute('aria-'+name)!==String(value))el.setAttribute('aria-'+name,String(value))
 }
+const mirrorId=id=>'a11y-'+encodeURIComponent(id)
 function accessibility(packet){
   if(packet.locale&&document.documentElement.lang!==packet.locale)document.documentElement.lang=packet.locale
   if(packet.semantics){
@@ -181,13 +183,24 @@ function accessibility(packet){
        aria(el,'valuenow',typeof n.value==='number'?n.value:null)
        aria(el,'valuetext',n.valueText)
        aria(el,'orientation',n.orientation)
-       if(el.textContent!==n.name)el.textContent=n.name
+       aria(el,'multiline',n.multiline)
+       aria(el,'haspopup',n.popup)
+       aria(el,'controls',n.controls?mirrorId(n.controls):null)
+       aria(el,'owns',n.owns?.length?n.owns.map(mirrorId).join(' '):null)
+       // ARIA has no newer equivalent for these two. Screen readers that
+       // know them announce a lifted item and where it may go.
+       aria(el,'grabbed',n.draggable?!!n.grabbed:null)
+       aria(el,'dropeffect',n.dropEffect)
+       // A closed select reads as its current choice, like a native one.
+       const text=n.role==='combobox'&&n.valueText?n.valueText:n.name
+       if(el.textContent!==text)el.textContent=text
        next.push(el)
     }
     if(next.length!==mirror.children.length||next.some((e,i)=>mirror.children[i]!==e))mirror.replaceChildren(...next)
   }
   const target=semantics.find(n=>n.id===packet.focus)
-  aria(surface,'activedescendant',target&&!packet.editing?'a11y-'+encodeURIComponent(target.id):null)
+  // An open select keeps focus and points at its highlighted option.
+  aria(surface,'activedescendant',target&&!packet.editing?mirrorId(target.activeDescendant||target.id):null)
   const editor=packet.editing&&target?target.id:''
   if(editor!==lastEditor){composing=false;justCommitted=null;entry.value='';lastEditor=editor}
   if(editor){
@@ -195,7 +208,7 @@ function accessibility(packet){
     entry.dir=target.rtl?'rtl':'ltr'
     aria(entry,'label',target.name||'Text entry')
     aria(entry,'description',target.description)
-    aria(entry,'multiline',false)
+    aria(entry,'multiline',!!target.multiline)
     if(!composing&&entry.value!==(target.value??''))entry.value=target.value??''
     if(focused&&document.activeElement!==entry)entry.focus({preventScroll:true})
     // Rust owns grapheme navigation. The IME and accessibility adapter
@@ -288,6 +301,9 @@ function command(c){
     }
     case 'settings':settings={...settings,...d};view=size();break
     case 'sound':audio?.play(d.cue,d);break
+    // Copy and cut raised by the UI itself, for example from a test or a
+    // host shortcut. Native copy in the text entry needs no command.
+    case 'clipboard':navigator.clipboard?.writeText(String(d.text??'')).catch(()=>{});break
     case 'save':send('save',{id:d.slot||'local'});break
     case 'load':case 'replay':restore(saves.open(d.slot||'local'),c.name);break
     case 'exportRecording':download(d.slot||'local');break
@@ -341,17 +357,27 @@ function actions(){
   addEventListener('keydown',e=>{
      sound()
      if(e.isComposing||composing||!ready)return
-     if(feedback.editing&&lastEditor&&!bindingState.listening&&!e.altKey){
-       const select=(e.metaKey||e.ctrlKey)&&e.code==='KeyA'
-       const movement=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Backspace','Delete'].includes(e.code)
-       if(select||movement){
+     if(feedback.editing&&lastEditor&&!bindingState.listening){
+       const chord=e.metaKey||e.ctrlKey
+       const select=chord&&!e.altKey&&e.code==='KeyA'
+       const movement=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown','Backspace','Delete'].includes(e.code)
+       // Control+Enter submits a multi-line field. Plain Enter breaks the line.
+       const submit=chord&&e.code==='Enter'
+       if(select||movement||submit){
          e.preventDefault()
-         const key=e.metaKey&&e.code==='ArrowLeft'?'Home':e.metaKey&&e.code==='ArrowRight'?'End':e.code
-         route({type:'key',key,node:lastEditor,shift:e.shiftKey,control:e.ctrlKey||e.metaKey})
+         // Rust reads `control` as "by word", or "whole document" with
+         // Home and End. Option is the word key on a Mac, and Command with
+         // an arrow goes to the end of the line or of the text.
+         let key=e.code,control=e.ctrlKey||e.altKey||e.metaKey
+         const edge={ArrowLeft:['Home',false],ArrowRight:['End',false],ArrowUp:['Home',true],ArrowDown:['End',true]}[e.code]
+         if(e.metaKey&&edge)[key,control]=edge
+         route({type:'key',key,node:lastEditor,shift:e.shiftKey,control})
          return
        }
      }
-     if(e.metaKey||e.ctrlKey||e.altKey)return
+     // Alt with Up or Down opens and closes a focused select.
+     const popup=e.altKey&&!e.metaKey&&!e.ctrlKey&&!feedback.editing&&(e.code==='ArrowDown'||e.code==='ArrowUp')
+     if((e.metaKey||e.ctrlKey||e.altKey)&&!popup)return
      if(e.code==='Escape'&&cursor.locked){
        e.preventDefault();events.length=0;change('paused');return
      }
@@ -370,7 +396,10 @@ function actions(){
      if(e.repeat)return
      const mapped=axes.find(b=>b.keys.includes(e.code))
      if(phase==='playing'&&!feedback.modal&&!feedback.editing&&mapped)input.set('key'+e.code,mapped,true)
-     else route({type:'key',key:e.code,shift:e.shiftKey})
+     // The typed character lets a select or list find an entry by name
+     // on any keyboard layout.
+     else route({type:'key',key:e.code,shift:e.shiftKey,alt:e.altKey||undefined,
+       text:!feedback.editing&&e.key.length===1&&e.key!==' '?e.key:undefined})
   })
   addEventListener('keyup',e=>{
      const mapped=axes.find(b=>b.keys.includes(e.code))
@@ -383,6 +412,12 @@ function actions(){
     else if(e.inputType==='deleteContentForward'||e.inputType==='deleteByCut')route({type:'key',key:'Delete',node:lastEditor})
     else if(e.inputType==='insertLineBreak')route({type:'key',key:'Enter',node:lastEditor})
     else if(e.data)route({type:'text',text:e.data,node:lastEditor})
+  })
+  // A textarea reports a paste without its text, so read the clipboard here.
+  entry.addEventListener('paste',e=>{
+    e.preventDefault()
+    const text=e.clipboardData?.getData('text/plain')
+    if(text&&lastEditor&&!composing)route({type:'paste',text,node:lastEditor})
   })
   entry.addEventListener('compositionstart',()=>{composing=!!lastEditor;justCommitted=null})
   entry.addEventListener('compositionupdate',e=>{
@@ -414,19 +449,25 @@ function actions(){
     const b=axes.find(b=>b.mouse===e.button)
     if(b)input.set('mouse'+e.button,b,name==='mousedown')
   })
+  let press={t:-1e9,x:0,y:0,button:-1,count:0}
   function point(e){
      const {clientX:x,clientY:y,button,pointerType:device,type}=e
      if(device==='mouse'&&cursor.locked)return
+     let clicks
      if(type==='pointerdown'){
        cursor.arm(e)
        try{surface.setPointerCapture(e.pointerId)}catch{}
        pointer={x,y,id:e.pointerId}
        sound()
+       // Second and third presses in place select a word and a line.
+       const t=now(),again=t-press.t<450&&press.button===button&&Math.hypot(x-press.x,y-press.y)<6
+       press={t,x,y,button,count:again?press.count%3+1:1}
+       clicks=press.count
      }
      if(type==='pointermove'&&inGame()&&controls.look)look(e,device==='touch')
      if(type==='pointercancel')resetInput()
      if(type==='pointerup'||type==='pointercancel')pointer=null
-     route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey})
+     route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks})
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{

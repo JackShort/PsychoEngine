@@ -144,7 +144,7 @@ impl Surface {
                 return Ok(false);
             }
             if key.starts_with("Arrow")
-                && (n.tag == "input"
+                && (n.editable()
                     || self.package.config.hot_keys.contains_key(key)
                     || self
                         .tree

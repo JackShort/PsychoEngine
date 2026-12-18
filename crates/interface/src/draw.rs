@@ -263,15 +263,21 @@ impl Atlas {
                 && m.x_axis.y.abs() < 1e-5
                 && m.y_axis.x.abs() < 1e-5
                 && (m.y_axis.y - 1.).abs() < 1e-5;
-            let desired_px = (text.size * self.pixel_ratio).clamp(4., 320.);
-            let key_q = (desired_px * 4.).round().clamp(16., 1280.) as u16;
-            let raster_px = key_q as f32 * 0.25;
-            let exact = axis_aligned && desired_px < 320.;
-            let scale = if desired_px < 320. {
-                1. / self.pixel_ratio
-            } else {
-                text.size / raster_px
+            // Raster size, atlas key, exact sampling and glyph scale for a
+            // font size. Inline runs of a rich paragraph each have their own.
+            let ratio = self.pixel_ratio;
+            let gauge = move |size: f32| {
+                let desired_px = (size * ratio).clamp(4., 320.);
+                let key_q = (desired_px * 4.).round().clamp(16., 1280.) as u16;
+                let raster_px = key_q as f32 * 0.25;
+                let scale = if desired_px < 320. {
+                    1. / ratio
+                } else {
+                    size / raster_px
+                };
+                (desired_px, key_q, axis_aligned && desired_px < 320., scale)
             };
+            let whole = gauge(text.size);
             let tx = if axis_aligned {
                 n.matrix.translation.x
             } else {
@@ -284,12 +290,16 @@ impl Atlas {
             };
             let content = n.content;
             if let Some(field) = &n.field {
+                // The contrast preference trades the translucent wash for a
+                // solid band chosen against the text colour.
+                let light = p.color[0] * 0.2126 + p.color[1] * 0.7152 + p.color[2] * 0.0722 > 0.5;
+                let marked = match (s.tree.viewport.contrast, light) {
+                    (false, _) => [0.22, 0.51, 0.94, 0.45],
+                    (true, true) => [0.04, 0.26, 0.78, 1.],
+                    (true, false) => [0.62, 0.82, 1., 1.],
+                };
                 for &band in &field.bands {
-                    let color = if field.composing() {
-                        p.color
-                    } else {
-                        [0.22, 0.51, 0.94, 0.45]
-                    };
+                    let color = if field.composing() { p.color } else { marked };
                     self.push(n, band, None, color, [0.; 4], 0., 0.);
                 }
             }
@@ -300,16 +310,41 @@ impl Atlas {
             {
                 y += ((content.height - para.size[1]) * 0.5).max(0.)
             }
-            for line in &para.lines {
-                let x = n.field.as_ref().map_or_else(
-                    || content.x + (content.width - line.width) * text.alignment(),
-                    |field| field.x,
-                );
+            for (row, line) in para.lines.iter().enumerate() {
+                let mut x = content.x + (content.width - line.width) * text.alignment();
+                if let Some([left, top]) = n.field.as_ref().and_then(|f| f.origin(row)) {
+                    x = left;
+                    y = top;
+                }
+                for icon in &line.icons {
+                    let Some(style) = para.styles.get(icon.run as usize) else {
+                        continue;
+                    };
+                    let Some(tile) = style.icon.as_ref().and_then(|src| self.images.get(src))
+                    else {
+                        self.dropped += 1;
+                        continue;
+                    };
+                    let source = tile.region;
+                    let tint = if style.tint { style.color } else { [1.; 4] };
+                    let b = Box2 {
+                        x: x + icon.pos[0],
+                        y: y + icon.pos[1],
+                        width: icon.size[0],
+                        height: icon.size[1],
+                    };
+                    self.push(n, b, Some(source), tint, [0.; 4], 0., 0.);
+                }
                 for g in &line.glyphs {
                     if self.quads.len() >= MAX_QUADS {
                         self.dropped += 1;
                         continue;
                     }
+                    let (text, ink, (desired_px, key_q, exact, scale)) =
+                        match para.styles.get(g.run as usize) {
+                            Some(run) => (&run.text, run.color, gauge(run.text.size)),
+                            None => (text, p.color, whole),
+                        };
                     let Some(tile) = self.glyph(&s.package, g.font, g.index, key_q) else {
                         packed = false;
                         self.dropped += 1;
@@ -355,14 +390,14 @@ impl Atlas {
                                 ..b
                             },
                             tile.region,
-                            p.color,
+                            ink,
                             exact && desired_px >= 18.,
                         )
                     }
-                    self.letter(n, b, tile.region, p.color, exact);
+                    self.letter(n, b, tile.region, ink, exact);
                     self.text += 1;
                 }
-                y += text.line;
+                y += line.height;
             }
             if let Some(caret) = n.field.as_ref().and_then(|f| f.caret) {
                 self.push(n, caret, None, p.color, [0.; 4], 0., 0.);

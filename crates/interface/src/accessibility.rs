@@ -25,7 +25,7 @@ impl Node {
             .or_else(|| self.attr("label"))
             .or_else(|| self.attr("alt"))
             .unwrap_or_else(|| {
-                if self.tag == "input" {
+                if self.editable() {
                     self.attr("placeholder").unwrap_or("")
                 } else {
                     &self.text
@@ -113,10 +113,61 @@ impl Tree {
                 row["value"] = json!(v)
             }
             if let Some(field) = &n.field {
-                row["selection"] = field.semantics()
+                row["selection"] = field.semantics();
+                if field.multiline {
+                    row["multiline"] = json!(true)
+                }
             }
             if n.role == "heading" {
                 row["level"] = json!(n.props["level"].as_u64().unwrap_or(2).clamp(1, 6))
+            }
+            if let Some(select) = &n.select {
+                select.semantics(n, &mut row)
+            }
+            if let Some(index) = n.props["optionIndex"].as_u64() {
+                row["position"] = json!(index + 1);
+                row["setSize"] = n.props["optionCount"].clone();
+            }
+            if n.flag("draggable") {
+                row["draggable"] = json!(true);
+                row["grabbed"] = json!(self.drag[0] == n.id);
+            }
+            if n.drop_target() {
+                row["dropTarget"] = json!(true);
+                if let Some(source) = self.get(&self.drag[0]).filter(|s| s.id != n.id) {
+                    row["dropEffect"] = json!(if n.accepts(source) { "move" } else { "none" });
+                    row["dragOver"] = json!(self.drag[1] == n.id);
+                }
+            }
+            if n.tabs.is_some() {
+                row["orientation"] = json!(n.attr("orientation").unwrap_or("horizontal"));
+                row["owns"] = json!(
+                    self.nodes
+                        .iter()
+                        .filter(|c| c.attr("tabOf") == Some(n.id.as_str()) && c.visible)
+                        .map(|c| &c.id)
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let (Some(owner), Some(at)) = (n.attr("tabOf"), n.props["tabPosition"].as_u64()) {
+                row["position"] = json!(at + 1);
+                row["setSize"] = n.props["tabCount"].clone();
+                row["controls"] = json!(self.tab_links(owner, at).1.map(|p| &p.id));
+            }
+            if let (Some(owner), Some(at)) = (n.attr("panelOf"), n.props["panelTab"].as_u64()) {
+                row["labelledBy"] = json!(self.tab_links(owner, at).0.map(|p| &p.id));
+                if name.is_empty() {
+                    row["name"] = n.props["panelLabel"].clone()
+                }
+            }
+            if n.props.get("listOf").is_some() {
+                row["owns"] = json!(
+                    self.nodes[index + 1..]
+                        .iter()
+                        .filter(|c| c.parent == Some(index))
+                        .map(|c| &c.id)
+                        .collect::<Vec<_>>()
+                );
             }
             if let Some(index) = n.props["virtualIndex"].as_u64() {
                 row["position"] = json!(index + 1);

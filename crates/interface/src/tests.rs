@@ -1,6 +1,13 @@
 use super::*;
+mod dragging;
+mod example;
+mod groups;
 mod interaction;
 mod panels;
+mod rich;
+mod select;
+mod settings;
+mod text_area;
 mod text_field;
 fn source() -> Value {
     json!({"jsx":r#"
