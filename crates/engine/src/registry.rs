@@ -297,6 +297,9 @@ commands!{
  "audio.remove" "stage" "edit" "base id" => "revision details:object" "Remove one procedural sound graph. Update cue aliases and loops that reference it in the same patch.";
  "audio.inspect" "read" "read" "revision? id? value?:object source?:boolean bake?:boolean" => "revision graphs:array files:object verdict" "Check play.audio or an inline configuration. Inspect named graphs, cue aliases, buses, voice budget and expected WAV bytes at source rates. Bake to measure source levels.";
  "audio.render" "execute" "test" "revision? run? fromTick?:integer mix?:object requestKey" => "revision report:object artifact:object" "Render procedural audio to a retained 48 kHz stereo WAV. Mix accepts samples, offset, events, loops, stem and listeners. Supply a run instead of explicit events for recorded graph cues.";
+ "animation.set" "stage" "edit" "base id value:object" => "revision details:object" "Create or replace a named play.animation.graphs entry: a state machine with parameters, entry, states and ordered transitions with conditions, exit times and blend seconds. Actors bind it from gameplay with animation.graph. See docs/animation-graph.md.";
+ "animation.remove" "stage" "edit" "base id" => "revision details:object" "Remove one animation graph. An actor that still requests it fails its next tick.";
+ "animation.inspect" "read" "read" "revision? id? value?:object model?" => "revision graphs:array verdict" "Check stored animation graphs or an inline value. List states, outgoing transitions, parameters and referenced clips. Name a model asset to verify that it has every clip.";
  "water.configure" "stage" "edit" "base level? value:object" => "revision details:object" "Set terrain.hydrology with {bodies,dry?}. Add ocean, lake, river or waterfall surfaces, current, waves, drag and attached dry decks. Optionally target one level.";
  "water.clear" "stage" "edit" "base level?" => "revision details:object" "Remove terrain.hydrology and restore the terrain's fallback water mode. Optionally target one level.";
  "water.inspect" "read" "read" "revision? level?" => "revision configured:boolean limits:object providers:object" "Read the authored hydrology, fallback mode and selected replacement slots, clock, GPU limits and cosmetic channels.";
@@ -368,7 +371,7 @@ fn schema(fields:&str,extra:bool)->Value{
     }
     json!({"type":"object","properties":props,"required":required,"additionalProperties":extra})
 }
-pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","army.set","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.remove","geometry.layer","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","water.configure","water.clear","audio.set","audio.remove","navigation.configure","navigation.clear"];
+pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","army.set","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.remove","geometry.layer","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","water.configure","water.clear","audio.set","audio.remove","animation.set","animation.remove","navigation.configure","navigation.clear"];
 impl Command{
     pub fn session(&self)->bool{!self.grant.is_empty()}
     pub fn input(&self)->Value{
@@ -452,6 +455,7 @@ impl Command{
         if self.name.starts_with("navigation."){crate::navigation::example(self.name,&mut example);}
         if self.name.starts_with("native."){crate::native_extensions::guide::example(self.name,&mut example);}
         if self.name.starts_with("audio."){crate::audio::example(self.name,&mut example);}
+        if self.name.starts_with("animation."){crate::animation::example(self.name,&mut example);}
         if self.name.starts_with("water."){crate::water::example(self.name,&mut example);}
         if self.name.starts_with("level."){crate::levels::example(self.name,&mut example);}
         if crate::packages::operation(self.name){crate::packages::example(self.name,&mut example);}

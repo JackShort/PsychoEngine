@@ -15,6 +15,7 @@ mod native_extensions;
 pub mod packages;
 pub mod levels;
 pub mod water;
+pub mod animation;
 pub mod audio;
 pub mod registry;
 pub mod toolset;

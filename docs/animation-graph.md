@@ -1,0 +1,120 @@
+# Animation graphs
+
+An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. It lives in the project under `play.animation.graphs`, next to the game's other authored data. An actor binds a graph by name. The fixed 60 Hz simulation then owns every clock, transition and crossfade, and stores the whole cursor in the actor's state. A seek, a restored snapshot and a replay all reproduce it exactly.
+
+Each tick the simulation resolves the graph to a short list of weighted clip samples. The headless evaluator and the WebGPU player blend that list and need no graph definition. Layers, morphs, look targets, IK and plugin joint writes apply on top as they do for a plain clip.
+
+## Author a state machine
+
+A graph works with any model that has the clips it names. Inspect the clip names first with `models.inspect` and `table:"clips"`. This `scene.patch` adds a graph called `hero` to a project that already has `game.play`.
+
+```json
+[
+  {"op":"animation.set","id":"hero","value":{
+    "parameters":{
+      "speed":{"type":"float"},
+      "grounded":{"type":"bool","default":true},
+      "jump":{"type":"trigger"}
+    },
+    "entry":"idle",
+    "states":{
+      "idle":{"clip":"idle"},
+      "walk":{"clip":"walk"},
+      "jump":{"clip":"jump","looping":false}
+    },
+    "transitions":[
+      {"from":"*","to":"jump","when":[{"parameter":"jump"},{"parameter":"grounded"}],"blend":0.1},
+      {"from":"jump","to":"idle","exit":1,"blend":0.2},
+      {"from":"idle","to":"walk","when":[{"parameter":"speed","op":">","value":0.1}],"blend":0.2},
+      {"from":"walk","to":"idle","when":[{"parameter":"speed","op":"<=","value":0.1}],"blend":0.2}
+    ]
+  }}
+]
+```
+
+`animation.set` creates or replaces one graph and `animation.remove` deletes it. Both are ordinary staged edits with `base`, `dryRun` and revision history. An invalid graph leaves the stored one unchanged, and the error names the state or transition at fault. `game.set` on `play.animation` replaces the whole library.
+
+`animation.inspect` lists stored graphs, or checks an inline `value` without storing it. Add `model` to verify a graph against one model's clips.
+
+```js
+const report = await call("animation.inspect", {revision:ctx.revision, id:"hero", model:"walker"})
+if (report.verdict !== "ok") throw new Error("Missing clips: " + report.graphs[0].missing.join(", "))
+return report.graphs[0].states.map(s => [s.state, s.clip, s.seconds, s.to])
+```
+
+| Graph field | Meaning |
+|---|---|
+| `parameters` | Up to 64 named inputs. `float` takes a number within ±1e6 and an optional `default`. `bool` takes true or false. `trigger` is a bool that a transition consumes. |
+| `entry` | The state a newly bound actor starts in. |
+| `states` | 1 to 64 states by name. Each plays one `clip`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
+| `transitions` | Up to 256, in priority order. |
+
+| Transition field | Meaning and default |
+|---|---|
+| `from`, `to` | State names. `from:"*"` applies in every state except `to`. |
+| `when` | Up to eight conditions, all of which must hold. A float needs `op` (`>`, `>=`, `<`, `<=`, `==`, `!=`) and a number. A bool compares with `value`, default true. A trigger takes only its name. |
+| `exit` | Earliest progress of the source state, counted in plays of its clip. A finite state reaches 1 on its last frame. A looping state keeps counting, so 2.5 means half way through the third loop. Omit it to leave at any time. |
+| `blend` | Crossfade in seconds, 0 to 60, default 0. The source keeps playing while it fades out. |
+| `curve` | `smooth` (smoothstep, the default) or `linear`. |
+| `offset` | Where the destination starts, as a share of one play from 0 to 1. Default 0. |
+
+A transition needs at least one condition or an exit time. The first listed transition that qualifies is taken, and at most one is taken per tick.
+
+## Drive it from gameplay
+
+Use a `Driver` or `Body` with a direct top-level model `Visual`. Send `animation.graph` with the graph `id` once, then only what changes. The request persists like any other animation control.
+
+```js
+function step(f) {
+  const hero = f.actors.hero
+  const graph = hero.animation ? hero.animation.graph : null
+  const speed = f.input.move ? 1.2 : 0
+  const request = {id:"hero", set:{speed, grounded:!!hero.grounded}, fire:f.pressed.jump ? ["jump"] : []}
+  const landed = graph && graph.state === "idle" && graph.since === f.tick - 1
+  return {
+    state:{landings:(f.state.landings || 0) + (landed ? 1 : 0)},
+    actors:{hero:{animation:{graph:request}}}
+  }
+}
+return {step}
+```
+
+| Request field | Meaning |
+|---|---|
+| `id` | Graph to bind. The same name keeps the running cursor. A different name starts that graph at its entry state. Required on the first request. |
+| `set` | Parameter values that stay until replaced. Setting a trigger to false withdraws it. |
+| `fire` | Trigger names to set. A trigger stays set until a transition that tests it is taken. |
+| `enter` | A state name, or `{state, blend, offset}`, to enter on this tick regardless of transitions. Skipped clip time produces no root motion. |
+| `reset` | Start again at the entry state with default parameters. |
+| `enabled` | `false` releases the graph. The actor keeps its last clip and clock. |
+
+A graph and `animation.locomotion` both own the base pose, so one actor can use only one of them. Clear the other first. While a graph is bound, the actor's own `clip` and `seconds` follow the destination state every tick, and the Visual's `speed` and `looping` are ignored in favour of the state's. An unknown graph, parameter or state, a value of the wrong type, or a model without a named clip fails the tick with the actor's ID and commits nothing.
+
+Gameplay reads the cursor back as `f.actors.<id>.animation.graph` on the next tick.
+
+| Reported field | Meaning |
+|---|---|
+| `state`, `since`, `serial` | Current state, the tick it was entered on, and a counter of state entries. |
+| `clock`, `cycles`, `ended` | Seconds into the current play, completed loops, and whether a finite state has reached its last frame. |
+| `params` | Every declared parameter with its current value. |
+| `fades` | Source states that are still fading out, oldest first, with `elapsed` and `duration` in seconds. |
+| `samples` | The resolved clips: `clip`, `seconds`, `weight`, `looping`, the clip time covered this tick as `step`, and a stable `key`. Weights sum to 1. |
+| `root` | Model-space root displacement of the last tick. |
+
+The existing actor fields keep working. `clip`, `clipTime`, `clipDuration` and `clipEnded` describe the destination state. `rootDelta` is the weighted sum over every sample in world axes, ready for the [character sweep](physics.md).
+
+## How a tick resolves
+
+1. Gameplay changes apply, including the graph request. Physics and controllers move the actor.
+2. Every playing state advances by `animation.rate × speed` ticks. Integral rates keep exact tick boundaries: a 1 second loop wraps on tick 60, and a 0.5 second jump ends on tick 30.
+3. Fades advance by one tick and finished sources leave the blend.
+4. A pending `enter` applies. Otherwise the first qualifying transition is taken. The old state becomes a fading source and the destination starts at its offset with no weight until the next tick.
+5. Weights follow the order of entry. Each newer state covers the running mix of all older ones by the progress of its own fade. Up to four sources can fade at once. A fifth interruption drops the oldest. At most 16 samples reach the evaluator, and the smallest shares are dropped first.
+
+The evaluator folds samples in order, each by its share of the running total. That is a weighted mean for translation and scale, and a sequence of shortest-arc interpolations for rotation. Between two ticks the renderer moves each clock back by the unused part of `step` and each weight toward its previous value, so a wrapped loop and a starting fade stay smooth at any display rate.
+
+Freezing animation or one actor with `run.intervene` holds the cursor and reports no root motion until it resumes. The graph uses only addition, multiplication, division, floor and comparison on IEEE numbers. Native and WebAssembly builds therefore produce the same state bits.
+
+## Checks
+
+Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.
