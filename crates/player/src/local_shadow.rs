@@ -150,7 +150,7 @@ impl Atlas {
         );
         if self.plan.capacity > 0 {
             f.shadow_clip = self.plan.matrices;
-            f.shadow_pitch = vec4(1. / self.plan.resolution as f32, 0.82, 0.38, 0.);
+            f.shadow_pitch = vec4(1. / self.plan.resolution as f32, 1.45, 0.48, 0.);
         }
         for (i, row) in self.plan.slots.iter().enumerate() {
             if row[2] == 0 {

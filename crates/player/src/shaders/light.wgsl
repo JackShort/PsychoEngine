@@ -13,7 +13,7 @@ struct Probe {
 struct Incident{
     wi:vec3f, radiance:vec3f, cosine:f32,
 }
-fn local_light(index:u32,p:vec3f,n:vec3f)->Incident{
+fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{
     let light=lights[index];
     var result:Incident;
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
@@ -21,7 +21,7 @@ fn local_light(index:u32,p:vec3f,n:vec3f)->Incident{
     let wi=d*inverseSqrt(dd);
     let flux=source_power(light,wi,dd);
     if all(flux<=vec3f(0.)){return result;}
-    let transmittance=local_visibility(index,light,p,n);
+    let transmittance=local_visibility(index,light,p,gn);
     if transmittance<=0.{return result;}
     return Incident(wi,flux*transmittance,sat(dot(wi,n)));
 }
@@ -32,7 +32,7 @@ fn lamps(p:vec3f,n:vec3f)->vec3f{
    for(var i=0u;i<8u;i++){
       let key=tile_index(tile,i);
       if key==0u{break;}
-      let sample=local_light(key-1u,p,n);
+      let sample=local_light(key-1u,p,n,n);
       total+=sample.radiance*sample.cosine;
    }
    return total;

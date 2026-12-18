@@ -442,14 +442,14 @@ fn specular(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
    return min(vec3f(4.),fresnel*distribution*geom*nl);
 }
 struct Reflections { diffuse:vec3f, glossy:vec3f }
-fn local_brdf(p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->Reflections{
+fn local_brdf(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32)->Reflections{
    var reflected:Reflections;
    if f.counts.z==0u{return reflected;}
    let tile=light_tile(p);
    for(var i=0u;i<8u;i++){
       let key=tile_index(tile,i);
       if key==0u{break;}
-      let sample=local_light(key-1u,p,n);
+      let sample=local_light(key-1u,p,n,gn);
       if sample.cosine<=0.{continue;}
       reflected.diffuse+=sample.radiance*sample.cosine;
       reflected.glossy+=sample.radiance*specular(n,v,sample.wi,f0,rough);
@@ -838,8 +838,10 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        metal*=1.-coverage;
        wetness*=1.-coverage;
    }
+   var gn=normalize(v.n+vec3f(1e-15));
    if layer.family==2u||layer.family==4u||layer.family==5u||layer.family==6u{
        n=select(n,-n,dot(n,V)<0.);
+       gn=select(gn,-gn,dot(gn,V)<0.);
    }
    if layer.family==2u{
        rough=mix(rough,layer.rough,layer.weight);
@@ -898,7 +900,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    if layer.family==2u||layer.family==3u||layer.family==4u{
        f0=mix(f0,vec3f(layer.reflectance),layer.weight);
    }
-   let local=local_brdf(v.p,n,V,f0,rough);
+   let local=local_brdf(v.p,n,gn,V,f0,rough);
    let diffuse=base*(1.-metal*.698);
    var direct=diffuse*(sun*shade*lambert+local.diffuse)*.31831;
    var gi=diffuse*bounce*ao;
@@ -932,7 +934,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        var coat_weight=vec3f(coat_f*(1.-layer.rough*.72));
        if f.sky.w>.5{coat_weight=environment_brdf(nv,layer.rough,vec3f(layer.reflectance));}
        let highlight=specular(n,V,f.sun.xyz,vec3f(layer.reflectance),layer.rough)*sun*shade;
-       let lamps=local_brdf(v.p,n,V,vec3f(layer.reflectance),layer.rough);
+       let lamps=local_brdf(v.p,n,gn,V,vec3f(layer.reflectance),layer.rough);
        direct*=beneath;
        gi*=beneath;
        spec=spec*beneath+layer.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);

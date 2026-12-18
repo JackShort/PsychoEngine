@@ -34,7 +34,7 @@ Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable sty
 | Runtime controls & GPU data | `game.play` `params`/`controls`/`uiEvents`, GPU channels (`docs/extension-gpu.md`), `soundParameter` |
 | Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff` (`guide cinema`, `guide directing`) |
 | Visual & look-dev diagnostics | `view.diagnose`, `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
-| Blender / glTF / FBX models | `asset.import`, `models.prepare`, `models.replace`, `models.swap` (`guide models`) |
+| Blender / glTF / FBX models | `asset.import` (`lightmap: true` for UV2 lightmaps; optional `tools/blender/bake_lightmap_glb.py` helper), `models.prepare`, `models.replace`, `models.swap` (`guide models`, `docs/blender-lightmaps.md`) |
 | First-party packages & native tools | `pe plugin search <term>`, `pe plugin inspect`, `guide packages`, `guide native` (operator-approved CPU extensions) |
 | Source checkout freshness | Check `checkout.binaryStale` / `checkout.playerStale` in `./pe doctor`; rebuild with `./scripts/build.sh` if stale |
 

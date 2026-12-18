@@ -31,3 +31,17 @@ Read `asset.settings.report.lightmaps` on the import result. Each entry identifi
 The importer preserves the authored lighting UVs and resamples the first UV layer's channels onto that atlas. It rotates tangent-space normals into the new frame and fills chart margins before the usual [material packing and streaming](material-detail.md). The runtime still samples a single UV pair. The baked light stays attached to the mesh if it moves. Surface repetition is limited by atlas resolution, so split very large surfaces or increase `textureEdge` if detail becomes soft.
 
 Use repeat addressing on the first UV layer. Base color, metallic-roughness and first-layer emissive maps support glTF texture transforms. Apply transforms on second-layer lighting, occlusion and normal maps in Blender before export. Omit additional `uv` preparation to retain the authored layout. Overlap checks apply within each primitive. Invalid, degenerate, overlapping or out-of-range atlas triangles fail import. Work limits bound overlap checks, rasterization and total baked channel pixels across the model.
+
+## Optional Blender bake helper
+
+If you author in Blender 4.x or 5.x, [`tools/blender/bake_lightmap_glb.py`](../tools/blender/bake_lightmap_glb.py) automates UV2 unwrapping/clamping, Cycles diffuse indirect (or combined) baking, linear-to-sRGB + HDR `KHR_materials_emissive_strength` scaling, light denoising, optional bounded interior AO, and post-export `TEXCOORD_1` verification without modifying your `.blend` file:
+
+```sh
+blender --background scene.blend --python tools/blender/bake_lightmap_glb.py -- \
+  --out room_lightmapped.glb --mode indirect --edge 1024 --samples 64
+```
+
+Useful tips for indoor scenes:
+- **Enclosed-room AO:** Blender's built-in `AO` bake uses an unbounded ray distance and bakes solid black inside closed rooms. Pass `--ao-distance 0.8` (metres) to bake bounded ambient occlusion instead, or omit AO when baking full multi-bounce indirect lighting.
+- **Live local shadows:** In PsychoEngine, point and spot lights default to box-proxy shadows. Set `"shadow": "map"` on `Light` components for mesh-accurate shadows alongside baked indirect light. The local shadow atlas holds 12 faces in `standard` (6 in `compact`), which covers up to 2 shadow-mapped point lights (6 faces each) or 12 spotlights (1 face each).
+- **Detail budget:** Each lightmapped material adds an emissive detail texture alongside its surface maps. For multi-material GLBs near the 64 MiB per-model detail cap, assign `textureEdge` per material in `asset.import` or split large rooms into separate GLBs.
