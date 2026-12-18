@@ -103,7 +103,7 @@ Use `"panning": "pan"` for loudspeakers. Headphone rendering over loudspeakers s
 
 ## Occlusion
 
-A sound behind geometry is quieter and duller. Each obstacle between the listener and the source multiplies the direct path by its material's `transmission` and leaves a low-pass at its `lowpass` corner. Several obstacles in a row multiply, and their corners combine.
+A sound behind geometry is quieter and duller. Each obstacle between the listener and the source multiplies the direct path by its material's `transmission` and leaves a low-pass at its `lowpass` corner. Several obstacles in a row multiply, up to eight per ray, and the lowest corner applies.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -195,9 +195,16 @@ Each voice of a spatial mix reports `spatial`: `panning`, the starting `azimuth`
 
 In a live browser session the player's listener-zone room also receives the stream's buses, so a continuous spatial source in a zone is heard with both that room and its own zone reverb. Lower the zone's `send` or the source's `reverb` if that is too wet.
 
+## Checks
+
+- `cargo test --locked -p world --features compiler --lib audio::acoustics` runs the model tests, the determinism checks and the measured scene. Add `-- --nocapture` for the tables.
+- `node tests/spatial-audio-wasm.mjs target/client` mixes `tests/spatial-audio.json` in the built Wasm player. A native unit test mixes the same file. Both must reach the digests stored in it: a two-second mix with Doppler, both panning modes, portals, zone reverb and obstruction rows, its effects stem, and a continuous stream rendered in packets as the audio worklet does.
+- `python3 -B tests/spatial-audio.py --engine target/release/engine` authors a project with a boxed-in source, records a run and checks that `audio.render` measures the colliders during the replay.
+
 ## Limits
 
 - A source that crosses from one zone to another restarts its reverb send from zero in the new zone.
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
 - Legs of a bent path between two openings are not measured.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
+- A continuous sound that started before `fromTick` is replayed to the start of the take without its zone reverb, so a tail from before the cut is missing.

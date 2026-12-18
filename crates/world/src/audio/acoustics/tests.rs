@@ -544,3 +544,29 @@ fn tracer_folds_materials_softens_edges_and_respects_filters() {
     assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., 0., -8.), 5).unwrap(), Obstruction::CLEAR);
     assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., -3., -8.), 1).unwrap(), Obstruction { transmission: 0.03, lowpass: 500. });
 }
+
+/// The same file is mixed by the Wasm player in tests/spatial-audio-wasm.mjs.
+/// Both must reach these digests of the floating point samples.
+#[test]
+fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
+    let v: Value = serde_json::from_str(include_str!("../../../../../tests/spatial-audio.json")).unwrap();
+    let mut bank = Bank::compile(&v["config"]).unwrap();
+    for (stem, key) in [(Value::Null, "mix"), (json!("effects"), "effects")] {
+        let mut request = v["mix"].clone();
+        request["stem"] = stem;
+        let m = render(&mut bank, &serde_json::from_value(request).unwrap()).unwrap();
+        assert_eq!(m.report.voices.iter().filter(|v| v.spatial.is_some()).count(), 6);
+        assert_eq!(m.report.digest, v["digest"][key].as_str().unwrap(), "{key}");
+    }
+    // The continuous stream as the audio worklet drives it, five buses wide.
+    let mut stream = Stream::new(&bank);
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(v["stream"]["events"].clone()).unwrap()).unwrap();
+    let mut pcm: Vec<f32> = vec![];
+    for n in v["stream"]["packets"].as_array().unwrap() {
+        pcm.extend(stream.render(n.as_u64().unwrap() as usize, true).unwrap())
+    }
+    assert!(pcm.len() == 200770 && pcm.iter().any(|x| x.abs() > 0.01));
+    // FNV-1a over the little-endian sample bytes, which the script can also compute.
+    let fnv = bytemuck::cast_slice::<_, u8>(&pcm).iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    assert_eq!(format!("{fnv:016x}"), v["stream"]["fnv"].as_str().unwrap());
+}
