@@ -71,6 +71,19 @@ impl Game{
         }
         self.run.gpu_params(Some(&merged))
     }
+    fn set_param_value(&mut self,name:&str,value:Value)->Result<u32,String>{
+        let tick=self.run.set_param(name,value)?;
+        self.preview_params.remove(name);
+        Ok(tick)
+    }
+    fn set_param_preview_value(&mut self,name:&str,value:Value)->Result<(),String>{
+        let host=self.project.game.host().ok_or("set_param_preview requires a scripted scene")?;
+        let spec=host.params.get(name).ok_or_else(||format!("unknown runtime parameter {name:?}"))?;
+        if !spec.allows(world::ParamSource::Host){return Err(format!("host writer not allowed for parameter {name:?}"))}
+        let parsed=spec.parse_value(name,&value)?;
+        self.preview_params.insert(name.to_string(),parsed);
+        Ok(())
+    }
 }
 #[wasm_bindgen]
 impl Game{
@@ -110,18 +123,12 @@ impl Game{
     /// Record a typed runtime parameter write in the deterministic input journal for the next tick.
     pub fn set_param(&mut self,name:&str,value_json:&str)->JsResult<u32>{
         let value:Value=serde_json::from_str(value_json).map_err(err)?;
-        self.preview_params.remove(name);
-        self.run.set_param(name,value).map_err(err)
+        self.set_param_value(name,value).map_err(err)
     }
     /// Apply an immediate presentation-only parameter override for paused frames without mutating committed simulation state.
     pub fn set_param_preview(&mut self,name:&str,value_json:&str)->JsResult<()>{
         let value:Value=serde_json::from_str(value_json).map_err(err)?;
-        let host=self.project.game.host().ok_or_else(||err("set_param_preview requires a scripted scene"))?;
-        let spec=host.params.get(name).ok_or_else(||err(format!("unknown runtime parameter {name:?}")))?;
-        if !spec.allows(world::ParamSource::Host){return Err(err(format!("host writer not allowed for parameter {name:?}")))}
-        let parsed=spec.parse_value(name,&value).map_err(err)?;
-        self.preview_params.insert(name.to_string(),parsed);
-        Ok(())
+        self.set_param_preview_value(name,value).map_err(err)
     }
     /// Clear one presentation-only parameter override (or all overrides when name is empty).
     pub fn clear_param_preview(&mut self,name:&str){
@@ -314,5 +321,58 @@ impl Game {
 impl Game {
     pub fn rule_time(&mut self,n:u32,batch:bool)->JsResult<f64>{
         world::verification::exercise(&mut self.run.rules,n as usize,batch,timestamp).map_err(err)
+    }
+}
+#[cfg(test)]
+mod param_preview_tests {
+    use super::*;
+    #[test]
+    fn rejected_set_param_preserves_paused_preview() {
+        let mut p = world::fixtures::example();
+        p.game.armies.clear();
+        let mut play = world::Play::default();
+        play.params.insert(
+            "fuse.progress".into(),
+            serde_json::from_value(json!({"type":"number","default":0.0,"min":0.0,"max":1.0,"slot":0})).unwrap(),
+        );
+        p.game.play = Some(play);
+        p.game.terrain = Some(world::Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": [
+                {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+                {"id":"mover","name":"Actor","components":{"Driver":{}}}
+            ]
+        })).unwrap();
+        let src = "return {step(f){return {state:{p:f.params['fuse.progress']}}}}";
+        p.scripts.insert(p.game.rules.clone(), src.into());
+        let code = world::cook_rules(src).unwrap();
+        let run = Run::new(&p, &code, p.game.seed, 0).unwrap();
+        let mut game = Game {
+            renderer_epoch: scene_epoch(),
+            base_revision: String::new(),
+            project: p,
+            run,
+            metrics: Vec::new(),
+            monitoring: false,
+            spans: Vec::new(),
+            preview_params: Default::default(),
+            sequence: None,
+        };
+        let initial_rec = game.save();
+        game.set_param_preview_value("fuse.progress", json!(0.75)).unwrap();
+        // Rejecting an out-of-range set_param must keep the valid preview intact.
+        assert!(game.set_param_value("fuse.progress", json!(2.0)).unwrap_err().contains("exceeds max"));
+        let desc: Value = serde_json::from_str(&game.describe_params()).unwrap();
+        assert!((desc["params"]["fuse.progress"]["value"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+        assert_eq!(desc["params"]["fuse.progress"]["source"], "preview");
+        assert!((game.gpu_params(None)[0][0] - 0.75).abs() < 1e-6);
+        assert_eq!(game.save(), initial_rec);
+        // A valid set_param clears the preview and enqueues for tick 1.
+        assert_eq!(game.set_param_value("fuse.progress", json!(1.0)).unwrap(), 1);
+        assert!(game.preview_params.is_empty());
     }
 }
