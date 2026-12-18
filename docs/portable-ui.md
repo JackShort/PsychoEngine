@@ -34,12 +34,13 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 
 ## Formatting and resources
 
-- `ui.schema` returns the exact CSS properties, available lengths, selectors, helpers and event names. Use element, class, ID, descendant and state selectors, CSS custom properties, flex, grid, block and absolute layouts. Width and height conditions use `@media(min-width:700px) and (max-height:640px)`. Unsupported properties and unsupported layout values are errors. This is a subset of CSS.
+- `ui.schema` returns the exact CSS properties, available lengths, selectors, helpers and event names. Use element, class, ID, descendant and state selectors, CSS custom properties, flex, grid, block and absolute layouts. Width and height conditions use `@media(min-width:700px) and (max-height:640px)`. The same block accepts `(prefers-contrast: more)` and `(prefers-reduced-motion: reduce)`, each also with `no-preference`. Unsupported properties and unsupported layout values are errors. This is a subset of CSS.
 - Use `transition` for changed properties and `@keyframes` with `animation` for timed motion. Supply deterministic `timeMs` and `atMs` in inspections. Test `reducedMotion` independently. The viewport supports `size` in CSS pixels, `scale`, `pixelRatio`, `textScale`, `safeArea` in top/right/bottom/left order, `theme`, `locale`, `variables` and `contrast`.
 - Map `fonts` from family alias to a project TTF/OTF asset ID or `builtin:mono`. Map `images` to PNG/SVG assets. Use `<image src="frame" slice={8}/>` for nine-slice panels. SVG inputs cannot fetch external references. The current atlas is 2048 square, with a 12 MiB input budget and 16,384 total quads. Inspect `draw.dropCount`.
 - Localize with `strings` keyed by locale, `t(key,fallback)` and `stringKey` for inspection. Use `themes` for maps of CSS custom properties. Check right-to-left text with a font that covers the chosen script.
 - Use `world={[x,y,z]}` to anchor a node in the shared world. The default depth test respects scene occlusion. `depth="always"` keeps a marker readable through surfaces. Pointer handlers receive `event.detail.world` and `event.detail.ray` when available.
-- For drag and drop use `draggable`, `dropTarget` and `onDrop`. The source is `event.detail.from`.
+- For drag and drop use `draggable`, `dropTarget` and `onDrop`. The source is `event.detail.from`. See [drag and drop](#drag-and-drop) for payloads, typed targets and the keyboard and controller equivalent.
+- Tabs, selects, multi-line fields, dialogs and rich text are described under [controls for menus, inventories and chat](#controls-for-menus-inventories-and-chat).
 
 ## Agent authoring and inspection
 
@@ -113,7 +114,7 @@ Set `initial` to `{"music":50,"captions":true,"name":""}` in the source. The aut
 
 `input` accepts a controlled string or starts empty. For a controlled field, update the value in `onInput` from `e.detail.text`. Enter sends the current value to `onSubmit`. Each field keeps its own directed selection by stable ID. For an empty value, `placeholder` is only a label in the rendered field. It adds no characters to the value.
 
-Left and Right move one extended Unicode grapheme at a time. Home and End move to the start and end, as do Up and Down. Hold Shift to extend a selection. Control+A or Command+A selects all. Backspace removes the preceding grapheme and Delete removes the following one. Both remove a selected range when present. Pointer presses place the caret and drags extend the selection. Keyboard navigation follows the field's base direction. Mixed-direction text uses the shaper's visual runs for highlighting and a single insertion edge per logical boundary. Fonts still need coverage for visible glyphs.
+Left and Right move one extended Unicode grapheme at a time. With Control they move by word, and Control+Backspace and Control+Delete remove a word. Home and End move to the start and end, as do Up and Down. Hold Shift to extend a selection. Control+A or Command+A selects all. Backspace removes the preceding grapheme and Delete removes the following one. Both remove a selected range when present. Pointer presses place the caret and drags extend the selection. A second press in place selects the word and a third selects everything. The browser sends Option as the word key on a Mac and maps Command with an arrow to Home and End. Keyboard navigation follows the field's base direction. Mixed-direction text uses the shaper's visual runs for highlighting and a single insertion edge per logical boundary. Fonts still need coverage for visible glyphs.
 
 Type into a selection to replace it. During IME composition, the engine underlines the preview in place and leaves the committed text and selection intact. `onComposition` receives the preview in `detail.text`. Commit emits one `onInput`. An empty composition end cancels. A focus change drops the preview. The browser mirrors selection in its one accessibility field and leaves the active IME in control during composition.
 
@@ -132,7 +133,7 @@ return result.ui.rows.find(row => row.id === "visitor").selection
 
 Both `anchor` and `caret` are zero-based offsets in the committed value, measured in extended grapheme clusters. The active end is `caret`. A backward selection has `anchor > caret`. Send `node` with text, selection or keyboard events to discard delayed input for a field that has lost focus. Invalid selection offsets are rejected. When a controlled value shrinks, saved offsets clamp to its new length. Snapshots include the directed selection and current preedit.
 
-`onSelect` receives `detail.anchor` and `detail.caret` on explicit selections and movement. Text changes carry the resulting pair in `onInput`'s `detail.selection`. Inspect `row.value` for committed text and `row.text` for displayed text. `row.selection` includes `length`, `composing`, a parallel `utf16` pair for platform integrations, and logical-screen `caretBounds` and `highlights`. During composition the rectangles describe the preview caret and underline. The player draws the same rectangles and clips glyphs to the field. Values and input events are limited to 4 KiB each in UTF-8. Pasted line breaks are stripped. This model has no rich text, undo history or word-wise navigation.
+`onSelect` receives `detail.anchor` and `detail.caret` on explicit selections and movement. Text changes carry the resulting pair in `onInput`'s `detail.selection`. Inspect `row.value` for committed text and `row.text` for displayed text. `row.selection` includes `length`, `composing`, a parallel `utf16` pair for platform integrations, and logical-screen `caretBounds` and `highlights`. During composition the rectangles describe the preview caret and underline. The player draws the same rectangles and clips glyphs to the field. Values and input events are limited to 4 KiB each in UTF-8. A `paste` event inserts its text at the selection, and pasted line breaks are stripped from a single-line field. Control+C and Control+X on a selection raise a `clipboard` platform command carrying the text. In the browser the native copy, cut and paste of the platform text entry do the same work. This model has no undo history, and an editable field holds plain text only.
 
 A contact owns its capture by pointer `id` until release or cancellation. Up to 16 contacts can interact concurrently. A new modal scope cancels captures outside the scope. Use `onCancel` and `onPointerUp` to release any held action. A controller Back uses an authored Back binding or falls back to the Escape shortcut. Text entry suppresses game hotkeys while editing.
 
@@ -161,6 +162,166 @@ The single-player controls sheet cycles through the available modes. Pause, a mo
 
 Read `ui.game.cursor` in a view or `input.cursor` in an attached runtime. `mode` is the requested policy. `actual`, `locked`, `supported`, `pending`, `attempts` and `error` describe the platform. A captured mouse supplies relative look displacements on committed steps. Recordings preserve the gameplay inputs and leave platform cursor ownership local. The browser check in [tests/cursor.mjs](../tests/cursor.mjs) uses a real exported Periastron build (`REPORT=target/<report> node tests/cursor.mjs`).
 
+## Controls for menus, inventories and chat
+
+These controls extend the same JSX and CSS. The author still owns every value and draws every control. The engine owns focus, keys, pointers, the popup and the accessibility roles. Each one takes D-pad and Tab focus, works on a [world-space surface](#perspective-controls) and follows text scale. `ui.schema` lists them under `controls`.
+
+### Multi-line text
+
+`textarea` is a wrapping, scrolling `input`. It shares the controlled `value`, `onInput`, `onSelect`, `placeholder`, the grapheme selection model and the 4 KiB limit.
+
+```jsx
+<textarea id="note" aria-label="Journal" value={u.state.note} onInput="note"
+          style={{width:520,height:160,lineHeight:1.4}}/>
+```
+
+| Input | Effect |
+| --- | --- |
+| Left, Right | One grapheme. With Control, one word. |
+| Up, Down | One visual line, keeping the horizontal position across short lines. |
+| Home, End | Start and end of the visual line. With Control, of the whole text. |
+| Page Up, Page Down | One field height. |
+| Shift with any of these | Extends the selection. |
+| Enter | Inserts a line break. Control+Enter sends `onSubmit`. |
+| Press, drag, Shift+press | Places the caret and extends. A second press selects the word, a third the line. |
+| Wheel | Scrolls. The next caret movement brings the caret back into view. |
+
+Set `submit="enter"` for a chat box: Enter submits and Shift+Enter breaks the line. Tab always moves focus. The field scrolls vertically to keep the caret visible and clips its text. Lines wrap at word boundaries, and a word wider than the field wraps between graphemes. `\r\n`, `\r` and the Unicode line separators become `\n`.
+
+Movement is logical. In a right-to-left paragraph Left moves forward through the text, as in a single-line field. Mixed-direction lines are highlighted per visual run. At a soft wrap the caret has two positions for one offset. `selection.upstream` says it sits at the end of the upper line. IME preedit is drawn in place across lines, and the platform text entry is marked multi-line.
+
+Inspect `row.selection.line`, `lines` and `upstream` beside the single-line fields. Pointer tests set `clicks` to 2 or 3 on `pointerdown` for word and line selection. A line height in pixels does not grow with `textScale`. Use a unitless `line-height` so lines follow the text.
+
+### Select
+
+`select` shows the current choice and opens a list of `option` children. It is controlled: `onChange` receives `detail.value`, `previous`, `index` and `label`.
+
+```jsx
+<select id="quality" aria-label="Quality" value={u.state.quality} onChange="quality">
+  <option value="low">Low</option>
+  <option value="high">High</option>
+  <option value="ultra" disabled>Ultra</option>
+</select>
+```
+
+```css
+select { width:240px; height:40px; padding:0 12px; align-items:center; background:#25303c; }
+listbox { background:#25303c; max-height:200px; overflow:auto; }
+option { height:36px; padding:0 12px; align-items:center; }
+option:focus { background:#e5c689; color:#141a22; }
+option:selected { font-weight:700; }
+```
+
+Enter, Space or controller Accept opens the list. Arrows, the D-pad, Home, End, Page Up and Page Down move the highlight, which `option:focus` styles. Enter or Accept chooses, Tab chooses and moves on, and Escape or Back closes without a change. Typing letters jumps to the option that starts with them. Repeating one letter cycles through its matches. With the list closed, Up, Down, Home and End change the value directly and Alt+Down opens it. A press or tap opens the list, a press on an option chooses it, and a press anywhere else only closes it.
+
+The engine adds the nodes `id/value`, `id/list` and `id/option0`… while open. Give the select children of its own, other than options, to draw the face yourself. The list is positioned under the select, flips above it when there is no room below, and is not clipped by scrolling ancestors. Override `listbox` rules to place it elsewhere. A select holds up to 256 options. The roles are `combobox`, `listbox` and `option`, with `expanded`, the value text and the highlighted option reported to assistive technology.
+
+### Tabs
+
+`tabs` holds `tab` children. A `tabpanel` names its tab list and value and is laid out only while that tab is selected.
+
+```jsx
+<tabs id="pages" aria-label="Settings" value={u.state.page} onChange="page">
+  <tab value="video">Video</tab>
+  <tab value="audio">Audio</tab>
+</tabs>
+<tabpanel tabs="pages" value="video">…</tabpanel>
+<tabpanel tabs="pages" value="audio">…</tabpanel>
+```
+
+`onChange` receives `detail.value`, `previous`, `index` and `tab`. The list is one tab stop. Left and Right move along it and select, wrapping at the ends. Home and End jump. The D-pad moves the same way but leaves the list at its ends. A press or tap selects. `TabPrevious` and `TabNext`, the controller shoulders in the browser, change tab from anywhere on the screen and move focus to the tab. Set `orientation="vertical"` for Up and Down, and `activation="manual"` to move focus with the arrows and select on Enter. Style the active tab with `tab:selected`. A list holds up to 64 tabs. Roles are `tablist`, `tab` and `tabpanel`. Each tab reports the panel it controls and each panel takes its tab's name.
+
+### Dialogs
+
+A `dialog` is modal. While it is mounted, focus, the pointer and the reading order stay inside it. Focus starts on its `autofocus` control or its first one. When it unmounts, focus returns to the control that opened it. Dialogs nest, and each restores its own opener.
+
+```jsx
+{u.state.ask && <dialog id="confirm" aria-label="Empty the pack?" backdrop onDismiss="keep">
+  <panel id="sheet">
+    <text>This drops everything you carry.</text>
+    <button id="keep" autofocus onPress="keep">Keep it</button>
+    <button id="empty" onPress="empty">Empty</button>
+  </panel>
+</dialog>}
+```
+
+`onDismiss` is a request to close. `detail.reason` is `escape`, `back` for the controller, or `backdrop` for a press outside the dialog. The handler decides whether to close by changing its own state. A dialog with `onDismiss` receives Escape and Back before the game's hot keys. With `backdrop`, a press on the dialog's own surface also counts as outside, which suits a full-screen scrim around an opaque sheet. The press that dismisses reaches nothing else. A dismissal goes to the innermost dialog only. Use `role="alertdialog"` for an interruption.
+
+### Drag and drop
+
+A `draggable` element is the source. A `dropTarget`, or any element with `onDrop`, receives.
+
+```jsx
+function Slot(p){
+  return <button id={"slot-"+p.index} value={p.index} draggable={!!p.item}
+      dragKind="item" dragData={{index:p.index}} dropTarget accepts="item" onDrop="move">
+    {p.item||""}</button>
+}
+function handle(e,s){
+  if(e.action==="move"){
+    const from=e.detail.data.index, to=e.value
+    const held=s.bag[from]; s.bag[from]=s.bag[to]; s.bag[to]=held
+  }
+}
+```
+
+A pointer drag starts after 4 pixels of travel and a touch drag after 10. A shorter press is still a press, so a draggable button keeps its `onPress`. Once a drag has started, releasing never presses. The nearest element at or above the pointer that is a drop target and accepts the source's `dragKind` is the candidate. `accepts` is one kind or a list. A target without it takes anything. An element never receives itself.
+
+| Event | Sent to | Detail |
+| --- | --- | --- |
+| `onDragStart` | source | `from`, `kind`, `data`, `input` |
+| `onDragEnter`, `onDragLeave` | candidate | `from`, `to`, `kind`, `data` |
+| `onDrop` | candidate | `from`, `to`, `kind`, `data`, `point`, `fraction`, `input` |
+| `onDragEnd` | source | `from`, `to`, `dropped` |
+
+`data` is the source's `dragData`, or its `value`. `fraction` is the landing position inside the target from 0 to 1 on each axis, measured on the surface for a world-space panel. Use its second number to insert before or after a list row. `input` is `pointer`, `touch`, `keyboard` or `gamepad`. A drop reaches one handler: the nearest `onDrop` at or above the candidate. A release with no candidate sends `onCancel` and an `onDragEnd` with `dropped:false`.
+
+The keyboard and controller do the same work without a pointer. Enter, Space or Accept lifts the focused source when pressing it would do nothing else. `Grab`, the controller X button in the browser, or Shift+Enter lifts a source that has its own press. The item then travels with the focus. The same keys drop it on the nearest accepting target at or above the focused element, and Escape or Back puts it back. Where nothing accepts it the item stays in hand. Make empty slots focusable, for example as buttons, so they can be reached.
+
+Style the two ends with `:dragging` and `:dragover`. `ui.drag` and `ui.over` hold their ids in `view`, with `ui.pointer` for drawing a follower. The engine draws no drag image. The accessibility tree reports `grabbed` on the source and a drop effect on every target while something is held. Drop targets inside a virtual list exist only while mounted.
+
+### Directional focus in grids
+
+Tab order is linear. Mark a container `spatial` and the arrows and the D-pad move by position among the focusable elements inside it: the nearest one in that direction, preferring the same row or column. Groups nest. From the edge of an inner group, focus continues into the group around it, which is how a bag and an equipment column sit side by side. Up and Down past the outermost group continue in tab order. Left and Right stop at its edge. Tab is unchanged.
+
+```jsx
+<panel id="bag" spatial style={{display:"grid",gridTemplateColumns:"repeat(4,72px)",gap:6}}>
+  {u.state.bag.map((item,i)=><Slot index={i} item={item}/>)}
+</panel>
+```
+
+### Rich text
+
+Inside `text`, `heading`, `label` and `status`, the elements `span`, `icon` and `br` are inline. They become runs of one shaped, wrapped paragraph and never boxes.
+
+```jsx
+<text id="price">You need <icon src="coin" alt="coins:"/> <span class="gold">30 gold</span>
+  and <span style={{fontSize:24,fontWeight:700}}>luck</span>.<br/>Come back tomorrow.</text>
+```
+
+```css
+.gold { color:#ffcc55; font-weight:700; }
+```
+
+A span takes part in the cascade by tag, class, id and ancestors, and inherits from the text around it. It can set `color`, `font-size`, `font-weight`, `font-family`, `letter-spacing`, `text-transform` and `opacity`. Spans nest up to 8 deep. Box properties on a span are ignored. Runs share one baseline, and the tallest run on a line sets that line's height. Direction, wrapping and alignment come from the containing element, and bidirectional runs are ordered across span boundaries.
+
+`icon` draws a packaged image from `images`, one em of its own `font-size` tall and in proportion. `tint` paints it with the text colour. Its `alt` is read in place of the image. The element's accessible name is the plain text of all its runs. A paragraph holds up to 256 runs. Inspect `row.runs` for each run's text, colour, size, weight and family, and `row.lines` for line sizes. An element whose children include a box keeps the old behaviour, and editable fields are plain text.
+
+### Text scale, contrast and reduced motion
+
+`textScale` multiplies every font size, including spans, options and editors. The settings `contrast` and `reducedMotion` come from the platform or from `command("settings",{…})`. In the browser both start from the system preferences. Reduced motion disables transitions and animations. With contrast, the engine draws text selection as a solid band chosen against the text colour. Everything else is the author's, through media queries:
+
+```css
+@media (prefers-contrast: more) { tab, .slot, button { border:2px solid var(--ink); } }
+@media (prefers-reduced-motion: reduce) { .toast { animation:none; } }
+```
+
+### Example screen
+
+[Camp](../tests/fixtures/toolkit.ui/game.jsx) is one screen that uses all of the above, with [its stylesheet](../tests/fixtures/toolkit.ui/game.css) and [configuration](../tests/fixtures/toolkit.ui/config.json). Tabs switch between a pack, a journal and options. The pack is two `spatial` grids of draggable slots. The journal is a `textarea`. The options are two selects that raise platform settings for text size and theme. Labels use spans and an inline icon, and emptying the pack asks first in a dialog with a backdrop. Its stylesheet restyles for more contrast, reduced motion and narrow screens. Import one image as the `coin` icon, then stage the three files with `ui.set`.
+
+[A Rust test](../crates/interface/src/tests/example.rs) drives that source with pointer, touch, keyboard and controller events. [tests/ui_toolkit.py](../tests/ui_toolkit.py) authors it in a blank project, replays the same work through `ui.test`, and with `--client` and `--browser` exports it and runs [the browser pass](../tests/ui-toolkit.mjs).
+
 ## Verification and updates
 
 Use `ui.test` to supply `viewport`, `model` and a time-ordered `inputs` array. A supplied `run` binds the committed world at its pinned revision, including SDK state and the camera. Inspect `sample.tick`, `sample.digest` and `sample.alpha`. A provided `source` tests an edit in isolation. A `snapshot` restores interaction state. This call neither advances the run nor commits emitted commands. The returned draw list and semantic tree are headless results. Depth and final pixel colors require the live renderer.
@@ -188,6 +349,7 @@ cargo test --offline -p interface --features compiler --lib
 cargo test --offline -p player --test portable_ui
 node tests/ui-devices.mjs
 python3 -B tests/text_field.py --client target/client --browser
+python3 -B tests/ui_toolkit.py --client target/client --browser
 python3 tests/portable_ui.py --out target/folio-check
 python3 tests/ui_surfaces.py --folio target/folio-check
 node tests/ui-record.mjs
