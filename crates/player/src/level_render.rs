@@ -165,7 +165,7 @@ impl Renderer {
             projected = game.run.level_presentation(&id).map_err(err)?;
             &projected
         };
-        let manifest = serde_json::from_str(&manifest_text).map_err(err)?;
+        let manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let staged = self.stage_level(project, manifest, &base, &coarse, &sky);

@@ -49,6 +49,41 @@ pub fn fingerprint<T: serde::Serialize>(v:&T)->String {
     let bytes=serde_json::to_vec(v).expect("serializable state");
     digest(&bytes)
 }
+/// On wasm32, route JSON deserialization through `serde_json::Value` so all
+/// workspace types share one `Deserialize` monomorphization instead of separate
+/// `StrRead`, `SliceRead`, and `&Value` copies.
+pub fn parse_json<T: serde::de::DeserializeOwned>(text:&str)->serde_json::Result<T> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        serde_json::from_value(value)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        serde_json::from_str(text)
+    }
+}
+pub fn parse_json_slice<T: serde::de::DeserializeOwned>(bytes:&[u8])->Result<T> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        parse_json(text).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+pub fn parse_json_value<T: serde::de::DeserializeOwned>(value:&serde_json::Value)->serde_json::Result<T> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        serde_json::from_value(value.clone())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        T::deserialize(value)
+    }
+}
 pub type Result<T> = std::result::Result<T,String>;
 pub const ENGINE_API:u32=1;
 pub const HZ:u32=60;

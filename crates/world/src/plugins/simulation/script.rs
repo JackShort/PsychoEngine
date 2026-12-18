@@ -100,7 +100,7 @@ impl Barrier {
         tick: u32,
     ) -> Result<(Value, Cost)> {
         let Access::Extension { plugin, request } =
-            Access::deserialize(packet).map_err(|e| e.to_string())?;
+            crate::parse_json_value(packet).map_err(|e| e.to_string())?;
         if allowed.is_some_and(|names| !names.contains(&plugin)) {
             return Err(format!("undeclared plugin {plugin}"));
         }

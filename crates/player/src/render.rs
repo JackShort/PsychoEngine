@@ -87,8 +87,9 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
-    medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,prefilter:RenderPipeline,bloom_down:RenderPipeline,bloom_up:RenderPipeline,present:RenderPipeline,
+    medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
+    contact_half:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,present:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -96,7 +97,7 @@ impl Programs{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     let gi=shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true);
     let fx=shader(d,"eye and ground particles",include_str!("shaders/particles.wgsl"),false);
-    let post=shader(d,"image formation",&shader_source::image_formation(),false);
+    let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
     let tile=d.create_sampler(&w::SamplerDescriptor{label:Some("tile"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,
@@ -106,10 +107,10 @@ impl Programs{
        forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
+       contact_half:cs(d,&post,"contact_half"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
-       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),prefilter:screen(d,&post,"prefilter",HDR),
-       bloom_down:screen(d,&post,"bloom_down",HDR),bloom_up:screen(d,&post,"bloom_up",HDR),
+       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
     }
  }
@@ -184,9 +185,10 @@ impl SteadyBindings{
 struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
-    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,water:Image,history:[Image;2],bloom:Image,
-    bloom_mips:Vec<w::TextureView>,bloom_down:Vec<BindGroup>,bloom_up:Vec<BindGroup>,
-    select:scene_order::Selection,pyramid:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
+    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,water:Image,history:[Image;2],
+    bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
+    bloom_down:BindGroup,bloom_up:BindGroup,
+    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
     hist:[BindGroup;2],adapt:BindGroup,out:[BindGroup;2],debug:BindGroup,
 }
 impl Targets{
@@ -198,38 +200,43 @@ impl Targets{
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
+    let contact=Image::storage(d,"contact",w.div_ceil(2).max(1),h.div_ceil(2).max(1),TextureFormat::R32Uint);
     let water=Image::new(d,"water and particles",w,h,HDR);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
-    let bw=full_w.div_ceil(2).max(1);let bh=full_h.div_ceil(2).max(1);
-    let mips=(bw.min(bh).ilog2()+1).min(5);
-    let bloom_tex=d.create_texture(&w::TextureDescriptor{label:Some("bloom"),
-       size:w::Extent3d{width:bw,height:bh,depth_or_array_layers:1},mip_level_count:mips,sample_count:1,dimension:w::TextureDimension::D2,
-       format:HDR,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_SRC,
-       view_formats:&[],texture_binding_view_dimension:None});
-    let bloom_mips:Vec<_>=(0..mips).map(|level|bloom_tex.create_view(&w::TextureViewDescriptor{
-       base_mip_level:level,mip_level_count:Some(1),..Default::default()})).collect();
-    let bloom_bytes:usize=(0..mips).map(|m|(bw>>m).max(1) as usize*(bh>>m).max(1) as usize*8).sum();
-    let bloom=Image{texture:bloom_tex,view:bloom_mips[0].clone(),bytes:bloom_bytes,name:"bloom",width:bw,height:bh};
-    let bloom_down:Vec<_>=(1..mips as usize).map(|k|group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_mips[k-1])])).collect();
-    let bloom_up:Vec<_>=(0..mips.saturating_sub(1) as usize).map(|k|group(d,&p.bloom_up,&[sample(4,&p.sampler),tex(6,&bloom_mips[k+1])])).collect();
+    let w0=full_w.div_ceil(2).max(1);let h0=full_h.div_ceil(2).max(1);
+    let w1=w0.div_ceil(2).max(1);let h1=h0.div_ceil(2).max(1);
+    let w2=w1.div_ceil(2).max(1);let h2=h1.div_ceil(2).max(1);
+    let w3=w2.div_ceil(2).max(1);let h3=h2.div_ceil(2).max(1);
+    let w4=w3.div_ceil(2).max(1);let h4=h3.div_ceil(2).max(1);
+    let mut bloom=Image::storage(d,"bloom",w0,h0,HDR);
+    let bloom_m1=Image::storage(d,"bloom m1",w1,h1,HDR);
+    let bloom_m2=Image::storage(d,"bloom m2",w2,h2,HDR);
+    let bloom_m3=Image::storage(d,"bloom m3",w3,h3,HDR);
+    let bloom_m4=Image::storage(d,"bloom m4",w4,h4,HDR);
+    let bloom_up1=Image::storage(d,"bloom up1",w1,h1,HDR);
+    bloom.bytes+=bloom_m1.bytes+bloom_m2.bytes+bloom_m3.bytes+bloom_m4.bytes+bloom_up1.bytes;
+    let bloom_down=group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_m1.view),tex(12,&bloom_m2.view),tex(16,&bloom_m3.view),tex(17,&bloom_m4.view)]);
+    let bloom_up=group(d,&p.bloom_up,&[tex(1,&bloom_m1.view),sample(4,&p.sampler),tex(6,&bloom_m4.view),tex(10,&bloom_m3.view),tex(11,&bloom_m2.view),tex(12,&bloom_up1.view)]);
     let u=&r.uniform;let s=&r.world;
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
+    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact.view),sample(34,&p.shadow_filter)]);
+    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
-    let filter=std::array::from_fn(|i|group(d,&p.prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler)]));
+    let filter=std::array::from_fn(|i|group(d,&p.bloom_prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler),tex(12,&bloom.view),tex(16,&bloom_m1.view)]));
     let hist=std::array::from_fn(|i|group(d,&p.hist_build,&[tex(1,&history[i].view),buf(14,&r.exposure)]));
     let adapt=group(d,&p.hist_adapt,&[buf(0,u),buf(14,&r.exposure)]);
-    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),buf(15,&r.exposure)]);
+    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),tex(10,&bloom_up1.view),buf(15,&r.exposure)]);
     let out=std::array::from_fn(|i|output(&history[i]));
     let debug=output(&color);
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,bloom_mips,bloom_down,bloom_up,select,pyramid,compose,dust,taa,filter,hist,adapt,out,debug}
+    let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
+    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,water,history,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,compose,dust,taa,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
- fn allocations(&self)->[&Image;9]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.water,&self.history[0],&self.history[1],&self.bloom]}
+ fn allocations(&self)->[&Image;10]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.water,&self.history[0],&self.history[1],&self.bloom]}
 }
 
 #[wasm_bindgen]
@@ -264,10 +271,11 @@ async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
-      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::TEXTURE_COMPRESSION_BC);
+      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::TEXTURE_COMPRESSION_BC|w::Features::SHADER_F16);
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
          "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
-         "f16Available":features.contains(w::Features::SHADER_F16),"bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
+         "f16Available":features.contains(w::Features::SHADER_F16),"f16Enabled":requested.contains(w::Features::SHADER_F16),
+         "bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
          "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC)});
       let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
@@ -303,7 +311,7 @@ impl Renderer{
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
    pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
-      let manifest:Manifest=serde_json::from_str(&manifest_text).map_err(err)?;
+      let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
       let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
@@ -445,7 +453,7 @@ impl Renderer{
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
-      let camera:Camera=serde_json::from_str(options).map_err(err)?;
+      let camera:Camera=world::parse_json(options).map_err(err)?;
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>64){return Err(err("presentation capacity exceeded"))}
       if (camera.scale-self.frame.lens.w).abs()>0.002{
@@ -767,6 +775,9 @@ impl Renderer{
     if self.frame.settings[2]==0{
         if r.fx.simulation.count>0{journal.add(Pass::Particles)}
         r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some());
+        if self.film.is_none(){
+            dispatch(e,"half-res contact",&p.contact_half,&v.contact_pass,v.contact.width.div_ceil(8),v.contact.height.div_ceil(8),None);
+        }
         {
             journal.add(Pass::Compose);
             // Draw into the same HDR attachment to preserve tile memory and
@@ -788,15 +799,15 @@ impl Renderer{
         let Some(display)=display else{return};
         journal.add(Pass::Temporal);
         quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
-        journal.add(Pass::Bloom);
-        quad(e,"bloom prefilter",&p.prefilter,&v.filter[i],&v.bloom_mips[0],render(8));
-        for k in 1..v.bloom_mips.len(){
-            quad(e,"bloom downsample",&p.bloom_down,&v.bloom_down[k-1],&v.bloom_mips[k],None);
-        }
-        for k in (0..v.bloom_mips.len().saturating_sub(1)).rev(){
-            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("bloom upsample"),timestamp_writes:None,
-                color_attachments:&[attach(&v.bloom_mips[k],true)],..Default::default()});
-            pass.set_pipeline(&p.bloom_up);pass.set_bind_group(0,&v.bloom_up[k],&[]);pass.draw(0..3,0..1);
+        if self.frame.display[3].z>0.{
+            journal.add(Pass::Bloom);
+            let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("bloom pyramid"),timestamp_writes:compute(8)});
+            pass.set_pipeline(&p.bloom_prefilter);pass.set_bind_group(0,&v.filter[i],&[]);
+            pass.dispatch_workgroups(v.bloom.width.div_ceil(16),v.bloom.height.div_ceil(16),1);
+            pass.set_pipeline(&p.bloom_down);pass.set_bind_group(0,&v.bloom_down,&[]);
+            pass.dispatch_workgroups(v._bloom_mips[1].width.div_ceil(16),v._bloom_mips[1].height.div_ceil(16),1);
+            pass.set_pipeline(&p.bloom_up);pass.set_bind_group(0,&v.bloom_up,&[]);
+            pass.dispatch_workgroups(v.bloom_up1.width.div_ceil(8),v.bloom_up1.height.div_ceil(8),1);
         }
         if self.frame.display[4].z>0.5{
             dispatch(e,"luminance histogram",&p.hist_build,&v.hist[i],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);

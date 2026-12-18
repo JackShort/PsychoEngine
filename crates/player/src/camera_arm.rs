@@ -342,7 +342,7 @@ impl CameraController {
         if game.project.scene.scene != self.scene || generation != self.model_generation {
             return Err(err("camera scenery changed, rebuild the camera controller"));
         }
-        let lens: Lens = serde_json::from_str(request).map_err(err)?;
+        let lens: Lens = world::parse_json(request).map_err(err)?;
         let ray = Cast::new(&lens).map_err(err)?;
         let fallback = Physics::default();
         let physics = game

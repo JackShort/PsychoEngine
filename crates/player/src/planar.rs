@@ -113,7 +113,7 @@ impl PlanarRenderer {
         if let Some(reason) = self.fault.lock().unwrap().as_ref() {
             return Err(err(reason));
         }
-        let args: Options = serde_json::from_str(options).map_err(err)?;
+        let args: Options = world::parse_json(options).map_err(err)?;
         let Some(tex) = acquire(&self.output, &self.device, &self.config)? else {
             return Ok(false);
         };

@@ -161,6 +161,7 @@ impl Renderer {
             ("opaque", &t.color),
             ("motion", &t.motion),
             ("depth", &t.depth),
+            ("contact", &t.contact),
             ("scene", &t.water),
             ("bloom", &t.bloom),
         ] {
@@ -303,9 +304,9 @@ impl Renderer {
                     "atmosphere",
                     "render",
                     if mapped {
-                        &["opaque", "motion", "depth", "localShadows"]
+                        &["opaque", "motion", "depth", "contact", "localShadows"]
                     } else {
-                        &["opaque", "motion", "depth"]
+                        &["opaque", "motion", "depth", "contact"]
                     },
                     &["scene"],
                     &["hydrology", "lights", "particles"],
@@ -344,7 +345,7 @@ impl Renderer {
                     &["current"],
                     &[],
                 ),
-                Pass::Bloom => out.stage("bloom", "render", &["current"], &["bloom"], &[]),
+                Pass::Bloom => out.stage("bloom", "compute", &["current"], &["bloom"], &[]),
                 Pass::Present => out.stage(
                     "transfer",
                     "render",

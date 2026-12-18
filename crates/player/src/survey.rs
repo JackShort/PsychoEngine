@@ -19,7 +19,7 @@ impl Renderer{
     /// The promise owns only a staging buffer. A later draw can proceed
     /// immediately even when mapAsync completes several frames afterwards.
     pub fn survey(&mut self,requests:&str)->JsResult<js_sys::Promise>{
-        let probes:Vec<(u32,[f32;3])>=serde_json::from_str(requests).map_err(err)?;
+        let probes:Vec<(u32,[f32;3])>=world::parse_json(requests).map_err(err)?;
         if self.frames==0||probes.is_empty()||probes.len()>16||probes.iter().any(|(tag,p)|*tag==0||*tag>0xffffff||p.iter().any(|x|!x.is_finite())){
             return Err(err("survey requires one to sixteen positive 24-bit tags and world positions after a draw"))
         }
