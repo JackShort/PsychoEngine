@@ -13,6 +13,7 @@ mod convex;
 pub use convex::{CompoundProperties, ConvexProperties, MassFrame, PartProperties};
 mod geometry;
 mod inertia_frame;
+mod joints;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
@@ -226,6 +227,36 @@ impl Body {
     }
 }
 
+/// A spring and damper on one joint coordinate, integrated implicitly so
+/// any stiffness is stable at the fixed step. Lengths use N/m and N·s/m.
+/// Angles use N·m/rad and N·m·s/rad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Spring {
+    pub stiffness: f32,
+    pub damping: f32,
+    /// The relaxed hinge angle in radians or slider travel in metres.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rest: f32,
+    /// The largest force in N or torque in N·m. Zero leaves it unbounded.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_force: f32,
+}
+
+impl Spring {
+    fn validate(&self, rest: f32) -> Result<()> {
+        if !(0.0..=MAX_FORCE).contains(&self.stiffness)
+            || !(0.0..=MAX_FORCE).contains(&self.damping)
+            || self.stiffness + self.damping <= 0.
+            || !(0.0..=MAX_FORCE).contains(&self.max_force)
+            || !(self.rest.abs() <= rest)
+        {
+            return Err("Expected spring stiffness and damping 0–100000000 with one of them positive, maxForce 0–100000000 and rest inside the joint's range".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -238,10 +269,16 @@ pub enum JointKind {
     Ball,
     Distance {
         distance: f32,
+        /// Replace the rigid rod with a spring relaxed at `distance`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
     },
     Rope {
         length: f32,
     },
+    /// The angle is the rotation of A relative to B about the axis. It is
+    /// zero where B, turned by the shortest arc taking axisB onto axisA,
+    /// has the orientation of A.
     Hinge {
         axis_a: [f32; 3],
         axis_b: [f32; 3],
@@ -249,10 +286,48 @@ pub enum JointKind {
         motor_speed: f32,
         #[serde(default)]
         max_torque: f32,
+        /// Lower and upper angle in radians, within ±π.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
     },
     Fixed {
         #[serde(default = "identity")]
         rotation: [f32; 4],
+    },
+    /// A slides along an axis fixed in B and keeps the rest `rotation`,
+    /// which gives B in A's local frame. Travel is the offset of A's anchor
+    /// from B's anchor along the axis.
+    Slider {
+        axis_b: [f32; 3],
+        #[serde(default = "identity", skip_serializing_if = "is_identity")]
+        rotation: [f32; 4],
+        /// Lower and upper travel in metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        motor_speed: f32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        max_force: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
+    },
+    /// A ball joint whose axes may lean apart by at most `swing` radians,
+    /// with the remaining rotation about them limited by `twist`. Twist is
+    /// measured like a hinge angle after removing the swing.
+    ConeTwist {
+        axis_a: [f32; 3],
+        axis_b: [f32; 3],
+        swing: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twist: Option<[f32; 2]>,
+        /// An angular spring toward `target`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
+        /// B in A's local frame. Defaults to aligned axes with zero twist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<[f32; 4]>,
     },
 }
 
@@ -283,28 +358,70 @@ impl Joint {
                 "Joint requires different body IDs and local anchors within ±1000 m".into(),
             );
         }
-        match self.kind {
-            JointKind::Ball => Ok(()),
-            JointKind::Distance { distance } | JointKind::Rope { length: distance }
-                if (0.0..=10000.).contains(&distance) =>
-            {
-                Ok(())
+        let axis = |v: [f32; 3]| bounded(v, 1.) && (vec(v).length_squared() - 1.).abs() < 0.001;
+        let range = |r: Option<[f32; 2]>, most: f32| {
+            r.is_none_or(|[low, high]| low <= high && low >= -most && high <= most)
+        };
+        let soft = |s: Option<Spring>, rest: f32| s.map_or(Ok(()), |s| s.validate(rest));
+        const TURN: f32 = std::f32::consts::PI;
+        let valid = match self.kind {
+            JointKind::Ball => true,
+            JointKind::Distance { distance, spring } => {
+                soft(spring, 0.)?;
+                (0.0..=10000.).contains(&distance)
             }
+            JointKind::Rope { length } => (0.0..=10000.).contains(&length),
             JointKind::Hinge {
                 axis_a,
                 axis_b,
                 motor_speed,
                 max_torque,
-            } if [axis_a, axis_b]
-                .iter()
-                .all(|v| bounded(*v, 1.) && (vec(*v).length_squared() - 1.).abs() < 0.001)
-                && motor_speed.abs() <= MAX_SPIN
-                && (0.0..=MAX_FORCE).contains(&max_torque) =>
-            {
-                Ok(())
+                limits,
+                spring,
+            } => {
+                soft(spring, TURN)?;
+                axis(axis_a)
+                    && axis(axis_b)
+                    && motor_speed.abs() <= MAX_SPIN
+                    && (0.0..=MAX_FORCE).contains(&max_torque)
+                    && range(limits, TURN)
             }
-            JointKind::Fixed { rotation } if valid_rotation(rotation) => Ok(()),
-            _ => Err("Invalid joint length, axis, motor or rest rotation".into()),
+            JointKind::Fixed { rotation } => valid_rotation(rotation),
+            JointKind::Slider {
+                axis_b,
+                rotation,
+                limits,
+                motor_speed,
+                max_force,
+                spring,
+            } => {
+                soft(spring, 10000.)?;
+                axis(axis_b)
+                    && valid_rotation(rotation)
+                    && range(limits, 10000.)
+                    && motor_speed.abs() <= MAX_SPEED
+                    && (0.0..=MAX_FORCE).contains(&max_force)
+            }
+            JointKind::ConeTwist {
+                axis_a,
+                axis_b,
+                swing,
+                twist,
+                spring,
+                target,
+            } => {
+                soft(spring, 0.)?;
+                axis(axis_a)
+                    && axis(axis_b)
+                    && (0.01..=TURN).contains(&swing)
+                    && range(twist, TURN)
+                    && target.is_none_or(valid_rotation)
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("Invalid joint length, axis, limits, motor or rest rotation. Angles use radians within ±π with lower ≤ upper, and a cone needs swing 0.01–π".into())
         }
     }
 }
@@ -472,6 +589,11 @@ struct Snapshot {
     #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
     cell_owners: BTreeMap<String,String>,
     events: Vec<ContactEvent>,
+    /// The last solve's impulse on each joint as a world linear and angular
+    /// vector, in joint order. It seeds the next tick's first solve, so a
+    /// restored checkpoint continues exactly like the uninterrupted run.
+    #[serde(default, rename = "jointImpulses", skip_serializing_if = "Vec::is_empty")]
+    joint_impulses: Vec<[f32; 6]>,
     // Only a paused experiment can consume a callback batch without
     // replacing it with another solver step. Omit this in ordinary saves.
     #[serde(default, rename = "callbacksConsumed", skip_serializing_if = "std::ops::Not::not")]
@@ -667,6 +789,12 @@ fn zero(x: f32) -> f32 {
 }
 fn identity() -> [f32; 4] {
     IDENTITY
+}
+fn is_identity(q: &[f32; 4]) -> bool {
+    *q == IDENTITY
+}
+fn is_zero(x: &f32) -> bool {
+    *x == 0.
 }
 fn vec(a: [f32; 3]) -> V {
     V::from_array(a.map(f64::from))

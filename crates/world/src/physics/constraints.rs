@@ -2,10 +2,18 @@
 //! Jacobian. Separate position accumulators fix penetration without injecting
 //! artificial bounce. The two tangential impulses share one Coulomb disk.
 use super::*;
+use crate::physics::joints::{self, Frames};
 
 const SLOP: f64 = 0.00005;
 const BOUNCE_SPEED: f64 = 0.5;
+/// A joint between two bodies at rest stays dormant within this error, in
+/// metres or radians. Checkpoint rounding alone must not wake a sleeper.
+const REST: f64 = 0.0005;
+const JOINT_SWEEPS: usize = 3;
+/// How far past a limit a loaded stop may rest, in metres or radians.
+const LIMIT_SLOP: f64 = 0.0002;
 
+#[derive(Clone)]
 struct Axis {
     n: V,
     ra: V,
@@ -71,6 +79,8 @@ struct Row {
     position: Option<f64>,
     impulse: f64,
     correction: f64,
+    /// Compliance of an implicit spring row. Zero for a rigid row.
+    gamma: f64,
 }
 
 impl Row {
@@ -83,13 +93,15 @@ impl Row {
             position: Some(error),
             impulse: 0.,
             correction: 0.,
+            gamma: 0.,
         }
     }
     fn solve(&mut self, a: &mut Rigid, b: &mut Rigid) {
         if self.axis.inverse_mass < 1e-14 {
             return;
         }
-        let dv = (self.target - self.axis.speed(a, b)) / self.axis.inverse_mass;
+        let dv = (self.target - self.axis.speed(a, b) - self.gamma * self.impulse)
+            / (self.axis.inverse_mass + self.gamma);
         let next = (self.impulse + dv).clamp(self.min, self.max);
         self.axis.apply(a, b, next - self.impulse);
         self.impulse = next;
@@ -185,37 +197,122 @@ impl ContactRow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// Remembered across solves and ticks as a warm start.
+    Rigid,
+    Motor,
+    Spring,
+}
+
 struct JointRow {
     pair: Pair,
     row: Row,
-    motor: Option<usize>,
+    joint: usize,
+    role: Role,
 }
 
-fn joint_rows(scene: &Scene, bodies: &[Rigid], motors: &[f64]) -> Vec<JointRow> {
-    let mut rows = Vec::with_capacity(scene.links.len() * 3);
+/// A one-sided row stopping a joint coordinate at a limit. The axis speed
+/// must be the coordinate's rate. `slack` is the distance still available
+/// and `sign` is +1 when the limit pushes the coordinate up. Like a slack
+/// rope, the coordinate may close exactly the remaining gap in the next
+/// drift. A stop under load rests within LIMIT_SLOP past its limit, so the
+/// row stays engaged instead of releasing and catching the load every step.
+fn stop(axis: Axis, slack: f64, sign: f64, dt: f64) -> Row {
+    // Short of the limit, a position correction elsewhere may use up the
+    // slack. Past it, push back only as far as the resting band.
+    let correction = if slack > 0. { -slack } else { (-slack - LIMIT_SLOP).max(0.) };
+    let mut row = Row::new(axis, sign * correction);
+    row.target = -sign * slack.max(0.) / dt;
+    if sign > 0. {
+        row.min = 0.;
+    } else {
+        row.max = 0.;
+    }
+    row
+}
+
+/// Rows keeping a joint coordinate within its range.
+fn limit(axis: Axis, value: f64, [low, high]: [f32; 2], dt: f64) -> [Option<Row>; 2] {
+    let (low, high) = (f64::from(low), f64::from(high));
+    if low == high {
+        return [Some(Row::new(axis, low - value)), None];
+    }
+    [
+        Some(stop(axis.clone(), value - low, 1., dt)),
+        Some(stop(axis, high - value, -1., dt)),
+    ]
+}
+
+/// An implicit spring and damper over one half-kick of length h. The error
+/// must grow at the axis speed. Any stiffness contracts toward rest.
+fn spring(axis: Axis, error: f64, s: Spring, h: f64) -> Row {
+    let k = f64::from(s.stiffness);
+    let scale = f64::from(s.damping) + h * k;
+    let mut row = Row::new(axis, 0.);
+    row.position = None;
+    row.gamma = 1. / (h * scale);
+    row.target = -error * k / scale;
+    if s.max_force > 0. {
+        row.max = f64::from(s.max_force) * h;
+        row.min = -row.max;
+    }
+    row
+}
+
+/// A timed solve follows a half-kick. It applies springs and both reads and
+/// replaces the remembered impulses. An impact solve inside a substep takes
+/// no time, so it does neither.
+fn joint_rows(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool) -> Vec<JointRow> {
+    let mut rows = Vec::with_capacity(scene.links.len() * 6);
+    let half = 0.5 * scene.dt;
+    let still = |r: &Rigid| r.sleeping || (!r.dynamic() && r.v == V::ZERO && r.w == V::ZERO);
     for (index, link) in scene.links.iter().enumerate() {
         let (i, j) = link.pair;
         let a = &bodies[i];
         let b = &bodies[j];
         if !a.enabled || !b.enabled {
+            if timed {
+                memory.impulses[index] = [V::ZERO; 2];
+            }
             continue;
         }
+        let first = rows.len();
         let joint = link.joint;
         let u = a.q * (vec(joint.anchor_a)-vec(a.body.center_of_mass));
         let v = b.q * (vec(joint.anchor_b)-vec(b.body.center_of_mass));
         let delta = (a.p + u) - (b.p + v);
         let linear = |n| Axis::linear(a, b, u, v, n);
         let angular = |n| Axis::angular(a, b, n);
-        let mut add = |row, motor| {
+        let mut add = |row, role| {
             rows.push(JointRow {
                 pair: link.pair,
                 row,
-                motor,
+                joint: index,
+                role,
             })
+        };
+        let budget = |mut row: Row, speed: f32, most: f32| {
+            let max = f64::from(most) * scene.dt;
+            row.min = -max - memory.motors[index];
+            row.max = max - memory.motors[index];
+            row.position = None;
+            row.target = f64::from(speed);
+            row
         };
         let xyz = [V::X, V::Y, V::Z];
         match joint.kind {
-            JointKind::Rope { length } | JointKind::Distance { distance: length }
+            JointKind::Distance {
+                distance,
+                spring: Some(s),
+            } => {
+                if timed {
+                    let n = delta.try_normalize().unwrap_or(V::X);
+                    let stretch = delta.length() - f64::from(distance);
+                    add(spring(linear(n), stretch, s, half), Role::Spring);
+                }
+            }
+            JointKind::Rope { length } | JointKind::Distance { distance: length, .. }
                 if length > 0. =>
             {
                 let d = delta.length();
@@ -228,23 +325,59 @@ fn joint_rows(scene: &Scene, bodies: &[Rigid], motors: &[f64]) -> Vec<JointRow> 
                     row.max = 0.;
                     row.target = error.max(0.) / scene.dt;
                 }
-                add(row, None);
+                add(row, Role::Rigid);
+            }
+            JointKind::Slider {
+                axis_b,
+                limits,
+                motor_speed,
+                max_force,
+                spring: soft,
+                ..
+            } => {
+                let axis = (b.q * vec(axis_b)).normalize();
+                // Take B's velocity at A's anchor. The rail turns with B, so
+                // these rows are then the exact rates of the offsets.
+                let rail = |n| Axis::linear(a, b, u, v + delta, n);
+                let t = a
+                    .plane
+                    .map_or_else(|| axis.any_orthonormal_vector(), |p| p.normal().cross(axis));
+                for n in [t, axis.cross(t)] {
+                    if a.plane.is_some_and(|p| p.normal().dot(n).abs() > 0.5) {
+                        continue;
+                    }
+                    add(Row::new(rail(n), -delta.dot(n)), Role::Rigid);
+                }
+                let travel = delta.dot(axis);
+                if let Some(range) = limits {
+                    for row in limit(rail(axis), travel, range, scene.dt).into_iter().flatten() {
+                        add(row, Role::Rigid);
+                    }
+                }
+                if max_force > 0. {
+                    let row = budget(Row::new(rail(axis), 0.), motor_speed, max_force);
+                    add(row, Role::Motor);
+                }
+                if let Some(s) = soft.filter(|_| timed) {
+                    let row = spring(rail(axis), travel - f64::from(s.rest), s, half);
+                    add(row, Role::Spring);
+                }
             }
             _ => {
                 for n in xyz {
                     if a.plane.is_some_and(|p| p.normal() == n) {
                         continue;
                     }
-                    add(Row::new(linear(n), -delta.dot(n)), None);
+                    add(Row::new(linear(n), -delta.dot(n)), Role::Rigid);
                 }
             }
         }
         match joint.kind {
-            JointKind::Fixed { rotation } => {
+            JointKind::Fixed { rotation } | JointKind::Slider { rotation, .. } => {
                 // The rest orientation stores b in a's local frame.
                 let target = rotation_delta(a.q * quat(rotation), b.q);
                 for n in xyz {
-                    add(Row::new(angular(n), target.dot(n)), None);
+                    add(Row::new(angular(n), target.dot(n)), Role::Rigid);
                 }
             }
             JointKind::Hinge {
@@ -252,6 +385,8 @@ fn joint_rows(scene: &Scene, bodies: &[Rigid], motors: &[f64]) -> Vec<JointRow> 
                 axis_b,
                 motor_speed,
                 max_torque,
+                limits,
+                spring: soft,
             } => {
                 let aa = (a.q * vec(axis_a)).normalize();
                 let ab = (b.q * vec(axis_b)).normalize();
@@ -260,19 +395,84 @@ fn joint_rows(scene: &Scene, bodies: &[Rigid], motors: &[f64]) -> Vec<JointRow> 
                 let angle = glam::DVec2::new(aa.dot(ab), cross.length()).to_angle();
                 let target = cross.try_normalize().unwrap_or(t) * angle;
                 for n in [t, aa.cross(t)] {
-                    add(Row::new(angular(n), target.dot(n)), None);
+                    add(Row::new(angular(n), target.dot(n)), Role::Rigid);
+                }
+                let turned = (limits.is_some() || soft.is_some())
+                    .then(|| Frames::new(a.q, b.q, axis_a, axis_b).hinge());
+                if let (Some(range), Some(turned)) = (limits, turned) {
+                    for row in limit(angular(aa), turned, range, scene.dt).into_iter().flatten() {
+                        add(row, Role::Rigid);
+                    }
                 }
                 if max_torque > 0. {
-                    let mut row = Row::new(angular(aa), 0.);
-                    let max = f64::from(max_torque) * scene.dt;
-                    row.min = -max - motors[index];
-                    row.max = max - motors[index];
-                    row.position = None;
-                    row.target = f64::from(motor_speed);
-                    add(row, Some(index));
+                    let row = budget(Row::new(angular(aa), 0.), motor_speed, max_torque);
+                    add(row, Role::Motor);
+                }
+                if let (Some(s), Some(turned)) = (soft.filter(|_| timed), turned) {
+                    let error = joints::wrap(turned - f64::from(s.rest));
+                    add(spring(angular(aa), error, s, half), Role::Spring);
+                }
+            }
+            JointKind::ConeTwist {
+                axis_a,
+                axis_b,
+                swing,
+                twist,
+                spring: soft,
+                target,
+            } => {
+                let cone = Frames::new(a.q, b.q, axis_a, axis_b).cone();
+                if let Some(n) = cone.swing_axis.filter(|_| swing < std::f32::consts::PI) {
+                    let slack = f64::from(swing) - cone.swing;
+                    add(stop(angular(n), slack, -1., scene.dt), Role::Rigid);
+                }
+                if let Some(range) = twist {
+                    let axis = angular(cone.twist_axis);
+                    for row in limit(axis, cone.twist, range, scene.dt).into_iter().flatten() {
+                        add(row, Role::Rigid);
+                    }
+                }
+                if let Some(s) = soft.filter(|_| timed) {
+                    let rest = target.map_or_else(|| joints::rest_arc(axis_a, axis_b), quat);
+                    let error = rotation_delta(a.q * rest, b.q);
+                    for n in xyz {
+                        add(spring(angular(n), -error.dot(n), s, half), Role::Spring);
+                    }
                 }
             }
             _ => {}
+        }
+        if still(a) && still(b) {
+            let active = rows[first..].iter().any(|r| match r.role {
+                Role::Rigid => r
+                    .row
+                    .position
+                    .is_some_and(|p| p.clamp(r.row.min, r.row.max).abs() > REST),
+                Role::Motor => r.row.target != 0.,
+                Role::Spring => false,
+            });
+            if !active {
+                // Keep the remembered load for the moment the pair wakes.
+                rows.truncate(first);
+                continue;
+            }
+        }
+        if timed {
+            // Split the remembered world impulse over this solve's rows.
+            // Rows of one joint that share a memory are mutually orthogonal.
+            let [push, twist] = std::mem::take(&mut memory.impulses[index]);
+            for r in rows[first..].iter_mut().filter(|r| r.role == Role::Rigid) {
+                let (n, stored) = if r.row.axis.n == V::ZERO {
+                    (r.row.axis.ra, twist)
+                } else {
+                    (r.row.axis.n, push)
+                };
+                let scale = n.length_squared();
+                if scale == 0. {
+                    continue;
+                }
+                r.row.impulse = (stored.dot(n) / scale).clamp(r.row.min, r.row.max);
+            }
         }
     }
     rows
@@ -292,7 +492,7 @@ pub(super) fn solve(
     scene: &Scene,
     bodies: &mut [Rigid],
     seen: &mut Observations,
-    motors: &mut [f64],
+    memory: &mut Memory,
     warm_start: bool,
 ) -> Result<()> {
     for r in bodies.iter_mut() {
@@ -359,7 +559,13 @@ pub(super) fn solve(
             }
         }
     }
-    let mut joints = joint_rows(scene, bodies, motors);
+    let mut joints = joint_rows(scene, bodies, memory, warm_start);
+    for joint in &joints {
+        if joint.row.impulse != 0. {
+            let (a, b) = pair_mut(bodies, joint.pair);
+            joint.row.axis.apply(a, b, joint.row.impulse);
+        }
+    }
     // With zero initial bias and no positional error, every correction
     // remains zero in every pass. Keep the velocity solve unchanged.
     if joints.is_empty() && contacts.iter().all(|c| c.normal.position == Some(0.)) {
@@ -369,9 +575,18 @@ pub(super) fn solve(
     }
     if !contacts.is_empty() || !joints.is_empty() {
         for _ in 0..scene.config.iterations {
-            for joint in &mut joints {
-                let (a, b) = pair_mut(bodies, joint.pair);
-                joint.row.solve(a, b);
+            // Angular rows are strongly coupled to the pin through the two
+            // bodies: a stop turns a limb about its own centre and the pin
+            // must pull the anchor back. Relax such a joint a few times
+            // before moving on. A plain ball or rope needs one pass.
+            for group in joints.chunk_by_mut(|x, y| x.joint == y.joint) {
+                let (a, b) = pair_mut(bodies, group[0].pair);
+                let sweeps = if group.len() > 3 { JOINT_SWEEPS } else { 1 };
+                for _ in 0..sweeps {
+                    for joint in group.iter_mut() {
+                        joint.row.solve(a, b);
+                    }
+                }
             }
             for contact in &mut contacts {
                 let (a, b) = pair_mut(bodies, contact.pair);
@@ -380,8 +595,17 @@ pub(super) fn solve(
         }
     }
     for joint in joints {
-        if let Some(index) = joint.motor {
-            motors[index] += joint.row.impulse;
+        let axis = &joint.row.axis;
+        match joint.role {
+            Role::Motor => memory.motors[joint.joint] += joint.row.impulse,
+            Role::Rigid if warm_start => {
+                let [push, twist] = &mut memory.impulses[joint.joint];
+                *push += axis.n * joint.row.impulse;
+                if axis.n == V::ZERO {
+                    *twist += axis.ra * joint.row.impulse;
+                }
+            }
+            _ => {}
         }
     }
     for contact in contacts {
@@ -396,9 +620,11 @@ pub(super) fn solve(
             obs.impulse += contact.normal.impulse;
         }
     }
-    for r in bodies.iter_mut() {
+    let held = scene.held(bodies);
+    for (i, r) in bodies.iter_mut().enumerate() {
         if r.sleeping
             && r.support.is_none()
+            && !held.as_ref().is_some_and(|h| h[i])
             && r.body.gravity_scale != 0.
             && scene.config.effective_gravity() != [0.; 3]
         {

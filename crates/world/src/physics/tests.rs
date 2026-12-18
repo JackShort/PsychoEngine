@@ -489,7 +489,7 @@ fn joint_world(kind: JointKind) -> Physics {
 #[test]
 fn joint_rows_constrain_pendulum_rope_motor_and_fixed_pose() {
     for kind in [
-        JointKind::Distance { distance: 1. },
+        JointKind::Distance { distance: 1., spring: None },
         JointKind::Rope { length: 1. },
     ] {
         let mut w = joint_world(kind);
@@ -505,6 +505,8 @@ fn joint_rows_constrain_pendulum_rope_motor_and_fixed_pose() {
         axis_b: [0., 1., 0.],
         motor_speed: 3.,
         max_torque: 1.,
+        limits: None,
+        spring: None,
     });
     run(&mut hinge, &void(), 60);
     let p = hinge.pose("bob").unwrap();
@@ -1555,6 +1557,8 @@ fn motor_torque_budget_and_local_joint_anchors() {
         axis_b: [0., 1., 0.],
         motor_speed: 12.,
         max_torque: 0.16,
+        limits: None,
+        spring: None,
     });
     run(&mut w, &void(), 1);
     near(
@@ -1839,3 +1843,5 @@ fn cached_character_queries_include_pending_kinematic_targets() {
 mod mass_tests;
 #[path = "inertia_tests.rs"]
 mod inertia_tests;
+#[path = "joint_tests.rs"]
+mod joint_tests;

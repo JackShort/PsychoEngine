@@ -213,14 +213,14 @@ impl<'a> Rigid<'a> {
         }
         self.check()
     }
-    fn quiet_ticks(&self, gravity: V) -> u16 {
+    fn quiet_ticks(&self, gravity: V, held: bool) -> u16 {
         let under_gravity = gravity != V::ZERO && self.body.gravity_scale != 0.;
         let low_motion = self.v.length_squared() < 0.000625 && self.w.length_squared() < 0.0016;
         if self.enabled
             && self.body.can_sleep
             && self.dynamic()
             && low_motion
-            && (!under_gravity || self.support.is_some())
+            && (!under_gravity || self.support.is_some() || held)
             && self.force == V::ZERO
             && self.torque == V::ZERO
         {
@@ -367,6 +367,14 @@ struct Link<'a> {
     joint: &'a Joint,
 }
 
+/// Joint scratch for one tick. Motor budgets restart every substep. The
+/// world linear and angular impulse of each joint carries from solve to
+/// solve and is published with the tick.
+struct Memory {
+    motors: Vec<f64>,
+    impulses: Vec<[V; 2]>,
+}
+
 type Interval = (usize, Bounds);
 
 fn sort_intervals(intervals: &mut [Interval], axis: usize) {
@@ -460,6 +468,31 @@ impl<'a> Scene<'a> {
             excluded,
             dt: 1. / f64::from(crate::HZ) / f64::from(config.substeps),
         })
+    }
+    /// A body hanging from joints is held up when its jointed group contains
+    /// a supported body or an immovable one. Only then may it sleep without
+    /// a contact of its own. None when the scene has no joints.
+    fn held(&self, bodies: &[Rigid]) -> Option<Vec<bool>> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let mut parent = (0..bodies.len()).collect::<Vec<_>>();
+        let mut anchored = bodies
+            .iter()
+            .map(|r| r.enabled && (r.support.is_some() || !r.dynamic()))
+            .collect::<Vec<_>>();
+        for link in &self.links {
+            let (i, j) = link.pair;
+            if !bodies[i].enabled || !bodies[j].enabled {
+                continue;
+            }
+            let a = root(&mut parent, i);
+            let b = root(&mut parent, j);
+            let r = a.min(b);
+            parent[a.max(b)] = r;
+            anchored[r] = anchored[a] || anchored[b];
+        }
+        Some((0..bodies.len()).map(|i| anchored[root(&mut parent, i)]).collect())
     }
     fn ground(&self, r: &Rigid) -> bool {
         self.config.plane.is_none()
@@ -566,7 +599,7 @@ impl<'a> Scene<'a> {
         &self,
         bodies: &mut [Rigid],
         seen: &mut Observations,
-        motors: &mut [f64],
+        memory: &mut Memory,
     ) -> Result<()> {
         let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
         let mut left = self.dt;
@@ -606,7 +639,7 @@ impl<'a> Scene<'a> {
                 return Ok(());
             }
             left *= 1. - fraction;
-            constraints::solve(self, bodies, seen, motors, false)?;
+            constraints::solve(self, bodies, seen, memory, false)?;
             if left < 1e-12 {
                 return Ok(());
             }
@@ -617,18 +650,26 @@ impl<'a> Scene<'a> {
 
 /// Let contacting dynamic bodies become dormant as one connected island.
 /// A single early sleeper would otherwise wake as its neighbours settle.
-fn quiet_islands(bodies: &[Rigid], links: &[Link], seen: &Observations, gravity: V) -> Vec<u16> {
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
     }
+    i
+}
+
+fn quiet_islands(
+    bodies: &[Rigid],
+    links: &[Link],
+    held: Option<&[bool]>,
+    seen: &Observations,
+    gravity: V,
+) -> Vec<u16> {
     let mut parent = (0..bodies.len()).collect::<Vec<_>>();
     let mut quiet = bodies
         .iter()
-        .map(|r| r.quiet_ticks(gravity))
+        .enumerate()
+        .map(|(i, r)| r.quiet_ticks(gravity, held.is_some_and(|h| h[i])))
         .collect::<Vec<_>>();
     let mut join = |(i, j): Pair| {
         if !bodies[i].dynamic() || !bodies[j].dynamic() || !bodies[i].enabled || !bodies[j].enabled
@@ -710,7 +751,16 @@ pub(super) fn step(
     };
     bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
     let mut seen = Observations::default();
-    let mut motors = vec![0.; scene.links.len()];
+    let stored = &world.joint_impulses;
+    let mut memory = Memory {
+        motors: vec![0.; scene.links.len()],
+        impulses: (0..scene.links.len())
+            .map(|i| {
+                let [x, y, z, u, v, w] = stored.get(i).copied().unwrap_or_default();
+                [vec([x, y, z]), vec([u, v, w])]
+            })
+            .collect(),
+    };
     let mut water = if config.plane.is_none() && (terrain.hydrology.is_some() || provider.is_some())
     {
         if let Some(config) = &terrain.hydrology {
@@ -742,14 +792,25 @@ pub(super) fn step(
         Ok(())
     };
     for substep in 0..config.substeps {
-        motors.fill(0.);
+        memory.motors.fill(0.);
         kick(&mut bodies, substep)?;
-        constraints::solve(&scene, &mut bodies, &mut seen, &mut motors, true)?;
-        scene.travel(&mut bodies, &mut seen, &mut motors)?;
+        constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
+        scene.travel(&mut bodies, &mut seen, &mut memory)?;
         kick(&mut bodies, substep + 1)?;
-        constraints::solve(&scene, &mut bodies, &mut seen, &mut motors, true)?;
+        constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
     }
-    let quiet = quiet_islands(&bodies, &scene.links, &seen, gravity);
+    let held = scene.held(&bodies);
+    let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &seen, gravity);
+    let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
+    for [push, twist] in &memory.impulses {
+        let [x, y, z] = arr(*push);
+        let [u, v, w] = arr(*twist);
+        let stored = [x, y, z, u, v, w];
+        if stored.iter().any(|x| !x.is_finite()) {
+            return Err("Nonfinite joint impulse".into());
+        }
+        joint_impulses.push(stored);
+    }
     let outputs = bodies
         .iter()
         .zip(world.bodies.values())
@@ -775,6 +836,7 @@ pub(super) fn step(
         entry.wheels.clear();
     }
     world.events = events;
+    world.joint_impulses = joint_impulses;
     world.callbacks_consumed = false;
     world.water_tick = terrain.hydrology.as_ref().map(|_| end_tick);
     Ok(())

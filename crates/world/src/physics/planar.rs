@@ -109,6 +109,13 @@ impl Plane {
                 }
                 Ok(())
             }
+            JointKind::Slider { axis_b, rotation, .. } => {
+                self.linear(axis_b)?;
+                self.rotation(rotation)
+            }
+            JointKind::ConeTwist { .. } => {
+                Err("a cone-twist joint requires 3D physics. Use a hinge with limits".into())
+            }
             _ => Ok(()),
         }
     }
