@@ -39,7 +39,8 @@ def plan(folder, package, version, repository, commit):
 def publish(release):
     repo = release["repository"]
     revision = release["commit"]
-    env = {**os.environ, "GH_HOST":"github.com", "GH_PROMPT_DISABLED":"1", "GH_NO_UPDATE_NOTIFIER":"1"}
+    env = {**os.environ, "GH_HOST":"github.com", "GH_PROMPT_DISABLED":"1", "GH_NO_UPDATE_NOTIFIER":"1",
+           "GODEBUG":"http2client=0"}
     # Release only an asset named in the exact index already committed to this repository.
     index = subprocess.check_output(["gh", "api", "--hostname", "github.com", "--method", "GET",
                                      f"repos/{repo}/contents/index.json?ref={revision}",
@@ -55,8 +56,10 @@ def publish(release):
         checksum = archive.with_suffix(".zip.sha256")
         checksum.write_text(f"{release['sha256']}  {archive.name}\n", encoding="ascii")
         # Creation only. No force, replacement, push or tag deletion path.
+        # Keep --latest=false so per-plugin tags never displace engine releases.
         subprocess.run(["gh","release","create",release["tag"],str(archive),str(checksum),
                         "--repo",repo,"--target",revision,"--title",release["tag"],
+                        "--latest=false",
                         "--notes","Package SHA-256 " + release["sha256"]], check=True,
                        stdout=subprocess.PIPE, env=env, timeout=240)
     release["uploaded"] = True
