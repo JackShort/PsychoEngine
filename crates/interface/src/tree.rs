@@ -89,6 +89,7 @@ pub struct Node {
     pub edit_value: Option<String>,
     pub(crate) field: Option<Box<editing::Field>>,
     pub(crate) select: Option<Box<crate::choice::Select>>,
+    pub(crate) tabs: Option<Box<crate::tabs::TabList>>,
     pub semantic_hidden: bool,
     pub props: Value,
     pub parent: Option<usize>,
@@ -266,6 +267,8 @@ struct Context<'a> {
     strings: &'a Fields,
     time: f32,
     ancestors: Vec<Target>,
+    /// Open tab lists as (owner node, ordinal of its next tab).
+    tablists: Vec<(usize, usize)>,
 }
 fn inline(props: &Value) -> Result<Fields> {
     let Some(style) = props.get("style") else {
@@ -327,6 +330,9 @@ fn role(tag: &str) -> &str {
         "option" => "option",
         "listbox" => "listbox",
         "value" => "text",
+        "tabs" => "tablist",
+        "tab" => "tab",
+        "tabpanel" => "tabpanel",
         _ => "group",
     }
 }
@@ -392,7 +398,8 @@ impl Tree {
         let tag = value["tag"]
             .as_str()
             .ok_or("view should return JSX elements")?;
-        let props = &value["props"];
+        let derived = crate::tabs::derive(self, tag, &value["props"], &mut ctx.tablists);
+        let props = derived.as_ref().unwrap_or(&value["props"]);
         let path = value["source"].as_str().unwrap_or("injected");
         let key = props["key"]
             .as_str()
@@ -463,8 +470,14 @@ impl Tree {
                 self.viewport.reduced_motion,
             )
             .map_err(|e| format!("{path} {id} {e}"))?;
-        let (mut box_style, paint) =
+        let (mut box_style, mut paint) =
             layout::compute(&style, &self.viewport, tag).map_err(|e| format!("{path} {id} {e}"))?;
+        if props["panelHidden"] == true {
+            // Panels of unselected tabs keep their place in the source and
+            // take none on the screen.
+            box_style.display = Display::None;
+            paint.visible = false;
+        }
         if props.get("world").is_some() || props.get("surface").is_some() {
             if props.get("surface").is_some()
                 && (props.get("world").is_some() || ctx.package.config.plane.is_some())
@@ -604,6 +617,15 @@ impl Tree {
             select = Some(Box::new(control));
             replaced = Some(kids);
         }
+        let tabs = if tag == "tabs" {
+            ctx.tablists.push((ix, 0));
+            Some(Box::new(
+                crate::tabs::TabList::read(value, ctx.strings)
+                    .map_err(|e| format!("{path} {id} {e}"))?,
+            ))
+        } else {
+            None
+        };
         self.nodes.push(Node {
             id: id.clone(),
             tag: tag.into(),
@@ -612,6 +634,7 @@ impl Tree {
             edit_value,
             field,
             select,
+            tabs,
             semantic_hidden,
             props: props.clone(),
             parent,
@@ -648,6 +671,9 @@ impl Tree {
             }
         }
         ctx.ancestors.pop();
+        if tag == "tabs" {
+            ctx.tablists.pop();
+        }
         let kept = self.retained.get_mut(&id).unwrap();
         if kept.children != children {
             self.layout
@@ -693,6 +719,7 @@ impl Tree {
             strings,
             time,
             ancestors: vec![],
+            tablists: vec![],
         };
         let mut screens = vec![];
         for (idx, v) in tree

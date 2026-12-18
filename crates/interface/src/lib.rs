@@ -17,6 +17,7 @@ pub mod layout;
 mod panel;
 pub mod pick;
 pub mod plane;
+mod tabs;
 fn one() -> f32 {
     1.
 }

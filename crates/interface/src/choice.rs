@@ -20,19 +20,30 @@ pub(crate) struct Select {
     pub open: bool,
     pub highlight: usize,
 }
-fn caption(option: &Value, strings: &Fields) -> String {
-    let props = &option["props"];
-    let text = option["text"].as_str().unwrap_or("");
-    props["aria-label"]
-        .as_str()
-        .or_else(|| props["label"].as_str())
-        .or_else(|| {
-            props["stringKey"]
-                .as_str()
-                .and_then(|key| strings.get(key).map(String::as_str))
-        })
-        .unwrap_or(text)
-        .to_owned()
+/// The visible name of an option or tab before it is mounted: an explicit
+/// label, a localized string, its own text, or the text of what it contains.
+pub(crate) fn caption(element: &Value, strings: &Fields) -> String {
+    let props = &element["props"];
+    if let Some(label) = props["aria-label"].as_str().or_else(|| props["label"].as_str()) {
+        return label.to_owned();
+    }
+    if let Some(found) = props["stringKey"].as_str().and_then(|key| strings.get(key)) {
+        return found.clone();
+    }
+    let mut text = element["text"].as_str().unwrap_or("").to_owned();
+    if props["aria-hidden"] == true {
+        return String::new();
+    }
+    for child in element["children"].as_array().into_iter().flatten() {
+        let part = caption(child, strings);
+        if !part.is_empty() && text.len() + part.len() < 1024 {
+            if !text.is_empty() {
+                text.push(' ')
+            }
+            text.push_str(&part)
+        }
+    }
+    text
 }
 impl Select {
     /// Read the options of a select and return the children that are

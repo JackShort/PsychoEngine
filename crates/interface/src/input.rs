@@ -282,6 +282,7 @@ impl Router {
             "key" => "onKey",
             "pointerDown" => "onPointerDown",
             "pointerUp" => "onPointerUp",
+            "dismiss" => "onDismiss",
             "scroll" => "onScroll",
             "wheel" => "onWheel",
             "cancel" => "onCancel",
@@ -310,7 +311,9 @@ impl Router {
                 self.events.push(json!({"kind":kind,"id":id,"current":node.id,"action":action,"detail":detail,"value":node.props["value"],
                 "serial":self.serial,"source":source,"phase":if depth==0{"target"}else{"bubble"}}));
             }
-            if node.flag("stopPropagation") {
+            // A dismissal belongs to the one dialog it was raised on. An
+            // outer dialog must not close because an inner one did.
+            if node.flag("stopPropagation") || kind == "dismiss" {
                 break;
             }
         }
@@ -435,7 +438,7 @@ impl Router {
             self.saved_focus.clear()
         }
     }
-    fn focus(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
+    pub(crate) fn focus(&mut self, t: &Tree, id: &str, e: &Value) -> Result<()> {
         if !t
             .get(id)
             .is_some_and(|n| n.focusable && !n.disabled && n.visible && t.in_scope(n))
@@ -483,6 +486,7 @@ impl Router {
         if self.choose_press(t, e, n) {
             return Ok(());
         }
+        self.tab_press(t, e, n);
         if let Some(change) = n.toggled() {
             self.send(t, id, "change", e, change)
         }
@@ -554,6 +558,9 @@ impl Router {
                 if let Some(done) = self.choose_key(t, e, key) {
                     return Ok(done);
                 }
+                if let Some(done) = self.tab_key(t, e, key)? {
+                    return Ok(done);
+                }
                 let editing = target.is_some_and(Node::editable);
                 let multiline = target.is_some_and(Node::multiline);
                 if editing
@@ -590,7 +597,24 @@ impl Router {
                         break;
                     }
                 }
+                // A modal with a dismiss handler takes Escape and Back before
+                // the game's own shortcuts. The author decides what closing means.
+                let dismiss = t
+                    .modal
+                    .map(|i| &t.nodes[i])
+                    .filter(|n| n.props.get("onDismiss").is_some());
+                let directed = if key.starts_with("DPad") || (!editing && !key_handler) {
+                    self.spatial(t, key)
+                } else {
+                    None
+                };
                 match key {
+                    _ if directed.is_some() => {
+                        let to = directed.unwrap();
+                        if to != focused {
+                            self.focus(t, &to, e)?
+                        }
+                    }
                     "Tab" | "Next" | "DPadDown" | "DPadRight" => {
                         self.traverse(t, e, e["shift"] == true)?
                     }
@@ -618,6 +642,10 @@ impl Router {
                         self.press(t, &focused, e)?
                     }
                     "Escape" | "Back" if !self.input.capture.is_empty() => self.cancel(t, e),
+                    "Escape" | "Back" if dismiss.is_some() => {
+                        let reason = if kind == "gamepad" { "back" } else { "escape" };
+                        self.send(t, &dismiss.unwrap().id, "dismiss", e, json!({"reason":reason}))
+                    }
                     "Backspace" | "Delete" if editing => self.edit(t, e, &focused, key)?,
                     "PageUp" | "PageDown" if multiline => self.edit(t, e, &focused, key)?,
                     "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End"
@@ -727,6 +755,17 @@ impl Router {
                 if self.input.hover != id {
                     self.input.hover = id.to_string();
                     self.send(t, id, "hover", e, json!({"point":p.to_array()}))
+                }
+                if matches!(kind, "pointerdown" | "touchstart")
+                    && self.input.popup.is_empty()
+                    && let Some(modal) = t.modal.map(|i| &t.nodes[i])
+                    && modal.props.get("onDismiss").is_some()
+                    && target.is_none_or(|n| n.id == modal.id && modal.flag("backdrop"))
+                {
+                    // A press on nothing, or on a dialog that declares itself
+                    // the backdrop, asks to close it and reaches nothing else.
+                    self.send(t, &modal.id, "dismiss", e, json!({"reason":"backdrop","point":p.to_array()}));
+                    return Ok(true);
                 }
                 if !self.input.popup.is_empty() {
                     // A press anywhere else only closes the open list.

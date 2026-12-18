@@ -128,6 +128,27 @@ impl Tree {
                 row["position"] = json!(index + 1);
                 row["setSize"] = n.props["optionCount"].clone();
             }
+            if n.tabs.is_some() {
+                row["orientation"] = json!(n.attr("orientation").unwrap_or("horizontal"));
+                row["owns"] = json!(
+                    self.nodes
+                        .iter()
+                        .filter(|c| c.attr("tabOf") == Some(n.id.as_str()) && c.visible)
+                        .map(|c| &c.id)
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let (Some(owner), Some(at)) = (n.attr("tabOf"), n.props["tabPosition"].as_u64()) {
+                row["position"] = json!(at + 1);
+                row["setSize"] = n.props["tabCount"].clone();
+                row["controls"] = json!(self.tab_links(owner, at).1.map(|p| &p.id));
+            }
+            if let (Some(owner), Some(at)) = (n.attr("panelOf"), n.props["panelTab"].as_u64()) {
+                row["labelledBy"] = json!(self.tab_links(owner, at).0.map(|p| &p.id));
+                if name.is_empty() {
+                    row["name"] = n.props["panelLabel"].clone()
+                }
+            }
             if n.props.get("listOf").is_some() {
                 row["owns"] = json!(
                     self.nodes[index + 1..]
