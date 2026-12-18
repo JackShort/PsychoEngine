@@ -90,6 +90,9 @@ pub struct Route {
     pub hz: f32,
     /// Largest half extent of the last opening, its radiating size.
     pub radius: f32,
+    /// Centres of the first and last openings. Obstruction is measured to
+    /// these, clear of the jambs the bent path itself grazes.
+    pub probe: [Vec3; 2],
 }
 
 impl Scene {
@@ -208,6 +211,7 @@ impl Scene {
         points.extend(source);
         let mut previous = source.unwrap_or(listener);
         let (mut gain, mut radius) = (1., 0.1);
+        let probe = [chain[0], chain[chain.len() - 1]].map(|j| Vec3::from(self.spatial.portals[j].center));
         for &j in chain {
             let portal = &self.spatial.portals[j];
             let (center, half) = (Vec3::from(portal.center), Vec3::from(portal.half_extents));
@@ -246,6 +250,7 @@ impl Scene {
             gain,
             hz,
             radius,
+            probe,
         }
     }
     /// The bent path of a source in another zone.

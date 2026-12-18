@@ -13,8 +13,11 @@ pub(super) fn replay(
     request: &mut Request,
 ) -> Result<Value> {
     ensure!(
-        request.events.is_empty() && request.listeners.is_empty() && request.loop_origin == 0,
-        "run supplies events, listener keys and loopOrigin"
+        request.events.is_empty()
+            && request.listeners.is_empty()
+            && request.acoustics.is_empty()
+            && request.loop_origin == 0,
+        "run supplies events, listener keys, acoustics and loopOrigin"
     );
     let start = a.int("fromTick", 0)?;
     let last = run.state.tick;
@@ -127,6 +130,9 @@ pub(super) fn replay(
     }
     let digest = run.state.digest();
     let until = last.min(start + stop.div_ceil(TICK));
+    // With graphMix.spatial, measure each positional voice against the
+    // colliders of the tick it sounds in, as the replay passes through it.
+    let mut probe = audio::Probe::new(bank, request).map_err(anyhow::Error::msg)?;
     // Spatial filters need the same listener path from each historical
     // start. No simulation rewind is necessary for non-positional voices.
     let first=request.stream_history.iter().filter(|cmd|cmd.at.is_some())
@@ -150,6 +156,12 @@ pub(super) fn replay(
             });
             continue
         }
+        if let Some(probe) = &mut probe {
+            let stage = run.nav.stage.as_ref().context("missing stage")?;
+            probe
+                .tick((tick - start) * TICK, c.eye, &game.physics, &stage.terrain)
+                .map_err(anyhow::Error::msg)?;
+        }
         request.listeners.push(Listener {
             tick: Some(tick - start),
             eye: c.eye,
@@ -160,9 +172,11 @@ pub(super) fn replay(
             ..Default::default()
         })
     }
-    Ok(
-        json!({"run":a["run"],"fromTick":start,"throughTick":until,"cursor":last,"digest":digest,
+    let mut source = json!({"run":a["run"],"fromTick":start,"throughTick":until,"cursor":last,"digest":digest,
         "listeners":request.listeners.len(),"events":request.events.len(),
-        "streamPreroll":request.stream_history.len(),"nonGraphCues":outside}),
-    )
+        "streamPreroll":request.stream_history.len(),"nonGraphCues":outside});
+    if let Some(probe) = probe {
+        source["acoustics"] = probe.finish(request);
+    }
+    Ok(source)
 }

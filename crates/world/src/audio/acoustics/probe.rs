@@ -275,14 +275,16 @@ impl<'a> Tracer<'a> {
             lowpass: hz / rays as f32,
         })
     }
-    /// Obstruction of a bent path: source to its first opening, last opening
-    /// to the listener. A door standing in an opening counts once.
+    /// Obstruction of a bent path: source to the middle of its first opening,
+    /// middle of the last opening to the listener. A door standing in an
+    /// opening counts once. Legs between openings are not measured.
     pub fn bent(&mut self, listener: Vec3, source: Vec3, route: &Route) -> Result<Obstruction> {
         let c = self.config.clearance;
         let (mut seen, mut out) = (vec![], Obstruction::CLEAR);
-        let through = (route.first - source).try_normalize().unwrap_or(Vec3::ZERO) * 0.25;
-        self.cast(source, route.first + through, [c.min(0.5 * (route.first - source).length()), 0.], &mut seen, &mut out)?;
-        self.cast(route.point, listener, [0., c.min(0.5 * (listener - route.point).length())], &mut seen, &mut out)?;
+        let [first, last] = route.probe;
+        let through = (first - source).try_normalize().unwrap_or(Vec3::ZERO) * 0.25;
+        self.cast(source, first + through, [c.min(0.5 * (first - source).length()), 0.], &mut seen, &mut out)?;
+        self.cast(last, listener, [0., c.min(0.5 * (listener - last).length())], &mut seen, &mut out)?;
         Ok(out)
     }
 }

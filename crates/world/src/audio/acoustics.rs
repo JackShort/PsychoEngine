@@ -208,4 +208,6 @@ pub(super) fn arc(x: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod scene_tests;
+#[cfg(test)]
 pub(super) mod tests;

@@ -234,6 +234,13 @@ fn lerp(a: f32, b: f32, x: f32) -> f32 {
 }
 
 impl Trigger {
+    /// Check the 3D fields a simulation may attach to any sound.
+    pub(super) fn placement(&self) -> Result<()> {
+        if self.velocity.is_some_and(|v| !v.iter().all(|x| x.abs() <= 1000.)) {
+            return Err("sound velocity exceeds 1000 m/s".into());
+        }
+        self.spatial.as_ref().map_or(Ok(()), Emitter::validate)
+    }
     pub fn stream_event(&self, bank: &Bank) -> Result<Option<StreamEvent>> {
         if self.parameter.is_none()
             && self.value.is_none()
