@@ -87,6 +87,8 @@ A node or choice takes up to 8 effects. They run in order against copies of the 
 
 `inspect(book,{inventory,quests})` returns `{ok,issues}` with a `code` and `path` per fault. With the two other catalogs it also checks every holder, item, equipment slot, quest, stage and objective a condition or effect names. Codes are `version`, `count`, `identifier`, `dialogue`, `entry`, `node`, `choice`, `target`, `locale`, `flag`, `counter`, `condition`, `effect`, `holder`, `item`, `slot`, `quantity`, `quest`, `status`, `stage`, `objective`, `signal`, `unreachable` and `no_exit`. `unreachable` marks a node no entry leads to. `no_exit` marks a node from which no path ends the conversation. Both are reported only once every link resolves. `inspect` follows links, not conditions, so it cannot prove a choice ever becomes available. Check live paths with routes.
 
+The other calls assume a catalog that passed `inspect`, so run it when the catalog changes, not every tick.
+
 ## State and the world
 
 `initial(book)` returns `dialogue`, `node`, `turn`, `flags`, `counters`, a visit count per node and a `history` of the last 32 choices. `schema(book)` returns the closed typed-state schema. One state serves every dialogue in the catalog, and one conversation is open at a time.
