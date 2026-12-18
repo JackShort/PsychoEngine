@@ -1,5 +1,7 @@
 # Psycho Engine landing page
 
+Try the live demo at [psychoengine.ai](https://psychoengine.ai/).
+
 From the repository root, build the site with Node.js 22 or newer and serve it locally.
 
 ```sh
@@ -11,7 +13,9 @@ Open [the bunker](http://127.0.0.1:4184/). Scroll to burn the fuse. Return visit
 
 The static site in `target/bunker/site/` uses the cooked PsychoEngine export in `player/`, the finished Baku movie and stills in `media/`, and the repository favicons. The build requires no package install, Blender session or texture downloads. Rerun the first command after editing the page in `engine/`.
 
-For a new player export, copy the contents of its build directory into a fresh `player/` folder. Omit gzip sidecars and keep only the Brotli version wherever both exist. The site build restores the uncompressed files. Keep the credits and license notices with the export.
+For a new player export, copy the contents of its build directory into a fresh `player/` folder. Omit gzip sidecars and keep only the Brotli version wherever both exist. The site build restores plain files unless the manifest marks them as Brotli-only, as it does for the bunker geometry. Keep the credits and license notices with the export.
+
+The [Cloudflare configuration](../../wrangler.jsonc) serves `target/bunker/site/` at `psychoengine.ai` using Workers Static Assets. The build checks that each file fits Cloudflare’s 25 MiB limit.
 
 ## Scene authoring
 
