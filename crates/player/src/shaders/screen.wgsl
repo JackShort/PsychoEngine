@@ -6,6 +6,12 @@
 @group(0) @binding(5) var history:texture_2d<f32>;
 @group(0) @binding(6) var bloom:texture_2d<f32>;
 @group(0) @binding(8) var sun_shadow_near:texture_depth_2d;
+struct ExposureState { bins:array<atomic<u32>,64>, state:vec4f }
+struct ExposureRead { bins:array<u32,64>, state:vec4f }
+@group(0) @binding(14) var<storage,read_write> exposure_buf:ExposureState;
+@group(0) @binding(15) var<storage,read> exposure_read:ExposureRead;
+var<workgroup> hist_local:array<atomic<u32>,64>;
+var<workgroup> hist_bins:array<u32,64>;
 
 fn source(uv:vec2f)->vec3f{return textureSampleLevel(image,interpolate_color,uv,0.).rgb;}
 fn z_at(uv:vec2f)->f32{
@@ -490,9 +496,73 @@ fn soft_bloom(uv:vec2f)->vec3f{
     }
     var hdr=focused;
     if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(uv);}
+    let auto_gain=select(1.,clamp(exposure_read.state.x,.01,64.),f.display[4].z>.5);
     let r=dot(uv-.5,uv-.5);
     let grain=(hash2(v.pos.xy)-.5)*(f.display[4].x/255.);
-    let color=transfer(display_rgb(hdr,r))+grain;
+    let color=transfer(display_rgb(hdr*auto_gain,r))+grain;
     return vec4f(color,1.);
+}
+// 64-bin log2 luminance histogram ([-8, +8] EV) sampled at half resolution.
+@compute @workgroup_size(16,16)
+fn histogram_build(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lid:u32){
+    if lid<64u{atomicStore(&hist_local[lid],0u);}
+    workgroupBarrier();
+    let dims=textureDimensions(image);
+    let px=gid.xy*2u;
+    if px.x<dims.x&&px.y<dims.y{
+        let rgb=max(vec3f(0.),textureLoad(image,vec2i(px),0).rgb);
+        let y=luma(rgb);
+        var bin=0u;
+        if y>1e-4{
+            let norm=clamp((log2(y)+8.)*(1./16.),0.,1.);
+            bin=1u+min(62u,u32(norm*62.+.5));
+        }
+        let uv=(vec2f(px)+.5)/vec2f(dims);
+        let w=select(1u,2u,length(uv-.5)<.28);
+        atomicAdd(&hist_local[bin],w);
+    }
+    workgroupBarrier();
+    if lid<64u{
+        let count=atomicLoad(&hist_local[lid]);
+        if count>0u{atomicAdd(&exposure_buf.bins[lid],count);}
+    }
+}
+// Trimmed-histogram eye adaptation (ignores bottom 10% and top 15% outliers)
+// and clears histogram bins atomically for the next frame.
+@compute @workgroup_size(64)
+fn histogram_adapt(@builtin(local_invocation_index) lid:u32){
+    hist_bins[lid]=atomicExchange(&exposure_buf.bins[lid],0u);
+    workgroupBarrier();
+    if lid!=0u{return;}
+    var total=0u;
+    for(var i=0u;i<64u;i++){total+=hist_bins[i];}
+    if total==0u{return;}
+    let lo_cut=u32(f32(total)*.10);
+    let hi_cut=u32(f32(total)*.85);
+    var seen=0u;
+    var weighted=0.;
+    var kept=0u;
+    for(var i=0u;i<64u;i++){
+        let c=hist_bins[i];
+        let next=seen+c;
+        let a=max(seen,lo_cut);
+        let b=min(next,hi_cut);
+        if b>a&&i>0u{
+            let n=b-a;
+            let ev=-8.+(f32(i)-1.)*(16./62.);
+            weighted+=ev*f32(n);
+            kept+=n;
+        }
+        seen=next;
+    }
+    let avg_ev=select(-2.,weighted/f32(kept),kept>0u);
+    let avg_lum=exp2(avg_ev);
+    let key=max(.02,f.exposure_ctrl.x);
+    let goal=clamp(key/max(avg_lum,1e-4),f.exposure_ctrl.y,f.exposure_ctrl.z);
+    let dt=clamp(abs(f.eye.w-f.view.w),1./120.,.25);
+    let rate=1.-exp(-dt*max(.05,f.exposure_ctrl.w));
+    let has_prev=exposure_buf.state.w>.5&&f.settings.y==0u;
+    let adapted=select(goal,mix(exposure_buf.state.x,goal,rate),has_prev);
+    exposure_buf.state=vec4f(adapted,goal,avg_lum,1.);
 }
 fn sat3(c:vec3f)->vec3f{return clamp(c,vec3f(0.),vec3f(1.));}

@@ -34,7 +34,7 @@ pub struct Frame {
     pub shadow_slots:[[u32;4];16],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
     pub display:[Vec4;5],pub optics:Vec4,
     pub solar:Vec4,pub lunar:Vec4,pub direct:Vec4,pub aerial:Vec4,
-    pub domain:Vec4,
+    pub domain:Vec4,pub exposure_ctrl:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){

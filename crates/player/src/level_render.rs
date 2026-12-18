@@ -75,6 +75,7 @@ impl Renderer {
             shadow: self.steady.shadow.clone(),
             uniform: self.steady.uniform.clone(),
             hydrology: self.steady.hydrology.clone(),
+            exposure: self.steady.exposure.clone(),
             noise: self.steady.noise.clone(),
         };
         let bind = SteadyBindings::new(d, p, &steady);

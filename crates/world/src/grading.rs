@@ -19,6 +19,50 @@ pub enum Curve {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutoExposure {
+    /// Target middle-grey key luminance (default 0.18).
+    pub key: f32,
+    /// Minimum adaptive exposure multiplier (default 0.25).
+    pub min_exposure: f32,
+    /// Maximum adaptive exposure multiplier (default 4.0).
+    pub max_exposure: f32,
+    /// Temporal eye-adaptation speed in 1/seconds (default 2.2).
+    pub speed: f32,
+}
+impl Default for AutoExposure {
+    fn default() -> Self {
+        Self {
+            key: 0.18,
+            min_exposure: 0.25,
+            max_exposure: 4.0,
+            speed: 2.2,
+        }
+    }
+}
+impl AutoExposure {
+    pub fn validate(&self) -> Result<()> {
+        range("autoExposure.key", self.key, 0.02, 1.0)?;
+        range("autoExposure.minExposure", self.min_exposure, 0.01, 16.0)?;
+        range("autoExposure.maxExposure", self.max_exposure, 0.01, 64.0)?;
+        if self.min_exposure > self.max_exposure {
+            return Err("autoExposure.minExposure must not exceed maxExposure".into());
+        }
+        range("autoExposure.speed", self.speed, 0.05, 30.0)?;
+        Ok(())
+    }
+    pub fn blend(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a * (1. - t) + b * t;
+        Self {
+            key: mix(self.key, other.key),
+            min_exposure: mix(self.min_exposure, other.min_exposure),
+            max_exposure: mix(self.max_exposure, other.max_exposure),
+            speed: mix(self.speed, other.speed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Grade {
     pub curve: Curve,
     /// EV compensation relative to the current lighting exposure.
@@ -34,6 +78,10 @@ pub struct Grade {
     pub bloom_threshold: f32,
     pub sharpen: f32,
     pub grain: f32,
+    /// Opt-in GPU luminance-histogram eye adaptation. Disabled by default so
+    /// locked-exposure scenes and calibration tests stay exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_exposure: Option<AutoExposure>,
 }
 impl Default for Grade {
     fn default() -> Self {
@@ -51,6 +99,7 @@ impl Default for Grade {
             bloom_threshold: 0.884,
             sharpen: 0.234,
             grain: 1.,
+            auto_exposure: None,
         }
     }
 }
@@ -84,6 +133,9 @@ impl Grade {
         ] {
             range(name, v, lo, hi)?;
         }
+        if let Some(ae) = &self.auto_exposure {
+            ae.validate()?;
+        }
         Ok(())
     }
     /// Lerp continuous controls on the same curve. A curve change is a cut.
@@ -110,6 +162,16 @@ impl Grade {
             bloom_threshold: mix(self.bloom_threshold, other.bloom_threshold),
             sharpen: mix(self.sharpen, other.sharpen),
             grain: mix(self.grain, other.grain),
+            auto_exposure: match (self.auto_exposure, other.auto_exposure) {
+                (Some(a), Some(b)) => Some(a.blend(b, t)),
+                (a, b) => if t < 0.5 { a } else { b },
+            },
+        }
+    }
+    pub fn auto_exposure_params(&self) -> Vec4 {
+        match self.auto_exposure {
+            Some(ae) => vec4(ae.key, ae.min_exposure, ae.max_exposure, ae.speed),
+            None => vec4(0.18, 1.0, 1.0, 0.0),
         }
     }
 
@@ -148,7 +210,12 @@ impl Grade {
                     self.bloom,
                     self.bloom_threshold,
                 ),
-                vec4(self.grain, self.contrast, 0., 0.),
+                vec4(
+                    self.grain,
+                    self.contrast,
+                    self.auto_exposure.is_some() as u32 as f32,
+                    0.,
+                ),
             ],
         }
     }
@@ -343,5 +410,19 @@ mod tests {
             )
         }
         assert!(serde_json::from_str::<Grade>(r#"{"luma":0.3}"#).is_err());
+    }
+    #[test]
+    fn opt_in_auto_exposure_defaults_off_and_validates_bounds() {
+        let def = Grade::default();
+        assert!(def.auto_exposure.is_none());
+        assert_eq!(def.compile().params[4].z, 0.);
+        let on: Grade = serde_json::from_str(r#"{"autoExposure":{}}"#).unwrap();
+        on.validate().unwrap();
+        assert_eq!(on.auto_exposure, Some(AutoExposure::default()));
+        assert_eq!(on.compile().params[4].z, 1.);
+        let bad: Grade =
+            serde_json::from_str(r#"{"autoExposure":{"minExposure":3.0,"maxExposure":1.0}}"#)
+                .unwrap();
+        assert!(bad.validate().is_err());
     }
 }

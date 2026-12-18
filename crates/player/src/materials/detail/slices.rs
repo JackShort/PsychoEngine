@@ -142,6 +142,7 @@ impl Materials {
             .unwrap()
             .texture;
         let first = 2 * u32::from(self.detail.layout.pairs[slot as usize]);
+        let bc7 = self.bc7;
         let mut budget = BUDGET;
         while let Some(rows) = p.cursor.next(budget) {
             let n = rows.bytes.end - rows.bytes.start;
@@ -149,28 +150,16 @@ impl Materials {
             packet
                 .subarray(rows.bytes.start, rows.bytes.end)
                 .copy_to(data);
-            queue.write_texture(
-                w::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: edge.ilog2() - rows.side.ilog2(),
-                    origin: w::Origin3d {
-                        x: 0,
-                        y: rows.y,
-                        z: first + rows.map,
-                    },
-                    aspect: w::TextureAspect::All,
-                },
+            super::super::write_mip(
+                queue,
+                texture,
+                edge.ilog2() - rows.side.ilog2(),
+                rows.y,
+                first + rows.map,
+                rows.side,
+                rows.count,
                 data,
-                w::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(rows.side * 4),
-                    rows_per_image: Some(rows.count),
-                },
-                w::Extent3d {
-                    width: rows.side,
-                    height: rows.count,
-                    depth_or_array_layers: 1,
-                },
+                bc7,
             );
             budget -= n;
         }

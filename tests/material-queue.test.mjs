@@ -37,6 +37,22 @@ test('dispatch follows camera changes and stays behind resident detail',()=>{
   w.reset({8:2048,117:1024})
   assert.equal(w.size,3)
 })
+test('visible foreground detail preempts zero-demand offscreen base layers',()=>{
+  const layers=[{slot:40,flags:32},{slot:41,flags:32,detailEdge:1024},{slot:11,flags:32,detailEdge:1024}]
+  const w=worker(layers)
+  w.reset()
+  w.demand[11]=.55
+  // 1) Visible hero gets its 512px base first.
+  const first=w.next()
+  assert.deepEqual([first.slot,first.edge],[11,512])
+  // 2) Visible hero's 1024px detail now preempts unseen offscreen 512px slots 40 & 41.
+  const second=w.next()
+  assert.deepEqual([second.slot,second.edge],[11,1024])
+  // 3) Offscreen bases load next, followed by offscreen detail.
+  const rest=[]
+  while(w.size){const it=w.next();rest.push([it.slot,it.edge])}
+  assert.deepEqual(rest,[[40,512],[41,512],[41,1024]])
+})
 test('compact schedules 256px display layers once even on former hardcoded slots',()=>{
   const layers=[{slot:14,flags:16},{slot:19,flags:3},{slot:20,flags:32,detailEdge:2048},
                 {slot:12,flags:0},{slot:18,flags:32}]
@@ -70,7 +86,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
       quality,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
       output:{},g:{},base:null,humans:null,horses:null,coarseMaterials:{19:64,81:256,7:64},
-      width:640,height:360,scale:1,renderer:null,interfacePack:null,skyMap:null,
+      width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
       backgroundRequest:false,fixedProducts:false,discardArm(){},
       Renderer:{connect:async()=>{
         const levels=new Uint32Array(128)

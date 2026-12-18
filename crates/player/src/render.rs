@@ -87,7 +87,7 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
-    medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
+    medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,prefilter:RenderPipeline,bloom_down:RenderPipeline,bloom_up:RenderPipeline,present:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
@@ -106,6 +106,7 @@ impl Programs{
        forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
+       hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
        compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),prefilter:screen(d,&post,"prefilter",HDR),
        bloom_down:screen(d,&post,"bloom_down",HDR),bloom_up:screen(d,&post,"bloom_up",HDR),
@@ -116,7 +117,7 @@ impl Programs{
 
 struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,
-    dome:super::dome::Dome,hydrology:Buffer,
+    dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
@@ -186,7 +187,7 @@ struct Targets{
     color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,water:Image,history:[Image;2],bloom:Image,
     bloom_mips:Vec<w::TextureView>,bloom_down:Vec<BindGroup>,bloom_up:Vec<BindGroup>,
     select:scene_order::Selection,pyramid:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
-    out:[BindGroup;2],debug:BindGroup,
+    hist:[BindGroup;2],adapt:BindGroup,out:[BindGroup;2],debug:BindGroup,
 }
 impl Targets{
  fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4])->Self{
@@ -219,10 +220,12 @@ impl Targets{
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let filter=std::array::from_fn(|i|group(d,&p.prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler)]));
-    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view)]);
+    let hist=std::array::from_fn(|i|group(d,&p.hist_build,&[tex(1,&history[i].view),buf(14,&r.exposure)]));
+    let adapt=group(d,&p.hist_adapt,&[buf(0,u),buf(14,&r.exposure)]);
+    let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),buf(15,&r.exposure)]);
     let out=std::array::from_fn(|i|output(&history[i]));
     let debug=output(&color);
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,bloom_mips,bloom_down,bloom_up,select,pyramid,compose,dust,taa,filter,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,bloom_mips,bloom_down,bloom_up,select,pyramid,compose,dust,taa,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -261,10 +264,11 @@ async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
+      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::TEXTURE_COMPRESSION_BC);
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
          "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
-         "f16Available":features.contains(w::Features::SHADER_F16),"bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC)});
-      let requested=features&w::Features::TIMESTAMP_QUERY;
+         "f16Available":features.contains(w::Features::SHADER_F16),"bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
+         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC)});
       let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
@@ -339,7 +343,10 @@ impl Renderer{
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
-      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let mut exposure_init=[0u32;68];
+      exposure_init[64]=1.0f32.to_bits();exposure_init[65]=1.0f32.to_bits();exposure_init[66]=0.18f32.to_bits();
+      let exposure=upload(&device,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&exposure_init);
+      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -522,8 +529,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let shadows=self.steady.shadow[0].width;
       let center=vec3(focus.x,focus.y.clamp(-128.,256.),focus.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
+      let mut display_params=grade.compile().params;
+      if offline{display_params[4].z=0.;}
       let mut f=Frame{
-          display:grade.compile().params,optics,
+          display:display_params,optics,
+          exposure_ctrl:grade.auto_exposure_params(),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -787,6 +797,10 @@ impl Renderer{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("bloom upsample"),timestamp_writes:None,
                 color_attachments:&[attach(&v.bloom_mips[k],true)],..Default::default()});
             pass.set_pipeline(&p.bloom_up);pass.set_bind_group(0,&v.bloom_up[k],&[]);pass.draw(0..3,0..1);
+        }
+        if self.frame.display[4].z>0.5{
+            dispatch(e,"luminance histogram",&p.hist_build,&v.hist[i],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);
+            dispatch(e,"exposure adaptation",&p.hist_adapt,&v.adapt,1,1,None);
         }
         journal.add(Pass::Present);
         quad(e,"color grade and transfer",&p.present,&v.out[i],display,render(9));

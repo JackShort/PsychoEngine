@@ -16,6 +16,7 @@ pub const CUTOUT:u32=64;
 pub const LIGHTMAP:u32=128;
 pub mod filter;
 pub mod detail;
+pub mod bc7;
 #[cfg(feature="cook")]
 pub mod cutouts;
 #[derive(Default,Debug,Serialize,Deserialize,Clone)]

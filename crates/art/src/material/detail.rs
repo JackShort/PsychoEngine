@@ -11,6 +11,12 @@ pub fn paired_bytes(edge: u32) -> usize {
         .sum()
 }
 
+pub fn paired_bc7_bytes(edge: u32) -> usize {
+    (0..=edge.ilog2())
+        .map(|m| 2 * super::bc7::encoded_bytes((edge >> m).max(1), (edge >> m).max(1)))
+        .sum()
+}
+
 impl Layer {
     pub fn streamed_edges(&self) -> impl Iterator<Item = u32> {
         EDGES.into_iter().skip(1).chain(self.detail_edge)

@@ -13,9 +13,40 @@ pub struct Materials{
     pub bytes:usize,
     pub inherited:Vec<[u32;3]>,
     textures:[w::Texture;2],
+    bc7:bool,
     dim:u32,
     count:u32,
     names:std::collections::BTreeMap<String,(u32,[f32;3])>
+}
+pub(super) fn write_mip(
+    q:&w::Queue,
+    texture:&w::Texture,
+    mip_level:u32,
+    y:u32,
+    layer:u32,
+    width:u32,
+    height:u32,
+    rgba:&[u8],
+    bc7:bool,
+){
+    if bc7{
+        let encoded=material::bc7::encode_rgba(rgba,width,height);
+        let bx=width.div_ceil(4);
+        let by=height.div_ceil(4);
+        q.write_texture(
+            w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
+            &encoded,
+            w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(bx*16),rows_per_image:Some(by)},
+            w::Extent3d{width:width.max(4),height:height.max(4),depth_or_array_layers:1},
+        );
+    }else{
+        q.write_texture(
+            w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
+            rgba,
+            w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(width*4),rows_per_image:Some(height)},
+            w::Extent3d{width,height,depth_or_array_layers:1},
+        );
+    }
 }
 impl Materials{
     pub fn new(device:&w::Device,layers:&[Layer],compact:bool)->Result<Self,String>{
@@ -23,18 +54,23 @@ impl Materials{
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);
         if count>MAX_LAYERS as u32{return Err("material layer capacity exceeded".into())}
         let dim:u32=if layers.is_empty(){1}else if compact{256}else{512};
+        let bc7=dim>=4&&device.features().contains(w::Features::TEXTURE_COMPRESSION_BC);
+        let format=if bc7{w::TextureFormat::Bc7RgbaUnorm}else{w::TextureFormat::Rgba8Unorm};
         let levels=dim.ilog2()+1;
         let textures=std::array::from_fn(|i|device.create_texture(&w::TextureDescriptor{
             label:Some(if i==0{"surface RGB + opacity"}else{"normal roughness metal"}),
             size:w::Extent3d{width:dim,height:dim,depth_or_array_layers:count},mip_level_count:levels,sample_count:1,
-            dimension:w::TextureDimension::D2,format:w::TextureFormat::Rgba8Unorm,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST|w::TextureUsages::COPY_SRC,
+            dimension:w::TextureDimension::D2,format,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST|w::TextureUsages::COPY_SRC,
             view_formats:&[],texture_binding_view_dimension:None}));
         let maps=std::array::from_fn(|i|textures[i].create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),..Default::default()}));
         let parameters=[[0f32;4];MAX_LAYERS];
         let settings=crate::gpu::upload(device,"surface residency",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,&parameters);
-        let bytes=(0..levels).map(|m|8*(dim>>m).pow(2)*count).sum::<u32>()as usize+std::mem::size_of_val(&parameters);
+        let bytes=(0..levels).map(|m|{
+            let s=(dim>>m).max(1);
+            if bc7{2*material::bc7::encoded_bytes(s,s)*count as usize}else{8*(s as usize).pow(2)*count as usize}
+        }).sum::<usize>()+std::mem::size_of_val(&parameters);
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
-        Ok(Self{maps,settings,parameters,textures,dim,count,bytes,names,detail,inherited:Vec::new()})
+        Ok(Self{maps,settings,parameters,textures,bc7,dim,count,bytes,names,detail,inherited:Vec::new()})
     }
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..128 are the one-based slot numbers.
@@ -72,13 +108,12 @@ impl Materials{
             if slot>=self.count||edge>self.dim{return Err("tile exceeds material allocation".into())}
             if self.parameters[slot as usize][0]>=edge as f32{return Ok(())}
             let first=self.dim.ilog2()-edge.ilog2();
+            let bc7=self.bc7;
             for texture in &self.textures{
                 for level in first..=self.dim.ilog2(){
                     let n=self.dim>>level;
                     let (src,next)=data.split_at((n*n*4)as usize);
-                    q.write_texture(w::TexelCopyTextureInfo{texture,mip_level:level,origin:w::Origin3d{x:0,y:0,z:slot},aspect:w::TextureAspect::All},
-                        src,w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(n*4),rows_per_image:Some(n)},
-                        w::Extent3d{width:n,height:n,depth_or_array_layers:1});
+                    write_mip(q,texture,level,0,slot,n,n,src,bc7);
                     data=next;
                 }
             }
@@ -86,6 +121,7 @@ impl Materials{
             q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));
             return Ok(())
         }
+        let bc7=self.bc7;
         for layer in material::parse(stream)?{
             if layer.slot>=self.count||layer.edge>self.dim{return Err("material does not fit this profile".into())}
             if self.parameters[layer.slot as usize][0]>=layer.edge as f32{continue}
@@ -96,9 +132,7 @@ impl Materials{
             tile.levels(|n,color,response|{
                 let level=self.dim.ilog2()-n.ilog2();
                 for (tex,data) in self.textures.iter().zip([color,response]){
-                    q.write_texture(w::TexelCopyTextureInfo{texture:tex,mip_level:level,origin:w::Origin3d{x:0,y:0,z:slot},aspect:w::TextureAspect::All},
-                        data,w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(n*4),rows_per_image:Some(n)},
-                        w::Extent3d{width:n,height:n,depth_or_array_layers:1});
+                    write_mip(q,tex,level,0,slot,n,n,data,bc7);
                 }
             });
         }

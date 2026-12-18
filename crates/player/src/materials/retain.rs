@@ -58,7 +58,7 @@ impl Materials {
         old: &[Layer],
         new: &[Layer],
     ) {
-        if self.dim != src.dim || self.dim == 1 {
+        if self.dim != src.dim || self.dim == 1 || self.bc7 != src.bc7 {
             return;
         }
         let plan = transfers(old, &src.parameters, new, &self.parameters);
@@ -82,6 +82,7 @@ impl Materials {
                 let (b, dst_layer) = self.location(to, map);
                 for mip_level in params[1] as u32..=dim.ilog2() {
                     let side = dim >> mip_level;
+                    let copy_side = if self.bc7 { side.max(4) } else { side };
                     let origin = |z| w::Origin3d { x: 0, y: 0, z };
                     encoder.copy_texture_to_texture(
                         w::TexelCopyTextureInfo {
@@ -97,8 +98,8 @@ impl Materials {
                             aspect: w::TextureAspect::All,
                         },
                         w::Extent3d {
-                            width: side,
-                            height: side,
+                            width: copy_side,
+                            height: copy_side,
                             depth_or_array_layers: 1,
                         },
                     );

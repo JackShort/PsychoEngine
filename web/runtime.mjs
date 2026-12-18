@@ -261,21 +261,26 @@ function queueMaterials(resident){
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
 // have been submitted. No slot implies a character, landscape or other role.
 function nextMaterial(){
-  const extra=materialRequests[0].extra
   const coverage=renderer.materialDemand?.()
   const model=32,fur=8,armour=16,leaves=2
-  let best=-1,score=-1,tie=-1
+  const pendingBase=new Set()
+  for(const layer of materialRequests)if(!layer.extra)pendingBase.add(layer.slot)
+  let best=-1,tier=-1,score=-1,tie=-1
   for(let i=0;i<materialRequests.length;i++){
     const layer=materialRequests[i]
-    if(layer.extra!==extra)break
+    if(layer.extra&&pendingBase.has(layer.slot))continue
     const projected=coverage?.[layer.slot]||0
     // Terrain, built-in actors and procedural foliage do not use Visual
     // bounds. Let them precede tiny props, while close-ups win immediately.
     const shared=!(layer.flags&model)
     const area=shared?Math.max(projected,1/64):projected
+    // Prioritize visible/shared base (3) -> visible foreground detail (2) ->
+    // offscreen base (1) -> offscreen detail (0) so unseen assets never block
+    // high-resolution upgrades of hero surfaces currently on screen.
+    const layerTier=layer.extra?(projected>0?2:0):(area>0?3:1)
     const category=shared?(layer.flags&(fur|armour)?2:layer.flags&leaves?1:0):0
-    if(area>score||area===score&&category>tie){
-      best=i;score=area;tie=category
+    if(layerTier>tier||(layerTier===tier&&(area>score||(area===score&&category>tie)))){
+      best=i;tier=layerTier;score=area;tie=category
     }
   }
   return materialRequests.splice(best,1)[0]

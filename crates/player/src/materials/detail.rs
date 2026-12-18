@@ -1,7 +1,7 @@
 //! High-resolution layers are never dimensions of the common arrays. Each
 //! requested size gets an independent, lazily allocated array of map pairs.
 use super::{Materials, material, w};
-use material::detail::{DETAIL_EDGES, Layout, paired_bytes};
+use material::detail::{DETAIL_EDGES, Layout, paired_bc7_bytes, paired_bytes};
 mod slices;
 
 pub(super) struct Detail {
@@ -28,11 +28,24 @@ impl Detail {
             pending: None,
         })
     }
-    fn resident(&self, i: usize) -> usize {
+    fn resident(&self, i: usize, bc7: bool) -> usize {
         if self.banks[i].is_some() {
-            self.layout.count[i] as usize * paired_bytes(DETAIL_EDGES[i])
+            let per_pair = if bc7 {
+                paired_bc7_bytes(DETAIL_EDGES[i])
+            } else {
+                paired_bytes(DETAIL_EDGES[i])
+            };
+            self.layout.count[i] as usize * per_pair
         } else {
             0
+        }
+    }
+    fn planned(&self, bc7: bool) -> usize {
+        if bc7 {
+            self.layout.count[0] as usize * paired_bc7_bytes(DETAIL_EDGES[0])
+                + self.layout.count[1] as usize * paired_bc7_bytes(DETAIL_EDGES[1])
+        } else {
+            self.layout.bytes
         }
     }
 }
@@ -40,15 +53,17 @@ impl Detail {
 impl Materials {
     pub fn detail_report(&self) -> serde_json::Value {
         let l = &self.detail.layout;
+        let bc7 = self.bc7;
         let banks = [0, 1].map(|i| {
             serde_json::json!({
-                "edge":DETAIL_EDGES[i],"slots":l.count[i],"allocatedBytes":self.detail.resident(i),
+                "edge":DETAIL_EDGES[i],"slots":l.count[i],"allocatedBytes":self.detail.resident(i, bc7),
                 "resident":self.parameters.iter().filter(|p|p[0] as u32==DETAIL_EDGES[i]).count(),
             })
         });
         serde_json::json!({
-            "enabled":self.dim==512&&l.bytes>0,"plannedBytes":if self.dim==512{l.bytes}else{0},
-            "allocatedBytes":self.detail.resident(0)+self.detail.resident(1),
+            "enabled":self.dim==512&&l.bytes>0,"format":if bc7{"bc7-rgba-unorm"}else{"rgba8-unorm"},
+            "plannedBytes":if self.dim==512{self.detail.planned(bc7)}else{0},
+            "allocatedBytes":self.detail.resident(0, bc7)+self.detail.resident(1, bc7),
             "limitBytes":material::detail::DETAIL_LIMIT,"banks":banks,
         })
     }
@@ -104,7 +119,11 @@ impl Materials {
             mip_level_count: n.ilog2() + 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
-            format: w::TextureFormat::Rgba8Unorm,
+            format: if self.bc7 {
+                w::TextureFormat::Bc7RgbaUnorm
+            } else {
+                w::TextureFormat::Rgba8Unorm
+            },
             usage: w::TextureUsages::TEXTURE_BINDING
                 | w::TextureUsages::COPY_DST
                 | w::TextureUsages::COPY_SRC,
@@ -116,7 +135,7 @@ impl Materials {
             ..Default::default()
         });
         self.detail.banks[i] = Some(Bank { texture, view });
-        self.bytes += self.detail.resident(i);
+        self.bytes += self.detail.resident(i, self.bc7);
         true
     }
 
@@ -179,30 +198,9 @@ impl Materials {
         self.detail.rebind |= self.allocate(d, i);
         let tex = &self.detail.banks[i].as_ref().unwrap().texture;
         let first = u32::from(self.detail.layout.pairs[slot as usize]) * 2;
+        let bc7 = self.bc7;
         let upload = |n: u32, map: u32, bytes: &[u8]| {
-            q.write_texture(
-                w::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: edge.ilog2() - n.ilog2(),
-                    origin: w::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: first + map,
-                    },
-                    aspect: w::TextureAspect::All,
-                },
-                bytes,
-                w::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(n * 4),
-                    rows_per_image: Some(n),
-                },
-                w::Extent3d {
-                    width: n,
-                    height: n,
-                    depth_or_array_layers: 1,
-                },
-            );
+            super::write_mip(q, tex, edge.ilog2() - n.ilog2(), 0, first + map, n, n, bytes, bc7);
         };
         if let Some(tile) = raw {
             tile.levels(|n, a, b| {
