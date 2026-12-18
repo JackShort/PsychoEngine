@@ -4,8 +4,8 @@
 //! per room, plus proxies read-only sealed game files when requested over HTTP.
 use super::*;
 use rfc6455::{
-    FrameParser, HttpRequest, Opcode, random_bytes, read_http_request, write_close, write_frame,
-    write_http_response, write_ws_upgrade,
+    FrameParser, HttpRequest, Opcode, admit, random_bytes, read_http_request, write_close,
+    write_frame, write_http_response, write_ws_upgrade,
 };
 use std::{
     collections::HashMap,
@@ -13,13 +13,16 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
 };
 
 const MAX_PEERS_PER_ROOM: usize = 16;
+/// Live connections allowed beyond one host and a full set of peers per room:
+/// handshakes in progress and short HTTP requests.
+const TRANSIENT_CONNECTIONS: usize = 256;
 const MAX_PEER_FRAME: usize = 65536;
 const MAX_HOST_FRAME: usize = 32 * 1024 * 1024;
 const HOST_OUTBOUND_CAP: usize = 128;
@@ -681,6 +684,7 @@ pub fn start_relay(cfg: RelayConfig) -> Result<RelayHandle> {
         rooms: Mutex::new(HashMap::new()),
     });
 
+    let max_connections = cfg.max_rooms * (MAX_PEERS_PER_ROOM + 1) + TRANSIENT_CONNECTIONS;
     let info = json!({
         "ready": true,
         "bind": actual.to_string(),
@@ -688,18 +692,26 @@ pub fn start_relay(cfg: RelayConfig) -> Result<RelayHandle> {
         "wsUrl": format!("{base_ws}/host"),
         "maxRooms": cfg.max_rooms,
         "maxPeersPerRoom": MAX_PEERS_PER_ROOM,
+        "maxConnections": max_connections,
         "maxTtl": cfg.max_ttl,
         "tokenRequired": cfg.token.is_some()
     });
 
     let accept_state = Arc::clone(&state);
     std::thread::spawn(move || {
+        let live = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming().flatten() {
             if accept_state.stop.load(Ordering::Relaxed) {
                 break;
             }
+            let Some((stream, slot)) = admit(stream, &live, max_connections) else {
+                continue;
+            };
             let st = Arc::clone(&accept_state);
-            std::thread::spawn(move || handle_http_or_ws(stream, st));
+            std::thread::spawn(move || {
+                let _slot = slot;
+                handle_http_or_ws(stream, st)
+            });
         }
     });
 

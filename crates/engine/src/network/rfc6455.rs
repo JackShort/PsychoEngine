@@ -9,7 +9,7 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -18,6 +18,56 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER: usize = 8192;
 const MAX_HTTP_BODY: usize = 32768;
 const MAX_FRAGMENTS: usize = 256;
+
+/// Read one line of at most `limit` bytes, terminator included. A longer line
+/// fails after `limit + 1` bytes, so a peer that never sends a newline cannot
+/// make the caller buffer without bound.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    limit: usize,
+    too_long: &'static str,
+) -> io::Result<usize> {
+    let n = reader.by_ref().take(limit as u64 + 1).read_line(line)?;
+    if n > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, too_long));
+    }
+    Ok(n)
+}
+
+/// One live connection. Dropping it frees the slot.
+pub(crate) struct ConnSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Admit a freshly accepted connection while fewer than `max` are live.
+/// Otherwise answer 503 and close it, so a flood of connections cannot grow
+/// the listener's thread count without bound.
+pub(crate) fn admit(
+    mut stream: TcpStream,
+    live: &Arc<AtomicUsize>,
+    max: usize,
+) -> Option<(TcpStream, ConnSlot)> {
+    let claimed = live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n < max).then_some(n + 1)
+    });
+    if claimed.is_ok() {
+        return Some((stream, ConnSlot(Arc::clone(live))));
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = write_http_response(
+        &mut stream,
+        503,
+        "application/json",
+        &[("Retry-After", "1")],
+        b"{\"message\":\"The server is at its connection limit.\"}",
+    );
+    None
+}
 
 /// Minimal FIPS 180-4 SHA-1 used exclusively for RFC 6455 Sec-WebSocket-Accept.
 pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
@@ -470,15 +520,14 @@ impl HttpRequest {
 pub(crate) fn read_http_request<R: BufRead>(reader: &mut R) -> io::Result<Option<HttpRequest>> {
     let mut head = Vec::new();
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
+    let n = read_line_capped(
+        reader,
+        &mut line,
+        MAX_HTTP_HEADER,
+        "http request line too long",
+    )?;
     if n == 0 {
         return Ok(None);
-    }
-    if line.len() > MAX_HTTP_HEADER {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "http request line too long",
-        ));
     }
     let first = line.trim_end_matches(['\r', '\n']);
     let mut parts = first.split(' ');
@@ -507,17 +556,16 @@ pub(crate) fn read_http_request<R: BufRead>(reader: &mut R) -> io::Result<Option
     let mut headers = BTreeMap::new();
     loop {
         line.clear();
-        let read = reader.read_line(&mut line)?;
+        let read = read_line_capped(
+            reader,
+            &mut line,
+            MAX_HTTP_HEADER - head.len(),
+            "http headers exceed 8 KiB",
+        )?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated http headers",
-            ));
-        }
-        if head.len() + read > MAX_HTTP_HEADER {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "http headers exceed 8 KiB",
             ));
         }
         head.extend_from_slice(line.as_bytes());
@@ -804,7 +852,12 @@ pub(crate) fn connect_ws(
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
+    read_line_capped(
+        &mut reader,
+        &mut status_line,
+        MAX_HTTP_HEADER,
+        "WebSocket response headers too large",
+    )?;
     ensure!(
         status_line.starts_with("HTTP/1.1 101"),
         "WebSocket upgrade rejected: {}",
@@ -814,13 +867,14 @@ pub(crate) fn connect_ws(
     let mut total = status_line.len();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = read_line_capped(
+            &mut reader,
+            &mut line,
+            MAX_HTTP_HEADER - total,
+            "WebSocket response headers too large",
+        )?;
         ensure!(n > 0, "truncated WebSocket upgrade response");
         total += n;
-        ensure!(
-            total <= MAX_HTTP_HEADER,
-            "WebSocket response headers too large"
-        );
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -941,5 +995,57 @@ mod tests {
         let req = read_http_request(&mut cur).unwrap().unwrap();
         assert!(req.is_websocket_upgrade());
         assert_eq!(req.path_only(), "/r/abc/ws");
+    }
+
+    fn padded_request(total: usize) -> Vec<u8> {
+        let tail = b"\r\n\r\n";
+        let mut raw = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        raw.resize(total - tail.len(), b'a');
+        raw.extend_from_slice(tail);
+        raw
+    }
+
+    #[test]
+    fn http_head_is_accepted_up_to_the_limit_and_refused_past_it() {
+        let mut fits = Cursor::new(padded_request(MAX_HTTP_HEADER));
+        assert!(read_http_request(&mut fits).unwrap().is_some());
+        let mut over = Cursor::new(padded_request(MAX_HTTP_HEADER + 1));
+        assert!(read_http_request(&mut over).is_err());
+    }
+
+    #[test]
+    fn endless_http_lines_fail_instead_of_buffering() {
+        // Neither stream ever sends a newline. Reading must stop at the limit.
+        let mut request_line = BufReader::new(io::repeat(b'a'));
+        assert!(read_http_request(&mut request_line).is_err());
+
+        let mut header_line =
+            BufReader::new(Cursor::new(b"GET / HTTP/1.1\r\nX-Pad: ".to_vec()).chain(io::repeat(b'a')));
+        assert!(read_http_request(&mut header_line).is_err());
+    }
+
+    #[test]
+    fn admit_refuses_connections_over_the_limit_until_a_slot_frees() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let connect = || {
+            let client = TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (client, admit(server, &live, 1))
+        };
+
+        let (_first_client, first) = connect();
+        assert!(first.is_some());
+
+        let (mut refused_client, refused) = connect();
+        assert!(refused.is_none());
+        let mut reply = String::new();
+        refused_client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+
+        drop(first);
+        let (_third_client, third) = connect();
+        assert!(third.is_some());
     }
 }

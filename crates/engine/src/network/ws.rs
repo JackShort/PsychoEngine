@@ -4,8 +4,8 @@
 //! non-blocking server-pushed authoritative tick deltas on a single port.
 use super::*;
 use rfc6455::{
-    FrameParser, HttpRequest, Opcode, encode_binary_media, read_http_request, write_close,
-    write_frame, write_http_response, write_ws_upgrade,
+    FrameParser, HttpRequest, Opcode, admit, encode_binary_media, read_http_request,
+    write_close, write_frame, write_http_response, write_ws_upgrade,
 };
 use std::{
     collections::HashMap,
@@ -23,6 +23,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WS_PEERS: usize = 16;
+/// Live connections of any kind: the WebSocket peers plus handshakes in
+/// progress and short HTTP requests.
+const MAX_CONNECTIONS: usize = 128;
 const MAX_WS_CLIENT_FRAME: usize = 65536;
 const OUTBOUND_CAPACITY: usize = 48;
 
@@ -551,10 +554,17 @@ impl WsHost {
         let (tx, incoming) = mpsc::sync_channel::<Pending>(32);
         let accept_shared = Arc::clone(&shared);
         std::thread::spawn(move || {
+            let live = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming().flatten() {
+                let Some((stream, slot)) = admit(stream, &live, MAX_CONNECTIONS) else {
+                    continue;
+                };
                 let s_ref = Arc::clone(&accept_shared);
                 let tx_ref = tx.clone();
-                std::thread::spawn(move || handle_connection(stream, s_ref, tx_ref));
+                std::thread::spawn(move || {
+                    let _slot = slot;
+                    handle_connection(stream, s_ref, tx_ref)
+                });
             }
         });
 
