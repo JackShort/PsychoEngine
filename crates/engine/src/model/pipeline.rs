@@ -33,6 +33,8 @@ pub(crate) mod variants;
 mod lightmap;
 #[path = "gltf_scene.rs"]
 mod gltf_scene;
+#[path = "obj_scene.rs"]
+mod obj_scene;
 pub use bundle::{describe, for_project, from_fab, import_local};
 type Files = BTreeMap<String, Vec<u8>>;
 
@@ -668,11 +670,11 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     } else {
         Files::from([(file.to_string(), bytes.to_vec())])
     };
-    let supported = |s: &str| {
-        [".glb", ".gltf", ".fbx"]
-            .iter()
-            .any(|suffix| s.to_lowercase().ends_with(suffix))
-    };
+    let lower = |s: &str| s.to_lowercase();
+    // Earlier tiers win, so an archive that pairs an FBX with an OBJ copy
+    // still selects the same file as before the later formats existed.
+    let tiers: [&[&str]; 2] = [&[".glb", ".gltf", ".fbx"], &[".obj"]];
+    let supported = |s: &str| tiers.iter().any(|t| t.iter().any(|x| lower(s).ends_with(x)));
     let path = if let Some(name) = settings.opt("file") {
         ensure!(
             files.contains_key(name),
@@ -680,18 +682,26 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
         );
         name
     } else {
-        let candidates = files
-            .keys()
-            .filter(|k| supported(k) && !k.contains("__MACOSX"))
-            .collect::<Vec<_>>();
+        let candidates = tiers
+            .iter()
+            .map(|tier| {
+                files
+                    .keys()
+                    .filter(|k| {
+                        tier.iter().any(|x| lower(k).ends_with(x)) && !k.contains("__MACOSX")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .find(|list| !list.is_empty())
+            .unwrap_or_default();
         ensure!(
             candidates.len() == 1,
-            "choose settings.file from the GLB, glTF or FBX files: {:?}",
+            "choose settings.file from the GLB, glTF, FBX or OBJ files: {:?}",
             candidates.iter().take(12).collect::<Vec<_>>()
         );
         candidates[0]
     };
-    ensure!(supported(path), "expected GLB, glTF or FBX");
+    ensure!(supported(path), "expected GLB, glTF, FBX or OBJ");
     let mut source = Source::default();
     if path.to_lowercase().ends_with(".fbx") {
         ensure!(!lightmaps, "lightmap requires a GLB or glTF model");
@@ -700,6 +710,10 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
         let mut data = prep::import(source, path, settings)?;
         data.report["vertexColors"] = colors;
         Ok(data)
+    } else if path.to_lowercase().ends_with(".obj") {
+        ensure!(!lightmaps, "lightmap requires a GLB or glTF model");
+        source.read_obj(&files, path, settings)?;
+        prep::import(source, path, settings)
     } else {
         source.read_gltf(&files, path, settings)?;
         if lightmaps {

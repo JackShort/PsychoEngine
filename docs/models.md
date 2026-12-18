@@ -80,7 +80,7 @@ An entity can contain up to 2,048 Visual nodes and nest 16 levels. Repeated prim
 
 ## Import local and licensed assets
 
-Place local sources under the project's `assets/` directory outside `assets/data/`. Supply a self-contained GLB, glTF with embedded resources, FBX or ZIP containing a model and its dependent files. Archive references resolve in memory. The importer does not fetch URLs or follow references to host files. Pin the local source with `digest` when available.
+Place local sources under the project's `assets/` directory outside `assets/data/`. Supply a self-contained GLB, glTF with embedded resources, FBX, OBJ or ZIP containing a model and its dependent files. [Import formats](import-formats.md) lists what OBJ and the other additional formats support. Archive references resolve in memory. The importer does not fetch URLs or follow references to host files. Pin the local source with `digest` when available.
 
 ```js
 const result = await call("asset.import", {
@@ -96,7 +96,7 @@ const result = await call("asset.import", {
 return result.details
 ```
 
-FBX, ZIP, a request for preparation, and sources larger than 24 MiB select conversion automatically. Set `settings.visual:true` for predictable conversion of smaller GLB and glTF files. Small unconverted glTF assets can also serve older `Prop` references.
+FBX, OBJ, ZIP, a request for preparation, and sources larger than 24 MiB select conversion automatically. Set `settings.visual:true` for predictable conversion of smaller GLB and glTF files. Small unconverted glTF assets can also serve older `Prop` references.
 
 For a named local PBR surface, call `asset.import` with the same author, license and distribution fields and `settings:{kind:"surface"}`. Supply one PNG, JPEG, TGA or WebP as the base color, or a ZIP with `settings.maps` such as `{color:"oak.png",normal:"oak_n.png",orm:"oak_orm.png"}`. ZIP map names follow the table below except for emission. The report lists the source dimensions, channels, assigned slot and mip levels. Use the asset ID as `Visual.material` or `models.prepare`'s `settings.surface`.
 

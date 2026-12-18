@@ -41,6 +41,8 @@ mod shapes;
 mod lightmaps;
 #[path = "detail_tests.rs"]
 mod texture_detail;
+#[path = "obj_tests.rs"]
+mod obj;
 
 #[derive(Default)]
 struct Document {
