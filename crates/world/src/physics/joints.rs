@@ -16,13 +16,7 @@ fn angle(cos: f64, sin: f64) -> f64 {
 /// The shorter signed difference between two angles.
 pub(super) fn wrap(x: f64) -> f64 {
     use std::f64::consts::{PI, TAU};
-    if x > PI {
-        x - TAU
-    } else if x < -PI {
-        x + TAU
-    } else {
-        x
-    }
+    x - TAU * ((x + PI) / TAU).floor()
 }
 
 pub(super) struct Frames {
@@ -73,6 +67,150 @@ pub(super) struct Cone {
     pub twist: f64,
     /// Relative angular velocity dotted with this vector is the twist rate.
     pub twist_axis: V,
+}
+
+/// Where a joint currently sits. Angles are radians and lengths metres.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JointReading {
+    /// Distance between the two anchors.
+    pub separation: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub travel: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swing: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<f32>,
+}
+
+impl Physics {
+    pub fn joint_index(&self, id: &str) -> Option<usize> {
+        self.0.config.joints.iter().position(|j| j.id.as_deref() == Some(id))
+    }
+    /// Measure a joint from the committed poses with the solver's own
+    /// coordinates.
+    pub fn joint_reading(&self, index: usize) -> Option<JointReading> {
+        let joint = self.0.config.joints.get(index)?;
+        let (a, b) = (self.0.bodies.get(&joint.a)?, self.0.bodies.get(&joint.b)?);
+        let (qa, qb) = (quat(a.pose.rotation), quat(b.pose.rotation));
+        let delta = vec(a.pose.translation) + qa * vec(joint.anchor_a)
+            - vec(b.pose.translation)
+            - qb * vec(joint.anchor_b);
+        let mut reading = JointReading {
+            separation: delta.length() as f32,
+            ..Default::default()
+        };
+        match joint.kind {
+            JointKind::Hinge { axis_a, axis_b, .. } => {
+                reading.angle = Some(Frames::new(qa, qb, axis_a, axis_b).hinge() as f32);
+            }
+            JointKind::Slider { axis_b, .. } => {
+                reading.travel = Some(delta.dot((qb * vec(axis_b)).normalize()) as f32);
+            }
+            JointKind::ConeTwist { axis_a, axis_b, .. } => {
+                let cone = Frames::new(qa, qb, axis_a, axis_b).cone();
+                reading.swing = Some(cone.swing as f32);
+                reading.twist = Some(cone.twist as f32);
+            }
+            _ => {}
+        }
+        Some(reading)
+    }
+    /// Readings of every named joint, for the gameplay frame.
+    pub fn named_joints(&self) -> BTreeMap<&str, JointReading> {
+        let joints = self.0.config.joints.iter().enumerate();
+        joints
+            .filter_map(|(i, j)| Some((j.id.as_deref()?, self.joint_reading(i)?)))
+            .collect()
+    }
+    fn check_joint(&self, joint: &Joint) -> Result<()> {
+        joint.validate()?;
+        if let Some(plane) = self.0.config.plane {
+            plane.joint(joint)?;
+        }
+        let end = |id: &str| self.body(id).ok_or_else(|| format!("Unknown joint body {id}"));
+        if end(&joint.a)?.kind != BodyKind::Dynamic && end(&joint.b)?.kind != BodyKind::Dynamic {
+            return Err("At least one end of a joint must be dynamic".into());
+        }
+        Ok(())
+    }
+    fn rouse(&mut self, joint: usize) {
+        let Joint { a, b, .. } = &self.0.config.joints[joint];
+        for id in [a.clone(), b.clone()] {
+            if let Some(entry) = self.0.bodies.get_mut(&id) {
+                entry.quiet = 0;
+                entry.pose.sleeping = false;
+            }
+        }
+    }
+    /// Connect two existing bodies. The joint takes effect at the next step.
+    pub fn add_joint(&mut self, joint: Joint) -> Result<usize> {
+        self.check_joint(&joint)?;
+        let joints = &self.0.config.joints;
+        if joints.len() >= MAX_JOINTS {
+            return Err(format!("At most {MAX_JOINTS} joints"));
+        }
+        if joint.id.is_some() && joints.iter().any(|j| j.id == joint.id) {
+            return Err(format!("Duplicate joint id {}", joint.id.as_deref().unwrap_or("")));
+        }
+        let mut config = PhysicsConfig {
+            joints: vec![joint],
+            ..Default::default()
+        };
+        checkpoint::config(&mut config);
+        self.0.config.joints.extend(config.joints);
+        if !self.0.joint_impulses.is_empty() {
+            self.0.joint_impulses.push([0.; 6]);
+        }
+        let index = self.0.config.joints.len() - 1;
+        self.rouse(index);
+        Ok(index)
+    }
+    /// Replace a joint's kind while keeping its bodies and anchors: a motor
+    /// speed, limits, a spring or its target. The remembered load survives
+    /// unless the kind itself changes.
+    pub fn retune(&mut self, index: usize, kind: JointKind) -> Result<()> {
+        let old = self.0.config.joints.get(index).ok_or_else(|| format!("Unknown joint {index}"))?;
+        if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
+            return Err(format!("joint {index}: immutable cell collision owned by {owner}"));
+        }
+        let same = std::mem::discriminant(&old.kind) == std::mem::discriminant(&kind);
+        let mut config = PhysicsConfig {
+            joints: vec![Joint { kind, ..old.clone() }],
+            ..Default::default()
+        };
+        self.check_joint(&config.joints[0])?;
+        checkpoint::config(&mut config);
+        if config.joints[0] == *old {
+            return Ok(());
+        }
+        self.0.config.joints[index] = config.joints.remove(0);
+        if !same && let Some(stored) = self.0.joint_impulses.get_mut(index) {
+            *stored = [0.; 6];
+        }
+        self.rouse(index);
+        Ok(())
+    }
+    /// Merge fields into a named joint's kind, as gameplay scripts do:
+    /// `{"motorSpeed": 2}` or `{"spring": {"stiffness": 40, "damping": 4}}`.
+    pub fn tune(&mut self, id: &str, patch: &serde_json::Value) -> Result<()> {
+        let index = self.joint_index(id).ok_or_else(|| format!("Unknown joint {id}"))?;
+        let mut kind = serde_json::to_value(&self.0.config.joints[index].kind).map_err(|e| e.to_string())?;
+        let (Some(fields), Some(edits)) = (kind.as_object_mut(), patch.as_object()) else {
+            return Err("A joint change is an object of kind fields".into());
+        };
+        for (key, value) in edits {
+            if value.is_null() {
+                fields.remove(key);
+            } else {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        let kind = serde_json::from_value(kind).map_err(|e| e.to_string())?;
+        self.retune(index, kind)
+    }
 }
 
 #[cfg(test)]

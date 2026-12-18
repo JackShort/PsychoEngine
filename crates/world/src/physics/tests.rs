@@ -467,6 +467,7 @@ fn triangle_floor_supports_three_shape_families() {
 
 fn joint_world(kind: JointKind) -> Physics {
     let joint = Joint {
+        id: None,
         a: "bob".into(),
         b: "pin".into(),
         anchor_a: [0.; 3],
@@ -1568,6 +1569,7 @@ fn motor_torque_budget_and_local_joint_anchors() {
     );
 
     let joint = Joint {
+        id: None,
         a: "pin".into(),
         b: "bar".into(),
         anchor_a: [0.; 3],

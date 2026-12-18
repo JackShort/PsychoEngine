@@ -127,7 +127,7 @@ impl<'a> Collider<'a> {
             }
         }
     }
-    fn angular_radius(self) -> f64 {
+    pub(super) fn angular_radius(self) -> f64 {
         match self.shape {
             Shape::Compound { .. } => self.shape.indexed_parts().flat_map(|(v,_)|v)
                 .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),

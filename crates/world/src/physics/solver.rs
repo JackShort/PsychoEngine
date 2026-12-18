@@ -213,9 +213,22 @@ impl<'a> Rigid<'a> {
         }
         self.check()
     }
-    fn quiet_ticks(&self, gravity: V, held: bool) -> u16 {
+    /// The farthest a point of the collider lies from the body origin.
+    fn reach(&self) -> f64 {
+        match self.body.shape {
+            Shape::Sphere { radius } => f64::from(radius),
+            Shape::Capsule { half_height, radius } => f64::from(half_height + radius),
+            _ => self.collider().angular_radius(),
+        }
+    }
+    fn quiet_ticks(&self, gravity: V, held: bool, jointed: bool) -> u16 {
         let under_gravity = gravity != V::ZERO && self.body.gravity_scale != 0.;
-        let low_motion = self.v.length_squared() < 0.000625 && self.w.length_squared() < 0.0016;
+        // A light limb at rest between loaded joints keeps a residual spin
+        // that moves its surface by micrometres. Judge a jointed body by how
+        // fast its farthest point travels, as its linear motion is judged.
+        let spin = self.w.length_squared();
+        let turning = spin < 0.0016 || (jointed && spin * self.reach().powi(2) < 0.000625);
+        let low_motion = self.v.length_squared() < 0.000625 && turning;
         if self.enabled
             && self.body.can_sleep
             && self.dynamic()
@@ -388,6 +401,8 @@ struct Scene<'a> {
     terrain: &'a Terrain,
     config: &'a PhysicsConfig,
     links: Vec<Link<'a>>,
+    /// Bodies with at least one joint, by index.
+    jointed: Vec<bool>,
     excluded: BTreeSet<Pair>,
     dt: f64,
     warm: BTreeMap<Pair, (V, f64)>,
@@ -407,12 +422,15 @@ impl<'a> Scene<'a> {
                 .binary_search_by(|r| r.id.cmp(id))
                 .map_err(|_| format!("Missing physics body {id}"))
         };
+        let mut jointed = vec![false; bodies.len()];
         for joint in &config.joints {
             let pair = (index(&joint.a)?, index(&joint.b)?);
             if !joint.contacts {
                 excluded.insert((pair.0.min(pair.1), pair.0.max(pair.1)));
             }
             links.push(Link { pair, joint });
+            jointed[pair.0] = true;
+            jointed[pair.1] = true;
         }
         let mut warm = BTreeMap::new();
         for e in previous {
@@ -465,6 +483,7 @@ impl<'a> Scene<'a> {
             terrain,
             config,
             links,
+            jointed,
             excluded,
             dt: 1. / f64::from(crate::HZ) / f64::from(config.substeps),
         })
@@ -540,6 +559,7 @@ impl<'a> Scene<'a> {
                 if (travel.is_some() && !a.ccd && !b.ccd)
                     || a.layer & b.mask == 0
                     || b.layer & a.mask == 0
+                    || (a.group != 0 && a.group == b.group)
                     || !ba.intersects(bb)
                 {
                     continue;
@@ -662,6 +682,7 @@ fn quiet_islands(
     bodies: &[Rigid],
     links: &[Link],
     held: Option<&[bool]>,
+    jointed: &[bool],
     seen: &Observations,
     gravity: V,
 ) -> Vec<u16> {
@@ -669,7 +690,7 @@ fn quiet_islands(
     let mut quiet = bodies
         .iter()
         .enumerate()
-        .map(|(i, r)| r.quiet_ticks(gravity, held.is_some_and(|h| h[i])))
+        .map(|(i, r)| r.quiet_ticks(gravity, held.is_some_and(|h| h[i]), jointed.get(i) == Some(&true)))
         .collect::<Vec<_>>();
     let mut join = |(i, j): Pair| {
         if !bodies[i].dynamic() || !bodies[j].dynamic() || !bodies[i].enabled || !bodies[j].enabled
@@ -800,7 +821,7 @@ pub(super) fn step(
         constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
     }
     let held = scene.held(&bodies);
-    let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &seen, gravity);
+    let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
     let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
     for [push, twist] in &memory.impulses {
         let [x, y, z] = arr(*push);

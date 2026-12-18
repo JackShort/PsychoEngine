@@ -125,7 +125,7 @@ struct ContactRow {
 }
 
 impl ContactRow {
-    fn new(pair: Pair, a: &Rigid, b: &Rigid, c: Contact) -> Self {
+    fn new(pair: Pair, a: &Rigid, b: &Rigid, c: Contact, closing: Option<f64>) -> Self {
         let ra = c.p - a.p;
         let rb = c.p - b.p;
         let axis = |n| Axis::linear(a, b, ra, rb, n);
@@ -138,6 +138,13 @@ impl ContactRow {
         };
         let mut normal = Row::new(axis(c.n), (-c.gap - slop).max(0.));
         normal.min = 0.;
+        // A contact inside the skin stops all approach, so a body that is
+        // nudged upward comes to rest at the skin's outer edge, where its
+        // contact comes and goes. Joint corrections nudge. A jointed body
+        // may instead close the gap within the substep.
+        if let Some(dt) = closing.filter(|_| c.gap > 0.) {
+            normal.target = -c.gap / dt;
+        }
         let speed = normal.axis.speed(a, b);
         if speed < -BOUNCE_SPEED {
             let e = f64::from(a.body.restitution.max(b.body.restitution));
@@ -232,9 +239,15 @@ fn stop(axis: Axis, slack: f64, sign: f64, dt: f64) -> Row {
     row
 }
 
-/// Rows keeping a joint coordinate within its range.
-fn limit(axis: Axis, value: f64, [low, high]: [f32; 2], dt: f64) -> [Option<Row>; 2] {
+/// Rows keeping a joint coordinate within its range. An angle is read as
+/// the turn nearest the middle of its range, which may lie beyond ±π.
+fn limit(axis: Axis, value: f64, [low, high]: [f32; 2], dt: f64, turns: bool) -> [Option<Row>; 2] {
     let (low, high) = (f64::from(low), f64::from(high));
+    if turns && high - low >= std::f64::consts::TAU {
+        return [None, None];
+    }
+    let middle = 0.5 * (low + high);
+    let value = if turns { middle + joints::wrap(value - middle) } else { value };
     if low == high {
         return [Some(Row::new(axis, low - value)), None];
     }
@@ -350,7 +363,7 @@ fn joint_rows(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool)
                 }
                 let travel = delta.dot(axis);
                 if let Some(range) = limits {
-                    for row in limit(rail(axis), travel, range, scene.dt).into_iter().flatten() {
+                    for row in limit(rail(axis), travel, range, scene.dt, false).into_iter().flatten() {
                         add(row, Role::Rigid);
                     }
                 }
@@ -400,7 +413,7 @@ fn joint_rows(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool)
                 let turned = (limits.is_some() || soft.is_some())
                     .then(|| Frames::new(a.q, b.q, axis_a, axis_b).hinge());
                 if let (Some(range), Some(turned)) = (limits, turned) {
-                    for row in limit(angular(aa), turned, range, scene.dt).into_iter().flatten() {
+                    for row in limit(angular(aa), turned, range, scene.dt, true).into_iter().flatten() {
                         add(row, Role::Rigid);
                     }
                 }
@@ -428,7 +441,7 @@ fn joint_rows(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool)
                 }
                 if let Some(range) = twist {
                     let axis = angular(cone.twist_axis);
-                    for row in limit(axis, cone.twist, range, scene.dt).into_iter().flatten() {
+                    for row in limit(axis, cone.twist, range, scene.dt, true).into_iter().flatten() {
                         add(row, Role::Rigid);
                     }
                 }
@@ -517,6 +530,8 @@ pub(super) fn solve(
         let resting = (!a.dynamic() || a.sleeping) && (!b.dynamic() || b.sleeping);
         let solve = (a.dynamic() || b.dynamic()) && (!resting || c.gap < -MARGIN);
         let witnesses = patch.contacts();
+        let jointed = |k: usize| scene.jointed.get(k) == Some(&true);
+        let closing = (jointed(i) || jointed(j)).then_some(scene.dt);
         // A redundant row through a coplanar patch's centroid handles a
         // symmetric load before corner rows. This reduces the tendency of
         // sequential corner impulses to rotate a balanced box stack.
@@ -527,11 +542,11 @@ pub(super) fn solve(
                 .all(|w| w.n.dot(c.n) > 0.99999 && (w.gap - c.gap).abs() < SLOP)
         {
             let p = witnesses.iter().map(|w| w.p).sum::<V>() / (witnesses.len() as f64);
-            contacts.push(ContactRow::new(pair, a, b, Contact { p, ..c }));
+            contacts.push(ContactRow::new(pair, a, b, Contact { p, ..c }, closing));
         }
         for &contact in witnesses {
             if solve {
-                contacts.push(ContactRow::new(pair, a, b, contact));
+                contacts.push(ContactRow::new(pair, a, b, contact, closing));
             } else {
                 a.mark_support(j, contact.n.y);
                 b.mark_support(i, -contact.n.y);

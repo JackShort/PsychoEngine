@@ -14,6 +14,7 @@ pub use convex::{CompoundProperties, ConvexProperties, MassFrame, PartProperties
 mod geometry;
 mod inertia_frame;
 mod joints;
+pub use joints::JointReading;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
@@ -32,6 +33,7 @@ pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 pub const GROUND_ID: &str = "@terrain";
 pub const MAX_BODIES: usize = 4096;
 pub const MAX_CONTACTS: usize = 8192;
+pub const MAX_JOINTS: usize = 1024;
 const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
@@ -137,6 +139,10 @@ pub struct Body {
     pub sensor: bool,
     pub layer: u32,
     pub mask: u32,
+    /// Bodies sharing a nonzero group never collide with each other,
+    /// whatever their layers. A ragdoll's parts share one.
+    #[serde(skip_serializing_if = "is_zero_group")]
+    pub group: u32,
     pub terrain: bool,
     pub mass: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +174,7 @@ impl Default for Body {
             sensor: false,
             layer: 1,
             mask: u32::MAX,
+            group: 0,
             terrain: true,
             mass: 1.,
             inertia: None,
@@ -286,7 +293,7 @@ pub enum JointKind {
         motor_speed: f32,
         #[serde(default)]
         max_torque: f32,
-        /// Lower and upper angle in radians, within ±π.
+        /// Lower and upper angle in radians.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<[f32; 2]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +341,9 @@ pub enum JointKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Joint {
+    /// An optional stable name. Gameplay reads and retunes a named joint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub a: String,
     pub b: String,
     #[serde(default)]
@@ -349,18 +359,24 @@ pub struct Joint {
 impl Joint {
     pub fn validate(&self) -> Result<()> {
         if self.a == self.b
+            || self.id.as_deref().is_some_and(|id| !valid_id(id))
             || !valid_id(&self.a)
             || !valid_id(&self.b)
             || !bounded(self.anchor_a, 1000.)
             || !bounded(self.anchor_b, 1000.)
         {
             return Err(
-                "Joint requires different body IDs and local anchors within ±1000 m".into(),
+                "Joint requires different body IDs, a valid optional id and local anchors within ±1000 m".into(),
             );
         }
         let axis = |v: [f32; 3]| bounded(v, 1.) && (vec(v).length_squared() - 1.).abs() < 0.001;
         let range = |r: Option<[f32; 2]>, most: f32| {
             r.is_none_or(|[low, high]| low <= high && low >= -most && high <= most)
+        };
+        // An angular range may sit anywhere within two turns, so limits can
+        // be written relative to any rest pose. It spans at most one turn.
+        let arc = |r: Option<[f32; 2]>| {
+            range(r, 2. * TURN) && r.is_none_or(|[low, high]| high - low <= 2. * TURN)
         };
         let soft = |s: Option<Spring>, rest: f32| s.map_or(Ok(()), |s| s.validate(rest));
         const TURN: f32 = std::f32::consts::PI;
@@ -384,7 +400,7 @@ impl Joint {
                     && axis(axis_b)
                     && motor_speed.abs() <= MAX_SPIN
                     && (0.0..=MAX_FORCE).contains(&max_torque)
-                    && range(limits, TURN)
+                    && arc(limits)
             }
             JointKind::Fixed { rotation } => valid_rotation(rotation),
             JointKind::Slider {
@@ -414,14 +430,14 @@ impl Joint {
                 axis(axis_a)
                     && axis(axis_b)
                     && (0.01..=TURN).contains(&swing)
-                    && range(twist, TURN)
+                    && arc(twist)
                     && target.is_none_or(valid_rotation)
             }
         };
         if valid {
             Ok(())
         } else {
-            Err("Invalid joint length, axis, limits, motor or rest rotation. Angles use radians within ±π with lower ≤ upper, and a cone needs swing 0.01–π".into())
+            Err("Invalid joint length, axis, limits, motor or rest rotation. Angle limits use radians within ±2π with lower ≤ upper spanning at most one turn, and a cone needs swing 0.01–π".into())
         }
     }
 }
@@ -473,12 +489,18 @@ impl PhysicsConfig {
             || self.terrain_layer == 0
             || !(0.0..=8.).contains(&self.terrain_friction)
             || !(0.0..=1.).contains(&self.terrain_restitution)
-            || self.joints.len() > 1024
+            || self.joints.len() > MAX_JOINTS
         {
-            return Err("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most 1024 joints".into());
+            return Err(format!("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most {MAX_JOINTS} joints"));
         }
+        let mut names = std::collections::BTreeSet::new();
         for joint in &self.joints {
             joint.validate()?;
+            if let Some(id) = &joint.id
+                && !names.insert(id.as_str())
+            {
+                return Err(format!("Duplicate joint id {id}"));
+            }
             if let Some(plane) = self.plane {
                 plane.joint(joint)?;
             }
@@ -792,6 +814,9 @@ fn identity() -> [f32; 4] {
 }
 fn is_identity(q: &[f32; 4]) -> bool {
     *q == IDENTITY
+}
+fn is_zero_group(x: &u32) -> bool {
+    *x == 0
 }
 fn is_zero(x: &f32) -> bool {
     *x == 0.

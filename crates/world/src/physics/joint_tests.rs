@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 
 fn link(a: &str, b: &str, anchor_a: [f32; 3], anchor_b: [f32; 3], kind: JointKind) -> Joint {
     Joint {
+        id: None,
         a: a.into(),
         b: b.into(),
         anchor_a,
@@ -472,11 +473,12 @@ fn joint_validation_and_serialized_compatibility() {
         assert!(link("a", "b", [0.; 3], [0.; 3], kind.clone()).validate().is_err(), "accepted {kind:?}");
     };
     reject(hinge([0., 1., 0.], Some([0.5, -0.5]), None));
-    reject(hinge([0., 1., 0.], Some([-4., 0.]), None));
+    reject(hinge([0., 1., 0.], Some([-7., 0.]), None));
+    reject(hinge([0., 1., 0.], Some([-4., 4.]), None));
     reject(hinge([0., 1., 0.], None, soft(0., 0.)));
     reject(hinge([0., 1., 0.], None, soft(f32::NAN, 1.)));
     reject(cone(0., None, None, None));
-    reject(cone(1., Some([0., 4.]), None, None));
+    reject(cone(1., Some([0., 7.]), None, None));
     reject(cone(1., None, None, Some([0., 0., 0., 2.])));
     reject(slider(Some([1., 0.]), 0., 0., None));
     reject(slider(None, 0., -1., None));
@@ -564,4 +566,70 @@ fn planar_slider_and_limited_hinge_stay_on_the_plane() {
         assert!(gap(&w, 1) < 0.0005);
     }
     assert!(reach > 0.999, "the car never reached its stop: {reach}");
+}
+
+#[test]
+fn named_joints_are_added_read_and_tuned_while_running() {
+    let mut door = link("door", "frame", [-0.5, 0., 0.], [0.; 3], hinge([0., 1., 0.], Some([0., 1.5]), None));
+    door.id = Some("door.hinge".into());
+    let mut w = world([0.; 3], vec![door.clone()]);
+    put(&mut w, "door", bar(), [0.5, 0., 0.]);
+    put(&mut w, "frame", solid(sphere(0.05)), [0.; 3]);
+    put(&mut w, "bell", body(sphere(0.1)), [1., -0.5, 0.]);
+    assert_eq!(w.joint_index("door.hinge"), Some(0));
+    // A second joint with the same name, or with a missing body, is refused
+    // and changes nothing.
+    assert!(w.add_joint(door.clone()).is_err());
+    assert!(w.add_joint(link("ghost", "door", [0.; 3], [0.; 3], JointKind::Ball)).is_err());
+    assert_eq!(w.config().joints.len(), 1);
+
+    // A script turns on the motor, then the door swings to its upper stop.
+    w.tune("door.hinge", &serde_json::json!({ "motorSpeed": 2., "maxTorque": 5. })).unwrap();
+    run(&mut w, &void(), 120);
+    let reading = w.joint_reading(0).unwrap();
+    near(reading.angle.unwrap(), 1.5, 0.002);
+    assert!(reading.separation < 0.0005 && reading.travel.is_none() && reading.swing.is_none());
+    // Narrowing the range pulls it back; a null removes a field.
+    w.tune("door.hinge", &serde_json::json!({ "limits": [0., 0.5], "maxTorque": 0. })).unwrap();
+    run(&mut w, &void(), 120);
+    near(w.named_joints()["door.hinge"].angle.unwrap(), 0.5, 0.002);
+    w.tune("door.hinge", &serde_json::json!({ "limits": null })).unwrap();
+    assert!(matches!(w.config().joints[0].kind, JointKind::Hinge { limits: None, .. }));
+    // An invalid change leaves the joint as it was.
+    let before = w.config().joints[0].clone();
+    assert!(w.tune("door.hinge", &serde_json::json!({ "limits": [1., 0.] })).is_err());
+    assert!(w.tune("door.hinge", &serde_json::json!({ "length": 2. })).is_err());
+    assert!(w.tune("nobody", &serde_json::json!({})).is_err());
+    assert_eq!(w.config().joints[0], before);
+
+    // A joint made mid-run holds from the next tick and survives a restore.
+    let mut cord = link("bell", "door", [0., 0.1, 0.], [0.5, 0., 0.], JointKind::Rope { length: 0.6 });
+    cord.id = Some("cord".into());
+    assert_eq!(w.add_joint(cord).unwrap(), 1);
+    w.apply("bell", BodyAction::Impulse([0., -3., 0.])).unwrap();
+    let mut copy: Physics = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+    run(&mut w, &void(), 90);
+    run(&mut copy, &void(), 90);
+    assert_eq!(w, copy);
+    assert!(w.named_joints()["cord"].separation < 0.6005);
+    assert!(vec(w.pose("bell").unwrap().velocity).length() < 2.);
+}
+
+#[test]
+fn bodies_of_one_group_pass_through_each_other() {
+    let mut w = world([0., -9.81, 0.], vec![]);
+    let floor = Body { kind: BodyKind::Static, ..body(cube(2., 0.1, 2.)) };
+    put(&mut w, "floor", floor, [0., -0.1, 0.]);
+    for (id, group, x) in [("a", 3, 0.), ("b", 3, 0.), ("c", 4, 2.), ("d", 0, 2.)] {
+        let ball = Body { group, ..body(sphere(0.2)) };
+        put(&mut w, id, ball, [x, if id < "b" || id == "c" { 0.2 } else { 0.7 }, 0.]);
+    }
+    run(&mut w, &void(), 120);
+    // b fell through a and shares its spot on the floor. d rests on c.
+    near(w.pose("b").unwrap().translation[1], 0.2, 0.002);
+    near(w.pose("a").unwrap().translation[1], 0.2, 0.002);
+    assert!(w.pose("d").unwrap().translation[1] > 0.55);
+    assert!(Physics::new(PhysicsConfig::default()).unwrap().insert("x", &Body { group: 1, ..body(sphere(0.2)) }, [0.; 3], IDENTITY).is_ok());
+    // The field is absent from bodies that do not use it.
+    assert!(!serde_json::to_string(&body(sphere(0.2))).unwrap().contains("group"));
 }

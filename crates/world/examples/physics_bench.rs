@@ -82,6 +82,7 @@ fn chains(n: usize) -> Physics {
             let a = format!("c{c:04}l{l:02}");
             let b = if l == 0 { format!("c{c:04}pin") } else { format!("c{c:04}l{:02}", l - 1) };
             joints.push(Joint {
+                id: None,
                 a,
                 b,
                 anchor_a: [0., 0.15, 0.],
