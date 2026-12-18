@@ -860,6 +860,16 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let dndv=dpdy(n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
    let spec_rough=sqrt(clamp(rough*rough+min(2.*spec_var,.18),.0016,1.));
+   // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
+   // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
+   // dynamic GI probes compose without double-lighting.
+   let glow_slot=v.props.w&255u;
+   let lightmapped=model_slot&&glow_slot<128u&&surfaces.layer[glow_slot].x>0.
+       &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
+   var baked_indirect=vec3f(0.);
+   if lightmapped{
+       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+   }
    // Gather first so sun, shadow and local light results need not stay
    // live across the eight probe taps.
    var bounce=vec3f(.296,.321,.351);
@@ -867,7 +877,9 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    // first-order probe irradiance. This also broadens tap selection
    // on thin foliage, with one gather for both sides.
    let diffuse_n=select(n,n*((1.-.56)/(1.+.56)),canopy);
-   if allow_light{
+   if lightmapped{
+       bounce=baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
+   }else if allow_light{
        if f.settings.w!=3u{
            // Beyond the probe volume use the directional sky instead of
            // smearing the lighting at the last cell over distant objects.
@@ -910,7 +922,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let local=local_brdf(v.p,n,gn,V,f0,spec_rough);
    let diffuse=base*(1.-metal*.698);
    var direct=diffuse*(sun*shade*lambert+local.diffuse)*.31831;
-   var gi=diffuse*bounce*ao;
+   var gi=select(diffuse*bounce*ao,baked_indirect,lightmapped);
    if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);}
    let reflected=reflect(-V,n);let nv=sat(select(leaf_dot,abs(leaf_dot),canopy));
    var distant=vec3f(0.);
@@ -982,9 +994,8 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
    }
    var glow=vec3f(0.);
-   if model_slot{
+   if model_slot&&!lightmapped{
        glow=v.dye.xyz;
-       let glow_slot=v.props.w&255u;
        if glow_slot<128u&&surfaces.layer[glow_slot].x>0.{
            glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
        }

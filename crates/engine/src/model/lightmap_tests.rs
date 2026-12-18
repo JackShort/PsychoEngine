@@ -85,6 +85,7 @@ fn mirrored_atlas_preserves_repeated_color_lighting_and_tangent_response() {
         assert!(base.response[left + 2].abs_diff(90) < 6);
         assert_eq!(base.response[left + 3], 43);
         assert!(light.color[left] > 200 && light.color[right + 2] > 200);
+        assert_eq!(light.flags, material::MODEL | material::LIGHTMAP);
     }
     let legacy = convert("panel.glb", &bytes, &json!({})).unwrap();
     assert!(legacy.report.get("lightmaps").is_none());
@@ -118,6 +119,8 @@ fn embedded_gltf_named_occlusion_only_and_cache_by_primitive() {
     let p = &package.imported.model.pieces;
     assert_ne!(p[0].material.texture, p[1].material.texture);
     assert_ne!(p[0].material.emissive_map, p[1].material.emissive_map);
+    let emissive_tiles = material::parse(&package.maps[p[0].material.emissive_map.unwrap() as usize]).unwrap();
+    assert_eq!(emissive_tiles[0].flags, material::MODEL);
 }
 
 #[test]

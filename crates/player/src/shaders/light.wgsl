@@ -3,13 +3,24 @@
 @group(0) @binding(2) var oe_shadow_b:texture_depth_2d;
 @group(0) @binding(3) var oe_shadow_compare:sampler_comparison;
 struct Probe {
-   // The W components hold the red, green and blue coefficients of Z.
-   // Eight vectors per record. All coefficients and moments stay FP32.
-   radiance:vec4f, x:vec4f, y:vec4f,
-   pos:vec4f, // xyz after relocation, validity
-   plus:vec4f, minus:vec4f, plus2:vec4f, minus2:vec4f,
+   // Exact FP32 world position in .xyz; .w bit-packs:
+   // bit 0 = valid, bits 1..15 = ray count, bits 16..31 = age frames.
+   // Remaining 48 bytes pack 12 SH irradiance + 12 visibility floats as FP16
+   // so every probe fits in one 64-byte GPU cache line (2x lower bandwidth).
+   pos:vec4u,
+   sh0:vec4u, // rad.xy, rad.zw, x.xy, x.zw
+   sh1:vec4u, // y.xy, y.zw, plus.xy, (plus.z, minus.x)
+   vis:vec4u, // minus.yz, plus2.xy, (plus2.z, minus2.x), minus2.yz
 }
 @group(0) @binding(6) var<storage,read> field:array<Probe>;
+fn probe_pos(p:Probe)->vec3f{
+   return vec3f(bitcast<f32>(p.pos.x),bitcast<f32>(p.pos.y),bitcast<f32>(p.pos.z));
+}
+fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
+fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,age:u32)->vec4u{
+   let packed=select(0u,1u,valid>.5)|((rays&0x7FFFu)<<1u)|(min(age,65535u)<<16u);
+   return vec4u(bitcast<u32>(pos.x),bitcast<u32>(pos.y),bitcast<u32>(pos.z),packed);
+}
 struct Incident{
     wi:vec3f, radiance:vec3f, cosine:f32,
 }
@@ -52,16 +63,27 @@ fn grid_spacing(level:u32)->vec3f{
    return vec3f(d,f.grid_params[level],d);
 }
 fn grid_dir(p:Probe,n:vec3f)->vec3f{
-   return max(vec3f(0.),p.radiance.xyz+n.x*p.x.xyz+n.y*p.y.xyz+n.z*vec3f(p.radiance.w,p.x.w,p.y.w));
+   let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
+   let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
+   let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
+   return max(vec3f(0.),vec3f(r0,r1.x)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
 fn probe_visibility(probe:Probe,v:vec3f,dst:f32)->f32{
     let axis=v*v;
-    let mu=dot(axis,select(probe.minus.xyz,probe.plus.xyz,v>=vec3f(0.)));
+    let p_xy=unpack2x16float(probe.sh1.z);
+    let pm=unpack2x16float(probe.sh1.w);
+    let m_yz=unpack2x16float(probe.vis.x);
+    let plus=vec3f(p_xy,pm.x);
+    let minus=vec3f(pm.y,m_yz);
+    let mu=dot(axis,select(minus,plus,v>=vec3f(0.)));
     // On the near side of the visibility mean the upper bound is one,
     // independent of the second moment. Open cells are the common case.
-    let offset=dst-mu-.051;
+    let offset=dst-mu-.046;
     if offset<=0.{return 1.;}
-    let second=dot(axis,select(probe.minus2.xyz,probe.plus2.xyz,v>=vec3f(0.)));
+    let p2_xy=unpack2x16float(probe.vis.y);
+    let pm2=unpack2x16float(probe.vis.z);
+    let m2_yz=unpack2x16float(probe.vis.w);
+    let second=dot(axis,select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),v>=vec3f(0.)));
     let variance=abs(second-mu*mu)+.012;
     let weight=variance/(variance+offset*offset);
     return weight*weight*weight;
@@ -71,14 +93,16 @@ fn observed(probe:Probe,delta:vec3f)->f32{
     return probe_visibility(probe,delta/max(.0001,dst),dst);
 }
 fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
-    let d=biased-probe.pos.xyz;
+    let valid=probe_valid(probe);
+    if valid<=0.||spatial<=0.{return vec4f(0.);}
+    let d=biased-probe_pos(probe);
     let dd=dot(d,d);
     let inv=inverseSqrt(max(1e-8,dd));
     let direction=d*inv;
-    let facing=sq(max(.0,.5-.5*dot(direction,n)))+.043;
+    let facing=sq(max(.0,.5-.5*dot(direction,n)))+.032;
     // In the epsilon region dst stays below the minimum visibility bias.
     let visibility=max(.00032,probe_visibility(probe,direction,dd*inv));
-    let weight=spatial*probe.pos.w*facing*visibility;
+    let weight=spatial*valid*facing*visibility;
     return vec4f(grid_dir(probe,n)*weight,weight);
 }
 fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{

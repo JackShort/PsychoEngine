@@ -54,7 +54,7 @@ fn transform(info: Option<Info>) -> Result<Affine2> {
 }
 
 pub(super) struct Layout {
-    emissive: bool,
+    pub(super) emissive: bool,
     ao: bool,
     color: Affine2,
     orm: Affine2,

@@ -110,7 +110,9 @@ fn bounce(p:vec3f,n:vec3f)->vec3f{
        id=grid_offset(vec3i(clamp(round(v),vec3f(0.),vec3f(f.dims0.xyz)-1.)),f.dims0);
    }
    let probe=field[id];
-   return grid_dir(probe,n)*probe.pos.w*observed(probe,p+n*.09-probe.pos.xyz);
+   let valid=probe_valid(probe);
+   if valid<=0.{return vec3f(0.);}
+   return grid_dir(probe,n)*valid*observed(probe,p+n*.09-probe_pos(probe));
 }
 fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if h.d>=max_dist{return sky_light(d);}
@@ -153,7 +155,9 @@ fn trace_local_radiance(id:u32){
     }
     textureStore(local_radiance,vec2i(dst),i32(layer),value);
 }
-fn ramp(a:vec4f,b:vec4f,w:f32)->vec4f{return mix(a,b,w);}
+fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
+    return pack2x16float(clamp(mix(unpack2x16float(old_packed),fresh,w),vec2f(-65000.),vec2f(65000.)));
+}
 @compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) gid:vec3u){
     let id=gid.x;if id>=f.trace.x{trace_local_radiance(id-f.trace.x);return;}
     let fine=id>=f.dims0.w;let level=select(0u,1u,fine);
@@ -171,7 +175,8 @@ fn ramp(a:vec4f,b:vec4f,w:f32)->vec4f{return mix(a,b,w);}
     let changed=(dirty[id]&1u)!=0u||f.trace.w>0u;
     let modulus=max(1u,select(f.trace.z,f.trace.z/2u,fine));
     if freeze||(exists&&!changed&&(id+f.counts.w)%modulus!=0u){
-        prev.plus.w+=1.;
+        let age=min((prev.pos.w>>16u)+1u,65535u);
+        prev.pos.w=(prev.pos.w&0xFFFFu)|(age<<16u);
         next_field[id]=prev;return;
     }
     let start=relocate(loc,step_size.x);
@@ -197,17 +202,26 @@ fn ramp(a:vec4f,b:vec4f,w:f32)->vec4f{return mix(a,b,w);}
        color+=c;xx+=c*ray.x;yy+=c*ray.y;zz+=c*ray.z;
     }
     let inv=1./f32(total);
-    let can_reuse=exists&&distance(start.xyz,prev.pos.xyz)<.18&&prev.pos.w>0.;
+    let can_reuse=exists&&distance(start.xyz,probe_pos(prev))<.18&&(prev.pos.w&1u)!=0u;
     let blend=select(1.,select(.157,.542,changed),can_reuse);
+    let rad_n=vec4f(color*inv,zz.r*(1.83*inv));
+    let x_n=vec4f(xx*(1.83*inv),zz.g*(1.83*inv));
+    let y_n=vec4f(yy*(1.83*inv),zz.b*(1.83*inv));
+    let plus_n=mu/a;let minus_n=mv/b;
+    let plus2_n=su/a;let minus2_n=sv/b;
     var probe:Probe;
-    probe.pos=start;
-    let z=zz*(1.83*inv);
-    probe.radiance=ramp(prev.radiance,vec4f(color*inv,z.r),blend);
-    probe.x=ramp(prev.x,vec4f(xx*(1.83*inv),z.g),blend);
-    probe.y=ramp(prev.y,vec4f(yy*(1.83*inv),z.b),blend);
-    probe.plus=ramp(prev.plus,vec4f(mu/a,0.),blend);probe.plus.w=0.;
-    probe.minus=ramp(prev.minus,vec4f(mv/b,0.),blend);probe.minus.w=f32(total);
-    probe.plus2=ramp(prev.plus2,vec4f(su/a,0.),blend);
-    probe.minus2=ramp(prev.minus2,vec4f(sv/b,0.),blend);
+    probe.pos=probe_pack_pos(start.xyz,start.w,total,0u);
+    probe.sh0=vec4u(
+        ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
+        ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),
+    );
+    probe.sh1=vec4u(
+        ramp2(prev.sh1.x,y_n.xy,blend),ramp2(prev.sh1.y,y_n.zw,blend),
+        ramp2(prev.sh1.z,plus_n.xy,blend),ramp2(prev.sh1.w,vec2f(plus_n.z,minus_n.x),blend),
+    );
+    probe.vis=vec4u(
+        ramp2(prev.vis.x,minus_n.yz,blend),ramp2(prev.vis.y,plus2_n.xy,blend),
+        ramp2(prev.vis.z,vec2f(plus2_n.z,minus2_n.x),blend),ramp2(prev.vis.w,minus2_n.yz,blend),
+    );
     next_field[id]=probe;
 }

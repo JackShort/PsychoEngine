@@ -275,6 +275,7 @@ fn material(
                 settings.flag("flipGreen"),
                 &mut textures.budget,
             )?;
+            maps.lightmap = atlas.layout.emissive;
         }
         Ok(maps)
     })?;

@@ -11,6 +11,9 @@ pub const ARMOUR:u32=16;
 pub const MODEL:u32=32;
 /// Texture uses a half-opacity test. Blend layers keep mean opacity.
 pub const CUTOUT:u32=64;
+/// Emissive channel carries baked diffuse indirect light (UV2 lightmap);
+/// suppress redundant live diffuse probe GI on this surface to avoid double-lighting.
+pub const LIGHTMAP:u32=128;
 pub mod filter;
 pub mod detail;
 #[cfg(feature="cook")]

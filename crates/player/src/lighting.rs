@@ -52,21 +52,61 @@ impl Frame{
         }
     }
 }
-/// Eight FP32 vectors on the GPU. See Probe in light.wgsl.
-/// Inspection and film verification keep their original nine-vector layout.
-const PROBE_SIZE:usize=8*16;
+/// Four 16-byte vectors (64 B = one cache line) on the GPU. See Probe in light.wgsl.
+/// Position stays FP32; SH irradiance and visibility moments pack to FP16.
+/// Inspection and film verification keep their original nine-vector FP32 layout.
+const PROBE_SIZE:usize=4*16;
+#[inline]
+fn f16_to_f32(bits:u16)->f32{
+    let sign=(u32::from(bits)&0x8000)<<16;
+    let exp=(bits>>10)&0x1F;
+    let mant=u32::from(bits&0x03FF);
+    let out=if exp==0{
+        if mant==0{sign}else{
+            let shift=mant.leading_zeros()-21;
+            let e=127-14-shift;
+            let m=(mant<<(shift+1))&0x03FF;
+            sign|(e<<23)|(m<<13)
+        }
+    }else if exp==31{
+        sign|0x7F80_0000|(mant<<13)
+    }else{
+        sign|((u32::from(exp)+112)<<23)|(mant<<13)
+    };
+    f32::from_bits(out)
+}
 pub(crate) fn unpack_probes(bytes:&[u8])->Vec<f32>{
     let mut out=Vec::with_capacity(bytes.len()/PROBE_SIZE*36);
     for record in bytes.chunks_exact(PROBE_SIZE){
-        let mut values=record.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap()));
-        let mut z=[0.;4];
-        for (i,coefficient) in z[..3].iter_mut().enumerate(){
-            out.extend(values.by_ref().take(3));
-            *coefficient=values.next().unwrap();
-            out.push(if i==0{1.}else{0.});
-        }
-        out.extend(z);
-        out.extend(values);
+        let u32_at=|i:usize|u32::from_le_bytes(record[i*4..i*4+4].try_into().unwrap());
+        let f16_pair=|i:usize|{
+            let w=u32_at(i);
+            [f16_to_f32(w as u16),f16_to_f32((w>>16)as u16)]
+        };
+        let px=f32::from_bits(u32_at(0));
+        let py=f32::from_bits(u32_at(1));
+        let pz=f32::from_bits(u32_at(2));
+        let meta=u32_at(3);
+        let valid=(meta&1)as f32;
+        let rays=((meta>>1)&0x7FFF)as f32;
+        let age=((meta>>16)&0xFFFF)as f32;
+        let [r0,r1]=f16_pair(4);let [r2,zr]=f16_pair(5);
+        let [x0,x1]=f16_pair(6);let [x2,zg]=f16_pair(7);
+        let [y0,y1]=f16_pair(8);let [y2,zb]=f16_pair(9);
+        let [p0,p1]=f16_pair(10);let [p2,m0]=f16_pair(11);
+        let [m1,m2]=f16_pair(12);let [p20,p21]=f16_pair(13);
+        let [p22,m20]=f16_pair(14);let [m21,m22]=f16_pair(15);
+        out.extend_from_slice(&[
+            r0,r1,r2,1.,
+            x0,x1,x2,0.,
+            y0,y1,y2,0.,
+            zr,zg,zb,0.,
+            px,py,pz,valid,
+            p0,p1,p2,age,
+            m0,m1,m2,rays,
+            p20,p21,p22,0.,
+            m20,m21,m22,0.,
+        ]);
     }
     out
 }
@@ -374,13 +414,45 @@ impl Transport{
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn probe_inspection_preserves_all_coefficients_and_meta(){
-    let gpu=(0..64).map(|i|i as f32-13.).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    fn f32_to_f16(v:f32)->u16{
+        let b=v.to_bits();
+        let sign=((b>>16)&0x8000)as u16;
+        let exp=((b>>23)&0xFF)as i32 - 127 + 15;
+        let mant=(b&0x007F_FFFF)as u32;
+        if exp<=0{return sign;}
+        if exp>=31{return sign|0x7C00;}
+        sign|((exp as u16)<<10)|((mant>>13)as u16)
+    }
+    let pack=|a:f32,b:f32|((f32_to_f16(b)as u32)<<16)|(f32_to_f16(a)as u32);
+    let mut gpu=Vec::new();
+    for i in 0..2u32{
+        let base=i as f32*10.;
+        let words:[u32;16]=[
+            (100.25+base).to_bits(),(-4.5+base).to_bits(),(-88.75-base).to_bits(),
+            1u32|((48u32+i)<<1)|((7u32+i)<<16),
+            pack(0.5+base,1.0+base),pack(1.5+base,-0.25),
+            pack(0.25,-0.5),pack(0.75,0.125),
+            pack(-0.125,0.375),pack(0.625,-0.75),
+            pack(2.0,3.0),pack(4.0,5.0),
+            pack(6.0,7.0),pack(4.0,9.0),
+            pack(16.0,25.0),pack(36.0,49.0),
+        ];
+        for w in words{gpu.extend_from_slice(&w.to_le_bytes());}
+    }
     let expanded=unpack_probes(&gpu);
     assert_eq!(expanded.len(),72);
     for (i,record) in expanded.chunks_exact(36).enumerate(){
-        let f=|j:i32|(32*i as i32+j-13)as f32;
-        assert_eq!(&record[..16],&[f(0),f(1),f(2),1.,f(4),f(5),f(6),0.,f(8),f(9),f(10),0.,f(3),f(7),f(11),0.]);
-        assert_eq!(&record[16..],(12..32).map(f).collect::<Vec<_>>());
+        let base=i as f32*10.;
+        assert_eq!(&record[..16],&[
+            0.5+base,1.0+base,1.5+base,1.,
+            0.25,-0.5,0.75,0.,
+            -0.125,0.375,0.625,0.,
+            -0.25,0.125,-0.75,0.,
+        ]);
+        assert_eq!(&record[16..20],&[100.25+base,-4.5+base,-88.75-base,1.]);
+        assert_eq!(&record[20..24],&[2.0,3.0,4.0,7.+i as f32]);
+        assert_eq!(&record[24..28],&[5.0,6.0,7.0,48.+i as f32]);
+        assert_eq!(&record[28..36],&[4.0,9.0,16.0,0.,25.0,36.0,49.0,0.]);
     }
  }
  #[test]fn moving_sources_do_not_clear_all_history(){

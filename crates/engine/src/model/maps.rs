@@ -97,6 +97,7 @@ pub(super) struct Textures {
     pub data: Maps,
     pub emissive: Option<RgbaImage>,
     pub alpha: bool,
+    pub lightmap: bool,
 }
 impl Textures {
     pub fn override_maps(
@@ -260,10 +261,16 @@ impl Textures {
                 color: Some(image),
                 ..Default::default()
             };
+            let emissive_flags = art::material::MODEL
+                | if self.lightmap {
+                    art::material::LIGHTMAP
+                } else {
+                    0
+                };
             finish.emissive_map = Some(source.texture(encode(
                 &maps,
                 legacy.as_ref(),
-                art::material::MODEL,
+                emissive_flags,
                 &Value::Null,
                 source.image_edge,
             )?)?);
