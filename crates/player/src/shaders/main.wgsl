@@ -1217,11 +1217,6 @@ fn cloud_hg(mu:f32,g:f32)->f32{
    return (1.-g*g)*.07957747*inverseSqrt(d*d*d);
 }
 // 3D volumetric cumulus density inside the curved atmospheric cloud shell.
-fn cloud_billow(p:vec3f)->f32{
-   let n0=1.-abs(cloud_noise3(p)*2.-1.);
-   let n1=1.-abs(cloud_noise3(p*2.15+vec3f(5.7,2.1,-3.4))*2.-1.);
-   return n0*.64+n1*.36;
-}
 fn cloud_density_3d(p:vec3f,h:f32,dist:f32)->f32{
    let cov=cloud_coverage(p.xz);
    if cov<=.002{return 0.;}
@@ -1229,14 +1224,21 @@ fn cloud_density_3d(p:vec3f,h:f32,dist:f32)->f32{
    if h_prof<=.002{return 0.;}
    let wind=max(.35,f.weather.x);
    let shift=vec3f(4.6,-.35,-2.1)*f.eye.w*wind;
-   let u=(p-shift)*.0072;
-   let lod_w=1.-smoothstep(5000.,18000.,dist);
-   let base_n=cloud_billow(u);
-   let fine_n=select(.55,1.-abs(cloud_noise3(u*4.6+vec3f(-3.2,8.4,1.9))*2.-1.),lod_w>.08);
-   let wisps=mix(base_n,base_n*.70+fine_n*.30,lod_w);
+   let u=(p-shift)*.0068;
+   let n0=1.-abs(cloud_noise3(u)*2.-1.);
+   let lod_w=1.-smoothstep(4500.,15000.,dist);
+   let n1=select(.55,1.-abs(cloud_noise3(u*2.35+vec3f(5.7,2.1,-3.4))*2.-1.),lod_w>.05);
+   let wisps=mix(n0,n0*.66+n1*.34,lod_w);
    let shape=cov*h_prof*mix(1.,.70,h);
-   let erode=(1.-wisps)*mix(.62,.30,cov)*mix(.75,1.35,h);
+   let erode=(1.-wisps)*mix(.60,.28,cov)*mix(.76,1.32,h);
    return max(0.,shape-erode)*.026;
+}
+// Fast macro optical density along the sun shadow ray (no high-frequency 3D noise).
+fn cloud_shadow_density(p:vec3f,h:f32)->f32{
+   let cov=cloud_coverage_macro(p.xz);
+   if cov<=.002{return 0.;}
+   let h_prof=smoothstep(0.,.14,h)*(1.-smoothstep(.45,.98,h));
+   return max(0.,cov*h_prof*mix(1.,.70,h)-.14*mix(.60,.28,cov))*.024;
 }
 fn raymarch_clouds(sky:vec3f,d:vec3f,px_pos:vec2f)->vec3f{
    if f.weather.y<=.0001||d.y<=.004{return sky;}
@@ -1252,9 +1254,9 @@ fn raymarch_clouds(sky:vec3f,d:vec3f,px_pos:vec2f)->vec3f{
    let disc1=b*b-oy*oy+r1*r1;
    if disc1<=0.{return sky;}
    let t_enter=select(max(0.,-b+sqrt(max(0.,disc0))),0.,f.eye.y>=base_y);
-   let t_exit=min(-b+sqrt(disc1),min(28000.,t_enter+5200./max(.12,d.y)));
+   let t_exit=min(-b+sqrt(disc1),min(24000.,t_enter+4400./max(.14,d.y)));
    if t_exit<=t_enter+1.{return sky;}
-   let steps=select(36,16,f.settings.x!=0u);
+   let steps=select(18,10,f.settings.x!=0u);
    let dt=(t_exit-t_enter)/f32(steps);
    let ign=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715))));
    let jitter=mix(.5,ign,smoothstep(.04,.14,d.y)*select(.65,1.,any(f.lens.yz!=vec2f(0.))));
@@ -1273,16 +1275,14 @@ fn raymarch_clouds(sky:vec3f,d:vec3f,px_pos:vec2f)->vec3f{
       let h=sat((alt-base_y)/thick);
       let sigma=cloud_density_3d(p,h,t);
       if sigma<=1e-5{continue;}
-      // 4-step directional sun self-shadowing march + Beer-Powder multi-scattering.
-      var od=sigma*26.;
-      var ls=34.;
-      for(var s=0;s<4;s++){
-         let sp=p+f.sun.xyz*ls;
-         let salt=length(vec3f(sp.x,earth+sp.y,sp.z))-earth;
-         let sh=sat((salt-base_y)/thick);
-         if sh>0.&&sh<1.{od+=cloud_density_3d(sp,sh,t+ls)*ls*.72;}
-         ls*=2.15;
-      }
+      // 2-step directional macro sun self-shadowing march + Beer-Powder multi-scattering.
+      var od=sigma*(28.+(1.-h)*32.);
+      let sp0=p+f.sun.xyz*64.;
+      let sh0=sat((sp0.y-base_y)/thick);
+      if sh0>0.&&sh0<1.{od+=cloud_shadow_density(sp0,sh0)*68.;}
+      let sp1=p+f.sun.xyz*190.;
+      let sh1=sat((sp1.y-base_y)/thick);
+      if sh1>0.&&sh1<1.{od+=cloud_shadow_density(sp1,sh1)*155.;}
       let direct_t=exp(-od)+.34*exp(-od*.24)+.08*exp(-od*.07);
       let powder=1.-.72*exp(-od*1.85);
       let direct_lit=sun_col*direct_t*mix(.85,1.+.58*powder,sat(mu*.5+.5))*phase;
