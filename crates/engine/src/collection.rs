@@ -49,6 +49,9 @@ fn mount(entries: &mut Entries, root: &Path, prefix: &str) -> Result<Value> {
                 "duplicate delivery path"
             );
         }
+        if file["brotli"]["only"] == 1 {
+            continue;
+        }
         let encoding = if file.get("brotli").is_some() {
             Encoding::Brotli
         } else {

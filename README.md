@@ -2,9 +2,13 @@
 
 # Psycho Engine
 
-An agent-first real-time simulation and game engine. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Psycho Engine builds, simulates, and renders the rest.
+An agent-first engine for **games, real-time simulation, and film**. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Psycho Engine builds, simulates, and renders the rest.
 
-No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and deterministic 60 Hz simulation — real-time in a standalone browser player, faster-than-real-time headlessly for testing and experiments, or rendered to offline film.
+No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and one deterministic 60 Hz 3D world with three outputs:
+
+- **Play it** — real-time WebGPU games exported as standalone static browser builds (interpolated up to 120 FPS; no backend or LLM required).
+- **Simulate it** — faster-than-real-time headless physics, counterfactual forks (`run.fork`, `run.intervene`), and telemetry sweeps (`run.measure`).
+- **Film it** — 24 FPS multi-shot virtual production with lens/DoF/shutter control, shot lighting, actor direction, and linear OpenEXR + stereo WAV masters.
 
 Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
@@ -37,7 +41,7 @@ See [install and version management](docs/install.md) for version pinning (`pe p
 Paste this to your agent:
 
 ```text
-Set up Psycho Engine, an agent-first Rust and WebGPU simulation and game engine
+Set up Psycho Engine, an agent-first Rust and WebGPU engine for games, simulation, and film
 (https://github.com/JackShort/PsychoEngine):
 1. Install it:
    Linux/macOS:
@@ -149,7 +153,7 @@ For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe c
 
 ### Direct offline film
 
-Use `studio().film` in Psychoscript (or `film.direct` over CLI/MCP) for deterministic stills, multi-shot sequences, and encoded movies:
+Use `studio().film` in Psychoscript (or `film.direct` and `sequence.*` over CLI/MCP) to direct deterministic stills, multi-shot cuts, and encoded movies directly from any scene or recorded gameplay take:
 
 ```js
 const {film} = studio()
@@ -159,7 +163,9 @@ const still = await shot.still({quality: "master", resolution: "1080p"})
 return {plan: proof.plan, still}
 ```
 
-`estimate` benchmarks cost before rendering, `preview` generates a proof sheet, and `promote` pins the approved revision, build, replay, and clock for final delivery in WebM, MP4 (AVFoundation on macOS or FFmpeg), PNG, or OpenEXR with stereo WAV audio. Interrupted jobs resume with `film.resume`, and `film.replay` independently verifies deterministic state digests against the film ledger. See [cinematic direction](.agents/skills/psychoengine/references/directing.md) and [film reference](docs/cinema.md).
+Sequences support 36 mm lens and crop settings, keyframed camera rails, speed ramps, dissolves, 180° shutter multi-sample motion blur, multi-subject [focus solving](docs/cinema-focus.md), overhead [horizon stabilization](docs/cinema-motion.md), per-shot [key/rim/fill lighting](docs/cinema-lighting.md), and layered [actor poses, IK, and camera clearance](docs/cinema-actors.md) — without changing the recorded physics or continuity.
+
+`estimate` benchmarks cost before rendering, `preview` generates labeled contact sheets, `film.diff` reports changed frames before re-rendering, and `promote` pins the approved revision, build, replay, and clock for final delivery in linear OpenEXR (beauty + separate passes), PNG, WebM, or MP4 (AVFoundation on macOS or FFmpeg) with stereo PCM16 WAV audio. Interrupted jobs resume with `film.resume`, and `film.replay` cryptographically verifies every rendered tick against the simulation ledger. See [cinematic direction](.agents/skills/psychoengine/references/directing.md) and [film reference](docs/cinema.md).
 
 ### Live inspection, browser runtime, and local daemon
 

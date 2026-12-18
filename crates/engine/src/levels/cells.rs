@@ -169,6 +169,7 @@ pub(super) fn index(
     c: &levels::Config,
     root: &Path,
     sealed: bool,
+    entries: Option<&serde_json::Map<String, Value>>,
     manifest: &mut Value,
 ) -> Result<()> {
     let Some(grid) = &c.cells else { return Ok(()) };
@@ -177,7 +178,11 @@ pub(super) fn index(
     for name in c.scenes.keys() {
         let folder = prefix(c, name);
         let file = format!("{folder}scenery.json");
-        let index: art::scene::Manifest = project::json_file(project::local(root, &file)?)?;
+        let index: art::scene::Manifest = serde_json::from_slice(&crate::pack::read_logical(
+            root,
+            &file,
+            entries.and_then(|map| map.get(&file)),
+        )?)?;
         let mut foundation = vec![file, format!("{folder}scenery/foundation.mesh")];
         let mut detail = vec![];
         for page in &index.pages {
@@ -205,7 +210,12 @@ pub(super) fn index(
         }
         let mut bytes = 0u64;
         for path in &foundation {
-            bytes += fs::metadata(project::local(root, path)?)?.len();
+            bytes += match entries.and_then(|map| map.get(path)) {
+                Some(entry) if entry["brotli"]["only"] == 1 => {
+                    entry["bytes"].as_u64().context("missing foundation bytes")?
+                }
+                _ => fs::metadata(project::local(root, path)?)?.len(),
+            };
         }
         packages.insert(name,json!({"origin":grid.origins[name],"neighbors":grid.neighbors(name),
             "foundation":foundation,"foundationBytes":bytes,"detail":detail,"tracks":local_tracks(&layout,grid,name)}));

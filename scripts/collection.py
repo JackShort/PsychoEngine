@@ -45,7 +45,9 @@ def copy_game(src, dst, manifest):
     items = [manifest["entry"], *manifest["files"].values(),
              {"path":"manifest.json"}, {"path":"app-"+manifest["build"]+"/manifest.json"}]
     for row in items:
-        for ext in (["", ".gz", ".br"] if row.get("brotli") else ["", ".gz"]):
+        br = row.get("brotli")
+        exts = [".br"] if isinstance(br, dict) and br.get("only") == 1 else (["", ".gz", ".br"] if br else ["", ".gz"])
+        for ext in exts:
             name = row["path"]+ext
             source = (src/name).resolve(strict=True)
             if Path(name).is_absolute() or ".." in Path(name).parts or src not in source.parents:

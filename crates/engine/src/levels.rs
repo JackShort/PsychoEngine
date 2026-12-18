@@ -176,7 +176,7 @@ pub(super) fn cook(p: &Project, root: &Path, dir: &Path) -> Result<()> {
             .with_context(|| format!("cook level {name}"))?;
     }
     let mut index=catalog(c);
-    cells::index(p,c,dir,false,&mut index)?;
+    cells::index(p,c,dir,false,None,&mut index)?;
     project::atomic(dir.join("levels.json"), serde_json::to_vec(&index)?)
 }
 pub(super) fn collect(
@@ -234,8 +234,8 @@ fn verify_background(
         entries.contains_key(&sky) && width == WIDTH as u32 && binding["startup"] == false,
         "expected deferred background paired with {sky}"
     );
-    let packet = fs::read(project::local(root, &file)?)?;
-    let base = fs::read(project::local(root, &sky)?)?;
+    let packet = crate::pack::read_logical(root, &file, entries.get(&file))?;
+    let base = crate::pack::read_logical(root, &sky, entries.get(&sky))?;
     ensure!(packet.starts_with(DETAIL)
         && packet.get(4..HEADER) == Some(blake3::hash(&base).as_bytes().as_slice()),
         "background image does not match {sky}");
@@ -254,7 +254,7 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
                 #[serde(default, rename = "backgroundWidth")]
                 width: u32,
             }
-            let entry: Sky = project::json_file(project::local(root,"scenery.json")?)?;
+            let entry: Sky = serde_json::from_slice(&crate::pack::read_logical(root,"scenery.json",entries.get("scenery.json"))?)?;
             verify_background(root, entries, "", entry.width)?;
         }
         return Ok(());
@@ -266,9 +266,9 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
         "level builds need the startup index and the player level loader"
     );
     let layout = Layout::new(&p, c).map_err(anyhow::Error::msg)?;
-    let actual: Value = project::json_file(project::local(root, "levels.json")?)?;
+    let actual: Value = serde_json::from_slice(&crate::pack::read_logical(root, "levels.json", entries.get("levels.json"))?)?;
     let mut expected=catalog(c);
-    cells::index(&p,c,root,true,&mut expected)?;
+    cells::index(&p,c,root,true,Some(entries),&mut expected)?;
     if let Some(shared)=expected["cells"]["shared"].as_object(){
         for list in shared.values(){
             for key in list.as_array().context("missing shared files")?{
@@ -284,7 +284,7 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
     for name in c.scenes.keys() {
         let base = prefix(c, name);
         let manifest = format!("{base}scenery.json");
-        let index: art::scene::Manifest = project::json_file(project::local(root, &manifest)?)?;
+        let index: art::scene::Manifest = serde_json::from_slice(&crate::pack::read_logical(root, &manifest, entries.get(&manifest))?)?;
         verify_background(root, entries, &base, index.background_width)?;
         let active = layout.presentation(&p, c, name).map_err(anyhow::Error::msg)?;
         ensure!(

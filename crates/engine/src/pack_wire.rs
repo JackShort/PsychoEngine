@@ -20,7 +20,7 @@ pub(super) fn needs_gzip_digest(version: &Value) -> bool {
 // 122,784-byte shared dictionary in the fallback decoder.
 const MAX_DIRECT: usize = 64 * 1024 * 1024;
 
-fn standalone(name: &str, bytes: usize) -> bool {
+pub(super) fn standalone(name: &str, bytes: usize) -> bool {
     (32_768..=MAX_DIRECT).contains(&bytes)
         && (matches!(
             name.rsplit('.').next(),

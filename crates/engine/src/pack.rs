@@ -84,17 +84,113 @@ pub fn mime(name:&str)->&'static str{
 fn gz(bytes:&[u8])->Result<Vec<u8>>{
  let mut out=GzEncoder::new(vec![],Compression::new(6));out.write_all(bytes)?;Ok(out.finish()?)
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub compressed_only: bool,
+    pub max_file_bytes: Option<u64>,
+}
+impl ExportOptions {
+    pub fn active(self) -> bool {
+        self.compressed_only || self.max_file_bytes.is_some()
+    }
+    pub fn validate(self) -> Result<()> {
+        if let Some(limit) = self.max_file_bytes {
+            ensure!(limit >= 1024, "maxFileBytes must be at least 1024");
+        }
+        Ok(())
+    }
+}
+fn check_limit(name: &str, bytes: usize, limit: Option<u64>) -> Result<()> {
+    if let Some(max) = limit {
+        ensure!(
+            bytes as u64 <= max,
+            "export file {name} ({bytes} bytes) exceeds maxFileBytes ({max})"
+        );
+    }
+    Ok(())
+}
+fn decode_brotli(data: &[u8], expected_bytes: u64, name: &str) -> Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    brotli::Decompressor::new(data, 16384)
+        .take(expected_bytes + 1)
+        .read_to_end(&mut decoded)?;
+    ensure!(decoded.len() as u64 == expected_bytes, "Brotli length mismatch: {name}");
+    Ok(decoded)
+}
+pub(crate) fn read_logical(root: &Path, rel: &str, entry: Option<&Value>) -> Result<Vec<u8>> {
+    if let Some(item) = entry.filter(|e| e["brotli"]["only"] == 1) {
+        let expected = item["bytes"].as_u64().context("missing manifest bytes")?;
+        let data = fs::read(local(root, &format!("{rel}.br"))?)
+            .with_context(|| format!("cannot read build file {rel}.br"))?;
+        return decode_brotli(&data, expected, rel);
+    }
+    fs::read(local(root, rel)?).with_context(|| format!("cannot read build file {rel}"))
+}
+fn emit_compressed_only(
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+    stream: &[u8],
+    startup: bool,
+    limit: Option<u64>,
+) -> Result<Value> {
+    let br_name = format!("{name}.br");
+    check_limit(&br_name, stream.len(), limit)?;
+    for stale in [name.to_owned(), format!("{name}.gz")] {
+        let path = local(dir, &stale)?;
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+    }
+    atomic(local(dir, &br_name)?, stream)?;
+    Ok(json!({
+        "path": name,
+        "sha256": sha(data),
+        "bytes": data.len(),
+        "transfer": stream.len(),
+        "startup": startup,
+        "type": mime(name),
+        "brotli": {
+            "bytes": stream.len(),
+            "sha256": sha(stream),
+            "direct": 1,
+            "only": 1
+        }
+    }))
+}
 fn emit(dir:&Path,name:&str,data:&[u8],startup:bool)->Result<Value>{
+    emit_with_options(dir,name,data,startup,ExportOptions::default())
+}
+fn emit_with_options(dir:&Path,name:&str,data:&[u8],startup:bool,options:ExportOptions)->Result<Value>{
+   let is_discovery=name.ends_with("/manifest.json")||name=="manifest.json"||name=="index.html";
+   let can_only=!is_discovery&&wire::standalone(name,data.len());
+   if options.compressed_only&&can_only{
+       let stream=wire::stream(name,data)?;
+       if stream.len()<data.len(){
+           return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes);
+       }
+   }
    let compressed=gz(data)?;
+   if !options.compressed_only&&can_only
+       &&options.max_file_bytes.is_some_and(|max|data.len() as u64>max||compressed.len() as u64>max)
+   {
+       let stream=wire::stream(name,data)?;
+       if stream.len()<data.len(){
+           return emit_compressed_only(dir,name,data,&stream,startup,options.max_file_bytes);
+       }
+   }
+   check_limit(name,data.len(),options.max_file_bytes)?;
+   check_limit(&format!("{name}.gz"),compressed.len(),options.max_file_bytes)?;
    let path=local(dir,name)?;
    atomic(path,data)?;
    atomic(local(dir,&format!("{name}.gz"))?,&compressed)?;
    let mut item=json!({"path":name,"sha256":sha(data),"bytes":data.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"startup":startup,"type":mime(name)});
    // Brotli for large, blocking resources. Retain gzip and the uncompressed
    // representation so a basic static host can still run the same build.
-   if startup && data.len()>=32768 && !name.ends_with("/manifest.json") && name!="manifest.json" && name!="index.html" {
+   if startup && data.len()>=32768 && !is_discovery {
        let stream=wire::stream(name,data)?;
        if stream.len()<compressed.len(){
+           check_limit(&format!("{name}.br"),stream.len(),options.max_file_bytes)?;
            item["brotli"]=json!({"bytes":stream.len(),"sha256":sha(&stream)});
            if wire::direct(name,data.len(),compressed.len(),stream.len()){item["brotli"]["direct"]=json!(1);}
            atomic(local(dir,&format!("{name}.br"))?,&stream)?;
@@ -124,17 +220,24 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    Ok(files)
 }
 pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
-    export_with(p,project_dir,dest,frontend()?)
+    export_for_with_options(p,project_dir,dest,ExportOptions::default())
+}
+pub fn export_for_with_options(p:&Project,project_dir:&Path,dest:&Path,options:ExportOptions)->Result<Value>{
+    export_incremental_with_options(p,project_dir,dest,frontend()?,None,options)
 }
 struct Staging(PathBuf);
 impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 pub fn export_with(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>)->Result<Value>{
     export_incremental(p,project_dir,dest,files,None)
 }
-pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>)->Result<Value>{
+pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>)->Result<Value>{
+    export_incremental_with_options(p,project_dir,dest,files,previous,ExportOptions::default())
+}
+pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,options:ExportOptions)->Result<Value>{
+   options.validate()?;
    ensure!(previous.is_none()||!dest.exists(),"reuse requires an empty staging area");
    let mut reuse=reuse::Reuse::default();
-   reuse.previous=previous;
+   reuse.previous=if options.active(){None}else{previous};
    let scripted=p.game.play.is_some();
    let journey=p.game.armies.is_empty()&&!scripted;
    let portable=!p.ui.is_null();
@@ -226,17 +329,22 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
        ensure!(old["kind"]=="local-webgpu"&&old["project"]==p.game.id,"unrelated output directory");
        if entry.is_file(){ensure!(sha(&fs::read(&entry)?)==old["entry"]["sha256"],"index.html changed outside the build, export to a fresh path")}
    }
-   let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;
+   let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
    for (name,data) in &files{
       let relative=format!("{folder}/{name}");
       let startup=name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("actors/")||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/");
-      let item=reuse.emit(dest,name,&relative,data,startup)?;
+      let item=if options.active(){
+          emit_with_options(dest,&relative,data,startup,options)?
+      }else{
+          reuse.emit(dest,name,&relative,data,startup)?
+      };
+      if item["brotli"]["only"]==1{compressed_only_files+=1;}
       let bytes=item["transfer"].as_u64().unwrap_or(0);
       if startup{
          initial_bytes+=bytes;
          if let Some(br)=item["brotli"]["bytes"].as_u64(){
-             savings+=bytes-br;
-             if item["brotli"]["direct"]==1{direct_savings+=bytes-br;}
+             savings+=bytes.saturating_sub(br);
+             if item["brotli"]["direct"]==1{direct_savings+=bytes.saturating_sub(br);}
          }
       }else{deferred_bytes+=bytes}
       catalog.insert(name,item);
@@ -252,13 +360,72 @@ pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,mut fil
    let data=serde_json::to_vec(&manifest)?;
    initial_bytes+=gz(&data)?.len()as u64;
    let preferred=initial_bytes-savings;
+   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes:options.max_file_bytes};
    // All immutable files are materialized before the two discovery documents are replaced.
-   emit(dest,&format!("{folder}/manifest.json"),&data,true)?;
-   emit(dest,"manifest.json",&data,true)?;
-   emit(dest,"index.html",initial,true)?;
+   emit_with_options(dest,&format!("{folder}/manifest.json"),&data,true,discovery_opts)?;
+   emit_with_options(dest,"manifest.json",&data,true,discovery_opts)?;
+   emit_with_options(dest,"index.html",initial,true,discovery_opts)?;
    verify(dest)?;
-   Ok(json!({"build":id,"reuse":reuse.summary(),"initialGzipBytes":initial_bytes,"deferredGzipBytes":deferred_bytes,"files":files.len()+3,
-       "initialTransferBytes":preferred,"initialDirectBytes":initial_bytes-direct_savings,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"counts":scene["counts"],"scene":scene["world"],"entry":"index.html"}))
+   let mut out=json!({"build":id,"reuse":reuse.summary(),"initialGzipBytes":initial_bytes,"deferredGzipBytes":deferred_bytes,"files":files.len()+3,
+       "initialTransferBytes":preferred,"initialDirectBytes":initial_bytes-direct_savings,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"counts":scene["counts"],"scene":scene["world"],"entry":"index.html"});
+   if options.active(){
+       out["compressedOnlyFiles"]=json!(compressed_only_files);
+       if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
+   }
+   Ok(out)
+}
+pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Result<(Value,u64)>{
+   options.validate()?;
+   let mut manifest:Value=super::project::json_file(local(src,"manifest.json")?)?;
+   ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
+   let build=manifest["build"].as_str().context("missing build id")?.to_owned();
+   let folder=format!("app-{build}");
+   let files=manifest["files"].as_object_mut().context("missing asset list")?;
+   let mut compressed_only_files=0u64;
+   for item in files.values_mut(){
+       let path=item["path"].as_str().context("missing asset path")?.to_owned();
+       let startup=item["startup"]==true;
+       let data=read_logical(src,&path,Some(item))?;
+       let can_only=wire::standalone(&path,data.len());
+       let already_only=item["brotli"]["only"]==1;
+       let over_limit=options.max_file_bytes.is_some_and(|max|
+           data.len() as u64>max||item["transfer"].as_u64().unwrap_or(0)>max
+       );
+       if (already_only||options.compressed_only||over_limit)&&can_only{
+           let stream=if item["brotli"]["direct"]==1{
+               fs::read(local(src,&format!("{path}.br"))?)?
+           }else{
+               wire::stream(&path,&data)?
+           };
+           if already_only||stream.len()<data.len(){
+               *item=emit_compressed_only(dest,&path,&data,&stream,startup,options.max_file_bytes)?;
+               compressed_only_files+=1;
+               continue;
+           }
+       }
+       let mut variants=vec![path.clone(),format!("{path}.gz")];
+       if item.get("brotli").is_some(){variants.push(format!("{path}.br"));}
+       for file in variants{
+           let from=local(src,&file)?;
+           check_limit(&file,fs::metadata(&from)?.len() as usize,options.max_file_bytes)?;
+           let to=local(dest,&file)?;
+           fs::create_dir_all(to.parent().context("missing parent")?)?;
+           fs::copy(from,to)?;
+       }
+   }
+   let entry_path=manifest["entry"]["path"].as_str().context("missing entry path")?.to_owned();
+   for file in [entry_path.clone(),format!("{entry_path}.gz")]{
+       let from=local(src,&file)?;
+       check_limit(&file,fs::metadata(&from)?.len() as usize,options.max_file_bytes)?;
+       let to=local(dest,&file)?;
+       fs::create_dir_all(to.parent().context("missing parent")?)?;
+       fs::copy(from,to)?;
+   }
+   let data=serde_json::to_vec(&manifest)?;
+   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes:options.max_file_bytes};
+   emit_with_options(dest,&format!("{folder}/manifest.json"),&data,true,discovery_opts)?;
+   emit_with_options(dest,"manifest.json",&data,true,discovery_opts)?;
+   Ok((verify(dest)?,compressed_only_files))
 }
 pub fn verify(dest:&Path)->Result<Value>{
    let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
@@ -279,10 +446,32 @@ pub fn verify(dest:&Path)->Result<Value>{
    for required in ["main.mjs","runtime.mjs","player.js","player_bg.wasm","world.json","orders.psbc","scenery.json","scenery/foundation.mesh"]{
       ensure!(entries.contains_key(required),"build is missing {required}")
    }
+   if entries.values().any(|item|item["brotli"]["only"]==1){
+      ensure!(entries.contains_key("transfer.mjs"),"compressed-only export requires transfer.mjs");
+   }
    crate::levels::verify(&local(dest,&folder)?,entries)?;
    let notice_path=format!("{folder}/{NOTICES}");
    for item in entries.values().chain([&manifest["entry"]]){
        let name=item["path"].as_str().context("manifest path")?;
+       let only=item["brotli"]["only"]==1;
+       if only{
+           ensure!(name!="index.html"&&name!=notice_path,"unsupported compressed-only file: {name}");
+           let br=item.get("brotli").context("missing brotli metadata")?;
+           ensure!(br["direct"]==1,"compressed-only file requires direct transfer: {name}");
+           ensure!(item.get("gzipSha256").is_none(),"unexpected gzip digest on compressed-only file: {name}");
+           let expected_bytes=item["bytes"].as_u64().context("missing bytes")?;
+           ensure!(wire::standalone(name,expected_bytes as usize),"unsupported compressed-only file: {name}");
+           ensure!(!local(dest,name)?.exists()&&!local(dest,&format!("{name}.gz"))?.exists(),
+               "unexpected uncompressed copy for compressed-only file: {name}");
+           let data=fs::read(local(dest,&format!("{name}.br"))?)
+               .with_context(||format!("cannot read build file {name}.br"))?;
+           ensure!(br["bytes"]==data.len() as u64 && br["sha256"]==sha(&data) && item["transfer"]==br["bytes"],
+               "Brotli digest mismatch: {name}");
+           let decoded=decode_brotli(&data,expected_bytes,name)?;
+           ensure!(item["sha256"]==sha(&decoded),"Brotli source mismatch: {name}");
+           continue;
+       }
+       ensure!(item["brotli"].get("only").is_none(),"invalid compressed-only flag: {name}");
        let path=local(dest,name)?;
        let original=fs::read(&path).with_context(||format!("cannot read build file {name}"))?;
        ensure!(item["sha256"]==sha(&original)&&item["bytes"]==original.len() as u64,"digest mismatch: {name}");
@@ -298,8 +487,7 @@ pub fn verify(dest:&Path)->Result<Value>{
        if let Some(br)=item.get("brotli"){
            let data=fs::read(local(dest,&format!("{name}.br"))?)?;
            ensure!(br["bytes"]==data.len()as u64 && br["sha256"]==sha(&data),"Brotli digest mismatch: {name}");
-           let mut decoded=Vec::new();
-           brotli::Decompressor::new(data.as_slice(),16384).take(original.len()as u64+1).read_to_end(&mut decoded)?;
+           let decoded=decode_brotli(&data,original.len() as u64,name)?;
            ensure!(decoded==original,"Brotli source mismatch: {name}");
            let direct=item["startup"]==true&&wire::direct_for(&manifest["wire"],name,
                original.len(),item["transfer"].as_u64().unwrap()as usize,data.len());
@@ -410,5 +598,142 @@ mod tests {
         assert_eq!(encoding("gzip;q=0, br;q=0",true),"");
         assert_eq!(encoding("Br",true),"br");
         assert_eq!(encoding("deflate",true),"");
+    }
+    #[test]
+    fn compressed_only_and_max_file_bytes_roundtrip_and_verify()->Result<()>{
+        let dir = std::env::temp_dir().join(format!(
+            "engine-compressed-only-{}-{}",
+            std::process::id(),
+            crate::store::now()
+        ));
+        let full = dir.join("full");
+        let capped = dir.join("capped");
+        let all_compressed = dir.join("all");
+        fs::create_dir_all(&full)?;
+        let _guard = Staging(dir);
+
+        let build = "0123456789abcdef0123";
+        let folder = format!("app-{build}");
+        let big_mesh: Vec<u8> = (0..120_000)
+            .map(|i| ((i * 7 + (i / 19) * 3) % 41) as u8)
+            .collect();
+        let small_mesh: Vec<u8> = (0..40_000)
+            .map(|i| ((i * 5 + (i / 13)) % 29) as u8)
+            .collect();
+        let wasm_bytes: Vec<u8> = (0..48_000)
+            .map(|i| ((i * 11 + (i / 23)) % 37) as u8)
+            .collect();
+        let entries_raw: Vec<(&str, &[u8], bool)> = vec![
+            ("main.mjs", b"export {}", true),
+            ("runtime.mjs", b"export {}", true),
+            ("transfer.mjs", b"export function unpack(){}", true),
+            ("player.js", b"export {}", true),
+            ("player_bg.wasm", &wasm_bytes, true),
+            ("world.json", br#"{"game":{},"scene":{"entities":[]}}"#, true),
+            ("orders.psbc", b"psbc", true),
+            ("scenery.json", br#"{"pages":[],"materials":[],"actors":[]}"#, true),
+            ("scenery/foundation.mesh", &small_mesh, true),
+            ("scenery/bunker.mesh", &big_mesh, false),
+            (NOTICES, b"Third-party notices\n", false),
+        ];
+
+        let mut catalog = BTreeMap::new();
+        for (key, data, startup) in &entries_raw {
+            let rel = format!("{folder}/{key}");
+            catalog.insert(*key, emit(&full, &rel, data, *startup)?);
+        }
+        let html = format!(
+            r#"<!doctype html><link rel="license" href="{folder}/{NOTICES}"><title>Test</title>"#
+        );
+        let initial = html.as_bytes();
+        let entry_gz = gz(initial)?;
+        let entry = json!({
+            "path": "index.html",
+            "bytes": initial.len(),
+            "transfer": entry_gz.len(),
+            "gzipSha256": sha(&entry_gz),
+            "sha256": sha(initial),
+            "type": mime("index.html")
+        });
+        let manifest = json!({
+            "kind": "local-webgpu",
+            "schema": 1,
+            "wire": WIRE_FORMAT,
+            "build": build,
+            "project": "bunker",
+            "version": env!("CARGO_PKG_VERSION"),
+            "renderer": "spatial",
+            "entry": entry,
+            "files": catalog
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        emit(&full, &format!("{folder}/manifest.json"), &manifest_bytes, true)?;
+        emit(&full, "manifest.json", &manifest_bytes, true)?;
+        emit(&full, "index.html", initial, true)?;
+        verify(&full)?;
+
+        // 1. Threshold mode: only the deferred 120 KiB bunker mesh exceeds 60 KiB.
+        fs::create_dir_all(&capped)?;
+        let (capped_proof, converted) = copy_export_with_options(
+            &full,
+            &capped,
+            ExportOptions { compressed_only: false, max_file_bytes: Some(60_000) },
+        )?;
+        assert_eq!(converted, 1);
+        assert_eq!(capped_proof["build"], build);
+        let capped_manifest: Value = crate::project::json_file(capped.join("manifest.json"))?;
+        let bunker = &capped_manifest["files"]["scenery/bunker.mesh"];
+        assert_eq!(bunker["brotli"]["only"], 1);
+        assert_eq!(bunker["brotli"]["direct"], 1);
+        assert!(bunker.get("gzipSha256").is_none());
+        assert_eq!(bunker["bytes"], big_mesh.len() as u64);
+        assert_eq!(bunker["sha256"], sha(&big_mesh));
+        assert!(!capped.join(format!("{folder}/scenery/bunker.mesh")).exists());
+        assert!(!capped.join(format!("{folder}/scenery/bunker.mesh.gz")).exists());
+        assert!(capped.join(format!("{folder}/scenery/bunker.mesh.br")).is_file());
+        // Files under the threshold keep their uncompressed representation.
+        assert!(capped.join(format!("{folder}/scenery/foundation.mesh")).is_file());
+        assert!(capped_manifest["files"]["scenery/foundation.mesh"]["brotli"].get("only").is_none());
+        // Collection mount serves only the raw .br route for compressed-only entries.
+        let (_, served) = crate::collection::inspect(&capped)?;
+        assert_eq!(
+            served.get(&format!("{folder}/scenery/bunker.mesh.br")),
+            Some(&crate::collection::Encoding::Plain)
+        );
+        assert!(!served.contains_key(&format!("{folder}/scenery/bunker.mesh")));
+
+        // 2. Full compressed-only mode converts all standalone-decodable >=32 KiB assets.
+        fs::create_dir_all(&all_compressed)?;
+        let (_, all_converted) = copy_export_with_options(
+            &full,
+            &all_compressed,
+            ExportOptions { compressed_only: true, max_file_bytes: None },
+        )?;
+        assert_eq!(all_converted, 3);
+        for key in ["player_bg.wasm", "scenery/foundation.mesh", "scenery/bunker.mesh"] {
+            assert!(!all_compressed.join(format!("{folder}/{key}")).exists());
+            assert!(all_compressed.join(format!("{folder}/{key}.br")).is_file());
+        }
+
+        // 3. Verification rejects stray uncompressed files or tampered .br payloads.
+        fs::write(capped.join(format!("{folder}/scenery/bunker.mesh")), &big_mesh)?;
+        assert!(verify(&capped).is_err());
+        fs::remove_file(capped.join(format!("{folder}/scenery/bunker.mesh")))?;
+        verify(&capped)?;
+        let br_path = capped.join(format!("{folder}/scenery/bunker.mesh.br"));
+        let mut tampered = fs::read(&br_path)?;
+        tampered[0] ^= 1;
+        fs::write(&br_path, &tampered)?;
+        assert!(verify(&capped).is_err());
+
+        // 4. Oversized non-standalone asset still fails max_file_bytes cleanly.
+        let too_small = full.parent().unwrap().join("too-small");
+        fs::create_dir_all(&too_small)?;
+        assert!(copy_export_with_options(
+            &full,
+            &too_small,
+            ExportOptions { compressed_only: false, max_file_bytes: Some(1024) },
+        ).is_err());
+        Ok(())
     }
 }

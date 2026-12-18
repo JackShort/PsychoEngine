@@ -87,6 +87,11 @@ const progress = (amount, caption) => send('load', {amount, caption})
 const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
 
 let explicitTransfer
+let brotliDecoder
+function loadTransfer() {
+  if (!manifest.files['transfer.mjs']) return null
+  return (brotliDecoder ??= import('./transfer.mjs').then(m=>m.unpack,()=>null))
+}
 async function checked(name, bytes, pin) {
   if (bytes.byteLength !== pin.bytes) throw Error('Incomplete file • '+name)
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
@@ -103,7 +108,7 @@ function transferFor(world) {
   if (encoding === 'br' || timing?.contentEncoding === 'br') return
   if (!(world && manifest.files['world.json']?.brotli) &&
       !(glue?.brotli && timing && [glue.bytes,glue.transfer].includes(timing.encodedBodySize))) return
-  return import('./transfer.mjs').then(m=>m.unpack,()=>null)
+  return loadTransfer()
 }
 async function packedBytes(name, response, size, nearingEnd) {
   if (!Number.isSafeInteger(size) || size<=0 || size>64*1024*1024 || !response.body) throw Error('Invalid transfer • '+name)
@@ -131,7 +136,11 @@ async function asset(name, module = false, signal, pending, nearingEnd) {
   if (!file) throw Error('Missing file in this build • '+name)
   const url = new URL(name, import.meta.url)
   if (url.origin !== self.location.origin) throw Error('Invalid content reference')
-  let direct = !!explicitTransfer && file.brotli?.direct === 1
+  const compressedOnly = file.brotli?.only === 1
+  if (compressedOnly && file.brotli?.direct !== 1) throw Error('Unsupported compressed file • '+name)
+  const decoder = compressedOnly ? loadTransfer() : explicitTransfer
+  if (compressedOnly && !decoder) throw Error('Missing Brotli decoder • '+name)
+  let direct = compressedOnly || (!!decoder && file.brotli?.direct === 1)
   let error
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -140,7 +149,7 @@ async function asset(name, module = false, signal, pending, nearingEnd) {
       const res = early?.response ?? await fetch(direct ? url.href+'.br' : url, {cache:attempt ? 'reload':'default',signal})
       if (!res.ok) {
         // Some CDNs hide sidecars. Keep ordinary raw / gzip hosting usable.
-        if ([403,404,406].includes(res.status)) direct = false
+        if (!compressedOnly && [403,404,406].includes(res.status)) direct = false
         throw Error('Could not load '+name+' ('+res.status+')')
       }
       const packed = direct && res.headers.get('Content-Encoding') !== 'br'
@@ -152,9 +161,10 @@ async function asset(name, module = false, signal, pending, nearingEnd) {
         // A validly pinned but unsupported stream can still be read through
         // the canonical URL. Never bypass the original length or digest.
         try {
-          const unpack = await explicitTransfer
+          const unpack = await decoder
+          if (!unpack) throw Error('Missing Brotli decoder • '+name)
           bytes = unpack(new Uint8Array(bytes),file.bytes).buffer
-        } catch(e) { direct = false; throw e }
+        } catch(e) { if (!compressedOnly) direct = false; throw e }
       }
       await checked(name,bytes,file)
       if (module) return (await compiled) || WebAssembly.compile(bytes)
@@ -291,8 +301,9 @@ async function start(data) {
   // Overlap the non-streaming decoder and compilation with the final coarse
   // material bytes. The entire base set remains required for the first frame.
   const coarse = !planar && manifest.files['materials/coarse.mat']
-  const overlap = explicitTransfer && manifest.files['player_bg.wasm']?.brotli?.direct === 1 &&
-    coarse?.transfer >= 262144
+  const wasmDirect = manifest.files['player_bg.wasm']?.brotli?.only === 1 ||
+    (!!explicitTransfer && manifest.files['player_bg.wasm']?.brotli?.direct === 1)
+  const overlap = wasmDirect && coarse?.transfer >= 262144
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
   const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex] = await Promise.all([

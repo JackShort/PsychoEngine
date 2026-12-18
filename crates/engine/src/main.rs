@@ -28,7 +28,7 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe --socket /absolute/path.sock session.list
   pe dev.route [project] --route ID   Run a route from disk
   pe cook [project] --output dist/core
-  pe export [project] --output dist/web
+  pe export [project] --output dist/web [--compressed-only] [--max-file-bytes N]
   pe verify [folder]                 Verify a web player or collection
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
   pe fab.accept --session ID          Record a human's Fab decision locally
@@ -110,7 +110,7 @@ fn typed(op:&str,key:&str,text:&str)->Result<Value>{
     if kind==Some("array")&&!text.trim_start().starts_with('[')&&matches!(key,"fields"|"tags"|"capabilities"|"domains"){
         return Ok(json!(text.split(',').collect::<Vec<_>>()))
     }
-    if key=="port"||matches!(kind,Some("array"|"integer"|"object"|"number"|"boolean")){
+    if matches!(key,"port"|"maxFileBytes")||matches!(kind,Some("array"|"integer"|"object"|"number"|"boolean"))||(op=="export"&&key=="compressedOnly"){
         return serde_json::from_str(text).with_context(||format!("expected JSON for --{key}"))
     }
     if spec["properties"].get(key).is_some()&&kind.is_none(){
@@ -182,7 +182,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         if let Some(flag)=arg.strip_prefix("--"){
             let (k,fixed)=flag.split_once('=').map_or((flag,None),|(a,b)|(a,Some(b)));
             let key=camel(k);
-            let is_bool=registry::get(op).is_ok_and(|c|c.input()["properties"][&key]["type"]=="boolean");
+            let is_bool=(op=="export"&&key=="compressedOnly")||registry::get(op).is_ok_and(|c|c.input()["properties"][&key]["type"]=="boolean");
             let text=if let Some(v)=fixed{v.to_string()}
                 else if is_bool&&args.peek().is_none_or(|n|n.starts_with("--")){"true".into()}
                 else{args.next().with_context(||format!("missing value for --{k}"))?};
@@ -255,7 +255,16 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let folder=project::local(&root,output)?;
             let mut result=if op=="cook"{
                 project::cook_for(&p,&root,&folder)?
-            }else{pack::export_for(&p,&root,&folder)?};
+            }else{
+                let options=pack::ExportOptions{
+                    compressed_only:data.flag("compressedOnly"),
+                    max_file_bytes:match data.get("maxFileBytes"){
+                        None|Some(Value::Null)=>None,
+                        Some(v)=>Some(v.as_u64().context("expected non-negative integer --max-file-bytes")?),
+                    },
+                };
+                pack::export_for_with_options(&p,&root,&folder,options)?
+            };
             result["path"]=json!(folder);
             Ok(Some(result))
         }

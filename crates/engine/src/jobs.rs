@@ -317,6 +317,14 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let dir=locate(db,&build)?;
     let proof=pack::verify(&dir)?;
     pack::require_notices(&project::json_file(dir.join("manifest.json"))?)?;
+    let options=pack::ExportOptions{
+        compressed_only:a.flag("compressedOnly"),
+        max_file_bytes:match a.get("maxFileBytes"){
+            None|Some(Value::Null)=>None,
+            Some(v)=>Some(v.as_u64().context("expected non-negative integer maxFileBytes")?),
+        },
+    };
+    options.validate()?;
     let input=Path::new(a.text("path")?);
     let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
     let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
@@ -327,23 +335,37 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let temp=parent.join(token(&db.sql,"export")?);
     fs::create_dir(&temp)?;
     let outcome=(||->Result<Value>{
-        for item in pack::release_files(&dir)?{
-            let name=item.text("path")?;
-            let mut variants=vec![name.to_owned(),format!("{name}.gz")];
-            if item.get("brotli").is_some(){variants.push(format!("{name}.br"))}
-            for file in variants{
-                let to=project::local(&temp,&file)?;
-                fs::create_dir_all(to.parent().unwrap())?;
-                fs::copy(project::local(&dir,&file)?,&to)?;
+        let (exported_proof,compressed_only_files)=if options.active(){
+            pack::copy_export_with_options(&dir,&temp,options)?
+        }else{
+            for item in pack::release_files(&dir)?{
+                let name=item.text("path")?;
+                let variants=if item["brotli"]["only"]==1{
+                    vec![format!("{name}.br")]
+                }else{
+                    let mut list=vec![name.to_owned(),format!("{name}.gz")];
+                    if item.get("brotli").is_some(){list.push(format!("{name}.br"))}
+                    list
+                };
+                for file in variants{
+                    let to=project::local(&temp,&file)?;
+                    fs::create_dir_all(to.parent().unwrap())?;
+                    fs::copy(project::local(&dir,&file)?,&to)?;
+                }
             }
-        }
-        ensure!(pack::verify(&temp)?==proof,"output copy verification failed");
+            ensure!(pack::verify(&temp)?==proof,"output copy verification failed");
+            (proof.clone(),0)
+        };
         store::once(&db.sql,&s.actor,op,a,|sql|{
             store::check_active(sql,s)?;
             if dest.exists(){
-                ensure!(pack::verify(&dest).ok().as_ref()==Some(&proof),"destination exists with different content. Choose an unused directory");
+                ensure!(pack::verify(&dest).ok().as_ref()==Some(&exported_proof),"destination exists with different content. Choose an unused directory");
             }else{fs::rename(&temp,&dest)?;}
-            let out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":proof["manifestSha256"],"verified":proof["verified"]});
+            let mut out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":exported_proof["manifestSha256"],"verified":exported_proof["verified"]});
+            if options.active(){
+                out["compressedOnlyFiles"]=json!(compressed_only_files);
+                if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
+            }
             store::event(sql,"export.web",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
         })
@@ -385,7 +407,7 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             pack::require_notices(&project::json_file(path.join("manifest.json"))?)?;
             let files=pack::release_files(&path)?;
             Ok(json!({"build":build,"files":files,"verified":verified["verified"],"published":false,"entry":"index.html",
-                "compression":"Negotiate br (.br where listed) and gzip (.gz) with Accept-Encoding. Keep the original MIME type. Set Content-Encoding and Vary. Use plain files otherwise. Where brotli.direct is 1, also serve the exact .br path as application/octet-stream without Content-Encoding.",
+                "compression":"Negotiate br (.br where listed) and gzip (.gz) with Accept-Encoding. Keep the original MIME type. Set Content-Encoding and Vary. Use plain files otherwise. Where brotli.direct is 1 (including brotli.only), serve the exact .br path as application/octet-stream without Content-Encoding.",
                 "rollback":"Keep the prior hashed folder and restore its manifest and index together."}))
         }
         _=>anyhow::bail!("unknown build operation")

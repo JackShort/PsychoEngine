@@ -40,6 +40,7 @@ impl Reuse {
                 let item = &m["files"][key];
                 if m["wire"] == WIRE_FORMAT
                     && item["startup"] == startup
+                    && item["brotli"].get("only").is_none()
                     && item["type"] == mime(name)
                     && item["bytes"] == data.len() as u64
                     && item["sha256"] == sha(data)
