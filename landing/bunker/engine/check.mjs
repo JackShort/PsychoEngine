@@ -98,6 +98,7 @@ try{
  // A single scroll to the end starts the shot. Reversing cancels it.
  await seek(1)
  await scene('blast')
+ await page.waitForFunction(()=>Number(document.querySelector('#room').dataset.flashTick)>=4,null,{timeout:4000})
  await snap('ignition')
  await scene('playing')
  const until=t=>page.waitForFunction(t=>document.querySelector('video').currentTime>=t,t)

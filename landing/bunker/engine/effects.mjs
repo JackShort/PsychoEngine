@@ -2,21 +2,15 @@ export function plugin(path,read){
   const points=new Float32Array(path.flatMap(p=>[...p,0]))
   const segments=path.length-1
   const shared=`const segments=${segments}u;
-  // Match the 1.8 degree optical push in the page. Matrix row length
-  // gives the focal scale independently of camera pitch.
-  fn focal()->f32 {
-    return length(vec3f(oe.clip[0].y,oe.clip[1].y,oe.clip[2].y));
-  }
   fn remaining()->f32 {
-    let degrees=atan(1./focal())*114.591559;
-    return f32(segments)*clamp((degrees-61.68)/1.8,0.,1.);
+    return f32(segments)*(1.-controls[0].x);
   }
   fn point(t:f32)->vec3f {
     let i=min(u32(t),segments-1u);
     return mix(points[i].xyz,points[i+1u].xyz,t-f32(i));
   }
   `
-  const pathBinding={resource:'rope',name:'points'}
+  const inputs=[{resource:'rope',name:'points'},{resource:'@params',name:'controls'}]
   return {
     version:'1.0.0',abi:2,profile:'simulation-v2',targets:['headless','web'],imports:[],
     capabilities:['gpu.frame','gpu.scene','gpu.storage','gpu.render','gpu.materials'],
@@ -26,16 +20,16 @@ export function plugin(path,read){
         data:Buffer.from(points.buffer).toString('base64')}},
       passes:[
         {id:'lightfield',stage:'post',vertices:3,
-          bindings:[pathBinding,{resource:'@scene',name:'scene'},{resource:'@albedo:relight',name:'gains'},
+          bindings:[...inputs,{resource:'@scene',name:'scene'},{resource:'@albedo:relight',name:'gains'},
             {resource:'@clamp',name:'bilinear'}],source:shared+read('lightfield.wgsl')},
         {id:'contact',stage:'draw',depth:'test',blend:'alpha',vertices:6,instances:segments,
-          bindings:[pathBinding],source:shared+read('shadow.wgsl')},
+          bindings:inputs,source:shared+read('shadow.wgsl')},
         {id:'braid',stage:'draw',depth:'write',vertices:48,instances:segments,
-          bindings:[pathBinding],source:shared+read('braid.wgsl')},
+          bindings:inputs,source:shared+read('braid.wgsl')},
         {id:'embers',stage:'draw',depth:'write',vertices:6,instances:25,
-          bindings:[pathBinding],source:shared+read('embers.wgsl')},
+          bindings:inputs,source:shared+read('embers.wgsl')},
         {id:'spill',stage:'post',vertices:3,
-          bindings:[pathBinding,{resource:'@scene',name:'scene'},{resource:'@normals',name:'normals'}],
+          bindings:[...inputs,{resource:'@scene',name:'scene'},{resource:'@normals',name:'normals'}],
           source:shared+read('spill.wgsl')}
       ]}
   }

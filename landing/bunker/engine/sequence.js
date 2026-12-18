@@ -1,6 +1,7 @@
 import {combustion,scratchLink} from './combustion.js'
+import {mount} from './embed.mjs'
 
-export function startSequence(build){
+export function startSequence(player){
   const body=document.body
   const canvas=document.querySelector('#room'),still=document.querySelector('#still')
   const flight=document.querySelector('#flight'),loading=document.querySelector('output')
@@ -26,9 +27,9 @@ export function startSequence(build){
   const distance=()=>Math.max(1,document.documentElement.scrollHeight-innerHeight)
   scrollTo(0,returning?distance():0)
 
-  let worker,busy=false,ready=false,sequence=0,lastStill=-1
-  let loadingTimer,drawFire,preparing=false,lastPaint=0
-  let fuse=0,ignitionAt=0,titleAt=0,attempt=0,playTimer
+  let room,ready=false,lastStill=-1
+  let drawFire,preparing=false,lastPaint=0
+  let fuse=0,ignitionAt=0,ignitionTick=null,titleAt=0,attempt=0,playTimer
   const scene=()=>body.dataset.scene
   let shown=0
   function meter(n){
@@ -39,7 +40,6 @@ export function startSequence(build){
   }
   function loaded(){
     if(ready)return
-    clearTimeout(loadingTimer)
     ready=true
     meter(1)
     try{localStorage.setItem(visited,'1')}catch{/* Keep playing without persistence. */}
@@ -69,10 +69,6 @@ export function startSequence(build){
     preparing=false
     prepareFire()
   })
-  function viewport(){
-    const units=Math.max(1,Math.min(120,Math.round(canvas.clientWidth*devicePixelRatio/16)))
-    return {width:units*16,height:units*9,scale:1}
-  }
   function showTitle(instant){
     clearTimeout(playTimer)
     attempt++
@@ -100,6 +96,7 @@ export function startSequence(build){
   movie.onerror=()=>{if(scene()==='playing'||scene()==='starting')showTitle(false)}
   function reset(){
     clearTimeout(playTimer)
+    ignitionTick=null
     attempt++
     movie.pause()
     if(movie.readyState)movie.currentTime=0
@@ -107,6 +104,8 @@ export function startSequence(build){
     burn.hidden=plate.hidden=repo.hidden=true
     body.classList.remove('outside')
     body.dataset.scene='room'
+    room?.setSpeed(0)
+    room?.setActive(true)
   }
   function sync(){
     const end=distance()
@@ -115,6 +114,10 @@ export function startSequence(build){
     if(scene()!=='room'){
       if(fuse>=.98)return
       reset()
+    }
+    if(room&&ready&&fuse<1){
+      // Scroll is a paused preview. Only ignition commits a simulation input.
+      room.setParamPreview('fuse.progress',fuse).catch(controlError)
     }
     if(fuse<1){
       returning=false
@@ -127,6 +130,18 @@ export function startSequence(build){
       if(movie.error)return showTitle(false)
       ignitionAt=performance.now()
       body.dataset.scene='blast'
+      if(room){
+        // Both writes enter the next tick. Keep the tip at the bundle on the
+        // draw before that tick, when the simulation clock is still paused.
+        const id=attempt
+        Promise.all([room.setParam('fuse.progress',1),room.trigger('bunker.ignite'),
+          room.setParamPreview('fuse.progress',1)])
+          .then(([,tick])=>{
+            if(id!==attempt||scene()!=='blast'||!room)return
+            ignitionTick=tick
+            room.setSpeed(1)
+          }).catch(controlError)
+      }
     }
   }
   addEventListener('scroll',sync,{passive:true})
@@ -140,13 +155,14 @@ export function startSequence(build){
   function tick(now){
     requestAnimationFrame(tick)
     if(document.hidden)return
-    if(scene()==='blast'&&now-ignitionAt>=240)play()
+    // Fall back to the movie if the surface stops producing frames mid-blast.
+    if(scene()==='blast'&&now-ignitionAt>=(room?1500:240))play()
     if(scene()==='playing'){
       const t=movie.currentTime
       flight.style.opacity=Math.min(1,t/.18)
       if(t>=.18)body.classList.add('outside')
       if(t>2.2)prepareFire()
-      if(t>=.18)return
+      if(t>=.18){room?.setActive(false);return}
     }
     if(scene()==='lighting'||scene()==='title'){
       const age=Math.max(0,(now-titleAt)*.001)
@@ -170,25 +186,29 @@ export function startSequence(build){
         }
         lastPaint=now
       }
-      if(ready)return
+      if(ready)room?.setActive(false)
     }
-    if(!worker||busy||(!sequence&&canvas.dataset.phase!=='streaming'))return
-    const camera={eye:[-.204,1.518,2.605],target:[-.23,-.025,-3.6],fov:63.48-1.8*fuse}
-    const time=scene()==='room'?(now*.001)%1024:4096+Math.min(.25,Math.max(0,(now-ignitionAt)*.001))
-    busy=true
-    worker.postMessage({op:'frame',...viewport(),menu:true,elapsed:0,speed:0,
-      time:reduced.matches ? .06 : time,camera,cut:sequence===0,sequence:++sequence})
+  }
+  function controlError(error){
+    if(!room)return
+    console.warn('Bunker playback unavailable',error)
+    fallback()
+  }
+  function roomFrame({now}){
+    return {
+      camera:{eye:[-.204,1.518,2.605],target:[-.23,-.025,-3.6],fov:63.48},
+      time:reduced.matches ? .06 : (now*.001)%1024
+    }
   }
   function updateStill(){
     const i=Math.round(fuse*30)
     if(lastStill===i)return
     lastStill=i
-    still.src='./bunker/room-'+i+'.webp'
+    still.src=new URL('room-'+i+'.webp',plate.src).href
   }
   function fallback(){
-    clearTimeout(loadingTimer)
-    worker?.terminate()
-    worker=null
+    room?.destroy()
+    room=null
     canvas.hidden=true
     canvas.dataset.renderer='stills'
     still.hidden=false
@@ -200,8 +220,7 @@ export function startSequence(build){
     updateStill()
     if(still.complete&&still.naturalWidth)loaded()
   }
-  function receive({data}){
-    if(!worker)return
+  function receive(data){
     switch(data.type){
       case 'load':meter(.06+.65*data.amount);break
       case 'ready':
@@ -209,16 +228,19 @@ export function startSequence(build){
         meter(.73)
         break
       case 'statistics':
-        if(ready)break
-        const count=data.slots.filter(edge=>edge>=1024).length
-        meter(.78+.07*count)
-        if(count>=3)loaded()
+        if(!ready)meter(.88)
         break
       case 'frame':
         canvas.dataset.frame=data.frame
-        busy=false
+        if(ignitionTick!==null&&scene()==='blast'&&data.tick>=ignitionTick){
+          const age=data.tick-ignitionTick
+          canvas.dataset.flashTick=age
+          if(age>=13){
+            room.setSpeed(0)
+            play()
+          }
+        }
         break
-      case 'skip':case 'recovered':busy=false;break
       case 'error':fallback();break
     }
   }
@@ -226,12 +248,9 @@ export function startSequence(build){
   requestAnimationFrame(tick)
   if(!navigator.gpu||!canvas.transferControlToOffscreen)return fallback()
   try{
-    worker=new Worker('./'+build+'/app-'+build+'/runtime.mjs',{type:'module'})
-    worker.onmessage=receive
-    worker.onerror=fallback
     canvas.dataset.renderer='psychoengine'
-    const size=viewport(),surface=canvas.transferControlToOffscreen()
-    worker.postMessage({op:'init',build,canvas:surface,quality:'standard',...size},[surface])
-    loadingTimer=setTimeout(fallback,25000)
+    room=mount(canvas,{canvas,url:player,speed:0,frame:roomFrame,onEvent:receive,
+      readyWhen:'detail',timeout:25000})
+    room.ready.then(loaded).catch(controlError)
   }catch{fallback()}
 }

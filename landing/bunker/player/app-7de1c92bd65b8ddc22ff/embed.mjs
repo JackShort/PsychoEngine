@@ -1,0 +1,268 @@
+// Optional host for the shipped local player. No globals or work on import.
+const profiles = ['compact', 'standard']
+function profile(value) {
+  if (!profiles.includes(value)) throw new TypeError('Expected compact or standard quality')
+  return value
+}
+
+function playbackSpeed(value) {
+  if (!Number.isFinite(value) || value < 0 || value > 2) throw new RangeError('Expected speed in [0, 2]')
+  return value
+}
+
+function json(value) {
+  return JSON.stringify(value, (_, item) => {
+    if (typeof item === 'number' && !Number.isFinite(item)) throw new TypeError('Expected a finite number')
+    if (typeof item === 'undefined' || typeof item === 'function' || typeof item === 'symbol')
+      throw new TypeError('Expected a JSON value')
+    return item
+  })
+}
+
+// Same async facade for hosts running their own Game and the runtime worker.
+// Only these operations cross the bridge. Wasm owns name/type checks and ticks.
+function controls(call) {
+  function named(method, name, value) {
+    if (typeof name !== 'string' || !name.length) throw new TypeError('Expected a nonempty name')
+    return call(method, [name, value])
+  }
+  return {
+    async describeParams() { return call('describeParams', []) },
+    async setParam(name, value) { return named('setParam', name, value) },
+    async setParamPreview(name, value) { return named('setParamPreview', name, value) },
+    async clearParamPreview(name = '') {
+      if (typeof name !== 'string') throw new TypeError('Expected a parameter name')
+      return call('clearParamPreview', [name])
+    },
+    async trigger(name, payload = null) { return named('trigger', name, payload) },
+    async sequence(request) { return call('sequence', [request]) }
+  }
+}
+
+function sequenceControl(invoke, request) {
+  function number(key) {
+    if (!Number.isFinite(request[key])) throw new TypeError('Expected finite ' + key)
+    return request[key]
+  }
+  const read = (method, ...args) => JSON.parse(invoke(method, ...args))
+  switch (request?.op) {
+    case 'load': return read('load_sequence', json(request.sequence))
+    case 'play': return read('sequence_play')
+    case 'pause': return read('sequence_pause')
+    case 'status': return read('sequence_status')
+    case 'clear':
+      invoke('sequence_clear')
+      return read('sequence_status')
+    case 'seek':
+      if (('frame' in request) === ('seconds' in request))
+        throw new TypeError('Provide exactly one of frame or seconds')
+      return 'frame' in request ? read('sequence_seek_frame', number('frame'))
+        : read('sequence_seek', number('seconds'))
+    case 'speed': return read('sequence_set_speed', number('rate'))
+    case 'loop':
+      if (typeof request.looping !== 'boolean') throw new TypeError('Expected boolean looping')
+      return read('sequence_set_looping', request.looping)
+    case 'step': return read('sequence_step', number('seconds'))
+    default: throw new TypeError('Unknown sequence operation')
+  }
+}
+
+export function gameControls(game) {
+  function invoke(method, ...args) {
+    if (typeof game[method] !== 'function')
+      throw new Error('Player does not support ' + method + '. Rebuild with a compatible WebAssembly player.')
+    return game[method](...args)
+  }
+  return controls((method, args) => {
+    switch (method) {
+      case 'describeParams': return JSON.parse(invoke('describe_params'))
+      case 'setParam': return invoke('set_param', args[0], json(args[1]))
+      case 'setParamPreview': return invoke('set_param_preview', args[0], json(args[1]))
+      case 'clearParamPreview': return invoke('clear_param_preview', args[0])
+      case 'trigger': return invoke('trigger', args[0], json(args[1]))
+      case 'sequence': return sequenceControl(invoke, args[0])
+    }
+  })
+}
+
+async function playerLocation(url, signal) {
+  // Accept both the root of a static export and the app directory beside this module.
+  const root = url === undefined ? new URL('.', import.meta.url) : new URL(url, document.baseURI)
+  if (!root.pathname.endsWith('/')) root.pathname += '/'
+  const response = await fetch(new URL('manifest.json', root), {signal})
+  if (!response.ok) throw new Error('Game manifest request failed (' + response.status + ')')
+  const {build, schema, kind, files} = await response.json()
+  if (kind !== 'local-webgpu' || schema !== 1 || !/^[a-f0-9]{20}$/.test(build) ||
+      files?.['runtime.mjs']?.path !== 'app-' + build + '/runtime.mjs')
+    throw new Error('Invalid Psycho Engine web manifest')
+  const worker = root.pathname.endsWith('/app-' + build + '/') ? 'runtime.mjs' : files['runtime.mjs'].path
+  return {build, worker: new URL(worker, root)}
+}
+
+// Mount synchronously so a host can cancel even while fetching the manifest.
+export function mount(container, options = {}) {
+  let quality = profile(options.quality ?? 'standard')
+  let speed = playbackSpeed(options.speed ?? 1)
+  const scale = options.scale ?? 1
+  if (!Number.isFinite(scale) || scale <= 0 || scale > 1) throw new RangeError('Expected scale in (0, 1]')
+  const waitDetail = options.readyWhen === 'detail'
+  if (options.readyWhen !== undefined && !waitDetail && options.readyWhen !== 'frame')
+    throw new TypeError('Expected frame or detail readiness')
+  const canvas = options.canvas ?? document.createElement('canvas')
+  const abort = new AbortController()
+  const pending = new Map()
+  let worker, observer, info, build, busy = false, recovering = false, active = true
+  let size, manual, previous, raf, sequence = 0, nextRequest = 0, cut = true
+  let resolveReady, rejectReady, closed
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
+  const timeout = setTimeout(() => fail('Timed out waiting for a rendered frame'), options.timeout ?? 60000)
+
+  function destroy(error = new DOMException('Embedding destroyed', 'AbortError')) {
+    if (closed) return
+    closed = error
+    clearTimeout(timeout)
+    abort.abort()
+    observer?.disconnect()
+    if (raf !== undefined) cancelAnimationFrame(raf)
+    worker?.terminate()
+    if (!options.canvas) canvas.remove()
+    rejectReady(error)
+    for (const {reject} of pending.values()) reject(error)
+    pending.clear()
+  }
+  function fail(reason) {
+    if (closed) return
+    const error = reason instanceof Error ? reason : new Error(String(reason))
+    destroy(error)
+    options.onEvent?.({type: 'error', reason: error.message})
+  }
+
+  function resize(width, height) {
+    if (closed) throw closed
+    if (width !== undefined || height !== undefined) {
+      if (![width, height].every(n => Number.isFinite(n) && n > 0)) throw new TypeError('Expected positive dimensions')
+      manual = {width, height}
+    } else manual = null
+    const w = manual?.width ?? Math.max(1, container.clientWidth)
+    const h = manual?.height ?? Math.max(1, container.clientHeight)
+    const ratio = Math.min(devicePixelRatio, (quality === 'compact' ? 1366 : 2048) / w, 1280 / h)
+    size = {width: Math.max(1, Math.round(w * ratio)), height: Math.max(1, Math.round(h * ratio))}
+    cut = true
+    schedule()
+    return {...size}
+  }
+  function schedule() {
+    if (info && (active || resolveReady) && !closed && !recovering && !busy && raf === undefined)
+      raf = requestAnimationFrame(draw)
+  }
+  function draw(now) {
+    raf = undefined
+    if ((!active && !resolveReady) || closed || recovering) return
+    try {
+      const elapsed = previous === undefined ? 0 : Math.min(.24, (now - previous) / 1000)
+      previous = now
+      const frame = options.frame?.({now, elapsed, ...size}) ?? {}
+      busy = true
+      worker.postMessage({
+        op: 'frame', ...size, scale, speed: active ? speed : 0, elapsed, sequence: ++sequence,
+        camera: frame.camera ?? options.camera, input: frame.input, pulse: frame.pulse,
+        interface: frame.interface, reducedMotion: options.reducedMotion, cut: cut || frame.cut,
+        menu: frame.time !== undefined, time: frame.time
+      })
+      cut = false
+    } catch (e) { fail(e) }
+  }
+  async function request(op, data) {
+    // Keep frame callback writes ahead of that frame's draw in the worker queue.
+    if (resolveReady) await ready
+    if (closed) throw closed
+    if (info.embed !== 1) throw new Error('This runtime does not support embedding controls')
+    const id = ++nextRequest
+    return new Promise((resolve, reject) => {
+      worker.postMessage({op, id, ...data})
+      pending.set(id, {resolve, reject})
+    })
+  }
+  function receive({data}) {
+    if (closed) return
+    switch (data.type) {
+      case 'ready':
+        if (waitDetail && data.embed !== 1) return fail('Runtime cannot report detail readiness')
+        info = data
+        break
+      case 'skip':
+        busy = false
+        break
+      case 'frame':
+        busy = false
+        if (resolveReady && (!waitDetail || data.detail)) {
+          clearTimeout(timeout)
+          resolveReady({build, device: info.device, quality, frame: data.frame, tick: data.tick})
+          resolveReady = null
+        }
+        break
+      case 'recovering':
+        recovering = true
+        busy = false
+        previous = undefined
+        options.onDeviceLost?.(data)
+        break
+      case 'recovered':
+        recovering = false
+        quality = data.quality
+        resize(manual?.width, manual?.height)
+        pending.get(data.id)?.resolve(quality)
+        pending.delete(data.id)
+        break
+      case 'embedResult': {
+        const job = pending.get(data.id)
+        pending.delete(data.id)
+        if (data.error !== undefined) job?.reject(new Error(data.error))
+        else job?.resolve(data.value)
+        return
+      }
+      case 'error': return fail(data.reason)
+    }
+    schedule()
+    options.onEvent?.(data)
+  }
+  async function start() {
+    if (!canvas.transferControlToOffscreen) throw new Error('OffscreenCanvas unavailable')
+    const location = await playerLocation(options.url, abort.signal)
+    if (closed) return
+    build = location.build
+    worker = new Worker(location.worker, {type: 'module', name: 'Psycho Engine'})
+    worker.onmessage = receive
+    worker.onerror = e => fail(e.message || 'Game worker failed')
+    worker.onmessageerror = () => fail('Unreadable game worker message')
+    if (!options.canvas) {
+      Object.assign(canvas.style, {display: 'block', width: '100%', height: '100%'})
+      container.append(canvas)
+    }
+    if (!manual) resize()
+    observer = new ResizeObserver(() => { if (!closed && !manual) resize() })
+    observer.observe(container)
+    const surface = canvas.transferControlToOffscreen()
+    worker.postMessage({op: 'init', build, canvas: surface, quality, ...size, scale}, [surface])
+  }
+
+  start().catch(fail)
+  return {
+    canvas, ready, resize,
+    get quality() { return quality },
+    async setQuality(value) { return request('quality', {quality: profile(value)}) },
+    setSpeed(value) {
+      if (closed) throw closed
+      speed = playbackSpeed(value)
+      previous = undefined
+    },
+    setActive(value) {
+      if (closed) throw closed
+      active = Boolean(value)
+      previous = undefined
+      schedule()
+    },
+    destroy: () => destroy(),
+    ...controls((method, args) => request('embed', {method, args}))
+  }
+}

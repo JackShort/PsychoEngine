@@ -17,6 +17,19 @@ For a new player export, copy the contents of its build directory into a fresh `
 
 The [Cloudflare configuration](../../wrangler.jsonc) serves `target/bunker/site/` at `psychoengine.ai` using Workers Static Assets. The build checks that each file fits Cloudflare’s 25 MiB limit.
 
+## Hosted layout and caching
+
+Publish the complete `site/` output together, including `_headers`. The entry page revalidates at both `/` and `/index.html`. The `host-*`, `player-*` and `media-*` directories each have a separate SHA-256 prefix calculated from their paths and final bytes. Only these versioned URLs are immutable for a year. Rebuild after edits, even when the engine build ID is unchanged. A CSS edit leaves the player and movie URLs intact. A worker edit changes the player URL and all its relative imports together.
+
+With the CLI built from this checkout, verify the **hosted player** printed by the site build. This checks the reduced player distribution, including compressed-only assets. Use plain `./pe verify` for a complete export with gzip sidecars.
+
+```sh
+./pe verify --hosted target/bunker/site/player-* --profile static-25mib
+node --test landing/bunker/engine/{site,controls}.test.mjs
+```
+
+The Node test builds isolated releases and checks cache invalidation, headers and asset references. To exercise the player and media in Chromium, run `./scripts/with-env node landing/bunker/engine/check.mjs` with the local server above running. The Python server serves files without applying the host's `_headers` rules.
+
 ## Scene authoring
 
 A Blender 5.3 scene made with Baku 0.7.4. The working file is `private/Bunker-Rations.blend`. Open it once in a new named Baku session, then use that session for edits. The entrance camera is active. The eight Quixel maps and three dried blood masks are packed into the file. The earlier scene with the wooden crates remains in `private/Bunker.blend`.
@@ -40,11 +53,11 @@ Open [the bunker](http://127.0.0.1:4184/). To test the running export with Chrom
 
 ## Fuse and automatic reveal
 
-Scroll down to burn the fuse or up to lengthen it. The full scroll distance is 1.2 viewport heights. The lens moves from 63.48° to 61.68°. At the bottom, the live PsychoEngine shader flashes for 240 ms and the silent Baku shot starts automatically. Scrolling back up past the last 2% cancels playback, resets the movie and restores the fuse at the current scroll position.
+Scroll down to burn the fuse or up to lengthen it. The full scroll distance is 1.2 viewport heights. The SDK previews `fuse.progress` while the simulation is paused. Reaching the end commits the final value and sends `bunker.ignite` once. The shader reads both from `@params` and uses ticks since ignition for the flash. At the bottom, the live PsychoEngine shader flashes for 240 ms and the silent Baku shot starts automatically. Scrolling back up past the last 2% cancels playback, resets the movie and restores the fuse at the current scroll position.
 
 The first successful load sets `psychoengine.bunker.visited` in local storage. A return visit on the same origin starts with the fully lit title. A fresh browser profile or a browser that blocks storage starts in the bunker.
 
-Keep the lens angles in `engine/sequence.js`, `engine/bunker.psy`, `engine/transport.js`, `engine/lightfield.wgsl` and `engine/effects.mjs` in sync. The live view and the Baku reveal share one centered 16:9 frame on all screens. The room is hidden once the video is opaque. Extra space around the shot stays black.
+The camera stays at 63.48° while the fuse changes. Keep the camera and baked lighting reference in sync if you reframe the shot. The live view and the Baku reveal share one centered 16:9 frame on all screens. The room is hidden once the video is opaque. Extra space around the shot stays black.
 
 The 24 fps Baku movie plays through the frozen blast and the turn out of the door. The final decoded frame stays underneath the title effect so the concrete keeps its brightness. WebGL 2 ignites the logo from 48 sites over four seconds, then keeps the fire, smoke and embers alive. The last frame also supplies a coverage mask and the still for return visits.
 

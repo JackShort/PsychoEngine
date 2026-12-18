@@ -17,10 +17,10 @@
     let bounce=reflectance*incident*falloff*.0075/(.003+dot(d,d));
     let glow=2.1*exp(-radius*157.)+.18*exp(-radius*46.);
     var color=src.rgb+vec3f(1.,.277,.061)*flicker*(bounce+glow);
-    // The host reserves a separate clock interval for the first quarter
-    // second of ignition. Light the actual floor, walls and bundle in depth.
-    if oe.eye.w>=4096. {
-        let t=clamp((oe.eye.w-4096.)*4.,0.,1.);
+    // Trigger slot zero records elapsed simulation ticks in its third lane.
+    let age=controls[64].z;
+    if controls[0].x>=1. && age>=0. && age<15. {
+        let t=(age+1.)/15.;
         let center=point(0.)+vec3f(.13,.06+.105*t,-.04);
         let toFire=center-p;
         let q=(uv-oe_uv(oe.clip*vec4f(center,1.)))*vec2f(oe.screen.x/oe.screen.y,1.);

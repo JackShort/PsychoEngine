@@ -1,9 +1,9 @@
 import {execFileSync} from 'node:child_process'
-import {copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync,cpSync,statSync} from 'node:fs'
+import {copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync,cpSync,statSync} from 'node:fs'
 import {resolve,dirname} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {glyph} from '../glyphs.js'
-import {randomUUID} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {brotliDecompressSync} from 'node:zlib'
 
 const dir=dirname(fileURLToPath(import.meta.url)),root=resolve(dir,'../../..')
@@ -12,18 +12,44 @@ const read=name=>readFileSync(resolve(dir,name),'utf8')
 const data=name=>JSON.parse(read(name))
 const record=(name,row)=>writeFileSync(resolve(out,name),JSON.stringify(row,null,2))
 const receipt=resolve(out,'spatial.json')
-function writeHost(build,web){
- if(!existsSync(resolve(web,build,'app-'+build,'runtime.mjs')))throw Error('Export the WebGPU player first')
- const icons=resolve(root,'assets/favicons')
- const links=readFileSync(resolve(icons,'head.html'),'utf8').trim().replaceAll('href="/','href="./')
- for(const name of readdirSync(icons)){
-   if(/\.(ico|png)$/.test(name))copyFileSync(resolve(icons,name),resolve(web,name))
+// The engine build ID can survive a runtime change. Version the files we
+// actually serve, including the worker's entire relative import graph.
+function versionTree(web,name){
+ const folder=resolve(web,name),hash=createHash('sha256')
+ const paths=readdirSync(folder,{recursive:true}).map(p=>p.replaceAll('\\','/')).sort()
+ for(const path of paths){
+   const file=resolve(folder,path)
+   if(!statSync(file).isFile())continue
+   hash.update(path).update('\0').update(createHash('sha256').update(readFileSync(file)).digest())
  }
- for(const file of ['landing.css','sequence.js','combustion.js'])copyFileSync(resolve(dir,file),resolve(web,file))
- copyFileSync(resolve(dir,'../reveal-logo.js'),resolve(web,'reveal-logo.js'))
+ const versioned=name+'-'+hash.digest('hex').slice(0,20)
+ renameSync(folder,resolve(web,versioned))
+ return versioned
+}
+function writeHost(build,web,hosted=false){
+ const player=hosted?versionTree(web,'player'):build
+ const media=hosted?versionTree(web,'media'):'bunker'
+ if(!existsSync(resolve(web,player,'app-'+build,'runtime.mjs')))throw Error('Export the WebGPU player first')
+ const assets=hosted?resolve(web,'host'):web
+ mkdirSync(assets,{recursive:true})
+ const icons=resolve(root,'assets/favicons')
+ for(const name of readdirSync(icons)){
+   if(/\.(ico|png)$/.test(name))copyFileSync(resolve(icons,name),resolve(assets,name))
+ }
+ for(const file of ['landing.css','sequence.js','combustion.js'])copyFileSync(resolve(dir,file),resolve(assets,file))
+ copyFileSync(resolve(root,'web/embed.mjs'),resolve(assets,'embed.mjs'))
+ copyFileSync(resolve(dir,'../reveal-logo.js'),resolve(assets,'reveal-logo.js'))
+ const host=hosted?versionTree(web,'host'):''
+ const hostBase=host?'./'+host:'.'
+ const links=readFileSync(resolve(icons,'head.html'),'utf8').trim().replaceAll('href="/','href="'+hostBase+'/')
+ for(const [,href] of links.matchAll(/href="([^"]+)"/g)){
+   if(!existsSync(resolve(web,href)))throw Error('Missing site icon: '+href)
+ }
  writeFileSync(resolve(web,'index.html'),read('index.html').replaceAll('__BUILD__',build)
+   .replaceAll('__PLAYER__',player).replaceAll('__MEDIA__',media).replaceAll('__HOST__',hostBase)
    .replace('__ICONS__',links)
    .replace('__LETTERING__',read('loading.js')).replace('__GLYPHS__',JSON.stringify(glyph)))
+ return {host,player,media}
 }
 function writePage(build){
  const web=resolve(out,'live')
@@ -62,7 +88,7 @@ if(action==='site'){
  const {build}=manifest
  if(!/^[a-f0-9]{20}$/.test(build))throw Error('Invalid player build ID')
  rmSync(web,{recursive:true,force:true})
- const player=resolve(web,build)
+ const player=resolve(web,'player')
  cpSync(resolve(dir,'../player'),player,{recursive:true})
  const onlyBrotli=new Set(
    Object.values(manifest.files)
@@ -76,15 +102,19 @@ if(action==='site'){
    const file=resolve(player,normalized)
    writeFileSync(file.slice(0,-3),brotliDecompressSync(readFileSync(file)))
  }
- cpSync(resolve(dir,'../media'),resolve(web,'bunker'),{recursive:true})
- writeHost(build,web)
+ cpSync(resolve(dir,'../media'),resolve(web,'media'),{recursive:true})
+ for(const asset of ['end.webp','rupture.mp4',...Array.from({length:31},(_,i)=>'room-'+i+'.webp')]){
+   if(!statSync(resolve(web,'media',asset),{throwIfNoEntry:false})?.size)throw Error('Missing or empty site media: '+asset)
+ }
+ const folders=writeHost(build,web,true)
  writeFileSync(resolve(web,'_headers'),[
-   `/${build}/app-${build}/*`,
-   '  Cache-Control: public, max-age=31536000, immutable',
-   '  X-Content-Type-Options: nosniff',
-   '/bunker/*',
-   '  Cache-Control: public, max-age=31536000, immutable',
-   '  X-Content-Type-Options: nosniff',
+   '/', '  Cache-Control: no-cache',
+   '/index.html', '  Cache-Control: no-cache',
+   ...Object.values(folders).flatMap(folder=>[
+     '/'+folder+'/*',
+     '  Cache-Control: public, max-age=31536000, immutable',
+     '  X-Content-Type-Options: nosniff',
+   ]),
    '',
  ].join('\n'))
  const maxBytes=25*1024*1024
@@ -97,6 +127,7 @@ if(action==='site'){
    if(st.size>maxBytes)throw Error(`Site file exceeds 25 MiB (${st.size} bytes): ${name}`)
  }
  console.log('Built',web,'(largest file:',largestName,`${(largest/1024/1024).toFixed(2)} MiB)`)
+ console.log('Hosted player:',resolve(web,folders.player))
  process.exit(0)
 }
 if(action==='page'){
@@ -157,7 +188,7 @@ if(action==='web'){
  if(job.state!=='succeeded')throw Error(JSON.stringify(job).slice(0,1200))
  const build=job.build
  const path='dist/'+build
- const exported=pe('export.web',{build,path,maxFileBytes:25*1024*1024},true)
+ const exported=pe('export.web',{build,path,deliveryProfile:'static-25mib'},true)
  const web=resolve(out,'live')
  mkdirSync(web,{recursive:true})
  cpSync(resolve(project,path),resolve(web,build),{recursive:true})
