@@ -1049,17 +1049,139 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
 }
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false);}
 @fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true);}
+@group(0) @binding(37) var opaque_depth:texture_depth_2d;
+@group(0) @binding(38) var opaque_color:texture_2d<f32>;
+@group(0) @binding(39) var opaque_sampler:sampler;
+
+fn glass_z_at(uv:vec2f)->f32{
+    let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+    return textureLoad(opaque_depth,p,0);
+}
+fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
+    let film=f.aux.x<0.;
+    let steps=select(select(12,6,f.settings.x!=0u),24,film);
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+    var prev_off=0.;
+    var offset=select(.10,.05,film)*(.45+.55*jitter);
+    let sky_z=select(.99999,1.,film_depth_override());
+    for(var i=0;i<steps;i++){
+        let pos=origin+dir*offset;
+        let u=f.clip*vec4f(pos,1.);
+        let v=uv_for(u);
+        if u.w<=.0||any(abs(v-.5)>vec2f(.498)){break;}
+        let z=glass_z_at(v);
+        if z<sky_z{
+            var gap=(u.z/u.w-z)*u.w*u.w/.07;
+            if film_depth_override(){
+                if u.w<f.optics.y||u.w>f.optics.z{break;}
+                gap=u.w-film_axial(z);
+            }
+            let thick=.14+offset*.22;
+            if gap>=.0&&gap<thick{
+                // 3-step binary search refines the exact screen-space hit.
+                var lo=prev_off;var hi=offset;var hit_uv=v;
+                for(var b=0;b<3;b++){
+                    let mid=.5*(lo+hi);
+                    let mu=f.clip*vec4f(origin+dir*mid,1.);
+                    let mv=uv_for(mu);
+                    let mz=glass_z_at(mv);
+                    var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
+                    if film_depth_override(){mg=mu.w-film_axial(mz);}
+                    if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;}else{lo=mid;}
+                }
+                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.65,thick,gap));
+                return vec4f(textureSampleLevel(opaque_color,opaque_sampler,hit_uv,0.).rgb,fade*.92);
+            }
+        }
+        prev_off=offset;
+        offset=select(offset*1.32+.12,offset*1.12+.055,film);
+    }
+    return vec4f(0.);
+}
+fn sample_behind(uv:vec2f,fallback_uv:vec2f,surface_dist:f32)->vec3f{
+    let clamped=clamp(uv,vec2f(.002),vec2f(.998));
+    let cz=glass_z_at(clamped);
+    let cp=point(clamped,cz);
+    let ok=cz>=select(.99999,1.,film_depth_override())||distance(cp,f.eye.xyz)>surface_dist-.018;
+    return textureSampleLevel(opaque_color,opaque_sampler,select(fallback_uv,clamped,ok),0.).rgb;
+}
 @fragment fn transparent(v:Varying)->Pixel{
    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
    let coverage=model_alpha(v.props.z,v.uv,span)*v.vertex_mask;
    var out=shade_surface(v,true);
    let layer=coating(v.props.w);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   if coverage<v.dye.w||alpha<.005{discard;}
+   if layer.family==2u&&f.settings.z==0u{
+       let eye_vec=f.eye.xyz-v.p;
+       let dist=max(.001,length(eye_vec));
+       let V=eye_vec/dist;
+       var n=normalize(v.n+vec3f(1e-15));
+       if dot(n,V)<0.{n=-n;}
+       let nv=sat(dot(n,V));
+       let ior=1.+1.5*f32(v.props.w>>25u)/127.;
+       let pane=pane_alpha(layer,nv);
+       let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
+       let screen_uv=clamp(v.pos.xy/f.screen.xy,vec2f(.001),vec2f(.999));
+       let bg_z=glass_z_at(screen_uv);
+       let bg_p=point(screen_uv,bg_z);
+       let bg_dist=select(dist+2.5,max(dist+.02,length(bg_p-f.eye.xyz)),bg_z<select(.99999,1.,film_depth_override()));
+       let thickness=clamp(bg_dist-dist,.02,6.);
+       // Snell's Law ray-bent refraction with subtle chromatic dispersion.
+       let eta=1./max(1.01,ior);
+       let t_g=refract(-V,n,eta);
+       let ray_t=select(-V,normalize(t_g),dot(t_g,t_g)>1e-6);
+       let bend_len=min(thickness,.26+.54*layer.weight);
+       let uv_g=uv_for(f.clip*vec4f(v.p+ray_t*bend_len,1.));
+       let disp=.011*layer.weight*(1.-layer.rough);
+       let t_r=refract(-V,n,1./max(1.01,ior-disp*2.2));
+       let t_b=refract(-V,n,1./max(1.01,ior+disp*2.2));
+       let uv_r=uv_for(f.clip*vec4f(v.p+select(ray_t,normalize(t_r),dot(t_r,t_r)>1e-6)*bend_len,1.));
+       let uv_b=uv_for(f.clip*vec4f(v.p+select(ray_t,normalize(t_b),dot(t_b,t_b)>1e-6)*bend_len,1.));
+       var behind=vec3f(
+           sample_behind(uv_r,screen_uv,dist).r,
+           sample_behind(uv_g,screen_uv,dist).g,
+           sample_behind(uv_b,screen_uv,dist).b,
+       );
+       // Frosted glass micro-roughness gather.
+       if layer.rough>.04{
+           let blur_px=layer.rough*clamp(thickness*4.5,1.2,10.)/f.screen.xy;
+           var acc=behind;
+           for(var k=0;k<4;k++){
+               let ang=f32(k)*1.5707963+.3927;
+               acc+=sample_behind(uv_g+vec2f(cos(ang),sin(ang))*blur_px,screen_uv,dist);
+           }
+           behind=acc*.2;
+       }
+       // Beer-Lambert volumetric absorption through glass thickness.
+       let slot=v.props.z-64u;
+       var tint_rgb=v.albedo.rgb;
+       if v.props.z>=64u&&v.props.z<192u&&loaded(slot){
+           tint_rgb*=baked(slot,v.uv,span).base;
+       }
+       let sigma_a=-log(clamp(tint_rgb,vec3f(.035),vec3f(.995)))*mix(.42,2.1,layer.weight);
+       let absorption=exp(-sigma_a*min(thickness,3.2));
+       let transmitted=behind*absorption*(1.-fresnel)*(1.-.12*layer.rough);
+       // Un-divide shade_surface's straight-alpha pane compensation and mix glass SSR.
+       var surface_light=out.color.rgb*max(.035,pane);
+       if layer.rough<.35&&dist<64.{
+           let refl=reflect(-V,n);
+           let hit=glass_ssr(v.p+n*.035,refl,v.pos.xy);
+           if hit.a>0.{
+               let ssr_w=hit.a*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist));
+               surface_light=mix(surface_light,hit.rgb*fresnel,ssr_w*.88);
+           }
+       }
+       let glass_rgb=mix(out.color.rgb,transmitted+surface_light,layer.weight);
+       out.color=vec4f(min(glass_rgb,vec3f(select(36.,65504.,f.aux.x<0.))),mix(alpha*pane,alpha,layer.weight));
+       out.motion=vec4f(out.motion.xy,.93,out.color.a);
+       return out;
+   }
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
        alpha*=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),eye)));
    }
-   if coverage<v.dye.w||alpha<.005{discard;}
+   if alpha<.005{discard;}
    out.color.a=alpha;
    out.motion=vec4f(out.motion.xy,.93,alpha);
    return out;

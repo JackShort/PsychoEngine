@@ -12,7 +12,8 @@ pub struct PreparedLevel {
     bind: SteadyBindings,
     detail_program: bool,
     select: scene_order::Selection,
-    compose: BindGroup,
+    blend: Option<[BindGroup; 2]>,
+    compose: [BindGroup; 2],
     dust: BindGroup,
 }
 
@@ -82,22 +83,8 @@ impl Renderer {
         let u = &steady.uniform;
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
-        let compose = group(
-            d,
-            &p.compose,
-            &[
-                buf(0, u),
-                tex(1, &t.color.view),
-                tex(2, &t.motion.view),
-                tex(3, &t.depth.view),
-                sample(4, &p.sampler),
-                tex(8, &steady.shadow[0].view),
-                tex(22, &steady.dome.view),
-                sample(23, &p.tile),
-                buf(27, &steady.hydrology),
-                buf(28,&steady.transport.lights),buf(29,&steady.transport.tiles),buf(13,&steady.transport.acceleration),tex(31,&steady.medium.view),tex(33,&steady.local.image.view),sample(34,&p.shadow_filter),
-            ],
-        );
+        let blend = Targets::blend_groups(d, p, &steady, &steady.materials, steady.world.visuals.as_ref(), &t.water, &t.depth);
+        let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth);
         let dust = group(
             d,
             &p.dust,
@@ -120,6 +107,7 @@ impl Renderer {
             bind,
             detail_program: p.detail,
             select,
+            blend,
             compose,
             dust,
         })
@@ -193,7 +181,12 @@ impl Renderer {
             SteadyBindings::new(&self.device,&self.program,&self.steady)
         };
         self.targets.select = level.select;
-        self.targets.compose = level.compose;
+        if level.detail_program == self.program.detail {
+            self.targets.blend = level.blend;
+            self.targets.compose = level.compose;
+        } else {
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
         self.targets.dust = level.dust;
         self.frame = Frame::default();
         self.generation = 0;

@@ -10,6 +10,8 @@ struct ExposureState { bins:array<atomic<u32>,64>, state:vec4f }
 struct ExposureRead { bins:array<u32,64>, state:vec4f }
 @group(0) @binding(14) var<storage,read_write> exposure_buf:ExposureState;
 @group(0) @binding(15) var<storage,read> exposure_read:ExposureRead;
+struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
+@group(0) @binding(16) var<storage,read> gi_probes:array<SSRProbe>;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 
@@ -18,51 +20,133 @@ fn z_at(uv:vec2f)->f32{
     let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
     return textureLoad(depth_map,p,0);
 }
-fn reflected(p:vec3f,dir:vec3f,sky:vec3f,limit:i32)->vec3f{
+fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
+    let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
+    let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
+    let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
+    return max(vec3f(0.),vec3f(r0,r1.x)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+}
+// Evaluate the 64-byte FP16 GI probe field as an indoor/local reflection fallback
+// whenever a screen-space reflection ray misses or exits the viewport.
+fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
+    let dims=select(f.dims0,f.dims1,level==1u);
+    let origin=select(f.grid0,f.grid1,level==1u);
+    let d=select(f.grid0.w,f.grid1.w,level==1u);
+    let spacing=vec3f(d,f.grid_params[level],d);
+    let u=(p+r*min(.25,.2*d)-origin.xyz)/spacing;
+    let limit=vec3f(dims.xyz)-1.;
+    if any(u<vec3f(-.5))||any(u>limit+vec3f(.5)){return vec4f(0.);}
+    let b=clamp(u,vec3f(0.),limit-.001);
+    let low=vec3u(floor(b));let w=fract(b);
+    let base=low.x+dims.x*(low.z+low.y*dims.z)+select(0u,f.dims0.w,level==1u);
+    let row=dims.x*dims.z;
+    var acc=vec4f(0.);
+    for(var j=0u;j<4u;j++){
+        let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
+        let id=base+select(0u,row,k.x)+select(0u,dims.x,k.y);
+        let t=select(1.-w.yz,w.yz,k);
+        let sp=t.x*t.y;
+        let pa=gi_probes[id];
+        if (pa.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pa,r)*sp*(1.-w.x),sp*(1.-w.x));}
+        let pb=gi_probes[id+1u];
+        if (pb.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pb,r)*sp*w.x,sp*w.x);}
+    }
+    if acc.w<.001{return vec4f(0.);}
+    return vec4f(acc.xyz/acc.w,sat(acc.w*2.));
+}
+fn ssr_fallback(p:vec3f,r:vec3f,sky:vec3f)->vec3f{
+    if f.settings.w==3u{return sky;}
+    var probe=ssr_probe_gather(p,r,1u);
+    if probe.w<.5{
+        let coarse=ssr_probe_gather(p,r,0u);
+        probe=mix(coarse,probe,probe.w);
+    }
+    if probe.w<=.001{return sky;}
+    let sky_vis=sat(.18+r.y*.85);
+    let combined=mix(probe.rgb,sky,sky_vis*.55);
+    return mix(sky,combined,probe.w);
+}
+// Binary-refined screen-space reflection march returning (hitRgb, confidence).
+fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
    let film=f.aux.x<0.;
-   var offset=select(.18,.09,film);
-   let steps=select(limit,limit*3,film);
+   let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+   var prev_off=0.;
+   var offset=select(.12,.06,film)*(.45+.55*jitter);
+   let steps=select(limit,limit*2,film);
+   let sky_z=select(.99999,1.,film_depth_override());
    for(var i=0;i<steps;i++){
        let pos=p+dir*offset;
        let u=f.clip*vec4f(pos,1.);
        let v=uv_for(u);
        if u.w<=.0||any(abs(v-.5)>vec2f(.499)){break;}
        let z=z_at(v);
-       var gap=(u.z/u.w-z)*u.w*u.w/.07;
-       if film_depth_override(){
-          if u.w<f.optics.y||u.w>f.optics.z{break;}
-          gap=u.w-film_axial(z);
-          if z>=1.{gap=-1.;}
+       if z<sky_z{
+           var gap=(u.z/u.w-z)*u.w*u.w/.07;
+           if film_depth_override(){
+              if u.w<f.optics.y||u.w>f.optics.z{break;}
+              gap=u.w-film_axial(z);
+           }
+           let thick=.145+offset*.21;
+           if gap>=.0&&gap<thick{
+              // 4-step binary refinement pins the exact depth crossing without banding.
+              var lo=prev_off;var hi=offset;var hit_uv=v;
+              for(var b=0;b<4;b++){
+                  let mid=.5*(lo+hi);
+                  let mu=f.clip*vec4f(p+dir*mid,1.);
+                  let mv=uv_for(mu);
+                  let mz=z_at(mv);
+                  var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
+                  if film_depth_override(){mg=mu.w-film_axial(mz);}
+                  if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;}else{lo=mid;}
+              }
+              let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
+              let thick_fade=1.-smoothstep(thick*.65,thick,gap);
+              return vec4f(source(hit_uv),edge_fade*thick_fade*.94);
+           }
        }
-       if gap>=.0&&gap<.143+offset*.21{
-          let fade=sat((.5-max(abs(v.x-.5),abs(v.y-.5)))*8.);
-          return mix(sky,source(v),fade*.91);
-       }
-       offset=select(offset*1.37+.146,offset*1.112+.064,film);
+       prev_off=offset;
+       offset=select(offset*1.26+.115,offset*1.11+.055,film);
    }
-   return sky;
+   return vec4f(0.);
+}
+fn reflected(p:vec3f,dir:vec3f,fallback:vec3f,limit:i32,px_pos:vec2f)->vec3f{
+   let hit=reflected_hit(p,dir,limit,px_pos);
+   return mix(fallback,hit.rgb,hit.a);
 }
 fn water(p:vec3f,dir:vec3f,surface_p:vec3f,under:vec3f,uv:vec2f)->vec3f{
    let t=f.eye.w;
    let q=surface_p.xz;
+   let dist=distance(surface_p,f.eye.xyz);
    let foam_field=noise(q*1.17+vec2f(-.23,t*.42));
    let a=noise(q*.834+vec2f(.083*t,-.56*t));
    let b=noise(q*vec2f(1.56,5.28)+vec2f(-.33*t,t*.65));
    let n=normalize(vec3f((a-.5)*.22,1.,(b-.5)*.51));
    let r=reflect(dir,n);
    let bright=pow(sat(dot(f.sun.xyz,r)),356.);
-   let spec=reflected(surface_p+n*.023,r,sky_light(r),select(16,7,f.settings.x!=0u));
+   let sky_r=sky_light(r);
+   let spec=reflected(surface_p+n*.023,r,ssr_fallback(surface_p+n*.023,r,sky_r),select(20,9,f.settings.x!=0u),uv*f.screen.xy);
    let water_depth=max(.0,surface_p.y-p.y);
-   let shallow=exp(-water_depth*2.62);
-   let fresnel=.052+.76*pow(1.-sat(dot(-dir,n)),3.);
-   let wave=sat(1.-water_depth*3.26+.193*foam_field)*smoothstep(.363,.768,b);
+   let fresnel=.025+.975*pow(1.-sat(dot(-dir,n)),5.);
+   // Snell refraction with foreground occlusion guard.
+   let t_ray=refract(dir,n,1./1.333);
+   let refr_dir=select(dir,normalize(t_ray),dot(t_ray,t_ray)>1e-6);
+   let raw_uv=clamp(uv_for(f.clip*vec4f(surface_p+refr_dir*min(water_depth,1.6),1.)),vec2f(.002),vec2f(.998));
+   let cand=point(raw_uv,z_at(raw_uv));
+   let ok=distance(cand,f.eye.xyz)>dist+.018;
+   let refraction=select(under,source(raw_uv),ok);
+   let bed_p=select(p,cand,ok);
+   let sun=sunlight()*cloud_shadow(surface_p);
+   let caustic=water_caustics(bed_p,surface_p.y,t,exp(-.0018*dist*dist))*cloud_shadow(bed_p);
    let deep=select(f.lake.rgb,vec3f(.026,.073,.064),f.land.w>.5);
    let shoal=select(f.lake.rgb*1.78+vec3f(.078,.089,.052),vec3f(.123,.182,.134),f.land.w>.5);
-   let color=mix(deep,shoal,shallow+.071*a);
-   let refraction=mix(under,source(uv+n.xz*.038),.58);
-   let body=mix(color,refraction,.52*shallow);
-   let sky=mix(body,spec,fresnel)+sunlight()*cloud_shadow(surface_p)*bright+wave*sky_factor()*vec3f(.193,.237,.183);
-   return atmosphere(surface_p,sky,dir,distance(surface_p,f.eye.xyz));
+   let absorption=exp(-vec3f(.58,.24,.17)*water_depth);
+   let color=mix(deep,shoal,exp(-water_depth*2.2)+.071*a);
+   let body=mix(color,refraction*(vec3f(1.)+sun*(caustic*.7)),absorption);
+   let cells=foam_cells(q,vec2f(.05,.08)*f.weather.x);
+   let surge=smoothstep(.25,.9,sin(water_depth*13.-t*2.2+cells*4.)*.5+.5);
+   let wave=sat((1.-smoothstep(.02,.46,water_depth))*(.45+.55*surge)*smoothstep(.18,.75,cells+.25)+sat(1.-water_depth*3.26+.193*foam_field)*smoothstep(.363,.768,b)*.45);
+   let sky=mix(body,spec,fresnel)+sun*bright+wave*(sky_factor()*vec3f(.38,.44,.46)+sun*.1);
+   return atmosphere(surface_p,sky,dir,dist);
 }
 fn contact(uv:vec2f,d:f32,z:f32)->f32{
    let radius=clamp(.252*f.lens.x/d,1.84,9.62);
@@ -198,12 +282,29 @@ fn shafts(uv:vec2f)->vec3f{
       }
    }else if solid{
       if d<112.{c*=contact(uv,d,z)*sun_contact_shadow(uv,p,d,v.pos.xy);}
-      if data.w>.16&&d<41. {
+      if data.w>.16&&d<72. {
+         // 4-neighbor depth-discontinuity-safe geometric normal prevents silhouette spikes.
          let px=1./f.screen.xy;
-         let dx=uv+vec2f(px.x,0.);let dy=uv+vec2f(0.,px.y);
-         let n=normalize(cross(point(dy,z_at(dy))-p,point(dx,z_at(dx))-p));
-         let r=reflect(ray,n);
-         c=mix(c,reflected(p+n*.052,r,c,select(9,5,f.settings.x!=0u)),data.w*.4);
+         let p_r=point(uv+vec2f(px.x,0.),z_at(uv+vec2f(px.x,0.)));
+         let p_l=point(uv-vec2f(px.x,0.),z_at(uv-vec2f(px.x,0.)));
+         let p_u=point(uv+vec2f(0.,px.y),z_at(uv+vec2f(0.,px.y)));
+         let p_d=point(uv-vec2f(0.,px.y),z_at(uv-vec2f(0.,px.y)));
+         let dx=select(p-p_l,p_r-p,dot(p_r-p,p_r-p)<dot(p-p_l,p-p_l));
+         let dy=select(p-p_d,p_u-p,dot(p_u-p,p_u-p)<dot(p-p_d,p-p_d));
+         let raw_n=cross(dy,dx);
+         let nn=dot(raw_n,raw_n);
+         if nn>1e-12{
+            let n=raw_n*inverseSqrt(nn);
+            let r=reflect(ray,n);
+            let nv=sat(dot(-ray,n));
+            let fres=.16+.84*pow(1.-nv,4.);
+            let dist_fade=1.-smoothstep(50.,72.,d);
+            let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),v.pos.xy);
+            let fallback=ssr_fallback(p+n*.048,r,sky_light(r));
+            let refl_rgb=mix(fallback,hit.rgb,hit.a);
+            let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
+            c=mix(c,refl_rgb,strength);
+         }
       }
    }
    let shaft_mu=dot(ray,f.sun.xyz);

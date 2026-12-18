@@ -121,7 +121,7 @@ struct Persistent{
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],
 }
 struct SteadyBindings{
     medium:BindGroup,simulate:BindGroup,local:Vec<local_shadow::Binding>,
@@ -171,7 +171,6 @@ impl SteadyBindings{
             shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
             coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
-            blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
@@ -186,10 +185,38 @@ struct Targets{
     custom:graphics::Scratch,
     color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,water:Image,history:[Image;2],bloom:Image,
     bloom_mips:Vec<w::TextureView>,bloom_down:Vec<BindGroup>,bloom_up:Vec<BindGroup>,
-    select:scene_order::Selection,pyramid:BindGroup,compose:BindGroup,dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
+    select:scene_order::Selection,pyramid:BindGroup,blend:Option<[BindGroup;2]>,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],filter:[BindGroup;2],
     hist:[BindGroup;2],adapt:BindGroup,out:[BindGroup;2],debug:BindGroup,
 }
 impl Targets{
+ pub(super) fn compose_groups(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image)->[BindGroup;2]{
+    let u=&r.uniform;
+    std::array::from_fn(|i|group(d,&p.compose,&[
+        buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),
+        tex(8,&r.shadow[0].view),buf(16,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
+        buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
+    ]))
+ }
+ pub(super) fn blend_groups(d:&Device,p:&Programs,r:&Persistent,maps:&crate::materials::Materials,models:Option<&crate::visual::Visuals>,water:&Image,depth:&Image)->Option<[BindGroup;2]>{
+    let (programs,models)=p.visuals.as_ref().zip(models)?;
+    let u=&r.uniform;let t=&r.transport;
+    Some(std::array::from_fn(|i|{
+        let list=vec![
+            buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
+            buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),
+            tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
+            tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),
+            sample(34,&p.shadow_filter),buf(14,&models.joints),buf(26,&models.deltas),
+            tex(37,&depth.view),tex(38,&water.view),sample(39,&p.sampler),
+        ];
+        material_group(d,p,maps,&programs.blend,&list)
+    }))
+ }
+ pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
+    self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth);
+    self.blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&self.water,&self.depth);
+ }
  fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4])->Self{
     let [w,h,full_w,full_h]=dim;
     let color=Image::new(d,"opaque",w,h,HDR);
@@ -198,7 +225,7 @@ impl Targets{
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
-    let water=Image::new(d,"water and particles",w,h,HDR);
+    let water=Image::with_usage(d,"water and particles",w,h,HDR,w::TextureUsages::COPY_DST);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
     let bw=full_w.div_ceil(2).max(1);let bh=full_h.div_ceil(2).max(1);
@@ -216,7 +243,8 @@ impl Targets{
     let u=&r.uniform;let s=&r.world;
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let compose=group(d,&p.compose,&[buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(8,&r.shadow[0].view),tex(22,&r.dome.view),sample(23,&p.tile),buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)]);
+    let blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&water,&depth);
+    let compose=Self::compose_groups(d,p,r,&color,&motion,&depth);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let filter=std::array::from_fn(|i|group(d,&p.prefilter,&[buf(0,u),tex(1,&history[i].view),sample(4,&p.sampler)]));
@@ -225,7 +253,7 @@ impl Targets{
     let output=|image:&Image|group(d,&p.present,&[buf(0,u),tex(1,&image.view),sample(4,&p.sampler),tex(6,&bloom.view),buf(15,&r.exposure)]);
     let out=std::array::from_fn(|i|output(&history[i]));
     let debug=output(&color);
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,bloom_mips,bloom_down,bloom_up,select,pyramid,compose,dust,taa,filter,hist,adapt,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,water,history,bloom,bloom_mips,bloom_down,bloom_up,select,pyramid,blend,compose,dust,taa,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -391,6 +419,7 @@ impl Renderer{
             p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true);
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+         self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       }
       self.extensions.material_change();self.steady.local.plan.clear();
    }
@@ -735,11 +764,11 @@ impl Renderer{
         for (cut,_) in geo.cuts(){cut.schedule(e)}
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
+    let ids=matches!(self.frame.settings[2],4|12);
     {
         journal.add(Pass::Forward);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
             color_attachments:&v.forward_attachments(depth_cut)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
-        let ids=matches!(self.frame.settings[2],4|12);
         if !depth_cut{self.record_coverage(&mut pass,ids);}
         if !ids{
         pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
@@ -752,11 +781,21 @@ impl Renderer{
             v.draw(&mut pass,false,false);
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
-        if let Some(((v,program),bind))=models{
-            pass.set_pipeline(&program.blend);pass.set_bind_group(0,&bind.blend[i],&[]);
-            v.draw(&mut pass,false,true);
         }
-        }
+    }
+    if !ids && let Some(((vis,program),_)) = models && vis.has_transparent() && let Some(blend)=&v.blend{
+        // Copy opaque HDR into `water` (unused until compose) so refractive glass
+        // can sample ray-bent background pixels alongside read-only scene depth.
+        e.copy_texture_to_texture(
+            v.color.texture.as_image_copy(),
+            v.water.texture.as_image_copy(),
+            w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1},
+        );
+        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refractive and transparent"),timestamp_writes:None,
+            color_attachments:&v.forward_attachments(true)[..p.signals.formats().len()],
+            depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
+        pass.set_pipeline(&program.blend);pass.set_bind_group(0,&blend[i],&[]);
+        vis.draw(&mut pass,false,true);
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
@@ -773,7 +812,7 @@ impl Renderer{
             // retain the scene distance channel for temporal reconstruction.
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("contact, atmosphere, water and particles"),timestamp_writes:render(6),
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
-            pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose,&[]);pass.draw(0..3,0..1);
+            pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.draw(0..3,0..1);
             let sprites=r.fx.count+r.fx.simulation.count;
             if sprites>0{
                 pass.set_pipeline(&p.dust);pass.set_bind_group(0,&v.dust,&[]);pass.draw(0..6,0..sprites);
