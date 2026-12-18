@@ -6,6 +6,7 @@
 @group(0) @binding(5) var history:texture_2d<f32>;
 @group(0) @binding(6) var bloom:texture_2d<f32>;
 @group(0) @binding(8) var sun_shadow_near:texture_depth_2d;
+@group(0) @binding(9) var sun_shadow_far:texture_depth_2d;
 struct ExposureState { bins:array<atomic<u32>,64>, state:vec4f }
 struct ExposureRead { bins:array<u32,64>, state:vec4f }
 @group(0) @binding(14) var<storage,read_write> exposure_buf:ExposureState;
@@ -309,9 +310,10 @@ fn shafts(uv:vec2f)->vec3f{
    }
    let shaft_mu=dot(ray,f.sun.xyz);
    if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
-   if f.air_counts.x>0u {
-      if f.air_counts.w!=0u{c=resolve_medium(c,uv,air_limit);}
-      else{c=integrate_air(c,ray,air_limit,v.pos.xy);}
+   if f.air_counts.w!=0u{
+      c=resolve_medium(c,uv,air_limit);
+   }else if f.air_counts.x>0u{
+      c=integrate_air(c,ray,air_limit,v.pos.xy);
    }
    if f.storm.y>0. {
       let apparent=.23+.77*sat(1.-exp(-.018*air_limit));

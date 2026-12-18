@@ -1187,7 +1187,106 @@ fn sample_behind(uv:vec2f,fallback_uv:vec2f,surface_dist:f32)->vec3f{
    return out;
 }
 fn scene_sun(p:vec3f)->vec3f{return sunlight()*cloud_shadow(p);}
-fn painted_sky(d:vec3f)->vec3f{
+fn cloud_hash3(k:u32)->f32{
+   var a=k;
+   a=(a^(a>>16u))*0x7feb352du;
+   a=(a^(a>>15u))*0x846ca68bu;
+   return f32((a^(a>>16u))&0x00ffffffu)*(1./16777216.);
+}
+fn cloud_slice3(m:u32,t:vec2f)->f32{
+   return mix(mix(cloud_hash3(m),cloud_hash3(m+1u),t.x),
+              mix(cloud_hash3(m+199u),cloud_hash3(m+200u),t.x),t.y);
+}
+fn cloud_noise3(p:vec3f)->f32{
+   let q=bitcast<vec3u>(vec3i(floor(p)));
+   let m=q.x+q.y*199u+q.z*39119u+41u;
+   let t=smoothstep(vec3f(0.),vec3f(1.),fract(p));
+   return mix(cloud_slice3(m,t.xy),cloud_slice3(m+39119u,t.xy),t.z);
+}
+fn cloud_hg(mu:f32,g:f32)->f32{
+   let d=1.+g*g-2.*g*mu;
+   return (1.-g*g)*.07957747*inverseSqrt(d*d*d);
+}
+// 3D volumetric cumulus density inside the curved atmospheric cloud shell.
+fn cloud_density_3d(p:vec3f,h:f32,dist:f32)->f32{
+   let cov=cloud_coverage(p.xz);
+   if cov<=.002{return 0.;}
+   let h_prof=smoothstep(0.,.17,h)*(1.-smoothstep(.58,1.,h));
+   if h_prof<=.002{return 0.;}
+   let wind=max(.35,f.weather.x);
+   let shift=vec3f(3.2,-.25,-1.4)*f.eye.w*wind;
+   let u=(p-shift)*.0038;
+   let coarse=cloud_noise3(u);
+   let lod_w=1.-smoothstep(4500.,16000.,dist);
+   let fine=select(.5,cloud_noise3(u*2.45+vec3f(5.7,2.1,-3.4)),lod_w>.02);
+   let billow=mix(coarse,coarse*.72+fine*.28,lod_w);
+   let erosion=(1.-billow)*mix(.44,.22,cov)*mix(.85,1.25,h);
+   return max(0.,cov*h_prof-erosion)*.0115;
+}
+fn raymarch_clouds(sky:vec3f,d:vec3f,px_pos:vec2f)->vec3f{
+   if f.weather.y<=.0001||d.y<=.004{return sky;}
+   // Curved-planet shell intersection (6,371 km Earth radius).
+   let earth=6371000.;
+   let base_y=cloud_base_altitude();
+   let thick=820.;
+   let r0=earth+base_y;
+   let r1=r0+thick;
+   let oy=earth+max(0.,f.eye.y);
+   let b=oy*d.y;
+   let disc0=b*b-oy*oy+r0*r0;
+   let disc1=b*b-oy*oy+r1*r1;
+   if disc1<=0.{return sky;}
+   let t_enter=select(max(0.,-b+sqrt(max(0.,disc0))),0.,f.eye.y>=base_y);
+   let t_exit=min(-b+sqrt(disc1),26000.);
+   if t_exit<=t_enter+1.{return sky;}
+   let steps=select(22,10,f.settings.x!=0u);
+   let dt=(t_exit-t_enter)/f32(steps);
+   let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+   let mu=dot(d,f.sun.xyz);
+   let phase=mix(cloud_hg(mu,.72),cloud_hg(mu,-.25),.25)*3.4+.35;
+   let sun_col=sunlight();
+   let amb_col=sky_ambient();
+   var trans=1.;
+   var rad=vec3f(0.);
+   var w_dist=0.;
+   var w_sum=0.;
+   for(var i=0;i<steps;i++){
+      let t=t_enter+(f32(i)+jitter)*dt;
+      let p=f.eye.xyz+d*t;
+      let alt=length(vec3f(p.x,earth+p.y,p.z))-earth;
+      let h=sat((alt-base_y)/thick);
+      let sigma=cloud_density_3d(p,h,t);
+      if sigma<=1e-5{continue;}
+      // 4-step directional sun self-shadowing march + Beer-Powder multi-scattering.
+      var od=sigma*24.;
+      var ls=48.;
+      for(var s=0;s<4;s++){
+         let sp=p+f.sun.xyz*ls;
+         let salt=length(vec3f(sp.x,earth+sp.y,sp.z))-earth;
+         let sh=sat((salt-base_y)/thick);
+         if sh>0.&&sh<1.{od+=cloud_density_3d(sp,sh,t+ls)*ls*.65;}
+         ls*=2.15;
+      }
+      let direct_t=exp(-od)+.32*exp(-od*.26)+.09*exp(-od*.08);
+      let powder=1.-.68*exp(-od*2.1);
+      let direct_lit=sun_col*direct_t*mix(.88,1.+.52*powder,sat(mu*.5+.5))*phase;
+      let amb_lit=amb_col*mix(.46,1.18,h);
+      let step_t=exp(-sigma*dt);
+      let contrib=trans*(1.-step_t);
+      rad+=contrib*(direct_lit+amb_lit);
+      w_dist+=contrib*t;
+      w_sum+=contrib;
+      trans*=step_t;
+      if trans<.015{break;}
+   }
+   let alpha=(1.-trans)*smoothstep(.004,.085,d.y);
+   if alpha<=1e-4{return sky;}
+   let t_avg=w_dist/max(w_sum,1e-4);
+   let aerial_t=exp(-t_avg*(f.aerial.w+.000042));
+   let cloud_col=mix(sky*alpha,rad*smoothstep(.004,.085,d.y),aerial_t);
+   return sky*(1.-alpha)+cloud_col;
+}
+fn painted_sky(d:vec3f,px_pos:vec2f)->vec3f{
    if f.sky.x>1.5{return panorama_lookup(d,0.,1./f32(textureDimensions(sky_image,0).x));}
    if f.sky.x>.5{return f.zenith.xyz;}
    var sky=integrated_sky(d);
@@ -1207,24 +1306,12 @@ fn painted_sky(d:vec3f)->vec3f{
        let power=select(vec3f(.32),min(vec3f(4.),f.direct.rgb*34./max(.12,f.lunar.w)),dot(f.sun.xyz,f.lunar.xyz)>.999);
        sky+=disk*reflected*power;
    }
-   if f.weather.y>.0001&&d.y>0.{
-       let q=cloud_uv(f.eye.xyz,d);
-       // At low elevation a pixel spans whole noise cells. Filter their
-       // contribution toward the mean, fading out before cloud_uv clamps.
-       let footprint=.0025*max(24.,580.+f.aerial.z-f.eye.y)/max(1.,f.lens.x*d.y*d.y);
-       let unresolved=smoothstep(vec2f(.09),vec2f(1.12),footprint*vec2f(1.,4.21));
-       let samples=vec2f(fbm(q),fbm(q*4.21+noise(q)));
-       let field=.5+dot((samples-.5)*(1.-unresolved),vec2f(.78,.22));
-       let cover=smoothstep(.76-.47*f.weather.y,.93-.44*f.weather.y,field)*smoothstep(.05,.119,d.y);
-       let mu=sat(dot(d,f.sun.xyz));
-       let scattered=sky_ambient()+sunlight()*(.094+.25*mu*mu*mu);
-       sky=mix(sky,scattered*(1.-.55*smoothstep(.41,.88,field)),cover);
-   }
+   sky=raymarch_clouds(sky,d,px_pos);
    return sky;
 }
 @fragment fn sky(v:Quad)->Pixel{
    let d=normalize(point(v.uv,.9995)-f.eye.xyz);
-   let c=painted_sky(d);
+   let c=painted_sky(d,v.pos.xy);
    var o:Pixel;
    o.color=vec4f(select(c,vec3f(0.),f.settings.z>0u&&f.settings.z!=13u),1.);
    o.motion=vec4f(v.uv-uv_for(f.previous*vec4f(f.eye.xyz+d*480.,1.)),.236,0.);

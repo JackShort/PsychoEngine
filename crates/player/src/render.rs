@@ -87,7 +87,7 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
-    medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
+    medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,prefilter:RenderPipeline,bloom_down:RenderPipeline,bloom_up:RenderPipeline,present:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
@@ -103,7 +103,7 @@ impl Programs{
         address_mode_u:w::AddressMode::Repeat,address_mode_v:w::AddressMode::Repeat,..Default::default()});
     Self{
        surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
-       forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),
+       forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
@@ -124,7 +124,7 @@ struct VisualBindings{
     shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],
 }
 struct SteadyBindings{
-    medium:BindGroup,simulate:BindGroup,local:Vec<local_shadow::Binding>,
+    medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,
     visuals:Option<VisualBindings>,
     fixed:[BindGroup;2],animated:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;4],gi:[BindGroup;2],
     scenery:[BindGroup;2],figures:[BindGroup;2]
@@ -174,7 +174,10 @@ impl SteadyBindings{
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,r,maps,models),medium:r.medium.bind(d,&p.medium,u,t,&r.local,&p.shadow_filter),simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
+    Self{local:r.local.bind(d,p,r,maps,models),
+         medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,&p.shadow_filter,&p.sampler),
+         medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
+         simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
          animated:std::array::from_fn(|i|group(d,&p.animated[i],&[buf(0,u),buf(7,&r.world.poses)])),
          scenery:std::array::from_fn(|i|forward(i,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,&p.figures,Some((7,&r.world.poses))))}
@@ -193,7 +196,7 @@ impl Targets{
     let u=&r.uniform;
     std::array::from_fn(|i|group(d,&p.compose,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),
-        tex(8,&r.shadow[0].view),buf(16,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
+        tex(8,&r.shadow[0].view),tex(9,&r.shadow[1].view),buf(16,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
         buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
     ]))
@@ -563,6 +566,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
+          prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -799,8 +803,9 @@ impl Renderer{
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
-        let [x,y,_]=r.medium.size;
-        dispatch(e,"volumetric lighting",&p.medium,&b.medium,x.div_ceil(8),y.div_ceil(8),compute(16));
+        let [x,y,z]=r.medium.size;
+        dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
+        dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
     }
     if !depth_cut{journal.add(Pass::Pyramid);dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
