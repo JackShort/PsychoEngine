@@ -82,7 +82,7 @@ pub(super) struct Draft {
     pub indices: Vec<Vec<u32>>,
     /// Indices into the source vertices and accumulated error of a mesh
     /// coarser than all roots together, when one reduces them enough.
-    pub apex: Option<(Vec<u32>, f32)>,
+    pub apex: Vec<(Vec<u32>, f32)>,
 }
 
 struct Builder<'a, V> {
@@ -295,34 +295,48 @@ impl<V: Vertex> Builder<'_, V> {
 
     /// Simplify the union of the roots with only the group's own border
     /// and islands locked. Borders between roots no longer bind, so this
-    /// can fall well below the roots. Each pass may lose at most `limit`,
-    /// six times the per-level bound, and the errors add up.
-    fn apex(&mut self, roots: &[Patch], coarse: usize) -> Option<(Vec<u32>, f32)> {
-        let mut indices = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
-        let start = indices.len();
+    /// can fall well below the roots. Each pass halves the triangles and
+    /// may lose at most `limit`, six times the usual step, until a third of
+    /// the conventional coarse level. A pass that saves a
+    /// quarter of the last kept level becomes the next level, so the error
+    /// grows in steps and a far view can stop at the first that suffices.
+    fn apex(&mut self, roots: &[Patch], coarse: usize) -> Vec<(Vec<u32>, f32)> {
+        let all = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
+        let mut indices = all.clone();
         let inherited = roots.iter().fold(0f32, |e, r| e.max(r.node.error));
         let goal = (coarse / 3).max(4) * 3;
         let (target, limit) = (self.target, self.limit);
-        self.target = goal / 3;
         self.limit = limit * 6.;
+        // Each pass keeps a cutout's covered area against its input; the
+        // passes together must also stay within that bound of the roots.
+        let covered = self.cutout.then(|| self.covered(&all));
         let mut error = 0f32;
-        while indices.len() > goal {
+        let mut levels: Vec<(Vec<u32>, f32)> = vec![];
+        // A pass that barely reduces would otherwise repeat for long.
+        for _ in 0..12 {
+            if indices.len() <= goal {
+                break;
+            }
+            // Half the triangles each pass, so the error grows in steps.
+            self.target = indices.len() / 6;
             let Some((next, lost)) = self.simplify(&indices) else { break };
+            if covered.is_some_and(|before| !covers(before, self.covered(&next))) {
+                break;
+            }
             error += lost;
             indices = next;
+            let last = levels.last().map_or(all.len(), |l| l.0.len());
+            if indices.len() * 4 <= last * 3 {
+                levels.push((indices.clone(), inherited + error));
+            }
         }
         self.target = target;
         self.limit = limit;
-        // Each pass kept a cutout's covered area; the steps must not add
-        // up past the same bound against the roots.
-        if self.cutout {
-            let all = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
-            if !covers(self.covered(&all), self.covered(&indices)) {
-                return None;
-            }
+        // The first levels and the coarsest one.
+        if levels.len() > MAX_APEX {
+            levels.drain(MAX_APEX - 1..levels.len() - 1);
         }
-        // Worth a level only if it saves a quarter of the roots.
-        (indices.len() * 4 <= start * 3).then_some((indices, inherited + error))
+        levels
     }
 
     fn partition(&mut self, faces: &mut [Triangle], parts: usize, out: &mut Vec<Patch>) {

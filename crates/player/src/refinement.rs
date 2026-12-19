@@ -77,13 +77,17 @@ struct Placement{
     control:[u32;4],
     span:[u32;4],
 }
-/// The coarsest level of a placement, as `Floor` in refinement.wgsl.
+/// The coarsest level of a placement and the apex levels to choose from,
+/// as `Floor` in refinement.wgsl.
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable,Default,Debug)]
 pub(crate) struct Floor{
     pub lower:[f32;4],
     pub upper:[f32;4],
     pub range:[u32;4],
+    pub first:[u32;4],
+    pub count:[u32;4],
+    pub error:[f32;4],
 }
 pub(crate) struct Element{
     pub tag:u32,
@@ -91,10 +95,11 @@ pub(crate) struct Element{
     pub piece:u32,
     /// Indices of the largest valid cut, the leaves and their support.
     pub capacity:u32,
-    /// The foundation range drawn instead of the cut: the apex when the
-    /// group has one, else every root.
+    /// The foundation range drawn instead of the cut: the coarsest apex
+    /// level when the group has one, else every root.
     pub floor:[u32;2],
-    pub apex:bool,
+    /// First index and count of each apex level, finest first.
+    pub apex:Vec<[u32;2]>,
     pub nodes:[u32;2],
     pub instance:Option<u32>,
     pub program:u32,
@@ -210,16 +215,19 @@ fn stretch(m:Mat4)->f32{
     row(a).max(row(b)).max(row(c)).sqrt()
 }
 
-/// The apex, or the contiguous roots, with the roots' bounds.
+/// The coarsest apex level, or the contiguous roots, with the roots'
+/// bounds and every apex level.
 fn floor(g:&Group)->Floor{
     let roots=&g.nodes[..g.roots as usize];
     let min=roots.iter().fold(Vec3::INFINITY,|m,n|m.min(n.min.into()));
     let max=roots.iter().fold(Vec3::NEG_INFINITY,|m,n|m.max(n.max.into()));
-    let (range,error)=match g.apex{
-        Some(a)=>([a.first,a.count],a.error),
-        None=>([roots[0].geometry[1],roots.iter().map(|n|n.geometry[2]).sum()],-1.),
-    };
-    Floor{lower:min.extend(error).to_array(),upper:max.extend(g.pixels).to_array(),range:[range[0],range[1],0,0]}
+    let range=g.apex.last().map_or_else(||[roots[0].geometry[1],roots.iter().map(|n|n.geometry[2]).sum()],|a|[a.first,a.count]);
+    let mut floor=Floor{lower:min.extend(0.).to_array(),upper:max.extend(g.pixels).to_array(),
+        range:[range[0],range[1],g.apex.len().min(4) as u32,0],..Default::default()};
+    for (k,a) in g.apex.iter().take(4).enumerate(){
+        (floor.first[k],floor.count[k],floor.error[k])=(a.first,a.count,a.error);
+    }
+    floor
 }
 
 type Flat=(Vec<Record>,Vec<Element>,Vec<Floor>,Sizing,Vec<Posed>);
@@ -239,7 +247,7 @@ fn flatten(groups:&[Group],jobs:&Jobs)->Result<Flat,String>{
             bones.extend(list.iter().map(|b|Posed{record:(start+k) as u32,joint:b.0,min:b.1.into(),max:b.2.into()}));
         }
         let element=Element{slot:g.slot,piece:g.piece,tag:placement.tag,instance:None,program:0,capacity:capacity as u32,
-            floor:[low.range[0],low.range[1]],apex:g.apex.is_some(),nodes:[start as u32,g.nodes.len()as u32],
+            floor:[low.range[0],low.range[1]],apex:g.apex.iter().take(4).map(|a|[a.first,a.count]).collect(),nodes:[start as u32,g.nodes.len()as u32],
             bones:[first,bones.len() as u32],roots:g.roots};
         sizing.whole+=capacity;
         sizing.floors+=element.least() as usize;
@@ -519,7 +527,7 @@ impl Cuts{
             "peakError":s.peak,"peakMissingError":s.peak_miss,"substitutions":s.misses,"invalidRanges":s.cumulative,
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
             "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
-            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|e.apex).count(),"errorScale":self.scale,
+            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale,
             "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count()})
     }
 }
@@ -543,7 +551,7 @@ mod tests{
         let (records,draws,floors,sizing,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
         assert_eq!(records.len(),6);
         assert_eq!(sizing,Sizing{whole:30,floors:6,largest:15});
-        assert_eq!((floors[0].range,floors[0].lower[3]),([9,3,0,0],-1.));
+        assert_eq!(floors[0].range,[9,3,0,0]);
         assert_eq!(records[0].mesh,[0,9,3,32]);
         assert_eq!(records[1].mesh,records[4].mesh);
         assert_eq!(records[3].tree,[u32::MAX,1,0,0]);
@@ -554,11 +562,12 @@ mod tests{
         assert_eq!(again,sizing);
         assert_eq!(rows[3].tree,[u32::MAX,1,12,6<<8]);
         assert_eq!(rows[4].tree,[3,1,0,1]);
-        // An apex replaces the roots as the floor.
-        group.apex=Some(art::refinement::Apex{first:18,count:3,error:0.2});
+        // The coarsest apex level replaces the roots as the floor, and the
+        // cut may choose any level.
+        group.apex=vec![art::refinement::Apex{first:18,count:6,error:0.2},art::refinement::Apex{first:24,count:3,error:0.5}];
         let (_,draws,floors,_,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
-        assert!(draws[0].apex);
-        assert_eq!((floors[0].range,floors[0].lower[3]),([18,3,0,0],0.2));
+        assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[18,6],[24,3]][..]));
+        assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0],[6,3,0,0],[0.2,0.5,0.,0.]));
         group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
         assert!(flatten(std::slice::from_ref(&group),&jobs).is_err());
         // Thousands of copies fit while their floors do: the limit is on
@@ -626,7 +635,7 @@ mod tests{
         }
         assert_eq!(std::mem::size_of::<Record>(),64);
         assert_eq!(std::mem::size_of::<Placement>(),80);
-        assert_eq!(std::mem::size_of::<Floor>(),48);
+        assert_eq!(std::mem::size_of::<Floor>(),96);
         assert_eq!(words(&[1,2,3,4]),[0x04030201]);
     }
 }

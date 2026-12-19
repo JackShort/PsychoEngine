@@ -15,12 +15,16 @@ struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
 }
-// The coarsest level of a placement: its apex below the roots, or the
-// roots themselves. One contiguous range of the foundation either way.
+// The coarsest level of a placement, its last apex level below the roots
+// or the roots themselves, and up to four apex levels, finest first. Each
+// is one contiguous range of the foundation.
 struct Floor {
-  lower:vec4f, // object minimum, apex error or -1 without an apex
+  lower:vec4f, // object minimum, reserved
   upper:vec4f, // object maximum, base pixel limit
-  range:vec4u, // first source index, index count, reserved, reserved
+  range:vec4u, // floor's first source index, index count, apex levels, reserved
+  first:vec4u, // each apex level's first source index
+  count:vec4u, // and index count
+  error:vec4f, // and accumulated object-space error
 }
 // Written by rank_cut, settled by allocate, read by pack_cut. The floor's
 // first source index and the first node ride along, so pack_cut stays
@@ -41,8 +45,9 @@ struct Grant { wanted:u32, least:u32, first:u32, mode:u32, floor:u32, node:u32, 
 
 // Counters before the request keys. The Rust side reads the same layout.
 const FIELDS:u32=20u;
-// Grant modes. The distance bucket sits in bits 8 to 12.
-const APEX:u32=1u;   // far enough that the apex meets the pixel limit
+// Grant modes. The distance bucket sits in bits 8 to 12, the apex level
+// in bits 13 to 15.
+const APEX:u32=1u;   // far enough that an apex level meets the pixel limit
 const SHED:u32=2u;   // the shared output was full; draw the floor
 
 const IN_VIEW:u32=1u;
@@ -218,18 +223,26 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     var mode=bucket<<8u;
     var wanted=size;
     var least=min(size,low.range.y);
-    // Below the roots: the apex replaces the whole cut once its error is
-    // under the limit. It holds until the error passes the full limit.
-    if size>0u&&low.lower.w>=0.&&(place.control.y&1u)!=0u{
-      let held=(grants[draw].mode&APEX)!=0u&&f.settings.y==0u;
-      if projected(low.lower,box,place)<pixel_limit(low.upper.w,place)*select(.8,1.,held){
-        mode|=APEX;
-        wanted=low.range.y;
-        least=wanted;
+    var source=low.range.x;
+    // Below the roots: the coarsest apex level whose error is under the
+    // limit replaces the whole cut. A level as coarse as last frame's
+    // holds until its error passes the full limit; a coarser one needs 80%.
+    if size>0u&&low.range.z>0u&&(place.control.y&1u)!=0u{
+      let before=grants[draw].mode;
+      let held=select(-1,i32((before>>13u)&7u),(before&APEX)!=0u&&f.settings.y==0u);
+      let limit=pixel_limit(low.upper.w,place);
+      for(var k=i32(min(low.range.z,4u))-1;k>=0;k--){
+        if projected(vec4f(low.lower.xyz,low.error[k]),box,place)<limit*select(.8,1.,held>=k){
+          mode|=APEX|(u32(k)<<13u);
+          wanted=low.count[k];
+          least=wanted;
+          source=low.first[k];
+          break;
+        }
       }
     }
     if size==0u{least=0u;}
-    grants[draw]=Grant(wanted,least,0u,mode,low.range.x,place.span.x,vec2u(0u));
+    grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(0u));
   }
   workgroupBarrier();
   for(var i=a;i<b;i++){

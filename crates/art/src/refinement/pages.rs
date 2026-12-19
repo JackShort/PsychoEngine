@@ -253,10 +253,10 @@ impl Models {
             if piece.material.cutoff==0. {
                 foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support,settings_value.contour_support);
             }
-            // A cutout's apex kept its covered area against the roots.
-            if let Some((ids, error)) = draft.apex.take() {
+            // A cutout's apex levels kept its covered area against the roots.
+            for (ids, error) in std::mem::take(&mut draft.apex) {
                 let [at, count] = foundation.append(vertices, &ids);
-                draft.group.apex = Some(Apex { first: base_first + at, count, error });
+                draft.group.apex.push(Apex { first: base_first + at, count, error });
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();

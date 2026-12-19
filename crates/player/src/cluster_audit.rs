@@ -94,19 +94,22 @@ impl Snapshot {
         for (j,(draw,args)) in cuts.elements.iter().zip(self.commands.chunks_exact(5)).enumerate(){
             let [wanted,least,first,mode]=grants[j];
             let apex=mode&APEX!=0&&spans[j]>0;
+            // An apex draw names its level; a shed draw takes the floor.
+            let level=(mode&APEX!=0).then(||draw.apex.get((mode>>13&7) as usize).copied()).flatten();
+            let source=level.unwrap_or(draw.floor);
             let floor=draw.floor[1];
-            let expect=if apex{[floor,floor]}else if spans[j]==0{[0,0]}else{[spans[j],spans[j].min(floor)]};
+            let expect=if apex{[source[1],source[1]]}else if spans[j]==0{[0,0]}else{[spans[j],spans[j].min(floor)]};
             let bucket=mode>>8&31;
             let shedding=mode&SHED!=0;
             let count=if shedding||apex{least}else{wanted};
-            if spans[j]>draw.capacity||[wanted,least]!=expect||mode&APEX!=0&&(!draw.apex||spans[j]==0)||
+            if spans[j]>draw.capacity||[wanted,least]!=expect||mode&APEX!=0&&(level.is_none()||spans[j]==0)||
                 shedding&&(least>=wanted||bucket<edge)||edge<32&&bucket>edge&&least<wanted&&!shedding||
                 first!=next||args!=[count,1,first,0,0]{
                 return Err(format!("Invalid indirect arguments at command {j}"))
             }
             if !whole(j)&&count>0{
                 let instance=draw.instance.ok_or("Floor drawn for an inactive cluster")?;
-                result.push((first,j,(draw.floor[0]..draw.floor[0]+count,instance..instance+1)));
+                result.push((first,j,(source[0]..source[0]+count,instance..instance+1)));
                 apexes+=u32::from(apex);
                 shed+=u32::from(shedding);
             }
@@ -281,7 +284,7 @@ mod tests{
     fn plan()->(Vec<Record>,Vec<Element>,Vec<[u32;2]>,Vec<u32>,Snapshot){
         let node=|mesh,tree|Record{lower:[-1.,-1.,-1.,0.],upper:[1.,1.,1.,1.25],mesh,tree};
         let records=vec![node([0,0,3,32],[u32::MAX,0,0,0]),node([32,0,6,0],[0,0,0,1]),node([32,6,6,0],[0,0,0,1])];
-        let elements=vec![Element{tag:2000,slot:0,piece:0,capacity:12,floor:[0,3],apex:false,nodes:[0,3],instance:Some(0),program:0,bones:[0,0],roots:1}];
+        let elements=vec![Element{tag:2000,slot:0,piece:0,capacity:12,floor:[0,3],apex:vec![],nodes:[0,3],instance:Some(0),program:0,bones:[0,0],roots:1}];
         let mut committed=vec![[0u32;2];34];
         committed[0]=[0,1];
         committed[32]=[100,1];
@@ -334,12 +337,17 @@ mod tests{
         s.feedback[19]=0;
         // Shedding when everything fit is a wrong allocation as well.
         assert!(audit(&records,&elements,&committed,&extent,&s).unwrap_err().contains("shared output"));
-        // Far away, an apex stands in for the whole cut, never without one.
+        // Far away, an apex level stands in for the whole cut, never
+        // without one, and draws that level's range.
         s.grants=vec![3,3,0,5<<8|APEX,0,0,0,0];
         s.feedback[17]=0;s.feedback[16]=1;
         assert!(audit_within(8,&records,&elements,&committed,&extent,&s).is_err());
-        elements[0].apex=true;
+        elements[0].apex=vec![[6,6],[0,3]];
+        s.grants=vec![3,3,0,1<<13|5<<8|APEX,0,0,0,0];
         s.feedback[18]=3;s.feedback[19]=32;
         assert_eq!(audit_within(8,&records,&elements,&committed,&extent,&s).unwrap(),[(0..3,0..1)]);
+        // A level whose count differs from the grant's is a wrong choice.
+        s.grants=vec![3,3,0,5<<8|APEX,0,0,0,0];
+        assert!(audit_within(8,&records,&elements,&committed,&extent,&s).is_err());
     }
 }
