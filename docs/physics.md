@@ -75,7 +75,7 @@ The MCP `call` tool takes these arguments for the same ray. Replace the session 
 
 ## Bodies and layers
 
-Omitted `Body` fields take defaults. Unknown fields fail validation. At most 4,096 bodies can be inserted.
+Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,192 bodies can be inserted.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -83,6 +83,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 4,0
 | `shape` | Sphere of radius 0.5 | Local geometry. Mesh, convex and compound shapes can have offset vertices |
 | `enabled`, `sensor` | true, false | Disabled bodies disappear from collision and queries. Sensors generate contact events with zero impulse. |
 | `layer`, `mask` | 1, 4294967295 | Membership bits and accepted bits. Both `a.layer & b.mask` and `b.layer & a.mask` must be nonzero. Layer zero is invalid. |
+| `group` | 0 | Bodies sharing a nonzero group never collide with each other, whatever their layers. A ragdoll uses one group for its parts. |
 | `terrain` | true | Include the terrain layer if accepted by the mask. The `void` landform has no ground. |
 | `mass` | 1 | Kilograms, 0.001 to 1,000,000 |
 | `inertia` | Automatic | Principal moments about the center in kg·m². A dynamic body can specify a positive triple. |
@@ -170,7 +171,7 @@ Configure `game.play.physics` with `gravity` (default [0, −9.81, 0]), `substep
 }
 ```
 
-The default `ball` joint holds both anchors at one point while allowing free rotation. `distance` holds a specified `distance` in metres. `rope` limits separation to `length`. `fixed` adds a rest `rotation` giving B in A’s local frame. `hinge` aligns unit local axes. A torque-limited motor targets the spin of A relative to B in radians per second.
+The default `ball` joint holds both anchors at one point while allowing free rotation. `distance` holds a specified `distance` in metres. `rope` limits separation to `length`. `fixed` adds a rest `rotation` giving B in A’s local frame. `hinge` aligns unit local axes. A torque-limited motor targets the spin of A relative to B in radians per second. Hinge limits, springs, `slider` and `coneTwist` joints are described [below](#joint-limits-springs-sliders-and-cone-twist-joints).
 
 For a simple vehicle, send one `wheel` action per wheel each tick, up to 16. Local `mount`, `axis` and `forward` define the suspension attachment, travel and steering. The two directions must be perpendicular unit vectors. The defaults use negative Y and negative Z. Wheel forces combine a sphere cast, spring compression, damping, forward drive, braking and lateral grip. A dynamic support receives the opposite force. Read `actor.wheels` in submission order for centre positions, hits, compression, forward and lateral speeds and applied forces.
 
@@ -186,14 +187,123 @@ For a simple vehicle, send one `wheel` action per wheel each tick, up to 16. Loc
 
 Stiffness is in N/m, damping in N·s/m and drive and brake in N. Whole-vehicle handling and wheel visuals remain under game control. The legacy sea and river modes use their waterline and terrain footprint. Authored [water surfaces](water.md) add moving waves, currents, dry regions and local density. Spheres displace a spherical cap. Boxes and capsules use weighted samples for buoyancy, drag and restoring torque. Convex and compound bodies use the clipped volume of each part. Shading ripples have no physical force.
 
+## Joint limits, springs, sliders and cone-twist joints
+
+Every joint may carry an `id`. Named joints can be read and retuned while the game runs. Angles are in radians and follow the right-hand rule about the joint axis.
+
+```json
+{
+  "joints": [
+    {"id":"door", "a":"door", "b":"frame", "anchorA":[-0.4,0,0], "anchorB":[0,0,0.05],
+     "kind":{"type":"hinge","axisA":[0,1,0],"axisB":[0,1,0],"limits":[0,1.9],
+             "spring":{"stiffness":6,"damping":1.2,"rest":0}}},
+    {"id":"lift", "a":"platform", "b":"shaft",
+     "kind":{"type":"slider","axisB":[0,1,0],"limits":[0,3],"motorSpeed":0.8,"maxForce":4000}},
+    {"id":"shoulder", "a":"upperArm", "b":"chest", "anchorA":[0,0.14,0], "anchorB":[0.2,0.3,0],
+     "kind":{"type":"coneTwist","axisA":[0,-1,0],"axisB":[1,0,0],"swing":1.4,"twist":[-0.8,0.8]}},
+    {"a":"lamp", "b":"ceiling",
+     "kind":{"type":"distance","distance":0.6,"spring":{"stiffness":200,"damping":5}}}
+  ]
+}
+```
+
+| Kind | Fields | Behaviour |
+| --- | --- | --- |
+| `hinge` | `limits:[lower,upper]`, `spring` | The angle is the rotation of A relative to B about the axis. It is zero where the two bodies have the relative orientation that lines `axisA` up with `axisB` by the shortest arc. Limits may sit anywhere within ±2π and span at most one turn, so they can be written around any rest pose. The angle is read on the turn nearest the middle of the range. The spring's `rest` is an angle. |
+| `slider` | `axisB`, `rotation`, `limits:[lower,upper]`, `motorSpeed`, `maxForce`, `spring` | A slides along a unit axis fixed in B and keeps the rest `rotation`, which gives B in A's local frame. Travel is the offset of A's anchor from B's anchor along the axis in metres, up to ±10,000. The motor targets a travel speed in m/s with at most `maxForce` newtons. The spring's `rest` is a travel. |
+| `coneTwist` | `axisA`, `axisB`, `swing`, `twist:[lower,upper]`, `spring`, `target` | A ball joint whose two axes may lean apart by at most `swing`, from 0.01 to π. `twist` limits the rotation that remains about the axes once the swing is removed. The spring is angular and pulls toward `target`, which gives B in A's local frame and defaults to aligned axes with zero twist. |
+| `distance` | `spring` | With a spring the rod becomes elastic and relaxes at `distance`. |
+
+A `spring` has `stiffness` in N/m or N·m/rad, `damping` in N·s/m or N·m·s/rad, an optional `rest` and an optional `maxForce` in N or N·m. Zero `maxForce` leaves it unbounded. One of stiffness and damping must be positive, so a pure damper is a spring with zero stiffness. Springs are integrated implicitly. A stiff spring stays stable at any step size and loses a little energy instead of gaining it.
+
+Limits are one-sided stops. A body reaches a stop without bouncing, and a motor or spring pushing into a stop is held there. Joint impulses carry over from the previous tick. A loaded chain or a limb resting on its stop therefore holds its pose instead of sagging and recovering each tick. The carried impulses are part of the checkpoint, so a restored run continues bit for bit.
+
+Jointed bodies sleep as a group once all are quiet, provided the group contains a supported or immovable body. A moving kinematic partner or a retuned joint wakes them. Jointed bodies sleep on a slightly looser test than free ones: a limb also counts as quiet when its spin moves no point on it faster than 2.5 cm/s. A jointed body inside the contact skin is allowed to close the remaining gap, so limbs settle onto a surface instead of hovering at the skin's edge. Worlds without joints step exactly as before.
+
+The gameplay frame lists named joints under `joints`. Each has `separation`, the distance between its two anchors, and one or more of `angle`, `travel`, `swing` and `twist`. Return `joints` to retune them. A change merges fields into the joint's kind and `null` removes an optional field.
+
+```js
+function step(f) {
+  const door = f.joints.door
+  const open = f.input.open ? 1.6 : 0
+  return {joints: {
+    door: {spring: {stiffness: 6, damping: 1.2, rest: open}},
+    lift: {motorSpeed: door.angle > 1 ? 0.8 : -0.8}
+  }}
+}
+```
+
+Components use `c.joint(id)` to read and `c.tuneJoint(id, change)` to write. A write needs Body write permission and one component may write a joint per tick. A tick accepts 256 joint changes. `Physics::add_joint`, `retune`, `tune`, `joint_reading` and `named_joints` are the Rust equivalents.
+
+## Ragdolls
+
+`world::physics::ragdoll` builds a ragdoll from a skeleton. Give it bones with names, parents and rest poses in model space. It recognises the usual humanoid names from Mixamo, Blender, Unreal and Biped rigs, or takes an explicit `regions` map from bone name to `pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` or `foot`. Map a bone to `null` to leave it out. A full humanoid becomes 16 capsules on 15 joints. A partial skeleton becomes whatever chain it describes.
+
+| Joint | Kind | Limits |
+| --- | --- | --- |
+| Knee, elbow | `hinge` | Knee −0.05 to 2.4 rad of flexion, elbow −0.05 to 2.5, measured from a straight limb whatever bend the rest pose has |
+| Hip | `coneTwist` | Swing 1.0 about an axis tilted 0.6 rad forward of the thigh, twist ±0.5 |
+| Shoulder | `coneTwist` | Swing 1.5 about an axis tilted 0.3 rad forward of the arm, twist ±0.9 |
+| Spine, chest | `coneTwist` | Swing 0.35, twist ±0.3 |
+| Neck | `coneTwist` | Swing 0.6, twist ±0.7 |
+| Wrist | `coneTwist` | Swing 0.8, twist ±0.3 |
+| Ankle | `coneTwist` | Swing 0.5, twist ±0.2 |
+
+Masses follow common body-segment proportions of the total, 75 kg by default. Every joint has a light damper so a limp body settles. The parts share one collision `group`.
+
+```json
+{
+  "bones": [
+    {"name":"Hips","translation":[0,1,0]},
+    {"name":"Spine","parent":0,"translation":[0,1.15,0]},
+    {"name":"Head","parent":1,"translation":[0,1.55,0]},
+    {"name":"LeftUpLeg","parent":0,"translation":[0.09,0.93,0]},
+    {"name":"LeftLeg","parent":3,"translation":[0.09,0.5,0]},
+    {"name":"LeftFoot","parent":4,"translation":[0.09,0.08,0]}
+  ],
+  "options": {"prefix":"hero","mass":70}
+}
+```
+
+Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. Add `"local":true` when bone poses are relative to their parents. Add `"actor":"hero"` to also receive a `link` for `game.play.physics.ragdolls`.
+
+### Switch an animated character into its ragdoll
+
+Hold the parts as scene entities with disabled bodies, add the joints, and list the link under `ragdolls`.
+
+```json
+{"joints":[], "ragdolls":[{"actor":"hero","parts":[
+  {"body":"hero.Hips","node":"Hips","translation":[0,1,0],"rotation":[0,0,0,1],"offset":[0,0,0],"nodeRotation":[0,0,0,1]}]}]}
+```
+
+The [animation side](animation-graph.md#ragdoll-blending) then decides when the bodies run. When gameplay sends `animation.ragdoll:{active:true}` for the actor, the parts are switched on at their rest pose under the actor's transform, moving with the actor's body velocity. After every physics step, each part reports its rig node's world rotation and the root part also reports its position, so the blend shows the simulated body. When gameplay lets go, the parts switch off and the animation side holds the last pose. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide, and move it with the body if it should follow. A link needs 1–128 parts, unique bodies and nodes, an actor with unit scale and at most 256 links per world. A body cannot be linked twice. The first part is the root.
+
+The parts start from the rest pose, not the animated pose, because the simulation does not evaluate rigs. Use `blendIn` to ease over the difference, or call `enter` from Rust with evaluated bone poses.
+
+From Rust, an animation system uses these calls and keeps ownership of the skeleton.
+
+| Call | Purpose |
+| --- | --- |
+| `Ragdoll::assemble(bones, options)` | Plain data: parts and joints. `Bone::from_rig` converts a visual rig and `Bone::from_local` converts parent-relative poses. |
+| `install(world, translation, rotation, enabled)` | Insert the bodies and joints, usually disabled. |
+| `enter(world, pose, previous)` | Enable the parts at the current world-space bone poses. With the previous tick's poses, each part inherits its bone's linear and angular velocity. |
+| `pose(world)` | Read back each part's bone index, world-space bone pose and velocities. |
+| `drive(world, Some((pose, drive)))` | Pull every joint toward a target pose with springs given as a natural `frequency` in Hz, a `dampingRatio` and an optional `maxAcceleration`. `None` returns the body to limp. |
+| `exit(world)` | Disable the parts again. |
+
+An animation system written in Rust can drive the parts directly. It has `pose` for the simulated bones, `drive` for powered ragdolls and partial strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. `Ragdoll::link` builds the link and `physics::ragdoll::Bones` is the `PoseSource` that the game tick passes to the animation side. The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
+
+A hard landing can open a ragdoll joint by a few hundredths of a radian or about a centimetre for a tick or two before it closes again. The limits are met at rest.
+
 ## Replays and limits
 
-The current Rust backend uses double-precision intermediate calculations with `glam` scalar math and portable `libm` trigonometry. A sweep-and-prune broad phase feeds contact manifolds in stable ID order. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
+The current Rust backend uses double-precision intermediate calculations with `glam` scalar math and portable `libm` trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. Contact generation for pairs that moved runs on worker threads in native builds once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 4,096 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. `world::physics::set_threads` sets the count for the process and zero, the default, uses up to eight cores. WebAssembly always uses one thread and produces the same state. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
 
 A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pending actions and contacts used to initialize the next solve. The fixed-step API publishes only after every substep succeeds. A bad action leaves its target unchanged. A failed gameplay tick discards the staged script, physics and event changes together.
 
 - Positions are bounded to ±100 km, velocity components to ±10,000 m/s and spin components to ±1,000 rad/s. Terrain is sampled at shape support points. Nonplanar casts bracket crossings at roughly 10 cm horizontal intervals up to 16,384 samples. Use a simplified mesh for sharp ledges or overhangs.
-- Continuous collision detection uses bounded conservative advancement, with up to 48 iterations per 3D convex cast, 128 when a solid polyhedron is present and a body rotates, or 96 per planar cast. Compound shapes apply the cap separately to each candidate part pair. Angular motion is estimated over each free-flight interval. Increase substeps for thin, rapidly tumbling objects. The solver allows 32 impact barriers per substep, 32,768 broad-phase candidates per pass, 8,192 touched pairs per tick and 1,024 joints. Exceeding these scene budgets rejects the tick.
+- Continuous collision detection uses bounded conservative advancement, with up to 48 iterations per 3D convex cast, 128 when a solid polyhedron is present and a body rotates, or 96 per planar cast. Compound shapes apply the cap separately to each candidate part pair. Angular motion is estimated over each free-flight interval. Increase substeps for thin, rapidly tumbling objects. The solver allows 32 impact barriers per substep, 65,536 broad-phase candidates per pass, 16,384 touched pairs per tick and 4,096 joints. Exceeding these scene budgets rejects the tick.
+- The caps were raised as far as the solver benchmark ran cleanly. On one 16-core Apple M3 Max shared with other builds, the median tick for 4,096 resting boxes fell from 19.4 ms to 6.5 ms on one thread and 4.6 ms on eight. 8,192 boxes took 10.3 ms on eight threads. 2,048 spheres in a pit fell from 31.4 ms to 20.1 ms. 4,096 spheres, which the old solver rejected at its contact budget, take about 45 ms. Joint-heavy scenes gain little from threads because joints are solved in one place: 4,096 chained links take 15 ms and 128 ragdolls 35 ms. Every scene produced the same digest before and after the change and at one and eight threads. See the [measurements](evidence/physics-solver-scaling.json). Run `cargo run --release -p world --example physics_bench` for the full table and set `PHYSICS_THREADS` to fix the thread count.
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
-- Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The [verification map](physics-navigation-evidence.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
+- Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-evidence.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 

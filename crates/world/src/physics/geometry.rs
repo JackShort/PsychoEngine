@@ -127,7 +127,7 @@ impl<'a> Collider<'a> {
             }
         }
     }
-    fn angular_radius(self) -> f64 {
+    pub(super) fn angular_radius(self) -> f64 {
         match self.shape {
             Shape::Compound { .. } => self.shape.indexed_parts().flat_map(|(v,_)|v)
                 .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),
@@ -279,7 +279,7 @@ impl Contact {
 
 /// Keep non-redundant witnesses spanning the contact patch. In particular two
 /// triangles sharing an edge must not apply the same constraint twice.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Patch {
     data: [Contact; 4],
     count: usize,

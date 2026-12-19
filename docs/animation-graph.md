@@ -197,7 +197,7 @@ Events are part of the saved cursor for one tick. A seek or a restored snapshot 
 
 ## Ragdoll blending
 
-A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is complete and tested with synthetic poses. The physics ragdoll that feeds it is separate work, and [its contract](#what-physics-provides) is below. Until it lands, gameplay can supply the bones itself.
+A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is tested with synthetic poses. A physics ragdoll listed under `game.play.physics.ragdolls` feeds it through [this contract](#what-physics-provides), as [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes. Gameplay can also supply the bones itself.
 
 A physics pose is a list of bones in world space.
 
@@ -300,6 +300,8 @@ The physics side has to do five things.
 3. Create the bodies when `animation.ragdoll.active` turns true, from the animated pose. `capture` converts an evaluated `Pose` and the actor's model matrix to the same world-space bones, so the first physics pose equals the animated one. Two captures one tick apart give starting velocities. The simulation host already evaluates final poses in `crates/world/src/plugins/simulation/bones.rs`.
 4. Remove or disable the bodies when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
 5. Keep the bones a deterministic result of the physics step. They are stored in state and hashed with it.
+
+`physics::ragdoll::Link` and `physics::ragdoll::Bones` implement this for ragdolls listed in `game.play.physics.ragdolls`. One step differs: the bodies start from the skeleton's rest pose under the actor's transform, not from the animated pose, because the simulation does not evaluate rigs.
 
 Model scale must be uniform, and bone scale is never driven. Not built here: the bodies, constraints, limits and collision of the ragdoll, starting one automatically from an impact, per-bone weights, and motors that pull a simulated body toward the animation.
 

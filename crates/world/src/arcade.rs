@@ -200,6 +200,8 @@ struct Changes{
     params:BTreeMap<String,Value>,
     triggers:Vec<Value>,
     actors:BTreeMap<String,Change>,
+    /// Named physics joint to the fields of its kind to change.
+    joints:BTreeMap<String,Value>,
     events:Vec<Signal>,
     sounds:Vec<Value>,
     queries:BTreeMap<String,Value>,
@@ -412,6 +414,8 @@ impl Arcade{
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
             "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
         frame["actors"]=Value::Object(actors);
+        let joints=self.physics.named_joints();
+        if !joints.is_empty(){frame["joints"]=json!(joints)}
         if !self.sounds.is_empty(){frame["soundCursors"]=self.sounds.snapshot()}
         let bank=stage.sound_bank.as_ref().map_err(Clone::clone)?;
         if bank.has_parameters(){frame["soundParameters"]=self.sound_timeline.parameters(bank,tick)}
@@ -425,6 +429,26 @@ impl Arcade{
         let mut c:Change=serde_json::from_value(v).map_err(|e|e.to_string())?;
         c.snap=true;
         self.apply(id,c)
+    }
+    /// Switch each linked ragdoll's bodies on when its actor's animation starts
+    /// a ragdoll and off when it lets go. See physics::ragdoll::Link.
+    fn switch_ragdolls(&mut self,locks:&crate::Locks)->Result<()>{
+        for link in self.physics.config().ragdolls.clone(){
+            if locks.actors.contains(&link.actor){continue}
+            let pose=self.poses.get(&link.actor).ok_or_else(||format!("ragdolls.{}: unknown actor",link.actor))?;
+            let simulated=pose.animation.as_ref().and_then(|a|a.ragdoll.as_deref()).is_some_and(|r|r.phase==crate::visual::ragdoll::Phase::Simulated);
+            let (at,turn,unit)=(pose.translation,pose.rotation,pose.scale.iter().all(|s|(s-1.).abs()<=0.001));
+            match(simulated,link.live(&self.physics)?){
+                (true,false)=>{
+                    if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
+                    let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
+                    link.start(&mut self.physics,at,turn,velocity).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?
+                }
+                (false,true)=>link.stop(&mut self.physics).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?,
+                _=>{}
+            }
+        }
+        Ok(())
     }
     fn apply(&mut self,id:&str,mut c:Change)->Result<()>{
         if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
@@ -600,6 +624,7 @@ impl State{
         game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
         temp.mark(crate::sdk::Cut::Changes);
         if changes.queries.len()>64||changes.actors.len()>512{return Err("tick budget is 64 queries and 512 actor changes".into())}
+        if changes.joints.len()>256{return Err("tick budget is 256 joint changes".into())}
         let mut hits=serde_json::Map::new();
         let mut results=0;
         let mut water=crate::water::Queries::default();
@@ -661,6 +686,10 @@ impl State{
             if !game.extensions.is_empty() && change.changes_controller(){changed_motion.insert(id.clone());}
             game.apply(&id,change).map_err(|e|format!("actors.{id}: {e}"))?;
         }
+        if !locks.has("physics"){
+            for(id,edit)in std::mem::take(&mut changes.joints){game.physics.tune(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
+            if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(&locks)?;}
+        }
         temp.measure(3);
         if !game.extensions.is_empty()&&!locks.has("physics"){
             game.systems_owned(stage,tick,self.seed,crate::plugins::simulation::Phase::PrePhysics,changed_mass,changed_motion)?;
@@ -674,6 +703,9 @@ impl State{
                 };
                 target.translation=body.translation;
                 target.rotation=body.rotation;
+            }
+            if !game.physics.config().ragdolls.is_empty(){
+                crate::visual::ragdoll::supply(&mut game.poses,&physics::ragdoll::Bones(&game.physics),&locks)?;
             }
             for c in game.physics.events().iter().filter(|c| c.phase!=ContactPhase::Stay){
                 let kind=match (c.sensor,c.phase){
@@ -956,5 +988,47 @@ mod tests{
     })).unwrap();
     let grants=["gpu.frame","gpu.storage","gpu.compute"].into_iter().map(String::from).collect();
     crate::extension_gpu::validate(&graph,&grants,&grants,&Default::default()).unwrap();
+ }
+ fn door(src:&str)->Run{
+    let mut p=fixtures::example();
+    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"joints":[
+        {"id":"door.hinge","a":"door","b":"frame","anchorA":[-0.5,0,0],
+         "kind":{"type":"hinge","axisA":[0,1,0],"axisB":[0,1,0],"limits":[0,1.5]}},
+        {"a":"door","b":"frame","kind":{"type":"rope","length":4}}]}})).unwrap());
+    let body=|kind:&str|json!({"kind":kind,"shape":{"type":"box","halfExtents":[0.5,0.05,0.05]},"terrain":false});
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
+     "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"door","name":"Door","components":{"Transform":{"translation":[0.5,5,0]},"Driver":{},"Body":body("dynamic")}},
+        {"id":"frame","name":"Frame","components":{"Transform":{"translation":[0,5,0]},"Body":body("static")}}]})).unwrap();
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+ }
+ #[test]fn scripts_read_and_tune_named_joints(){
+    let mut r=door(r#"return {step(f){
+        const hinge=f.joints["door.hinge"]
+        const state={angle:hinge.angle,names:Object.keys(f.joints)}
+        if(f.tick===1)return {state,joints:{"door.hinge":{motorSpeed:2,maxTorque:5}}}
+        if(f.tick===150)return {state,joints:{"door.hinge":{limits:[0,0.5],maxTorque:0}}}
+        return {state}
+    }}"#);
+    r.advance(140).unwrap();
+    let angle=|r:&Run|r.state.play.as_ref().unwrap().state["angle"].as_f64().unwrap();
+    assert!((angle(&r)-1.5).abs()<0.002,"{}",angle(&r));
+    // Only named joints are reported.
+    assert_eq!(r.state.play.as_ref().unwrap().state["names"],json!(["door.hinge"]));
+    let saved=r.recording();
+    r.advance(160).unwrap();
+    assert!((angle(&r)-0.5).abs()<0.002,"{}",angle(&r));
+    let end=r.state.digest();
+    r.seek(100).unwrap();r.advance(200).unwrap();assert_eq!(end,r.state.digest());
+    r.restore(&saved).unwrap();r.advance(160).unwrap();assert_eq!(end,r.state.digest());
+    // A bad edit names the joint and fails the tick.
+    for (src,expect) in [("{nobody:{}}","joints.nobody: Unknown joint nobody"),("{'door.hinge':{limits:[2,1]}}","joints.door.hinge: "),("{'door.hinge':7}","joints.door.hinge: ")]{
+        let mut bad=door(&format!("return {{step(f){{return {{joints:{src}}}}}}}"));
+        let error=bad.advance(1).unwrap_err();
+        assert!(error.contains(expect),"{error}");
+    }
  }
 }
