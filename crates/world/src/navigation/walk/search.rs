@@ -20,7 +20,7 @@ pub struct Request {
     pub budget: Option<usize>,
     /// The level the destination is in, when it is not the loaded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub level: Option<String>,
+    pub to_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<Point>,
 }
@@ -433,7 +433,7 @@ impl Mesh {
         let mut expansions = 0;
         let mut visited = 0;
         let mut blockers = vec![];
-        let leave = frame.leave(r.level.as_deref(), r.exit, r.to)?;
+        let leave = frame.leave(r.to_level.as_deref(), r.exit, r.to)?;
         let begun = match &leave {
             Some(leave) => leave.search(&v, start)?,
             None => Search::new(&v, start, r.to)?,
@@ -469,8 +469,8 @@ impl Mesh {
         let info = json!({"from":start,"to":r.to,"budget":budget,"expansions":expansions,"visited":visited,
             "blockers":blockers,"meshRevision":self.revision,"navigationRevision":v.revision,
             "profile":r.profile,"actor":r.actor,"units":"m","controllerVerified":false});
-        if let Some(level) = &r.level {
-            value["level"] = json!(level)
+        if let Some(level) = &r.to_level {
+            value["toLevel"] = json!(level)
         }
         value
             .as_object_mut()

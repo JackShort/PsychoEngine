@@ -6,12 +6,14 @@
 use super::*;
 use crate::levels::cells;
 
-/// Where the active level sits among the others.
+/// Where the loaded level sits among the others.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Frame<'a> {
     pub level: Option<&'a str>,
-    pub cells: Option<&'a cells::Plan>,
+    /// The grid the levels share, if they are cells of one world.
+    pub grid: Option<&'a cells::Grid>,
 }
+const NAMES: [&str; 4] = ["-x", "-z", "+x", "+z"];
 
 /// Sides of the navigation bounds, in the order −x, −z, +x, +z.
 const SIDES: [(usize, i32); 4] = [(0, -1), (2, -1), (0, 1), (2, 1)];
@@ -48,9 +50,23 @@ impl<'a> Frame<'a> {
         let level = stage.level.as_ref();
         Self {
             level: level.map(|c| c.id.as_str()),
-            cells: level.and_then(|c| c.cells.as_ref()),
+            grid: level.and_then(|c| c.cells.as_ref()).map(|plan| &plan.grid),
         }
     }
+    /// The level a follower is handed to on each side of this one.
+    pub fn exits(&self) -> Option<Value> {
+        let (grid, origin) = (self.grid?, *self.grid?.origins.get(self.level?)?);
+        let mut out = serde_json::Map::new();
+        for (slot, (axis, step)) in SIDES.into_iter().enumerate() {
+            out.insert(NAMES[slot].into(), json!(beside(grid, origin, axis, step)));
+        }
+        Some(json!({"level":self.level,"size":grid.size,"sides":out}))
+    }
+}
+fn beside(grid: &cells::Grid, origin: cells::Cell, axis: usize, step: i32) -> Option<&str> {
+    let mut next = origin;
+    next[axis] = origin[axis].checked_add(step)?;
+    grid.origins.iter().find(|(_, cell)| **cell == next).map(|(id, _)| id.as_str())
 }
 impl Frame<'_> {
     pub(super) fn leave(
@@ -61,16 +77,16 @@ impl Frame<'_> {
     ) -> Result<Option<Leave>> {
         let Some(level) = level else {
             if exit.is_some() {
-                return Err("a navigation exit needs the level it leads to".into());
+                return Err("a navigation exit needs toLevel, the level it leads to".into());
             }
             return Ok(None);
         };
-        let active = self.level.ok_or("a goal in another level needs play.levels")?;
+        let active = self.level.ok_or("navigate toLevel needs play.levels")?;
         if level == active {
             return Ok(None);
         }
         if !valid_id(level) || exit.is_some_and(|p| !finite(p)) {
-            return Err("navigate expects a level ID and a finite exit point".into());
+            return Err("navigate expects a level ID in toLevel and a finite exit point".into());
         }
         let mut out = Leave {
             level: level.into(),
@@ -79,22 +95,22 @@ impl Frame<'_> {
             sides: Default::default(),
             half: None,
         };
-        let Some(plan) = self.cells else {
+        let Some(grid) = self.grid else {
             if exit.is_none() {
                 return Err("without a cell grid a goal in another level needs an exit".into());
             }
             return Ok(Some(out));
         };
-        let target = *plan
-            .grid
+        let target = *grid
             .origins
             .get(level)
             .ok_or_else(|| format!("unknown navigation level {level}"))?;
+        let origin = *grid.origins.get(active).ok_or("the loaded level has no cell")?;
         // Subtract the integer cells before converting to metres.
-        let size = f64::from(plan.grid.size);
+        let size = f64::from(grid.size);
         let mut v = [0f64; 3];
         for i in 0..3 {
-            v[i] = (i64::from(target[i]) - i64::from(plan.origin[i])) as f64 * size + f64::from(to[i]);
+            v[i] = (i64::from(target[i]) - i64::from(origin[i])) as f64 * size + f64::from(to[i]);
         }
         // Only the direction matters far away. Keep the point in the frame.
         let far = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -102,23 +118,12 @@ impl Frame<'_> {
         if exit.is_none() {
             out.toward = v.map(|x| (x * scale) as f32);
         }
-        out.half = Some(plan.grid.size as f32 * 0.5);
+        out.half = Some(grid.size as f32 * 0.5);
         for (slot, (axis, step)) in SIDES.into_iter().enumerate() {
-            let ahead = i64::from(target[axis]) - i64::from(plan.origin[axis]);
-            if ahead.signum() != i64::from(step) {
-                continue;
+            let ahead = i64::from(target[axis]) - i64::from(origin[axis]);
+            if ahead.signum() == i64::from(step) {
+                out.sides[slot] = beside(grid, origin, axis, step).map(str::to_owned);
             }
-            let Some(index) = plan.origin[axis].checked_add(step) else {
-                continue;
-            };
-            let mut next = plan.origin;
-            next[axis] = index;
-            out.sides[slot] = plan
-                .grid
-                .origins
-                .iter()
-                .find(|(_, cell)| **cell == next)
-                .map(|(id, _)| id.clone());
         }
         Ok(Some(out))
     }

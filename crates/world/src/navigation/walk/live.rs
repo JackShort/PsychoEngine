@@ -321,8 +321,11 @@ impl Mesh {
             "profiles":self.config.profiles.keys().collect::<Vec<_>>(),
             "stats":l.stats,"polygons":l.polygons.len(),"staticBodies":self.fixed.len(),
             "blockerCount":v.moved().len(),"links":v.links()?,
+            "medium":l.profile.medium,"traversals":l.hops.len()-l.spare.len(),
+            "avoidance":self.config.avoidance,
             "limits":{"expansionsPerTick":self.config.expansions_per_tick,"maxExpansions":MAX_EXPANSIONS,
-            "followers":MAX_FOLLOWERS,"followerSearch":MAX_SEARCH,"routeCells":MAX_ROUTE}});
+            "followers":MAX_FOLLOWERS,"followerSearch":MAX_SEARCH,"routeCells":MAX_ROUTE,
+            "rebakePerTick":self.config.rebake_per_tick}});
         if source {
             out["source"] = json!(self.config)
         }
@@ -347,8 +350,9 @@ impl Mesh {
             "cells" => l.spans.len(),
             "portals" => l.portals.len(),
             "blockers" => v.moved().len(),
+            "traversals" => l.hops.len(),
             _ => {
-                return Err("navigation table must be polygons, cells, portals or blockers".into());
+                return Err("navigation table must be polygons, cells, portals, blockers or traversals".into());
             }
         };
         if offset > total {
@@ -360,6 +364,24 @@ impl Mesh {
             rows.push(match table {
                 "polygons" => json!(l.polygons[k]),
                 "portals" => json!(l.portals[k]),
+                "traversals" => {
+                    // Generated jumps, drops and climbs follow the authored links.
+                    let slot = self.config.links.len() + k;
+                    let hop = &l.hops[k];
+                    match &l.links[slot] {
+                        Ok(pair) if !l.spare.contains(&(k as u16)) => {
+                            let hit = v.link(slot as u16)?;
+                            let cost = l.spans[pair[0] as usize]
+                                .edges
+                                .iter()
+                                .find(|e| e.link == Some(slot as u16))
+                                .map(|e| e.cost as f32 / 1000.);
+                            json!({"id":hop.id,"kind":hop.kind,"from":hop.from,"to":hop.to,"cells":pair,
+                                "bidirectional":hop.bidirectional,"cost":cost,"open":hit.is_none(),"blocked":hit})
+                        }
+                        _ => json!({"id":hop.id,"removed":true}),
+                    }
+                }
                 "blockers" => {
                     let id = &v.moved()[k];
                     let b = p.body(id).unwrap();

@@ -74,7 +74,7 @@ The optional `relief` adds 0–32 metres of procedural variation after sampling 
 
 Choose 8, 16, 32, 64 or 128 `segments` per edge. The default is 32. Spacing equals `size / segments` and must be 0.25–128 m. Select a sufficiently fine spacing for narrow trails and sharp height changes. In a 32 m cell with 64 segments the ground spans 96 m, at 0.5 m intervals. The active mesh uses 73,728 triangles and 144 culling clusters. `level.inspect` reports `terrainWindow` with spacing, owners, seam sample count, maximum gap, vertex and triangle costs, and raw height bytes. That byte count excludes path samples, GPU buffers and level assets.
 
-Water bodies, weather, detailed surface bindings and lights still belong to the active level. Coordinate them across matching exits. Use tagged static visuals for individual plants and landmarks. This mode replaces the fixed landscape generator, including its automatic vegetation. Navigation bounds and cross-level routes remain explicit.
+Water bodies, weather, detailed surface bindings and lights still belong to the active level. Coordinate them across matching exits. Use tagged static visuals for individual plants and landmarks. This mode replaces the fixed landscape generator, including its automatic vegetation. Navigation bounds remain explicit. A navigation goal can name a place in another cell with `toLevel`. The follower walks to the boundary and reports which level to load. See [destinations in another level](navigation.md#destinations-in-another-level).
 
 ### Static neighbors and authority
 

@@ -9,15 +9,6 @@ fn grid() -> cells::Grid {
     parse(json!({"size":16,"origins":{"west":[0,0,0],"mid":[1,0,0],"east":[2,0,0],
         "isle":[5,0,0],"attic":[0,1,0]}}))
 }
-fn place(level: &str) -> cells::Plan {
-    let grid = grid();
-    cells::Plan {
-        origin: grid.origins[level],
-        grid,
-        neighbors: vec![],
-        owners: Default::default(),
-    }
-}
 /// Bounds that reach two metres into the neighbours on either side.
 fn field() -> Config {
     parse(json!({"bounds":[-10,-8,10,8]}))
@@ -56,7 +47,7 @@ fn leg(
 /// Walk the three cells in turn, swapping by hand where the script would.
 fn trek(restore: u32) -> (Vec<Value>, String) {
     let t = flat();
-    let goal = json!({"to":[3,0,-4],"level":"east"});
+    let goal = json!({"to":[3,0,-4],"toLevel":"east"});
     let mut hash = blake3::Hasher::new();
     let mut reports = vec![];
     let mut at = [-5., 0.9, 0.];
@@ -68,12 +59,12 @@ fn trek(restore: u32) -> (Vec<Value>, String) {
             wall(&mut p, "fence", BodyKind::Static, [0., 1., -3.], [0.2, 1., 5.]);
         }
         let m = Mesh::bake(&field(), &t, -2., &p).unwrap();
-        let plan = place(level);
-        let frame = Frame { level: Some(level), cells: Some(&plan) };
+        let plan = grid();
+        let frame = Frame { level: Some(level), grid: Some(&plan) };
         let r = leg(&m, &t, &mut p, &frame, &goal, restore, &mut hash);
         let here = p.pose("hero").unwrap().translation;
         if let Some(next) = r["handoff"]["level"].as_str() {
-            at = plan.grid.rebase(level, next, here).unwrap();
+            at = plan.rebase(level, next, here).unwrap();
         }
         reports.push(json!({"level":level,"at":here,"report":r}));
     }
@@ -86,7 +77,7 @@ fn a_route_to_another_cell_crosses_each_boundary_in_turn() {
     let (west, mid, east) = (&legs[0], &legs[1], &legs[2]);
     assert_eq!(west["report"]["status"], "handoff", "{west}");
     assert_eq!(west["report"]["handoff"]["level"], "mid");
-    assert_eq!(west["report"]["level"], "east");
+    assert_eq!(west["report"]["toLevel"], "east");
     // Held just past the side of the cell, on ground both levels bake.
     let x = west["at"][0].as_f64().unwrap();
     assert!(x > 8. && x < 8.5, "{west}");
@@ -111,54 +102,54 @@ fn a_partial_route_names_the_level_that_takes_over() {
     let mut p = Physics::default();
     walker(&mut p, "hero", -5., 0.);
     let m = Mesh::bake(&field(), &t, -2., &p).unwrap();
-    let plan = place("west");
-    let frame = Frame { level: Some("west"), cells: Some(&plan) };
+    let plan = grid();
+    let frame = Frame { level: Some("west"), grid: Some(&plan) };
     let ask = |v: Value| m.route_in(&t, &p, &parse(v), MAX_EXPANSIONS, &frame);
-    let r = ask(json!({"actor":"hero","to":[3,0,-4],"level":"east"})).unwrap();
+    let r = ask(json!({"actor":"hero","to":[3,0,-4],"toLevel":"east"})).unwrap();
     assert_eq!(r["reachable"], true, "{r}");
     assert_eq!(r["partial"], true);
-    assert_eq!(r["level"], "east");
+    assert_eq!(r["toLevel"], "east");
     assert_eq!(r["handoff"]["level"], "mid");
     let path: Vec<Point> = parse(r["path"].clone());
     let end = *path.last().unwrap();
     assert!(end[0] > 8. && end[0] < 8.5, "{r}");
     assert_eq!(r["handoff"]["exit"], json!(end));
     // A goal in the loaded level is an ordinary route.
-    let home = ask(json!({"actor":"hero","to":[3,0,-4],"level":"west"})).unwrap();
+    let home = ask(json!({"actor":"hero","to":[3,0,-4],"toLevel":"west"})).unwrap();
     assert_eq!(home["reachable"], true);
     assert!(home["partial"].is_null() && home["handoff"].is_null(), "{home}");
     // No level owns the cell on the way to the isle. One straight up or
     // down has no side to leave by.
     let mut q = Physics::default();
     walker(&mut q, "hero", 0., 0.);
-    let east = place("east");
-    let frame = Frame { level: Some("east"), cells: Some(&east) };
-    for level in ["isle", "attic"] {
-        let plan = if level == "isle" { &east } else { &plan };
-        let frame = Frame { level: frame.level.filter(|_| level == "isle").or(Some("west")), cells: Some(plan) };
+    for (here, level) in [("east", "isle"), ("west", "attic")] {
+        let frame = Frame { level: Some(here), grid: Some(&plan) };
         let r = m
-            .route_in(&t, &q, &parse(json!({"actor":"hero","to":[0,0,0],"level":level})), MAX_EXPANSIONS, &frame)
+            .route_in(&t, &q, &parse(json!({"actor":"hero","to":[0,0,0],"toLevel":level})), MAX_EXPANSIONS, &frame)
             .unwrap();
         assert_eq!(r["reachable"], false, "{r}");
         assert_eq!(r["reason"], "noExit", "{r}");
     }
+    assert_eq!(
+        frame.exits().unwrap(),
+        json!({"level":"west","size":16,"sides":{"-x":null,"-z":null,"+x":"mid","+z":null}})
+    );
     // A wall along the facing side closes it.
     let mut shut = p.clone();
     wall(&mut shut, "rampart", BodyKind::Static, [7., 1., 0.], [0.2, 1., 8.]);
     let walled = Mesh::bake(&field(), &t, -2., &shut).unwrap();
-    let frame = Frame { level: Some("west"), cells: Some(&plan) };
     let r = walled
-        .route_in(&t, &shut, &parse(json!({"actor":"hero","to":[3,0,-4],"level":"east"})), MAX_EXPANSIONS, &frame)
+        .route_in(&t, &shut, &parse(json!({"actor":"hero","to":[3,0,-4],"toLevel":"east"})), MAX_EXPANSIONS, &frame)
         .unwrap();
     assert_eq!((&r["reachable"], &r["reason"]), (&json!(false), &json!("noExit")), "{r}");
     for (bad, message) in [
-        (json!({"actor":"hero","to":[0,0,0],"level":"nowhere"}), "unknown navigation level"),
-        (json!({"actor":"hero","to":[0,0,0],"exit":[1,0,1]}), "needs the level"),
+        (json!({"actor":"hero","to":[0,0,0],"toLevel":"nowhere"}), "unknown navigation level"),
+        (json!({"actor":"hero","to":[0,0,0],"exit":[1,0,1]}), "needs toLevel"),
     ] {
         assert!(ask(bad).unwrap_err().contains(message));
     }
     let e = m
-        .route(&t, &p, &parse(json!({"actor":"hero","to":[0,0,0],"level":"east"})), MAX_EXPANSIONS)
+        .route(&t, &p, &parse(json!({"actor":"hero","to":[0,0,0],"toLevel":"east"})), MAX_EXPANSIONS)
         .unwrap_err();
     assert!(e.contains("play.levels"), "{e}");
 }
@@ -169,8 +160,8 @@ fn an_authored_exit_joins_levels_that_share_no_grid() {
     let mut p = Physics::default();
     walker(&mut p, "hero", -5., 0.);
     let m = Mesh::bake(&field(), &t, -2., &p).unwrap();
-    let frame = Frame { level: Some("yard"), cells: None };
-    let goal = json!({"to":[1,0,1],"level":"cellar","exit":[4.25,0,2.25]});
+    let frame = Frame { level: Some("yard"), grid: None };
+    let goal = json!({"to":[1,0,1],"toLevel":"cellar","exit":[4.25,0,2.25]});
     let mut hash = blake3::Hasher::new();
     let r = leg(&m, &t, &mut p, &frame, &goal, 0, &mut hash);
     assert_eq!(r["status"], "handoff", "{r}");
@@ -178,19 +169,19 @@ fn an_authored_exit_joins_levels_that_share_no_grid() {
     assert!(r["handoff"]["remaining"].is_null(), "{r}");
     assert!(dist(p.pose("hero").unwrap().translation, [4.25, 0., 2.25]) < 0.1);
     // In the cellar the same goal is an ordinary one, and the exit is unused.
-    let frame = Frame { level: Some("cellar"), cells: None };
+    let frame = Frame { level: Some("cellar"), grid: None };
     let r = leg(&m, &t, &mut p, &frame, &goal, 0, &mut hash);
     assert_eq!(r["status"], "arrived", "{r}");
     assert!(dist(p.pose("hero").unwrap().translation, [1., 0., 1.]) < 0.1);
-    let frame = Frame { level: Some("yard"), cells: None };
-    let goals: BTreeMap<String, Goal> = parse(json!({"hero":{"to":[1,0,1],"level":"cellar"}}));
+    let frame = Frame { level: Some("yard"), grid: None };
+    let goals: BTreeMap<String, Goal> = parse(json!({"hero":{"to":[1,0,1],"toLevel":"cellar"}}));
     let e = Agents::default().travel(&m, &t, &p, 1, &goals, &frame).unwrap_err();
     assert!(e.contains("needs an exit"), "{e}");
 }
 
 const TREK: &str = r#"return {step(f){
     const nav=f.actors.hero.navigation
-    const out={actors:{hero:{navigate:{to:[3,0,-4],level:"east"}}}}
+    const out={actors:{hero:{navigate:{to:[3,0,-4],toLevel:"east"}}}}
     if(nav&&nav.status==="handoff"&&!f.level.pending)
         out.level={to:nav.handoff.level,carry:{entities:["hero"],rebase:true}}
     return out

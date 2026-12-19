@@ -316,6 +316,13 @@ impl Config {
             return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096, rebakePerTick 0–1024".into());
         }
         self.avoidance.validate()?;
+        // A volume sizes its own lattice, so check it before counting cells.
+        for (name, profile) in &self.profiles {
+            if !valid_id(name) {
+                return Err(format!("invalid navigation profile {name}"));
+            }
+            profile.validate().map_err(|e| format!("{name}: {e}"))?;
+        }
         let grid = bake::Grid::new(self);
         let cells = self
             .profiles
@@ -329,12 +336,6 @@ impl Config {
             return Err(
                 "navigation exceeds 65536 grid cells across profiles or 1024 along an axis".into(),
             );
-        }
-        for (name, profile) in &self.profiles {
-            if !valid_id(name) {
-                return Err(format!("invalid navigation profile {name}"));
-            }
-            profile.validate().map_err(|e| format!("{name}: {e}"))?;
         }
         if self.links.len() > MAX_LINKS || self.blockers.len() > 512 {
             return Err("navigation supports 64 links and 512 additional live blockers".into());

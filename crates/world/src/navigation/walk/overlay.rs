@@ -54,7 +54,7 @@ impl Mesh {
                 profile: q.profile.clone(),
                 to,
                 budget: q.budget,
-                level: None,
+                to_level: None,
                 exit: None,
             };
             let route = self.route(terrain, physics, &request, MAX_EXPANSIONS)?;

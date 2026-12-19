@@ -35,7 +35,7 @@ pub struct Goal {
     pub priority: f32,
     /// The level `to` is in, when it may not be the loaded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub level: Option<String>,
+    pub to_level: Option<String>,
     /// Where to leave the loaded level, in place of the edge of its bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<Point>,
@@ -47,7 +47,7 @@ impl Goal {
             || !(0.02..=18.).contains(&self.speed)
             || !(0.002..=1.).contains(&self.acceptance)
             || !(0.01..=100.).contains(&self.priority)
-            || self.level.as_deref().is_some_and(|id| !valid_id(id))
+            || self.to_level.as_deref().is_some_and(|id| !valid_id(id))
             || self.exit.is_some_and(|p| !finite(p))
         {
             return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m and priority 0.01–100".into());
@@ -125,8 +125,8 @@ impl Agent {
         r["target"] = json!(self.goal.to);
         r["profile"] = json!(self.goal.profile);
         r["speed"] = json!(self.goal.speed);
-        if let Some(level) = &self.goal.level {
-            r["level"] = json!(level)
+        if let Some(level) = &self.goal.to_level {
+            r["toLevel"] = json!(level)
         }
         if !self.steer.is_idle() {
             let s = &self.steer;
@@ -538,7 +538,7 @@ impl Agent {
     ) -> Result<CharacterMove> {
         if self.goal.profile != goal.profile
             || self.goal.to != goal.to
-            || self.goal.level != goal.level
+            || self.goal.to_level != goal.to_level
             || self.goal.exit != goal.exit
         {
             // A new destination in mid-air still has to come down first.
@@ -854,7 +854,7 @@ impl Agents {
                 .entry(id.clone())
                 .or_insert_with(|| Agent::new(goal));
             let budget = mesh.config.expansions_per_tick.saturating_sub(self.spent);
-            let leave = frame.leave(goal.level.as_deref(), goal.exit, goal.to)?;
+            let leave = frame.leave(goal.to_level.as_deref(), goal.exit, goal.to)?;
             let intent = state.step(&view, goal, leave.as_ref(), budget)?;
             self.spent += state.track.expansions;
             result.insert(id.clone(), intent);

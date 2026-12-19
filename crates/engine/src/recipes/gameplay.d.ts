@@ -26,9 +26,10 @@ interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolea
 interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
 interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, maxSlides?:number }
 interface Movement { translation:Vec3, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }
-interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number }
+interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number, avoid?:boolean, priority?:number, toLevel?:string, exit?:Vec3 }
 interface Obstruction { reason:string, body?:string, link?:string }
-interface NavigationTrack { status:"planning"|"blocked"|"moving"|"waiting"|"boarding"|"riding"|"departing"|"arrived", phase:"ground"|"board"|"ride"|"depart", target:Vec3, profile:string, speed:number, link:string|null, next:Vec3|null, navigationRevision:string, blocked:Obstruction|null, invalidated:Obstruction|null, expansions:number, totalExpansions:number, plans:number, invalidations:number, index:number, points:number, stuck:number }
+interface NavigationHandoff { level:string, exit:Vec3, remaining?:number }
+interface NavigationTrack { status:"planning"|"blocked"|"moving"|"waiting"|"boarding"|"riding"|"departing"|"jumping"|"dropping"|"climbing"|"falling"|"handoff"|"arrived", phase:"ground"|"board"|"ride"|"depart"|"hop"|"fall", handoff?:NavigationHandoff, toLevel?:string, target:Vec3, profile:string, speed:number, link:string|null, next:Vec3|null, navigationRevision:string, blocked:Obstruction|null, invalidated:Obstruction|null, expansions:number, totalExpansions:number, plans:number, invalidations:number, index:number, points:number, stuck:number }
 interface WheelAction { mount?:Vec3, axis?:Vec3, forward?:Vec3, radius?:number, restLength?:number, stiffness?:number, damping?:number, friction?:number, drive?:number, brake?:number }
 interface WheelContact { hit:SceneHit|null, center:Vec3, compression:number, forwardSpeed:number, lateralSpeed:number, force:Vec3 }
 interface MassProperties { mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, autoInertia?:boolean, keep?:"velocity"|"momentum" }
