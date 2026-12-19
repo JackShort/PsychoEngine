@@ -493,6 +493,7 @@ function receive({data:d}){
         lastSaved=storedSave.tick
       }
       audio=new Mixer(audioConfig(game.play?.audio,presentation.audio),prefs,build,(str,ms)=>{caption=str;captionUntil=now()+(ms||2000)},d.audioModule,game.play?.plugins)
+      {const mixer=audio;mixer.graphLoad?.then(()=>{if(mixer.occlusion)send('acoustics',{config:mixer.occlusion})})}
       prepareOutput()
       break
    }
@@ -530,7 +531,7 @@ function receive({data:d}){
       hud=d.hud
       if(d.all)cameraArm=undefined
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
-      audio?.events(d.events||[],hud.tick);break
+      audio?.events(d.events||[],hud.tick);audio?.acoustics(d.acoustics);break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)

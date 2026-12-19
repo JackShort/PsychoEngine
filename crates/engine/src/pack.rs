@@ -292,7 +292,8 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        files.insert("main.mjs".into(),main);
    }else{files.remove("platform.mjs");files.remove("resolution.mjs");}
    let audio=crate::audio::linked(p, &crate::audio::effective(p))?;
-   if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true)){
+   // Under graphMix.spatial the stream also plays positional clips.
+   if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true))&&!audio["graphMix"]["spatial"].is_object(){
        files.remove("audio-worklet.mjs");
        files.remove("audio-utf8.mjs");
    }
