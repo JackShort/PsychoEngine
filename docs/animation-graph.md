@@ -273,7 +273,7 @@ return {step}
 
 Three rules keep the result predictable.
 
-- The physics pose applies last, after layers, look targets, IK and joint writes. At full weight a supplied bone is exactly where physics put it. The blend is a shortest-arc rotation and a straight line for position, in the frame of the bone's final parent.
+- The physics pose applies last, after layers, look targets, IK and joint writes. At full weight a supplied bone sits where physics put it. The blend is a shortest-arc rotation and a straight line for position, in the frame of the bone's final parent.
 - Bones are in world space, so moving the actor does not move a simulated or frozen body. Move the actor to `recovery.position` on the tick after letting go, and turn it by `heading` if the get-up clips need a direction. Keep the actor near the body while it is simulated, because bounds, shadows and cameras follow the actor.
 - The graph keeps running under a ragdoll. Its clocks, transitions, events and `rootDelta` continue. Enter a quiet state when the ragdoll starts, or ignore `rootDelta` while `phase` is `simulated`.
 
