@@ -23,6 +23,7 @@ mod lamps;
 mod shadows;
 mod rig;
 #[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod lens;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod stereo;
 use wasm_bindgen::prelude::*;
 use world::{Command,Project,Run,Recording,PLAYER_NONE};
 use serde_json::{json,Value};

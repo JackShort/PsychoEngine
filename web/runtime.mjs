@@ -33,6 +33,21 @@ function seatViews(data,sample,alpha){
   }
   return views
 }
+// Headset eyes for this frame, or null. The planar renderer draws one camera.
+let stereoRefused=false,stereoCopy=null
+function headset(data){
+  if(!data.stereo)return null
+  if(renderer.viewLayout)return data.stereo
+  if(!stereoRefused)send('notice',{reason:'A headset needs the spatial renderer.'})
+  stereoRefused=true
+  return null
+}
+function copyEyes(){
+  stereoCopy??=new OffscreenCanvas(output.width,output.height)
+  if(stereoCopy.width!==output.width||stereoCopy.height!==output.height){stereoCopy.width=output.width;stereoCopy.height=output.height}
+  stereoCopy.getContext('2d',{alpha:false}).drawImage(output,0,0)
+  return stereoCopy.transferToImageBitmap()
+}
 function resolveArm(lens,opts,menu){
   if(!lens?.arm||menu){armActive=false;return}
   delete opts.arm
@@ -544,11 +559,18 @@ async function render(data) {
   const opts = {...lens, ...sample?.lighting, scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
-  const views=seatViews(data,sample,alpha)
+  // Headset eyes sit at the game camera, after the spring arm has placed it.
+  const stereo=headset(data)
+  const views=stereo?[]:seatViews(data,sample,alpha)
   if(views.length)opts.views=views
+  if(stereo)opts.stereo=stereo
   const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
+  // The page copies the eyes into the headset layer. Chromium 147 crashes
+  // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
+  // canvas. The page's own canvas keeps the frame as a mirror.
+  const image=stereo?copyEyes():null
   if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
   const submitted=now()
   // The complete coarse scene is already present. Wait for the opening
@@ -575,9 +597,9 @@ async function render(data) {
   }
   const feedback=interfacePack?renderer.interface_feedback():null
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
-      ...(cameraArm&&{cameraArm}),...(views.length&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),
+      ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
-      detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},[matrix.buffer])
+      detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
 }
 function checkpoint(id) {
   if (!g) return

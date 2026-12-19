@@ -1,4 +1,4 @@
-# Controllers, split screen and multi-view rendering
+# Controllers, split screen, multi-view rendering and stereo
 
 This page covers several controllers on one machine, controller rumble from gameplay, rendering one committed frame from several cameras, local split-screen play and stereo output.
 
@@ -164,6 +164,62 @@ Limits of this version:
 - The keyboard always plays player one. There is no keyboard layout for a second player.
 - A film sequence, an explicit presentation camera and the planar renderer show one view. While views are shown, a spring-arm request on `camera` is not solved.
 
+## Stereo (WebXR)
+
+A portable game can show its camera in a WebXR headset. No headset was attached while this was built. Everything below was tested with a simulated headset in desktop Chromium, as described under [What has not run on a device](#what-has-not-run-on-a-device).
+
+### Entering and leaving
+
+Browsers open a headset session only after a user gesture. A game offers a button that sends the platform command:
+
+```js
+command("xr")              // open a session
+command("xr", {exit: true}) // close it
+```
+
+`ui.game.display.xr` tells the interface whether the browser reports an immersive headset (`supported`) and whether a session is open (`active`). A page that embeds the player can call `enterXR()` and `exitXR()` from the player module instead. `inspect().xr` reports support, the last error and the session's frame counts.
+
+A session opens only during play or replay. The 2D interface is not drawn in the headset, so pausing, a result screen or the menu ends the session and the page draws as before. Keys, controllers and the interface's logic keep working while the headset is in use, so Escape still pauses.
+
+### How a frame reaches the headset
+
+The session exists on the page, and the WebGPU device lives in the game worker. A WebXR session cannot be moved to a worker, and wgpu cannot request an XR-compatible adapter. The WebXR/WebGPU binding (`XRGPUBinding`) therefore cannot be used, and the player takes this path instead:
+
+1. On each headset frame the page reads the viewer pose. Each eye becomes a position, an orientation and frustum edges, taken from the eye's projection matrix.
+2. The worker draws the eyes side by side as views of one frame, at the size of the headset's WebGL layer up to 4096 pixels on a side. The scene is resolved within a budget like the page's and then upscaled.
+3. The worker copies the picture through a 2D canvas into an `ImageBitmap` and sends it to the page. The page's own canvas keeps the frame as a mirror.
+4. The page uploads the picture to a WebGL 2 texture and copies it into the session's layer. The copy flips the picture, because WebGL rows start at the bottom.
+
+The page asks for a new picture only after the last one arrives. A slow frame shows the previous picture again, and the headset's compositor corrects only for head rotation since that picture was drawn.
+
+The 2D canvas step works around a Chromium 147 crash. Uploading a bitmap taken from a WebGPU canvas into WebGL kills the page.
+
+### Where the eyes are
+
+The session's `local` reference space is placed at the game camera's eye and turned to the camera's heading. Its up direction stays the world's up, so the horizon is level whatever the camera's pitch or roll, and the head's own pose is added to it. Each eye looks at the camera's focus distance. A spring arm on the camera still places it before the eyes are added.
+
+The renderer's `stereo` draw option takes one entry per eye, up to four. It replaces `views`:
+
+| Field | Meaning |
+|---|---|
+| `position` | Metres in the reference space, within 1 km. |
+| `orientation` | Unit quaternion `[x, y, z, w]` in the reference space. |
+| `tangents` | Frustum edges at unit distance: left, right, bottom, top. |
+| `rect` | Left, top, width and height of the eye's part of the picture, as fractions. |
+
+A headset frame has no depth of field and no motion blur, whatever the grade asks for. Interface nodes anchored in the world are hidden, as for any frame with several views.
+
+### What has not run on a device
+
+These were tested only with a simulated `navigator.xr` and `XRWebGLLayer` in headless Chromium 147 on Apple Metal, with fixed eye poses:
+
+- a real headset's poses, projections, frame rate and latency, and how comfortable the result is;
+- the browser's consent prompt, and whether the user gesture behind `command("xr")` is still valid when the command reaches the page;
+- the upload of the worker's picture into a real headset layer, on Quest Browser or another headset browser;
+- cost at headset resolutions, for example two 1832 by 1920 eyes.
+
+Headset controllers are not read. WebXR input sources are not mapped to game input, so a player in the headset uses the keyboard or a gamepad.
+
 ## Tests
 
 Run these from the repository root. `./scripts/with-env` finds the local Node, Playwright and Chromium.
@@ -171,8 +227,8 @@ Run these from the repository root. `./scripts/with-env` finds the local Node, P
 ```bash
 ./scripts/with-env cargo test --locked -p world --lib -- arcade::haptics arcade::seats
 ./scripts/with-env cargo test --locked -p interface --lib controls
-./scripts/with-env cargo test --locked -p player --lib lens
-./scripts/with-env node --test tests/pads.test.mjs
+./scripts/with-env cargo test --locked -p player --lib -- lens stereo
+./scripts/with-env node --test tests/pads.test.mjs tests/xr.test.mjs
 ```
 
 The browser tests need the player built into `target/client` and three web exports under `target/`: the Four Banners battle demo as `demo`, and exports of `tests/fixtures/bench-courtyard.psy` and `tests/fixtures/bench-canopy.psy` as `bench-courtyard` and `bench-canopy`.
@@ -181,7 +237,10 @@ The browser tests need the player built into `target/client` and three web expor
 ./scripts/with-env scripts/wasm.sh web
 ./scripts/with-env node tests/views.mjs
 ./scripts/with-env node tests/views.mjs --content=demo --apart=50 --out=target/views-demo
+./scripts/with-env node tests/stereo.mjs
 ```
+
+`tests/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard` and compares each eye with the same eye drawn alone.
 
 `tests/view-baseline.mjs` compares single-view images and timing with an earlier build. Build that build's player into `target/client-baseline` first, then save its images and compare.
 
@@ -202,4 +261,10 @@ REPORT=target/couch ./scripts/with-env node tests/couch.mjs
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.psy --engine target/release/engine --out target/split
 REPORT=target/split ./scripts/with-env node tests/split.mjs
+```
+
+`tests/headset.mjs` opens a simulated headset session on the same export. It checks the eye layout, that the layer holds the worker's picture upright, that the 2D interface stays out of it, that input still reaches the game, and that pausing closes the session.
+
+```bash
+REPORT=target/split ./scripts/with-env node tests/headset.mjs
 ```

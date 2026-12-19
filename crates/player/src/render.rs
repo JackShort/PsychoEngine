@@ -41,12 +41,15 @@ struct Camera{
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
     views:Vec<Lens>,
+    /// Headset eyes in the session's reference space, placed at eye and
+    /// target. Draws one view per eye and replaces `views`.
+    stereo:Vec<crate::stereo::Eye>,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
       grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![]}}
+      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![]}}
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
@@ -516,7 +519,14 @@ impl Renderer{
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
       let mut camera:Camera=world::parse_json(options).map_err(err)?;
-      let lenses=std::mem::take(&mut camera.views);
+      // A headset frame has no depth of field or motion blur, and its 2D
+      // interface runs without being drawn.
+      let stereo=!camera.stereo.is_empty();
+      if stereo&&(!camera.views.is_empty()||self.film.is_some()){return Err(err("stereo replaces views and needs a live presentation"))}
+      let lenses=if stereo{
+          camera.optics=None;
+          crate::stereo::place(&camera.stereo,camera.eye,camera.target).map_err(err)?
+      }else{std::mem::take(&mut camera.views)};
       if let Some(first)=lenses.first(){
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
       }
@@ -617,7 +627,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
           prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
-          motion_ctrl:if offline{Vec4::ZERO}else{grade.motion_blur_params(lens)},
+          motion_ctrl:if offline||stereo{Vec4::ZERO}else{grade.motion_blur_params(lens)},
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -723,6 +733,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          // UI and pointer projection use the stable camera after temporal resolve.
          // Only scene-depth reads need the current jitter in texture coordinates.
          layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];
+         layer.hidden=stereo;
          layer.record(game,&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,interface_clip.to_cols_array(),camera.alpha,self.clock.as_ref().filter(|_|camera.debug==0).map(|c|c.render(10)))?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1))}else{None};

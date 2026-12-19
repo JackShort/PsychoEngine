@@ -4,6 +4,7 @@ import {PadHub,Haptics,ActionQueue,PlayCursor} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence} from './resolution.mjs'
+import {Stereo,support as headsetSupport} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
@@ -30,6 +31,8 @@ const input=new ActionQueue((source,binding,down,value)=>{
 }),pads=new PadHub(),haptics=new Haptics(pads),levelMetrics=[]
 haptics.enabled=preference('game.input.haptics')!=='off'
 let bindingState={mode:'default'},focused=true
+// A WebXR session, while one is open. Its frames replace the page's.
+let stereo=null,stereoWait=null,xr={supported:false,active:false}
 const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
 let releasedAt=-Infinity
@@ -92,6 +95,8 @@ function route(event){
 }
 function change(next){
   if(phase!==next){if(next!=='playing'){cursor.release();haptics.stop()}
+    // The 2D interface is not drawn in a headset, so menus end the session.
+    if(next!=='playing'&&next!=='replay')stereo?.stop().catch(e=>{xr={...xr,error:e.message}})
     resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick);resetInput();cut=true;previous=0}
 }
 // Audio initialization can take hundreds of milliseconds on the first click.
@@ -328,6 +333,10 @@ function command(c){
        }else camera=baseCamera
        cut=!!d.cut;break
     }
+    case 'xr':
+       if(d.exit)stereo?.stop().catch(e=>{xr={...xr,error:e.message}})
+       else enterXR().catch(()=>{})
+       break
     case 'select':selection=(d.ids||[]).filter(x=>Number.isInteger(x)&&x>=0).slice(0,256);break
     case 'order':
        if(phase==='playing'){const id=nextId++;send('order',{id,command:{seat:hud.seat,id:'action-'+id,...d}})}
@@ -578,9 +587,11 @@ function receive({data:d}){
         restoring=false;previous=0;persistence={...persistence,error:d.reason}
       }else sample(errors,d.reason)
       break
-   case 'skip':busy=false;break
+   // A skip answers the one frame in flight.
+   case 'skip':busy=false;settleStereo(stereoWait?.sequence,null);break
    case 'frame':{
       busy=false
+      settleStereo(d.sequence,d.stereo)
       if(!frame||d.sequence!==frame.sequence)break
       cameraArm=d.cameraArm
       const arrival=now()
@@ -623,12 +634,18 @@ function receive({data:d}){
 let busyCallbacks=0,heldCallbacks=0
 function loop(time){
  requestAnimationFrame(loop)
+ // An open headset session paces frames itself.
+ if(!stereo)step(time)
+}
+// One frame request, with headset eyes when `eyes` is given. Returns its
+// sequence number, or 0 when no frame was requested.
+function step(time,eyes){
  const scan=time-lastDisplay;lastDisplay=time
  cadence.callback(scan)
- if(!ready||restoring||document.hidden){busyCallbacks=heldCallbacks=0;return}
- if(busy){busyCallbacks++;return}
+ if(!ready||restoring||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
+ if(busy){busyCallbacks++;return 0}
  const active=phase==='playing'||phase==='replay'
- if(!cadence.due(time,active,events.length>0)){heldCallbacks++;return}
+ if(!cadence.due(time,active,events.length>0)){heldCallbacks++;return 0}
  const ms=previous?time-previous:0
  if(previous&&active)sample(intervals,ms,180)
  previous=time
@@ -650,13 +667,55 @@ function loop(time){
  busyCallbacks=heldCallbacks=0
  const activeInput=phase==='playing'?values:undefined
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
-    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
- const args={width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
+    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected,xr:{supported:xr.supported,active:xr.active}},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+ const shape=eyes?headsetShape(eyes.size):view
+ const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
     interface:{model,viewport:view.viewport,timeMs:time,events:ui},
-    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion}
+    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false
+ return sequence
 }
+// The worker draws at the headset layer's size, within the texture limit,
+// and resolves the scene within a budget like the page's.
+function headsetShape([w,h]){
+ const k=Math.min(1,4096/w,4096/h)
+ const width=Math.max(64,Math.round(w*k)),height=Math.max(48,Math.round(h*k))
+ const s=Math.min(1,Math.sqrt((profile==='compact'?1.3e6:2.6e6)/(width*height)))
+ return {width,height,resolveWidth:Math.max(64,Math.round(width*s)),resolveHeight:Math.max(48,Math.round(height*s))}
+}
+function settleStereo(sequence,image){
+ if(stereoWait?.sequence===sequence){stereoWait.resolve(image||null);stereoWait=null}
+ else image?.close()
+}
+// Open an immersive session. Browsers require a user gesture, so call it from
+// an input handler or the `xr` platform command of a button.
+export async function enterXR(options={}){
+ if(stereo||xr.starting)return xr
+ const session=new Stereo({
+   render:(eyes,size,time)=>{
+     const sent=step(time,{eyes,size})
+     return sent?new Promise(resolve=>{stereoWait={sequence:sent,resolve}}):null
+   },
+   onEnd:()=>{
+     stereo=null;cut=true;previous=0
+     stereoWait?.resolve(null);stereoWait=null
+     xr={...xr,active:false,last:session.inspect()}
+   }})
+ try{
+   if(!ready||!(phase==='playing'||phase==='replay'))throw Error('A headset session starts during play.')
+   // The page keeps drawing while the browser asks the player for consent.
+   xr={...xr,starting:true}
+   await session.start(navigator.xr,options)
+   stereo=session;cut=true;previous=0
+   xr={...xr,starting:false,active:true,error:undefined}
+ }catch(e){
+   xr={...xr,starting:false,active:false,error:e.message}
+   throw e
+ }
+ return xr
+}
+export async function exitXR(){await stereo?.stop()}
 export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
@@ -664,6 +723,7 @@ export function inspect(){
     persistence,metrics:{load:latestMetrics,resolution:resolution.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
+    xr:{...xr,...(stereo&&{session:stereo.inspect()})},
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
     audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:pads.connected,pads:pads.inspect(),haptics:haptics.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
 }
@@ -675,6 +735,7 @@ try{
  worker.addEventListener('message',receive)
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
+ headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
  send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale},[canvas])
  requestAnimationFrame(loop)
 }catch(e){fatal(e.message)}
