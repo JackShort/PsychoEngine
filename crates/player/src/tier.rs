@@ -85,7 +85,7 @@ impl Tier {
         if self.compact() { 256 } else { 512 }
     }
     /// Bytes of the virtual material tile cache. Compact and Mobile keep the
-    /// 256 array path, which holds every material whole in 16.8 MiB.
+    /// 256 array path, which holds every material whole.
     pub fn virtual_budget(self) -> usize {
         if self.compact() { 0 } else { 64 * 1024 * 1024 }
     }
