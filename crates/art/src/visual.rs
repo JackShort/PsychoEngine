@@ -481,6 +481,14 @@ pub struct Finish {
     /// height. Zero leaves the surface flat.
     #[serde(skip_serializing_if = "is_zero")]
     pub height: f32,
+    /// A second layer's colour and response maps, laid over `texture` where
+    /// the relief map's mask lets them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer_map: Option<u32>,
+    /// How far the relief's height draws the second layer into hollows
+    /// first, and how sharp its edge is, each 0 to 1.
+    #[serde(skip_serializing_if = "is_zero_pair")]
+    pub layer_edge: [f32; 2],
     /// Linear mean radiance multiplier. Older packages can recover this from
     /// the base tile when loading a model with a mapped emissive channel.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -502,6 +510,8 @@ impl Default for Finish {
             emissive_map: None,
             relief_map: None,
             height: 0.,
+            layer_map: None,
+            layer_edge: [0.; 2],
             emissive_average: None,
             cutoff: 0.,
             blend: false,
@@ -509,6 +519,9 @@ impl Default for Finish {
             average: [1.; 3],
         }
     }
+}
+fn is_zero_pair(v: &[f32; 2]) -> bool {
+    *v == [0.; 2]
 }
 fn is_zero(v: &f32) -> bool {
     *v == 0.

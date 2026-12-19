@@ -8,6 +8,11 @@
 //! | colour | occlusion | blend mask | 255 | height, 255 at the top |
 //! | response | anisotropy X | anisotropy Y | anisotropy strength | 255 |
 //!
+//! The mask says where a second layer covers the material: none at 0, all at
+//! 1. The material's `Layer` names that layer's slot, and its edge: how far
+//! the height draws the second layer into the hollows first, and how sharp
+//! the edge is.
+//!
 //! The shader squares colour channels as it reads them, so occlusion and the
 //! mask are stored as square roots. Height and the response slice are linear,
 //! and the height and fourth response channel travel without loss. The
@@ -34,13 +39,23 @@ pub fn texel(occlusion: f32, mask: f32, height: f32, direction: [f32; 2], streng
     )
 }
 
+/// Steps of a second layer's edge settings in the link word.
+pub const EDGE_STEPS: f32 = 15.;
+
 /// The word the player keeps for a material slot: the relief slot plus one
-/// in the low byte, zero for none, and the height range in quarter
-/// millimetres in the next byte. Match `relief_link` in main.wgsl.
+/// in the low byte, zero for none, the height range in quarter millimetres
+/// in the next byte, the second layer's slot plus one in the third, and its
+/// edge's height and sharpness in the top two nibbles. Match `relief_link`
+/// in main.wgsl.
 pub fn link(layer: &Layer) -> u32 {
     let Some(slot) = layer.relief else { return 0 };
     let steps = layer.height.map_or(0, |h| (h / HEIGHT_STEP_M).round().clamp(0., 255.) as u32);
-    (slot + 1).min(255) | steps << 8
+    let nibble = |v: f32| (v.clamp(0., 1.) * EDGE_STEPS).round() as u32;
+    let second = layer.layer.map_or(0, |l| {
+        let [height, sharpness] = layer.layer_edge.unwrap_or([0., 0.5]);
+        (l + 1).min(255) << 16 | nibble(height) << 24 | nibble(sharpness) << 28
+    });
+    (slot + 1).min(255) | steps << 8 | second
 }
 
 #[cfg(test)]
@@ -61,5 +76,15 @@ mod tests {
         assert_eq!(link(&layer(Some(4), None)), 5);
         assert_eq!(link(&layer(Some(4), Some(0.012))), 5 | 48 << 8);
         assert_eq!(link(&layer(Some(127), Some(1.))) >> 8, 255);
+    }
+    #[test]
+    fn the_link_word_holds_a_second_layer_and_its_edge() {
+        let base = Layer { relief: Some(4), height: Some(0.012), ..Default::default() };
+        let second = Layer { layer: Some(9), layer_edge: Some([0.6, 1.]), ..base.clone() };
+        assert_eq!(link(&second), 5 | 48 << 8 | 10 << 16 | 9 << 24 | 15 << 28);
+        // No relief map, no mask, so no second layer.
+        assert_eq!(link(&Layer { relief: None, ..second.clone() }), 0);
+        // Without its edge the layer follows the mask alone, half sharp.
+        assert_eq!(link(&Layer { layer_edge: None, ..second }) >> 24, 8 << 4);
     }
 }
