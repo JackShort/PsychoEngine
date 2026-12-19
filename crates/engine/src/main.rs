@@ -63,6 +63,9 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
 "#;
 
 fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<Value>>{
+    if raw.as_slice()==["__audio"]{
+        engine::audio::isolated::serve()?;return Ok(None)
+    }
     #[cfg(unix)]
     if raw.as_slice()==["__pe_activation_guard"]{
         installation::activation_guard()?;

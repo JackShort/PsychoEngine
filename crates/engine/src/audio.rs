@@ -12,6 +12,7 @@ use world::{
     audio::{self, Bank, Request},
 };
 pub(crate) mod budget;
+pub mod isolated;
 pub(crate) mod stream;
 mod take;
 
