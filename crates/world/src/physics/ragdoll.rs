@@ -23,6 +23,24 @@ pub struct Bone {
 }
 
 impl Bone {
+    /// Model-space rest poses from parent-relative ones. A parent precedes
+    /// its children.
+    pub fn from_local(bones: &[Self]) -> Result<Vec<Self>> {
+        let mut world: Vec<(V, Q)> = Vec::with_capacity(bones.len());
+        for (i, bone) in bones.iter().enumerate() {
+            let local = (vec(bone.translation), quat(bone.rotation));
+            let pose = match bone.parent {
+                Some(p) if p < i => (world[p].0 + world[p].1 * local.0, (world[p].1 * local.1).normalize()),
+                Some(_) => return Err(format!("Bone {} must follow its parent", bone.name)),
+                None => local,
+            };
+            world.push(pose);
+        }
+        let bones = bones.iter().zip(world);
+        Ok(bones
+            .map(|(bone, (p, q))| Self { translation: arr(p), rotation: turn(q), ..bone.clone() })
+            .collect())
+    }
     /// Rest poses of a rig's nodes. Node scale is ignored.
     pub fn from_rig(rig: &crate::visual::evaluator::Rig) -> Vec<Self> {
         let mut world: Vec<(V, Q)> = Vec::with_capacity(rig.nodes.len());

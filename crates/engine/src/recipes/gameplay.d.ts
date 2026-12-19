@@ -98,6 +98,14 @@ interface ActorChange {
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
 interface Message { name:string, source:string, target:string, sender:Handle|null, data:unknown, tick:number, sequence:number }
 interface Contact { a:string, b:string, me?:Handle, other?:Handle|null, otherId?:string, layer?:number, sensor:boolean, point:Vec3, normal:Vec3, phase:"begin"|"stay"|"end", impulse:number, penetration:number }
+/** A named physics joint at tick start. Angles are radians and lengths metres. */
+interface JointReading { separation:number, angle?:number, travel?:number, swing?:number, twist?:number }
+interface JointSpring { stiffness?:number, damping?:number, rest?:number, maxForce?:number }
+/** Fields of the joint's kind to replace. null removes an optional field. The kind itself cannot change. */
+interface JointChange {
+  motorSpeed?:number, maxTorque?:number, maxForce?:number, limits?:[number,number]|null, spring?:JointSpring|null,
+  swing?:number, twist?:[number,number]|null, target?:Quat|null, distance?:number, length?:number
+}
 interface SoundCursor {
   instance:string, cue:string, tick:number, sourceSample:number, sourceFraction:number, sampleRemainder:number,
   sourceRate:number, frames:number, rate:number, generation:number, revision:number, loop:boolean,
@@ -136,6 +144,7 @@ interface RuntimeTrigger {
 }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
+  joints?:Record<string,JointReading>,
   params?:Data, triggers?:RuntimeTrigger[],
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[]},
   plugins?:Record<string,{plugin:string,value:number,output:number[]}>
@@ -175,7 +184,7 @@ interface CameraArm {
   maxFov?:number
 }
 interface GameChanges {
-  state?:Data, actors?:Record<string,ActorChange>, ui?:Data,
+  state?:Data, actors?:Record<string,ActorChange>, joints?:Record<string,JointChange>, ui?:Data,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,

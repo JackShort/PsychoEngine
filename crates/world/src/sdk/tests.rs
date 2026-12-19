@@ -378,3 +378,40 @@ fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
         "{err}"
     );
 }
+#[test]fn components_read_and_tune_named_joints(){
+    let mut p=build(r#"return {step(f){return {}}}"#,r#"
+    return {
+      onTick(c){
+        const hinge=c.joint("door.hinge")
+        c.state.n=Math.round(hinge.angle*1000)
+        if(c.tick===1)c.tuneJoint("door.hinge",{motorSpeed:2,maxTorque:5})
+        if(c.tick===130&&c.joint("missing")===null)c.tuneJoint("door.hinge",{limits:[0,0.5],maxTorque:0})
+      }
+    }"#,false);
+    let mut play=serde_json::to_value(p.game.play.as_ref().unwrap()).unwrap();
+    play["sdk"]["behaviors"]["motion"]["write"]=json!(["counter","Transform","Body"]);
+    play["sdk"]["behaviors"]["motion"]["state"]=json!({"type":"object","properties":{"n":{"type":"integer","default":0}}});
+    play["physics"]=json!({"gravity":[0,0,0],"joints":[{"id":"door.hinge","a":"door","b":"frame","anchorA":[-0.5,0,0],
+        "kind":{"type":"hinge","axisA":[0,1,0],"axisB":[0,1,0],"limits":[0,1.5]}}]});
+    p.game.play=Some(serde_json::from_value(play.clone()).unwrap());
+    let body=|kind:&str|json!({"kind":kind,"shape":{"type":"box","halfExtents":[0.5,0.05,0.05]},"terrain":false});
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"door","name":"Door","components":{"Transform":{"translation":[0.5,5,0]},"Body":body("dynamic"),
+            "Driver":{"components":{"counter":{}},"bindings":{"move":{"module":"motion"}}}}},
+        {"id":"frame","name":"Frame","components":{"Transform":{"translation":[0,5,0]},"Body":body("static")}}
+    ]})).unwrap();
+    let mut r=run(&p);
+    r.advance(120).unwrap();
+    let angle=|r:&Run|r.state.play.as_ref().unwrap().physics.named_joints()["door.hinge"].angle.unwrap();
+    assert!((angle(&r)-1.5).abs()<0.002,"{}",angle(&r));
+    r.advance(140).unwrap();
+    assert!((angle(&r)-0.5).abs()<0.002,"{}",angle(&r));
+    let end=r.state.digest();
+    r.seek(60).unwrap();r.advance(200).unwrap();assert_eq!(end,r.state.digest());
+    // Without the Body capability the change is refused.
+    play["sdk"]["behaviors"]["motion"]["write"]=json!(["counter","Transform"]);
+    p.game.play=Some(serde_json::from_value(play).unwrap());
+    let error=run(&p).advance(1).unwrap_err();
+    assert!(error.contains("missing write capability for Body"),"{error}");
+}

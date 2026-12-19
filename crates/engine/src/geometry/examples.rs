@@ -46,6 +46,16 @@ pub(crate) fn apply(name: &str, example: &mut Value) {
         "geometry.convex" => example["items"] = json!([{"shape":{"type":"convex",
             "vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],
             "triangles":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]},"mass":2}]),
+        "geometry.ragdoll" => {
+            example["items"] = json!([{"bones":[
+                {"name":"Hips","translation":[0,1,0]},
+                {"name":"Spine","parent":0,"translation":[0,1.15,0]},
+                {"name":"Head","parent":1,"translation":[0,1.55,0]},
+                {"name":"LeftUpLeg","parent":0,"translation":[0.09,0.93,0]},
+                {"name":"LeftLeg","parent":3,"translation":[0.09,0.5,0]},
+                {"name":"LeftFoot","parent":4,"translation":[0.09,0.08,0]}],
+                "options":{"prefix":"hero","mass":70}}])
+        }
         "geometry.collision" => example["items"] = json!([fit]),
         "geometry.generate" => {
             example["recipe"] = json!({"sweep":sweep,"collision":true,"collisionLod":1})
