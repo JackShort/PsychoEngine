@@ -1,0 +1,113 @@
+# Streamed worlds
+
+A streamed world keeps a set of cells live around one or more focus actors and loads and releases cells by distance as they move. All live cells share one physics world, one navigation mesh and one gameplay state in a single floating frame. An actor that walks across a cell boundary keeps its body, controller, handle and script state. No script requests a transition.
+
+Enable streaming with `cells.stream` on a [cell grid](cells.md). Scripted [level transitions](levels.md) still work in a streamed world. `level:{to:"c12_0_-3"}` opens a fresh region at that cell with the usual carry rules.
+
+```json
+"cells": {
+  "size": 32,
+  "origins": {"start": [0, 0, 0], "harbour": [18, 0, -4]},
+  "focus": "hero",
+  "terrain": {"segments": 16, "seed": 9, "relief": 1.2, "ridges": 10},
+  "stream": {
+    "extent": {"min": [-32, 0, -32], "max": [31, 0, 31]},
+    "assign": true,
+    "load": 32, "release": 40, "recenter": 1,
+    "focus": ["courier"],
+    "stamps": [{"id": "crate", "prefab": "crate", "count": 3, "seed": 4, "margin": 2, "spacing": 3, "yaw": true}],
+    "budget": {"maxLive": 25, "loadsPerTick": 4, "maxEntities": 4096, "maxParked": 64},
+    "far": {"cells": 24, "standins": 2048}
+  }
+}
+```
+
+## Cells and catalogue
+
+Named cells come from `cells.origins` and `scenes`, up to 4,096. `extent` adds implicit cells over an inclusive box of up to 2²⁰ cells. An implicit cell's name is `c{x}_{y}_{z}`, for example `c-3_0_12`. A named cell inside the extent keeps its own name. Implicit cells use the project's terrain, so an extent needs flat base terrain. Shape it with `cells.terrain` relief and ridges.
+
+With `assign:true`, a root without an owner tag belongs to the cell that contains its authored position, measured in the frame of the opening cell. Roots listed in `shared` stay shared. A stamp places copies of a prefab in every cell of its `cells` box, or the whole world. `count` of 1–64 copies are kept with probability `chance`, at least `margin` metres inside the cell and `spacing` apart. Six attempts are made per copy. `scale` gives a uniform range, `yaw` a random heading and `lift` a height above ground. `skipInitial` leaves the opening cell clear. Placement is a pure hash of the cell address, `seed` and stamp ID, so the same cell always gets the same copies. A copy's ID is `{stamp}.{cell}.{n}`. Authored IDs may not take this form. Stamped content adds no rows to `world.json`.
+
+## Live set
+
+At the end of every committed tick, the engine reads the focus positions: `cells.focus` (or the camera eye) first, then each `stream.focus` actor. A cell qualifies if its box lies within `load` metres of a focus. A live cell stays live until it is more than `release` metres from every focus. `load` defaults to one cell size and `release` to `load` plus a quarter cell. Distances run to the nearest point of the cell box in three dimensions.
+
+Qualifying cells are taken nearest first. A live cell keeps its place over a new one. A new cell must fit `maxLive` (1–121), the per-tick `loadsPerTick` (1–64) and the `maxEntities` budget counted over live cells. The rest wait as `pending` with the budget that held them back. The live set at a tick depends only on committed poses and the stream record. Network, disk and decode timing never enter it.
+
+Loading a cell inserts its actors at their authored poses on the cell's ground, with handle generations derived from the load tick. Releasing a cell removes its static bodies and props. A moving actor (a Driver or non-static Body) belongs to the cell it stands in. If that cell is not live, the actor parks. A parked actor keeps its address and rotation if it moved, up to `maxParked`, oldest dropped first. It returns when its cell becomes live again. An unmoved actor simply respawns with its home cell. An actor standing in a live cell other than its home is a visitor and stays present while its home is released.
+
+Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parked` reports a parked actor and whether its pose was kept. `level.rebased` gives the old and new origin and the shift in metres.
+
+## Floating frame
+
+The simulation runs in metres relative to the frame origin cell. When the primary focus is more than `recenter` cells (Chebyshev, 1–8) from the origin, the origin moves to the focus cell. Every pose, previous pose, body, kinematic target, controller contact, wheel contact, contact event, camera, camera arm subject and navigation follower moves by the same whole number of cells in one step. The camera cuts. The shift is an integer multiple of the cell size, so positions keep their sub-millimetre fraction. Addresses use `i32` cell coordinates and local metres, so the frame works anywhere in the cell range. A focus can drift at most `(recenter + 1.5) × size + release` metres from the origin, which must stay below 9,000 m.
+
+Scripts see frame coordinates. Hold far destinations as a cell and local position, such as a [navigation](navigation.md) `cell` goal, rather than as frame metres, which change at a rebase.
+
+## Determinism and loading
+
+Authoritative content comes only from `world.json`. A cell's content, its ground patch and its navigation tile are pure functions of the catalogue, derived on first use and cached. Natively, a worker thread warms the cells around the focus between ticks. A Wasm host warms them in `prepareLevel`. A tick whose cells are not warm derives them itself. A cold, delayed or trimmed cache changes wall time only. The test `delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged` drives a recorded route with a 40 ms delay per cell and a cache emptied every seven ticks, and compares every tick's digest with a warm run, a seek and a restored recording.
+
+Visuals come from separate packages and may arrive late. They never touch the simulation.
+
+## Inspection
+
+`level.inspect` on a streamed world returns the catalogue size, stamps, the live-set parameters and budgets, the opening live set with each cell's reason, and a paged `catalog` of cells with entity and actor counts. Pass `id` for one cell's content, package and page names, and `at:[x,y,z]` in that cell's frame for the live set a focus there would open. `level.members` with `id` pages through a cell's entities.
+
+During play, `play.inspect` and `f.level.stream` report `origin`, `focus`, every live cell with its load tick, distance and reason, `pending` with the blocking budget, the last 16 `released` cells with tick and reason, `parked`, `absent` and `visitors`, and the counts of rebases and changes.
+
+## Packages
+
+The exporter cooks one shell foundation holding the shared roots and no ground. It writes a catalogue page for each 16 × 16 block of cells to `stream/pages/` and a package for every cell to `stream/cells/`. A page holds the far ground on a lattice of four samples per cell edge, colours, and up to six stand-in boxes per cell, the largest static visuals. A cell package lists every visual of the cell as a primitive in cell-local metres, the cell's full-detail ground heights, the authored root pose of each tree that can move and its navigation tile digest. Visuals of a moving tree follow that root's interpolated pose while it is present. Static visuals stay where they were authored. The exporter keeps the prefabs that stamps use in `world.json`, and keeps every page and package out of the startup set. `levels.json` lists the pages and the stream parameters. `build.verify` checks the index and that every page and package is present outside the startup budget.
+
+In the browser, the worker asks the renderer which pages and packages it would draw, fetches up to four at a time and installs them between frames. A missing file leaves an empty cell or a hole in the far ground until it arrives.
+
+## Near and far drawing
+
+The cell renderer draws inside the forward pass, before the sky. Live cells with a package get ground at full lattice detail and their visuals as primitives. Cell actors follow their interpolated poses. Catalogue pages within `far.cells` give coarse ground: full page detail within one page of the focus, half beyond. Skirts under every page and cell edge hide joins between detail levels. Ground and stand-ins past the 490 m far plane are drawn a second time in a thin band at the back of the depth range, ordered by distance, so terrain continues to the horizon and hills still hide stand-ins behind them. Stand-ins for cells outside the live set are taken nearest first, up to `far.standins`. Shading is sun, sky ambient and the frame's aerial fog. Cell ground and visuals do not receive shadows or the main terrain materials. The renderer drops pages more than one page beyond reach and packages more than three cells from the focus.
+
+## Navigation
+
+With `play.navigation`, each cell bakes its own walk tile. See [streamed navigation](navigation.md#streamed-worlds).
+
+## Restrictions
+
+These are not supported in a streamed world yet and are rejected by validation: the component SDK (`play.sdk`), `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, navigation links and blockers. Joints may only join shared bodies. Each stratum keeps its own ground. Navigation covers the origin's stratum. Live cells use primitive visuals. Model assets in cells draw as their bounding primitive.
+
+## Not done yet
+
+- A live-set change rebuilds the whole region (about 10 ms for 9–11 cells). Inserting and removing single cells would cut this to the cost of the changed cells.
+- Navigation tiles take about 0.5 MB per cell in memory. A packed span format would reduce this.
+- The export manifest lists every cell package. A world of a few thousand cells adds a few hundred kilobytes to startup. Much larger worlds need a paged manifest.
+- Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
+- Navigation covers one stratum and has no links or blockers.
+- Cell visuals draw as primitives. Model assets in cells, vegetation and terrain materials are not drawn for streamed cells.
+
+## Measurements
+
+Measured on the development machine with a release build. The world is 64 × 64 cells of 32 m, 1 m navigation columns. One follower walks to a cell 26 cells away (`measure_a_long_streamed_route`):
+
+| Quantity | Value |
+| --- | --- |
+| Route | 5,311 ticks, 16 rebases, 188 live-set changes, at most 11 live cells |
+| Tick, no live-set change | 0.15 ms median |
+| Tick, all | 0.58 ms mean, 13.8 ms p99, 18 ms max |
+| Region rebuild per live-set change | 10.1 ms mean, 16.6 ms max |
+| Cold cell content | 0.04 ms for three stamped crates |
+| Cold navigation tile bake | 7.6 ms, 1,021 spans |
+| Navigation tile memory | about 0.5 MB per cell |
+| Cache after the route | 45 cells: 55 kB of content, 23 MB of tiles |
+
+A live-set change rebuilds the whole region: stage, physics and the joined navigation layer. This costs about 1 ms per live cell and dominates the tick budget during travel. Warm workers keep tile bakes off the tick. See the agent test report for per-tick cost through the public API, export sizes and browser frame times.
+
+## Tests
+
+```sh
+./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream
+./scripts/with-env cargo test --locked -p world --features compiler --lib levels
+python3 -B tests/levels_stream.py --engine target/release/engine --client target/client
+CHROMIUM=/usr/bin/chromium python3 -B tests/levels_stream.py --engine target/release/engine --client target/client --browser
+./scripts/with-env cargo test --release --locked -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
+```
+
+The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p world --features compiler --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it and replays the recording natively and under WebAssembly. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.

@@ -352,3 +352,89 @@ fn a_follower_routes_to_a_cell_that_was_unloaded_when_asked() {
     }
     assert_eq!(q.state.digest(), r.state.digest());
 }
+
+#[test]
+fn packages_place_statics_and_let_moving_trees_follow_poses() {
+    let p = world(IDLE, [0, 0, 0], 20, 32, [0.; 3]);
+    let w = World::new(Arc::new(p)).unwrap();
+    let cell = (-5..5).flat_map(|x| (-5..5).map(move |z| [x, 0, z])).filter(|&c| c != [0, 0, 0])
+        .find(|&c| w.content(c).unwrap().actors.iter().any(|a| a.starts_with("cart."))).unwrap();
+    let pack = far::package(&w, cell).unwrap();
+    let ids = pack["actors"].as_array().unwrap();
+    let rows = pack["proxies"].as_array().unwrap().chunks(far::STRIDE).zip(ids).collect::<Vec<_>>();
+    // Static crates draw in place, with their exact colour.
+    assert!(rows.iter().any(|(r, id)| *id == "" && r[11].as_f64() == Some(f64::from(0xA07040))));
+    // Carts follow their live pose from an authored root.
+    let roots = pack["roots"].as_object().unwrap();
+    assert!(!roots.is_empty() && roots.keys().all(|k| k.starts_with("cart.")));
+    assert!(rows.iter().all(|(_, id)| *id == "" || roots.contains_key(id.as_str().unwrap())));
+    // The catalogue page carries the crates as stand-ins.
+    let page = far::page(&w, far::page_of(cell).0, 0).unwrap();
+    let row = page["cells"].as_array().unwrap().iter().find(|r| r["cell"] == json!(cell)).unwrap();
+    let standins = row["proxies"].as_array().unwrap();
+    assert!(!standins.is_empty() && standins.len() % far::STRIDE == 0);
+}
+
+/// Figures for docs/streaming.md. Run in release:
+/// cargo test --release -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
+#[test]
+#[ignore]
+fn measure_a_long_streamed_route() {
+    use std::time::Instant;
+    let mut p = walker(&TRAVEL.replace("[9,0,-2]", "[24,0,9]").replace("speed:12", "speed:14"), 64);
+    p.game.tick_limit = 20000;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.;
+    let mut r = run(&p);
+    let w = r.stream_world().unwrap();
+    let t = Instant::now();
+    let c = w.content([20, 0, 20]).unwrap();
+    let derive = ms(t);
+    let t = Instant::now();
+    let tile = w.tile([20, 0, 20]).unwrap().unwrap();
+    let bake = ms(t);
+    let mut steps = vec![];
+    let mut builds = vec![];
+    let mut region = r.stream_region().unwrap();
+    let mut most = 0;
+    let mut sizes = vec![];
+    while steps.len() < 6000 {
+        let t = Instant::now();
+        r.step().unwrap();
+        steps.push(ms(t));
+        let now = r.stream_region().unwrap();
+        if !Arc::ptr_eq(&now, &region) {
+            builds.push(now.stats["buildMs"].as_f64().unwrap());
+            region = now;
+        }
+        most = most.max(live(&r).cells().len());
+        if steps.len() % 1000 == 1 {
+            let v = serde_json::to_value(&r.state).unwrap();
+            let mut parts = v["play"].as_object().unwrap().iter().map(|(k, x)| (serde_json::to_vec(x).unwrap().len(), k.clone())).collect::<Vec<_>>();
+            parts.sort();
+            parts.reverse();
+            parts.truncate(5);
+            let window = &steps[steps.len().saturating_sub(1000)..];
+            sizes.push(json!({"tick":steps.len(),"stateBytes":serde_json::to_vec(&v).unwrap().len(),"largest":parts,
+                "windowMs":window.iter().sum::<f64>()/window.len() as f64}));
+        }
+        if r.state.play.as_ref().unwrap().state["status"] == "arrived" {
+            break;
+        }
+    }
+    let s = &r.state.play.as_ref().unwrap().state;
+    assert_eq!(s["status"], "arrived", "{s}");
+    let at = live(&r).origin;
+    let near = (-6..=6).flat_map(|z| (-6..=6).map(move |x| [at[0] + x, 0, at[2] + z])).filter(|c| w.cached(*c)).collect::<Vec<_>>();
+    let entities: usize = near.iter().map(|c| serde_json::to_vec(&w.content(*c).unwrap().entities).unwrap().len()).sum();
+    let tiles: usize = near.iter().filter_map(|c| w.tile(*c).unwrap()).map(|t| t.bytes()).sum();
+    let mut sorted = steps.clone();
+    sorted.sort_by(f64::total_cmp);
+    let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p) as usize];
+    let report = json!({"ticks":steps.len(),"liveMax":most,"rebases":live(&r).rebases,"changes":live(&r).changes,
+        "tickMs":{"mean":steps.iter().sum::<f64>()/steps.len() as f64,"p50":pct(0.5),"p99":pct(0.99),"max":pct(1.)},
+        "regionBuilds":builds.len(),"buildMs":{"mean":builds.iter().sum::<f64>()/builds.len().max(1) as f64,"max":builds.iter().cloned().fold(0.,f64::max)},
+        "coldCell":{"deriveMs":derive,"bakeMs":bake,"entities":c.entities.len(),"spans":tile.spans(),"tileBytes":tile.bytes()},
+        "cache":{"cells":near.len(),"entityJsonBytes":entities,"tileBytes":tiles},
+        "regionStats":region.stats,"state":sizes});
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+}

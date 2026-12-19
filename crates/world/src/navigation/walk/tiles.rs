@@ -38,6 +38,11 @@ impl Tile {
     pub fn spans(&self) -> usize {
         self.layers.values().map(Vec::len).sum()
     }
+    /// Approximate heap size in bytes.
+    pub fn bytes(&self) -> usize {
+        let edge = std::mem::size_of::<(Target, u32, Option<[Target; 2]>)>();
+        self.layers.values().flatten().map(|f| std::mem::size_of::<Floor>() + f.support.len() + f.edges.len() * edge).sum()
+    }
     pub fn seams(&self) -> usize {
         self.layers.values().flatten().flat_map(|f| &f.edges).filter(|e| matches!(e.0, Target::Remote(..))).count()
     }

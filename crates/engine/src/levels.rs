@@ -258,7 +258,7 @@ fn verify_background(
 pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> Result<()> {
     if !entries.contains_key("levels.json") {
         ensure!(
-            !entries.keys().any(|k| k.starts_with("levels/")),
+            !entries.keys().any(|k| k.starts_with("levels/") || k.starts_with("stream/")),
             "missing level index"
         );
         if entries.contains_key("world.sky") || entries.contains_key("background.sky") {

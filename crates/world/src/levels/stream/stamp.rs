@@ -129,7 +129,8 @@ impl Stamp {
             let base = components.transform.clone();
             components.transform = crate::Transform {
                 translation: [x, self.lift + base.translation[1], z],
-                rotation: crate::Transform::default().with_yaw(yaw).rotation,
+                // glam's scalar path is identical natively and under Wasm.
+                rotation: { let h = glam::Vec2::from_angle(yaw * 0.5); [0., h.y, 0., h.x] },
                 scale: base.scale.map(|v| v * s),
             };
             out.push(Entity {

@@ -3,9 +3,11 @@
 //! frames. The tick path derives a missing cell itself, so readiness and
 //! delay change wall time only. `delay` injects latency for tests and tools.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::Ordering;
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub(super) struct Queue {
     wanted: Vec<Cell>,
     running: bool,

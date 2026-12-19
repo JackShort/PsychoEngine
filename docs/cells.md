@@ -2,6 +2,8 @@
 
 Use the optional `cells` block in [a level catalog](levels.md) for worlds whose places need precise local coordinates, scheduled progress while unloaded or early loading based on movement. The active level owns its scene, physics, controllers, navigation and interactions. Small, declared mission tracks continue to run across changes of level. Only a recorded transition changes the active scene.
 
+For large worlds, add `cells.stream` to keep every cell near the focus live at once in one physics world, with no transition between them. See [streamed worlds](streaming.md). That mode lifts the 32-scene limit to 4,096 named cells plus up to 2²⁰ implicit cells, draws ground and stand-ins to the horizon and tiles navigation per cell.
+
 ## Configure a grid
 
 The following `level.configure` value assumes shared roots `camera` and `hero`. Mark one root with the tag `ridge` and give it ID `gate`. Give another root ID `cart` and tag `kiln`. The hero needs a Driver or Body. Unassigned roots belong to the opening level.
@@ -70,7 +72,7 @@ With `cells.terrain`, the active cell and its eight horizontal neighbors use one
 
 Use flat, hills or island ground. Define local elevation, fields, brushes, palettes and paths on individual levels or inherit the project's terrain. For each shared lattice vertex, the engine compares authored heights, rejects discrepancies above `maxSeam` and averages accepted heights in stable spatial order. This includes diagonal corners. A mismatch identifies both owners and a point along the seam. Set `maxSeam` from 0 to 10 metres. It defaults to 0.02. Omitted cells use the project's base elevation and colors. Align terrain heights to this base at the edge of an authored region to avoid steep banks.
 
-The optional `relief` adds 0–32 metres of procedural variation after sampling the authored ground. It defaults to 0. The noise uses signed integer lattice coordinates and `seed`, which defaults to 83. It therefore continues across cells even at extreme cell addresses. Use `relief:0` to keep hand-shaped surfaces exact at lattice vertices. Elevation remains within ±80 m. Each rendered quad uses the same diagonal and triangle interpolation as collision, navigation and `geometry.sample`. Terrain queries beyond the patch's outer border clamp to the last sample. For distant ground checks, choose the corresponding `level`.
+The optional `relief` adds 0–32 metres of procedural variation after sampling the authored ground. `ridges` adds 0–64 metres of broad hills on periods of two, four and eight cells, for landscapes that read from a distance. It defaults to 0. The noise uses signed integer lattice coordinates and `seed`, which defaults to 83. Both continue across cells even at extreme cell addresses. Use `relief:0` to keep hand-shaped surfaces exact at lattice vertices. Elevation remains within ±80 m. Each rendered quad uses the same diagonal and triangle interpolation as collision, navigation and `geometry.sample`. Terrain queries beyond the patch's outer border clamp to the last sample. For distant ground checks, choose the corresponding `level`.
 
 Choose 8, 16, 32, 64 or 128 `segments` per edge. The default is 32. Spacing equals `size / segments` and must be 0.25–128 m. Select a sufficiently fine spacing for narrow trails and sharp height changes. In a 32 m cell with 64 segments the ground spans 96 m, at 0.5 m intervals. The active mesh uses 73,728 triangles and 144 culling clusters. `level.inspect` reports `terrainWindow` with spacing, owners, seam sample count, maximum gap, vertex and triangle costs, and raw height bytes. That byte count excludes path samples, GPU buffers and level assets.
 
@@ -148,6 +150,10 @@ The sealed `levels.json` contains `cells.shared` and `cells.packages`. Shared de
 
 Cell worlds retain the [level limit](levels.md) of 32 named scenes and one active collision and navigation space. The optional terrain window validates sampled seams. Matching exits and cross-boundary controls are authored. Only explicitly declared clocks advance while away. Decorative page streaming inside an active scene remains independent of the mission schedule.
 
+## Streamed grids
+
+With `cells.stream`, the ground patch of the live region spans every live cell of the origin's stratum. Each cell's package carries its full-detail heights, and catalogue pages carry the same lattice at four samples per cell edge. Both read the global lattice, so near and far ground meet on shared vertices. See [streamed worlds](streaming.md#near-and-far-drawing).
+
 ## Reproduce the proof
 
 Run the following commands from the engine directory with an existing native CLI, trace executable and player build.
@@ -164,3 +170,5 @@ python3 -B tests/levels_collision.py --client target/client
 Supply `--engine` and `--trace` if using different native binaries. Omit `--client target/client --browser` for an authoring and native-only check. The fixture covers three cells. A delivery completes at tick 57 with its associated actor unloaded. The script permits travel at tick 60. At tick 64 a neighboring scene reuses its speculative package and rebases the actor exactly across the boundary. A deliberate loading delay holds tick 159 until the third package arrives. The browser check reads colors from the presented frames. The replay test compares all 241 states including tick zero across native Rust and WebAssembly.
 
 The second run enables tiled ground and reciprocal static landmarks. It compares 697 projected samples across the two frames, checks five fractional camera positions during a crossing and traces owned and empty regions through CLI, MCP and Psychoscript. Browser checks require both red and blue landmarks on either side of the handoff. The distant third scene has neither stand-in.
+
+For streamed grids, run `./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream` and see [streamed worlds](streaming.md#tests).

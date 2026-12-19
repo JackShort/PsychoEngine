@@ -163,6 +163,9 @@ impl Config {
         if play.sdk.is_some() {
             return Err("cells.stream does not yet support the component SDK. Use step(f) scripts".into());
         }
+        if let Some(j) = play.physics.joints.iter().find(|j| !c.shared.contains(&j.a) || !c.shared.contains(&j.b)) {
+            return Err(format!("joint {}-{}: in a streamed world, joints may only join shared bodies", j.a, j.b));
+        }
         if let Some(nav) = &play.navigation {
             crate::navigation::walk::tiles::side(nav, g.size).map_err(|e| format!("play.navigation: {e}"))?;
             if !nav.links.is_empty() || !nav.blockers.is_empty() {
