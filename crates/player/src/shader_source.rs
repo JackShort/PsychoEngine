@@ -12,12 +12,12 @@ pub fn link_with_f16(src: &str, lighting: bool, f16: bool) -> String {
     } else {
         "alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;"
     };
-    let (local, sun) = if lighting {
-        (NATIVE_LOCAL, NATIVE_SUN)
+    let (local, sun, trace) = if lighting {
+        (NATIVE_LOCAL, NATIVE_SUN, include_str!("shaders/trace.wgsl"))
     } else {
-        ("", "")
+        ("", "", "")
     };
-    [prec, include_str!("shaders/global.wgsl"), local, sun, src].join("\n")
+    [prec, include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n")
 }
 
 pub fn image_formation() -> String {

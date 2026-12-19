@@ -1,0 +1,596 @@
+//! Triangle hierarchies for traced indirect light and reflections.
+//!
+//! A level's static opaque geometry becomes a two-level bounding volume
+//! hierarchy: one triangle tree per model in model space and one tree of
+//! placed instances in world space. Both are stackless and depth first:
+//! every node stores the row that follows its subtree, so a ray that misses
+//! a node jumps there and a ray that enters it reads the next row. The rows
+//! share the 48-byte layout of the box proxy hierarchy, so the player keeps
+//! them in the same storage buffer after the box rows and the WebGPU
+//! baseline needs no extra binding. See docs/mesh-tracing.md.
+use crate::{Mat4, Vec3};
+
+/// Three vectors of four floats, the GPU `OESceneNode`.
+pub type Row = [f32; 12];
+pub const ROW_BYTES: usize = 48;
+/// Triangles a model tree keeps in one leaf.
+pub const LEAF_TRIANGLES: usize = 4;
+/// Deepest tree the builder makes. Deeper splits become leaves.
+const DEPTH: u32 = 48;
+const BINS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub lo: Vec3,
+    pub hi: Vec3,
+}
+impl Bounds {
+    pub const EMPTY: Self = Self { lo: Vec3::splat(f32::INFINITY), hi: Vec3::splat(f32::NEG_INFINITY) };
+    pub fn of(points: &[Vec3]) -> Self {
+        points.iter().fold(Self::EMPTY, |b, &p| b.with(p))
+    }
+    pub fn with(self, p: Vec3) -> Self {
+        Self { lo: self.lo.min(p), hi: self.hi.max(p) }
+    }
+    pub fn union(self, b: Self) -> Self {
+        Self { lo: self.lo.min(b.lo), hi: self.hi.max(b.hi) }
+    }
+    pub fn valid(&self) -> bool {
+        self.lo.cmple(self.hi).all()
+    }
+    pub fn center(&self) -> Vec3 {
+        (self.lo + self.hi) * 0.5
+    }
+    /// Half the surface area, the SAH weight.
+    pub fn area(&self) -> f32 {
+        if !self.valid() {
+            return 0.;
+        }
+        let d = self.hi - self.lo;
+        d.x * d.y + d.y * d.z + d.z * d.x
+    }
+    /// World bounds of these model-space bounds under an affine matrix.
+    pub fn transform(&self, m: Mat4) -> Self {
+        let c = m.transform_point3(self.center());
+        let h = (self.hi - self.lo) * 0.5;
+        let r = m.x_axis.truncate().abs() * h.x + m.y_axis.truncate().abs() * h.y + m.z_axis.truncate().abs() * h.z;
+        Self { lo: c - r, hi: c + r }
+    }
+}
+
+/// One surface triangle. The winding of `points` faces out: the cross
+/// product of the first two edges is the outward normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Triangle {
+    pub points: [Vec3; 3],
+    /// Linear diffuse reflectance, kept below one.
+    pub albedo: Vec3,
+    /// Emitted radiance as a multiple of the albedo.
+    pub emission: f32,
+    /// An open surface, such as a plane, that has no inside. A ray that
+    /// meets its back has not entered a solid.
+    pub two_sided: bool,
+}
+impl Triangle {
+    pub fn bounds(&self) -> Bounds {
+        Bounds::of(&self.points)
+    }
+    /// Turn the points so that the face agrees with a shading normal.
+    pub fn facing(mut self, normal: Vec3) -> Self {
+        let [a, b, c] = self.points;
+        if (b - a).cross(c - a).dot(normal) < 0. {
+            self.points = [a, c, b];
+        }
+        self
+    }
+    fn row(&self) -> Row {
+        let [a, b, c] = self.points;
+        let e1 = b - a;
+        let e2 = c - a;
+        let k = self.albedo.clamp(Vec3::ZERO, Vec3::splat(0.999));
+        let glow = (self.emission.max(0.) * 16.).round().min(16383.);
+        [
+            a.x, a.y, a.z, glow + k.x,
+            e1.x, e1.y, e1.z, k.y + if self.two_sided { 1. } else { 0. },
+            e2.x, e2.y, e2.z, k.z,
+        ]
+    }
+}
+
+/// A node of a depth-first hierarchy over `items`. A leaf (`count > 0`)
+/// owns `order[first..first+count]`. `escape` is the node after its subtree.
+#[derive(Clone, Copy, Debug)]
+pub struct Node {
+    pub bounds: Bounds,
+    pub first: u32,
+    pub count: u32,
+    pub escape: u32,
+}
+
+/// Binned surface area heuristic. Returns the nodes in depth-first order
+/// and the permutation of item indices that the leaves refer to.
+pub fn hierarchy(items: &[Bounds], leaf: usize) -> (Vec<Node>, Vec<u32>) {
+    let leaf = leaf.max(1);
+    let mut order: Vec<u32> = (0..items.len() as u32).collect();
+    let centers: Vec<Vec3> = items.iter().map(Bounds::center).collect();
+    let mut nodes = Vec::with_capacity(items.len().max(1) * 2);
+    if !items.is_empty() {
+        split(items, &centers, &mut order, 0, leaf, 0, &mut nodes);
+    }
+    (nodes, order)
+}
+
+fn split(items: &[Bounds], centers: &[Vec3], order: &mut [u32], first: u32, leaf: usize, depth: u32, nodes: &mut Vec<Node>) {
+    let bounds = order.iter().fold(Bounds::EMPTY, |b, &i| b.union(items[i as usize]));
+    let at = nodes.len();
+    nodes.push(Node { bounds, first, count: 0, escape: 0 });
+    let n = order.len();
+    let cut = if n <= 1 || depth >= DEPTH { None } else { partition(items, centers, order, bounds, leaf) };
+    match cut {
+        None => {
+            nodes[at].count = n as u32;
+        }
+        Some(k) => {
+            let (left, right) = order.split_at_mut(k);
+            split(items, centers, left, first, leaf, depth + 1, nodes);
+            split(items, centers, right, first + k as u32, leaf, depth + 1, nodes);
+        }
+    }
+    nodes[at].escape = nodes.len() as u32;
+}
+
+/// The split position after reordering, or none for a leaf.
+fn partition(items: &[Bounds], centers: &[Vec3], order: &mut [u32], bounds: Bounds, leaf: usize) -> Option<usize> {
+    let n = order.len();
+    let spread = order.iter().fold(Bounds::EMPTY, |b, &i| b.with(centers[i as usize]));
+    let extent = spread.hi - spread.lo;
+    let mut best = (f32::INFINITY, 0usize, 0usize);
+    for axis in 0..3 {
+        if extent[axis] <= 1e-9 {
+            continue;
+        }
+        let mut bins = [(Bounds::EMPTY, 0usize); BINS];
+        let scale = BINS as f32 / extent[axis];
+        let bin = |i: u32| (((centers[i as usize][axis] - spread.lo[axis]) * scale) as usize).min(BINS - 1);
+        for &i in order.iter() {
+            let b = &mut bins[bin(i)];
+            b.0 = b.0.union(items[i as usize]);
+            b.1 += 1;
+        }
+        // Sweep from the right, then evaluate each plane from the left.
+        let mut right = [(0f32, 0usize); BINS];
+        let mut acc = (Bounds::EMPTY, 0);
+        for k in (1..BINS).rev() {
+            acc = (acc.0.union(bins[k].0), acc.1 + bins[k].1);
+            right[k] = (acc.0.area(), acc.1);
+        }
+        let mut left = (Bounds::EMPTY, 0);
+        for k in 1..BINS {
+            left = (left.0.union(bins[k - 1].0), left.1 + bins[k - 1].1);
+            if left.1 == 0 || right[k].1 == 0 {
+                continue;
+            }
+            let cost = left.0.area() * left.1 as f32 + right[k].0 * right[k].1 as f32;
+            if cost < best.0 {
+                best = (cost, axis, k);
+            }
+        }
+    }
+    let parent = bounds.area().max(1e-12);
+    // A node fetch costs two triangle tests. Leaves fill up to `leaf`,
+    // which keeps the row count near 1.5 per triangle.
+    let split_cost = 2. + best.0 / parent;
+    if n <= leaf && split_cost >= n as f32 {
+        return None;
+    }
+    if best.0.is_finite() {
+        let (_, axis, k) = best;
+        let scale = BINS as f32 / extent[axis];
+        let mut a = 0;
+        for j in 0..n {
+            let c = centers[order[j] as usize][axis];
+            if ((((c - spread.lo[axis]) * scale) as usize).min(BINS - 1)) < k {
+                order.swap(a, j);
+                a += 1;
+            }
+        }
+        if a > 0 && a < n {
+            return Some(a);
+        }
+    }
+    // Every centre coincides. Split the list if it must be split.
+    (n > leaf).then_some(n / 2)
+}
+
+/// Row index of each node and the total, where a leaf of `count` items
+/// occupies `1 + count * per_item` rows.
+fn rows_of(nodes: &[Node], per_item: usize) -> (Vec<u32>, u32) {
+    let mut start = Vec::with_capacity(nodes.len() + 1);
+    let mut at = 0u32;
+    for n in nodes {
+        start.push(at);
+        at += 1 + n.count * per_item as u32;
+    }
+    start.push(at);
+    (start, at)
+}
+fn node_row(b: &Bounds, escape: u32, kind: f32) -> Row {
+    [b.lo.x, b.lo.y, b.lo.z, escape as f32, b.hi.x, b.hi.y, b.hi.z, kind, 0., 0., 0., 0.]
+}
+
+/// The triangle tree of one model, with escapes counted from its first row.
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub rows: Vec<Row>,
+    pub triangles: usize,
+}
+impl Model {
+    pub fn build(triangles: &[Triangle]) -> Self {
+        let items: Vec<Bounds> = triangles.iter().map(Triangle::bounds).collect();
+        let (nodes, order) = hierarchy(&items, LEAF_TRIANGLES);
+        let (start, total) = rows_of(&nodes, 1);
+        let mut rows = Vec::with_capacity(total as usize);
+        for n in &nodes {
+            // An interior node has kind zero. A leaf's kind is its count.
+            rows.push(node_row(&n.bounds, start[n.escape as usize], n.count as f32));
+            for &i in &order[n.first as usize..(n.first + n.count) as usize] {
+                rows.push(triangles[i as usize].row());
+            }
+        }
+        Self { rows, triangles: triangles.len() }
+    }
+    pub fn bounds(&self) -> Bounds {
+        self.rows.first().map_or(Bounds::EMPTY, |r| Bounds { lo: Vec3::new(r[0], r[1], r[2]), hi: Vec3::new(r[4], r[5], r[6]) })
+    }
+}
+
+/// Add `offset` to every escape of a model tree laid out by `Model::build`.
+pub fn rebase(rows: &mut [Row], offset: u32) {
+    let mut i = 0;
+    while i < rows.len() {
+        rows[i][3] += offset as f32;
+        i += 1 + rows[i][7] as usize;
+    }
+}
+
+/// One placed model. `model` is the absolute first row of its tree and
+/// `end` the row after it.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    pub world: Mat4,
+    pub bounds: Bounds,
+    pub model: u32,
+    pub end: u32,
+    pub tint: Vec3,
+    pub emission: f32,
+    pub tag: u32,
+}
+
+/// Rows of the instance tree starting at absolute row `base`. A leaf row
+/// (kind 1) is followed by the inverse world matrix and the instance.
+pub fn instances(placements: &[Placement], base: u32) -> Vec<Row> {
+    let items: Vec<Bounds> = placements.iter().map(|p| p.bounds).collect();
+    let (nodes, order) = hierarchy(&items, 1);
+    let (start, total) = rows_of(&nodes, 2);
+    let mut rows = Vec::with_capacity(total as usize);
+    for n in &nodes {
+        let escape = base + start[n.escape as usize];
+        if n.count == 0 {
+            rows.push(node_row(&n.bounds, escape, 0.));
+            continue;
+        }
+        let p = &placements[order[n.first as usize] as usize];
+        rows.push(node_row(&n.bounds, escape, 1.));
+        let inv = p.world.inverse().transpose();
+        // Three rows of the inverse affine map, so local = rows · (p, 1).
+        let mut m = [0.; 12];
+        m[..4].copy_from_slice(&inv.x_axis.to_array());
+        m[4..8].copy_from_slice(&inv.y_axis.to_array());
+        m[8..].copy_from_slice(&inv.z_axis.to_array());
+        rows.push(m);
+        rows.push([p.tint.x, p.tint.y, p.tint.z, p.emission, p.model as f32, p.end as f32, 0., p.tag as f32, 0., 0., 0., 0.]);
+    }
+    rows
+}
+
+/// Whether a set of triangles bounds a solid: every edge, after welding
+/// points closer than a millionth of the extent, joins exactly two
+/// triangles that cross it in opposite directions.
+pub fn closed(triangles: &[[Vec3; 3]]) -> bool {
+    use std::collections::HashMap;
+    if triangles.len() < 4 {
+        return false;
+    }
+    let b = triangles.iter().fold(Bounds::EMPTY, |b, t| b.union(Bounds::of(t)));
+    let cell = ((b.hi - b.lo).max_element() * 1e-6).max(1e-9);
+    let key = |p: Vec3| ((p - b.lo) / cell).round().as_ivec3().to_array();
+    let mut edges: HashMap<([i32; 3], [i32; 3]), i32> = HashMap::with_capacity(triangles.len() * 3);
+    for t in triangles {
+        let k = t.map(key);
+        if k[0] == k[1] || k[1] == k[2] || k[2] == k[0] {
+            continue;
+        }
+        for (a, c) in [(k[0], k[1]), (k[1], k[2]), (k[2], k[0])] {
+            let (lo, hi, sign) = if a < c { (a, c, 1) } else { (c, a, -1) };
+            let e = edges.entry((lo, hi)).or_insert(0);
+            // Count direction in the low bits and uses above them.
+            *e += sign + 16;
+        }
+    }
+    !edges.is_empty() && edges.values().all(|&v| v == 32)
+}
+
+/// A hit found by `trace`, which mirrors `mesh_trace` in trace.wgsl.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub t: f32,
+    /// World normal facing the ray.
+    pub normal: Vec3,
+    pub albedo: Vec3,
+    pub emission: f32,
+    /// The ray met the outside of a closed surface, or any open one.
+    pub front: bool,
+    pub tag: u32,
+}
+
+fn slab(r: &Row, o: Vec3, inv: Vec3) -> (f32, f32) {
+    let a = (Vec3::new(r[0], r[1], r[2]) - o) * inv;
+    let b = (Vec3::new(r[4], r[5], r[6]) - o) * inv;
+    (a.min(b).max_element(), a.max(b).min_element())
+}
+fn inverse(d: Vec3) -> Vec3 {
+    Vec3::select(d.abs().cmpgt(Vec3::splat(1e-12)), d, Vec3::splat(1e-12)).recip()
+}
+/// Nearest hit along `o + t d` for `t` in `(tmin, tmax)`. Rows from
+/// `first` to `end` hold the instance tree. Same order of tests as WGSL.
+pub fn trace(rows: &[Row], first: usize, end: usize, o: Vec3, d: Vec3, tmin: f32, tmax: f32) -> Option<Hit> {
+    let inv = inverse(d);
+    let mut best: Option<Hit> = None;
+    let mut reach = tmax;
+    let mut i = first;
+    while i < end {
+        let node = &rows[i];
+        let (near, far) = slab(node, o, inv);
+        if near > reach || far < near.max(0.) {
+            i = node[3] as usize;
+            continue;
+        }
+        if node[7] == 0. {
+            i += 1;
+            continue;
+        }
+        let m = &rows[i + 1];
+        let info = &rows[i + 2];
+        let r = |k: usize| Vec3::new(m[k], m[k + 1], m[k + 2]);
+        let lo = Vec3::new(r(0).dot(o) + m[3], r(4).dot(o) + m[7], r(8).dot(o) + m[11]);
+        let ld = Vec3::new(r(0).dot(d), r(4).dot(d), r(8).dot(d));
+        let linv = inverse(ld);
+        let mut j = info[4] as usize;
+        let stop = info[5] as usize;
+        while j < stop {
+            let n = &rows[j];
+            let (near, far) = slab(n, lo, linv);
+            if near > reach || far < near.max(0.) {
+                j = n[3] as usize;
+                continue;
+            }
+            let count = n[7] as usize;
+            for t in &rows[j + 1..j + 1 + count] {
+                let v0 = Vec3::new(t[0], t[1], t[2]);
+                let e1 = Vec3::new(t[4], t[5], t[6]);
+                let e2 = Vec3::new(t[8], t[9], t[10]);
+                let pv = ld.cross(e2);
+                let det = e1.dot(pv);
+                if det.abs() < 1e-14 {
+                    continue;
+                }
+                let id = 1. / det;
+                let tv = lo - v0;
+                let u = tv.dot(pv) * id;
+                if !(0. ..=1.).contains(&u) {
+                    continue;
+                }
+                let qv = tv.cross(e1);
+                let v = ld.dot(qv) * id;
+                if v < 0. || u + v > 1. {
+                    continue;
+                }
+                let hit = e2.dot(qv) * id;
+                if hit <= tmin || hit >= reach {
+                    continue;
+                }
+                reach = hit;
+                let local = e1.cross(e2);
+                let world = (r(0) * local.x + r(4) * local.y + r(8) * local.z).normalize_or_zero();
+                let open = t[7] >= 1.;
+                let front = det > 0. || open;
+                best = Some(Hit {
+                    t: hit,
+                    normal: if det > 0. { world } else { -world },
+                    albedo: Vec3::new(t[3].fract(), t[7].fract(), t[11]) * Vec3::new(info[0], info[1], info[2]),
+                    emission: t[3].floor() / 16. + info[3],
+                    front,
+                    tag: info[7] as u32,
+                });
+            }
+            j = if count == 0 { j + 1 } else { n[3] as usize };
+        }
+        i = node[3] as usize;
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dice, vec3};
+
+    fn cube(center: Vec3, half: f32, albedo: Vec3) -> Vec<Triangle> {
+        let mut out = vec![];
+        for axis in 0..3 {
+            for sign in [-1f32, 1.] {
+                let mut n = Vec3::ZERO;
+                n[axis] = sign;
+                let u = Vec3::from_array(std::array::from_fn(|k| if k == (axis + 1) % 3 { 1. } else { 0. }));
+                let v = n.cross(u);
+                let c = center + n * half;
+                let q = [c - u * half - v * half, c + u * half - v * half, c + u * half + v * half, c - u * half + v * half];
+                for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    out.push(Triangle { points: tri, albedo, emission: 0., two_sided: false }.facing(n));
+                }
+            }
+        }
+        out
+    }
+    fn place(models: &[(Model, Mat4, Vec3)]) -> (Vec<Row>, usize) {
+        let count = models.len();
+        let tree = 1 + 2 * count + (count.saturating_sub(1)) + 2 * count;
+        let mut placements = vec![];
+        let mut blas = vec![];
+        let mut at = tree as u32 + 64;
+        for (m, world, tint) in models {
+            let mut rows = m.rows.clone();
+            rebase(&mut rows, at);
+            placements.push(Placement { world: *world, bounds: m.bounds().transform(*world), model: at, end: at + rows.len() as u32, tint: *tint, emission: 0., tag: 7 });
+            at += rows.len() as u32;
+            blas.extend(rows);
+        }
+        let top = instances(&placements, 0);
+        let mut rows = top.clone();
+        rows.resize(tree + 64, [0.; 12]);
+        rows.extend(blas);
+        (rows, top.len())
+    }
+
+    #[test]
+    fn escapes_close_every_subtree() {
+        let mut d = Dice::new(9);
+        let items: Vec<Bounds> = (0..500)
+            .map(|_| {
+                let p = vec3(d.f(-20., 20.), d.f(-3., 3.), d.f(-20., 20.));
+                Bounds { lo: p, hi: p + vec3(d.f(0., 1.), d.f(0., 1.), d.f(0., 1.)) }
+            })
+            .collect();
+        let (nodes, order) = hierarchy(&items, 4);
+        let mut seen = vec![false; items.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            assert!(n.escape as usize > i && n.escape as usize <= nodes.len());
+            if n.count > 0 {
+                assert!(n.count <= 4 && n.escape as usize == i + 1);
+                for &k in &order[n.first as usize..(n.first + n.count) as usize] {
+                    assert!(!seen[k as usize]);
+                    seen[k as usize] = true;
+                    let b = items[k as usize];
+                    assert!(n.bounds.lo.cmple(b.lo).all() && n.bounds.hi.cmpge(b.hi).all());
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
+        assert_eq!(nodes[0].escape as usize, nodes.len());
+    }
+
+    #[test]
+    fn traversal_matches_brute_force_for_placed_models() {
+        let mut d = Dice::new(3);
+        let mut soup = vec![];
+        for _ in 0..400 {
+            let a = vec3(d.f(-2., 2.), d.f(-2., 2.), d.f(-2., 2.));
+            let tri = Triangle {
+                points: [a, a + vec3(d.f(-0.6, 0.6), d.f(-0.6, 0.6), d.f(-0.6, 0.6)), a + vec3(d.f(-0.6, 0.6), d.f(-0.6, 0.6), d.f(-0.6, 0.6))],
+                albedo: vec3(d.unit(), d.unit(), d.unit()),
+                emission: 0.,
+                two_sided: true,
+            };
+            soup.push(tri);
+        }
+        let model = Model::build(&soup);
+        assert!(model.rows.len() < soup.len() * 2);
+        let worlds = [Mat4::IDENTITY, Mat4::from_scale_rotation_translation(vec3(1.5, 0.5, -2.), crate::Quat::from_rotation_y(0.7), vec3(9., 1., 0.))];
+        let (rows, top) = place(&[(model.clone(), worlds[0], Vec3::ONE), (model, worlds[1], vec3(0.5, 1., 1.))]);
+        for _ in 0..600 {
+            let o = vec3(d.f(-4., 14.), d.f(-4., 4.), d.f(-4., 4.));
+            let dir = vec3(d.f(-1., 1.), d.f(-1., 1.), d.f(-1., 1.)).normalize_or(Vec3::X);
+            let got = trace(&rows, 0, top, o, dir, 1e-4, 100.);
+            // Brute force in world space.
+            let mut want: Option<f32> = None;
+            for w in worlds {
+                for t in &soup {
+                    let [a, b, c] = t.points.map(|p| w.transform_point3(p));
+                    let (e1, e2) = (b - a, c - a);
+                    let pv = dir.cross(e2);
+                    let det = e1.dot(pv);
+                    if det.abs() < 1e-12 {
+                        continue;
+                    }
+                    let tv = o - a;
+                    let u = tv.dot(pv) / det;
+                    let qv = tv.cross(e1);
+                    let v = dir.dot(qv) / det;
+                    let h = e2.dot(qv) / det;
+                    if u >= 0. && v >= 0. && u + v <= 1. && h > 1e-4 && h < 100. && want.is_none_or(|x| h < x) {
+                        want = Some(h);
+                    }
+                }
+            }
+            match (got, want) {
+                (Some(g), Some(w)) => assert!((g.t - w).abs() < 1e-3 * w.max(1.), "{} vs {}", g.t, w),
+                (None, None) => {}
+                other => panic!("mismatch {other:?}"),
+            }
+            if let Some(g) = got {
+                assert!(g.normal.dot(dir) <= 1e-4, "normal must face the ray");
+            }
+        }
+    }
+
+    #[test]
+    fn closed_surfaces_report_their_inside() {
+        let red = vec3(0.8, 0.1, 0.1);
+        let solid = cube(Vec3::ZERO, 1., red);
+        let points: Vec<[Vec3; 3]> = solid.iter().map(|t| t.points).collect();
+        assert!(closed(&points));
+        assert!(!closed(&points[..10]));
+        let (rows, top) = place(&[(Model::build(&solid), Mat4::from_translation(vec3(0., 0., -5.)), Vec3::ONE)]);
+        let outside = trace(&rows, 0, top, Vec3::ZERO, -Vec3::Z, 1e-4, 50.).unwrap();
+        assert!((outside.t - 4.).abs() < 1e-4 && outside.front);
+        assert!((outside.normal - Vec3::Z).length() < 1e-4);
+        assert!((outside.albedo - red).abs().max_element() < 2e-3);
+        let inside = trace(&rows, 0, top, vec3(0., 0., -5.), -Vec3::Z, 1e-4, 50.).unwrap();
+        assert!((inside.t - 1.).abs() < 1e-4 && !inside.front);
+        // A mirrored placement keeps the outside outside.
+        let (rows, top) = place(&[(Model::build(&solid), Mat4::from_scale(vec3(-1., 1., 1.)) * Mat4::from_translation(vec3(0., 0., -5.)), Vec3::ONE)]);
+        let mirrored = trace(&rows, 0, top, Vec3::ZERO, -Vec3::Z, 1e-4, 50.).unwrap();
+        assert!(mirrored.front && (mirrored.t - 4.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn packing_keeps_colour_emission_and_sides() {
+        let t = Triangle { points: [Vec3::ZERO, Vec3::X, Vec3::Y], albedo: vec3(1., 0.25, 0.), emission: 2.5, two_sided: true };
+        let r = t.row();
+        assert_eq!(r[3].floor() / 16., 2.5);
+        assert!((r[3].fract() - 0.999).abs() < 1e-3 && (r[7].fract() - 0.25).abs() < 1e-6 && r[7] >= 1.);
+        let mut rows = Model::build(&[t, t]).rows;
+        let before: Vec<f32> = rows.iter().map(|r| r[3]).collect();
+        rebase(&mut rows, 100);
+        assert_eq!(rows[0][3], before[0] + 100.);
+    }
+
+    #[test]
+    fn building_a_large_model_stays_fast() {
+        let mut d = Dice::new(5);
+        let soup: Vec<Triangle> = (0..60_000)
+            .map(|_| {
+                let a = vec3(d.f(-50., 50.), d.f(0., 10.), d.f(-50., 50.));
+                Triangle { points: [a, a + Vec3::X * 0.3, a + Vec3::Y * 0.3], albedo: Vec3::splat(0.5), emission: 0., two_sided: false }
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let m = Model::build(&soup);
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        eprintln!("{} rows for {} triangles in {ms:.0} ms", m.rows.len(), soup.len());
+        // Scattered triangles share few leaves. Meshes pack tighter.
+        assert!(m.rows.len() < 5 * soup.len() / 2);
+        // Unoptimized test builds are several times slower than release.
+        assert!(ms < 3000., "{ms} ms");
+    }
+}

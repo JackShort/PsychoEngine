@@ -24,6 +24,8 @@ pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
 pub struct Resources{
  pub fixed_signature:String,pub model_generation:u32,
  pub manifest:Manifest,pub visuals:Option<crate::visual::Visuals>,pub instances:crate::instances::Instances,
+ /// Legacy scenery for the traced scene. Model parts keep theirs in `visuals`.
+ pub scenery_trace:crate::traced::Library,
  pub fixed:Buffer,pub source:Buffer,pub shadow:Buffer,pub shadow_count:u32,
  pub sorted:Buffer,pub commands:Buffer,pub clusters:Buffer,
  pub rig_vertices:Buffer,pub rig_indices:Buffer,pub parts:[Range<u32>;BATCHES],pub poses:Buffer,
@@ -38,7 +40,9 @@ impl Resources{
     let mut g=Geometry::decode(&manifest.pages[0],base)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
-    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals))?;
+    // Traced geometry comes from the same resident pages. The compact profile has none.
+    let scenery_trace=crate::traced::scenery(&g,if compact{0}else{crate::traced::SCENERY_ROWS});
+    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS})?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
     let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy)?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
@@ -89,8 +93,14 @@ impl Resources{
     let poses=empty(d,"rig palettes",B::STORAGE|B::COPY_DST,(c.soldiers+c.horses+c.siege+c.groups+c.players).max(1)*std::mem::size_of::<Skin>());
     let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&rig_vertices,&rig_indices,&poses,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()+visuals.as_ref().map_or(0,|v|v.bytes)
         +instances.cuts.as_ref().map_or(0,|v|v.bytes);
-    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,fixed,source,shadow,shadow_count,sorted,commands,clusters,rig_vertices,rig_indices,parts,poses,
+    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,sorted,commands,clusters,rig_vertices,rig_indices,parts,poses,
        ranges:g.clusters,part_vertices,resident:BTreeSet::from([0]),requests:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
+ }
+ /// Rows of the traced scene from absolute row `base` of the occluder buffer.
+ pub fn trace(&self,base:u32)->crate::traced::Mesh{
+    let empty=crate::traced::Library::default();
+    let visuals=self.visuals.as_ref().map_or(&empty,|v|&v.traced);
+    crate::traced::assemble(&[&self.scenery_trace,visuals],base)
  }
  pub fn install(&mut self,q:&w::Queue,id:u32,blob:&[u8])->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}

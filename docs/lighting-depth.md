@@ -20,6 +20,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `refraction` | Bent, blurred and tinted view through glass, and the opaque scene reflected in smooth glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
 | `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
+| `meshTracing` | Probe rays and glossy reflections traced against static mesh triangles; `false` keeps the box proxies. See [traced meshes](mesh-tracing.md) | `indirectMs` and `forwardMs` of the passes that trace |
 
 The sun settings report under `shading.sunShadows`. Clusters, soft shadows and decals share the timing of the passes that evaluate them. When glass is in view, transparent surfaces draw in a pass of their own, so `forwardMs` then leaves out the lamps, shadows and decals of blended surfaces, which count in `transparentMs`.
 

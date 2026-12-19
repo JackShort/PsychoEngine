@@ -491,7 +491,10 @@ fn shafts(uv:vec2f)->vec3f{
                let fres=.16+.84*pow(1.-nv,4.);
                let dist_fade=1.-smoothstep(50.,72.,d);
                let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),v.pos.xy);
-               let fallback=ssr_fallback(p+n*.048,r,sky_light(r));
+               // Traced reflections already reached the forward image, so
+               // a missed march keeps it instead of the probe estimate.
+               var fallback=c;
+               if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
                let refl_rgb=mix(fallback,hit.rgb,hit.a);
                let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
                c=mix(c,refl_rgb,strength);

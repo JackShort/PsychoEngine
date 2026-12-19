@@ -18,6 +18,7 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
             include_str!("../src/shaders/global.wgsl"),
             world::extension_gpu::illumination::NATIVE_LOCAL,
             world::extension_gpu::illumination::NATIVE_SUN,
+            include_str!("../src/shaders/trace.wgsl"),
             main.as_str(),
             include_str!("../src/shaders/diagnostics.wgsl"),
         ]

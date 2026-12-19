@@ -22,6 +22,8 @@ mod samples;
 mod morph;
 #[path="visual_stream.rs"]
 mod deformation;
+#[path="visual_traced.rs"]
+mod traced;
 use morph::{MorphRows, Shapes};
 #[cfg(any(test, target_arch = "wasm32"))]
 #[path = "diagnostics/visual.rs"]
@@ -275,6 +277,8 @@ struct Part {
     high: bool,
     /// How far hair that has both forms has turned from cards to strands.
     tress: f32,
+    /// Pieces whose triangles the traced scene holds.
+    traced: Vec<bool>,
 }
 struct Root {
     id: String,
@@ -404,6 +408,7 @@ impl Root {
                 drawn: false,
                 high: false,
                 tress: 0.,
+                traced: vec![],
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -944,6 +949,8 @@ impl Planner {
                             && self.proxies.len() + proxies <= proxy_limit;
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
                             && offset.is_none() && binding.is_none();
+                        // Traced probe rays skip these boxes. See traced.rs.
+                        let covered = part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
@@ -961,6 +968,9 @@ impl Planner {
                             // Negative values flag fractional coverage before
                             // flattening. max.w retains the original radiance.
                             proxy.albedo[3] = if coverage < 1. { -coverage } else { power };
+                            if covered {
+                                proxy.max[3] = -1. - proxy.max[3];
+                            }
                             if rigid && coverage>=1. && let Some(local)=local {
                                 self.planes.consider(self.proxies.len(),local,matrix,&mut proxy);
                             }
@@ -1160,7 +1170,8 @@ impl Planner {
                 .map(|(i, p)| {
                     let lo = Vec3::from_slice(&p.min);
                     let hi = Vec3::from_slice(&p.max);
-                    let power = 1. + p.max[3].min(100.);
+                    // Covered proxies keep their glow as -1 - glow.
+                    let power = 1. + p.max[3].max(-1. - p.max[3]).min(100.);
                     (
                         i,
                         power * (hi - lo).length_squared()
@@ -1188,6 +1199,8 @@ impl Planner {
 }
 pub struct Visuals {
     pub cuts:Option<Cuts>,
+    /// Model trees of the parts that the traced scene holds.
+    pub traced: crate::traced::Library,
     planner: Planner,
     pub(crate) vertices: Buffer,
     pub(crate) indices: Buffer,
@@ -1206,6 +1219,7 @@ impl Visuals {
         p: &Project,
         manifest: &Manifest,
         mut stream: Stream,
+        trace_rows: usize,
     ) -> Result<Option<Self>, String> {
         if manifest.visuals.is_empty() {
             if !stream.vertices.is_empty()
@@ -1218,7 +1232,8 @@ impl Visuals {
             }
             return Ok(None);
         }
-        let planner = Planner::new(p, manifest, &mut stream)?;
+        let mut planner = Planner::new(p, manifest, &mut stream)?;
+        let traced = planner.trace(&manifest.visuals, &stream, trace_rows);
         let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
@@ -1297,6 +1312,7 @@ impl Visuals {
         q.write_buffer(&indices, 0, bytemuck::cast_slice(&stream.indices));
         Ok(Some(Self {
             cuts,
+            traced,
             planner,
             vertices,
             indices,

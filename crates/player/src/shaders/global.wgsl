@@ -82,6 +82,8 @@ struct Frame {
     refraction:vec4f,    // scene taps per glass pixel, smallest thickness m, largest blur in frame heights, largest thickness m
     decal:vec4u,         // decal grid levels, first grid word, first row word, rows
     decal_grid:array<vec4f,3>, // origin x and z, cell size and half extent of each decal level
+    mesh:vec4u,          // traced geometry: first row, instance tree rows, uses, visits per probe ray
+    mesh_reach:vec4f,    // traced reflections: reach m, roughness fade start and end, visits per ray
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
