@@ -27,6 +27,7 @@ impl<'a> View<'a> {
     ) -> Self {
         Self {
             stage,
+            walk: game.walk_mesh(stage),
             tick,
             seed,
             physics: &game.physics,

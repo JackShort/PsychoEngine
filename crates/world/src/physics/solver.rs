@@ -1,7 +1,7 @@
 //! Fixed-rate, kick–drift–kick integration with swept impact barriers. A local
 //! array stages the tick. No acceleration structures or solver scratch survive
 //! publication or have to be recovered when seeking a replay.
-use super::geometry::{self, Bounds, Cast, Collider, Contact, Motion, Patch, surface};
+use super::geometry::{self, Cast, Collider, Contact, Motion, Patch, surface};
 use super::motion::rotation_delta;
 use super::*;
 use glam::DMat3 as Mat;
@@ -14,7 +14,7 @@ mod fluid;
 
 const MARGIN: f64 = 0.00025;
 const MAX_IMPACTS: usize = 32;
-const MAX_CANDIDATES: usize = 32768;
+const MAX_CANDIDATES: usize = 65536;
 type Pair = (usize, usize);
 
 /// All externally visible poses have a fixed precision floor, including near
@@ -213,14 +213,27 @@ impl<'a> Rigid<'a> {
         }
         self.check()
     }
-    fn quiet_ticks(&self, gravity: V) -> u16 {
+    /// The farthest a point of the collider lies from the body origin.
+    fn reach(&self) -> f64 {
+        match self.body.shape {
+            Shape::Sphere { radius } => f64::from(radius),
+            Shape::Capsule { half_height, radius } => f64::from(half_height + radius),
+            _ => self.collider().angular_radius(),
+        }
+    }
+    fn quiet_ticks(&self, gravity: V, held: bool, jointed: bool) -> u16 {
         let under_gravity = gravity != V::ZERO && self.body.gravity_scale != 0.;
-        let low_motion = self.v.length_squared() < 0.000625 && self.w.length_squared() < 0.0016;
+        // A light limb at rest between loaded joints keeps a residual spin
+        // that moves its surface by micrometres. Judge a jointed body by how
+        // fast its farthest point travels, as its linear motion is judged.
+        let spin = self.w.length_squared();
+        let turning = spin < 0.0016 || (jointed && spin * self.reach().powi(2) < 0.000625);
+        let low_motion = self.v.length_squared() < 0.000625 && turning;
         if self.enabled
             && self.body.can_sleep
             && self.dynamic()
             && low_motion
-            && (!under_gravity || self.support.is_some())
+            && (!under_gravity || self.support.is_some() || held)
             && self.force == V::ZERO
             && self.torque == V::ZERO
         {
@@ -367,19 +380,76 @@ struct Link<'a> {
     joint: &'a Joint,
 }
 
-type Interval = (usize, Bounds);
-
-fn sort_intervals(intervals: &mut [Interval], axis: usize) {
-    intervals.sort_unstable_by(|a, b| a.1.min[axis].total_cmp(&b.1.min[axis]).then(a.0.cmp(&b.0)));
+/// Joint scratch for one tick. Motor budgets restart every substep. The
+/// world linear and angular impulse of each joint carries from solve to
+/// solve and is published with the tick.
+struct Memory {
+    motors: Vec<f64>,
+    impulses: Vec<[V; 2]>,
+    /// The previous solve's contact patches in pair order. A pair whose two
+    /// poses are bit for bit unchanged has the same patch, so a sleeping
+    /// stack is examined once a tick, not once a solve.
+    patches: Vec<Witnessed>,
 }
 
+#[derive(Clone, Copy)]
+struct Witnessed {
+    pair: Pair,
+    poses: [[u64; 7]; 2],
+    patch: Patch,
+}
+
+/// Least contact generation worth a worker thread of its own, counted in
+/// round pairs. Tests use a small share so a few bodies reach many workers.
+const WORKER_LOAD: usize = if cfg!(test) { 64 } else { 4096 };
+/// A pair involving a box, hull, mesh or compound costs about this many
+/// pairs of spheres and capsules.
+const POLYHEDRAL: usize = 16;
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Contact passes this thread split between workers, so a test can show
+    /// that it reached the parallel path.
+    pub(super) static SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Set how many threads may generate contacts, for every world in the
+/// process. Zero, the default, uses the machine's cores up to eight. The
+/// count changes speed only: every result is bit for bit the same, and
+/// WebAssembly always uses one.
+pub fn set_threads(count: usize) {
+    THREADS.store(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The thread count in effect.
+pub fn threads() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
+    match THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
+        }
+        n => n.min(64),
+    }
+}
+
+fn pose_bits(r: &Rigid) -> [u64; 7] {
+    let (p, q) = (r.p.to_array(), r.q.to_array());
+    [p[0], p[1], p[2], q[0], q[1], q[2], q[3]].map(f64::to_bits)
+}
+
+use super::broad::{self, Interval};
+
 struct Scene<'a> {
-    axis: usize,
     fixed: Vec<Interval>,
     mobile: Vec<usize>,
     terrain: &'a Terrain,
     config: &'a PhysicsConfig,
     links: Vec<Link<'a>>,
+    /// Bodies with at least one joint, by index.
+    jointed: Vec<bool>,
     excluded: BTreeSet<Pair>,
     dt: f64,
     warm: BTreeMap<Pair, (V, f64)>,
@@ -399,12 +469,15 @@ impl<'a> Scene<'a> {
                 .binary_search_by(|r| r.id.cmp(id))
                 .map_err(|_| format!("Missing physics body {id}"))
         };
+        let mut jointed = vec![false; bodies.len()];
         for joint in &config.joints {
             let pair = (index(&joint.a)?, index(&joint.b)?);
             if !joint.contacts {
                 excluded.insert((pair.0.min(pair.1), pair.0.max(pair.1)));
             }
             links.push(Link { pair, joint });
+            jointed[pair.0] = true;
+            jointed[pair.1] = true;
         }
         let mut warm = BTreeMap::new();
         for e in previous {
@@ -422,12 +495,10 @@ impl<'a> Scene<'a> {
             let impulse = f64::from(e.impulse) * 0.9 / (2. * f64::from(config.substeps));
             warm.insert((i, j), (vec(e.normal), impulse));
         }
-        // Static geometry cannot move between substeps. Sort its contact
-        // intervals once for the entire tick, even with many impact barriers.
+        // Static geometry cannot move between substeps. Bound it once for
+        // the entire tick, even with many impact barriers.
         let mut fixed = vec![];
         let mut mobile = vec![];
-        let mut low = V::splat(f64::INFINITY);
-        let mut high = V::splat(f64::NEG_INFINITY);
         for (i, r) in bodies.iter().enumerate() {
             if !r.enabled {
                 continue;
@@ -437,29 +508,43 @@ impl<'a> Scene<'a> {
             } else {
                 mobile.push(i);
             }
-            low = low.min(r.p);
-            high = high.max(r.p);
         }
-        let range = high - low;
-        let axis = if range.y > range.x && range.y > range.z {
-            1
-        } else if range.z > range.x {
-            2
-        } else {
-            0
-        };
-        sort_intervals(&mut fixed, axis);
         Ok(Self {
-            axis,
             fixed,
             mobile,
             warm,
             terrain,
             config,
             links,
+            jointed,
             excluded,
             dt: 1. / f64::from(crate::HZ) / f64::from(config.substeps),
         })
+    }
+    /// A body hanging from joints is held up when its jointed group contains
+    /// a supported body or an immovable one. Only then may it sleep without
+    /// a contact of its own. None when the scene has no joints.
+    fn held(&self, bodies: &[Rigid]) -> Option<Vec<bool>> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let mut parent = (0..bodies.len()).collect::<Vec<_>>();
+        let mut anchored = bodies
+            .iter()
+            .map(|r| r.enabled && (r.support.is_some() || !r.dynamic()))
+            .collect::<Vec<_>>();
+        for link in &self.links {
+            let (i, j) = link.pair;
+            if !bodies[i].enabled || !bodies[j].enabled {
+                continue;
+            }
+            let a = root(&mut parent, i);
+            let b = root(&mut parent, j);
+            let r = a.min(b);
+            parent[a.max(b)] = r;
+            anchored[r] = anchored[a] || anchored[b];
+        }
+        Some((0..bodies.len()).map(|i| anchored[root(&mut parent, i)]).collect())
     }
     fn ground(&self, r: &Rigid) -> bool {
         self.config.plane.is_none()
@@ -469,8 +554,9 @@ impl<'a> Scene<'a> {
             && self.terrain.form != crate::Landform::Void
             && self.config.terrain_layer & r.body.mask != 0
     }
-    /// Sweep and prune. The broad phase may vary its sort axis with the scene,
-    /// but constraints are always emitted in the same stable-ID order.
+    /// Pairs whose bounds intersect and whose filters allow contact. The
+    /// broad phase reports them in grid order. Sorting restores the stable-ID
+    /// order in which constraints are always emitted.
     fn candidates(&self, bodies: &[Rigid], travel: Option<f64>) -> Result<Vec<Pair>> {
         let end = bodies.len() - 1;
         let mut intervals = Vec::with_capacity(self.mobile.len());
@@ -495,50 +581,65 @@ impl<'a> Scene<'a> {
         if intervals.is_empty() {
             return Ok(pairs);
         }
-        let axis = self.axis;
-        sort_intervals(&mut intervals, axis);
-        let mut scan = |(i, ba): Interval, others: &[Interval]| -> Result<()> {
-            let a = bodies[i].body;
-            for &(j, bb) in others {
-                if bb.min[axis] > ba.max[axis] {
-                    break;
-                }
-                let b = bodies[j].body;
-                if (travel.is_some() && !a.ccd && !b.ccd)
-                    || a.layer & b.mask == 0
-                    || b.layer & a.mask == 0
-                    || !ba.intersects(bb)
-                {
-                    continue;
-                }
-                let pair = (i.min(j), i.max(j));
-                if self.excluded.contains(&pair) {
-                    continue;
-                }
-                pairs.push(pair);
-                if pairs.len() > MAX_CANDIDATES {
-                    return Err("Physics broad-phase pair budget exceeded".into());
-                }
+        broad::overlaps(&intervals, &self.fixed, |(i, _), (j, _)| {
+            let (a, b) = (bodies[i].body, bodies[j].body);
+            if (travel.is_some() && !a.ccd && !b.ccd)
+                || a.layer & b.mask == 0
+                || b.layer & a.mask == 0
+                || (a.group != 0 && a.group == b.group)
+            {
+                return Ok(());
+            }
+            let pair = (i.min(j), i.max(j));
+            if self.excluded.contains(&pair) {
+                return Ok(());
+            }
+            pairs.push(pair);
+            if pairs.len() > MAX_CANDIDATES {
+                return Err("Physics broad-phase pair budget exceeded".into());
             }
             Ok(())
-        };
-        for (idx, &interval) in intervals.iter().enumerate() {
-            scan(interval, &intervals[idx + 1..])?;
-        }
-        // Advance over mobile intervals that cannot touch this or any later
-        // static interval. Never enumerate overlapping static-static pairs.
-        let mut first = 0;
-        for &interval in &self.fixed {
-            while first < intervals.len() && intervals[first].1.max[axis] < interval.1.min[axis] {
-                first += 1;
-            }
-            if first == intervals.len() {
-                break;
-            }
-            scan(interval, &intervals[first..])?;
-        }
+        })?;
         pairs.sort_unstable();
         Ok(pairs)
+    }
+    /// Fill in the patches listed in `fresh`. Each is a pure function of
+    /// its two poses, so the split between threads cannot show in the result.
+    fn examine(&self, bodies: &[Rigid], patches: &mut [Witnessed], fresh: &[usize]) {
+        // The load decides only how the work is split, never what it yields.
+        let round = |k: usize| matches!(bodies[k].body.shape, Shape::Sphere { .. } | Shape::Capsule { .. });
+        let load = fresh
+            .iter()
+            .map(|&k| {
+                let (i, j) = patches[k].pair;
+                if round(i) && (j == bodies.len() - 1 || round(j)) { 1 } else { POLYHEDRAL }
+            })
+            .sum::<usize>();
+        let workers = threads().min(load / WORKER_LOAD);
+        #[cfg(not(target_arch = "wasm32"))]
+        if workers > 1 {
+            #[cfg(test)]
+            SPLITS.with(|n| n.set(n.get() + 1));
+            let size = fresh.len().div_ceil(workers);
+            let pairs = &*patches;
+            let work = |chunk: &[usize]| chunk.iter().map(|&k| self.patch(bodies, pairs[k].pair)).collect::<Vec<_>>();
+            let mut chunks = fresh.chunks(size);
+            let first = chunks.next().unwrap_or_default();
+            let found = std::thread::scope(|scope| {
+                let spawned = chunks.map(|chunk| scope.spawn(move || work(chunk))).collect::<Vec<_>>();
+                let mut found = vec![work(first)];
+                found.extend(spawned.into_iter().map(|h| h.join().expect("a contact worker panicked")));
+                found
+            });
+            for (&k, patch) in fresh.iter().zip(found.into_iter().flatten()) {
+                patches[k].patch = patch;
+            }
+            return;
+        }
+        let _ = workers;
+        for &k in fresh {
+            patches[k].patch = self.patch(bodies, patches[k].pair);
+        }
     }
     fn patch(&self, bodies: &[Rigid], (i, j): Pair) -> Patch {
         let a = bodies[i].collider();
@@ -566,7 +667,7 @@ impl<'a> Scene<'a> {
         &self,
         bodies: &mut [Rigid],
         seen: &mut Observations,
-        motors: &mut [f64],
+        memory: &mut Memory,
     ) -> Result<()> {
         let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
         let mut left = self.dt;
@@ -606,7 +707,7 @@ impl<'a> Scene<'a> {
                 return Ok(());
             }
             left *= 1. - fraction;
-            constraints::solve(self, bodies, seen, motors, false)?;
+            constraints::solve(self, bodies, seen, memory, false)?;
             if left < 1e-12 {
                 return Ok(());
             }
@@ -617,18 +718,27 @@ impl<'a> Scene<'a> {
 
 /// Let contacting dynamic bodies become dormant as one connected island.
 /// A single early sleeper would otherwise wake as its neighbours settle.
-fn quiet_islands(bodies: &[Rigid], links: &[Link], seen: &Observations, gravity: V) -> Vec<u16> {
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
     }
+    i
+}
+
+fn quiet_islands(
+    bodies: &[Rigid],
+    links: &[Link],
+    held: Option<&[bool]>,
+    jointed: &[bool],
+    seen: &Observations,
+    gravity: V,
+) -> Vec<u16> {
     let mut parent = (0..bodies.len()).collect::<Vec<_>>();
     let mut quiet = bodies
         .iter()
-        .map(|r| r.quiet_ticks(gravity))
+        .enumerate()
+        .map(|(i, r)| r.quiet_ticks(gravity, held.is_some_and(|h| h[i]), jointed.get(i) == Some(&true)))
         .collect::<Vec<_>>();
     let mut join = |(i, j): Pair| {
         if !bodies[i].dynamic() || !bodies[j].dynamic() || !bodies[i].enabled || !bodies[j].enabled
@@ -710,7 +820,17 @@ pub(super) fn step(
     };
     bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
     let mut seen = Observations::default();
-    let mut motors = vec![0.; scene.links.len()];
+    let stored = &world.joint_impulses;
+    let mut memory = Memory {
+        motors: vec![0.; scene.links.len()],
+        impulses: (0..scene.links.len())
+            .map(|i| {
+                let [x, y, z, u, v, w] = stored.get(i).copied().unwrap_or_default();
+                [vec([x, y, z]), vec([u, v, w])]
+            })
+            .collect(),
+        patches: vec![],
+    };
     let mut water = if config.plane.is_none() && (terrain.hydrology.is_some() || provider.is_some())
     {
         if let Some(config) = &terrain.hydrology {
@@ -742,14 +862,25 @@ pub(super) fn step(
         Ok(())
     };
     for substep in 0..config.substeps {
-        motors.fill(0.);
+        memory.motors.fill(0.);
         kick(&mut bodies, substep)?;
-        constraints::solve(&scene, &mut bodies, &mut seen, &mut motors, true)?;
-        scene.travel(&mut bodies, &mut seen, &mut motors)?;
+        constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
+        scene.travel(&mut bodies, &mut seen, &mut memory)?;
         kick(&mut bodies, substep + 1)?;
-        constraints::solve(&scene, &mut bodies, &mut seen, &mut motors, true)?;
+        constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
     }
-    let quiet = quiet_islands(&bodies, &scene.links, &seen, gravity);
+    let held = scene.held(&bodies);
+    let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
+    let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
+    for [push, twist] in &memory.impulses {
+        let [x, y, z] = arr(*push);
+        let [u, v, w] = arr(*twist);
+        let stored = [x, y, z, u, v, w];
+        if stored.iter().any(|x| !x.is_finite()) {
+            return Err("Nonfinite joint impulse".into());
+        }
+        joint_impulses.push(stored);
+    }
     let outputs = bodies
         .iter()
         .zip(world.bodies.values())
@@ -775,6 +906,7 @@ pub(super) fn step(
         entry.wheels.clear();
     }
     world.events = events;
+    world.joint_impulses = joint_impulses;
     world.callbacks_consumed = false;
     world.water_tick = terrain.hydrology.as_ref().map(|_| end_tick);
     Ok(())

@@ -26,9 +26,10 @@ interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolea
 interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
 interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, maxSlides?:number }
 interface Movement { translation:Vec3, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }
-interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number }
+interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number, avoid?:boolean, priority?:number, toLevel?:string, exit?:Vec3 }
 interface Obstruction { reason:string, body?:string, link?:string }
-interface NavigationTrack { status:"planning"|"blocked"|"moving"|"waiting"|"boarding"|"riding"|"departing"|"arrived", phase:"ground"|"board"|"ride"|"depart", target:Vec3, profile:string, speed:number, link:string|null, next:Vec3|null, navigationRevision:string, blocked:Obstruction|null, invalidated:Obstruction|null, expansions:number, totalExpansions:number, plans:number, invalidations:number, index:number, points:number, stuck:number }
+interface NavigationHandoff { level:string, exit:Vec3, remaining?:number }
+interface NavigationTrack { status:"planning"|"blocked"|"moving"|"waiting"|"boarding"|"riding"|"departing"|"jumping"|"dropping"|"climbing"|"falling"|"handoff"|"arrived", phase:"ground"|"board"|"ride"|"depart"|"hop"|"fall", handoff?:NavigationHandoff, toLevel?:string, target:Vec3, profile:string, speed:number, link:string|null, next:Vec3|null, navigationRevision:string, blocked:Obstruction|null, invalidated:Obstruction|null, expansions:number, totalExpansions:number, plans:number, invalidations:number, index:number, points:number, stuck:number }
 interface WheelAction { mount?:Vec3, axis?:Vec3, forward?:Vec3, radius?:number, restLength?:number, stiffness?:number, damping?:number, friction?:number, drive?:number, brake?:number }
 interface WheelContact { hit:SceneHit|null, center:Vec3, compression:number, forwardSpeed:number, lateralSpeed:number, force:Vec3 }
 interface MassProperties { mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, autoInertia?:boolean, keep?:"velocity"|"momentum" }
@@ -98,6 +99,14 @@ interface ActorChange {
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
 interface Message { name:string, source:string, target:string, sender:Handle|null, data:unknown, tick:number, sequence:number }
 interface Contact { a:string, b:string, me?:Handle, other?:Handle|null, otherId?:string, layer?:number, sensor:boolean, point:Vec3, normal:Vec3, phase:"begin"|"stay"|"end", impulse:number, penetration:number }
+/** A named physics joint at tick start. Angles are radians and lengths metres. */
+interface JointReading { separation:number, angle?:number, travel?:number, swing?:number, twist?:number }
+interface JointSpring { stiffness?:number, damping?:number, rest?:number, maxForce?:number }
+/** Fields of the joint's kind to replace. null removes an optional field. The kind itself cannot change. */
+interface JointChange {
+  motorSpeed?:number, maxTorque?:number, maxForce?:number, limits?:[number,number]|null, spring?:JointSpring|null,
+  swing?:number, twist?:[number,number]|null, target?:Quat|null, distance?:number, length?:number
+}
 interface SoundCursor {
   instance:string, cue:string, tick:number, sourceSample:number, sourceFraction:number, sampleRemainder:number,
   sourceRate:number, frames:number, rate:number, generation:number, revision:number, loop:boolean,
@@ -136,6 +145,7 @@ interface RuntimeTrigger {
 }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
+  joints?:Record<string,JointReading>,
   params?:Data, triggers?:RuntimeTrigger[],
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[]},
   plugins?:Record<string,{plugin:string,value:number,output:number[]}>
@@ -196,7 +206,7 @@ interface DebugDraw {
   labels?:(DebugStyle&{at:Vec3,text:string,size?:number})[]
 }
 interface GameChanges {
-  state?:Data, actors?:Record<string,ActorChange>, ui?:Data, debug?:DebugDraw|null,
+  state?:Data, actors?:Record<string,ActorChange>, joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,

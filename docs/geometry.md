@@ -138,7 +138,7 @@ return {revision:out.revision,accepted:preview.rows[0].accepted}
 
 Each requested slot gets an independent branch with up to `attempts` candidates. Rejection counts distinguish regions, spacing, height, slope, water, paths and Body clearance. Optional constraints include `regions`, `heightRange`, `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths` and a query `filter`. `clearance` tests a sphere in metres above each candidate. The next cursor advances by requested slots. It preserves independent candidate streams. Spacing is evaluated within one request.
 
-`geometry.instance` accepts `visual` or `prefab` plus one of `scatter`, `transforms` or `path:{curve,count,scaleWidth}`. Templates may include a Body with uniform per-instance scaling. Outputs have stable IDs such as `grove--7` and use the renderer's shared model slots. The upper bounds are 8,192 placements per call, 16,384 scene entities, 4,096 physics bodies and 16 MiB of expanded templates per recipe. Use shared model assets for detailed scenery.
+`geometry.instance` accepts `visual` or `prefab` plus one of `scatter`, `transforms` or `path:{curve,count,scaleWidth}`. Templates may include a Body with uniform per-instance scaling. Outputs have stable IDs such as `grove--7` and use the renderer's shared model slots. The upper bounds are 8,192 placements per call, 16,384 scene entities, 8,192 physics bodies and 16 MiB of expanded templates per recipe. Use shared model assets for detailed scenery.
 
 ## Collision fitting
 

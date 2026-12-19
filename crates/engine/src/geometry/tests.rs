@@ -326,3 +326,43 @@ fn generated_collision_keeps_private_source_attribution() {
     p.scene.recipes.clear();
     assert!(crate::assets::check_rights(&p).is_ok());
 }
+#[test]
+fn ragdoll_rows_assemble_bodies_and_joints_from_bones() -> Result<()> {
+    let p = crate::project::template("blank")?;
+    let mut example = json!({});
+    examples::apply("geometry.ragdoll", &mut example);
+    let report = inspect(&p, "r", "geometry.ragdoll", &example)?;
+    let row = &report["rows"][0];
+    let parts = row["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 6);
+    assert_eq!(parts[0]["id"], "hero.Hips");
+    assert_eq!(parts[4]["body"]["shape"]["type"], "capsule");
+    let joints: Vec<world::physics::Joint> = serde_json::from_value(row["joints"].clone())?;
+    assert_eq!(joints.len(), 5);
+    assert!(matches!(joints[3].kind, world::physics::JointKind::Hinge { limits: Some(_), .. }));
+    world::PhysicsConfig { joints, ..Default::default() }.validate().map_err(anyhow::Error::msg)?;
+    // Parent-relative bones give the same ragdoll.
+    let mut local = example.clone();
+    local["items"][0]["local"] = json!(true);
+    for (i, at) in [[0., 1., 0.], [0., 0.15, 0.], [0., 0.4, 0.], [0.09, -0.07, 0.], [0., -0.43, 0.], [0., -0.42, 0.]].iter().enumerate() {
+        local["items"][0]["bones"][i]["translation"] = json!(at);
+    }
+    let same = inspect(&p, "r", "geometry.ragdoll", &local)?;
+    for (a, b) in same["rows"][0]["parts"].as_array().unwrap().iter().zip(parts) {
+        assert_eq!(a["id"], b["id"]);
+        for k in 0..3 {
+            assert!((a["translation"][k].as_f64().unwrap() - b["translation"][k].as_f64().unwrap()).abs() < 1e-5);
+        }
+    }
+    assert!(row.get("link").is_none());
+    // Naming the actor adds the link that lets its animation switch over.
+    let mut linked = example.clone();
+    linked["items"][0]["actor"] = json!("hero");
+    let link: world::physics::ragdoll::Link = serde_json::from_value(inspect(&p, "r", "geometry.ragdoll", &linked)?["rows"][0]["link"].clone())?;
+    assert_eq!((link.actor.as_str(), link.parts.len(), link.parts[0].body.as_str(), link.parts[0].node.as_str()), ("hero", 6, "hero.Hips", "Hips"));
+    world::PhysicsConfig { joints: vec![], ragdolls: vec![link], ..Default::default() }.validate().map_err(anyhow::Error::msg)?;
+    // A skeleton with no recognisable bones is refused with a reason.
+    let bad = json!({"items":[{"bones":[{"name":"a","translation":[0,0,0]}]}]});
+    assert!(inspect(&p, "r", "geometry.ragdoll", &bad).is_err());
+    Ok(())
+}

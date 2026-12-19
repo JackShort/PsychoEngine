@@ -39,6 +39,7 @@ impl Call<'_> {
         };
         let rows = self.navigation.read(
             self.view.stage,
+            self.view.walk,
             self.view.physics,
             self.view.tick,
             &q,
