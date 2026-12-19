@@ -82,6 +82,15 @@ for(const compact of [false,true]){
     check(kept.crease<.9,'The wall and ground crease kept its ambient light')
     check(kept.ambientBase<.82,'A box resting on the ground kept its ambient light')
     check(kept.litBase>kept.ambientBase+.1,'Occlusion removed direct light')
+    // Occlusion darkens the opaque light seen through a blended surface,
+    // not the surface's own light, so the crease behind the pane loses less.
+    const behind=await compare(page,view,{on:{},off:{shading:{ambientOcclusion:false}}},{},40,
+      {pane:[project(view,[-5,.1,-2.8],960/540)],bare:[project(view,[5,.1,-2.8],960/540)]})
+    const lost=Object.fromEntries(Object.entries(behind.tracks).map(([k,v])=>[k,1-v.on[0]/v.off[0]]))
+    row.occlusion.behindPane=lost
+    console.log(profile,'occlusion lost behind a pane',lost)
+    check(lost.bare>.1,'The bare crease must lose ambient light')
+    check(lost.pane<.7*lost.bare,'A blended surface must not be darkened by the occlusion behind it')
     check.equal(ao.report.on.ambientOcclusion.enabled,true)
     check.equal(ao.report.on.ambientOcclusion.depthTaps,compact?12:24)
     check.equal(ao.report.off.ambientOcclusion.enabled,false)
