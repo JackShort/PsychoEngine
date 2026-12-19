@@ -897,6 +897,7 @@ const SHADE_PARALLAX=131072u;
 const SHADE_ANISOTROPY=262144u;
 const SHADE_EYES=1048576u;
 const SHADE_LAYER_BLEND=2097152u;
+const SHADE_SKIN_MAPS=4194304u;
 // Parallax search steps, fewest and most, then steps towards the sun, and
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
@@ -1409,11 +1410,21 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    let macro_n=n;
    var cavity=1.;
    var relief=0.;
+   var skin_reach=1.;
    if flesh{
        let pores=skin_pores(v.uv,dx,dy,ds,dt);
        n=cotangent(n,pores.xy,dx,dy,ds,dt);
        cavity=pores.z;
        relief=pores.w;
+       // A relief map on skin holds how far light scatters under the texel,
+       // as a share of the family's distance, and the cavity of pores and
+       // creases, which dims the highlight further.
+       let link=select(0u,relief_link(kind-64u),model_slot&&kind<192u);
+       if (link&255u)>0u&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{
+           let held=baked((link&255u)-1u,v.uv,max(length(ds),length(dt)));
+           skin_reach=held.base.b;
+           cavity*=held.metal;
+       }
    }
    let dndu=dpdx(n);
    let dndv=dpdy(n);
@@ -1467,7 +1478,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    var skin_level=0.;
    var skin_px=0.;
    if flesh{
-       skin_level=max(1.,round(layer.weight*7.));
+       skin_level=max(1.,round(layer.weight*skin_reach*7.));
        let shape=SKIN_SHAPE*(skin_level/7.);
        skin_px=shape.x*f.lens.x*v.pos.w;
        near=skin_near(skin_px);
