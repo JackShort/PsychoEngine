@@ -33,7 +33,7 @@ An exact hull above the physical limit reports its size. Supply a simpler source
 
 ## Cast and move
 
-Enable `game.play.sdk.version = 1` for immediate gameplay queries. Use `physics.query` on a running scene or `geometry.query` on an authored revision. Sphere, capsule, box, convex and compound shapes can all be sources or targets. Triangle meshes remain static targets. A ray reports the closest surface per body. Filters, layers, sensors and hit ordering use the same rules as [other scene queries](scene-queries.md).
+Enable `game.play.sdk.version = 1` for immediate gameplay queries. Use `physics.query` on a running scene or `geometry.query` on an authored revision. Sphere, capsule, box, convex and compound shapes can all be sources or targets. Triangle meshes on static or kinematic bodies are targets only. A ray reports the closest surface per body. Filters, layers, sensors and hit ordering use the same rules as [other scene queries](scene-queries.md).
 
 This script tests a sloping obstacle at the origin. The guest below reads its own tetrahedron, reuses that shape in a sweep, then changes its mass. The prisms on the right start with complementary faces touching. A later impulse separates them. A thin kinematic rotor crosses a sensor between integration endpoints on tick 6.
 

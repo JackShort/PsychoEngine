@@ -67,6 +67,34 @@ fn draw_shape(sketch: &mut Sketch, model: Mat4, shape: &Shape, color: u32) {
                 }
             }
         }
+        Shape::Cylinder {
+            radius,
+            half_height,
+            center: middle,
+            axis,
+        }
+        | Shape::Cone {
+            radius,
+            half_height,
+            center: middle,
+            axis,
+        } => {
+            let up = Vec3::from_array(*axis).normalize_or(Vec3::Y);
+            let (u, v) = up.any_orthonormal_pair();
+            let at = |p: Vec3| model.transform_point3(Vec3::from_array(*middle) + p);
+            let turn = |d: Vec3| model.transform_vector3(d * *radius);
+            let base = at(-up * *half_height);
+            let top = at(up * *half_height);
+            let cone = matches!(shape, Shape::Cone { .. });
+            circle(sketch, base, turn(u), turn(v), color, TAU);
+            if !cone {
+                circle(sketch, top, turn(u), turn(v), color, TAU);
+            }
+            for d in [u, v, -u, -v] {
+                let end = if cone { top } else { top + turn(d) };
+                sketch.line("colliders", base + turn(d), end, color, 1.);
+            }
+        }
         Shape::Compound {parts} => {
             for part in parts {draw_shape(sketch,model,part,color)}
         }

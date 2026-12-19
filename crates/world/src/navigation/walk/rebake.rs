@@ -118,6 +118,13 @@ fn footprint(shape: &Shape, pose: Pose, out: &mut [f32; 4]) {
                 footprint(part, pose, out)
             }
         }
+        // Each end disc lies within its radius of its centre in X and Z,
+        // whatever its tilt. A cone's apex is covered by the same bound.
+        Shape::Cylinder { radius, half_height, center, axis } | Shape::Cone { radius, half_height, center, axis } => {
+            let (c, a) = (Vec3::from(*center), Vec3::from(*axis));
+            add(c - a * *half_height, *radius);
+            add(c + a * *half_height, *radius)
+        }
     }
 }
 

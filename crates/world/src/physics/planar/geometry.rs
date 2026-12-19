@@ -33,7 +33,11 @@ impl Core {
                 vertices = [p - u - v, p + u - v, p + u + v, p - u + v];
                 (4, 0.)
             }
-            Shape::Mesh { .. } | Shape::Convex { .. } | Shape::Compound { .. } => {
+            Shape::Mesh { .. }
+            | Shape::Convex { .. }
+            | Shape::Compound { .. }
+            | Shape::Cylinder { .. }
+            | Shape::Cone { .. } => {
                 unreachable!("planar shapes were checked at authoring and restore")
             }
         };
@@ -165,7 +169,11 @@ fn reach(c: Collider, plane: Plane) -> f64 {
         Shape::Sphere { .. } => 0.,
         Shape::Capsule { half_height, .. } => f64::from(*half_height),
         Shape::Box { half_extents } => plane.project(vec(*half_extents)).length(),
-        Shape::Mesh { .. } | Shape::Convex { .. } | Shape::Compound { .. } => unreachable!("validated planar shape"),
+        Shape::Mesh { .. }
+        | Shape::Convex { .. }
+        | Shape::Compound { .. }
+        | Shape::Cylinder { .. }
+        | Shape::Cone { .. } => unreachable!("validated planar shape"),
     }
 }
 

@@ -26,6 +26,24 @@ impl Obb {
     pub fn world(self, p: V) -> V {
         self.p + self.vector(p)
     }
+    pub fn shifted(self, d: V) -> Self {
+        Self {
+            p: self.p + d,
+            ..self
+        }
+    }
+    pub fn axes(self) -> [V; 3] {
+        self.axes
+    }
+    /// The corner furthest along d.
+    pub fn support(self, d: V) -> V {
+        let mut corner = self.p;
+        for i in 0..3 {
+            let reach = self.axes[i] * self.half[i];
+            corner += if d.dot(self.axes[i]) < 0. { -reach } else { reach };
+        }
+        corner
+    }
     fn radius(self, n: V) -> f64 {
         self.half
             .dot(V::from_array(self.axes.map(|u| u.dot(n).abs())))

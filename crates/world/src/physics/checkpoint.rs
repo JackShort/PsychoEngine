@@ -21,10 +21,21 @@ pub(super) fn body(b: &mut Body) {
         Shape::Capsule { half_height, .. } => *half_height = zero(*half_height),
         Shape::Compound { parts } => {
             for part in parts {
-                if let Shape::Convex {vertices,..}=part {
-                    for p in vertices {*p=p.map(zero)}
+                match part {
+                    Shape::Convex {vertices,..} => {
+                        for p in vertices {*p=p.map(zero)}
+                    }
+                    Shape::Cylinder { center, axis, .. } | Shape::Cone { center, axis, .. } => {
+                        *center = center.map(zero);
+                        *axis = axis.map(zero);
+                    }
+                    _ => {}
                 }
             }
+        }
+        Shape::Cylinder { center, axis, .. } | Shape::Cone { center, axis, .. } => {
+            *center = center.map(zero);
+            *axis = axis.map(zero);
         }
         Shape::Convex { vertices, .. } | Shape::Mesh { vertices, .. } => {
             for p in vertices {

@@ -203,8 +203,9 @@ impl Mesh {
     /// The returned coordinates are relative to the specified world anchor.
     pub fn collider(&self, anchor: [f32; 3]) -> Result<Shape> {
         let info = self.info()?;
-        if info.vertices > 4096 || info.triangles > 4096 {
-            return Err("Collision mesh exceeds 4096 vertices or triangles. Select a coarser collision LOD or a fitted shape".into());
+        use crate::physics::{MAX_MESH_TRIANGLES, MAX_MESH_VERTICES};
+        if info.vertices > MAX_MESH_VERTICES || info.triangles > MAX_MESH_TRIANGLES {
+            return Err("Collision mesh exceeds 65,536 vertices or 131,072 triangles. Select a coarser collision LOD or a fitted shape".into());
         }
         let shape = Shape::Mesh {
             vertices: self

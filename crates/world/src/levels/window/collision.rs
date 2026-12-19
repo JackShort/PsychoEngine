@@ -302,6 +302,8 @@ impl Solids {
                 Shape::Box { .. } => "box",
                 Shape::Capsule { .. } => "capsule",
                 Shape::Sphere { .. } => "sphere",
+                Shape::Cylinder { .. } => "cylinder",
+                Shape::Cone { .. } => "cone",
             };
             if sample.len() < 64 {
                 sample.push(json!({"id":id,"owner":item.owner,"shape":name,"translation":item.at,

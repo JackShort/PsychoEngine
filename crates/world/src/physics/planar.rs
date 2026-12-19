@@ -58,7 +58,7 @@ impl Plane {
         self.angular([r[0], r[1], r[2]])
     }
     pub(super) fn body(self, b: &Body, r: [f32; 4]) -> Result<()> {
-        if b.buoyancy != 0. || matches!(b.shape, Shape::Mesh { .. } | Shape::Convex { .. } | Shape::Compound { .. }) {
+        if b.buoyancy != 0. || b.shape.solid() || matches!(b.shape, Shape::Mesh { .. }) {
             return Err(
                 "planar physics supports circles, rectangles and capsules without buoyancy".into(),
             );
@@ -155,7 +155,11 @@ impl Plane {
                 let bar = (m - caps) * (r * r + h * h) / 3.;
                 bar + caps * (0.5 * r * r + h * h + 8. * r * h / (3. * pi))
             }
-            Shape::Mesh { .. } | Shape::Convex { .. } | Shape::Compound { .. } => unreachable!("validated planar shape"),
+            Shape::Mesh { .. }
+            | Shape::Convex { .. }
+            | Shape::Compound { .. }
+            | Shape::Cylinder { .. }
+            | Shape::Cone { .. } => unreachable!("validated planar shape"),
         }
     }
 }

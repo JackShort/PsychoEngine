@@ -28,7 +28,7 @@ impl Body {
     /// Effective unit XYZW principal-to-body rotation. A filled convex
     /// may derive a rotated basis from its volume distribution.
     pub fn principal_orientation(&self) -> [f32; 4] {
-        if self.inertia.is_none() && matches!(self.shape, Shape::Convex { .. } | Shape::Compound { .. }) {
+        if self.inertia.is_none() && self.shape.solid() {
             return self.derived_frame().1.unwrap_or(IDENTITY);
         }
         self.inertia_orientation.map_or(IDENTITY, unit)

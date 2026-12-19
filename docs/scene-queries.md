@@ -29,7 +29,7 @@ return {onTick}
 
 ## Requests
 
-`SceneShape` accepts a sphere, box, capsule, [filled convex polyhedron](convex.md) or [compound body](compound.md) in 3D. The same shape format works for `geometry.query`, `physics.query`, `c.scene` and `f.scene`. A static triangle mesh can be a query target.
+`SceneShape` accepts a sphere, box, capsule, [cylinder, cone](collision-shapes.md#cylinders-and-cones), [filled convex polyhedron](convex.md) or [compound body](compound.md) in 3D. The same shape format works for `geometry.query`, `physics.query`, `c.scene` and `f.scene`. A static or kinematic triangle mesh can be a query target.
 
 | Type | Inputs | Result |
 | --- | --- | --- |

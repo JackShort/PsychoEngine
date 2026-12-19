@@ -11,6 +11,8 @@ mod polygons;
 mod solid;
 #[path = "compound.rs"]
 mod compound;
+#[path = "support.rs"]
+mod support;
 pub(super) use solid::part_gap;
 #[path = "surface.rs"]
 pub(super) mod surface;
@@ -91,10 +93,19 @@ impl<'a> Collider<'a> {
     }
     pub fn bounds(self) -> Bounds {
         match self.shape {
-            Shape::Compound { .. } => {
+            Shape::Compound { parts } => {
                 let mut points=self.shape.indexed_parts().flat_map(|(v,_)|v).map(|&p|self.p+self.q*vec(p));
-                let first=points.next().expect("validated compound points");
-                points.fold(Bounds::point(first),Bounds::with)
+                let mut bounds=points.next().map(|first|points.fold(Bounds::point(first),Bounds::with));
+                for f in parts.iter().filter_map(Shape::frustum) {
+                    let (min,max)=f.placed(self.q,self.p).bounds();
+                    let b=Bounds{min,max};
+                    bounds=Some(bounds.map_or(b,|old|old.union(b)));
+                }
+                bounds.expect("validated compound parts")
+            }
+            Shape::Cylinder { .. } | Shape::Cone { .. } => {
+                let (min, max) = self.frustum().bounds();
+                Bounds { min, max }
             }
             Shape::Convex { vertices, .. } => {
                 let transform = |v| self.p + self.q * vec(v);
@@ -103,7 +114,7 @@ impl<'a> Collider<'a> {
             Shape::Mesh { .. } => self
                 .tree
                 .expect("validated mesh index")
-                .bounds
+                .bounds()
                 .transform(self.q, self.p),
             Shape::Sphere { radius } => Bounds::point(self.p).grow(f64::from(*radius)),
             Shape::Capsule {
@@ -129,8 +140,12 @@ impl<'a> Collider<'a> {
     }
     pub(super) fn angular_radius(self) -> f64 {
         match self.shape {
-            Shape::Compound { .. } => self.shape.indexed_parts().flat_map(|(v,_)|v)
-                .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),
+            Shape::Compound { parts } => parts.iter().filter_map(Shape::frustum).map(|f|f.radius())
+                .fold(self.shape.indexed_parts().flat_map(|(v,_)|v)
+                    .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),f64::max),
+            Shape::Cylinder { .. } | Shape::Cone { .. } => {
+                self.shape.frustum().expect("solid of revolution").radius()
+            }
             Shape::Convex { vertices,.. } => vertices.iter().map(|&v|vec(v).length_squared()).fold(0.,f64::max).sqrt(),
             Shape::Box { half_extents } => vec(*half_extents).length(),
             Shape::Capsule { half_height, .. } => f64::from(*half_height),
@@ -144,11 +159,17 @@ impl<'a> Collider<'a> {
             return 0.;
         }
         match self.shape {
-            Shape::Compound { .. } => {
+            Shape::Compound { parts } => {
                 let axis=self.q.conjugate()*w;
-                self.shape.indexed_parts().flat_map(|(v,_)|v)
-                    .map(|&p|axis.cross(vec(p)).length_squared()).fold(0.,f64::max).sqrt()
+                parts.iter().filter_map(Shape::frustum).map(|f|f.turning(axis))
+                    .fold(self.shape.indexed_parts().flat_map(|(v,_)|v)
+                        .map(|&p|axis.cross(vec(p)).length_squared()).fold(0.,f64::max).sqrt(),f64::max)
             }
+            Shape::Cylinder { .. } | Shape::Cone { .. } => self
+                .shape
+                .frustum()
+                .expect("solid of revolution")
+                .turning(self.q.conjugate() * w),
             Shape::Convex {vertices,..} => {
                 let axis=self.q.conjugate()*w;
                 vertices.iter().map(|&v|axis.cross(vec(v)).length_squared()).fold(0.,f64::max).sqrt()
@@ -187,9 +208,19 @@ impl<'a> Collider<'a> {
         let swept = b.union(b.translated(d));
         if w == V::ZERO {
             swept
+        } else if let (Shape::Mesh { .. }, Some(tree)) = (self.shape, self.tree) {
+            // Only a kinematic mesh turns. No vertex moves further than this.
+            swept.grow((w.length() * tree.radius).min(2. * tree.radius))
         } else {
             swept.grow(self.angular_travel(w).min(2. * self.angular_radius()))
         }
+    }
+    /// The world-space cylinder or cone of this collider.
+    fn frustum(self) -> curved::Frustum {
+        self.shape
+            .frustum()
+            .expect("solid of revolution")
+            .placed(self.q, self.p)
     }
     fn primitive(self) -> Primitive<'a> {
         match self.shape {
@@ -213,6 +244,7 @@ impl<'a> Collider<'a> {
                 Primitive::Poly(Poly::Box(Obb::new(self.p, self.q, vec(*half_extents))))
             }
             Shape::Convex { .. } => Primitive::Hull(self),
+            Shape::Cylinder { .. } | Shape::Cone { .. } => Primitive::Curved(self.frustum()),
             Shape::Compound { .. } => unreachable!("sets are split into convex parts"),
             Shape::Mesh { .. } => unreachable!("meshes are split into triangles"),
         }
@@ -341,6 +373,7 @@ enum Primitive<'a> {
     Hull(Collider<'a>),
     Round(Round),
     Poly(Poly),
+    Curved(curved::Frustum),
 }
 
 #[derive(Clone, Copy)]
@@ -575,6 +608,7 @@ fn separation(a: Primitive, b: Primitive) -> Contact {
         (Primitive::Poly(a), Primitive::Poly(b)) => polygons::separate(a, b, None),
         (Primitive::Round(r), Primitive::Hull(c)) => solid::round(r,c),
         (Primitive::Hull(c), Primitive::Round(r)) => solid::round(r,c).flipped(),
+        (Primitive::Curved(_), _) | (_, Primitive::Curved(_)) => support::separate(a, b),
         _ => solid::poly(a,b,None),
     }
 }
@@ -584,6 +618,12 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
         solid::poly(a,b,Some(&mut |c:Contact| {
             if c.gap<=margin {out.add(if flip{c.flipped()}else{c})}
         }));
+        return;
+    }
+    if matches!(a, Primitive::Curved(_)) || matches!(b, Primitive::Curved(_)) {
+        support::manifold(a, b, margin, &mut |c: Contact| {
+            out.add(if flip { c.flipped() } else { c })
+        });
         return;
     }
     let c = separation(a, b);
@@ -616,6 +656,12 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
             add(separation(a, Primitive::Round(Round { a: p, b: p, ..r })));
         }
     }
+}
+
+/// Signed separation of two convex colliders for narrow-phase tests.
+#[cfg(test)]
+pub(super) fn gap(a: Collider, b: Collider) -> Contact {
+    separation(a.primitive(), b.primitive())
 }
 
 pub(super) fn contacts_in(a: Collider, b: Collider, margin: f64, plane: Option<Plane>) -> Patch {
@@ -683,6 +729,24 @@ impl<'a> Motion<'a> {
             None => self.bounds(),
         }
     }
+    /// The start box with the same allowance for spin as bounds(). After a
+    /// shift of travel * t it holds the shape at every t in [0, 1].
+    fn start_bounds(self) -> Bounds {
+        let b = self.collider.bounds();
+        if self.spin == V::ZERO {
+            return b;
+        }
+        let turned = b.grow(
+            self.collider
+                .angular_travel(self.spin)
+                .min(2. * self.collider.angular_radius()),
+        );
+        if self.center == V::ZERO {
+            turned
+        } else {
+            turned.grow(self.spin.length().min(2.) * self.center.length())
+        }
+    }
     pub fn bounds(self) -> Bounds {
         let swept = self.collider.swept_bounds(self.travel, self.spin);
         if self.center == V::ZERO || self.spin == V::ZERO {
@@ -735,8 +799,11 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
     let spin_a = a.angular_bound();
     let spin_b = b.angular_bound();
     let mut fraction = 0.;
+    let faceted = |c: Collider| c.hull.is_some_and(|h| h.curve().is_none());
     let rotating_solid = (spin_a > 0. || spin_b > 0.)
-        && (a.collider.hull.is_some() || b.collider.hull.is_some());
+        && (faceted(a.collider) || faceted(b.collider))
+        && !matches!(a.collider.shape, Shape::Cylinder { .. } | Shape::Cone { .. })
+        && !matches!(b.collider.shape, Shape::Cylinder { .. } | Shape::Cone { .. });
     // Only rotating polyhedra can require the extra grazing iterations.
     let iterations = if rotating_solid { 128 } else { 48 };
     for iteration in 0..iterations {
@@ -777,10 +844,74 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
     None
 }
 
+/// A cast against a mesh. A static mesh is fixed. A kinematic mesh that
+/// only translates is fixed in its own frame, so the other body takes the
+/// relative motion there and the hit point rides back with the mesh.
 fn cast_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+    if b.spin != V::ZERO {
+        return cast_turning_mesh(a, b, flip, accept);
+    }
+    if b.travel == V::ZERO {
+        return cast_fixed_mesh(a, b, flip, accept);
+    }
+    let carry = b.travel;
+    let lift = move |hit: Cast| Cast {
+        contact: Contact {
+            p: hit.contact.p + carry * hit.fraction,
+            ..hit.contact
+        },
+        ..hit
+    };
+    let relative = Motion {
+        travel: a.travel - carry,
+        ..a
+    };
+    cast_fixed_mesh(relative, Motion::still(b.collider), flip, &|hit| accept(lift(hit))).map(lift)
+}
+
+fn better(hit: Cast, best: Option<Cast>) -> bool {
+    best.is_none_or(|old| {
+        hit.fraction < old.fraction
+            || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
+    })
+}
+
+/// A turning kinematic mesh. Each candidate triangle rides with the mesh
+/// while the pair advances conservatively on its separation.
+fn cast_turning_mesh(
+    a: Motion,
+    b: Motion,
+    flip: bool,
+    accept: &impl Fn(Cast) -> bool,
+) -> Option<Cast> {
+    let Shape::Mesh {
+        vertices,
+        triangles,
+    } = b.collider.shape
+    else {
+        unreachable!("a mesh motion")
+    };
+    let tree = b.collider.tree.expect("validated mesh index");
+    // Every point of the mesh stays this close to where it started.
+    let radius = tree.radius + b.center.length();
+    let reach = b.travel.length() + (b.spin.length() * radius).min(2. * radius);
+    let filter = a.bounds().grow(reach + CAST_EPS);
+    let inv = b.collider.q.conjugate();
+    let local = filter
+        .transform(inv, -(inv * b.collider.p))
+        .grow(CAST_EPS);
     let mut best: Option<Cast> = None;
-    b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
-        if let Some(hit) = cast_convex(a, b, Some(triangle)) {
+    tree.visit(local, &mut |index| {
+        let corners = triangles[index].map(|i| vec(vertices[usize::from(i)]));
+        let start = corners.map(|v| b.collider.p + b.collider.q * v);
+        if !Bounds::point(start[0])
+            .with(start[1])
+            .with(start[2])
+            .intersects(filter)
+        {
+            return;
+        }
+        if let Some(hit) = cast_carried(a, b, corners) {
             let hit = if flip {
                 Cast {
                     contact: hit.contact.flipped(),
@@ -789,14 +920,142 @@ fn cast_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -
             } else {
                 hit
             };
-            if accept(hit)
-                && best.is_none_or(|old| {
-                    hit.fraction < old.fraction
-                        || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
-                })
-            {
+            if accept(hit) && better(hit, best) {
                 best = Some(hit);
             }
+        }
+    });
+    best
+}
+
+/// Conservative advancement against one triangle given in the local frame
+/// of a turning mesh. Three bounds on the closing speed hold: along the
+/// current normal, in the frame turning with a and in the frame turning
+/// with the mesh. The least of them sets each step.
+fn cast_carried(a: Motion, b: Motion, corners: [V; 3]) -> Option<Cast> {
+    let relative = a.travel - b.travel;
+    let spin_a = a.angular_bound();
+    let radius = corners
+        .iter()
+        .map(|&v| v.distance(b.center))
+        .fold(0., f64::max);
+    let turn = b.spin.length() * radius;
+    let mut fraction = 0.;
+    for _ in 0..128 {
+        let m = b.at(fraction);
+        let points = corners.map(|v| m.p + m.q * v);
+        let mut c = separation(a.at(fraction).primitive(), Primitive::Poly(Poly::Tri(points)));
+        if c.gap <= CAST_EPS {
+            // A zero-radius ray can land exactly in the triangle plane.
+            let pivot = b.pivot() + b.travel * fraction;
+            let carried = b.travel + b.spin.cross(c.p - pivot);
+            if fraction > 0. && c.n.dot(a.travel - carried) > 0. {
+                c.n = -c.n;
+            }
+            return Some(Cast {
+                contact: c,
+                fraction,
+            });
+        }
+        let mut approach = -c.n.dot(relative) + a.projected(spin_a, c.n) + b.spin.cross(c.n).length() * radius;
+        if spin_a > 0. {
+            let center = a.pivot() + a.travel * fraction;
+            let speed = points
+                .into_iter()
+                .map(|p| a.spin.cross(p - center).length_squared())
+                .fold(0., f64::max)
+                .sqrt();
+            approach = approach.min(relative.length() + speed + turn);
+        }
+        approach = approach.min(b.orbit(a, fraction, None));
+        if approach < EPS {
+            return None;
+        }
+        let next = fraction + c.gap / approach;
+        if next > 1. + EPS {
+            return None;
+        }
+        fraction = next.min(1.);
+    }
+    None
+}
+
+/// The triangles tested are those contacts would find in the swept box
+/// that also lie in a tree node the start box crosses on its way. Nodes
+/// first reached after the best accepted hit are skipped. Leaf order is
+/// kept, so the winner among equal hits does not depend on what is skipped.
+fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+    let Shape::Mesh {
+        vertices,
+        triangles,
+    } = b.collider.shape
+    else {
+        unreachable!("a mesh motion")
+    };
+    let tree = b.collider.tree.expect("validated mesh index");
+    let filter = a.bounds().grow(CAST_EPS);
+    let inv = b.collider.q.conjugate();
+    let origin = -(inv * b.collider.p);
+    let local = filter.transform(inv, origin).grow(CAST_EPS);
+    let start = a.start_bounds().transform(inv, origin);
+    let travel = inv * a.travel;
+    // Far above rounding at any accepted coordinate, and above CAST_EPS.
+    let pad = 1e-6
+        + 1e-12 * (start.min.abs().max_element() + start.max.abs().max_element() + travel.abs().max_element());
+    let half = (start.max - start.min) * 0.5 + V::splat(pad);
+    let center = (start.min + start.max) * 0.5;
+    let reached = std::cell::Cell::new(f64::INFINITY);
+    let mut best: Option<Cast> = None;
+    let mut test = |index: usize| {
+        let p = triangles[index].map(|i| b.collider.p + b.collider.q * vec(vertices[usize::from(i)]));
+        if !Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
+            return;
+        }
+        #[cfg(test)]
+        TESTED.with(|n| n.set(n.get() + 1));
+        if let Some(hit) = cast_convex(a, b, Some(Primitive::Poly(Poly::Tri(p)))) {
+            let hit = if flip {
+                Cast {
+                    contact: hit.contact.flipped(),
+                    ..hit
+                }
+            } else {
+                hit
+            };
+            if accept(hit) && better(hit, best) {
+                best = Some(hit);
+                reached.set(hit.fraction);
+            }
+        }
+    };
+    tree.walk(
+        |node| {
+            node.intersects(local)
+                && mesh::slab(center, travel, node.min - half, node.max + half)
+                    .is_some_and(|t| t <= reached.get())
+        },
+        &mut test,
+    );
+    best
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Triangles a fixed-mesh cast passed to the narrow phase on this thread.
+    pub(super) static TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The fixed-mesh cast as it was before the swept walk: every triangle in
+/// the swept box, in leaf order. Tests compare the walk against it.
+#[cfg(test)]
+pub(super) fn cast_full_scan(a: Motion, b: Motion, accept: impl Fn(Cast) -> bool) -> Option<Cast> {
+    let mut best: Option<Cast> = None;
+    b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
+        if let Some(hit) = cast_convex(a, b, Some(triangle))
+            && accept(hit)
+            && better(hit, best)
+        {
+            best = Some(hit);
         }
     });
     best
@@ -825,6 +1084,8 @@ fn cast_one(a:Motion,b:Motion,accept:&impl Fn(Cast)->bool)->Option<Cast> {
     match (a.collider.shape, b.collider.shape) {
         (Shape::Sphere { radius: 0. }, Shape::Convex { .. })
             if a.spin == V::ZERO && b.spin == V::ZERO => solid::ray(a,b).filter(|h| accept(*h)),
+        (Shape::Sphere { radius: 0. }, Shape::Cylinder { .. } | Shape::Cone { .. })
+            if a.spin == V::ZERO && b.spin == V::ZERO => ray_curved(a,b).filter(|h| accept(*h)),
         (Shape::Mesh { .. }, Shape::Mesh { .. }) => None,
         (Shape::Mesh { .. }, _) => cast_mesh(b, a, true, accept),
         (_, Shape::Mesh { .. }) => cast_mesh(a, b, false, accept),
@@ -832,9 +1093,26 @@ fn cast_one(a:Motion,b:Motion,accept:&impl Fn(Cast)->bool)->Option<Cast> {
     }
 }
 
-/// Count narrow-phase casts using the same world bounds, triangle BVH,
+/// A ray through a cylinder or cone has one interval, found in closed form.
+fn ray_curved(a: Motion, b: Motion) -> Option<Cast> {
+    let origin = a.collider.p;
+    let (fraction, n, gap) = b.collider.frustum().ray(origin, a.travel - b.travel)?;
+    Some(Cast {
+        fraction,
+        contact: Contact {
+            n,
+            gap,
+            p: origin + a.travel * fraction - n * (0.5 * gap),
+        },
+    })
+}
+
+/// Count narrow-phase candidates using the same world bounds, triangle BVH,
 /// transform and triangle tests as a ray query. The compiler uses this for
 /// deterministic collision-fit diagnostics with terrain and sensors disabled.
+/// Mesh triangles are counted by the ray's bounding box, so for a long or
+/// diagonal ray the count is an upper bound: the query itself walks only the
+/// nodes along the ray and stops past its nearest hit.
 #[cfg(feature = "compiler")]
 impl Physics {
     pub(crate) fn ray_candidates(&self, start: V, end: V) -> (usize, usize) {

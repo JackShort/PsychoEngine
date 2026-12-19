@@ -24,6 +24,18 @@ fn collision_shape(q: &w::Query, source: Option<&Shape>) -> Result<Shape> {
             half_height: d[1],
         }),
         w::BOX => Ok(Shape::Box { half_extents: d }),
+        w::CYLINDER => Ok(Shape::Cylinder {
+            radius: d[0],
+            half_height: d[1],
+            center: [0.; 3],
+            axis: [0., 1., 0.],
+        }),
+        w::CONE => Ok(Shape::Cone {
+            radius: d[0],
+            half_height: d[1],
+            center: [0.; 3],
+            axis: [0., 1., 0.],
+        }),
         w::CONVEX => match source {
             Some(shape @ Shape::Convex { .. }) => Ok(shape.clone()),
             _ => Err("convex cast needs Query.ignore set to a component-bound convex body".into()),
@@ -32,7 +44,7 @@ fn collision_shape(q: &w::Query, source: Option<&Shape>) -> Result<Shape> {
             Some(shape @ Shape::Compound { .. }) => Ok(shape.clone()),
             _ => Err("compound cast needs Query.ignore set to a component-bound compound body".into()),
         },
-        _ => Err("expected a sphere, box, capsule, or a bound convex or compound body".into()),
+        _ => Err("expected a sphere, box, capsule, cylinder, cone, or a bound convex or compound body".into()),
     }
 }
 fn weather(view: guest::View<'_>, point: [f32; 3]) -> w::Weather {
@@ -106,6 +118,16 @@ impl Call<'_> {
                         half_height,
                     } => (w::CAPSULE, [*radius, *half_height, 0.], 0, 0),
                     Shape::Box { half_extents } => (w::BOX, *half_extents, 0, 0),
+                    Shape::Cylinder {
+                        radius,
+                        half_height,
+                        ..
+                    } => (w::CYLINDER, [*radius, *half_height, 0.], 0, 0),
+                    Shape::Cone {
+                        radius,
+                        half_height,
+                        ..
+                    } => (w::CONE, [*radius, *half_height, 0.], 0, 0),
                     Shape::Compound {parts} => {
                         let (nv,nt)=body.shape.indexed_counts();
                         (w::COMPOUND,[parts.len() as f32,0.,0.],nv as u32,nt as u32)
@@ -217,7 +239,7 @@ impl Call<'_> {
                     inertia: (!auto).then_some(data.inertia),
                     inertia_orientation: frame.filter(|q| !auto
                         || !matches!(*q, [0., 0., 0., 1.] | [0., 0., 0., -1.])
-                            && !(p.body(&id).is_some_and(|b|b.inertia.is_none() && matches!(b.shape, Shape::Convex {..} | Shape::Compound {..}))
+                            && !(p.body(&id).is_some_and(|b|b.inertia.is_none() && b.shape.solid())
                                 && p.principal_orientation(&id)==Some(*q))),
                     center_of_mass: Some(data.center_of_mass),
                     auto_inertia: auto,
@@ -450,5 +472,40 @@ impl Call<'_> {
             }
             _ => Err("unknown scene operation".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn cylinder_and_cone_codes_build_upright_solids() {
+        let query = |shape| w::Query {
+            kind: w::OVERLAP,
+            shape,
+            dimensions: [0.4, 0.9, 0.],
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            displacement: [0.; 3],
+            layer: 1,
+            mask: u32::MAX,
+            ignore: 0,
+            flags: 0,
+        };
+        let upright = |radius, half_height| (radius, half_height, [0.; 3], [0., 1., 0.]);
+        match collision_shape(&query(w::CYLINDER), None).unwrap() {
+            Shape::Cylinder { radius, half_height, center, axis } => {
+                assert_eq!((radius, half_height, center, axis), upright(0.4, 0.9))
+            }
+            other => panic!("{other:?}"),
+        }
+        match collision_shape(&query(w::CONE), None).unwrap() {
+            Shape::Cone { radius, half_height, center, axis } => {
+                assert_eq!((radius, half_height, center, axis), upright(0.4, 0.9))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(collision_shape(&query(9), None).unwrap_err().contains("cylinder, cone"));
     }
 }
