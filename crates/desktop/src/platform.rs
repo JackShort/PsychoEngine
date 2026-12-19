@@ -1205,7 +1205,9 @@ impl Platform {
             time: time * 0.001,
             sequence: self.sequence,
             menu,
-            defer_detail: self.started,
+            // Close-up detail waits until the opening controls are usable,
+            // then streams, as on the page.
+            defer_detail: !self.started,
             interface: Some(json!({"model":model,"viewport":self.viewport(),"timeMs":time,"events":sent.events})),
             stop_at_tick: (self.phase == "replay").then_some(self.replay_until),
             input: playing.then(|| sent.values.clone()),
