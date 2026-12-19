@@ -101,7 +101,17 @@ struct Glint { l:vec3f, scale:f32 }
 // each of its extents. The light sent along that direction is the source's
 // whole radiance times solid angle, which lamp_sample already holds; the
 // nearest point alone would overstate a long source seen off its centre.
-fn area_glint(light:OESceneLamp,p:vec3f,r:vec3f,rough:f32)->Glint{
+// An anisotropic lobe passes its stretched tangent and width in `lobe` and
+// the narrow direction in `across`; each extent then widens the lobe by its
+// width along that extent. `lobe.w` zero keeps the round lobe.
+fn glint_alpha(e:vec3f,alpha:f32,lobe:vec4f,across:vec3f)->f32{
+    if lobe.w<=alpha{return alpha;}
+    let d=vec2f(dot(e,lobe.xyz),dot(e,across));
+    // The lobe's radius along the extent; an extent along the normal keeps
+    // the narrow width.
+    return (length(d)+1e-4)/(length(d/vec2f(lobe.w,alpha))+1e-4/alpha);
+}
+fn area_glint(light:OESceneLamp,p:vec3f,r:vec3f,rough:f32,lobe:vec4f,across:vec3f)->Glint{
     let a=lamp_area(light);
     let alpha=max(.034,rough*rough);
     let c=a.center-p;
@@ -115,7 +125,8 @@ fn area_glint(light:OESceneLamp,p:vec3f,r:vec3f,rough:f32)->Glint{
         let hit=select(r*max(0.,dot(c,r)),r*t,t>0.&&abs(along)>=1e-6)-c;
         point=c+a.x*clamp(dot(hit,a.x),-a.half.x,a.half.x)+a.y*clamp(dot(hit,a.y),-a.half.y,a.half.y);
         let dist=max(length(point),1e-4);
-        scale=alpha/min(1.,alpha+a.half.x/(2.*dist))*alpha/min(1.,alpha+a.half.y/(2.*dist));
+        let ax=glint_alpha(a.x,alpha,lobe,across);let ay=glint_alpha(a.y,alpha,lobe,across);
+        scale=ax/min(1.,ax+a.half.x/(2.*dist))*ay/min(1.,ay+a.half.y/(2.*dist));
     }else{
         var radius=a.half.y;
         if a.kind==2u{
@@ -124,12 +135,14 @@ fn area_glint(light:OESceneLamp,p:vec3f,r:vec3f,rough:f32)->Glint{
             let rl=dot(r,ld);
             let t=sat((dot(r,l0)*rl-dot(l0,ld))/max(dot(ld,ld)-rl*rl,1e-8));
             point=l0+ld*t;
-            scale=alpha/min(1.,alpha+a.half.x/(2.*max(length(point),1e-4)));
+            let ax=glint_alpha(a.x,alpha,lobe,across);
+            scale=ax/min(1.,ax+a.half.x/(2.*max(length(point),1e-4)));
         }
         let toward=dot(point,r)*r-point;
         point+=toward*sat(radius/max(length(toward),1e-6));
-        let k=alpha/min(1.,alpha+radius/(2.*max(length(point),1e-4)));
-        scale*=k*k;
+        let wide=radius/(2.*max(length(point),1e-4));
+        let along=max(alpha,lobe.w);
+        scale*=alpha/min(1.,alpha+wide)*along/min(1.,along+wide);
     }
     return Glint(normalize(point),scale);
 }

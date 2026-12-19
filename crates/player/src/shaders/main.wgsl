@@ -671,7 +671,15 @@ struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
 // nearest the reflected ray and widen it by their size (area.wgsl).
 fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
    if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
-   let g=area_glint(lights[lamp],p,reflect(-v,n),rough);
+   // A stretched lobe gathers more of a wide source along its stretch.
+   var lobe=vec4f(0.);var across=vec3f(0.);
+   if lobe_axis.w>0.{
+      let t=lobe_tangent(n);
+      let a=max(.034,rough*rough);
+      lobe=vec4f(t,mix(a,1.,lobe_axis.w*lobe_axis.w));
+      across=cross(n,t);
+   }
+   let g=area_glint(lights[lamp],p,reflect(-v,n),rough,lobe,across);
    return sample.radiance*gloss_lobe(n,v,g.l,f0,rough)*g.scale;
 }
 // Light from the lamps around a point, for every family in one walk. The
