@@ -14,6 +14,7 @@ mod cinema;
 use frame_graph::{Journal,Pass};
 #[path="medium.rs"]mod medium;
 #[path="local_shadow.rs"]mod local_shadow;
+#[path="distant_shadow.rs"]mod distant_shadow;
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
@@ -119,7 +120,7 @@ impl Programs{
 }
 
 struct Persistent{
-    lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,
+    lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
@@ -127,7 +128,7 @@ struct VisualBindings{
     shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],blend:[BindGroup;2],
 }
 struct SteadyBindings{
-    medium:BindGroup,simulate:BindGroup,local:Vec<local_shadow::Binding>,
+    medium:BindGroup,simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
     visuals:Option<VisualBindings>,
     fixed:[BindGroup;2],animated:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;4],gi:[BindGroup;2],
     scenery:[BindGroup;2],figures:[BindGroup;2]
@@ -150,12 +151,12 @@ impl SteadyBindings{
     let u=&r.uniform;
     let t=&r.transport;
     let gi=std::array::from_fn(|i|group(d,&p.update,&[
-        buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
+        buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
         buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
     ]));
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
-        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
+        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
             buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
@@ -178,7 +179,7 @@ impl SteadyBindings{
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,r,maps,models),medium:r.medium.bind(d,&p.medium,u,t,&r.local,&p.shadow_filter),simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
+    Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),medium:r.medium.bind(d,&p.medium,u,t,&r.local,&p.shadow_filter),simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
          animated:std::array::from_fn(|i|group(d,&p.animated[i],&[buf(0,u),buf(7,&r.world.poses)])),
          scenery:std::array::from_fn(|i|forward(i,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,&p.figures,Some((7,&r.world.poses))))}
@@ -363,7 +364,7 @@ impl Renderer{
       let mut exposure_init=[0u32;68];
       exposure_init[64]=1.0f32.to_bits();exposure_init[65]=1.0f32.to_bits();exposure_init[66]=0.18f32.to_bits();
       let exposure=upload(&device,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&exposure_init);
-      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -603,6 +604,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }else{None};
       r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,camera.alpha.clamp(0.,1.),weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
+      let casters=[quality.cascades.casters(0),quality.cascades.casters(1)];
+      r.world.instances.focus=center;r.world.instances.reach=casters;r.world.instances.pair=quality.cascades.pair();
+      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters)}
       r.world.update(&self.queue,&r.cast,&view,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}));
       let instances=super::timestamp();
@@ -627,6 +631,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       r.local.prepare(&self.queue,&mut f,lights,shadow_keys,deforming,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps);
+      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,sun_position,self.frames,reset||offline,skip_maps);
       if offline && !camera.film_lights.is_empty()
         && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
          return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
@@ -687,6 +692,7 @@ impl Renderer{
           _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
       report["lightClusters"]=clusters;
+      report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
       report
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
@@ -747,6 +753,10 @@ impl Renderer{
             pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
             v.draw(&mut pass,true,false);
         }
+    }
+    if r.distant.due.contains(&true){
+        journal.add(Pass::DistantShadows);
+        r.distant.record(e,geo,p,&b.distant,&r.cast,timer);
     }
     if !r.local.plan.updates.is_empty(){
         journal.add(Pass::LocalShadows);

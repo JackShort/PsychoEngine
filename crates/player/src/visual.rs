@@ -466,6 +466,13 @@ struct Planner {
     keys: Vec<Key>,
     opaque: Batch,
     shadow: Batch,
+    /// Casters of the two distant sun cascades: parts within `reach`
+    /// metres of `focus`. A zero reach leaves the layer empty.
+    distant: [Batch; 2],
+    focus: Vec3,
+    reach: [f32; 2],
+    /// The near and far pair also takes casters this close to the focus.
+    pair: f32,
     transparent: Batch,
     instances: Vec<Object>,
     joints: Vec<Joint>,
@@ -578,6 +585,10 @@ impl Planner {
             keys: std::mem::take(&mut stream.keys),
             opaque: Batch::default(),
             shadow: Batch::default(),
+            distant: Default::default(),
+            focus: Vec3::ZERO,
+            reach: [0.; 2],
+            pair: 0.,
             transparent: Batch::default(),
             instances: vec![],
             joints: vec![],
@@ -762,7 +773,9 @@ impl Planner {
                 let visible = view.visible(center, r + travel + 0.05);
                 let last_high=part.high;
                 let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
-                let shadow = part.casts && distance <= 140. + r + travel;
+                let away = center.distance(self.focus);
+                let shadow = part.casts && (distance <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
+                let distant = self.reach.map(|reach| part.casts && reach > 0. && away <= reach + r + travel);
                 if let Some(detail) = &model.detail {
                     let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
                     let force=binding.is_some_and(|s|s.force_fine());
@@ -886,7 +899,7 @@ impl Planner {
                             push(b, volume.coverage,Some(volume.rest))
                         }
                     }
-                    if !visible && !shadow {
+                    if !visible && !shadow && distant == [false; 2] {
                         self.stats.culled += 1;
                         continue;
                     }
@@ -998,6 +1011,11 @@ impl Planner {
                         });
                         self.stats.shadow += 1;
                     }
+                    for layer in 0..2 {
+                        if distant[layer] {
+                            self.distant[layer].pending.push(Pending { start, count, distance, object });
+                        }
+                    }
                 }
                 part.drawn = visible;
             }
@@ -1051,6 +1069,9 @@ impl Planner {
         self.opaque.compile(&mut self.instances, false);
         self.transparent.compile(&mut self.instances, true);
         self.shadow.compile(&mut self.instances, false);
+        for layer in &mut self.distant {
+            layer.compile(&mut self.instances, false);
+        }
     }
 }
 pub struct Visuals {
@@ -1125,7 +1146,9 @@ impl Visuals {
             d,
             "visual instances",
             B::VERTEX | B::COPY_DST,
-            pieces * 2 * std::mem::size_of::<Object>(),
+            // A piece can be drawn once to the view and once to each of the
+            // sun's caster lists: the near pair and two distant cascades.
+            pieces * 4 * std::mem::size_of::<Object>(),
         );
         let joints = empty(
             d,
@@ -1320,6 +1343,26 @@ impl Visuals {
     pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
+    }
+    /// Where the distant sun cascades are centred and how far from there
+    /// each one collects casters. Applies from the next `update`.
+    pub fn shadow_range(&mut self, focus: Vec3, pair: f32, reach: [f32; 2]) {
+        self.planner.focus = focus;
+        self.planner.pair = pair;
+        self.planner.reach = reach;
+    }
+    /// Casters of one distant sun cascade.
+    pub fn draw_distant(&self, p: &mut wgpu::RenderPass<'_>, layer: usize) {
+        let batch = &self.planner.distant[layer];
+        if batch.draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in &batch.draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
     }
     pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
         if !shadow&&!transparent&&let Some(c)=&self.cuts{

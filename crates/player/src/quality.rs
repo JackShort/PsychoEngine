@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 pub const AMBIENT_OCCLUSION: u32 = 1;
 pub const LIGHT_CLUSTERS: u32 = 2;
+pub const SOFT_SHADOWS: u32 = 4;
+pub const SHADOW_CASCADES: u32 = 8;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -14,6 +16,8 @@ pub const LIGHT_CLUSTERS: u32 = 2;
 pub struct Overrides {
     pub ambient_occlusion: Option<bool>,
     pub light_clusters: Option<bool>,
+    pub soft_shadows: Option<bool>,
+    pub shadow_cascades: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +27,7 @@ pub struct Quality {
     pub occlusion: [f32; 4],
     /// Fade start and end in metres, largest footprint in internal pixels.
     pub occlusion_range: [f32; 4],
+    pub cascades: crate::cascades::Plan,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -35,6 +40,13 @@ impl Quality {
         if request.light_clusters.unwrap_or(true) {
             features |= LIGHT_CLUSTERS;
         }
+        // The compact profile has no soft filter to switch off.
+        if request.soft_shadows.unwrap_or(true) && !compact {
+            features |= SOFT_SHADOWS;
+        }
+        if request.shadow_cascades.unwrap_or(true) {
+            features |= SHADOW_CASCADES;
+        }
         let (slices, steps, reach) = if offline {
             (6., 6., 0.2)
         } else if compact {
@@ -43,7 +55,9 @@ impl Quality {
             (3., 4., 0.18)
         };
         let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
+        let cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
         Self {
+            cascades,
             features,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
@@ -87,11 +101,16 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
         let fixed: Overrides = serde_json::from_value(json!({"lightClusters":false})).unwrap();
         let q = Quality::new(false, false, &fixed, 720.);
         assert!(q.has(AMBIENT_OCCLUSION) && !q.has(LIGHT_CLUSTERS));
+        assert!(!compact.has(SOFT_SHADOWS) && standard.has(SOFT_SHADOWS));
+        let hard: Overrides = serde_json::from_value(json!({"softShadows":false,"shadowCascades":false})).unwrap();
+        let q = Quality::new(false, false, &hard, 720.);
+        assert_eq!((q.cascades.count(), q.cascades.taps), (2, [0, 0]));
+        assert_eq!(standard.cascades.count(), 4);
     }
 }

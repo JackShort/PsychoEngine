@@ -899,7 +899,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let ndl=dot(n,f.sun.xyz);
    let sun=scene_sun(v.p);
    let shadow_n=select(n,n*clamp(ndl*5.,-1.,1.),canopy);
-   let shade=select(1.,umbra(v.p,shadow_n,true),allow_light);
+   let shade=select(1.,umbra(v.p,shadow_n,true,v.pos.xy),allow_light);
    let trans=select(0.,.29,organic||cloth||kind==11u);
    // Reflection and transmission integrate opposite hemispheres. Approximate
    // the broad lobe with wrapped cosines and a narrow forward-scatter peak.

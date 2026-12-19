@@ -10,12 +10,22 @@ const game=JSON.parse(await readFile(join(folder,'author.json')))
 const content='app-'+game.build
 const round=v=>typeof v==='number'?+v.toFixed(4):v
 
+// Where a world point lands in the frame, as fractions from the top left.
+function project(camera,point,aspect){
+  const sub=(a,b)=>a.map((v,i)=>v-b[i]),dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+  const unit=a=>a.map(v=>v/Math.hypot(...a))
+  const dir=unit(sub(camera.target,camera.eye)),right=unit(cross(dir,[0,1,0])),up=cross(right,dir)
+  const v=sub(point,camera.eye),z=dot(v,dir),t=Math.tan(camera.fov*Math.PI/360)
+  return [.5+dot(v,right)/(2*z*t*aspect),.5-dot(v,up)/(2*z*t)]
+}
 // Draws `variants` of one camera and returns, for each named region (in
-// fractions of the frame), the mean luminance of every variant.
-async function compare(page,camera,variants,regions,frames=40){
-  return page.evaluate(async({camera,variants,regions,frames})=>{
+// fractions of the frame), the mean luminance of every variant. `tracks`
+// are named lists of frame positions, each read as a 3 x 3 pixel mean.
+async function compare(page,camera,variants,regions,frames=40,tracks={}){
+  return page.evaluate(async({camera,variants,regions,frames,tracks})=>{
     const before=g.digest()
-    const out={regions:{},report:{},gpu:{}}
+    const out={regions:{},report:{},gpu:{},tracks:{}}
     for(const [name,extra] of Object.entries(variants)){
       const c={...camera,jitter:false,effects:false,seconds:g.tick()/60,...extra}
       await draw({...c,cut:true,clearGi:true},1)
@@ -30,12 +40,22 @@ async function compare(page,camera,variants,regions,frames=40){
         }
         (out.regions[region]??={})[name]=sum/count
       }
+      for(const [track,points] of Object.entries(tracks)){
+        (out.tracks[track]??={})[name]=points.map(([u,v])=>{
+          let sum=0
+          for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+            const x=Math.min(w-1,Math.max(0,Math.round(u*w-.5)+dx)),y=Math.min(h-1,Math.max(0,Math.round(v*h-.5)+dy))
+            sum+=(px[3*(y*w+x)]+px[3*(y*w+x)+1]+px[3*(y*w+x)+2])/27
+          }
+          return sum
+        })
+      }
       out.report[name]=report.shading
       out.gpu[name]=r.timings()[1]
     }
     if(g.digest()!==before)throw Error('Lighting changed the authoritative game')
     return out
-  },{camera,variants,regions,frames})
+  },{camera,variants,regions,frames,tracks})
 }
 
 const results={}
@@ -91,6 +111,43 @@ for(const compact of [false,true]){
     check(far.regions.pool.off<far.regions.pool.on*.05,'The fixed grid cannot hold light 113')
     const share=ring.regions.pool.off/ring.regions.pool.on
     check(Math.abs(share-8/12)<.04,'Twelve equal lamps in one cell must all contribute, eight in the control: '+share)
+
+    // Sun shadows. The fixture has no sun of its own, so each draw sets one
+    // from the west. The fin's shadow edge is sharp at its base and wide at
+    // its tip under the soft filter. Two towers stand beyond the near and
+    // far cascades, the second beyond the compact profile's reach.
+    const sun={sun:[-.55,.62,0],strength:4}
+    const aspect=960/540
+    const finView={eye:[3,7,-54],target:[3,0,-60],fov:45}
+    const step=.015
+    const across=x=>Array.from({length:81},(_,k)=>project(finView,[x,.04,-61.6+k*step],aspect))
+    const fin=await compare(page,{...finView,...sun},{soft:{},hard:{shading:{softShadows:false}}},{},40,{base:across(.6),tip:across(4.6)})
+    await page.screenshot({path:join(output,'shadow-edge.png')})
+    // Metres of the edge between 10% and 90% of its light.
+    const edge=line=>{const lo=Math.min(...line),hi=Math.max(...line);return step*line.filter(v=>v>lo+.1*(hi-lo)&&v<lo+.9*(hi-lo)).length}
+    const edges=Object.fromEntries(['soft','hard'].map(k=>[k,{base:edge(fin.tracks.base[k]),tip:edge(fin.tracks.tip[k])}]))
+    const towerView={eye:[0,160,-100],target:[0,0,-300],fov:90}
+    const spots={mid:[170,.04,-300],midOpen:[170,.04,-285],far:[-330,.04,-300],farOpen:[-330,.04,-285]}
+    const towers=await compare(page,{...towerView,...sun},{on:{},pair:{shading:{shadowCascades:false}}},{},40,
+      Object.fromEntries(Object.entries(spots).map(([k,p])=>[k,[project(towerView,p,aspect)]])))
+    await page.screenshot({path:join(output,'shadow-distant.png')})
+    const lit=(k,variant)=>towers.tracks[k][variant][0]/towers.tracks[k+'Open'][variant][0]
+    const reach={mid:{on:lit('mid','on'),pair:lit('mid','pair')},far:{on:lit('far','on'),pair:lit('far','pair')}}
+    row.shadows={edges,reach,settings:towers.report.on.sunShadows,soft:fin.report.soft.sunShadows}
+    console.log(profile,'shadows',edges,reach,towers.report.on.sunShadows)
+    check.equal(towers.report.on.sunShadows.cascades,compact?3:4)
+    check.equal(towers.report.pair.sunShadows.cascades,2)
+    check.equal(fin.report.soft.sunShadows.softShadows,!compact)
+    check.equal(fin.report.hard.sunShadows.filterTaps,0)
+    check(reach.mid.on<.6,'A tower 150 m from the focus must cast a shadow')
+    check(reach.mid.pair>.9,'The near and far pair cannot reach 150 m')
+    if(compact)check(reach.far.on>.9,'The compact profile has no cascade at 330 m')
+    else check(reach.far.on<.6,'A tower 360 m from the focus must cast a shadow')
+    check(edges.hard.tip<.1&&edges.hard.base<.1,'The fixed comparison must keep a narrow edge')
+    if(!compact){
+      check(edges.soft.base<.1,'A shadow must stay sharp beside its caster')
+      check(edges.soft.tip>.12&&edges.soft.tip>2.5*edges.soft.base,'A shadow must widen away from its caster')
+    }
     check.deepEqual(errors,[])
   },{root:game.export,client:content,content,width:960,height:540,compact})
 }

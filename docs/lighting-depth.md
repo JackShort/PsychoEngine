@@ -16,6 +16,10 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | --- | --- | --- |
 | `ambientOcclusion` | Horizon ambient occlusion | `traceMs` (shared with the sun contact shadow), `filterMs` |
 | `lightClusters` | Light clusters; `false` selects the earlier fixed grid | `forwardMs`, `indirectMs`, `composeMs` of the whole passes that evaluate lamps |
+| `shadowCascades` | Distant sun cascades; `false` keeps the near and far pair | `sunShadows.timing.distant`, one depth pass per cascade drawn |
+| `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
+
+The sun settings report under `shading.sunShadows`.
 
 ## Ambient occlusion
 
@@ -66,14 +70,55 @@ On an integrated Radeon 890M at 1280 × 720 in the standard profile, the level l
 
 Cells are columns, so lamps on different floors of one building share a cell and its limit. Mesh emitters name their lamp in eight bits: a light that drives an emissive mesh must be among the first 255. [GPU extensions](extension-gpu.md#read-scene-lighting) keep the fixed 64-light tile grid. Film shots and diagnostic camera light overrides sent through the engine remain limited to 64 lights, and each staged level to 64.
 
+## Sun shadow cascades
+
+The sun had two shadow maps: a near one sized to the view and a far one 148 m wide, so nothing farther than 74 m from the camera focus received a sun shadow. Two wider cascades now follow them, as layers of one depth array at the same resolution.
+
+| Cascade | Width | Texel, standard | Texel, compact | Drawn |
+| --- | --- | --- | --- | --- |
+| Near | 18 to 56 m, from the view | 0.9 to 2.7 cm | 1.8 to 5.5 cm | every frame |
+| Far | 148 m | 7 cm | 14 cm | every frame |
+| Distant 1 | 384 m | 19 cm | 38 cm | every second frame; every third in the compact profile |
+| Distant 2 | 1,024 m | 50 cm | none | every fourth frame |
+
+Standard maps are 2,048 texels square and compact maps 1,024. The compact profile stops at the 384 m cascade. Film frames draw every cascade on every frame.
+
+A shaded point uses the finest cascade that contains it and blends into the next one across the outer 12 percent of each cascade, so the change in texel size does not show as a line. With distant cascades on, a cascade contains the sphere of half its width around its centre rather than its whole square. A low sun stretches the square's footprint far along the ground, past the casters that the cascade drew. The last cascade fades to open sun across its border, so shadows reach 512 m from the focus in the standard profile and 192 m in the compact one. With `shadowCascades: false` the pair keeps its squares and ends at the far cascade's edge, as before. Indirect probe updates read the same cascades with a single comparison.
+
+A distant cascade keeps the light view it was last drawn with until its next turn, and each one snaps to its own texel grid, so a skipped frame shades with a consistent map. A camera cut or a reset draws all of them at once. A caster that moves inside a distant cascade can lag its shadow by up to three frames there.
+
+Casters were collected within about 140 m of the eye. Each distant cascade now collects its own list: every caster within the cascade's half diagonal of the focus, which leaves a margin past the sphere for a tall caster outside it. With distant cascades on, the near and far pair also takes casters by distance from the focus, so a camera far from its focus leaves no unshadowed ring around it.
+
+The two layers take 32 MiB in the standard profile and 8 MiB in the compact one. On an integrated Radeon 890M the courtyard scene drew one distant layer in 0.15 ms. At the standard refresh rates that averages to about 0.11 ms per frame. Reading four cascades instead of two took the forward pass from 3.00 ms to 3.06 ms at 1280 × 720.
+
+## Soft sun shadows
+
+The fixed comparison filter gave every shadow edge the same width, about one map texel. The standard and film profiles now search the map around each shaded point for blockers. The mean blocker distance sets the width of the comparison disk, at 3.5 cm of penumbra per metre between caster and receiver and at most 45 cm. A shadow is therefore sharp where a post meets the ground and soft at the far end.
+
+| | Compact | Standard | Film |
+| --- | --- | --- | --- |
+| Filter | fixed comparison | blocker search and variable disk | blocker search and variable disk |
+| Blocker taps | 0 | 8 | 16 |
+| Comparison taps | 4 | 12 | 24 |
+
+Each tap follows the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The tap pattern rotates per pixel. Live frames also turn it with the temporal jitter so that the temporal resolve averages more taps. With `jitter: false` it is fixed. A search that finds no blocker, or only blockers, skips the comparison taps. The search reaches 0.5 m, or 24 texels where that is less, so a cascade with coarse texels cannot produce a penumbra wider than its search.
+
+Soft filtering has no pass of its own. It runs inside the forward pass for every sunlit opaque or transparent pixel. On an integrated Radeon 890M at 1280 × 720 it raised the courtyard forward pass from 3.06 ms to 3.83 ms.
+
+### Limits
+
+The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [GPU extensions](extension-gpu.md#read-scene-lighting) read the near and far pair with the fixed comparison. Rigged actors of the earlier cast system keep their own caster range around the eye. Local light shadows are unchanged.
+
 ## Verification
 
 ```sh
 cargo test --locked -p player quality
 cargo test --locked -p player clusters
+cargo test --locked -p player cascades
+cargo test --locked -p player --test material_detail
 cargo test --locked -p player --test wgsl
 python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lighting-depth
 node tests/lighting-depth.mjs target/lighting-depth
 ```
 
-The Rust checks cover profile settings, per-draw overrides and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.
+The Rust checks cover profile settings, per-draw overrides and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed 12 cm at the tip. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.

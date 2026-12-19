@@ -71,6 +71,12 @@ struct Frame {
     occlusion_range:vec4f, // fade start and end in metres, largest footprint in pixels, reserved
     cluster:vec4u,       // light cluster levels, lights per cell, lights assigned, list words
     cluster_grid:array<vec4f,3>, // per level: origin xz, cell size, half extent
+    cascade:vec4u,       // sun cascades, blocker search taps, filter taps, reserved
+    sun_wide:array<mat4x4f,2>, // distant cascades after sun_near and sun_far
+    cascade_pitch:vec4f, // texel size in metres of every cascade
+    cascade_depth:vec4f, // metres spanned by clip depth of every cascade
+    soft:vec4f,          // penumbra radius per metre to the blocker, largest radius m, search radius m, reserved
+    cascade_mid:vec4f,   // clip depth of every cascade's centre
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

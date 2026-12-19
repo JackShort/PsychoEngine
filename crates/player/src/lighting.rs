@@ -38,6 +38,7 @@ pub struct Frame {
     pub domain:Vec4,pub exposure_ctrl:Vec4,
     pub shading:[u32;4],pub occlusion:Vec4,pub occlusion_range:Vec4,
     pub cluster:[u32;4],pub cluster_grid:[[f32;4];clusters::LEVELS],
+    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::DISTANT],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
@@ -152,14 +153,7 @@ fn flatten_impl<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxPr
     out[start].min[3]=out.len()as f32;
 }
 pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
-    let up=if sun.y.abs()>0.992{Vec3::Z}else{Vec3::Y};
-    let basis=Mat4::look_to_rh(Vec3::ZERO,-sun,up);
-    let pitch=width/res as f32;
-    let q=basis.transform_point3(center);
-    let eye=vec3((q.x/pitch).round()*pitch,(q.y/pitch).round()*pitch,q.z+118.);
-    let view=Mat4::from_translation(-eye)*basis;
-    let h=width*0.5;
-    Mat4::orthographic_rh(-h,h,-h,h,0.01,247.)*view
+    crate::cascades::matrix(center,sun,width,res,118.)
 }
 /// Restrict immediate refresh to the old and new source volumes plus a
 /// bounce margin. The rest of the grid continues its staggered refresh.

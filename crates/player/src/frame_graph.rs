@@ -9,6 +9,7 @@ pub(super) enum Pass {
     #[default]
     Visibility,
     Shadow(usize),
+    DistantShadows,
     LocalShadows,
     Bounce,
     Depth,
@@ -154,6 +155,10 @@ impl Renderer {
         let shadows = ["shadowNear", "shadowFar"];
         let mapped = self.steady.local.plan.entries.iter().any(|v| v.valid);
         let mut illumination = shadows.to_vec();
+        if self.frame.cascade[0] > 2 {
+            out.image("shadowDistant", &self.steady.distant.image, true);
+            illumination.push("shadowDistant");
+        }
         if mapped {
             out.image("localShadows", &self.steady.local.image, true);
             illumination.push("localShadows");
@@ -223,6 +228,13 @@ impl Renderer {
                     "render",
                     &[],
                     &[shadows[layer]],
+                    &["instances", "poses"],
+                ),
+                Pass::DistantShadows => out.stage(
+                    "shadowDistant",
+                    "render",
+                    &[],
+                    &["shadowDistant"],
                     &["instances", "poses"],
                 ),
                 Pass::LocalShadows => out.stage(
