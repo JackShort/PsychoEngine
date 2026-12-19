@@ -179,6 +179,13 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 .context("project exceeds 128 unique texture layers")?;
             let tiles = material::parse(&raw).map_err(anyhow::Error::msg)?;
             let detail_edge = material::detail::stack(&tiles).map_err(anyhow::Error::msg)?;
+            // Pages carry no slot, so they move to any slot unchanged.
+            let pages = material::tiled::virtual_part(&raw);
+            let virtual_edge = material::tiled::check_pages(
+                &material::tiled::stream_pages(&raw).map_err(anyhow::Error::msg)?,
+                tiles[0].flags,
+            )
+            .map_err(anyhow::Error::msg)?;
             let flags = tiles[0].flags;
             let coverage = if flags & material::ALPHA != 0 {
                 let tile = tiles[0].decode().map_err(anyhow::Error::msg)?;
@@ -194,9 +201,11 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 bytes.extend_from_slice(tile.bytes);
                 bytes[start + 4..start + 8].copy_from_slice(&slot.to_le_bytes());
             }
+            bytes.extend_from_slice(pages);
             materials.push((
                 material::Layer {
                     detail_edge,
+                    virtual_edge,
                     id: format!("{name}/{layer}"),
                     digest: Some(key.clone()),
                     slot,

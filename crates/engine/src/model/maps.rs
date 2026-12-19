@@ -29,8 +29,17 @@ pub(super) fn edge(settings: &Value, name: &str) -> Result<u32> {
 pub(super) fn report_detail(maps: &[Vec<u8>], report: &mut Value) -> Result<()> {
     let mut levels = vec![];
     let mut bytes = 0;
+    let mut tiled = vec![];
     for (index, map) in maps.iter().enumerate() {
         let tiles = art::material::parse(map).map_err(anyhow::Error::msg)?;
+        let pages = art::material::tiled::stream_pages(map).map_err(anyhow::Error::msg)?;
+        if let Some(n) = art::material::tiled::check_pages(&pages, tiles[0].flags).map_err(anyhow::Error::msg)? {
+            // Tiles share the player's fixed cache, so they add no GPU bytes here.
+            let encoded = pages.iter().map(|p| p.bytes.len()).sum::<usize>();
+            levels.push(json!({"layer":index,"edge":n,"virtual":true,"bytes":encoded,"gpuBytes":0,
+                "pages":pages.len(),"tiles":art::material::tiled::total_tiles(n)}));
+            tiled.push(json!({"layer":index,"edge":n,"pages":pages.len(),"bytes":encoded}));
+        }
         if let Some(n) = art::material::detail::stack(&tiles).map_err(anyhow::Error::msg)? {
             let storage = art::material::detail::paired_bytes(n);
             levels.push(json!({"layer":index,"edge":n,"bytes":tiles.last().unwrap().bytes.len(),"gpuBytes":storage}));
@@ -43,6 +52,10 @@ pub(super) fn report_detail(maps: &[Vec<u8>], report: &mut Value) -> Result<()> 
             "model detail exceeds 64 MiB. Set textureEdge on individual materials"
         );
         report["textureDetail"] = json!({"layers":levels,"gpuBytes":bytes});
+    }
+    if !tiled.is_empty() {
+        let tile = art::material::tiled::TILE;
+        report["virtualTexture"] = json!({"layers":tiled,"tile":tile,"border":art::material::tiled::BORDER});
     }
     Ok(())
 }
@@ -260,7 +273,8 @@ impl Textures {
                 }
             }
             let options = json!({"roughness":1.,"metallic":1.,"flipGreen":settings.flag("flipGreen"),
-                "gain":settings["gain"].as_f64().unwrap_or(1.)});
+                "gain":settings["gain"].as_f64().unwrap_or(1.),
+                "virtual":option("virtual").is_some_and(|v| v == true)});
             let raw = encode(
                 m,
                 fallback.as_ref().map(|t| &t.data),
@@ -302,12 +316,15 @@ impl Textures {
                 } else {
                     0
                 };
+            // Emissive maps keep the array path. A virtual request leaves
+            // them at 512; 1024 and 2048 keep their whole-pyramid packets.
+            let limit = if source.image_edge > 2048 { 512 } else { source.image_edge };
             finish.emissive_map = Some(source.texture(encode(
                 &maps,
                 legacy.as_ref(),
                 emissive_flags,
                 &Value::Null,
-                source.image_edge,
+                limit,
             )?)?);
         }
         if let Some(setting) = groom {

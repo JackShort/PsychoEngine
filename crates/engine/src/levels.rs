@@ -222,8 +222,8 @@ pub(super) fn collect(
         if !index.materials.is_empty() {
             add(format!("{dir_name}materials/coarse.mat"))?;
             for layer in &index.materials {
-                for edge in layer.streamed_edges() {
-                    add(format!("{dir_name}materials/{}-{edge}.mat", layer.slot))?;
+                for file in layer.streamed_files() {
+                    add(format!("{dir_name}{file}"))?;
                 }
             }
         }
@@ -319,8 +319,8 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
         if !index.materials.is_empty() {
             required.push(format!("{base}materials/coarse.mat"));
             for layer in &index.materials {
-                for edge in layer.streamed_edges() {
-                    required.push(format!("{base}materials/{}-{edge}.mat", layer.slot));
+                for file in layer.streamed_files() {
+                    required.push(format!("{base}{file}"));
                 }
             }
         }

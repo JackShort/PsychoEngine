@@ -42,6 +42,7 @@ pub mod bc7;
 pub mod astc;
 pub mod etc2;
 pub mod block;
+pub mod tiled;
 #[cfg(feature="cook")]
 pub mod cutouts;
 #[derive(Default,Debug,Serialize,Deserialize,Clone)]
@@ -53,6 +54,10 @@ pub struct Layer{
     /// Optional streamed resolution beyond the default Standard tier.
     #[serde(default,rename="detailEdge",skip_serializing_if="Option::is_none")]
     pub detail_edge:Option<u32>,
+    /// Source edge of a virtual material, cut into tiles above the 512 array.
+    /// Standard streams them by camera demand. Earlier manifests omit it.
+    #[serde(default,rename="virtualEdge",skip_serializing_if="Option::is_none")]
+    pub virtual_edge:Option<u32>,
     pub slot:u32,
     pub id:String,
     pub flags:u32,
@@ -96,7 +101,8 @@ pub struct Tile{pub slot:u32,pub edge:u32,pub flags:u32,pub color:Vec<u8>,pub re
 pub struct Encoded<'a>{pub slot:u32,pub edge:u32,pub flags:u32,pub base:&'a [u8],pub response:&'a [u8],pub extra:&'a [u8],pub bytes:&'a [u8]}
 pub fn parse(mut bytes:&[u8])->Result<Vec<Encoded<'_>>,String>{
     let mut tiles=vec![];
-    while !bytes.is_empty(){
+    // Virtual pages follow every MAT1 tile. See `tiled::virtual_part`.
+    while !bytes.is_empty()&&!bytes.starts_with(b"MVP1"){
         if tiles.len()>=MAX_LAYERS*(EDGES.len()+1){return Err("too many material tiles".into())}
         let all=bytes;
         let mut take=|n:usize|->Result<&[u8],String>{

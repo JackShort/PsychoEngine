@@ -323,8 +323,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    }
    if !index.materials.is_empty(){
       files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
-      for layer in &index.materials{for edge in layer.streamed_edges(){
-         let name=format!("materials/{}-{edge}.mat",layer.slot);
+      for layer in &index.materials{for name in layer.streamed_files(){
          files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
       }}
    }
