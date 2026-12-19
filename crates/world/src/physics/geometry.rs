@@ -729,6 +729,24 @@ impl<'a> Motion<'a> {
             None => self.bounds(),
         }
     }
+    /// The start box with the same allowance for spin as bounds(). After a
+    /// shift of travel * t it holds the shape at every t in [0, 1].
+    fn start_bounds(self) -> Bounds {
+        let b = self.collider.bounds();
+        if self.spin == V::ZERO {
+            return b;
+        }
+        let turned = b.grow(
+            self.collider
+                .angular_travel(self.spin)
+                .min(2. * self.collider.angular_radius()),
+        );
+        if self.center == V::ZERO {
+            turned
+        } else {
+            turned.grow(self.spin.length().min(2.) * self.center.length())
+        }
+    }
     pub fn bounds(self) -> Bounds {
         let swept = self.collider.swept_bounds(self.travel, self.spin);
         if self.center == V::ZERO || self.spin == V::ZERO {
@@ -962,10 +980,40 @@ fn cast_carried(a: Motion, b: Motion, corners: [V; 3]) -> Option<Cast> {
     None
 }
 
+/// The triangles tested are those contacts would find in the swept box
+/// that also lie in a tree node the start box crosses on its way. Nodes
+/// first reached after the best accepted hit are skipped. Leaf order is
+/// kept, so the winner among equal hits does not depend on what is skipped.
 fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+    let Shape::Mesh {
+        vertices,
+        triangles,
+    } = b.collider.shape
+    else {
+        unreachable!("a mesh motion")
+    };
+    let tree = b.collider.tree.expect("validated mesh index");
+    let filter = a.bounds().grow(CAST_EPS);
+    let inv = b.collider.q.conjugate();
+    let origin = -(inv * b.collider.p);
+    let local = filter.transform(inv, origin).grow(CAST_EPS);
+    let start = a.start_bounds().transform(inv, origin);
+    let travel = inv * a.travel;
+    // Far above rounding at any accepted coordinate, and above CAST_EPS.
+    let pad = 1e-6
+        + 1e-12 * (start.min.abs().max_element() + start.max.abs().max_element() + travel.abs().max_element());
+    let half = (start.max - start.min) * 0.5 + V::splat(pad);
+    let center = (start.min + start.max) * 0.5;
+    let reached = std::cell::Cell::new(f64::INFINITY);
     let mut best: Option<Cast> = None;
-    b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
-        if let Some(hit) = cast_convex(a, b, Some(triangle)) {
+    let mut test = |index: usize| {
+        let p = triangles[index].map(|i| b.collider.p + b.collider.q * vec(vertices[usize::from(i)]));
+        if !Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
+            return;
+        }
+        #[cfg(test)]
+        TESTED.with(|n| n.set(n.get() + 1));
+        if let Some(hit) = cast_convex(a, b, Some(Primitive::Poly(Poly::Tri(p)))) {
             let hit = if flip {
                 Cast {
                     contact: hit.contact.flipped(),
@@ -974,14 +1022,40 @@ fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> b
             } else {
                 hit
             };
-            if accept(hit)
-                && best.is_none_or(|old| {
-                    hit.fraction < old.fraction
-                        || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
-                })
-            {
+            if accept(hit) && better(hit, best) {
                 best = Some(hit);
+                reached.set(hit.fraction);
             }
+        }
+    };
+    tree.walk(
+        |node| {
+            node.intersects(local)
+                && mesh::slab(center, travel, node.min - half, node.max + half)
+                    .is_some_and(|t| t <= reached.get())
+        },
+        &mut test,
+    );
+    best
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Triangles a fixed-mesh cast passed to the narrow phase on this thread.
+    pub(super) static TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The fixed-mesh cast as it was before the swept walk: every triangle in
+/// the swept box, in leaf order. Tests compare the walk against it.
+#[cfg(test)]
+pub(super) fn cast_full_scan(a: Motion, b: Motion, accept: impl Fn(Cast) -> bool) -> Option<Cast> {
+    let mut best: Option<Cast> = None;
+    b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
+        if let Some(hit) = cast_convex(a, b, Some(triangle))
+            && accept(hit)
+            && better(hit, best)
+        {
+            best = Some(hit);
         }
     });
     best
@@ -1033,9 +1107,12 @@ fn ray_curved(a: Motion, b: Motion) -> Option<Cast> {
     })
 }
 
-/// Count narrow-phase casts using the same world bounds, triangle BVH,
+/// Count narrow-phase candidates using the same world bounds, triangle BVH,
 /// transform and triangle tests as a ray query. The compiler uses this for
 /// deterministic collision-fit diagnostics with terrain and sensors disabled.
+/// Mesh triangles are counted by the ray's bounding box, so for a long or
+/// diagonal ray the count is an upper bound: the query itself walks only the
+/// nodes along the ray and stops past its nearest hit.
 #[cfg(feature = "compiler")]
 impl Physics {
     pub(crate) fn ray_candidates(&self, start: V, end: V) -> (usize, usize) {

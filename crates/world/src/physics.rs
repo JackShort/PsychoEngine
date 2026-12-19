@@ -32,6 +32,9 @@ pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 pub const GROUND_ID: &str = "@terrain";
 pub const MAX_BODIES: usize = 4096;
 pub const MAX_CONTACTS: usize = 8192;
+/// Every index of a mesh triangle is a u16.
+pub const MAX_MESH_VERTICES: usize = 65_536;
+pub const MAX_MESH_TRIANGLES: usize = 131_072;
 const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
@@ -125,12 +128,12 @@ impl Shape {
                 vertices,
                 triangles,
             } => {
-                if !(3..=4096).contains(&vertices.len())
-                    || !(1..=4096).contains(&triangles.len())
+                if !(3..=MAX_MESH_VERTICES).contains(&vertices.len())
+                    || !(1..=MAX_MESH_TRIANGLES).contains(&triangles.len())
                     || !vertices.iter().all(|v| bounded(*v, 1000.))
                 {
                     return Err(
-                        "Mesh requires 3–4096 local vertices (±1000 m) and 1–4096 triangles".into(),
+                        "Mesh requires 3–65,536 local vertices (±1000 m) and 1–131,072 triangles".into(),
                     );
                 }
                 for tri in triangles {

@@ -353,8 +353,9 @@ impl FitSettings {
                     source_triangles = count;
                     dropped = count - tris.len();
                     if kind == FitKind::Mesh {
-                        if points.len() > 4096 || tris.len() > 4096 {
-                            return Err("Exact collision requires at most 4096 vertices and triangles. Use a lower LOD or hull".into());
+                        use crate::physics::{MAX_MESH_TRIANGLES, MAX_MESH_VERTICES};
+                        if points.len() > MAX_MESH_VERTICES || tris.len() > MAX_MESH_TRIANGLES {
+                            return Err("Exact collision requires at most 65,536 vertices and 131,072 triangles. Use a lower LOD or hull".into());
                         }
                         let triangles = tris.into_iter().map(|t| t.map(|i| i as u16)).collect();
                         let shapes = vec![mesh_shape(&points, triangles, None)];
