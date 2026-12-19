@@ -4,6 +4,7 @@ import {Sound} from './sound.mjs'
 import {Controls} from './controls.mjs'
 import {Overlay} from './overlay.mjs'
 import {Panels} from './panels.mjs'
+import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
 
 const $ = id => document.getElementById(id)
 const build = document.querySelector('meta[name=build]').content
@@ -18,10 +19,6 @@ const preferences = {
   ...local.get('banner-preferences',{})
 }
 const time = t => Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')
-// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
-// small screen whose primary pointer is coarse and cannot hover counts too.
-// Tablets, touch laptops and desktops keep the earlier automatic choice.
-const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
 const automatic=()=>phone()?'mobile':navigator.hardwareConcurrency<=4||innerWidth<748?'compact':'standard'
 // Mobile shares Compact's content, frame rate and display size, renders
 // fewer internal pixels and leaves out the lens passes.
@@ -85,12 +82,13 @@ function tip(text,ms=4400) {
 }
 function fail(reason) {
    if(world.mode==='failure')return
-   const unsupported=/webgpu|adapter|gpu device|offscreen|secure context/i.test(reason)
+   const text=failureText(reason)
    ready=false;world.mode='failure';activeFrame=false
    if(modal.open)modal.close()
    for(const id of ['loading','utility','title','hud'])$(id).hidden=true
-   $('failure-title').textContent=unsupported?'WebGPU required':'Unable to continue'
-   $('failure-message').textContent=unsupported?'Open this game in a browser with WebGPU and hardware acceleration enabled. Use a secure address or localhost.':String(reason).slice(0,500)
+   $('failure-title').textContent=text.title
+   $('failure-message').textContent=text.message
+   $('failure').dataset.reason=text.code
    $('failure').hidden=false
    $('recover-save').hidden=!world.records.recovery
    document.body.dataset.phase='failure'
@@ -561,7 +559,7 @@ function boot(){
   for(const b of $('tools').children)b.onclick=()=>order(b.dataset.action)
   addEventListener('pointerdown',()=>world.sound.unlock(),{capture:true})
   addEventListener('keydown',()=>world.sound.unlock(),{capture:true})
-  addEventListener('resize',resize)
+  watchViewport(resize)
   const suspend=()=>{
     controls.clear()
     if(world.playing&&!world.hud?.outcome){
@@ -577,7 +575,8 @@ function boot(){
   })
   addEventListener('blur',suspend)
   addEventListener('pagehide',suspend)
-  if(!window.isSecureContext||!navigator.gpu||!canvas.transferControlToOffscreen)return fail('WebGPU or OffscreenCanvas unavailable')
+  const unsupported=webgpuIssue(canvas)
+  if(unsupported)return fail(unsupported)
   resize()
   canvas.width=world.width;canvas.height=world.height
   const offscreen=canvas.transferControlToOffscreen()

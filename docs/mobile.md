@@ -1,6 +1,6 @@
 # Mobile reach
 
-This page covers what the player does for phones and tablets: [material block compression](#material-block-compression), which is chosen per device, and a [Mobile quality tier](#quality-tiers).
+This page covers what the player does for phones and tablets: [material block compression](#material-block-compression), which is chosen per device, a [Mobile quality tier](#quality-tiers), and [touch, rotation and unsupported browsers](#touch-rotation-and-unsupported-browsers) in the four page hosts.
 
 Everything here was verified in desktop Chromium on an Apple silicon Mac, using device emulation and DevTools CPU throttling. No phone or tablet was attached. [What has not been run on a real device](#not-yet-run-on-a-real-device) lists the gaps.
 
@@ -148,6 +148,58 @@ GPU times come from WebGPU timestamp queries on the Apple GPU. The three tiers a
 
 The arcade host test asserts the automatic choice: a 1366 × 768 desktop window never gets Mobile, and a 390 × 844 touch viewport does.
 
+## Touch, rotation and unsupported browsers
+
+Every export uses one of four page hosts, depending on the game. The table shows each host on a phone. Entries marked *new* come from this track.
+
+| | Army battle (`index.html`) | Journey | Arcade | Portable |
+|---|---|---|---|---|
+| Fingers at once | Pan, pinch zoom and long press | *new:* pinch zoom with two fingers. One finger orbits and a tap walks | Stick, action buttons and look | *new:* each finger tracked on its own |
+| On-screen controls | Page buttons | Page buttons | Stick and buttons built from the bindings | Drawn by the game when `ui.game.touch` is true |
+| Notch and home indicator | Kept clear | *new:* kept clear | Kept clear | Passed to the interface as `viewport.safeArea` |
+| Rotation | *new:* size checked again after rotating | *new:* same | *new:* same | *new:* same |
+| No WebGPU | *new:* shared message | *new:* shared message | *new:* shared message | *new:* shared message |
+
+### Unsupported browsers
+
+All four hosts use `web/support.mjs`. Before the worker starts, `webgpuIssue(canvas)` names the first missing requirement, and the page shows a heading and advice for it:
+
+| Reason | Heading | Cause |
+|---|---|---|
+| `insecure` | Secure address needed | The page is not on `https://` or localhost |
+| `webgpu` | WebGPU required | No `navigator.gpu` |
+| `offscreen` | Browser update needed | The canvas cannot be transferred to the worker |
+| `adapter` | Graphics unavailable | wgpu reported "No suitable graphics adapter found" |
+| `lost` | Graphics stopped | The device was lost and could not be recreated |
+
+The advice names the browsers to use: a current Chrome or Edge, or Safari 26 or later, with hardware acceleration turned on. Other failures keep their own text. The body's `data-reason` attribute holds the reason, or `other`.
+
+Before this track each host had its own wording. The army battle, journey and arcade pages called any error that mentioned the GPU or an adapter "WebGPU required", including a validation error in a supported browser. The portable page showed the raw error text.
+
+### Rotation
+
+`watchViewport` calls the page's resize handler on every `resize`, as before. It also listens for `screen.orientation` changes, `orientationchange` and visual viewport resizes, and calls the handler when the size has changed. Some phones report the old size just after a rotation, so it checks again after 150 ms and 500 ms.
+
+### Portable games
+
+Portable games draw their own touch buttons. The interface model's `touch` field is true on a touch screen, and Periastron, Low Signal and Witchlight then show Hold buttons. The host turns a drag on the game surface into `lookX` and `lookY`.
+
+Before this track, the host added the `movementX` of every touch pointer to the look. A thumb resting on the game's Fire button turned the camera whenever it moved slightly. Now each finger is measured from its own last position, so touch look no longer depends on `movementX`. A finger that comes down on an interactive node in the semantic tree holds that control and never looks. The inspect report lists these fingers as `input.fingers`.
+
+In the browser test, two fingers held Fire and Fly while each moved 5–6 pixels six times. The previous host moved `lookX` by up to 0.71, and this one moves it by 0. A third finger dragging across the open view still looks while both buttons are held.
+
+The host doesn't add its own stick or buttons. They would sit over the buttons these games already draw in the same corner.
+
+### Journey
+
+Two fingers zoom by the ratio of their spread, within the 3 to 24 range the mouse wheel uses. A pinch never orbits or walks. Input resumes once every finger has lifted. The panels use `env(safe-area-inset-*)` to keep clear of a notch and the home indicator. On a desktop these insets are 0, so nothing moves. The journey host now exports `inspect()` with its phase, quality, render size and camera.
+
+### How it was checked
+
+`tests/touch-portable.mjs` and `tests/touch-journey.mjs` send three-finger and two-finger gestures through Chromium's touch emulation (`Input.dispatchTouchEvent`). Both rotate the page and remove `navigator.gpu`. The journey test also emulates a 47-pixel notch with `Emulation.setSafeAreaInsetsOverride`. `tests/arcade.mjs` now checks that rotation resizes the game and that the WebGPU and OffscreenCanvas messages appear.
+
+No journey or portable game has been exported from this tree, because exporting needs a release engine build. The two touch tests therefore ran on copies of earlier exports, Periastron and Lantern Road, with this tree's page host copied over the exported one. For Periastron that is `platform.html`, `platform.mjs`, `input.mjs` and `support.mjs`. For Lantern Road it is `journey.html`, `journey.mjs`, `journey.css` and `support.mjs`. Their Wasm players and workers are older. Before the copy, the exported host script differed from this track's starting point by 39 changed lines for Periastron and 3 for Lantern Road. An army battle export whose host was identical to the starting point got the same treatment by hand: with this tree's `main.mjs` and `support.mjs` it loaded on a desktop and a phone, rotated, and showed the WebGPU message, with no console errors.
+
 ## Not yet run on a real device
 
 - No phone or tablet GPU has decoded these ASTC or ETC2 blocks. The decode check ran on an Apple silicon GPU, which exposes BC, ASTC and ETC2 together. Every phone GPU has its own ASTC decoder, which should agree within the same 1-unit rounding.
@@ -155,6 +207,8 @@ The arcade host test asserts the automatic choice: a 1366 × 768 desktop window 
 - The encode times use CPU throttling as a stand-in for phone CPUs. Throttling scales the time a single thread takes. It does not model the phone's SIMD width, memory bandwidth or thermal limits.
 - The Mobile tier's frame times come from a desktop GPU. Its GPU and memory savings on a phone, and whether 30 Hz holds there, are unmeasured.
 - The automatic choice was checked in Chromium's touch emulation only. On a real iPhone it relies on the pointer and screen-size rule, because Safari has no `userAgentData`.
+- Touch, rotation and notch handling were checked in Chromium's emulation only. iOS Safari, the browser this matters most for, never ran them. The per-finger look avoids relying on Safari's `movementX` for touch, and the rotation recheck covers a late size report, but neither has been seen working on an iPhone.
+- The screen with no WebGPU was produced by removing `navigator.gpu` in Chromium, not by an old browser. The `adapter` and `lost` messages were checked against wgpu's error text in unit tests only.
 
 ## Test commands
 
@@ -166,9 +220,11 @@ scripts/with-env node tests/texture-formats.mjs --root=target --content=demo --c
 scripts/with-env node tests/texture-compression.mjs --throttle=1,4,6,20 --materials=target/demo/materials --dump=1
 TEXTURE_DUMP=$PWD/target/texture-compression cargo test -p art --lib hardware_dump -- --ignored --nocapture
 cargo test -p player --lib tier::
-scripts/with-env node --test tests/resolution.mjs tests/embed.test.mjs
+scripts/with-env node --test tests/resolution.mjs tests/embed.test.mjs tests/support.test.mjs
 scripts/with-env node tests/quality-tier.mjs --reference=reference --timing=150 --rounds=3
 scripts/with-env node tests/arcade.mjs
+scripts/with-env node tests/touch-portable.mjs --site=<Periastron export folder holding index.html>
+scripts/with-env node tests/touch-journey.mjs --site=<journey export folder holding index.html>
 ```
 
-The browser scripts need a built client in `target/client` and a built game in `target/demo`. `--materials` adds a folder of real `N-EDGE.mat` tiles to the synthetic set. For `quality-tier.mjs`, build the reference player from an earlier commit and copy its `player.js` and `player_bg.wasm` into `target/reference`.
+The browser scripts need a built client in `target/client` and a built game in `target/demo`. `--materials` adds a folder of real `N-EDGE.mat` tiles to the synthetic set. For `quality-tier.mjs`, build the reference player from an earlier commit and copy its `player.js` and `player_bg.wasm` into `target/reference`. The two touch tests take an exported game: Periastron for the portable test, because it has Hold buttons for `fire` and `moveY`, and any journey game, such as Lantern Road, for the journey test.

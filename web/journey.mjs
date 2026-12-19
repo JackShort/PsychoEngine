@@ -2,16 +2,13 @@
 // travels through the same recorded commands as the headless replay runner.
 import {Sound} from './sound.mjs'
 import {CameraRig} from './camera.mjs'
+import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
 const $=id=>document.getElementById(id)
 const camera=new CameraRig()
 const build=document.querySelector('meta[name=build]').content
 const keys=new Set()
 const pressed=new Set()
 const preferred=(()=>{try{return localStorage.getItem('game.renderer.profile')}catch{return null}})()
-// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
-// small screen whose primary pointer is coarse and cannot hover counts too.
-// Tablets, touch laptops and desktops keep the earlier automatic choice.
-const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
 const quality=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<700||navigator.hardwareConcurrency<=4?'compact':'standard'
 // Mobile shares Compact's content, frame rate and display size, renders
 // fewer internal pixels and leaves out the lens passes.
@@ -70,8 +67,8 @@ function cover(heading,title,body,resumable=false,end=false){
 }
 function fail(message){
   phase('failure');ready=false
-  cover('Unable to continue',/gpu|adapter|secure context/i.test(message)?'WebGPU required':'Loading interrupted',
-       String(message).slice(0,400))
+  const text=failureText(message,'Loading interrupted',400)
+  cover('Unable to continue',text.title,text.message);document.body.dataset.reason=text.code
   $('begin').hidden=true;$('again').hidden=false
 }
 function menu(){
@@ -281,32 +278,59 @@ addEventListener('keyup',e=>keys.delete(e.code))
 addEventListener('blur',stopWalking)
 document.addEventListener('visibilitychange',()=>{stamp=0;if(document.hidden){pause();sound.suspend()}else sound.unlock()})
 const canvas=$('world')
+// One finger orbits the camera and a tap walks; two fingers pinch to zoom.
+// A pinch never ends in a tap or an orbit jump: input resumes once every
+// finger has lifted.
+const fingers=new Map()
+const spread=()=>{const [a,b]=fingers.values();return Math.max(1,Math.hypot(a.x-b.x,a.y-b.y))}
 canvas.onpointerdown=e=>{
    if(mode!=='playing'||dialogue)return
    canvas.focus();canvas.setPointerCapture(e.pointerId)
-   drag={x:e.clientX,y:e.clientY,yaw:camera.goal.yaw,pitch:camera.goal.pitch}
+   fingers.set(e.pointerId,{x:e.clientX,y:e.clientY})
+   if(fingers.size===1)drag={id:e.pointerId,x:e.clientX,y:e.clientY,yaw:camera.goal.yaw,pitch:camera.goal.pitch}
+   else if(fingers.size===2)drag={pinch:spread(),r:camera.goal.r,moved:true}
+   else if(drag)drag.moved=true
 }
 canvas.onpointermove=e=>{
-   if(!drag)return
+   if(!drag||!fingers.has(e.pointerId))return
+   fingers.set(e.pointerId,{x:e.clientX,y:e.clientY})
+   if(drag.pinch){
+      if(fingers.size===2)camera.goal.r=Math.max(3,Math.min(24,drag.r*drag.pinch/spread()))
+      return
+   }
+   if(drag.id!==e.pointerId)return
    const dx=e.clientX-drag.x,dy=e.clientY-drag.y
    if(Math.hypot(dx,dy)>5)drag.moved=true
    if(drag.moved){camera.goal.yaw=drag.yaw-dx*.007;camera.goal.pitch=Math.max(.13,Math.min(1.38,drag.pitch+dy*.006))}
 }
+const release=e=>{
+   if(!fingers.delete(e.pointerId))return false
+   if(fingers.size&&drag)drag.moved=true
+   return true
+}
 canvas.onpointerup=e=>{
-   if(drag&&!drag.moved){
+   const tap=drag&&!drag.moved&&drag.id===e.pointerId
+   if(!release(e))return
+   if(tap){
       const point=camera.ray(e.clientX,e.clientY)
       if(point)command('move',{point:point.map(x=>Math.round(x*100)),append:e.shiftKey})
    }
-   drag=null
+   if(!fingers.size)drag=null
 }
-canvas.onpointercancel=()=>drag=null
+canvas.onpointercancel=e=>{release(e);if(!fingers.size)drag=null}
+// Read-only state for browser checks, like the other players' inspect().
+export function inspect(){
+   const {r:distance,yaw,pitch}=camera.goal
+   return {build,phase:mode,quality,width,height,camera:{distance,yaw,pitch},fingers:fingers.size}
+}
 canvas.onwheel=e=>{e.preventDefault();camera.goal.r=Math.max(3,Math.min(24,camera.goal.r*Math.exp(e.deltaY*.002)))}
-addEventListener('resize',resize);resize()
+watchViewport(resize);resize()
 try{
-   if(!navigator.gpu||!canvas.transferControlToOffscreen)throw Error('Use WebGPU over HTTPS or localhost with hardware acceleration enabled.')
+   const unsupported=webgpuIssue(canvas)
+   if(unsupported)throw unsupported
    const surface=canvas.transferControlToOffscreen()
    worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
    worker.onmessage=onMessage;worker.onerror=e=>fail(e.message)
    post('init',{canvas:surface,build,width,height,scale:renderScale,quality},[surface])
    requestAnimationFrame(frame)
-}catch(e){fail(e.message)}
+}catch(e){fail(e)}

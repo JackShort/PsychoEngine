@@ -3,6 +3,7 @@
 import {PlayerInput,keyName,padName} from './dom-input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
+import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
 
 const $=id=>document.getElementById(id)
 const canvas=$('world'),panel=$('panel')
@@ -29,10 +30,6 @@ const settingsKey='arcade.preferences.1'
 const prefs={...defaults,keys:{}}
 const savedPrefs=storage.read(settingsKey)
 for(const [k,v] of Object.entries(defaults))if(typeof savedPrefs?.[k]===typeof v)prefs[k]=savedPrefs[k]
-// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
-// small screen whose primary pointer is coarse and cannot hover counts too.
-// Tablets, touch laptops and desktops keep the earlier automatic choice.
-const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
 const profile=()=>['standard','compact','mobile'].includes(prefs.quality)?prefs.quality:phone()?'mobile':
   innerWidth<740||navigator.hardwareConcurrency<=4||navigator.maxTouchPoints>0&&innerHeight<680?'compact':'standard'
 // Mobile shares Compact's content, frame rate and display size, renders
@@ -167,11 +164,9 @@ function fail(reason){
   if(mode==='failure')return
   ready=false;operation=null;frameJob=null
   phase('failure')
-  const gpu=/webgpu|adapter|device[ _]lost|gpu device|secure context|offscreen/i.test(reason)
-  const explanation=gpu?'Open the game over HTTPS or localhost in a browser with WebGPU and hardware acceleration enabled. ': ''
-  cover(game?.name||document.title,gpu?'WebGPU required':'Unable to continue',
-    explanation+String(reason||'The game could not be loaded.').slice(0,360),latest()?['again','recover']:['again'])
-  $('blurb').setAttribute('role','alert')
+  const text=failureText(reason,'Unable to continue',360)
+  cover(game?.name||document.title,text.title,text.message,latest()?['again','recover']:['again'])
+  $('blurb').setAttribute('role','alert');document.body.dataset.reason=text.code
   focus('again')
 }
 
@@ -533,7 +528,7 @@ function bindPage(){
   })
   window.addEventListener('blur',pause)
   window.addEventListener('pagehide',pause)
-  window.addEventListener('resize',resize)
+  watchViewport(resize)
 }
 
 function configure(data){
@@ -736,7 +731,8 @@ export function inspect(){
 bindPage()
 resize()
 try{
-  if(!isSecureContext||!navigator.gpu||!canvas.transferControlToOffscreen)throw Error('WebGPU or OffscreenCanvas is unavailable.')
+  const unsupported=webgpuIssue(canvas)
+  if(unsupported)throw unsupported
   const surface=canvas.transferControlToOffscreen()
   worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
   worker.onmessage=e=>{try{receive(e)}catch(error){fail(error.message)}}
@@ -744,4 +740,4 @@ try{
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
   post('init',{canvas:surface,build,width,height,quality,scale},[surface])
   requestAnimationFrame(frame)
-}catch(e){fail(e.message)}
+}catch(e){fail(e)}

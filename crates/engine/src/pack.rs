@@ -287,7 +287,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
    }
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"|"support.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
    }else{files.remove("platform.mjs");files.remove("resolution.mjs");}

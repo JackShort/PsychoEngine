@@ -6,14 +6,6 @@ const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, tr
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
 // Optional host overrides forwarded to Renderer.connect, such as {textures:'astc'}.
 let rendererOptions
-// Mobile is Compact's content (256 px materials, no extra detail or photographed
-// sky) with smaller renderer targets. Standard and Compact pass no tier, so
-// their Renderer.connect call is the same as before the Mobile tier existed.
-const reduced=()=>quality==='compact'||quality==='mobile'
-const connectOptions=()=>{
-  const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions
-  return options&&JSON.stringify(options)
-}
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
@@ -294,6 +286,16 @@ function nextMaterial(){
     }
   }
   return materialRequests.splice(best,1)[0]
+}
+// Mobile is Compact's content (256 px materials, no extra detail or photographed
+// sky) with smaller renderer targets. Standard and Compact pass no tier, so
+// their Renderer.connect call is the same as before the Mobile tier existed.
+// Declared here, inside the part of this file that
+// tests/material-queue.test.mjs runs on its own.
+function reduced(){return quality==='compact'||quality==='mobile'}
+function connectOptions(){
+  const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions
+  return options&&JSON.stringify(options)
 }
 async function start(data) {
   if (!self.navigator.gpu) throw Error('WebGPU is unavailable in this browser.')
