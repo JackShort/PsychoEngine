@@ -128,8 +128,11 @@ fn mix(
         audio_files[&name] = put(dir, &name, &bytes)?;
         mix[stem.unwrap_or("master")] = report;
     }
-    let cues = json!({"mix":mix,"events":input["events"],"footfalls":input["footfalls"],"listenerHash":world::fingerprint(&input["listeners"]),
+    let mut cues = json!({"mix":mix,"events":input["events"],"footfalls":input["footfalls"],"listenerHash":world::fingerprint(&input["listeners"]),
         "markers":director.seq.markers,"origin":input["offset"],"samples":input["samples"]});
+    if let Some(report) = input.get("occlusion") {
+        cues["occlusion"] = report.clone();
+    }
     audio_files["mix.json"] = json_file(dir, "mix.json", &cues)?;
     let seal = world::fingerprint(&(id, &identity, &audio_files, &mix));
     for (name, item) in audio_files.as_object().unwrap() {
