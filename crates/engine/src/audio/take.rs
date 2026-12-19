@@ -69,7 +69,7 @@ pub(super) fn replay(
             controls.push((event.tick, row.take()));
             continue;
         }
-        let control=data.get("parameter").is_some()||data.get("stop").is_some();
+        let control=data.get("parameter").is_some()||data.get("stop").is_some()||data.get("move").is_some();
         if control {
             if !bank.has_streams(){continue}
         }else{

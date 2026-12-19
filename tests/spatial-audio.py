@@ -7,7 +7,8 @@ BOXED, OPEN = [20, 3, 0], [20, 3, 9]
 SHELL = [("x", [1.5, 0, 0], [0.1, 1.6, 1.6]), ("y", [0, 1.5, 0], [1.6, 0.1, 1.6]), ("z", [0, 0, 1.5], [1.6, 1.6, 0.1])]
 AUDIO = {
     "reverb": 0,
-    "graphs": {"hiss": {"duration": 0.5, "gain": 0.5, "fade": 0, "nodes": [{"id": "n", "type": "noise", "seed": 3}]}},
+    "graphs": {"hiss": {"duration": 0.5, "gain": 0.5, "fade": 0, "nodes": [{"id": "n", "type": "noise", "seed": 3}]},
+               "hum": {"continuous": True, "gain": 0.3, "nodes": [{"id": "n", "type": "oscillator", "hz": 330}]}},
     "graphMix": {"spatial": {
         "distance": {"model": "linear", "min": 1, "max": 10000, "rolloff": 0}, "air": 0, "panning": "pan",
         "occlusion": {"default": {"transmission": 0.2, "lowpass": 1000}}}},
@@ -17,10 +18,12 @@ function step(f) {
   if (f.tick === 2) {
     f.sound("hiss", {id:"boxed", at:%s})
     f.sound("hiss", {id:"open", at:%s})
+    f.sound("hum", {instance:"m", at:%s})
   }
+  if (f.tick === 10) f.moveSound("m", %s)
 }
 return {step}
-""" % (json.dumps(BOXED), json.dumps(OPEN))
+""" % (json.dumps(BOXED), json.dumps(OPEN), json.dumps(OPEN), json.dumps(BOXED))
 
 
 def crosses_shell(eye, to):
@@ -61,7 +64,7 @@ def check(project, browser):
     assert take == call("audio.render", run=run, mix={"loops": False}, requestKey="take")
     source, report = take["source"], take["report"]
     probe = source["acoustics"]
-    assert probe["voices"] == 2 and probe["rows"] == probe["probes"] > 20, probe
+    assert probe["voices"] == 3 and probe["rows"] == probe["probes"] > 20, probe
     assert 0 < probe["peakRaysPerTick"] <= probe["budget"] == 96 and probe["rays"] >= 5*probe["probes"], probe
     voices = {v["id"]: v for v in report["voices"]}
     boxed, free = voices["boxed"]["spatial"], voices["open"]["spatial"]
@@ -71,6 +74,10 @@ def check(project, browser):
     hidden = crosses_shell(eye, OPEN)
     assert hidden or free["transmission"] == 1, (eye, free)
     assert boxed["attenuation"] == free["attenuation"] == 1
+    # The sustained voice starts beside the open clip and moveSound carries it into the shell.
+    moved = next(v for v in report["continuous"]["active"] if v["instance"] == "m")["obstruction"]
+    # Half a second later the glide toward the shell's 1 kHz corner (smoothMs 90) is nearly done.
+    assert 0.2*0.2-1e-4 <= moved[0] <= 0.2+1e-4 and moved[1] < 1200, moved
 
     # The same take with occlusion off is the unobstructed reference.
     AUDIO["graphMix"]["spatial"]["occlusion"]["enabled"] = False
@@ -83,7 +90,7 @@ def check(project, browser):
     assert all(v["spatial"]["transmission"] == 1 for v in clear["report"]["voices"])
     assert clear["report"]["digest"] != report["digest"]
     assert report["peak"] < clear["report"]["peak"], (report["peak"], clear["report"]["peak"])
-    print(json.dumps(dict(probe=probe, eye=eye, boxed=boxed["transmission"], open=free["transmission"],
+    print(json.dumps(dict(probe=probe, eye=eye, boxed=boxed["transmission"], open=free["transmission"], moved=moved[0],
                           openHidden=hidden, peak=[report["peak"], clear["report"]["peak"]])))
 
 
