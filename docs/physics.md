@@ -102,8 +102,10 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 4,0
 | Sphere | `{"type":"sphere","radius":0.12}` | Radius |
 | Oriented box | `{"type":"box","halfExtents":[1,0.1,2]}` | Half of each local side length |
 | Capsule | `{"type":"capsule","radius":0.25,"halfHeight":0.5}` | Local Y segment swept by a sphere. Total height is twice the sum of the two values. |
+| [Cylinder](collision-shapes.md#cylinders-and-cones) | `{"type":"cylinder","radius":0.3,"halfHeight":0.5}` | Exact curved solid with flat caps. Optional local `center` and unit `axis` default to the origin and +Y. |
+| [Cone](collision-shapes.md#cylinders-and-cones) | `{"type":"cone","radius":0.4,"halfHeight":0.6}` | Exact curved solid with its base disc `halfHeight` below `center` and its apex `halfHeight` above, along `axis` |
 | [Convex solid](convex.md) | `{"type":"convex","vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],"triangles":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]}` | Closed outward-wound polyhedron, 4–64 vertices and 4–124 triangles. Supports static, dynamic and kinematic bodies. |
-| [Compound body](compound.md) | [Two-part example](compound.md#inspect-the-geometry-before-placing-it) | Use `type:"compound"` and `parts` with 1–16 convex solids in the same local frame. Shared boundaries are allowed. Openings remain clear. |
+| [Compound body](compound.md) | [Two-part example](compound.md#inspect-the-geometry-before-placing-it) | Use `type:"compound"` and `parts` with 1–16 convex, cylinder or cone solids in the same local frame. Shared boundaries are allowed. Openings remain clear. |
 | Mesh | `{"type":"mesh","vertices":[[0,0,0],[1,0,0],[0,0,1]],"triangles":[[0,1,2]]}` | Two-sided triangles with zero-based indices on a static or kinematic body. Use 3–65,536 vertices and 1–131,072 nondegenerate triangles. A [triangle tree](collision-shapes.md#large-meshes) keeps contacts, sweeps and queries near the triangles they touch. A kinematic mesh can move and turn. Meshes do not collide with each other. |
 
 Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfHeight`. Mesh and solid coordinates stay within ±1,000 m. Measure solid volume, centroid and automatic inertia with `geometry.convex` or `geometry.compound`. The mesh index is built in local space, shared across cloned snapshots and rebuilt on restore.
