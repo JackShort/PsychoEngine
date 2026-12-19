@@ -63,6 +63,8 @@ const RULES:&[(&str,&str,&str)]=&[
  ("emitter.simulation","Check lifetime, spread, collision and presentation bounds. A floor needs downward acceleration.","component.Emitter"),
  ("terrain.surface","Import named surface tiles before setting terrain.surfaces. Cover requires an alpha atlas.","terrain.configure"),
  ("emitter.bounds","Use a supported emitter kind and a rate of 0–500 particles per second.","component.Emitter"),
+ ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
+ ("decal.capacity","Keep a scene to at most 256 decals.","component.Decal"),
  ("collider.radius","Set a positive collider radius of at most 40 metres.","component.Collider"),
  ("prefab.binding","The named prefab and the scene instance must both exist.","scene.query"),
  ("asset.reference","Import the source and assign an existing logical asset ID in the same revision.","asset.import"),

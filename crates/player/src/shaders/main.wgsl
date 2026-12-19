@@ -545,6 +545,41 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
     }
     return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
 }
+// Projected decals. Rows and their grid follow the light clusters in the
+// same buffer. See decals.rs for the layout.
+fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
+fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
+struct Paint{base:vec3f,rough:f32,cover:f32}
+fn decals(p:vec3f,n:vec3f,base:vec3f,rough:f32)->Paint{
+    var out=Paint(base,rough,0.);
+    var level=0u;
+    for(;level+1u<f.decal.x;level++){
+        let g=f.decal_grid[level];
+        if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
+    }
+    let g=f.decal_grid[level];
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
+    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
+    let first=f.decal.y+(cell>>8u);
+    // Scene order: a later decal paints over an earlier one.
+    for(var k=0u;k<(cell&255u);k++){
+        let row=f.decal.z+clusters[first+k]*20u;
+        let along=decal_row(row+4u);
+        let q=vec3f(dot(decal_row(row),vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(decal_row(row+8u),vec4f(p,1.)));
+        if any(abs(q)>vec3f(1.)){continue;}
+        let tint=decal_row(row+12u);
+        let form=decal_row(row+16u);
+        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),form.x>.5);
+        // Fade toward the ends of the projection and on a surface that
+        // runs along it, where the footprint would smear.
+        let a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
+            *smoothstep(.15,.45,abs(dot(n,normalize(along.xyz))));
+        out.base=mix(out.base,tint.rgb,a);
+        if form.z>=0.{out.rough=mix(out.rough,form.z,a);}
+        out.cover=max(out.cover,a);
+    }
+    return out;
+}
 // The mesh format is a pipeline constant. Scenery and cast use packed
 // classes 0..63, while visual() supplies a 64-based material index.
 // Only visual instances carry coating bits. Both paths use the same light
@@ -849,6 +884,15 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        metal*=1.-layer.weight;
        rough=max(rough,.51*layer.weight);
    }
+   // Decals paint the surface before any light reaches it. Baked indirect
+   // light holds the unpainted colour, so it takes the same change. A lamp
+   // mesh keeps its own glow.
+   var repaint=vec3f(1.);
+   if allow_light&&kind!=15u&&layer.family!=2u&&f.decal.w!=0u{
+       let paint=decals(v.p,gn,base,rough);
+       repaint=paint.base/max(base,vec3f(.02));
+       base=paint.base;rough=paint.rough;metal*=1.-paint.cover;
+   }
    base*=1.-.19*wetness;
    rough=mix(rough,max(.118,rough*.384),wetness);
    // Tokuyoshi-Kaplanyan geometric specular anti-aliasing: widen effective
@@ -866,7 +910,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
    if lightmapped{
-       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*repaint;
    }
    // Gather first so sun, shadow and local light results need not stay
    // live across the eight probe taps.

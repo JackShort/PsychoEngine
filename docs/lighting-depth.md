@@ -19,6 +19,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `shadowCascades` | Distant sun cascades; `false` keeps the near and far pair | `sunShadows.timing.distant`, one depth pass per cascade drawn |
 | `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `refraction` | Bent and blurred view through glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
+| `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
 
 The sun settings report under `shading.sunShadows`.
 
@@ -137,16 +138,48 @@ The copy and its levels take 9.4 MiB at 1280 × 720. Neither the copy nor the le
 
 Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it. Glass does not tint or absorb the light that crosses it.
 
+## Decals
+
+A `Decal` component turns its entity into a box that paints the surfaces inside it. Its colour replaces the base colour of lit opaque and blended surfaces before any light reaches them, so a decal is lit, shadowed and occluded like the surface it covers.
+
+```js
+entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3,roughness:.2}})
+```
+
+| Field | Range | Default | Meaning |
+| --- | --- | --- | --- |
+| `size` | 0.01 to 64 m per axis | required | Width, depth along the projection, and length of the box, before the transform's scale |
+| `color` | sRGB hex triplet | required | Base colour painted inside the footprint |
+| `opacity` | 0 to 1 | 1 | Share of the surface colour that the decal replaces |
+| `shape` | `box` or `disc` | `box` | `disc` fills the ellipse inside the footprint and leaves its corners |
+| `edge` | 0 to 1 | 0.1 | Fraction of the footprint, from the rim inward, over which the decal fades |
+| `roughness` | 0 to 1 | surface's own | Replaces the roughness under the decal by the same coverage |
+
+The box projects along the entity's local Y axis, which the transform's rotation turns: a decal on a wall needs a rotation that points Y into the wall. The decal also fades over the outer tenth of its depth at each end of that axis, and on surfaces that run along the axis, where a footprint would smear into a streak. A surface takes the full decal where its normal is within 63° of the axis and none past 81°. A covered surface loses its metalness by the same share. Baked lightmap light on a covered model takes the same change of colour. Normals, glass and the glowing meshes of lamps are unchanged, and decals do not reach the sky, water or particles.
+
+Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.
+
+A scene may hold 256 decals. Validation reports `decal.bounds` for a field out of range and `decal.capacity` past the limit. Decals are found the way [light clusters](#light-clusters) find lamps: two nested 16 × 16 grids of 8 m and 32 m columns around the camera focus, over each decal's bounding sphere. A cell keeps the first 16 decals that reach it in scene order, or 8 in the compact profile. The wider level saturates to its edge cells, so a decal more than 256 m from the focus is still found beside it. The grid and decal rows follow the light clusters in the same storage buffer, take 55 KiB of GPU memory and are written again only when a decal moves or fades, the grid moves a cell, or a draw switches decals on or off.
+
+`renderer.report().shading.decals` gives the count of decals in the scene, how many are `active` this frame, `cellLimit`, `cellSizesM`, the `largestCell` and `overflow`, the count of cell insertions refused by the limit.
+
+Decals add no pass. Each shaded pixel looks up its cell and tests every decal listed there, so the cost is inside the forward pass and grows with the decals that share a cell. To measure it, draw the same frame with `shading: {decals: false}` and compare `forwardMs` in `shading.decals.timing`. On an integrated Radeon 890M at 1280 × 720, the fixture's decal view, with at most three decals in a cell, took 0.08 to 0.11 ms longer in a forward pass of 1.8 to 2.1 ms, in either profile. A floor under sixteen overlapping decals, so that every pixel tests a full cell, took 0.6 to 0.9 ms longer in the standard profile on a 2.6 ms forward pass, and 0.3 ms longer in the compact profile on 2.1 ms, where a cell keeps eight. The figures are medians of paired differences between alternating blocks of frames, since this GPU lowers its clock under CPU load and then every figure grows about 2.5 times.
+
+### Limits
+
+A decal paints a flat colour: it has no texture, normal map or emission. It covers whatever faces along its axis inside its box, so a deep box over a table paints both the top and the floor beneath it. Keep the depth small. Cells are columns, so stacked decals on different floors share a cell and its limit. Light probes do not see decals: a red decal does not tint the light that bounces off its surface.
+
 ## Verification
 
 ```sh
 cargo test --locked -p player quality
 cargo test --locked -p player clusters
 cargo test --locked -p player cascades
+cargo test --locked -p player decals
 cargo test --locked -p player --test material_detail
 cargo test --locked -p player --test wgsl
 python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lighting-depth
 node tests/lighting-depth.mjs target/lighting-depth
 ```
 
-The Rust checks cover profile settings, per-draw overrides and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed 12 cm at the tip. For refraction, bright bars stand behind a glass ball, a flat pane and a rough pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent. Pixels outside glass must not change at all, and a bright post in front of the ball must not appear in the glass beside it. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.
+The Rust checks cover profile settings, per-draw overrides, decal packing, cell lists and scene validation, and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed 12 cm at the tip. For refraction, bright bars stand behind a glass ball, a flat pane and a rough pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent. Pixels outside glass must not change at all, and a bright post in front of the ball must not appear in the glass beside it. For decals the fixture reads base colour and roughness through the diagnostic views, so light does not enter the result. A box decal must replace the floor colour inside its footprint, and a disc must fade over its soft edge and leave the corners of its footprint. A half-opaque decal must mix with the floor and with the top of a crate inside its box, and none may paint a wall or crate side that runs along its axis. A decal turned toward the wall must paint the wall and end at its box. Surfaces outside every decal must not change, and a decal with a roughness must change the roughness under it and nothing else. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.

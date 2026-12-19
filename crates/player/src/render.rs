@@ -121,6 +121,7 @@ impl Programs{
 
 struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,distant:distant_shadow::Distant,
+    decals:crate::decals::Decals,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
@@ -388,7 +389,7 @@ impl Renderer{
       let mut exposure_init=[0u32;68];
       exposure_init[64]=1.0f32.to_bits();exposure_init[65]=1.0f32.to_bits();exposure_init[66]=0.18f32.to_bits();
       let exposure=upload(&device,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&exposure_init);
-      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,compact),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -636,6 +637,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
       let lights=r.lamps.presented(&game.run,camera.alpha.clamp(0.,1.),&camera.film_lights).map_err(err)?;
+      // Decals follow their entities. Their grid and rows sit after the
+      // light clusters and are written only when one of them changed.
+      let posed=layered.as_ref().unwrap_or(&game.run.state);
+      if r.decals.update(quality.has(quality::DECALS),[center.x,center.z],|id|posed.presentation(id,camera.alpha)){
+          self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
+      }
+      f.decal=r.decals.header();f.decal_grid=r.decals.grids();
       let signature=if camera.boxes.is_empty(){String::new()}else{world::fingerprint(&camera.boxes)};
       let density_change=f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035);
       let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]||signature!=self.box_signature
@@ -716,6 +724,13 @@ impl Renderer{
           _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
       report["lightClusters"]=clusters;
+      // Decals add no pass. Their cost is inside the forward pass.
+      let mut decals=self.steady.decals.report(self.quality.has(quality::DECALS));
+      decals["timing"]=match recent(4){
+          Some((frame,forward))=>json!({"frame":frame,"forwardMs":forward,"source":"timestamp-query","includes":"all shading in the forward pass"}),
+          None=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
+      };
+      report["decals"]=decals;
       report["refraction"]["sceneBytes"]=json!(self.targets.scene.bytes);
       report["refraction"]["drawn"]=json!(self.journal.has_refraction());
       report["refraction"]["timing"]=match pass(4){

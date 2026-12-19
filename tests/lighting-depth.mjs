@@ -99,7 +99,7 @@ for(const compact of [false,true]){
     const lighting=await page.evaluate(()=>JSON.parse(r.report()).lighting)
     row.clusters={far:far.regions.pool,ring:ring.regions.pool,settings:far.report.on.lightClusters,fixed:far.report.off.lightClusters}
     console.log(profile,'clusters',{far:far.regions.pool,ring:ring.regions.pool},far.report.on.lightClusters,far.report.off.lightClusters.timing)
-    check.equal(lighting.lights,133)
+    check.equal(lighting.lights,134) // The decal row adds one key light to 133
     check.equal(far.report.on.lightClusters.enabled,true)
     check.equal(far.report.on.lightClusters.levels,compact?2:3)
     check.equal(far.report.on.lightClusters.extentM,compact?512:2048)
@@ -178,6 +178,49 @@ for(const compact of [false,true]){
     check(refraction.beside<1.3,'A surface in front of glass must not be refracted into it')
     check(refraction.roughContrast.off>.5,'The bars must show through the rough pane without refraction')
     check(refraction.roughContrast.on<.6*refraction.roughContrast.off,'Rough glass must blur the bars behind it')
+
+    // Decals. Each point is a 3 x 3 pixel mean of linear base colour, read
+    // through the base colour view so that light does not enter the result.
+    const decalView={eye:[0,7,128],target:[0,.5,119.5],fov:45,debug:7}
+    const marks={
+      red:[-3,.04,118],redWall:[-3,.6,116.66],
+      yellow:[2,1.5,116.66],yellowSide:[2.3,2.2,116.66],yellowAbove:[2,2.8,116.66],yellowBeside:[2.8,1.5,116.66],
+      green:[0,.04,120],greenRim:[.75,.04,120],greenCorner:[.9,.04,120.9],
+      blueFloor:[2.2,.04,121.6],blueTop:[3,1.04,121],blueSide:[3,.6,121.51],
+      bare:[-.5,.04,122.5],bareWall:[1,1.5,116.66],
+    }
+    const paint=await compare(page,decalView,{on:{},off:{shading:{decals:false}}},{},20,
+      Object.fromEntries(Object.entries(marks).map(([k,p])=>[k,[project(decalView,p,aspect)]])))
+    await page.screenshot({path:join(output,'decals.png')})
+    const painted=k=>paint.tracks[k].on[0]/paint.tracks[k].off[0]
+    // The material view holds roughness, metalness and occlusion. The floor
+    // is 0.9 rough and the green decal sets 0.2.
+    const finish=await compare(page,{...decalView,debug:15},{on:{},off:{shading:{decals:false}}},{},20,
+      {green:[project(decalView,marks.green,aspect)],bare:[project(decalView,marks.bare,aspect)]})
+    const sheen={green:finish.tracks.green.on[0]/finish.tracks.green.off[0],bare:finish.tracks.bare.on[0]/finish.tracks.bare.off[0]}
+    const decals=Object.fromEntries(Object.keys(marks).map(k=>[k,painted(k)]))
+    row.decals={kept:decals,sheen,settings:paint.report.on.decals,control:paint.report.off.decals,gpuMs:paint.gpu}
+    console.log(profile,'decals',decals,sheen,paint.report.on.decals)
+    check.equal(paint.report.on.decals.decals,4)
+    check.equal(paint.report.on.decals.active,4)
+    check.equal(paint.report.off.decals.active,0)
+    check.equal(paint.report.on.decals.overflow,0)
+    check.equal(paint.report.on.decals.cellLimit,compact?8:16)
+    check.equal(paint.report.off.decals.enabled,false)
+    // Mean of linear RGB, which the engine takes as the square of each
+    // authored channel: grey #b0b0b0 is 0.476, the red 0.340, the green
+    // 0.196, the blue 0.346 and the yellow 0.555.
+    check(Math.abs(decals.red-.340/.476)<.02,'A box decal must replace the floor colour')
+    check(Math.abs(decals.redWall-1)<.01&&Math.abs(decals.blueSide-1)<.01,'A decal must not smear along a surface that runs along its projection')
+    check(Math.abs(decals.yellow-.555/.476)<.02&&Math.abs(decals.yellowSide-.555/.476)<.02,'A turned decal must project along its own axis')
+    check(Math.abs(decals.yellowAbove-1)<.01&&Math.abs(decals.yellowBeside-1)<.01,'A decal must end at its box')
+    check(Math.abs(decals.green-.196/.476)<.02,'A disc decal must replace the floor colour at its centre')
+    check(decals.greenRim>decals.green+.1&&decals.greenRim<.98,'A soft edge must fade toward the rim')
+    check(Math.abs(decals.greenCorner-1)<.01,'A disc must leave the corners of its footprint')
+    check(Math.abs(decals.blueFloor-(.5+.5*.346/.476))<.02,'A half-opaque decal must mix with the floor')
+    check(Math.abs(decals.blueTop-(.5+.5*.346/.476))<.02,'A decal must cover a crate inside its box')
+    check(Math.abs(decals.bare-1)<.005&&Math.abs(decals.bareWall-1)<.005,'Surfaces outside every decal must not change')
+    check(Math.abs(sheen.green-1.2/1.9)<.04&&Math.abs(sheen.bare-1)<.005,'A decal with a roughness must replace the roughness under it and nothing else')
     check.deepEqual(errors,[])
   },{root:game.export,client:content,content,width:960,height:540,compact})
 }

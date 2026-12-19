@@ -9,6 +9,7 @@ pub const LIGHT_CLUSTERS: u32 = 2;
 pub const SOFT_SHADOWS: u32 = 4;
 pub const SHADOW_CASCADES: u32 = 8;
 pub const REFRACTION: u32 = 16;
+pub const DECALS: u32 = 32;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -20,6 +21,7 @@ pub struct Overrides {
     pub soft_shadows: Option<bool>,
     pub shadow_cascades: Option<bool>,
     pub refraction: Option<bool>,
+    pub decals: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +56,9 @@ impl Quality {
         }
         if request.refraction.unwrap_or(true) {
             features |= REFRACTION;
+        }
+        if request.decals.unwrap_or(true) {
+            features |= DECALS;
         }
         // One tap bends the image. More taps blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
@@ -123,7 +128,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
         let fixed: Overrides = serde_json::from_value(json!({"lightClusters":false})).unwrap();
@@ -137,6 +142,7 @@ mod tests {
         assert_eq!((compact.refraction[0], standard.refraction[0], film.refraction[0]), (1., 6., 16.));
         let straight: Overrides = serde_json::from_value(json!({"refraction":false})).unwrap();
         let q = Quality::new(false, false, &straight, 720.);
+        assert!(q.has(DECALS) && !Quality::new(true, false, &serde_json::from_value(json!({"decals":false})).unwrap(), 480.).has(DECALS));
         assert!(!q.has(REFRACTION) && q.refraction[0] == 0. && q.report()["refraction"]["enabled"] == false);
     }
 }

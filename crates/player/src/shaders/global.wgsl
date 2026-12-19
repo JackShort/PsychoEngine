@@ -78,6 +78,8 @@ struct Frame {
     soft:vec4f,          // penumbra radius per metre to the blocker, largest radius m, search radius m, reserved
     cascade_mid:vec4f,   // clip depth of every cascade's centre
     refraction:vec4f,    // scene taps per glass pixel, smallest thickness m, largest blur in frame heights, largest thickness m
+    decal:vec4u,         // decal grid levels, first grid word, first row word, rows
+    decal_grid:array<vec4f,3>, // origin x and z, cell size and half extent of each decal level
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

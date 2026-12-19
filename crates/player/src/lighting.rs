@@ -39,6 +39,7 @@ pub struct Frame {
     pub shading:[u32;4],pub occlusion:Vec4,pub occlusion_range:Vec4,
     pub cluster:[u32;4],pub cluster_grid:[[f32;4];clusters::LEVELS],
     pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::DISTANT],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,pub refraction:Vec4,
+    pub decal:[u32;4],pub decal_grid:[[f32;4];clusters::LEVELS],
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
@@ -240,7 +241,8 @@ impl Transport{
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
    let acceleration=empty(d,"occluder hierarchy",common,rigid::ROWS*48);
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
-   let cluster_words=empty(d,"light clusters",common,clusters::WORDS*4);
+   // Decals keep their grid and rows after the light clusters.
+   let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS)*4);
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
    let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"GI dirty cells",common,count*4);
