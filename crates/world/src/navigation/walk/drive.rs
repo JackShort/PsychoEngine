@@ -3,6 +3,7 @@
 use super::*;
 use live::{Block, View};
 use search::{Outcome, Search};
+mod stream;
 
 fn speed() -> f32 {
     3.

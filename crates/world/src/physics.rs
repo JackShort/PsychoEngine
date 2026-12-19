@@ -22,6 +22,7 @@ mod planar;
 pub use planar::Plane;
 mod query;
 mod solver;
+mod stream;
 mod wheel;
 pub use controller::{CharacterMove, Movement};
 pub use query::{Hit, PhysicsQuery, QueryFilter, QueryIndex};

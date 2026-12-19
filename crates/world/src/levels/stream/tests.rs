@@ -1,0 +1,268 @@
+use super::*;
+use super::live::rule;
+use crate::{Run, cook_rules, sdk};
+
+/// A generated world of `w` x `w` implicit cells around `start`, with one
+/// crate per cell, a sparse mobile cart stamp and a fast shared hero.
+pub(crate) fn world(src: &str, start: Cell, w: i32, size: u32, velocity: [f32; 3]) -> Project {
+    let min = [start[0] - w / 2, start[1], start[2] - w / 2];
+    let max = [min[0] + w - 1, start[1], min[2] + w - 1];
+    let stamps = json!([
+        {"id":"crate","prefab":"crate","count":2,"seed":4,"margin":2,"spacing":3,"yaw":true,"skipInitial":true},
+        {"id":"cart","prefab":"cart","count":1,"chance":0.2,"seed":8,"margin":3}
+    ]);
+    let stream = json!({"extent":{"min":min,"max":max},"assign":true,
+        "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":32},"stamps":stamps});
+    let cells = json!({"size":size,"origins":{"start":start},"focus":"hero",
+        "terrain":{"segments":16,"seed":9,"relief":0.6,"ridges":6},"stream":stream});
+    let prefabs = json!({
+        "crate":{"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}},
+            "Visual":{"kind":"box","size":[1,1,1],"color":"#A07040"},"Transform":{"translation":[0,0.5,0]}},
+        "cart":{"Driver":{},"Visual":{"kind":"box","size":[1,1,2],"color":"#3080C0"},"Transform":{"translation":[0,0.5,0]}}
+    });
+    serde_json::from_value(json!({
+        "game":{"schema":1,"id":"atlas","name":"Atlas","scene":"atlas","seed":1,"tickLimit":4000,
+            "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+            "play":{"state":{},"physics":{"gravity":[0,0,0]},
+                "levels":{"version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,
+                    "references":["hero","post"],
+                    "scenes":{"start":{"state":{"opened":true}}},
+                    "cells":cells}
+            }},
+        "scene":{"schema":1,"scene":"atlas","prefabs":prefabs,
+            "entities":[
+            {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
+                "Body":{"velocity":velocity,"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}},
+            {"id":"post","name":"Post","components":{"Transform":{"translation":[40,1,8]},"Body":{"kind":"static"},"Visual":{"kind":"box","size":[1,2,1],"color":"#E0E0E0"}}}
+        ]},
+        "scripts":{"main":src},
+    }))
+    .unwrap()
+}
+pub(crate) fn run(p: &Project) -> Run {
+    let code = cook_rules(&sdk::link(p, &p.scripts["main"]).unwrap()).unwrap();
+    Run::new(p, &code, 17, 0).unwrap()
+}
+fn live(r: &Run) -> &Live {
+    r.active_level().unwrap().stream.as_ref().unwrap()
+}
+const IDLE: &str = "return {step(f){return {}}}";
+
+#[test]
+fn live_set_rule_loads_near_cells_and_keeps_them_with_hysteresis() {
+    let p = world(IDLE, [0, 0, 0], 20, 32, [0.; 3]);
+    p.validate().unwrap();
+    let w = World::new(Arc::new(p.clone())).unwrap();
+    let at = |x: f32| Address::new([0; 3], [x, 0., 0.], 32).unwrap();
+    // Centred: one cell size reaches every neighbour box.
+    let first = rule(&w, [0; 3], &[at(0.)], &[]).into_iter().map(|v| v.0).collect::<Vec<_>>();
+    assert_eq!(first.len(), 9);
+    assert_eq!(first[0], [0, 0, 0]);
+    // Past the +X seam the far cell qualifies and the near column drops.
+    // Distance is Euclidean to the box, so the far corners stay out.
+    let edge = rule(&w, [0; 3], &[at(17.)], &[]).into_iter().map(|v| v.0).collect::<Vec<_>>();
+    assert!(edge.contains(&[2, 0, 0]) && !edge.contains(&[-1, 0, 0]) && edge.len() == 7, "{edge:?}");
+    assert!(!edge.contains(&[2, 0, 1]));
+    // Hysteresis: back across the seam, the column stays within release.
+    let held = { let mut v = edge.clone(); v.sort(); v };
+    let kept = rule(&w, [0; 3], &[at(14.)], &held);
+    assert!(kept.iter().any(|v| v.0 == [2, 0, 0] && v.2 == "retained"));
+    assert!(kept.iter().any(|v| v.0 == [-1, 0, 0] && v.2 == "near"));
+    let gone = rule(&w, [0; 3], &[at(-4.)], &held);
+    assert!(!gone.iter().any(|v| v.0 == [2, 0, 0]));
+    // A cell outside the extent never becomes live.
+    let corner = rule(&w, [9, 0, 9], &[Address::new([9, 0, 9], [15., 0., 15.], 32).unwrap()], &[]);
+    assert!(corner.iter().all(|v| w.exists(v.0)));
+    assert_eq!(parse(&name([-3, 0, 2147483647])), Some([-3, 0, 2147483647]));
+    assert_eq!(parse("c1_2"), None);
+}
+
+#[test]
+fn a_moving_hero_crosses_many_cells_without_a_scripted_transition() {
+    let p = world(IDLE, [0, 0, 0], 64, 32, [40., 0., 7.]);
+    let mut r = run(&p);
+    let generation = r.level_view().unwrap()["refs"]["hero"]["handle"]["generation"].clone();
+    let mut seen = Set::new();
+    let mut last = r.state.play.as_ref().unwrap().poses["hero"].translation;
+    let mut origin = live(&r).origin;
+    for _ in 0..900 {
+        r.step().unwrap();
+        let g = r.state.play.as_ref().unwrap();
+        let now = g.poses["hero"].translation;
+        let o = live(&r).origin;
+        // Each tick advances 40/60 m in X. A rebase subtracts whole cells.
+        let shift = (i64::from(origin[0]) - i64::from(o[0])) as f32 * 32.;
+        assert!((now[0] - (last[0] + shift) - 40. / 60.).abs() < 1e-3, "{now:?} {last:?} {shift}");
+        last = now;
+        origin = o;
+        seen.insert(Address::new(o, now, 32).unwrap().cell);
+        assert!(live(&r).contains(Address::new(o, now, 32).unwrap().cell));
+        assert!(g.physics.len() < 200);
+    }
+    let l = live(&r);
+    // 600 m is 18 cells. The origin follows two cells behind.
+    assert!(seen.len() >= 18, "{}", seen.len());
+    assert!(l.rebases >= 8 && l.changes >= 18, "{} {}", l.rebases, l.changes);
+    assert!(r.events.iter().all(|e| e.kind != "level.loaded" && e.kind != "level.requested"));
+    assert!(r.events.iter().filter(|e| e.kind == "level.cellLoaded").count() > 40);
+    assert_eq!(r.level_view().unwrap()["refs"]["hero"]["handle"]["generation"], generation);
+    let hero = r.state.play.as_ref().unwrap().physics.pose("hero").unwrap();
+    assert_eq!(hero.velocity, [40., 0., 7.]);
+    // The stage always matches the committed record.
+    assert_eq!(r.stream_region().unwrap().key, l.key());
+    // Every live crate exists exactly once and stands in a live cell.
+    let g = r.state.play.as_ref().unwrap();
+    for (id, pose) in &g.poses {
+        if let Some(home) = r.stream_world().unwrap().home(id) {
+            assert!(l.contains(home) || l.visitors.contains(id), "{id}");
+            assert!(l.contains(Address::new(l.origin, pose.translation, 32).unwrap().cell));
+        }
+    }
+}
+
+#[test]
+fn rebasing_keeps_millimetres_at_the_ends_of_the_address_range() {
+    for start in [[i32::MAX - 40, 0, i32::MIN + 40], [i32::MIN + 40, -7, i32::MAX - 40]] {
+        let p = world(IDLE, start, 64, 64, [-9.375, 0., 13.125]);
+        let mut r = run(&p);
+        let begin = Address::new(live(&r).origin, r.state.play.as_ref().unwrap().poses["hero"].translation, 64).unwrap();
+        r.advance(2400).unwrap();
+        let end = Address::new(live(&r).origin, r.state.play.as_ref().unwrap().poses["hero"].translation, 64).unwrap();
+        assert!(live(&r).rebases >= 3);
+        // Compare in integer cells plus local metres, never one global float.
+        for (i, v) in [-9.375f64, 0., 13.125].into_iter().enumerate() {
+            let travelled = (i64::from(end.cell[i]) - i64::from(begin.cell[i])) as f64 * 64. + f64::from(end.local[i]) - f64::from(begin.local[i]);
+            assert!((travelled - v * 40.).abs() < 2e-3, "axis {i}: {travelled}");
+        }
+    }
+}
+
+const PUSH: &str = r#"return {step(f){
+    const out={actors:{}}
+    if(f.tick===2){
+        const k=Object.keys(f.actors).find(k=>k.startsWith("cart."))
+        if(k)out.state={cart:k}
+    }
+    const k=f.state.cart
+    if(k&&f.tick<200&&f.actors[k])out.actors[k]={translation:[f.actors[k].translation[0]+0.05,f.actors[k].translation[1],f.actors[k].translation[2]]}
+    if(k)out.state={...f.state,cart:k,seen:!!f.actors[k],status:f.level.refs.hero.status}
+    return out
+}}"#;
+
+#[test]
+fn a_moved_actor_parks_when_its_cell_leaves_and_returns_with_its_pose() {
+    // Find a world where a cart is stamped near the start.
+    let p = world(PUSH, [0, 0, 0], 40, 32, [0.; 3]);
+    let w = World::new(Arc::new(p.clone())).unwrap();
+    let near = (-1..=1).flat_map(|x| (-1..=1).map(move |z| [x, 0, z])).find(|&c| w.content(c).unwrap().actors.iter().any(|a| a.starts_with("cart.")));
+    let Some(cell) = near else { panic!("no cart near the start") };
+    let cart = w.content(cell).unwrap().actors.iter().find(|a| a.starts_with("cart.")).unwrap().clone();
+    let mut r = run(&p);
+    r.advance(220).unwrap();
+    let g = r.state.play.as_ref().unwrap();
+    let moved = Address::new(live(&r).origin, g.poses[&cart].translation, 32).unwrap();
+    // Move the hero far away through a scripted placement, then back.
+    let src = format!(r#"return {{step(f){{
+        if(f.tick===2)return {{level:{{to:"c20_0_0",carry:{{entities:["hero"]}}}}}}
+        if(f.tick===8)return {{level:{{to:"start",carry:{{entities:["hero"]}}}}}}
+        if(f.tick===14)return {{state:{{back:!!f.actors["{cart}"]}}}}
+        return {{}}
+    }}}}"#);
+    // Park through the residency rule: release the cart's cell by teleporting the hero.
+    let mut q = p.clone();
+    q.scripts.insert("main".into(), src);
+    let mut s = run(&q);
+    s.advance(20).unwrap();
+    assert!(s.events.iter().any(|e| e.kind == "level.loaded"));
+    assert_eq!(s.state.play.as_ref().unwrap().state["back"], true);
+    // The pushed cart in the first run kept moving inside live cells.
+    assert!(moved.local[0] != w.content(cell).unwrap().root(&cart).unwrap().components.transform.translation[0] || moved.cell != cell);
+    // Release the cart's cell in the first run and bring it back.
+    let mut walk = p.clone();
+    walk.scripts.insert("main".into(), PUSH.replace("const out={actors:{}}", "const out={actors:{}};if(f.tick>220&&f.tick<400)out.actors.hero={velocity:[30,0,0]};if(f.tick>=400&&f.tick<580)out.actors.hero={velocity:[-30,0,0]};if(f.tick>=580)out.actors.hero={velocity:[0,0,0]}"));
+    let mut t = run(&walk);
+    t.advance(700).unwrap();
+    assert!(t.events.iter().any(|e| e.kind == "level.parked" && e.detail.contains(&cart) && e.detail.contains("\"kept\":true")));
+    let back = Address::new(live(&t).origin, t.state.play.as_ref().unwrap().poses[&cart].translation, 32).unwrap();
+    assert_eq!(back.cell, moved.cell);
+    assert!((0..3).all(|i| (back.local[i] - moved.local[i]).abs() < 1e-3), "{back:?} {moved:?}");
+}
+
+#[test]
+fn scripted_transitions_still_open_any_cell_with_carry() {
+    let src = r#"return {step(f){
+        if(f.tick===3)return {level:{to:"c25_0_-25",carry:{entities:["hero"],camera:true}}}
+        if(f.tick===9)return {state:{at:f.level.id,entered:f.level.entered,live:f.level.stream.live.length,origin:f.level.stream.origin}}
+        return {}
+    }}"#;
+    let p = world(src, [0, 0, 0], 64, 32, [0.; 3]);
+    let mut r = run(&p);
+    r.advance(10).unwrap();
+    let s = &r.state.play.as_ref().unwrap().state;
+    assert_eq!(s["entered"], 5);
+    assert_eq!(s["origin"], json!([25, 0, -25]));
+    assert_eq!(s["at"], "c25_0_-25");
+    assert!(s["live"].as_u64().unwrap() >= 4);
+    assert!(r.events.iter().any(|e| e.kind == "level.loaded"));
+}
+
+const STEER: &str = r#"return {step(f){
+    const c=f.input
+    const v=[(c.east||0)*30-(c.west||0)*30,0,(c.south||0)*30-(c.north||0)*30]
+    return {actors:{hero:{velocity:v}},state:{cells:f.level.stream.live.length,at:f.level.id}}
+}}"#;
+/// A recorded route of held controls: east, then south-east, then north.
+fn drive(r: &mut Run, digests: &mut Vec<String>, wait: impl Fn(&Run)) {
+    let legs = [(json!({"east":1}), 300), (json!({"east":0.7,"south":0.7}), 240), (json!({"north":1,"west":0.3}), 260)];
+    for (held, ticks) in legs {
+        r.control(held).unwrap();
+        for _ in 0..ticks {
+            r.step().unwrap();
+            digests.push(r.state.digest());
+            wait(r);
+        }
+    }
+}
+
+#[test]
+fn delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged() {
+    let p = world(STEER, [3, 0, -2], 96, 32, [0.; 3]);
+    // Baseline: the worker is free to finish between ticks.
+    let mut a = run(&p);
+    let mut base = vec![];
+    drive(&mut a, &mut base, |r| {
+        let w = r.stream_world().unwrap();
+        for _ in 0..200 {
+            if w.warming() == 0 { break }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    });
+    assert!(live(&a).changes > 20 && live(&a).rebases > 5, "{:?}", live(&a).changes);
+    // The worker sleeps 40 ms per cell, so the tick path always derives
+    // cells itself, and the cache is emptied every few ticks.
+    let mut b = run(&p);
+    b.stream_world().unwrap().delay.store(40, std::sync::atomic::Ordering::Relaxed);
+    let mut slow = vec![];
+    drive(&mut b, &mut slow, |r| {
+        if r.state.tick % 7 == 0 {
+            r.stream_world().unwrap().trim([i32::MIN, 0, 0], 0)
+        }
+    });
+    assert_eq!(base.len(), slow.len());
+    for (i, (x, y)) in base.iter().zip(&slow).enumerate() {
+        assert_eq!(x, y, "tick {}", i + 1);
+    }
+    // Rewind to a snapshot and play forward again under the same delay.
+    let end = b.state.digest();
+    b.seek(130).unwrap();
+    assert_eq!(b.state.digest(), base[129]);
+    b.seek(800).unwrap();
+    assert_eq!(b.state.digest(), end);
+    // A recording restores to the same digest in a fresh run.
+    let rec = a.recording();
+    let mut c = run(&p);
+    c.restore(&rec).unwrap();
+    assert_eq!(c.state.digest(), *base.last().unwrap());
+    assert_eq!(c.stream_region().unwrap().key, live(&a).key());
+}
