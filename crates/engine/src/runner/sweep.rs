@@ -3,9 +3,10 @@
 //!
 //! `world::Run` holds a script session and cannot cross threads. Everything a
 //! worker needs is read from the journal on the calling thread: the run ledger
-//! and the programs it names. Each worker then rebuilds its own base run and
-//! branches it per variant. A variant never observes another variant, the
-//! worker that ran it, or the clock, so reports depend only on the request.
+//! and the programs it names. A worker builds each variant as a new run from
+//! that data and steps it from tick 0. A variant never observes another
+//! variant, the worker that ran it, or the clock, so reports depend only on
+//! the request.
 use super::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +44,7 @@ const MAX_RUNS: usize = 32;
 /// Estimated bytes of live runs across all workers.
 const MEMORY: usize = 2 << 30;
 /// Retained state copies in one run: its checkpoint cache, current and initial state.
+/// A worker holds one run at a time.
 const STATE_COPIES: usize = 52;
 /// The main thread's stack size, so a script that fits there fits in a worker.
 const STACK: usize = 8 << 20;
@@ -130,10 +132,7 @@ impl Plan {
             ensure!(ticks <= world::MAX_TICKS, "variant {name}: ticks outside 0..{}", world::MAX_TICKS);
             let end = tick.saturating_add(ticks).min(base.limit);
             let from = a.int("from", tick)?;
-            ensure!(
-                from <= end && (from >= tick || spec.seed.is_some()),
-                "variant {name}: measure from its fork tick {tick} to its last tick {end}. Only seed variants replay earlier ticks"
-            );
+            ensure!(from <= end, "variant {name}: measure from a tick up to its last tick {end}");
             ensure!(
                 ((end - from) / every + 1) as u64 * probes.len() as u64 <= MAX_SAMPLES,
                 "variant {name}: narrow the interval or reduce the cadence"
@@ -219,14 +218,56 @@ struct Shared<'a> {
     programs: &'a Programs,
     parent: &'a str,
     revision: &'a str,
-    ledger: &'a [u8],
+    old: &'a Saved,
     next: AtomicUsize,
     stop: AtomicBool,
 }
 impl Shared<'_> {
-    fn base(&self) -> Result<Live> {
-        let old: Saved = serde_json::from_slice(self.ledger)?;
-        from_saved(&|rev, build, seed, seat| self.programs.load(rev, build, seed, seat), self.revision.to_string(), old, false)
+    /// A new run at tick 0 holding what a fork at the variant's tick keeps of
+    /// the stored run: its module epochs, interventions and inputs up to that
+    /// tick. Stepping it there is the replay `Run::branch` does for run.fork,
+    /// built from the ledger so no worker needs a copy of the base run.
+    fn start(&self, v: &Variant) -> Result<Live> {
+        let (old, r) = (self.old, &self.old.recording);
+        let seed = v.seed.unwrap_or(r.seed);
+        let mut run = self.programs.root(seed, r.seat)?;
+        let Some(_) = v.seed else {
+            let kept = r.epochs.iter().take_while(|e| e.tick <= v.tick).count();
+            for (k, epoch) in r.epochs[..kept].iter().enumerate() {
+                // As in `restore`: the last epoch of the run targets its pinned revision.
+                let next = if k + 1 == r.epochs.len() {
+                    self.programs.load(self.revision, old.build.as_deref(), seed, r.seat)?
+                } else {
+                    self.programs.load(&epoch.to, None, seed, r.seat)?
+                };
+                run.trust_epoch(epoch.clone(), &next).map_err(anyhow::Error::msg)?;
+            }
+            run.trust_edits(old.edits.iter().filter(|e| e.tick <= v.tick).cloned().collect()).map_err(anyhow::Error::msg)?;
+            run.reset(seed, r.seat).map_err(anyhow::Error::msg)?;
+            self.inputs(&mut run, |tick| tick <= v.tick)?;
+            let (revision, build, patches) = fork_point(&r.epochs, self.revision, &old.build, &old.patches, v.tick);
+            return Ok(Live { origin: Some(self.parent.to_string()), build, base_build: old.base(), stream: 0, revision, run, version: 0, patches });
+        };
+        // A new seed starts the first program again. Plan::parse refused runs
+        // whose epochs or interventions are bound to the stored seed.
+        self.inputs(&mut run, |tick| tick <= v.tick)?;
+        Ok(Live {
+            origin: Some(self.parent.to_string()),
+            build: old.build.clone(),
+            base_build: old.base(),
+            stream: 0,
+            revision: self.revision.to_string(),
+            run,
+            version: 0,
+            patches: vec![],
+        })
+    }
+    /// Enqueue the stored run's commands for the selected ticks, in ledger order.
+    fn inputs(&self, run: &mut Run, select: impl Fn(u32) -> bool) -> Result<()> {
+        for cmd in self.old.recording.inputs.iter().filter(|c| select(c.tick)) {
+            run.enqueue(cmd.clone()).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
     fn failed(&self, i: usize, error: &str) -> Outcome {
         let v = &self.plan.variants[i];
@@ -239,7 +280,6 @@ fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
     format!("variant panicked: {}", text.unwrap_or_else(|| "unknown payload".into()))
 }
 fn work(shared: &Shared, results: mpsc::SyncSender<(usize, Outcome)>) {
-    let mut base: Option<Live> = None;
     loop {
         let i = shared.next.fetch_add(1, Ordering::Relaxed);
         if i >= shared.plan.variants.len() || shared.stop.load(Ordering::Relaxed) {
@@ -247,28 +287,19 @@ fn work(shared: &Shared, results: mpsc::SyncSender<(usize, Outcome)>) {
         }
         // Unwinding builds confine a panic to its variant. Release builds abort
         // the process instead, see docs/parallel-simulation.md.
-        let attempt = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Outcome>> {
-            if base.is_none() {
-                base = Some(shared.base()?);
-            }
-            variant(shared, base.as_ref().unwrap(), i)
-        }));
-        let outcome = match attempt {
+        let outcome = match catch_unwind(AssertUnwindSafe(|| variant(shared, i))) {
             Ok(Ok(Some(outcome))) => outcome,
             Ok(Ok(None)) => break,
             Ok(Err(e)) => shared.failed(i, &format!("{e:#}")),
-            Err(panic) => {
-                base = None;
-                shared.failed(i, &panic_text(panic))
-            }
+            Err(panic) => shared.failed(i, &panic_text(panic)),
         };
         if results.send((i, outcome)).is_err() {
             break;
         }
     }
 }
-/// Run one variant to its last tick. `None` means the sweep was stopped.
-fn variant(shared: &Shared, base: &Live, i: usize) -> Result<Option<Outcome>> {
+/// Run one variant from tick 0 to its last tick. `None` means the sweep was stopped.
+fn variant(shared: &Shared, i: usize) -> Result<Option<Outcome>> {
     let plan = shared.plan;
     let v = &plan.variants[i];
     #[cfg(test)]
@@ -276,36 +307,17 @@ fn variant(shared: &Shared, base: &Live, i: usize) -> Result<Option<Outcome>> {
         panic!("injected");
     }
     let mut sampler = observe::Sampler::new(&plan.probes, v.from, plan.every, None);
-    let mut live = match v.seed {
-        Some(seed) => {
-            let mut run = shared.programs.root(seed, base.run.initial.player)?;
-            for cmd in base.run.inputs.range(..=v.tick).flat_map(|(_, row)| row) {
-                run.enqueue(cmd.clone()).map_err(anyhow::Error::msg)?;
-            }
-            Live {
-                origin: Some(shared.parent.to_string()),
-                build: base.build.clone(),
-                base_build: base.base_build.clone(),
-                stream: 0,
-                revision: base.revision.clone(),
-                run,
-                version: 0,
-                patches: vec![],
-            }
-        }
-        None => base.branch(shared.parent, v.tick, true)?,
-    };
+    let mut live = shared.start(v)?;
     let run = &mut live.run;
     let first = run.interventions().len();
     let mut next = 0;
     let mut status = "completed";
     loop {
         let t = run.state.tick;
+        // The fork: later commands of the stored run are dropped unless kept.
         if t == v.tick {
             if v.keep {
-                for cmd in base.run.inputs.range(v.tick + 1..).flat_map(|(_, row)| row) {
-                    run.enqueue(cmd.clone()).map_err(anyhow::Error::msg)?;
-                }
+                shared.inputs(run, |tick| tick > v.tick)?;
             }
             for cmd in &v.inputs {
                 run.enqueue(cmd.clone()).map_err(anyhow::Error::msg)?;
@@ -439,7 +451,7 @@ struct Prepared {
     programs: Programs,
     parent: String,
     revision: String,
-    ledger: Vec<u8>,
+    old: Saved,
     base: Value,
     bytes: usize,
 }
@@ -447,8 +459,7 @@ impl Prepared {
     fn load(db: &Db, s: &Session, a: &Value) -> Result<Self> {
         let parent = a.text("run")?.to_string();
         let (revision, ledger) = super::ledger(db, s, &parent)?;
-        let old: Saved = serde_json::from_slice(&ledger)?;
-        let (programs, live) = Programs::capture(db, &revision, old)?;
+        let (programs, live) = Programs::capture(db, &revision, serde_json::from_slice(&ledger)?)?;
         let run = &live.run;
         let base = Base {
             tick: run.state.tick,
@@ -459,12 +470,11 @@ impl Prepared {
             runs: db.sql.query_row("select count(*) from runs where session=? and stopped is null", [&s.id], |r| r.get::<_, i64>(0))? as usize,
         };
         let plan = Plan::parse(a, &base)?;
-        // A worker holds its base run and one variant at a time.
         let state = serde_json::to_vec(&run.state)?.len();
-        let bytes = 2 * (state * STATE_COPIES + ledger.len());
+        let bytes = state * STATE_COPIES + ledger.len();
         let base = json!({"run":parent,"tick":base.tick,"digest":run.state.digest(),"version":live.version,
             "revision":live.revision,"build":live.build,"simulation":run.simulation,"experiment":live.origin.is_some()});
-        Ok(Self { plan, programs, parent, revision, ledger, base, bytes })
+        Ok(Self { plan, programs, parent, revision, old: serde_json::from_slice(&ledger)?, base, bytes })
     }
     fn workers(&self) -> usize {
         let cores = thread::available_parallelism().map_or(1, |n| n.get());
@@ -482,7 +492,7 @@ impl Prepared {
             programs: &self.programs,
             parent: &self.parent,
             revision: &self.revision,
-            ledger: &self.ledger,
+            old: &self.old,
             next: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         };

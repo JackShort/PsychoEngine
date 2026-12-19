@@ -25,6 +25,20 @@ struct Saved{
     patches:Vec<Value>,
     paused:Option<String>
 }
+impl Saved{
+    // Ledgers of runs without module changes may predate the stored base build.
+    fn base(&self)->Option<String>{
+        self.base_build.clone().or_else(||self.build.clone().filter(|_|self.recording.epochs.is_empty()))
+    }
+}
+/// Where a fork at tick `t` stands: the revision and build whose program is
+/// active there, and the patches up to it. Shared by run.fork and batch forks.
+fn fork_point(epochs:&[world::Epoch],revision:&str,build:&Option<String>,patches:&[Value],t:u32)->(String,Option<String>,Vec<Value>){
+    let (revision,build)=match epochs.iter().find(|e|e.tick>t){
+        Some(e)=>(e.from.clone(),None),None=>(revision.to_string(),build.clone())
+    };
+    (revision,build,patches.iter().filter(|x|x["tick"].as_u64().unwrap_or_default()<=t as u64).cloned().collect())
+}
 struct Live{origin:Option<String>,build:Option<String>,base_build:Option<String>,stream:u32,revision:String,run:Run,version:u32,patches:Vec<Value>}
 impl Live{
     fn saved(&self)->Saved{
@@ -39,11 +53,7 @@ impl Live{
     /// The bookkeeping of run.fork, shared with batch forks.
     fn branch(&self,parent:&str,t:u32,experiment:bool)->Result<Live>{
         let run=self.run.branch(t).map_err(anyhow::Error::msg)?;
-        let (revision,build)=match self.run.epochs().iter().find(|e|e.tick>t){
-            Some(e)=>(e.from.clone(),None),None=>(self.revision.clone(),self.build.clone())
-        };
-        let mut patches=self.patches.clone();
-        patches.retain(|x|x["tick"].as_u64().unwrap_or_default()<=t as u64);
+        let (revision,build,patches)=fork_point(&self.run.epochs(),&self.revision,&self.build,&self.patches,t);
         Ok(Live{origin:if experiment{Some(parent.to_string())}else{self.origin.clone()},build,base_build:self.base_build.clone(),stream:0,revision,run,version:0,patches})
     }
 }
@@ -115,6 +125,7 @@ fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
     from_saved(&stored(db),rev,old,profile)
 }
 fn from_saved(programs:&Loader,rev:String,old:Saved,profile:bool)->Result<Live>{
+    let base_build=old.base();
     let r=&old.recording;
     let mut run=restore(programs,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits,&mut |_|Ok(()))?;
     // Profile the committed prefix exactly once. Replaying a saved future and
@@ -124,7 +135,7 @@ fn from_saved(programs:&Loader,rev:String,old:Saved,profile:bool)->Result<Live>{
         run.seek(r.ticks).map_err(anyhow::Error::msg)?;
     }
     run.paused_error=old.paused;
-    Ok(Live{origin:old.origin,base_build:old.base_build.or_else(||old.build.clone().filter(|_|r.epochs.is_empty())),build:old.build,stream:old.stream,revision:rev,run,version:old.version,patches:old.patches})
+    Ok(Live{base_build,origin:old.origin,build:old.build,stream:old.stream,revision:rev,run,version:old.version,patches:old.patches})
 }
 fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
     let rev=resolve(db,s,a)?;

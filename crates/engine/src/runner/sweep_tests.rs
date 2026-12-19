@@ -123,11 +123,16 @@ fn sweep(lab: &Lab, run: &str, workers: u32, variants: Value) -> Result<Value> {
 }
 /// The single-run commands a variant stands for, ending in run.measure.
 fn reference(lab: &Lab, base: &str, v: &Value, default_tick: u32, default_ticks: u32) -> Result<(Value, Value)> {
+    reference_from(lab, base, v, default_tick, default_ticks, None)
+}
+fn reference_from(lab: &Lab, base: &str, v: &Value, default_tick: u32, default_ticks: u32, from: Option<u32>) -> Result<(Value, Value)> {
     let at = v["tick"].as_u64().map_or(default_tick, |t| t as u32);
     let end = at + v["ticks"].as_u64().map_or(default_ticks, |t| t as u32);
-    let recording = lab.call("run.recording", json!({"run":base}))?["recording"].clone();
+    // An experimental base refuses run.recording. Only seeds and kept inputs need its commands.
+    let recording = if v.get("seed").is_some() || v["keepInputs"] == true { lab.call("run.recording", json!({"run":base}))?["recording"].clone() } else { json!({"inputs":[]}) };
     let ledger = recording["inputs"].as_array().unwrap();
-    let (run, from) = if let Some(seed) = v.get("seed") {
+    let (from, every) = (from, if from.is_some() { 3 } else { 1 });
+    let run = if let Some(seed) = v.get("seed") {
         let run = lab.put("run.start", json!({"seat":0,"seed":seed}))?.text("run")?.to_string();
         for cmd in ledger.iter().filter(|c| c["tick"].as_u64().unwrap() <= at as u64) {
             lab.put("run.input", json!({"run":run,"expectedTick":0,"command":cmd}))?;
@@ -136,11 +141,11 @@ fn reference(lab: &Lab, base: &str, v: &Value, default_tick: u32, default_ticks:
             lab.put("run.step", json!({"run":run,"expectedTick":0,"ticks":at}))?;
         }
         let fork = lab.put("run.fork", json!({"run":run,"expectedTick":at,"tick":at,"experiment":true}))?;
-        (fork.text("run")?.to_string(), at)
+        fork.text("run")?.to_string()
     } else {
         let now = lab.tick(base)?;
         let fork = lab.put("run.fork", json!({"run":base,"expectedTick":now,"tick":at,"experiment":true}))?;
-        (fork.text("run")?.to_string(), at)
+        fork.text("run")?.to_string()
     };
     if v["keepInputs"] == true {
         for cmd in ledger.iter().filter(|c| c["tick"].as_u64().unwrap() > at as u64) {
@@ -163,7 +168,7 @@ fn reference(lab: &Lab, base: &str, v: &Value, default_tick: u32, default_ticks:
     }
     step(&mut now, end)?;
     let state = lab.call("run.inspect", json!({"run":run}))?;
-    let measured = lab.call("run.measure", json!({"run":run,"from":from,"probes":probes()}))?;
+    let measured = lab.call("run.measure", json!({"run":run,"from":from.unwrap_or(at),"every":every,"probes":probes()}))?;
     Ok((state, measured))
 }
 fn comparable(report: &Value) -> Value {
@@ -209,6 +214,17 @@ fn each_variant_matches_the_single_run_commands() -> Result<()> {
         assert_eq!(row["to"], measured["to"], "{name}");
         assert_eq!(row["lastSample"], measured["lastSample"], "{name}");
         assert_eq!(row["interventions"].as_array().unwrap().len(), spec["interventions"].as_array().map_or(0, Vec::len));
+    }
+    // The window may start before the fork, as run.measure allows on the fork itself.
+    let early = lab.put("run.sweep", json!({"run":base,"ticks":40,"from":2,"every":3,"probes":probes(),"variants":specs}))?;
+    for (spec, row) in specs.as_array().unwrap().iter().zip(early["variants"].as_array().unwrap()) {
+        if row["status"] == "completed" {
+            let (state, measured) = reference_from(&lab, &base, spec, 12, 40, Some(2))?;
+            assert_eq!(row["digest"], state["digest"]);
+            assert_eq!(row["summary"], measured["summary"], "{}", spec["name"]);
+            assert_eq!(row["lastSample"], measured["lastSample"]);
+            assert_eq!(row["from"], 2);
+        }
     }
     // The variants differ from each other for the reasons they were given.
     let (plain, lift) = (by_name("plain"), by_name("lift"));
@@ -274,7 +290,7 @@ fn requests_are_bounded_and_idempotent() -> Result<()> {
     rejected(json!({"variants":[{"name":"a"},{"name":"a"}]}), "duplicate variant name");
     rejected(json!({"variants":[{"tick":7}]}), "past the recorded tick");
     rejected(json!({"variants":[{"ticks":36001}]}), "ticks outside");
-    rejected(json!({"from":5}), "fork tick");
+    rejected(json!({"from":15}), "up to its last tick");
     rejected(json!({"variants":[{"interventions":[{"tick":5,"changes":{"gravity":[0,1,0]}}]}]}), "order interventions");
     rejected(json!({"variants":[{"interventions":[{"tick":9,"changes":{"gravity":[0,1,0]}},{"tick":8,"changes":{"gravity":[0,2,0]}}]}]}), "order interventions");
     rejected(json!({"variants":[{"inputs":(0..2049).map(|i|json!({"id":format!("i{i}"),"action":"input","input":{}})).collect::<Vec<_>>()}]}), "at most 2048 inputs");
@@ -626,5 +642,96 @@ fn one_pass_measurement_equals_the_two_pass_reference() -> Result<()> {
     let after = lab.call("run.measure", json!({"run":swapped,"to":30,"probes":probes()}))?;
     assert_ne!(before["simulation"], after["simulation"]);
     assert_eq!(checked, 75);
+    Ok(())
+}
+/// Throughput by worker count and the cost of one measurement, as JSON.
+/// Run it optimized, see docs/parallel-simulation.md. Set SWEEP_BENCH_BODIES
+/// to add falling bodies and SWEEP_BENCH_TICKS to change the variant length.
+#[test]
+#[ignore = "benchmark"]
+fn benchmark() -> Result<()> {
+    let env = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (bodies, ticks) = (env("SWEEP_BENCH_BODIES", 0), env("SWEEP_BENCH_TICKS", 3000));
+    let lab = Lab::new()?;
+    if bodies > 0 {
+        let head = lab.call("session.attach", json!({}))?;
+        let ops: Vec<_> = (0..bodies)
+            .map(|i| json!({"op":"create","id":format!("extra{i}"),"at":[(i%16) as f32*1.5-12.,12.+(i/16) as f32*1.5,-6.],"components":{"Body":{"shape":{"type":"sphere","radius":0.3}}}}))
+            .collect();
+        lab.put("scene.patch", json!({"base":head["revision"],"ops":ops}))?;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    let counts: Vec<u32> = [1, 2, 4, 8, 12, 16].into_iter().filter(|n| *n <= cores.max(2)).collect();
+    let base = lab.base(600)?;
+    let seeds: Vec<_> = (0..24).map(|i| json!({"seed":i+1,"tick":0,"ticks":ticks})).collect();
+    let forks: Vec<_> = (0..24).map(|i| json!({"ticks":ticks/5,"interventions":[{"changes":{"gravity":[0,-2.-i as f32,0]}}]})).collect();
+    let mut tables = serde_json::Map::new();
+    for (label, variants) in [("seeds", seeds), ("forks", forks)] {
+        let mut rows = vec![];
+        let mut first: Option<(Value, f64)> = None;
+        for &workers in &counts {
+            let report = lab.put("run.sweep", json!({"run":base,"probes":probes(),"variants":variants,"workers":workers,"background":true}))?;
+            let report = finish(&lab, &report)?;
+            let ms = report["execution"]["wallMs"].as_f64().unwrap();
+            let (reference, single) = first.get_or_insert_with(|| (simulation(&report), ms));
+            assert_eq!(*reference, simulation(&report), "{label} with {workers} workers");
+            assert_eq!(report["failed"], 0);
+            let work = report["work"].as_f64().unwrap();
+            rows.push(json!({"workers":report["execution"]["workers"],"wallMs":ms.round(),"ticksPerSecond":(work/ms*1000.).round(),"speedup":(*single/ms*100.).round()/100.}));
+        }
+        tables.insert(label.into(), json!({"variants":24,"work":first.unwrap().0["work"],"rows":rows}));
+    }
+    // One run, measured over its whole length: two replays before, one now.
+    let long = lab.base(ticks * 2)?;
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    let s = db.session("ada", &lab.session)?;
+    let a = json!({"run":long,"probes":probes()});
+    let median = |f: &mut dyn FnMut() -> Result<Value>| -> Result<(f64, Value)> {
+        let mut times = vec![];
+        let mut out = Value::Null;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            out = f()?;
+            times.push(t.elapsed().as_secs_f64() * 1000.);
+        }
+        times.sort_by(f64::total_cmp);
+        Ok((times[1], out))
+    };
+    let (two, old) = median(&mut || observe::measure_two_pass(recover(&db, &s, &long, false)?, &long, &a))?;
+    let (one, new) = median(&mut || lab.call("run.measure", a.clone()))?;
+    assert_eq!(old, new);
+    tables.insert("measure".into(), json!({"ticks":ticks*2,"twoPassMs":two.round(),"onePassMs":one.round(),"speedup":(two/one*100.).round()/100.}));
+    println!("{}", serde_json::to_string_pretty(&json!({"cores":cores,"bodies":bodies,"optimized":!cfg!(debug_assertions),"tables":tables}))?);
+    Ok(())
+}
+#[test]
+fn variants_of_an_experiment_keep_its_interventions_up_to_the_fork() -> Result<()> {
+    let lab = Lab::new()?;
+    let plain = lab.base(6)?;
+    let base = lab.put("run.fork", json!({"run":plain,"expectedTick":6,"tick":6,"experiment":true}))?.text("run")?.to_string();
+    lab.put("run.intervene", json!({"run":base,"expectedTick":6,"changes":{"gravity":[0,4,0]}}))?;
+    lab.put("run.step", json!({"run":base,"expectedTick":6,"ticks":14}))?;
+    lab.put("run.intervene", json!({"run":base,"expectedTick":20,"changes":{"freeze":{"actors":["one"]}}}))?;
+    let specs = json!([
+        {"name":"tip","interventions":[{"tick":24,"changes":{"gravity":[0,-9,0]}}]},
+        {"name":"between","tick":10},
+        {"name":"on","tick":6,"inputs":[{"id":"release","action":"input","input":{}}]},
+        {"name":"under","tick":3,"interventions":[{"changes":{"gravity":[0,1,0]}}]}
+    ]);
+    let report = lab.put("run.sweep", json!({"run":base,"ticks":15,"probes":probes(),"variants":specs,"workers":3,"persist":true}))?;
+    for ((spec, row), edits) in specs.as_array().unwrap().iter().zip(report["variants"].as_array().unwrap()).zip([3, 1, 1, 1]) {
+        let name = spec["name"].as_str().unwrap();
+        assert_eq!(row["status"], "completed", "{row}");
+        let (state, measured) = reference(&lab, &base, spec, 20, 15)?;
+        assert_eq!(row["digest"], state["digest"], "{name}");
+        assert_eq!(row["summary"], measured["summary"], "{name}");
+        assert_eq!(state["interventions"], edits, "{name}");
+        let mut ours = stored_ledger(&lab, row.text("run")?)?;
+        let mut theirs = stored_ledger(&lab, state.text("run")?)?;
+        ours.as_object_mut().unwrap().remove("version");
+        theirs.as_object_mut().unwrap().remove("version");
+        assert_eq!(ours, theirs, "{name}");
+        lab.put("run.stop", json!({"run":state["run"],"expectedTick":state["tick"]}))?;
+    }
     Ok(())
 }
