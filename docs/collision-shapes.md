@@ -24,13 +24,12 @@ A [compound body](compound.md) can mix cylinder and cone parts with convex parts
 
 ### Character movement and queries
 
-`moveAndSlide` moves a kinematic cylinder or cone body as it does a capsule. In the tests, a cylinder walks, slides, steps up and climbs slopes. Scene queries accept both shapes as sweep and overlap sources, and as targets. Navigation actors still need an upright capsule or sphere.
+`moveAndSlide` moves a kinematic cylinder or cone body as it does a capsule. In the tests, a cylinder walks, slides, steps up and climbs slopes. Scene queries accept both shapes as sweep and overlap sources, and as targets. The gameplay declarations type them as `SceneRevolved`. Navigation actors still need an upright capsule or sphere.
 
 ### Where they are not available
 
 - Planar worlds reject cylinders and cones.
 - Simulation plugins use shape code `7` for a cylinder and `8` for a cone, with dims `[radius, halfHeight, 0]`. A plugin cannot read or set a non-default `center` or `axis`.
-- The gameplay TypeScript declarations and the `Body` schema from `schema.describe` do not list the two shapes yet. Adding them changes the API schema digest, so that change waits for approval. Scene queries accept the shapes at run time regardless.
 
 ## Moving meshes
 
