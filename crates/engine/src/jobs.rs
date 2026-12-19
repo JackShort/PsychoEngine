@@ -91,6 +91,25 @@ pub fn submit_script(db:&Db,s:&Session,a:&Value,service:&crate::service::Service
     launch(db,s,result.text("id")?)?;
     Ok(result)
 }
+/// Queue a run.sweep that is too long for one call. The caller has checked the
+/// plan. `summary.base` pins the run the worker must find unchanged.
+pub(crate) fn submit_sweep(db:&Db,s:&Session,a:&Value,revision:&str,summary:Value)->Result<Value>{
+    let op="run.sweep";
+    let args=json!({"request":a,"base":summary["base"],"fingerprint":store::request_hash(a)});
+    let result=store::once(&db.sql,&s.actor,op,a,|sql|{
+        store::check_active(sql,s)?;
+        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
+        let id=token(sql,"job")?;
+        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
+            params![id,s.id,revision,op,args.to_string(),now(),now()])?;
+        let mut receipt=json!({"mode":"job","id":id,"revision":revision,"state":"queued","fingerprint":args["fingerprint"]});
+        receipt.as_object_mut().unwrap().extend(summary.as_object().context("sweep summary")?.clone());
+        store::event(sql,"job.queued",&s.actor,&receipt)?;
+        Ok(receipt)
+    })?;
+    launch(db,s,result.text("id")?)?;
+    Ok(result)
+}
 fn stage(db:&Db,lease:&str)->Result<PathBuf>{
     project::local(&db.root,&format!(".engine/work/{}",error::id(lease)?))
 }
@@ -144,6 +163,34 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
         let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
              params![receipt.to_string(),now(),id,s.id,lease])?;
         if won==1{store::event(&tx,"job.succeeded",&s.actor,&json!({"job":id,"revision":rev}))?;}
+        tx.commit()?;
+        return Ok(())
+    }
+    if operation=="run.sweep"{
+        let mut shown=usize::MAX;
+        let output=crate::runner::sweep_job(db,s,&plan,&mut |done,total|{
+            // Renewing the lease is the heartbeat's work. Publish progress
+            // when it moves and otherwise only confirm the lease is current.
+            let held=if done==shown{
+                db.sql.query_row("select exists(select 1 from jobs where id=? and session=? and state='running' and lease=?)",
+                    params![id,s.id,lease],|row|row.get(0))?
+            }else{
+                shown=done;
+                db.sql.execute("update jobs set updated=?,result=? where id=? and session=? and state='running' and lease=?",
+                    params![now(),json!({"completed":done,"total":total}).to_string(),id,s.id,lease])?==1
+            };
+            ensure!(held,"sweep cancelled or superseded");Ok(())
+        })?;
+        // Persisted variants and the result become visible together, and only to the lease owner.
+        let tx=transaction(&db.sql)?;
+        store::check_active(&tx,s)?;
+        let held:bool=tx.query_row("select exists(select 1 from jobs where id=? and session=? and state='running' and lease=?)",
+            params![id,s.id,lease],|row|row.get(0))?;
+        if !held{return Ok(())}
+        let result=output.publish(&tx,s)?;
+        tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
+            params![result.to_string(),now(),id,s.id,lease])?;
+        store::event(&tx,"job.succeeded",&s.actor,&json!({"job":id,"revision":rev}))?;
         tx.commit()?;
         return Ok(())
     }
@@ -217,6 +264,9 @@ fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
         if let Some(saved)=prior.and_then(|v|serde_json::from_str::<Value>(&v).ok()){
             reason["lastProgress"]=saved;
         }
+    }else if op=="run.sweep"{
+        reason["module"]=json!("sweep");
+        reason["recovery"]=json!("Check the base run with run.inspect and queue the sweep again with a new requestKey");
     }else{
         reason["module"]=json!("web.export");
         reason["recovery"]=json!("Correct the inputs and queue a fresh build");

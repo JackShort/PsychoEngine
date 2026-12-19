@@ -13,15 +13,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) const OP: &str = "run.sweep";
 /// Variants in one request.
 pub(super) const MAX_VARIANTS: usize = 256;
 /// Worker threads, whatever the machine offers or the caller asks for.
 pub(super) const MAX_WORKERS: usize = 16;
-/// Simulated ticks a single call may run before answering. Each variant
-/// counts every tick from 0 to its last tick, because a fork replays its prefix.
+/// Simulated ticks a single call may run before answering. Larger sweeps are
+/// queued as jobs. Each variant counts every tick from 0 to its last tick,
+/// because a fork replays its prefix.
 pub(super) const INLINE_WORK: u64 = 4 * world::MAX_TICKS as u64;
 /// Simulated ticks in any sweep: every variant at the engine's tick limit.
 pub(super) const MAX_WORK: u64 = MAX_VARIANTS as u64 * world::MAX_TICKS as u64;
@@ -384,9 +385,16 @@ fn execute(shared: &Shared, workers: usize, progress: &mut dyn FnMut(usize, usiz
         }
         drop(results);
         let mut done = 0;
-        for (i, outcome) in finished.iter() {
-            slots[i] = Some(outcome);
-            done += 1;
+        loop {
+            // Wake without a result too, so a cancelled job stops mid-variant.
+            match finished.recv_timeout(Duration::from_millis(250)) {
+                Ok((i, outcome)) => {
+                    slots[i] = Some(outcome);
+                    done += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
             if status.is_ok() {
                 if let Err(e) = progress(done, total) {
                     shared.stop.store(true, Ordering::Relaxed);
@@ -400,7 +408,7 @@ fn execute(shared: &Shared, workers: usize, progress: &mut dyn FnMut(usize, usiz
 }
 
 /// A finished sweep, not yet visible to the session.
-struct Output {
+pub(crate) struct Output {
     report: Value,
     parent: String,
     /// Ledgers by variant index, present when the request asked to persist.
@@ -409,7 +417,7 @@ struct Output {
 impl Output {
     /// Record the result inside the caller's transaction. Persisted variants
     /// become experimental runs of the session, all of them or none.
-    fn publish(mut self, sql: &rusqlite::Connection, s: &Session) -> Result<Value> {
+    pub(crate) fn publish(mut self, sql: &rusqlite::Connection, s: &Session) -> Result<Value> {
         let Some(ledgers) = self.ledgers else { return Ok(self.report) };
         let count: i64 = sql.query_row("select count(*) from runs where session=? and stopped is null", [&s.id], |r| r.get(0))?;
         ensure!(count as usize + ledgers.len() <= MAX_RUNS, "stop an old run before persisting {} more", ledgers.len());
@@ -463,7 +471,11 @@ impl Prepared {
         let fit = (MEMORY / self.bytes.max(1)).max(1);
         self.plan.workers.unwrap_or(cores).min(MAX_WORKERS).min(fit).min(self.plan.variants.len())
     }
-    fn run(self, progress: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Output> {
+    /// What a queued sweep must find unchanged when it starts.
+    fn pin(&self) -> Value {
+        json!({"run":self.base["run"],"version":self.base["version"],"tick":self.base["tick"],"digest":self.base["digest"]})
+    }
+    fn run(self, mode: &str, progress: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Output> {
         let workers = self.workers();
         let shared = Shared {
             plan: &self.plan,
@@ -481,7 +493,7 @@ impl Prepared {
         let rows: Vec<&Value> = outcomes.iter().map(|o| &o.report).collect();
         let failed = rows.iter().filter(|r| r["status"] == "failed").count();
         // Only `execution` may differ between two runs of the same request.
-        let report = json!({"mode":"inline","run":self.parent,"base":self.base,"probes":self.plan.probes.len(),"every":self.plan.every,
+        let report = json!({"mode":mode,"run":self.parent,"base":self.base,"probes":self.plan.probes.len(),"every":self.plan.every,
             "count":rows.len(),"failed":failed,"work":self.plan.work,"variants":rows,
             "execution":{"workers":workers,"wallMs":wall,"workerBytes":self.bytes}});
         Ok(Output { report, parent: self.parent, ledgers })
@@ -493,10 +505,21 @@ pub(super) fn dispatch(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         return Ok(value);
     }
     let prepared = Prepared::load(db, s, a)?;
-    ensure!(prepared.plan.work <= INLINE_WORK, "sweep exceeds {INLINE_WORK} simulated ticks in one call. Use fewer variants or ticks");
-    let output = prepared.run(&mut |_, _| Ok(()))?;
+    if a.flag("background") || prepared.plan.work > INLINE_WORK {
+        let summary = json!({"run":prepared.parent,"base":prepared.pin(),"count":prepared.plan.variants.len(),"work":prepared.plan.work});
+        return crate::jobs::submit_sweep(db, s, a, &prepared.revision, summary);
+    }
+    let output = prepared.run("inline", &mut |_, _| Ok(()))?;
     store::once(&db.sql, &s.actor, OP, a, |sql| {
         store::check_active(sql, s)?;
         output.publish(sql, s)
     })
+}
+/// Job entry point. `args` are the job's stored arguments: the request and
+/// the base run it was checked against. `progress(done, total)` is called
+/// after each variant and at least every 250 ms. An error from it stops the sweep.
+pub(crate) fn background(db: &Db, s: &Session, args: &Value, progress: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Output> {
+    let prepared = Prepared::load(db, s, &args["request"])?;
+    ensure!(prepared.pin() == args["base"], "base run changed since scheduling. Queue a fresh sweep");
+    prepared.run("job", progress)
 }

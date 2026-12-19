@@ -280,7 +280,6 @@ fn requests_are_bounded_and_idempotent() -> Result<()> {
     rejected(json!({"variants":[{"inputs":(0..2049).map(|i|json!({"id":format!("i{i}"),"action":"input","input":{}})).collect::<Vec<_>>()}]}), "at most 2048 inputs");
     rejected(json!({"variants":[{"interventions":(0..33).map(|_|json!({"changes":{"gravity":[0,1,0]}})).collect::<Vec<_>>()}]}), "at most 32 interventions");
     rejected(json!({"variants":[{"surprise":1}]}), "unknown field");
-    rejected(json!({"ticks":36000,"variants":(0..5).map(|_|json!({})).collect::<Vec<_>>()}), "simulated ticks in one call");
     rejected(json!({"run":"run_missing"}), "run is unknown");
     // Seed variants cannot replay edits that are bound to the base seed.
     let fork = lab.put("run.fork", json!({"run":base,"expectedTick":6,"tick":6,"experiment":true}))?.text("run")?.to_string();
@@ -397,5 +396,111 @@ fn persisted_variants_respect_the_session_run_limit() -> Result<()> {
     free.as_object_mut().unwrap().remove("persist");
     assert_eq!(lab.put("run.sweep", free)?["count"], 40);
     assert_eq!(active_runs(&lab)?, 32);
+    Ok(())
+}
+fn finish(lab: &Lab, receipt: &Value) -> Result<Value> {
+    assert_eq!(receipt["mode"], "job", "{receipt}");
+    assert_eq!(receipt["state"], "queued");
+    let done = lab.call("job.wait", json!({"job":receipt["id"],"timeoutMs":120000}))?;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["operation"], "run.sweep");
+    Ok(done["result"].clone())
+}
+fn simulation(report: &Value) -> Value {
+    let mut v = comparable(report);
+    v.as_object_mut().unwrap().retain(|k, _| !matches!(k.as_str(), "mode" | "persisted"));
+    for row in v["variants"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("run");
+    }
+    v
+}
+#[test]
+fn a_background_sweep_is_a_job_with_the_inline_report() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = lab.base(12)?;
+    let inline = sweep(&lab, &base, 1, variants())?;
+    assert_eq!(inline["mode"], "inline");
+    let request = json!({"run":base,"ticks":40,"probes":probes(),"variants":variants(),"workers":3,"background":true,"persist":true,"requestKey":"queued"});
+    let before = active_runs(&lab)?;
+    let receipt = lab.call("run.sweep", request.clone())?;
+    assert_eq!(receipt["count"], 10);
+    assert_eq!(receipt["work"], inline["work"]);
+    assert_eq!(receipt["base"]["digest"], inline["base"]["digest"]);
+    let report = finish(&lab, &receipt)?;
+    assert_eq!(report["mode"], "job");
+    assert_eq!(simulation(&report), simulation(&inline));
+    // The identical request finds its receipt, not a second job.
+    assert_eq!(receipt, lab.call("run.sweep", request)?);
+    assert_eq!(lab.call("job.list", json!({}))?["jobs"].as_array().unwrap().len(), 1);
+    // Variants were stored with the job result.
+    let kept = report["persisted"].as_array().unwrap();
+    assert_eq!(kept.len(), 9);
+    assert_eq!(active_runs(&lab)?, before + 9);
+    for row in report["variants"].as_array().unwrap().iter().filter(|r| r.get("run").is_some()) {
+        let state = lab.call("run.inspect", json!({"run":row["run"]}))?;
+        assert_eq!(state["digest"], row["digest"]);
+        assert_eq!(state["origin"], base);
+    }
+    Ok(())
+}
+#[test]
+fn a_long_sweep_is_queued_and_can_be_cancelled() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = lab.base(3)?;
+    let long = |n: usize| json!({"run":base,"tick":0,"ticks":36000,"probes":probes(),"persist":true,"variants":(0..n).map(|i|json!({"seed":i})).collect::<Vec<_>>()});
+    // Four full-length variants fit one call. A tick more does not.
+    let mut edge = long(4);
+    edge["variants"][0]["ticks"] = json!(1);
+    edge["variants"][1]["ticks"] = json!(2);
+    edge["variants"][2]["ticks"] = json!(3);
+    edge["variants"][3]["ticks"] = json!(1);
+    assert_eq!(lab.put("run.sweep", edge)?["mode"], "inline");
+    let first = lab.put("run.sweep", long(5))?;
+    assert_eq!(first["mode"], "job");
+    assert_eq!(first["work"], 180000);
+    let second = lab.put("run.sweep", long(6))?;
+    assert_eq!(second["mode"], "job");
+    // The job queue admits two jobs per actor.
+    let error = format!("{:#}", lab.put("run.sweep", long(7)).unwrap_err());
+    assert!(error.contains("wait for an existing job"), "{error}");
+    let runs = active_runs(&lab)?;
+    for receipt in [&first, &second] {
+        let status = lab.put("job.cancel", json!({"job":receipt["id"]}))?;
+        assert_eq!(status["state"], "cancelled");
+    }
+    // A cancelled sweep publishes nothing, also after its workers notice.
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    for receipt in [&first, &second] {
+        assert_eq!(lab.call("job.status", json!({"job":receipt["id"]}))?["state"], "cancelled");
+    }
+    assert_eq!(active_runs(&lab)?, runs);
+    assert_eq!(lab.put("run.sweep", long(5))?["mode"], "job");
+    lab.put("session.close", json!({}))?;
+    Ok(())
+}
+#[test]
+fn a_stopped_sweep_joins_its_workers_and_a_moved_base_is_refused() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = lab.base(3)?;
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    let s = db.session("ada", &lab.session)?;
+    let request = json!({"run":base,"tick":0,"ticks":36000,"probes":probes(),"workers":4,"requestKey":"direct",
+        "variants":(0..16).map(|i|json!({"seed":i})).collect::<Vec<_>>()});
+    let pin = lab.call("run.inspect", json!({"run":base}))?;
+    let args = json!({"request":request,"base":{"run":base,"version":pin["version"],"tick":pin["tick"],"digest":pin["digest"]}});
+    let start = std::time::Instant::now();
+    let mut calls = 0;
+    let stopped = sweep::background(&db, &s, &args, &mut |done, total| {
+        calls += 1;
+        assert!(done <= total && total == 16);
+        anyhow::bail!("stop now")
+    });
+    assert_eq!(format!("{:#}", stopped.err().unwrap()), "stop now");
+    assert_eq!(calls, 1);
+    // 576000 ticks would take minutes here. Returning means every worker was joined.
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    lab.put("run.step", json!({"run":base,"expectedTick":3,"ticks":1}))?;
+    let moved = sweep::background(&db, &s, &args, &mut |_, _| Ok(()));
+    assert!(format!("{:#}", moved.err().unwrap()).contains("base run changed since scheduling"));
     Ok(())
 }

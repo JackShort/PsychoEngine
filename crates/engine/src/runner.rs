@@ -9,6 +9,7 @@ mod observe;
 mod journal;
 mod profile;
 mod sweep;
+pub(crate) use sweep::background as sweep_job;
 #[cfg(test)]
 mod sweep_tests;
 #[derive(Serialize,Deserialize)]
