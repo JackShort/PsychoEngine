@@ -249,6 +249,12 @@ impl Models {
             ranges.push([start, foundation.indices.len() as u32 - start]);
             if piece.material.cutoff==0. {
                 foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support,settings_value.contour_support);
+                // A cutout keeps its roots as the floor: simplifying cards
+                // across roots would change their covered area.
+                if let Some((ids, error)) = draft.apex.take() {
+                    let [at, count] = foundation.append(vertices, &ids);
+                    draft.group.apex = Some(Apex { first: base_first + at, count, error });
+                }
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();
@@ -342,7 +348,7 @@ pub(crate) fn prototype(
     if placements == 0 || high.indices.len() < 2048 * 3 && settings.get("clustered").is_none() {
         return Ok(None);
     }
-    let Some(Draft { mut group, indices }) = builder::build(
+    let Some(Draft { mut group, indices, apex }) = builder::build(
         &high.verts,
         &high.indices,
         low.indices.len() / 3,
@@ -379,6 +385,9 @@ pub(crate) fn prototype(
     if !settings["parts"].as_array().is_some_and(|parts|parts.iter().any(|p|p["leaves"].as_bool()==Some(true))) {
         root.preserve(&high.verts,&indices,&mut group,base,&mut next.support,options.contour_support);
     }
+    // Instanced prototypes keep their roots as the floor. Their foundation
+    // suffix is the near-only support range of the scenery cluster.
+    drop(apex);
     next.vertices += root.vertices.len() + rest.vertices.len();
     next.indices += root.indices.len() + rest.indices.len();
     if next.vertices > crate::scene::MAX_VERTICES / 2

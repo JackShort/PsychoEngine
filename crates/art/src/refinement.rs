@@ -122,6 +122,21 @@ pub struct Group {
     /// children. [first, count] per root, packed after all ordinary roots.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub support: Vec<[u32;2]>,
+    /// One simplified mesh of the whole group below its roots, for views
+    /// where even the roots are finer than needed. Packed in the foundation
+    /// after the support spans. Only the group's open border is locked.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub apex: Option<Apex>,
+}
+/// The coarsest level of a group, drawn instead of every root at once.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Apex {
+    /// Absolute first index in the foundation and index count.
+    pub first: u32,
+    pub count: u32,
+    /// Accumulated object-space error, at least every root's.
+    pub error: f32,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,11 +162,19 @@ impl Group {
     pub fn support_indices(&self) -> u32 {
         self.support.iter().fold(0u32, |sum, span| sum.saturating_add(span[1]))
     }
+    /// Foundation indices after the roots: support spans, then the apex.
+    pub fn extra_indices(&self) -> u32 {
+        self.support_indices().saturating_add(self.apex.map_or(0, |a| a.count))
+    }
     pub fn leaves(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| n.children[1] == 0)
     }
     pub fn capacity(&self) -> usize {
         self.leaves().map(|n| n.geometry[2] as usize).sum()
+    }
+    /// Indices of the coarsest representation: the apex, else every root.
+    pub fn floor(&self) -> usize {
+        self.apex.map_or_else(|| self.nodes.iter().take(self.roots as usize).map(|n| n.geometry[2] as usize).sum(), |a| a.count as usize)
     }
     // Only after checking the complete acyclic partition and depth bound.
     // A missing-page fallback occupies this branch instead of any descendants.
@@ -252,6 +275,21 @@ impl Group {
         if end != n || first.checked_sub(base[0]) != Some(base[1]) {
             return Err("incomplete clustered foundation".into());
         }
+        if let Some(apex) = self.apex {
+            let roots = &self.nodes[..self.roots as usize];
+            let inherited = roots.iter().fold(0f32, |e, r| e.max(r.error));
+            let fine = roots.iter().map(|r| u64::from(r.geometry[2])).sum::<u64>();
+            if apex.first != extra
+                || apex.count == 0
+                || apex.count % 3 != 0
+                || u64::from(apex.count) >= fine
+                || !apex.error.is_finite()
+                || apex.error < inherited
+                || apex.first.checked_add(apex.count).is_none_or(|end| pages.get(&0).is_none_or(|&n| end > n))
+            {
+                return Err("invalid cluster apex".into());
+            }
+        }
         // Ordinary levels must still simplify monotonically. Optional source
         // faces on a streaming miss draw from *only* the owning root's
         // terminal allocation. Different roots can refine independently.
@@ -339,7 +377,7 @@ pub fn validate_prototypes(m:&crate::scene::Manifest,base:&crate::scene::Geometr
     let lengths=m.pages.iter().map(|p|(p.id,p.index_count)).collect();
     for g in groups{
         let parent=base.clusters.iter().find(|c|c.coarse[2]==g.slot&&c.fine[2]&crate::scene::INSTANCE!=0).ok_or("missing cluster prototype")?;
-        if g.piece!=0||g.support_indices()!=parent.support_indices()||
+        if g.piece!=0||g.apex.is_some()||g.support_indices()!=parent.support_indices()||
             g.nodes.iter().any(|n|n.geometry[0]!=0&&n.geometry[0]!=parent.coarse[3])||
             !m.prototypes.iter().any(|p|p.id==g.slot&&!p.scatter){
             return Err("invalid clustered prototype binding".into())

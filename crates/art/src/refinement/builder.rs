@@ -51,6 +51,9 @@ struct Patch {
 pub(super) struct Draft {
     pub group: Group,
     pub indices: Vec<Vec<u32>>,
+    /// Indices into the source vertices and accumulated error of a mesh
+    /// coarser than all roots together, when one reduces them enough.
+    pub apex: Option<(Vec<u32>, f32)>,
 }
 
 struct Builder<'a, V> {
@@ -218,6 +221,30 @@ impl<V: Vertex> Builder<'_, V> {
         Some((triangles, error))
     }
 
+    /// Simplify the union of the roots with only the group's own border
+    /// and islands locked. Borders between roots no longer bind, so this
+    /// can fall well below the roots. Each pass may lose at most `limit`,
+    /// six times the per-level bound, and the errors add up.
+    fn apex(&mut self, roots: &[Patch], coarse: usize) -> Option<(Vec<u32>, f32)> {
+        let mut indices = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
+        let start = indices.len();
+        let inherited = roots.iter().fold(0f32, |e, r| e.max(r.node.error));
+        let goal = (coarse / 3).max(4) * 3;
+        let (target, limit) = (self.target, self.limit);
+        self.target = goal / 3;
+        self.limit = limit * 6.;
+        let mut error = 0f32;
+        while indices.len() > goal {
+            let Some((next, lost)) = self.simplify(&indices) else { break };
+            error += lost;
+            indices = next;
+        }
+        self.target = target;
+        self.limit = limit;
+        // Worth a level only if it saves a quarter of the roots.
+        (indices.len() * 4 <= start * 3).then_some((indices, inherited + error))
+    }
+
     fn partition(&mut self, faces: &mut [Triangle], parts: usize, out: &mut Vec<Patch>) {
         if parts == 1 {
             out.push(self.node(faces));
@@ -338,6 +365,7 @@ pub(super) fn build<V: Vertex>(
     };
     let mut front = Vec::with_capacity(roots);
     builder.partition(&mut faces, roots, &mut front);
+    let apex = builder.apex(&front, coarse);
     let mut q: VecDeque<_> = front.into();
     let mut group = Group {
         slot,
@@ -363,5 +391,6 @@ pub(super) fn build<V: Vertex>(
     Some(Draft {
         group,
         indices: encoded,
+        apex,
     })
 }

@@ -139,6 +139,12 @@ mod cooker{
         assert!(detail.len()>=tree.indices[i].len());
     }
     assert_eq!(boundary(mesh,&bases),boundary(mesh,&leaves));
+    // Below the roots, the apex keeps the group's outer border exactly, so
+    // it meets a neighbour at any level. It is coarser and no more exact.
+    let (apex,error)=tree.apex.as_ref().expect("the grid simplifies below its roots");
+    assert_eq!(boundary(mesh,apex),boundary(mesh,&bases));
+    assert!(apex.len()*4<=bases.len()*3);
+    assert!(*error>=tree.group.nodes[..root].iter().fold(0f32,|e,n|e.max(n.error)));
     // Each original face appears exactly once in the complete leaf cut.
     // Compare full vertex records, including both copies of the UV seam.
     let faces=|indices:&[u32]|{
@@ -183,6 +189,15 @@ mod cooker{
     assert!(details.len()>2);
     let roundtrip:Manifest=serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
     validate_models(&roundtrip,&base).unwrap();
+    // The apex follows the roots in the foundation and fails validation
+    // anywhere else, or when it is no coarser than they are.
+    let apex=roundtrip.visuals.hierarchy[0].apex.expect("an apex below the roots");
+    assert_eq!(apex.first+apex.count,base.indices.len() as u32);
+    for change in [|a:&mut Apex|a.first-=3,|a:&mut Apex|a.count+=3,|a:&mut Apex|a.error=-1.,|a:&mut Apex|a.count=0] {
+        let mut broken:Manifest=serde_json::from_value(serde_json::to_value(&roundtrip).unwrap()).unwrap();
+        change(broken.visuals.hierarchy[0].apex.as_mut().unwrap());
+        assert!(validate_models(&broken,&base).is_err());
+    }
     for(id,stream)in details.into_iter().rev(){
         let geometry=Geometry{visuals:stream,..Default::default()};
         let (page,mut bytes)=geometry.encode(id,"cluster",id);
@@ -197,6 +212,11 @@ mod cooker{
  fn model_roots_keep_the_original_range_before_optional_source_faces(){
     let (mut manifest,mut base,_)=cook(&scene());
     let forest=&mut manifest.visuals.hierarchy[0];
+    // Drop the apex, which would otherwise follow any support spans.
+    if let Some(apex)=forest.apex.take(){
+        base.indices.truncate(apex.first as usize);
+        manifest.pages[0].visual_indices=base.indices.len() as u32;
+    }
     let roots=forest.roots as usize;
     let regular=manifest.visuals.models[0].pieces[0].count;
     assert!(forest.support.is_empty());
