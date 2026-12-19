@@ -88,12 +88,15 @@ fn mesh_radiance(p:vec3f,n:vec3f,albedo:vec3f,emission:f32)->vec3f{
     return min(vec3f(16.),incident*min(albedo,vec3f(.88))+albedo*emission);
 }
 // A glossy reflection of the static scene where the trace is available.
-// Returns radiance and coverage. Coverage fades with roughness and reach,
-// so a miss or a rough lobe keeps the box probes and the sky. The lobe is
-// one ray spread by roughness. Live frames turn it with the jitter.
-fn traced_environment(p:vec3f,gn:vec3f,reflected:vec3f,r:f32,px:vec2f)->vec4f{
-    if !mesh_enabled(MESH_REFLECTIONS)||r>=f.mesh_reach.z{return vec4f(0.);}
-    let weight=1.-smoothstep(f.mesh_reach.y,f.mesh_reach.z,r);
+// Returns radiance and coverage. Coverage fades with roughness, reach and
+// `share`, the largest channel of the reflection's weight in the pixel, so
+// a miss, a rough lobe or a faint dielectric reflection keeps the box
+// probes and the sky. The lobe is one ray spread by roughness. Live frames
+// turn it with the jitter.
+const MESH_SHARE=vec2f(.04,.1);
+fn traced_environment(p:vec3f,gn:vec3f,reflected:vec3f,r:f32,px:vec2f,share:f32)->vec4f{
+    if !mesh_enabled(MESH_REFLECTIONS)||r>=f.mesh_reach.z||share<=MESH_SHARE.x{return vec4f(0.);}
+    let weight=(1.-smoothstep(f.mesh_reach.y,f.mesh_reach.z,r))*smoothstep(MESH_SHARE.x,MESH_SHARE.y,share);
     let axis=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(reflected.y)>.9);
     let u=normalize(cross(axis,reflected));let v=cross(reflected,u);
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
@@ -106,6 +109,8 @@ fn traced_environment(p:vec3f,gn:vec3f,reflected:vec3f,r:f32,px:vec2f)->vec4f{
     let hit=mesh_trace(o,d,.002,reach,u32(f.mesh_reach.w));
     if hit.t>=reach{return vec4f(0.);}
     let fade=weight*(1.-smoothstep(.75*reach,reach,hit.t));
+    // The back of a closed surface faces its own inside, which is dark.
+    if !hit.front{return vec4f(0.,0.,0.,fade);}
     let q=o+d*hit.t;
     return vec4f(mesh_radiance(q,hit.n,hit.albedo,hit.emission)*fade,fade);
 }
