@@ -117,6 +117,8 @@ pub struct FrameOut {
     pub interface: Option<Value>,
     pub camera_arm: Option<Value>,
     pub matrix: Vec<f32>,
+    /// The screen area of each local player's view, when the frame was split.
+    pub views: Option<Value>,
 }
 pub struct Snapshot {
     pub tick: u32,
@@ -187,6 +189,7 @@ pub struct Runtime {
     carry: f64,
     control_key: Option<String>,
     cut_tick: i64,
+    view_cut_tick: i64,
     must_refresh: bool,
     last_hud: i64,
     events_index: usize,
@@ -304,6 +307,7 @@ impl Runtime {
             carry: 0.,
             control_key: None,
             cut_tick: -1,
+            view_cut_tick: -1,
             must_refresh: true,
             last_hud: -90,
             events_index: 0,
@@ -883,6 +887,28 @@ impl Runtime {
         self.levels = Some(levels);
         outcome
     }
+    /// One camera per local player when the game returns `views`, each with
+    /// its screen area. A view's history restarts once per tick, like `camera.cut`.
+    fn seat_views(&mut self, chosen: bool, menu: bool, reduced_motion: bool, alpha: f64, size: Size) -> Vec<Value> {
+        // The planar renderer draws one camera.
+        if chosen || menu || !self.source["game"]["play"].is_object() || !matches!(self.view, Some(View::Spatial(_))) {
+            return vec![];
+        }
+        let Value::Array(mut views) = parse(&self.game.game_views(alpha as f32, size.width, size.height)) else { return vec![] };
+        let tick = self.game.tick() as i64;
+        let fresh = self.view_cut_tick != tick;
+        if fresh && views.iter().any(|v| v["cut"] == true) {
+            self.view_cut_tick = tick;
+        }
+        for v in &mut views {
+            v["fov"] = json!(clamp(v["fov"].as_f64().unwrap_or(60.), 5., 155.));
+            if reduced_motion {
+                v["roll"] = json!(0);
+            }
+            v["cut"] = json!(v["cut"] == true && fresh);
+        }
+        views
+    }
     fn resolve_arm(&mut self, lens: &Value, opts: &mut Map<String, Value>, menu: bool) -> Option<Value> {
         if lens["arm"].is_null() || menu {
             self.arm_active = false;
@@ -976,6 +1002,7 @@ impl Runtime {
         let tick = self.game.tick();
         let ended = self.game.ended();
         let alpha = if rate != 0. && !self.level_held && !ended { self.carry.min(1.) } else { 1. };
+        let chosen = args.camera.as_ref().is_some_and(|c| !c.is_null());
         let mut lens = match args.camera {
             Some(lens) if !lens.is_null() => lens,
             _ if self.scripted => parse(&self.game.game_camera(alpha as f32)),
@@ -1000,7 +1027,12 @@ impl Runtime {
         opts.insert("selected".into(), json!(args.selected));
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
         opts.insert("clearGi".into(), json!(args.rebuild || self.rebuild_level));
-        let mut camera_arm = self.resolve_arm(&lens, &mut opts, args.menu);
+        let views = self.seat_views(chosen, args.menu, args.reduced_motion, alpha, size);
+        let split = !views.is_empty();
+        if split {
+            opts.insert("views".into(), Value::Array(views));
+        }
+        let mut camera_arm = if split { None } else { self.resolve_arm(&lens, &mut opts, args.menu) };
         let view = self.view.as_mut().expect("renderer");
         if let (Some(model), Some(_)) = (&args.interface, &self.interface) {
             view.interface_frame(&model.to_string())?;
@@ -1044,6 +1076,10 @@ impl Runtime {
             });
         }
         let interface = self.interface.is_some().then(|| parse(&view.interface_feedback()));
+        let views = match view.spatial() {
+            Some(r) if split => Some(Value::Array(parse(&r.view_layout())["views"].as_array().into_iter().flatten().map(|v| v["port"].clone()).collect())),
+            _ => None,
+        };
         Ok(Some(FrameOut {
             tick,
             frame,
@@ -1051,6 +1087,7 @@ impl Runtime {
             interface,
             camera_arm,
             matrix: view.matrix(),
+            views,
         }))
     }
     pub fn settled_detail(&self) -> bool {

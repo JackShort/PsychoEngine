@@ -1268,7 +1268,7 @@ impl Platform {
         Ok(true)
     }
     fn presented_frame(&mut self, out: FrameOut, sent: Sent, time: f64) {
-        let FrameOut { tick, frame, alpha, interface, camera_arm, .. } = out;
+        let FrameOut { tick, frame, alpha, interface, camera_arm, views, .. } = out;
         self.camera_arm = camera_arm;
         let arrival = self.now();
         self.tick = tick;
@@ -1310,7 +1310,11 @@ impl Platform {
             }
         }
         self.frame_metrics = json!({"ms":sent.ms,"time":time});
-        sample(&mut self.presented, json!({"frame":frame,"sequence":self.sequence,"tick":tick,"alpha":alpha}), 120);
+        let mut presented = json!({"frame":frame,"sequence":self.sequence,"tick":tick,"alpha":alpha});
+        if let Some(views) = views {
+            presented["views"] = views;
+        }
+        sample(&mut self.presented, presented, 120);
     }
     /// Keep what can be kept before the process ends on a fault.
     pub fn failed(&mut self, reason: &str) {
