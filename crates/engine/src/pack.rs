@@ -287,10 +287,10 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
    }
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"|"support.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"|"support.mjs"|"xr.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
-   }else{files.remove("platform.mjs");files.remove("resolution.mjs");}
+   }else{files.remove("platform.mjs");files.remove("resolution.mjs");files.remove("xr.mjs");}
    let audio=crate::audio::linked(p, &crate::audio::effective(p))?;
    // Under graphMix.spatial the stream also plays positional clips.
    if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true))&&!audio["graphMix"]["spatial"].is_object(){
@@ -624,6 +624,172 @@ pub fn release_files(dir:&Path)->Result<Vec<Value>>{
     }
     files.push(manifest["entry"].clone());
     Ok(files)
+}
+/// The prebuilt desktop player this installation packs into native exports.
+/// `scripts/native.sh` builds it for the host platform.
+pub fn native_player()->Result<PathBuf>{
+    if let Some(path)=std::env::var_os("ENGINE_NATIVE_PLAYER"){return Ok(PathBuf::from(path))}
+    let path=root().join("target/native").join(if cfg!(windows){"psychoengine-player.exe"}else{"psychoengine-player"});
+    ensure!(path.is_file(),"missing native player, run scripts/native.sh");
+    Ok(path)
+}
+pub const NATIVE_NOTICES:&str="NATIVE-THIRD-PARTY-NOTICES.txt";
+/// Page shell files. A native export leaves them out.
+fn browser_only(name:&str)->bool{
+    matches!(name.rsplit('.').next().unwrap_or(""),"mjs"|"js"|"wasm"|"css"|"svg"|"html"|"woff2")
+}
+/// What a native export adds to the sealed build.
+#[derive(Default)]
+pub struct NativeOptions{
+    /// PNG bytes of the game's own icon. Without one the player shows the PsychoEngine seal.
+    pub icon:Option<Vec<u8>>,
+    /// A macOS application bundle around the player.
+    pub app:bool,
+}
+/// The seal the player falls back to, also used for an application bundle.
+const SEAL:&[u8]=include_bytes!("../../../assets/favicons/icon-512.png");
+/// Where a native export keeps the game's icon, beside the cooked files.
+pub const NATIVE_ICON:&str="desktop/icon.png";
+/// A game icon as a square RGBA image of at most 1024 pixels. A wide or tall
+/// image is centred on a transparent square.
+fn icon_image(bytes:&[u8])->Result<::image::RgbaImage>{
+    let decoded=crate::image::Image::decode(bytes).context("the icon must be a PNG")?;
+    ensure!(decoded.w.min(decoded.h)>=16,"the icon must be at least 16 pixels on a side");
+    let raw=decoded.pixels.concat();
+    let source=::image::RgbaImage::from_raw(decoded.w,decoded.h,raw).context("invalid icon")?;
+    let side=decoded.w.max(decoded.h);
+    let mut square=::image::RgbaImage::new(side,side);
+    ::image::imageops::overlay(&mut square,&source,((side-decoded.w)/2) as i64,((side-decoded.h)/2) as i64);
+    Ok(if side>1024{::image::imageops::resize(&square,1024,1024,::image::imageops::FilterType::Lanczos3)}else{square})
+}
+fn png_bytes(image:&::image::RgbaImage)->Result<Vec<u8>>{
+    use ::image::ImageEncoder;
+    let mut out=vec![];
+    ::image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(),image.width(),image.height(),::image::ExtendedColorType::Rgba8)?;
+    Ok(out)
+}
+/// macOS draws icon artwork in 824 of 1024 pixels with a clear margin. An
+/// icon whose outer band is not transparent is centred on that grid.
+fn apple_grid(image:&::image::RgbaImage)->::image::RgbaImage{
+    let side=image.width();
+    let band=((side as f64*100./1024.*0.8).floor() as u32).max(1);
+    let inner=|v:u32|v>=band&&v<side-band;
+    if image.enumerate_pixels().all(|(x,y,p)|inner(x)&&inner(y)||p[3]==0){return image.clone()}
+    let canvas=(side as f64*1024./824.).round() as u32;
+    let mut out=::image::RgbaImage::new(canvas,canvas);
+    ::image::imageops::overlay(&mut out,image,((canvas-side)/2) as i64,((canvas-side)/2) as i64);
+    out
+}
+/// A macOS icon family. Each member is a PNG, which macOS has read since 10.7.
+fn icns(image:&::image::RgbaImage)->Result<Vec<u8>>{
+    let image=&apple_grid(image);
+    let mut body=vec![];
+    // The members iconutil writes: 16 to 512 points at one and two pixels per point.
+    for (kind,side) in [(b"icp4",16),(b"ic11",32),(b"icp5",32),(b"ic12",64),(b"ic07",128),(b"ic13",256),(b"ic08",256),(b"ic14",512),(b"ic09",512),(b"ic10",1024)]{
+        let png=png_bytes(&::image::imageops::resize(image,side,side,::image::imageops::FilterType::Lanczos3))?;
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&(png.len() as u32+8).to_be_bytes());
+        body.extend_from_slice(&png);
+    }
+    let mut out=b"icns".to_vec();
+    out.extend_from_slice(&(body.len() as u32+8).to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+fn plist(name:&str,id:&str,executable:&str,version:&str)->String{
+    let x=|s:&str|s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
+    let version=if !version.is_empty()&&version.split('.').all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit())){version}else{"1.0"};
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>{name}</string>
+  <key>CFBundleExecutable</key><string>{executable}</string>
+  <key>CFBundleIconFile</key><string>icon.icns</string>
+  <key>CFBundleIdentifier</key><string>games.psychoengine.{id}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>{name}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"#,name=x(name),executable=x(executable),id=x(id))
+}
+/// Copy a sealed build's game files beside the desktop player and list them
+/// in a manifest of their own. Each file keeps the digest of the web build.
+/// With `app` the same layout goes inside `<id>.app/Contents` for macOS.
+pub fn export_native(dir:&Path,dest:&Path,player:&Path,options:&NativeOptions)->Result<Value>{
+    let top:Value=super::project::json_file(local(dir,"manifest.json")?)?;
+    let app=format!("app-{}",top["build"].as_str().context("missing ID")?);
+    let sealed:Value=super::project::json_file(local(dir,&format!("{app}/manifest.json"))?)?;
+    let world:Value=super::project::json_file(local(dir,&format!("{app}/world.json"))?)?;
+    if sealed["files"].get("interface.pui").is_none(){
+        ensure!(world["game"]["play"].is_null()&&world["game"]["armies"].as_array().is_none_or(|a|a.is_empty()),
+            "a native export needs a game with an engine interface, or a single-character journey. The arcade and battle page shells exist only in the browser");
+    }
+    let id=crate::error::id(sealed["project"].as_str().context("missing project ID")?)?.to_string();
+    let executable=format!("{id}{}",std::env::consts::EXE_SUFFIX);
+    ensure!(!options.app||std::env::consts::OS=="macos","an application bundle is for macOS. Export without app");
+    let icon=options.icon.as_deref().map(icon_image).transpose()?;
+    // Everything the player reads sits in `content` beside it, or in
+    // `Resources/content` of an application bundle, where it also looks.
+    let bundle=options.app.then(||dest.join(format!("{id}.app/Contents")));
+    let (content,programs)=match &bundle{
+        Some(b)=>(b.join("Resources/content"),b.join("MacOS")),
+        None=>(dest.join("content"),dest.to_path_buf()),
+    };
+    fs::create_dir_all(&programs)?;
+    fs::create_dir_all(&content)?;
+    let mut files=serde_json::Map::new();
+    for (name,item) in sealed["files"].as_object().context("missing files")?{
+        if browser_only(name){continue}
+        let only=item["brotli"]["only"]==1;
+        let file=if only{format!("{name}.br")}else{name.clone()};
+        let data=fs::read(local(dir,&format!("{app}/{file}"))?).with_context(||format!("missing sealed file {file}"))?;
+        let expected=if only{&item["brotli"]["sha256"]}else{&item["sha256"]};
+        ensure!(*expected==sha(&data),"sealed {name} differs from the build");
+        let to=local(&content,&file)?;
+        fs::create_dir_all(to.parent().context("missing parent")?)?;
+        fs::write(to,data)?;
+        let mut entry=json!({"path":name,"sha256":item["sha256"],"bytes":item["bytes"],"type":item["type"]});
+        if only{entry["brotli"]=item["brotli"].clone()}
+        files.insert(name.clone(),entry);
+    }
+    ensure!(files.contains_key("world.json")&&files.contains_key("orders.psbc"),"the build has no simulation");
+    if let Some(icon)=&icon{
+        ensure!(!files.contains_key(NATIVE_ICON),"the build already has a file named {NATIVE_ICON}");
+        let png=png_bytes(icon)?;
+        let to=local(&content,NATIVE_ICON)?;
+        fs::create_dir_all(to.parent().context("missing parent")?)?;
+        fs::write(to,&png)?;
+        files.insert(NATIVE_ICON.into(),json!({"path":NATIVE_ICON,"sha256":sha(&png),"bytes":png.len(),"type":"image/png"}));
+    }
+    let mut manifest=json!({"kind":"local-native","schema":1,"source":sha(&fs::read(local(dir,"manifest.json")?)?),"files":files});
+    if icon.is_some(){manifest["icon"]=json!(NATIVE_ICON)}
+    for key in ["build","project","version","renderer","presentation","counts","gameplay","scene"]{manifest[key]=sealed[key].clone()}
+    let text=serde_json::to_vec_pretty(&manifest)?;
+    fs::write(content.join("manifest.json"),&text)?;
+    fs::copy(player,programs.join(&executable)).with_context(||format!("cannot copy the native player from {}",player.display()))?;
+    let notices=player.with_file_name(NATIVE_NOTICES);
+    ensure!(notices.is_file(),"missing {NATIVE_NOTICES} beside the native player, run scripts/native.sh");
+    fs::copy(&notices,dest.join("THIRD-PARTY-NOTICES.txt"))?;
+    let mut out=json!({"manifestSha256":sha(&text),"files":manifest["files"].as_object().map_or(0,|f|f.len()),
+        "executable":executable,"playerSha256":sha(&fs::read(player)?),"icon":if icon.is_some(){"game"}else{"default"},
+        "target":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH)});
+    if let Some(b)=&bundle{
+        let image=match icon{Some(i)=>i,None=>icon_image(SEAL)?};
+        fs::write(b.join("Resources/icon.icns"),icns(&image)?)?;
+        fs::copy(&notices,b.join("Resources/THIRD-PARTY-NOTICES.txt"))?;
+        let name=world["game"]["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
+        fs::write(b.join("Info.plist"),plist(name,&id,&executable,sealed["version"].as_str().unwrap_or_default()))?;
+        out["app"]=json!(format!("{id}.app"));
+        out["executable"]=json!(format!("{id}.app/Contents/MacOS/{executable}"));
+    }
+    Ok(out)
 }
 fn encoding(header:&str,has_br:bool)->&'static str{
    let quality=|key:&str|header.split(',').find_map(|entry|{

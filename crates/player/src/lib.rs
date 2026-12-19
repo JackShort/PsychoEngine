@@ -1,7 +1,11 @@
+// The renderer and most of its helpers compile for wasm32 only, so a native
+// or test build leaves them unused. Dead code is still reported for wasm32.
+#![cfg_attr(not(target_arch="wasm32"),allow(dead_code))]
 //! WebAssembly boundary. DOM input and audio live on the page. This instance runs in a worker.
+//! The desktop player links the same crate natively. See docs/native-player.md.
 mod materials;
 mod audio;
-#[cfg(target_arch="wasm32")]mod dome;
+mod dome;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
@@ -21,19 +25,31 @@ mod refinement;
 mod visual;
 mod stream;
 mod levels;
-#[cfg(any(target_arch="wasm32",test))]mod camera_arm;
-#[cfg(any(target_arch="wasm32",test))]mod tier;
-#[cfg(target_arch="wasm32")]mod render;
-#[cfg(target_arch="wasm32")]mod ui;
-#[cfg(target_arch="wasm32")]mod effects;
-#[cfg(target_arch="wasm32")]mod emission;
-#[cfg(target_arch="wasm32")]mod timing;
+mod camera_arm;
+mod tier;
+mod render;
+mod ui;
+mod effects;
+mod emission;
+mod timing;
+mod shared;
+#[cfg(not(target_arch="wasm32"))]
+pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Image8}},camera_arm::CameraController,audio::SoundBank,shared::Packet};
+/// Milliseconds since first use, like `performance.now()` on the page. It
+/// labels presentation and profiling samples and never reaches the simulation.
+#[cfg(not(target_arch="wasm32"))]
+pub(crate) fn timestamp()->f64{
+    static ORIGIN:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
+    ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()*1000.
+}
 mod gpu;mod lighting;
 mod debug_draw;
 mod lamps;
 mod quality;mod cascades;mod decals;
 mod shadows;
 mod rig;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod lens;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod stereo;
 use wasm_bindgen::prelude::*;
 use world::{Command,Project,Run,Recording,PLAYER_NONE};
 use serde_json::{json,Value};
@@ -44,8 +60,21 @@ extern "C"{
     #[wasm_bindgen(js_namespace = performance,js_name = now)]
     fn timestamp()->f64;
 }
-fn err(e:impl std::fmt::Display)->JsValue{JsValue::from_str(&e.to_string())}
-type JsResult<T>=std::result::Result<T,JsValue>;
+// A JsValue cannot exist outside a JavaScript host. Natively every fallible
+// boundary call reports the same text as a plain string.
+#[cfg(target_arch="wasm32")]
+pub(crate) type Fault=JsValue;
+#[cfg(not(target_arch="wasm32"))]
+pub type Fault=String;
+#[cfg(target_arch="wasm32")]
+fn err(e:impl std::fmt::Display)->Fault{JsValue::from_str(&e.to_string())}
+#[cfg(not(target_arch="wasm32"))]
+fn err(e:impl std::fmt::Display)->Fault{e.to_string()}
+type JsResult<T>=std::result::Result<T,Fault>;
+#[cfg(target_arch="wasm32")]
+fn fault_text(e:&Fault)->Option<String>{e.as_string()}
+#[cfg(not(target_arch="wasm32"))]
+fn fault_text(e:&Fault)->Option<String>{Some(e.clone())}
 // A restore can replace simulation state even at an unchanged tick.
 fn scene_epoch()->u32{
     std::thread_local!{static NEXT:std::cell::Cell<u32>=const{std::cell::Cell::new(0)}}
@@ -101,6 +130,7 @@ impl Game{
 impl Game{
     #[wasm_bindgen(constructor)]
     pub fn new(project:&str,code:&[u8])->JsResult<Game>{
+        #[cfg(target_arch="wasm32")]
         std::panic::set_hook(Box::new(|info|web_sys::console::error_1(&info.to_string().into())));
         let project:Project=world::parse_json(project).map_err(err)?;
         let mut run=Run::new(&project,code,project.game.seed,PLAYER_NONE).map_err(err)?;
@@ -162,6 +192,14 @@ impl Game{
             return json!(sample.camera).to_string();
         }
         self.run.state.play.as_ref().map(|g|json!(g.camera.interpolated(&g.previous_camera,alpha.clamp(0.,1.))).to_string()).unwrap_or("null".into())
+    }
+    /// The local players' cameras for a display of `width` by `height`, as
+    /// renderer views with their screen areas. Empty when the game shows one camera.
+    pub fn game_views(&self,alpha:f32,width:u32,height:u32)->String{
+        let Some(g)=self.run.state.play.as_ref().filter(|_|self.sequence.is_none())else{return "[]".into()};
+        let views=g.seat_views(alpha.clamp(0.,1.));
+        let rects=crate::lens::split(views.len(),[width,height]);
+        json!(views.iter().zip(rects).map(|(v,rect)|json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect})).collect::<Vec<_>>()).to_string()
     }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{
@@ -226,7 +264,6 @@ impl Game{
     }
     pub fn advance(&mut self,ticks:u32)->JsResult<u32>{let tick=self.run.advance(ticks).map_err(err)?;self.sync_level()?;Ok(tick)}
     /// Real-time frame batch. The regular bulk advance path stays independent of observation.
-    #[cfg(target_arch="wasm32")]
     pub fn advance_profiled(&mut self,n:u32)->JsResult<u32>{
         self.run.observe(Some(timestamp));
         for _ in 0..n.min(30){

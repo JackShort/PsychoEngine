@@ -195,9 +195,10 @@ commands!{
  "job.status" "read" "read" "job" => "id state" "Inspect a job lease, completion or interruption.";
  "job.cancel" "execute" "cancel" "job requestKey" => "id state" "Withdraw the job's lease before its output is promoted.";
  "export.web" "execute" "export" "path revision? build? deliveryProfile? compressedOnly?:boolean maxFileBytes?:integer debugDraw?:boolean requestKey" => "build path" "Write a verified static game folder beneath dist. Use deliveryProfile portable (default), static-10mib or static-25mib. Tighten limits with maxFileBytes or prefer standalone Brotli assets with compressedOnly. No service is required to play.";
+ "export.native" "execute" "export" "path revision? build? icon? app?:boolean requestKey" => "build path executable" "Write a desktop player and the same verified game files beneath dist. Run scripts/native.sh once to build the player for this platform. The game needs an engine interface, or to be a single-character journey. icon is a project PNG, else the PsychoEngine seal. app wraps it in a macOS application bundle.";
  "publish.plan" "read" "read" "build" => "build files:array" "List the files, MIME types and rollback entry. Never uploads or publishes.";
  "route.list" "read" "read" "revision?" => "routes:array" "List named recordings, seeds and assertions.";
- "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust or browser Wasm.";
+ "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust, browser Wasm or the desktop player.";
  "run.start" "execute" "run" "revision? build? baseBuild? seat?:integer seed?:integer recording?:object requestKey" => "run tick:integer digest" "Start a pinned simulation, optionally from a verified save.";
  "run.input" "execute" "run" "run expectedTick:integer command:object requestKey" => "run scheduled:integer" "Record a player action. Scripted worlds use action input with a map of normalized axes and buttons. Ground points use centimetres.";
  "run.step" "execute" "run" "run expectedTick:integer ticks?:integer requestKey" => "run tick:integer digest" "Advance exactly up to N fixed ticks, stopping at victory or a script failure.";
@@ -237,8 +238,8 @@ commands!{
  "battle.visibility" "execute" "test" "build entity shot? camera?:object tick?:integer profile? part? minimum?:number width?:integer height?:integer requestKey" => "verdict evidence visibleFraction:number summary:object" "Capture isolated masks, culling status, pose and tier of a formation, banner, rider, member, mount or cart at a fixed tick.";
  "trace.explain" "execute" "read" "run input? group?:integer" => "facts:array cause" "Trace why an order failed or a formation chose its goal.";
  "state.diff" "execute" "read" "left right" => "equal:boolean first:any" "Locate the first divergent tick and authoritative field of two runs.";
- "geometry.compound" "read" "read" "revision? items:array limit?:integer cursor?" => "revision rows:array total:integer" "Validate each {shape,mass?,centerOfMass?} for one body containing 1–16 convex parts in a common frame. Inspect contact tolerance, part ranges, volumes, centroids, mass shares and aggregate inertia. Touching is allowed. Intersecting interiors fail.";
- "geometry.convex" "read" "read" "revision? items:array limit?:integer cursor?" => "revision rows:array total:integer" "Validate each {shape, mass?, centerOfMass?} for a solid convex Body. Read volume, centroid, tensor and principal frames at the selected pivot (default local origin) and centroid. Use 4–64 local vertices and a closed outward-wound triangulation of at most 124 triangles. Default mass 1 kg.";
+ "geometry.compound" "read" "read" "revision? items:array limit?:integer cursor?" => "revision rows:array total:integer" "Validate each {shape,mass?,centerOfMass?} for one body containing 1–16 convex, cylinder or cone parts in a common frame. Inspect contact tolerance, part ranges, volumes, centroids, mass shares and aggregate inertia. Touching is allowed. Intersecting interiors fail.";
+ "geometry.convex" "read" "read" "revision? items:array limit?:integer cursor?" => "revision rows:array total:integer" "Validate each {shape, mass?, centerOfMass?} for a solid convex, cylinder or cone Body. Read volume, centroid, tensor and principal frames at the selected pivot (default local origin) and centroid. A convex shape uses 4–64 local vertices and a closed outward-wound triangulation of at most 124 triangles. Default mass 1 kg.";
  "geometry.ragdoll" "read" "read" "revision? items:array limit?:integer cursor?" => "revision rows:array total:integer" "Assemble a ragdoll from each {bones, local?, options?, actor?}. Bones are {name, parent?, translation, rotation?} rest poses in model metres, or parent-relative with local true. Read parts with a capsule Body, model-space pose and bone offset, and joints with anatomical limits for game.play.physics.joints. Options set prefix, mass, regions, forward, layer, mask, group, friction and damping. With actor, a link for game.play.physics.ragdolls lets that actor's animation.ragdoll switch into the bodies.";
  "geometry.collision" "read" "read" "revision? items:array buffers?:boolean slice?:object limit?:integer cursor?" => "revision rows:array total:integer" "Fit collision shapes to a Visual, asset, entity or indexed mesh. Select settings.kind box, capsule, sphere, convex (a filled solid), compound (one decomposed solid), hull, decompose or mesh. Inspect poses, sampled gap, volume and query cost. Use buffers or slice {shape} for collision vertices.";
  "geometry.fit" "stage" "edit" "base id recipe?:object restoreRemoved?:boolean" => "revision details:object" "Cook a geometry.collision item as Body roots. Use settings.kind convex or compound for a moving solid. Default roots are static. Supply recipe with one source, settings, optional body and tags. Authored source and attribution remain available for regeneration.";
@@ -368,7 +369,7 @@ fn schema(fields:&str,extra:bool)->Value{
             "stage"=>Some("Save a validated overlay without committing"),
             "dryRun"=>Some("Preview without making any change"),
             "expectedTick"=>Some("Last observed committed tick"),
-            "runner"=>Some("native or browser"),
+            "runner"=>Some("native, browser or desktop"),
             "path"=>Some("Local path under the permitted root"),
             _=>None
         }{d["description"]=json!(desc)}
@@ -627,7 +628,7 @@ fn positional(op: &str, value: &str) -> Result<Value> {
         "describe" | "schema.describe" => "name",
         "rule.explain" => "rule",
         "session.open" => "project",
-        "project.create" | "serve" | "verify" | "export.web" => "path",
+        "project.create" | "serve" | "verify" | "export.web" | "export.native" => "path",
         "route.play" => "route",
         "cook" | "export" | "dev.route" | "play" => "project",
         "job.wait" | "job.status" | "job.cancel" => "job",
@@ -670,7 +671,7 @@ fn typed(op: &str, key: &str, text: &str) -> Result<Value> {
     }
     if matches!(key, "port" | "maxFileBytes" | "width" | "height")
         || matches!(kind, Some("array" | "integer" | "object" | "number" | "boolean"))
-        || (op == "export" && matches!(key, "compressedOnly" | "debugDraw"))
+        || (op == "export" && matches!(key, "compressedOnly" | "debugDraw" | "app"))
         || (op == "verify" && key == "hosted")
         || (op == "play" && matches!(key, "edit" | "headless"))
     {
@@ -718,7 +719,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
             } else {
                 key
             };
-            let is_bool = (op == "export" && matches!(key.as_str(), "compressedOnly" | "debugDraw"))
+            let is_bool = (op == "export" && matches!(key.as_str(), "compressedOnly" | "debugDraw" | "app"))
                 || (op == "verify" && key == "hosted")
                 || (op == "play" && matches!(key.as_str(), "edit" | "headless"))
                 || get(op).is_ok_and(|c| c.input()["properties"][&key]["type"] == "boolean");

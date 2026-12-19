@@ -1,0 +1,1217 @@
+//! What plays and when: the `Mixer` of `web/audio.mjs`. The simulation
+//! timestamps cues, the device clock plays them, and seeking resets both.
+use super::engine::{BUSES, Clip, Engine, Envelope, Generator, Placement, Source, Voice, Wave};
+use super::graphs::{self, Graphs};
+use super::tables::{self, Layer};
+use crate::bundle::{Bundle, Pin, Reader};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{Arc, Mutex, mpsc::Receiver},
+};
+
+pub fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { lo.max(0f64.min(hi)) }
+}
+fn unit(v: Option<f64>) -> f64 {
+    clamp(v.unwrap_or(0.), 0., 1.)
+}
+pub fn vector(v: &Value) -> Option<[f64; 3]> {
+    let a = v.as_array().filter(|a| a.len() == 3)?;
+    let mut out = [0.; 3];
+    for (o, x) in out.iter_mut().zip(a) {
+        *o = x.as_f64().filter(|x| x.is_finite())?;
+    }
+    Some(out)
+}
+/// A cue named by a bare string is a preset.
+pub fn options(v: &Value) -> Value {
+    match v {
+        Value::String(s) => json!({"preset":s}),
+        Value::Object(_) => v.clone(),
+        _ => json!({}),
+    }
+}
+pub fn bus_index(name: &Value) -> Option<usize> {
+    BUSES.iter().position(|b| name == *b)
+}
+pub fn source_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (1..=96).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+pub struct Placed {
+    pub pan: f64,
+    pub gain: f64,
+    pub hz: f64,
+}
+/// Pan, distance gain and low-pass for a point heard from the camera.
+pub fn spatial(at: Option<[f64; 3]>, camera: Option<&Value>, range: f64) -> Placed {
+    let flat = Placed { pan: 0., gain: 1., hz: 20000. };
+    let (Some(at), Some(camera)) = (at, camera) else {
+        return flat;
+    };
+    let (Some(eye), Some(target)) = (vector(&camera["eye"]), vector(&camera["target"])) else {
+        return flat;
+    };
+    let d: [f64; 3] = std::array::from_fn(|i| at[i] - eye[i]);
+    // Match the renderer's look basis, including vertical cameras and roll.
+    let norm = |v: [f64; 3]| {
+        let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let length = if length == 0. { 1. } else { length };
+        [v[0] / length, v[1] / length, v[2] / length]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let forward = norm(std::array::from_fn(|i| target[i] - eye[i]));
+    let pole = vector(&camera["up"]).unwrap_or(if forward[1].abs() > 0.99995 { [0., 0., -1.] } else { [0., 1., 0.] });
+    let right = norm(cross(forward, pole));
+    let up = cross(right, forward);
+    let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dot = |v: [f64; 3]| (d[0] * v[0] + d[1] * v[1] + d[2] * v[2]) / distance.max(0.001);
+    let angle = camera["roll"].as_f64().unwrap_or(0.);
+    let pan = clamp(dot(right) * angle.cos() + dot(up) * angle.sin(), -0.97, 0.97);
+    let behind = clamp(-dot(forward), 0., 1.);
+    let gain = 1. / (1. + (distance / range.max(0.1)).powi(2));
+    Placed {
+        pan,
+        gain: gain * (1. - 0.14 * behind),
+        hz: 1300. + 17400. * gain.sqrt() * (1. - 0.78 * behind),
+    }
+}
+
+/// The cooker accepts little-endian PCM16 RIFF. Keep its original frame
+/// count and rate so a loop boundary never loses a frame.
+pub fn decode_pcm(bytes: &[u8], remaining: usize) -> Result<Clip, String> {
+    if bytes.len() < 12 || bytes.len() > remaining.min(8388608) {
+        return Err("Invalid PCM size or budget".into());
+    }
+    let u16 = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as usize;
+    let u32 = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+    let end = u32(4) + 8;
+    if &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" || end > bytes.len() {
+        return Err("Expected RIFF/WAVE".into());
+    }
+    let (mut format, mut data) = (None, None);
+    let mut p = 12;
+    while p + 8 <= end {
+        let (tag, n) = (&bytes[p..p + 4], u32(p + 4));
+        p += 8;
+        if n > end - p {
+            return Err("Truncated WAV chunk".into());
+        }
+        if tag == b"fmt " {
+            if format.is_some() || n < 16 || u16(p) != 1 || u16(p + 14) != 16 {
+                return Err("Expected a single PCM16 format".into());
+            }
+            let (channels, rate) = (u16(p + 2), u32(p + 4));
+            if !(1..=2).contains(&channels) || u16(p + 12) != 2 * channels || !(8000..=96000).contains(&rate) {
+                return Err("Invalid PCM format".into());
+            }
+            format = Some((channels, rate));
+        } else if tag == b"data" {
+            if data.is_some() {
+                return Err("Multiple PCM data chunks".into());
+            }
+            data = Some((p, n));
+        }
+        p += n + (n & 1);
+    }
+    let (Some((channels, rate)), Some((start, size))) = (format, data) else {
+        return Err("Invalid PCM format".into());
+    };
+    let frames = size / (2 * channels);
+    if size % (2 * channels) != 0 || frames < 1 || frames > 180 * rate || size * 2 > remaining.min(24 * 1024 * 1024) {
+        return Err("Invalid PCM frame count or decode budget".into());
+    }
+    Ok(Clip {
+        channels,
+        rate: rate as f64,
+        frames,
+        data: bytes[start..start + size]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.)
+            .collect(),
+    })
+}
+
+/// A build overlay replaces authored audio unless the base carries events,
+/// voice limits or graphs. File cues always survive.
+pub fn audio_config(base: &Value, overlay: &Value) -> Value {
+    if overlay.is_null() {
+        return base.clone();
+    }
+    let merged = |key: &str| {
+        let mut m = base[key].as_object().cloned().unwrap_or_default();
+        m.extend(overlay[key].as_object().cloned().unwrap_or_default());
+        Value::Object(m)
+    };
+    if base["soundEvents"].is_null() && base["voiceLimits"].is_null() && base["graphs"].as_object().is_none_or(Map::is_empty) {
+        let files: Map<String, Value> = base["cues"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, def)| def["file"].is_string())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut out = overlay.clone();
+        if !files.is_empty() {
+            let mut cues = files;
+            cues.extend(overlay["cues"].as_object().cloned().unwrap_or_default());
+            out["cues"] = Value::Object(cues);
+        }
+        return out;
+    }
+    let mut out = base.as_object().cloned().unwrap_or_default();
+    out.extend(overlay.as_object().cloned().unwrap_or_default());
+    out.insert("cues".into(), merged("cues"));
+    out.insert("graphs".into(), merged("graphs"));
+    Value::Object(out)
+}
+
+/// Sealed audio files, read and verified off the main thread.
+#[derive(Clone)]
+pub struct Library {
+    reader: Reader,
+    pins: BTreeMap<String, Pin>,
+}
+impl Library {
+    pub fn new(bundle: &Bundle) -> Self {
+        let pins = bundle.manifest["files"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.starts_with("audio/"))
+            .filter_map(|(name, _)| Some((name.clone(), bundle.pin(name)?.clone())))
+            .collect();
+        Self { reader: bundle.reader(), pins }
+    }
+    pub fn sample(&self, id: &str, remaining: usize) -> Result<Vec<u8>, String> {
+        if !source_id(id) {
+            return Err("Invalid audio asset identity".into());
+        }
+        let name = format!("audio/{id}.wav");
+        let pin = self
+            .pins
+            .get(&name)
+            .filter(|p| p.bytes > 0 && p.bytes as usize <= remaining.min(8388608))
+            .ok_or("Missing or oversized audio")?;
+        self.reader.read(&name, pin)
+    }
+}
+
+/// What the host keeps about one engine voice.
+pub struct Meta {
+    pub id: u64,
+    pub name: String,
+    pub bus: usize,
+    pub level: f64,
+    pub priority: f64,
+    pub at: Option<[f64; 3]>,
+    pub range: f64,
+    pub looping: bool,
+    pub score: bool,
+    pub graph: Option<String>,
+    pub until: f64,
+    pub ending: bool,
+    pub cursor: Option<Value>,
+    pub start: f64,
+    pub offset: f64,
+    pub pitch: f64,
+    pub order: i64,
+    pub drift: f64,
+    pub duck: bool,
+    pub key: Option<String>,
+}
+impl Meta {
+    pub fn new(id: u64, name: &str, bus: usize, level: f64) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            bus,
+            level,
+            priority: 0.,
+            at: None,
+            range: 20.,
+            looping: false,
+            score: false,
+            graph: None,
+            until: f64::INFINITY,
+            ending: false,
+            cursor: None,
+            start: 0.,
+            offset: 0.,
+            pitch: 1.,
+            order: 0,
+            drift: 0.,
+            duck: false,
+            key: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Prefs(pub Value);
+impl Prefs {
+    pub fn sound(&self) -> bool {
+        self.0["sound"] != false
+    }
+    fn level(&self, key: &str, default: f64) -> f64 {
+        clamp(self.0[key].as_f64().unwrap_or(default), 0., 1.)
+    }
+}
+
+pub struct Mixer {
+    pub engine: Arc<Mutex<Engine>>,
+    pub config: Value,
+    pub prefs: Prefs,
+    files: HashMap<String, Arc<Clip>>,
+    loading: Option<Receiver<(String, Result<Clip, String>)>>,
+    pub errors: Vec<String>,
+    pub active: Vec<Meta>,
+    instances: BTreeMap<String, u64>,
+    parked: BTreeMap<String, Value>,
+    counters: Counters,
+    budget: (usize, usize),
+    history: VecDeque<Value>,
+    phase: String,
+    pub tick: u32,
+    tension: f64,
+    seen: VecDeque<String>,
+    last_cue: HashMap<String, i64>,
+    ambient: Vec<Value>,
+    music: Value,
+    waiting: Vec<(Option<String>, Value, f64)>,
+    pub graphs: Option<Graphs>,
+    graph_load: Option<Receiver<Result<graphs::Prepared, String>>>,
+    graph_failure: Option<String>,
+    wants_graphs: bool,
+    pub running: bool,
+    /// False while the device is paused, like a suspended audio context.
+    pub live: bool,
+    beds: Vec<(u64, f64, f64)>,
+    score: Option<String>,
+    step: f64,
+    beat: u64,
+    next: f64,
+    pub camera: Option<Value>,
+    epoch: Option<(i64, f64)>,
+    pub captions: Vec<(String, f64)>,
+    next_id: u64,
+    library: Library,
+}
+#[derive(Default)]
+pub struct Counters {
+    pub scheduled: u64,
+    pub dropped: u64,
+    events: u64,
+    late: u64,
+    duplicates: u64,
+    parkings: u64,
+    promotions: u64,
+    stolen: u64,
+    realignments: u64,
+}
+
+impl Mixer {
+    pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, plugins: &Value) -> Self {
+        let limit = |key: &str, max: f64| clamp(config["voiceLimits"][key].as_f64().unwrap_or(max), 1., max) as usize;
+        let ambient = match &config["ambient"] {
+            Value::Array(list) => list.iter().map(options).take(4).collect(),
+            other => vec![options(other)],
+        };
+        let wants_graphs = config["graphs"].as_object().is_some_and(|g| !g.is_empty());
+        let mut this = Self {
+            budget: (limit("tracked", 32.), limit("active", 44.)),
+            music: options(&config["music"]),
+            ambient,
+            engine,
+            prefs: Prefs(prefs),
+            files: HashMap::new(),
+            loading: None,
+            errors: vec![],
+            active: vec![],
+            instances: BTreeMap::new(),
+            parked: BTreeMap::new(),
+            counters: Counters::default(),
+            history: VecDeque::new(),
+            phase: "menu".into(),
+            tick: 0,
+            tension: 0.,
+            seen: VecDeque::new(),
+            last_cue: HashMap::new(),
+            waiting: vec![],
+            graphs: None,
+            graph_load: None,
+            graph_failure: None,
+            wants_graphs,
+            running: false,
+            live: true,
+            beds: vec![],
+            score: None,
+            step: 0.,
+            beat: 0,
+            next: 0.,
+            camera: None,
+            epoch: None,
+            captions: vec![],
+            next_id: 1,
+            library,
+            config,
+        };
+        if wants_graphs {
+            this.graph_load = Some(graphs::load(this.config.clone(), plugins, this.library.clone()));
+        }
+        this.settings();
+        this
+    }
+    pub fn error(&mut self, message: impl Into<String>) {
+        if self.errors.len() < 16 {
+            self.errors.push(message.into());
+        }
+    }
+    /// Decode every referenced file once, off the main thread.
+    pub fn preload(&mut self) {
+        if self.loading.is_some() {
+            return;
+        }
+        let mut ids: Vec<String> = vec![];
+        let cues = self.config["cues"].as_object().into_iter().flatten().map(|(_, v)| options(v));
+        for def in std::iter::once(self.music.clone()).chain(self.ambient.iter().cloned()).chain(cues) {
+            if let Some(id) = def["file"].as_str().filter(|id| source_id(id) && !ids.iter().any(|i| i == id)) {
+                ids.push(id.into());
+            }
+        }
+        ids.truncate(32);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.loading = Some(rx);
+        let library = self.library.clone();
+        std::thread::spawn(move || {
+            let mut remaining = 24 * 1024 * 1024usize;
+            for id in ids {
+                let clip = library.sample(&id, remaining).and_then(|bytes| decode_pcm(&bytes, remaining));
+                if let Ok(clip) = &clip {
+                    remaining = remaining.saturating_sub(clip.frames * clip.channels * 4);
+                }
+                if tx.send((id, clip)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    /// Take finished decodes and a finished graph bank. Called every frame.
+    fn collect(&mut self, e: &mut Engine) {
+        let mut restart = false;
+        if let Some(rx) = &self.loading {
+            let done: Vec<_> = rx.try_iter().collect();
+            for (id, clip) in done {
+                match clip {
+                    Ok(clip) => {
+                        restart |= self.running && (self.music["file"] == id.as_str() || self.ambient.iter().any(|a| a["file"] == id.as_str()));
+                        self.files.insert(id, Arc::new(clip));
+                    }
+                    Err(reason) => self.error(format!("{id} · {reason}")),
+                }
+            }
+        }
+        if let Some(result) = self.graph_load.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.graph_load = None;
+            match result {
+                Ok(prepared) => {
+                    let mut graphs = Graphs::new(prepared, e);
+                    if self.running {
+                        graphs.start_loops(self, e, e.now() + 0.009);
+                        self.tension = -1.;
+                    }
+                    self.graphs = Some(graphs);
+                    let waiting = std::mem::take(&mut self.waiting);
+                    for (id, event, t) in &waiting {
+                        self.graph_play(e, id.as_deref(), event, *t, true);
+                    }
+                    if let Some(graphs) = self.graphs.as_mut().filter(|_| !waiting.is_empty()) {
+                        graphs.settle(e);
+                    }
+                }
+                Err(reason) => {
+                    self.error(reason.clone());
+                    self.graph_failure = Some(reason);
+                    self.counters.dropped += self.waiting.len() as u64;
+                    self.waiting.clear();
+                }
+            }
+        }
+        if restart {
+            self.start_loops(e);
+        }
+        // A voice lives in the engine until its last source has ended.
+        self.active.retain(|m| e.voices.iter().any(|v| v.id == m.id));
+        let active = &self.active;
+        self.instances.retain(|_, id| active.iter().any(|m| m.id == *id));
+    }
+    fn with<T>(&mut self, f: impl FnOnce(&mut Self, &mut Engine) -> T) -> T {
+        let shared = self.engine.clone();
+        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
+        self.collect(&mut e);
+        f(self, &mut e)
+    }
+    fn usable(&self) -> bool {
+        self.prefs.sound() && self.live
+    }
+    pub fn playing(&self) -> bool {
+        self.phase == "playing" || self.phase == "replay"
+    }
+    pub fn settings(&mut self) {
+        self.with(|m, e| {
+            let t = e.frame;
+            e.master.approach(if m.prefs.sound() { m.prefs.level("volume", 0.76) as f32 } else { 0. }, t, 0.022);
+            for (i, name) in BUSES.iter().enumerate() {
+                e.bus[i].approach(m.prefs.level(name, 1.) as f32, t, 0.04);
+            }
+            if !m.prefs.sound() {
+                m.stop(e, false);
+            }
+        })
+    }
+    pub fn scene(&mut self, phase: &str, tick: u32) {
+        self.with(|m, e| {
+            m.phase = phase.into();
+            m.tick = tick;
+            if phase == "menu" || tick == 0 {
+                m.seen.clear();
+                m.last_cue.clear();
+            }
+            m.stop(e, phase == "result");
+            if m.playing() && m.usable() {
+                m.start_loops(e);
+            }
+        })
+    }
+    /// The window went away. Silence everything and let the clock stop.
+    pub fn suspend(&mut self) {
+        self.with(|m, e| m.stop(e, false));
+        self.live = false;
+    }
+    /// The player is back. Loops resume from the simulation clock.
+    pub fn resume(&mut self) {
+        self.live = true;
+        self.with(|m, e| {
+            if !m.running && m.playing() && m.prefs.sound() {
+                m.start_loops(e);
+            }
+        })
+    }
+    fn meta(&mut self, id: u64) -> Option<&mut Meta> {
+        self.active.iter_mut().find(|m| m.id == id)
+    }
+    fn stop(&mut self, e: &mut Engine, keep_tail: bool) {
+        self.running = false;
+        for id in std::mem::take(&mut self.instances).into_values() {
+            self.stop_cursor(e, id);
+        }
+        self.parked.clear();
+        self.epoch = None;
+        if let Some(g) = &mut self.graphs {
+            g.reset(e);
+        }
+        self.waiting.clear();
+        if !keep_tail {
+            let t = e.frame;
+            e.duck.cancel(t);
+            e.duck.approach(1., t, 0.09);
+        }
+        let ids: Vec<u64> = self
+            .active
+            .iter()
+            .filter(|v| (BUSES[v.bus] != "ui" || v.graph.is_some()) && (!keep_tail || v.looping || v.score))
+            .map(|v| v.id)
+            .collect();
+        for id in ids {
+            self.release(e, id, 0.);
+        }
+    }
+    pub fn release(&mut self, e: &mut Engine, id: u64, at: f64) {
+        let Some(meta) = self.meta(id).filter(|m| !m.ending) else {
+            return;
+        };
+        meta.ending = true;
+        let t = e.frame.max(e.at(at));
+        let stop = t + e.at(0.084);
+        if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+            v.gain.cancel(t);
+            v.gain.approach(0., t, 0.018);
+            for s in &mut v.sources {
+                s.stop = Some(s.stop.map_or(stop, |old| old.min(stop)));
+            }
+        }
+    }
+    fn locate(&self, e: &mut Engine, id: u64, smooth: f32) {
+        let Some(meta) = self.active.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let p = spatial(meta.at, self.camera.as_ref(), meta.range);
+        let (t, rate) = (e.frame, e.rate);
+        if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+            v.gain.approach((meta.level * p.gain) as f32, t, smooth);
+            if let Some(place) = &mut v.placement {
+                place.pan.approach(p.pan as f32, t, smooth);
+                place.cutoff.approach(p.hz.min(rate * 0.48) as f32, t, smooth);
+            }
+        }
+    }
+    /// Open a voice on a bus, stealing a quieter one when the mix is full.
+    pub fn voice(&mut self, e: &mut Engine, mut meta: Meta) -> Option<u64> {
+        let limit = self.budget.1;
+        if self.active.len() >= limit {
+            if self.active.len() >= limit + 8 {
+                self.counters.dropped += 1;
+                return None;
+            }
+            let live: Vec<&Meta> = self.active.iter().filter(|v| !v.ending).collect();
+            if live.len() >= limit {
+                let victim = live
+                    .iter()
+                    .filter(|v| v.priority < meta.priority)
+                    .min_by(|a, b| a.priority.total_cmp(&b.priority))
+                    .map(|v| v.id);
+                let Some(victim) = victim else {
+                    self.counters.dropped += 1;
+                    return None;
+                };
+                self.release(e, victim, 0.);
+                self.counters.stolen += 1;
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        meta.id = id;
+        let placed = spatial(meta.at, self.camera.as_ref(), meta.range);
+        e.voices.push(Voice {
+            id,
+            bus: meta.bus,
+            gain: super::dsp::Param::new(0.),
+            placement: meta.at.map(|_| Placement::new(placed.pan as f32, placed.hz.min(e.rate * 0.48) as f32)),
+            sources: vec![],
+        });
+        let smooth = if meta.looping { 0.19 } else { 0.001 };
+        self.active.push(meta);
+        self.locate(e, id, smooth);
+        Some(id)
+    }
+    fn add(e: &mut Engine, id: u64, source: Source) {
+        if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+            v.sources.push(source);
+        }
+    }
+    /// One synthesized layer of a preset, a custom cue or a score step.
+    fn layer(&self, e: &mut Engine, id: u64, a: &Layer, time: f64, pitch: f64) {
+        let t = time + clamp(a.start, 0., 5.);
+        let length = clamp(a.duration, 0.018, 12.);
+        let limit = (e.rate * 0.48).min(16400.);
+        let hz = clamp(a.hz * pitch, 19., limit);
+        let end = clamp(a.end * pitch, 19., limit);
+        let attack = clamp(a.attack, 0.001, length * 0.88);
+        let generator = if a.wave == "noise" {
+            let offset = (self.counters.scheduled as f64 * 0.193 + hz * 0.013) % e.noise_seconds();
+            Generator::Noise {
+                position: (offset * e.rate) as usize,
+                filter: Default::default(),
+                q: clamp(a.q, 0.12, 12.) as f32,
+            }
+        } else {
+            Generator::Tone { wave: Wave::named(a.wave), phase: 0. }
+        };
+        let mut source = Source::new(generator, e.at(t));
+        source.hz = (hz as f32, end as f32);
+        source.sweep = length * 0.81;
+        source.envelope = Some(Envelope { attack, peak: clamp(a.gain, 0., 1.) as f32, decay: (length - attack) / 5.7 });
+        source.pan = clamp(a.pan, -1., 1.) as f32;
+        source.stop = Some(e.at(t + length + 0.024));
+        Self::add(e, id, source);
+    }
+    pub fn file(&self, e: &mut Engine, id: u64, clip: &Arc<Clip>, time: f64, pitch: f64, looping: bool) {
+        let offset = if looping { (self.tick as f64 / 60. * pitch) % clip.duration() } else { 0. };
+        let generator = Generator::Clip { clip: clip.clone(), position: offset * clip.rate, pitch, looping };
+        Self::add(e, id, Source::new(generator, e.at(time)));
+    }
+    fn texture(&self, e: &mut Engine, id: u64, parts: &[tables::Bed], t: f64) {
+        for (i, &(kind, hz, level, pan, speed, depth)) in parts.iter().enumerate() {
+            let generator = if kind == "noise" {
+                let offset = (0.53 * i as f64 + self.tick as f64 / 60.) % e.noise_seconds();
+                Generator::Noise { position: (offset * e.rate) as usize, filter: Default::default(), q: 0.841 }
+            } else {
+                Generator::Tone { wave: Wave::named(kind), phase: 0. }
+            };
+            let mut source = Source::new(generator, e.at(t));
+            source.hz = (hz as f32, hz as f32);
+            source.level = level as f32;
+            source.wobble = Some((speed as f32, depth as f32));
+            source.pan = pan as f32;
+            Self::add(e, id, source);
+        }
+    }
+    pub fn duck(e: &mut Engine, level: f64, t: f64, back: f64) {
+        let at = e.at(t);
+        e.duck.cancel(at);
+        e.duck.approach(level as f32, at, 0.036);
+        if back.is_finite() {
+            let at = e.at(back);
+            e.duck.approach(1., at, 0.285);
+        }
+    }
+    fn remember(&mut self, row: Value) {
+        if self.history.len() >= 48 {
+            self.history.pop_front();
+        }
+        self.history.push_back(row);
+    }
+    fn definition(&self, cue: &str) -> Value {
+        match self.graphs.as_ref().and_then(|g| g.binding(cue)) {
+            Some(binding) => binding.clone(),
+            None => options(&self.config["cues"][cue]),
+        }
+    }
+    fn priority(def: &Value, bus: usize) -> f64 {
+        clamp(def["priority"].as_f64().unwrap_or(match BUSES[bus] { "dialogue" => 3., "ui" => 2., _ => 1. }), 0., 5.)
+    }
+    /// A named voice follows the last authoritative game snapshot.
+    /// Rewinding, muting and correction do not issue gameplay events.
+    fn cursor_voice(&mut self, e: &mut Engine, row: &Value, t: f64) -> Option<u64> {
+        if row["playing"] != true || !self.usable() {
+            return None;
+        }
+        let cue = row["cue"].as_str()?;
+        let def = self.definition(cue);
+        let graph = def["graph"].as_str().map(String::from);
+        let clip = match &graph {
+            Some(g) => self.graphs.as_ref()?.clip(g)?,
+            None => self.files.get(def["file"].as_str()?)?.clone(),
+        };
+        let rate = row["rate"].as_f64()?;
+        let offset = (row["sourceSample"].as_f64()? + row["sourceFraction"].as_f64().unwrap_or(0.)) / row["sourceRate"].as_f64()?;
+        if !(offset >= 0. && offset < clip.duration() && rate > 0.) {
+            return None;
+        }
+        let bus = bus_index(&row["bus"]).or(bus_index(&def["bus"])).unwrap_or(2);
+        let priority = Self::priority(&def, bus);
+        if graph.is_some() && !Graphs::reserve(self, e, priority, t, cue) {
+            return None;
+        }
+        let scale = if graph.is_some() { self.graphs.as_ref().map_or(1., |g| g.bus_gain(bus)) } else { 1. };
+        let gain = clamp(row["gain"].as_f64().unwrap_or(1.) * def["gain"].as_f64().unwrap_or(1.), 0., 3.) * scale;
+        let looping = row["loop"] == true;
+        let end = if looping { f64::INFINITY } else { t + (clip.duration() - offset) / rate };
+        let at = vector(&row["at"]);
+        let mut meta = Meta::new(0, cue, bus, gain);
+        meta.at = at;
+        meta.range = clamp(def["range"].as_f64().unwrap_or(20.), 0.1, 10000.);
+        meta.priority = priority;
+        meta.graph = graph.clone();
+        meta.until = end;
+        meta.cursor = Some(row.clone());
+        meta.start = t;
+        meta.offset = offset;
+        meta.pitch = rate;
+        meta.order = self.counters.scheduled as i64;
+        let id = self.voice(e, meta)?;
+        if at.is_none() {
+            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+                v.gain.cancel(0);
+                v.gain.set(gain as f32, e.frame.max((t * e.rate).round() as u64));
+            }
+        }
+        let generator = Generator::Clip { clip: clip.clone(), position: offset * clip.rate, pitch: rate, looping };
+        Self::add(e, id, Source::new(generator, e.at(t)));
+        if BUSES[bus] == "dialogue" || def["duck"] == true {
+            if let Some(m) = self.meta(id) {
+                m.duck = true;
+            }
+            let level = if graph.is_some() { self.graphs.as_ref().map_or(0.34, |g| g.duck()) } else { 0.34 };
+            Self::duck(e, level, t, end);
+        }
+        self.counters.scheduled += 1;
+        self.remember(json!({"cue":cue,"bus":BUSES[bus],"time":t,"tick":row["tick"],"gain":gain,"pitch":rate,"file":def["file"],"graph":graph,
+            "instance":row["instance"],"generation":row["generation"],"revision":row["revision"],
+            "sourceSample":row["sourceSample"],"sourceFraction":row["sourceFraction"],"duration":if end.is_finite(){json!(end-t)}else{Value::Null}}));
+        Some(id)
+    }
+    fn stop_cursor(&mut self, e: &mut Engine, id: u64) {
+        let now = e.frame;
+        if self.meta(id).is_some_and(|m| m.duck) {
+            e.duck.cancel(now);
+            e.duck.approach(1., now, 0.09);
+        }
+        // A seek replaces the old voice with no overlap or one-shot tail.
+        e.voices.retain(|v| v.id != id);
+        self.active.retain(|m| m.id != id);
+    }
+    fn sync_cursors(&mut self, e: &mut Engine, rows: Option<&Map<String, Value>>, now: f64) {
+        // A virtual voice keeps advancing in the same source clock as an
+        // audible one. Re-enter the mix at that exact position when a slot opens.
+        let previous = std::mem::take(&mut self.parked);
+        let empty = Map::new();
+        let table = rows.unwrap_or(&empty);
+        let rank = |m: &Self, id: &str| {
+            let r = &table[id];
+            let def = m.definition(r["cue"].as_str().unwrap_or_default());
+            let bus = bus_index(&r["bus"]).or(bus_index(&def["bus"])).unwrap_or(2);
+            Self::priority(&def, bus)
+        };
+        let mut ordered: Vec<(&String, f64)> = table
+            .iter()
+            .filter(|(id, r)| r["playing"] == true && r["instance"] == id.as_str())
+            .map(|(id, _)| (id, rank(self, id)))
+            .collect();
+        ordered.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        let admitted = self.budget.0.min(self.budget.1).min(ordered.len());
+        for (id, priority) in &ordered[admitted..] {
+            let r = &table[*id];
+            self.parked.insert((*id).clone(), json!({"id":id,"cue":r["cue"],"generation":r["generation"],"priority":priority,"sourceSample":r["sourceSample"],"tick":r["tick"]}));
+            if previous.get(*id).map(|p| &p["generation"]) != Some(&r["generation"]) {
+                self.counters.parkings += 1;
+            }
+        }
+        for (key, id) in self.instances.clone() {
+            let b = table.get(&key);
+            let keep = (|| {
+                let b = b?;
+                let v = self.active.iter().find(|m| m.id == id)?;
+                let a = v.cursor.as_ref()?;
+                let same = ["generation", "revision", "cue", "rate", "loop", "bus", "gain", "at"].iter().all(|k| a[*k] == b[*k]);
+                if self.parked.contains_key(&key) || b["playing"] != true || v.ending || !same || a["tick"].as_f64()? > b["tick"].as_f64()? {
+                    return None;
+                }
+                let source_rate = b["sourceRate"].as_f64()?;
+                let duration = b["frames"].as_f64()? / source_rate;
+                let target = (b["sourceSample"].as_f64()? + b["sourceFraction"].as_f64().unwrap_or(0.)) / source_rate;
+                let delta = v.offset + (now - v.start).max(0.) * v.pitch - target;
+                let looping = b["loop"] == true;
+                let wrap = |x: f64| if looping { x - duration * (x / duration).round() } else { x };
+                let drift = wrap(delta) / v.pitch;
+                let moved = wrap(v.offset + (b["tick"].as_f64()? - a["tick"].as_f64()?) / 60. * v.pitch - target);
+                Some((drift, moved.abs() * source_rate < 0.5 && drift.abs() < 1. / 30.))
+            })();
+            match keep {
+                Some((drift, true)) => {
+                    if let Some(m) = self.meta(id) {
+                        m.drift = drift;
+                    }
+                    continue;
+                }
+                Some((_, false)) => self.counters.realignments += 1,
+                None => {}
+            }
+            self.stop_cursor(e, id);
+            self.instances.remove(&key);
+        }
+        for (id, _) in &ordered[..admitted] {
+            let row = &table[*id];
+            if !self.instances.contains_key(*id) {
+                if let Some(voice) = self.cursor_voice(e, row, now) {
+                    if previous.get(*id).map(|p| &p["generation"]) == Some(&row["generation"]) {
+                        self.counters.promotions += 1;
+                    }
+                    self.instances.insert((*id).clone(), voice);
+                }
+            }
+        }
+    }
+    fn graph_play(&mut self, e: &mut Engine, id: Option<&str>, event: &Value, when: f64, startup: bool) {
+        let Some(mut graphs) = self.graphs.take() else {
+            return;
+        };
+        if startup && id.is_some_and(|id| !graphs.is_live(id)) && e.now() > when + 0.2 {
+            graphs.drop_cue(self, id.unwrap_or_default(), "startupLate", event["tick"].as_u64().unwrap_or(self.tick as u64), true, None);
+        } else {
+            graphs.play(self, e, id, event, when);
+        }
+        self.graphs = Some(graphs);
+    }
+    /// Play a cue by name from the UI or from a simulation event.
+    pub fn play(&mut self, id: &str, event: &Value) {
+        self.with(|m, e| m.play_at(e, id, event, 0.))
+    }
+    fn play_at(&mut self, e: &mut Engine, id: &str, event: &Value, when: f64) {
+        let def = options(match self.config["cues"].get(id) {
+            Some(def) => def,
+            None => &Value::Null,
+        });
+        let def = if self.config["cues"].get(id).is_some() { def } else { json!({"preset":id}) };
+        if let Some(caption) = def["caption"].as_str() {
+            self.captions.push((caption.into(), def["captionMs"].as_f64().unwrap_or(2000.)));
+        }
+        if !self.usable() {
+            return;
+        }
+        if self.wants_graphs && (def["graph"].is_string() || self.config["graphs"].get(id).is_some()) {
+            if self.graphs.is_some() {
+                self.graph_play(e, Some(id), event, when, false);
+            } else if self.graph_failure.is_some() || self.waiting.len() >= 32 {
+                self.counters.dropped += 1;
+            } else {
+                self.waiting.push((Some(id.into()), event.clone(), if when > 0. { when } else { e.now() }));
+            }
+            return;
+        }
+        let preset = def["preset"].as_str().unwrap_or(id);
+        let layers: Vec<Layer> = match def["layers"].as_array() {
+            Some(list) => list.iter().filter(|a| a.is_object()).take(12).map(custom_layer).collect(),
+            None => tables::preset(preset).unwrap_or_default().into_iter().take(12).collect(),
+        };
+        let clip = def["file"].as_str().and_then(|f| self.files.get(f)).cloned();
+        if layers.is_empty() && clip.is_none() {
+            self.counters.dropped += 1;
+            return;
+        }
+        let bus = bus_index(&event["bus"]).or(bus_index(&def["bus"])).unwrap_or(2);
+        let gain = clamp(event["gain"].as_f64().unwrap_or(1.) * def["gain"].as_f64().unwrap_or(1.), 0., 3.);
+        let priority = match event["priority"].as_f64() {
+            Some(p) => clamp(p, 0., 5.),
+            None => Self::priority(&def, bus),
+        };
+        let offset = match &event["offsetSamples"] {
+            Value::Null => 0,
+            v => match v.as_u64().filter(|o| *o < 800) {
+                Some(o) => o,
+                None => {
+                    self.counters.dropped += 1;
+                    return;
+                }
+            },
+        };
+        // Graph and file layers share a simulation epoch.
+        let now = e.now();
+        let mut t = (now + 0.002).max(when + offset as f64 / 48000.);
+        if let (Some(_), Some(tick)) = (event["clockTick"].as_u64(), event["tick"].as_i64()) {
+            if let Some(mut g) = self.graphs.take() {
+                t = g.time(event, now, when);
+                self.graphs = Some(g);
+            } else if let Some((epoch_tick, epoch_time)) = self.epoch {
+                let start = epoch_time + (tick - epoch_tick) as f64 / 60.;
+                t = ((now + 0.002).max(start + offset as f64 / 48000.) * 48000.).round() / 48000.;
+            }
+        }
+        let mut meta = Meta::new(0, id, bus, gain);
+        meta.at = vector(&event["at"]);
+        meta.range = clamp(event["range"].as_f64().or(def["range"].as_f64()).unwrap_or(20.), 0.1, 10000.);
+        meta.priority = priority;
+        let Some(voice) = self.voice(e, meta) else {
+            return;
+        };
+        let pitch = clamp(event["pitch"].as_f64().unwrap_or(1.) * def["pitch"].as_f64().unwrap_or(1.), 0.22, 4.);
+        match &clip {
+            Some(clip) => self.file(e, voice, clip, t, pitch, false),
+            None => layers.iter().for_each(|a| self.layer(e, voice, a, t, pitch)),
+        }
+        if BUSES[bus] == "dialogue" || def["duck"] == true {
+            Self::duck(e, 0.34, t, t + clip.as_ref().map_or(0.69, |c| c.duration() / pitch));
+        }
+        self.counters.scheduled += 1;
+        let tick = event["tick"].as_u64().unwrap_or(self.tick as u64);
+        let pan = spatial(vector(&event["at"]), self.camera.as_ref(), 20.).pan;
+        self.remember(json!({"cue":id,"bus":BUSES[bus],"time":t,"tick":tick,"gain":gain,"pitch":pitch,"priority":priority,
+            "offsetSamples":offset,"clockSample":(t*48000.).round(),"eventSample":tick*800+offset,"pan":pan,
+            "file":if clip.is_some(){def["file"].clone()}else{Value::Null}}));
+    }
+    /// Route one batch of simulation events to cues at their own ticks.
+    pub fn events(&mut self, events: &[Value], tick: u32) {
+        self.with(|m, e| m.route(e, events, tick))
+    }
+    fn route(&mut self, e: &mut Engine, events: &[Value], tick: u32) {
+        let now = e.now();
+        let tick = tick as i64;
+        if let Some(g) = &mut self.graphs {
+            g.batch(events, tick, now, self.live);
+        } else if !events.is_empty() {
+            let mut first = tick;
+            for ev in events {
+                if let Some(t) = ev["tick"].as_i64().filter(|t| *t >= tick - 12 && *t < first) {
+                    first = t;
+                }
+            }
+            let span = (tick - first) as f64 / 60.;
+            let gap = self.epoch.map(|(t, time)| time + (tick - t) as f64 / 60. - now);
+            if gap.is_none_or(|gap| gap < span + 0.003 || gap > (span + 0.06).max(0.128)) {
+                self.epoch = Some((tick, now + (span + 0.009).max(0.042)));
+            }
+        }
+        for (i, ev) in events.iter().enumerate() {
+            let kind = ev["kind"].as_str().unwrap_or_default();
+            let mapping = self.config["events"].get(kind).cloned();
+            if kind != "audio" && mapping.is_none() {
+                continue;
+            }
+            self.counters.events += 1;
+            let event_tick = ev["tick"].as_i64().unwrap_or(tick);
+            let id = match ev["id"].as_str() {
+                Some(id) => id.to_string(),
+                None => format!("{event_tick}/{i}/{kind}/{}", match &ev["detail"] { Value::String(s) => s.clone(), other => other.to_string() }),
+            };
+            if self.seen.contains(&id) {
+                self.counters.duplicates += 1;
+                continue;
+            }
+            if self.seen.len() >= 768 {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id);
+            let data = match (&mapping, &ev["detail"]) {
+                (Some(mapping), _) if kind != "audio" => mapping.clone(),
+                (_, Value::String(text)) => match serde_json::from_str::<Value>(text) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.counters.dropped += 1;
+                        continue;
+                    }
+                },
+                (_, other) => other.clone(),
+            };
+            if let Some(min) = mapping.as_ref().and_then(|m| m["minTicks"].as_f64()) {
+                let last = self.last_cue.get(kind).copied();
+                if last.is_some_and(|last| event_tick >= last && ((event_tick - last) as f64) < min) {
+                    continue;
+                }
+                self.last_cue.insert(kind.into(), event_tick);
+            }
+            let truthy = |v: &Value| !(v.is_null() || *v == false || *v == 0 || *v == "");
+            if truthy(&data["parameter"]) || truthy(&data["stop"]) {
+                if !self.wants_graphs || !self.usable() {
+                    continue;
+                }
+                let mut control = data.clone();
+                control["tick"] = json!(event_tick);
+                control["clockTick"] = json!(tick);
+                if self.graphs.is_some() {
+                    self.graph_play(e, None, &control, now, false);
+                } else if self.graph_failure.is_some() || self.waiting.len() >= 32 {
+                    self.counters.dropped += 1;
+                } else {
+                    self.waiting.push((None, control, now));
+                }
+                continue;
+            }
+            let Some(cue) = data["cue"].as_str().filter(|c| source_id(c)) else {
+                self.counters.dropped += 1;
+                continue;
+            };
+            if truthy(&data["cursor"]) {
+                let def = &self.config["cues"][cue];
+                if data["action"] == "play" {
+                    if let Some(caption) = def["caption"].as_str() {
+                        self.captions.push((caption.into(), def["captionMs"].as_f64().unwrap_or(2000.)));
+                    }
+                }
+                continue;
+            }
+            let delta = (event_tick - tick) as f64 / 60.;
+            if delta < -0.2 {
+                self.counters.late += 1;
+                if let Some(mut g) = self.graphs.take() {
+                    g.late(self, cue, event_tick.max(0) as u64);
+                    self.graphs = Some(g);
+                }
+                continue;
+            }
+            let mut event = data.clone();
+            event["tick"] = json!(event_tick);
+            event["clockTick"] = json!(tick);
+            let cue = cue.to_string();
+            self.play_at(e, &cue, &event, now + clamp(0.026 + delta, 0.003, 0.26));
+        }
+    }
+    fn start_loops(&mut self, e: &mut Engine) {
+        let ids: Vec<u64> = self.active.iter().filter(|v| (v.looping && v.cursor.is_none()) || v.score).map(|v| v.id).collect();
+        for id in ids {
+            self.release(e, id, 0.);
+        }
+        let t = e.now() + 0.009;
+        self.running = true;
+        self.beds.clear();
+        if let Some(mut g) = self.graphs.take() {
+            g.start_loops(self, e, t);
+            self.graphs = Some(g);
+        }
+        self.tension = -1.;
+        let beds: Vec<(Value, bool)> = self.ambient.iter().map(|a| (a.clone(), false)).chain([(self.music.clone(), true)]).collect();
+        for (a, music) in beds {
+            let clip = a["file"].as_str().and_then(|f| self.files.get(f)).cloned();
+            let texture = if music { None } else { a["preset"].as_str().and_then(tables::texture) };
+            if clip.is_none() && texture.is_none() {
+                continue;
+            }
+            let level = clamp(a["gain"].as_f64().unwrap_or(1.), 0., 2.);
+            let name = a["file"].as_str().or(a["preset"].as_str()).unwrap_or_default();
+            let mut meta = Meta::new(0, name, if music { 0 } else { 1 }, level);
+            meta.priority = 5.;
+            meta.looping = true;
+            let Some(id) = self.voice(e, meta) else {
+                continue;
+            };
+            match (&clip, texture) {
+                (Some(clip), _) => self.file(e, id, clip, t, clamp(a["pitch"].as_f64().unwrap_or(1.), 0.4, 2.), true),
+                (None, Some(parts)) => self.texture(e, id, parts, t),
+                _ => {}
+            }
+            let rise = clamp(a["rise"].as_f64().unwrap_or(if a["preset"] == "crowd" { 1.6 } else { 0.38 }), -1., 3.);
+            self.beds.push((id, level, rise));
+        }
+        let style = self.music["preset"].as_str().filter(|p| tables::score(p).is_some());
+        let has_file = self.music["file"].as_str().is_some_and(|f| self.files.contains_key(f));
+        self.score = if has_file { None } else { style.map(String::from) };
+        if let Some(style) = &self.score {
+            let bpm = self.music["bpm"].as_f64().unwrap_or(tables::score(style).map_or(100., |s| s.bpm));
+            self.step = 30. / clamp(bpm, 35., 190.);
+            let seconds = self.tick as f64 / 60.;
+            self.beat = (seconds / self.step).ceil() as u64;
+            self.next = t + self.beat as f64 * self.step - seconds;
+        }
+    }
+    pub fn add_bed(&mut self, id: u64, level: f64, rise: f64) {
+        self.beds.push((id, level, rise));
+    }
+    /// Follow the latest published state: listener, tension, named voices
+    /// and the next steps of a built-in score.
+    pub fn update(&mut self, tick: u32, state: &Value) {
+        self.with(|m, e| {
+            m.tick = tick;
+            m.camera = match &state["camera"] {
+                Value::Null => None,
+                camera => Some(camera.clone()),
+            };
+            let tension = unit(state["tension"].as_f64());
+            if !m.running || !m.live {
+                return;
+            }
+            let t = e.now();
+            let rows = state["soundCursors"].as_object();
+            if rows.is_some() || !m.instances.is_empty() || !m.parked.is_empty() {
+                m.sync_cursors(e, rows, t);
+            }
+            if m.tension != tension {
+                for &(id, level, rise) in &m.beds {
+                    if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+                        v.gain.approach((level * (1. + tension * rise)) as f32, e.frame, 0.31);
+                    }
+                }
+                m.tension = tension;
+            }
+            if let Some(g) = &mut m.graphs {
+                g.listener(e, m.camera.as_ref(), t);
+            }
+            let placed: Vec<u64> = m.active.iter().filter(|v| v.at.is_some() && !v.ending).map(|v| v.id).collect();
+            for id in placed {
+                m.locate(e, id, 0.038);
+            }
+            let Some(style) = m.score.clone() else {
+                return;
+            };
+            if m.next < t - 0.11 {
+                m.next = t + 0.011;
+                m.counters.late += 1;
+            }
+            while m.next < t + 0.16 {
+                let transpose = clamp(m.music["transpose"].as_f64().unwrap_or(0.), -24., 24.);
+                let layers = tables::score_step(&style, m.beat, tension, transpose);
+                if !layers.is_empty() {
+                    let mut meta = Meta::new(0, &style, 0, clamp(m.music["gain"].as_f64().unwrap_or(1.), 0., 2.));
+                    meta.score = true;
+                    if let Some(id) = m.voice(e, meta) {
+                        let at = (t + 0.003).max(m.next);
+                        layers.iter().for_each(|layer| m.layer(e, id, layer, at, 1.));
+                    }
+                }
+                m.beat += 1;
+                m.next += m.step;
+            }
+        })
+    }
+    pub fn counters(&mut self) -> &mut Counters {
+        &mut self.counters
+    }
+    pub fn log(&mut self, row: Value) {
+        self.remember(row);
+    }
+    pub fn inspect(&mut self, output: &str) -> Value {
+        self.with(|m, e| {
+            let active: Vec<Value> = m
+                .active
+                .iter()
+                .map(|v| {
+                    let voice = e.voices.iter().find(|x| x.id == v.id);
+                    json!({"name":v.name,"bus":BUSES[v.bus],"gain":voice.map(|x|x.gain.value),"pan":voice.and_then(|x|x.placement.as_ref()).map(|p|p.pan.value),"layers":voice.map_or(0,|x|x.sources.len())})
+                })
+                .collect();
+            let files: Vec<Value> = m.files.iter().map(|(id, c)| json!({"id":id,"channels":c.channels,"frames":c.frames,"rate":c.rate,"bytes":c.channels*c.frames*4})).collect();
+            let state = if output != "running" { output } else if m.live { "running" } else { "suspended" };
+            json!({"state":state,"running":m.running,"events":m.counters.events,"scheduled":m.counters.scheduled,"dropped":m.counters.dropped,
+                "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":e.peak,"loudest":e.loudest,
+                "callbacks":e.callbacks,"reduction":e.reduction(),
+                "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(e.bus[i].value))).collect::<Map<String,Value>>(),
+                "master":e.master.value,"active":active,"files":m.files.keys().collect::<Vec<_>>(),"decodedFiles":files,
+                "voiceLimits":{"tracked":m.budget.0,"active":m.budget.1},"virtual":m.parked.values().collect::<Vec<_>>(),
+                "virtualizations":m.counters.parkings,"promotions":m.counters.promotions,"stolen":m.counters.stolen,"realignments":m.counters.realignments,
+                "instances":m.instances.iter().filter_map(|(id,v)|{let v=m.active.iter().find(|x|x.id==*v)?;let c=v.cursor.as_ref()?;
+                    Some(json!({"id":id,"cue":v.name,"generation":c["generation"],"revision":c["revision"],"startTick":c["tick"],"driftSeconds":v.drift}))}).collect::<Vec<_>>(),
+                "graphs":match (&m.graphs, m.wants_graphs) {
+                    (Some(g), _) => g.inspect(e, &m.active),
+                    (None, true) => json!({"ready":false,"waiting":m.waiting.len(),"error":m.graph_failure}),
+                    _ => Value::Null,
+                },
+                "decodePolicy":"source","outputRate":e.rate,"history":m.history,"errors":m.errors})
+        })
+    }
+}
+
+fn custom_layer(a: &Value) -> Layer {
+    let n = |key: &str, default: f64| a[key].as_f64().unwrap_or(default);
+    let hz = n("hz", 440.);
+    Layer {
+        wave: match a["wave"].as_str() {
+            Some("noise") => "noise",
+            Some("triangle") => "triangle",
+            Some("sawtooth") => "sawtooth",
+            Some("square") => "square",
+            _ => "sine",
+        },
+        hz,
+        end: n("end", hz),
+        duration: n("duration", 0.2),
+        gain: n("gain", 0.13),
+        start: n("start", 0.),
+        attack: n("attack", 0.005),
+        pan: n("pan", 0.),
+        q: n("q", 1.),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_source_to_the_right_pans_right_and_fades_with_distance() {
+        let camera = json!({"eye":[0,0,0],"target":[0,0,-1]});
+        let near = spatial(Some([1., 0., -1.]), Some(&camera), 20.);
+        let far = spatial(Some([40., 0., -40.]), Some(&camera), 20.);
+        assert!(near.pan > 0.6 && far.gain < near.gain && far.hz < near.hz);
+        let behind = spatial(Some([0., 0., 5.]), Some(&camera), 20.);
+        let ahead = spatial(Some([0., 0., -5.]), Some(&camera), 20.);
+        assert!(behind.gain < ahead.gain && behind.hz < ahead.hz && behind.pan.abs() < 1e-9);
+        assert_eq!(spatial(None, Some(&camera), 20.).gain, 1.);
+    }
+    #[test]
+    fn pcm16_keeps_its_frames_and_rate() {
+        let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x22\x56\0\0\x88\x58\x01\0\x04\0\x10\0data\x08\0\0\0".to_vec();
+        wav.extend_from_slice(&[0, 0x40, 0, 0xC0, 0xFF, 0x7F, 0, 0x80]);
+        let clip = decode_pcm(&wav, 1 << 20).unwrap();
+        assert_eq!((clip.channels, clip.rate, clip.frames), (2, 22050., 2));
+        assert_eq!(clip.data, [0.5, -0.5, 32767. / 32768., -1.]);
+        assert!(decode_pcm(&wav[..40], 1 << 20).is_err());
+    }
+    #[test]
+    fn an_overlay_keeps_authored_file_cues() {
+        let base = json!({"cues":{"hit":{"file":"hit"},"beep":"beep"},"music":{"preset":"pulse"}});
+        let merged = audio_config(&base, &json!({"cues":{"tap":"click"},"music":{"file":"song"}}));
+        assert_eq!(merged, json!({"cues":{"hit":{"file":"hit"},"tap":"click"},"music":{"file":"song"}}));
+        assert_eq!(audio_config(&base, &Value::Null), base);
+    }
+}

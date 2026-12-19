@@ -59,6 +59,40 @@ impl View{
     if pixels>79.{0}else if pixels>29.{1}else{2}
  }
 }
+/// Every camera that draws one presentation. Scene extraction runs once for
+/// all of them: it keeps what any view sees and refines for the view that sees
+/// it largest, so one cast, one model list and one set of previous poses serve
+/// every view. With a single view each query is that view's own answer.
+#[derive(Clone,Copy)]
+pub struct Sight<'a>(&'a [View]);
+impl<'a> From<&'a View> for Sight<'a>{
+ fn from(view:&'a View)->Self{Self(std::slice::from_ref(view))}
+}
+impl<'a> Sight<'a>{
+ /// `views` must not be empty.
+ pub fn new(views:&'a [View])->Self{assert!(!views.is_empty());Self(views)}
+ pub fn views(&self)->&'a [View]{self.0}
+ pub fn first(&self)->&'a View{&self.0[0]}
+ pub fn visible(&self,p:Vec3,r:f32)->bool{self.0.iter().any(|v|v.visible(p,r))}
+ /// Distance to the closest eye, whether or not that view faces the point.
+ pub fn distance(&self,p:Vec3)->f32{self.0.iter().map(|v|v.eye.distance(p)).fold(f32::MAX,f32::min)}
+ pub fn distance_squared(&self,p:Vec3)->f32{self.0.iter().map(|v|v.eye.distance_squared(p)).fold(f32::MAX,f32::min)}
+ /// The view in which a bounding sphere projects largest. Views that see the
+ /// sphere win over views that do not.
+ pub fn nearest(&self,p:Vec3,r:f32)->&'a View{
+    let mut best=&self.0[0];
+    if self.0.len()>1{
+        let score=|v:&View|(v.visible(p,r),v.px/v.eye.distance(p).max(0.1));
+        let mut top=score(best);
+        for v in &self.0[1..]{
+            let s=score(v);
+            if (s.0&&!top.0)||(s.0==top.0&&s.1>top.1){best=v;top=s}
+        }
+    }
+    best
+ }
+ fn tier(&self,p:Vec3)->usize{self.0.iter().map(|v|v.tier(p)).min().unwrap()}
+}
 impl Cast{
  #[cfg(target_arch="wasm32")]
  pub(crate) fn inspection_rig(&self,kind:usize)->Option<&ensemble::Info>{
@@ -97,7 +131,7 @@ impl Cast{
     self.lod[tier]+=1;self.submitted+=1;
  }
  #[allow(clippy::too_many_arguments)]
- pub fn prepare(&mut self,terrain:&world::Terrain,s:&State,view:View,time:f32,alpha:f32,reset:bool,selection:&[usize],audit:bool){
+ pub fn prepare(&mut self,terrain:&world::Terrain,s:&State,view:Sight<'_>,time:f32,alpha:f32,reset:bool,selection:&[usize],audit:bool){
     self.history.begin(s.tick,alpha,time,reset,self.realtime);
     self.proxies.clear();self.marks.clear();self.lod=[0;3];self.units=[0;RIG_TYPES];self.submitted=0;
     for batch in &mut self.batches{batch.clear()}
@@ -149,7 +183,7 @@ impl Cast{
        let in_view=view.visible(p+Vec3::Y*1.53,if horse{2.44}else{1.76});
        let alive=u.alive();
        let show=alive||s.tick.saturating_sub(u.out_at)<=36;
-       let draw=show&&(in_view||p.distance_squared(view.eye)<8100.);
+       let draw=show&&(in_view||view.distance_squared(p)<8100.);
        let selected=selection.contains(&u.group)as u32 as f32;
        let status=if u.last_hit>0{(1.-s.tick.saturating_sub(u.last_hit)as f32*0.105).max(0.)}else{0.};
        let data=vec4(0.,seed,selected,status);
@@ -284,7 +318,7 @@ impl Cast{
     for frame in 0..200{
       let t=frame as f32/200.;let eye=vec3(-10.,1.59+50.*(t*TAU).cos().abs(),30.);
       let view=View{eye,clip:Mat4::perspective_rh(0.85,1.78,0.08,350.)*Mat4::look_at_rh(eye,Vec3::ZERO,Vec3::Y),px:760.,compact:false};
-      actors.prepare(p.game.terrain(),&run.state,view,t*10.,0.8,frame==0,&[],true);
+      actors.prepare(p.game.terrain(),&run.state,(&view).into(),t*10.,0.8,frame==0,&[],true);
       assert_eq!(actors.units,[160,40,40,8,24]);
       assert!(actors.seat_drift<0.001&&actors.foot_error<0.002);
       for (k,count) in tiers.iter_mut().enumerate(){*count+=actors.lod[k]}
@@ -293,13 +327,43 @@ impl Cast{
     }
     assert!(tiers.iter().all(|n|*n>0));println!("tier samples {tiers:?}")
  }
+ #[test]fn sight_keeps_what_any_view_sees_and_refines_for_the_largest(){
+    let look=|eye:Vec3,to:Vec3,px:f32|View{eye,clip:Mat4::perspective_rh(0.85,1.78,0.08,350.)*Mat4::look_at_rh(eye,to,Vec3::Y),px,compact:false};
+    let west=look(vec3(-40.,2.,0.),vec3(-80.,2.,0.),760.);
+    let east=look(vec3(40.,2.,0.),vec3(80.,2.,0.),760.);
+    let p=vec3(60.,2.,0.);
+    // One view answers for itself, bit for bit.
+    let alone=Sight::from(&west);
+    assert!(std::ptr::eq(alone.nearest(p,1.),&west));
+    assert_eq!(alone.visible(p,1.),west.visible(p,1.));
+    assert_eq!(alone.distance(p).to_bits(),west.eye.distance(p).to_bits());
+    assert_eq!(alone.distance_squared(p).to_bits(),west.eye.distance_squared(p).to_bits());
+    assert_eq!(alone.tier(p),west.tier(p));
+    let views=[west,east];
+    let both=Sight::new(&views);
+    assert!(!west.visible(p,1.)&&east.visible(p,1.)&&both.visible(p,1.));
+    assert!(std::ptr::eq(both.nearest(p,1.),&views[1]));
+    assert_eq!(both.distance(p),20.);
+    assert_eq!(both.tier(p),east.tier(p));
+    // A view that faces the point wins over a closer one that looks away.
+    let behind=vec3(-30.,2.,0.);
+    let facing=look(vec3(60.,2.,0.),behind,760.);
+    let pair=[west,facing];
+    assert!(!west.visible(behind,1.)&&facing.visible(behind,1.));
+    assert!(std::ptr::eq(Sight::new(&pair).nearest(behind,1.),&pair[1]));
+    assert_eq!(Sight::new(&pair).distance(behind),10.);
+    // Seen by neither, the larger projection decides.
+    let hidden=vec3(0.,2.,300.);
+    let sharp=View{px:2000.,..west};
+    let two=[east,sharp];
+    assert!(!Sight::new(&two).visible(hidden,1.));
+    assert!(std::ptr::eq(Sight::new(&two).nearest(hidden,1.),&two[1]));
+ }
 }
 // The interactive player estimates stride at presentation time. A film instead
 // steps this same solver once at each authoritative tick, independent of camera
 // count, shutter samples, seeking and GPU speed. Store only compact clip state.
-#[cfg(target_arch="wasm32")]
 pub(super) struct FilmPose(Vec<Motion>);
-#[cfg(target_arch="wasm32")]
 impl Cast {
     pub(super) fn film_key(&mut self,state:&State)->FilmPose{
         if let Some(w)=&state.walker{
@@ -321,7 +385,6 @@ impl Cast {
         }
     }
 }
-#[cfg(target_arch="wasm32")]
 impl FilmPose{
     pub(super) fn bytes(&self)->usize{self.0.len()*std::mem::size_of::<Motion>()}
 }

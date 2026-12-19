@@ -14,6 +14,8 @@ pub struct Overlay {
     plane: Option<interface::plane::Plane>,
     pub projection: [f32; 16],
     pub(crate) depth_offset: [f32; 2],
+    /// Run the interface without drawing it, as for a headset frame.
+    pub(crate) hidden: bool,
     pub plane_report: Value,
     atlas: Atlas,
     pipeline: w::RenderPipeline,
@@ -134,6 +136,7 @@ impl Overlay {
             last: String::new(),
             events: vec![],
             has_input: false,
+            hidden: false,
             result: String::new(),
             srgb: matches!(
                 format,
@@ -150,8 +153,7 @@ impl Overlay {
     fn prepare(&mut self, game: &Game, projection: [f32; 16], alpha: f32) -> JsResult<()> {
         let inputs = self.events.len();
         if let Err(error) = self.prepare_ui(game, projection, alpha, None) {
-            let reason = error
-                .as_string()
+            let reason = crate::fault_text(&error)
                 .unwrap_or_else(|| "UI frame failed".into());
             let Some(rejection) = self.surface.rollback(reason) else {
                 return Err(error);
@@ -308,7 +310,7 @@ impl Overlay {
                 },
             );
         }
-        if !self.atlas.quads.is_empty() {
+        if !self.atlas.quads.is_empty() && !self.hidden {
             let pipeline = if self.atlas.panels.is_empty() {
                 &self.pipeline
             } else {

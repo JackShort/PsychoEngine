@@ -1,7 +1,7 @@
 use anyhow::{Result,Context,ensure,bail};
 use engine::{error::{self,Args},jobs,mcp::Bridge,pack,project,registry::{self,read_file},service::{Service,GRANTS},transport::{self,Client}};
 use serde_json::{Value,json};
-use std::{io::{self,Write},path::{Path,PathBuf},env};
+use std::{fs,io::{self,Write},path::{Path,PathBuf},env};
 
 mod fork;
 mod installation;
@@ -238,8 +238,30 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             }
             let output=data.opt("output").unwrap_or(if op=="cook"{"dist/core"}else{"dist/web"});
             let folder=project::local(&root,output)?;
+            let target=data.opt("target").unwrap_or("web");
+            ensure!(op=="export"&&matches!(target,"web"|"webgpu"|"native")||target=="web","target must be web or native");
             let mut result=if op=="cook"{
                 project::cook_for(&p,&root,&folder)?
+            }else if target=="native"{
+                // The same sealed build as the web export, staged beside the
+                // destination and packed with the desktop player.
+                let player=pack::native_player()?;
+                ensure!(!folder.exists(),"destination exists. Choose an unused directory");
+                let staged=project::local(&root,&format!("{}.web",output.trim_end_matches('/')))?;
+                ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
+                let web=pack::export_for_with_options(&p,&root,&staged,pack::ExportOptions::default())?;
+                fs::create_dir_all(&folder)?;
+                let options=pack::NativeOptions{
+                    icon:data.opt("icon").map(|icon|fs::read(project::local(&root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
+                    app:data["app"]==true||data["app"]=="true",
+                };
+                let made=pack::export_native(&staged,&folder,&player,&options);
+                fs::remove_dir_all(&staged)?;
+                let mut out=made.inspect_err(|_|{let _=fs::remove_dir_all(&folder);})?;
+                out["executable"]=json!(folder.join(out.text("executable")?));
+                if let Some(app)=out.opt("app").map(|a|folder.join(a)){out["app"]=json!(app)}
+                out["build"]=web["build"].clone();
+                out
             }else{
                 let options=pack::ExportOptions::from_args(&data)?;
                 let mut result=pack::export_for_with_options(&p,&root,&folder,options)?;
