@@ -26,7 +26,7 @@ fn ground_reflectance(xz:vec2f)->vec3f{
 fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
     var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
     // Traced models replace the boxes that stand for them, which keep
-    // a negative emission. Lamp visibility still reads every box.
+    // a negative emission.
     let traced=mesh_enabled(MESH_PROBES);
     if f.trail.w<.5&&d.y<-.003{
         let t=(floor_at(o.xz)-o.y)/d.y;
@@ -73,7 +73,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
         i++;
     }
     if traced{
-        let m=mesh_trace(o,d,.009,h.d,f.mesh.w);
+        let m=mesh_trace(o,d,.009,h.d,f.mesh.w,false);
         if m.t<h.d{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true);}
     }
     return h;
@@ -91,7 +91,7 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        // A covered box stands for a traced mesh, which may be hollow. Leave
        // the probe unless a ray from it leaves the mesh through a back face.
        if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
-          let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w);
+          let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
           if m.t>=1e4||m.front{i++;continue;}
        }
        if a.hi.w>=.999{

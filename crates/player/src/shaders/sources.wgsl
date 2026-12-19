@@ -148,7 +148,8 @@ fn lamp_soft(view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f
 }
 // Visibility of lamp `index` from `p`. A mapped face with a view reads the
 // atlas; `soft` allows the contact-hardening filter, which fog and probe
-// updates skip. Everything else traces the proxy hierarchy.
+// updates skip. Everything else traces the proxy hierarchy, and the traced
+// triangles where they cover proxies.
 fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool)->f32{
     let mode=oe_face_entries(index)>>24u;
     if mode==2u{return 1.;}
@@ -176,6 +177,5 @@ fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool)->f32{
         }
     }
     let start=p+n*.025;
-    let delta=origin-start;
-    return oe_proxy_visibility(start,delta,oe_inverse_ray(delta)).value;
+    return traced_proxy_visibility(start,origin-start);
 }

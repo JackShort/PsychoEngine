@@ -205,6 +205,7 @@ pub const TRACE_BASE:u32=rigid::ROWS as u32;
 /// Uses of the traced geometry in `Frame::mesh`.
 pub const TRACE_PROBES:u32=1;
 pub const TRACE_REFLECTIONS:u32=2;
+pub const TRACE_LAMPS:u32=4;
 pub struct Transport{
  rigid:rigid::Records,pub traced:Traced,
  pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
@@ -356,7 +357,7 @@ impl Transport{
     self.traced.active=trace;
     f.mesh[0]=rigid::ROWS as u32;
     f.mesh[1]=if trace{self.traced.tree}else{0};
-    f.mesh[2]=if trace{TRACE_PROBES|TRACE_REFLECTIONS}else{0};
+    f.mesh[2]=if trace{TRACE_PROBES|TRACE_REFLECTIONS|TRACE_LAMPS}else{0};
     let relight=self.bright!=lights;
     if relight||changed{
         self.history=4;

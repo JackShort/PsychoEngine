@@ -1,0 +1,130 @@
+// Traced static geometry. A tree of placed models sits in the occluder
+// buffer after the box rows, and each model has a triangle tree of its own.
+// Both are stackless: a missed node jumps to the row after its subtree.
+// art::trace builds the rows and keeps a CPU copy of this traversal.
+// f.mesh: first row, rows of the instance tree, uses (1 probes, 2
+// reflections, 4 lamp shadows), visit limit per probe ray. The walk sits
+// with the native light sources, whose lamp visibility uses it; trace.wgsl
+// lights what it finds.
+struct MeshHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,front:bool}
+const MESH_PROBES=1u;
+const MESH_REFLECTIONS=2u;
+const MESH_LAMPS=4u;
+fn mesh_enabled(use_bit:u32)->bool{return f.mesh.y>0u&&(f.mesh.z&use_bit)!=0u;}
+fn mesh_inverse(d:vec3f)->vec3f{return 1./select(vec3f(1e-12),d,abs(d)>vec3f(1e-12));}
+fn mesh_slab(r:OESceneNode,o:vec3f,inv:vec3f)->vec2f{
+    let a=(r.lo.xyz-o)*inv;let b=(r.hi.xyz-o)*inv;
+    let c=min(a,b);let e=max(a,b);
+    return vec2f(max(c.x,max(c.y,c.z)),min(e.x,min(e.y,e.z)));
+}
+// Nearest triangle along o + t d for t in (tmin, tmax). `limit` bounds the
+// nodes and triangle leaves visited. A ray that runs out reports what it
+// found so far. A `shadow` ray returns the first surface it meets from
+// outside and passes through the back of a closed one, which is the inside
+// of a solid around its origin.
+fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
+    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true);
+    let inv=mesh_inverse(d);
+    var i=f.mesh.x;
+    let end=f.mesh.x+f.mesh.y;
+    var visits=0u;
+    loop{
+        if i>=end||visits>=limit{break;}
+        visits++;
+        let node=nodes[i];
+        let s=mesh_slab(node,o,inv);
+        if s.x>h.t||s.y<max(s.x,0.){i=u32(node.lo.w);continue;}
+        if node.hi.w==0.{i++;continue;}
+        // An instance: its inverse world rows, then tint, emission and tree.
+        let m=nodes[i+1u];
+        let info=nodes[i+2u];
+        let lo=vec3f(dot(m.lo,vec4f(o,1.)),dot(m.hi,vec4f(o,1.)),dot(m.reflectance,vec4f(o,1.)));
+        let ld=vec3f(dot(m.lo.xyz,d),dot(m.hi.xyz,d),dot(m.reflectance.xyz,d));
+        let linv=mesh_inverse(ld);
+        var j=u32(info.hi.x);
+        let stop=u32(info.hi.y);
+        loop{
+            if j>=stop||visits>=limit{break;}
+            visits++;
+            let n=nodes[j];
+            let q=mesh_slab(n,lo,linv);
+            if q.x>h.t||q.y<max(q.x,0.){j=u32(n.lo.w);continue;}
+            let count=u32(n.hi.w);
+            if count==0u{j++;continue;}
+            for(var k=1u;k<=count;k++){
+                let t=nodes[j+k];
+                let e1=t.hi.xyz;let e2=t.reflectance.xyz;
+                let pv=cross(ld,e2);
+                let det=dot(e1,pv);
+                if abs(det)<1e-14{continue;}
+                let id=1./det;
+                let tv=lo-t.lo.xyz;
+                let u=dot(tv,pv)*id;
+                if u<0.||u>1.{continue;}
+                let qv=cross(tv,e1);
+                let v=dot(ld,qv)*id;
+                if v<0.||u+v>1.{continue;}
+                let hit=dot(e2,qv)*id;
+                if hit<=tmin||hit>=h.t{continue;}
+                // The back of an open surface is not the inside of a solid.
+                let front=det>0.||t.hi.w>=1.;
+                if shadow{
+                    if front{h.t=hit;return h;}
+                    continue;
+                }
+                let local=cross(e1,e2);
+                let world=m.lo.xyz*local.x+m.hi.xyz*local.y+m.reflectance.xyz*local.z;
+                let unit=world*inverseSqrt(max(dot(world,world),1e-30));
+                h.t=hit;
+                h.n=select(-unit,unit,det>0.);
+                h.front=front;
+                h.albedo=vec3f(fract(t.lo.w),fract(t.hi.w),t.reflectance.w)*info.lo.xyz;
+                h.emission=floor(t.lo.w)/16.+info.lo.w;
+            }
+            j=u32(n.lo.w);
+        }
+        i=u32(node.lo.w);
+    }
+    return h;
+}
+// Lamp visibility along the segment from `a` to `a + delta` where traced
+// triangles stand in for the box proxies they cover: the proxy walk of
+// oe_proxy_visibility without those boxes, then a shadow ray from the lamp.
+// Like the walk, which skips a box around either end, the ray passes out
+// of a closed housing around the lamp.
+fn traced_proxy_visibility(a:vec3f,delta:vec3f)->f32{
+    let inv=oe_inverse_ray(delta);
+    if !mesh_enabled(MESH_LAMPS){return oe_proxy_visibility(a,delta,inv).value;}
+    var transmission=1.;
+    var i=0u;
+    let count=oe_occluder_count();
+    for(var step=0u;step<oe_visit_limit;step++){
+        if i>=count{break;}
+        let node=oe_occluder(i);
+        let x=(node.lo.xyz-a)*inv;
+        let y=(node.hi.xyz-a)*inv;
+        let l=min(x,y);let u=max(x,y);
+        let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
+        if (entry>.997)|(exit<max(.005,entry)){i=u32(node.lo.w);continue;}
+        i++;
+        // A covered leaf keeps a negative emission.
+        if node.hi.w>0.&&node.reflectance.w<0.{continue;}
+        if node.hi.w>=2.{
+            let row=oe_occluder(count+u32(node.hi.w)-2u);
+            let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
+            let ray=delta*basis;
+            let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
+            let q=((.5*(node.lo.xyz+node.hi.xyz)-a)*basis)*inverse;
+            let w=vec3f(row.lo.w,row.hi.w,row.reflectance.w)*abs(inverse);
+            let lo=q-w;let hi=q+w;
+            let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));
+            if (near>.002)&(near<=.997)&(far<.998)&(far>=max(.005,near)){return 0.;}
+        }else if (entry>.002)&(exit<.998){
+            transmission*=1.-node.hi.w;
+            if transmission<=.001{return 0.;}
+        }
+    }
+    let len=length(delta);
+    if len>.01&&mesh_trace(a+delta,-delta/len,.002,len-.002,u32(f.mesh_reach.w),true).t<len-.002{return 0.;}
+    return transmission;
+}
