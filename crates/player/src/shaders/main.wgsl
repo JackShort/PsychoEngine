@@ -1419,8 +1419,11 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        // A relief map on skin holds how far light scatters under the texel,
        // as a share of the family's distance, and the cavity of pores and
        // creases, which dims the highlight further.
-       let link=select(0u,relief_link(kind-64u),model_slot&&kind<192u);
-       if (link&255u)>0u&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{
+       // Only a textured piece has a link: select() would read past the
+       // table for an untextured one.
+       var link=0u;
+       if model_slot&&kind<192u&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{link=relief_link(kind-64u);}
+       if (link&255u)>0u{
            let held=baked((link&255u)-1u,v.uv,max(length(ds),length(dt)));
            skin_reach=held.base.b;
            cavity*=held.metal;
