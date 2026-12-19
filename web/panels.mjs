@@ -122,7 +122,7 @@ export class Panels{
        }
        el.append(field);box.append(el)
     }
-    input('Graphics','profile',[['auto','Automatic'],['standard','Standard'],['compact','Compact']],setQuality)
+    input('Graphics','profile',[['auto','Automatic'],['standard','Standard'],['compact','Compact'],['mobile','Mobile']],setQuality)
     input('Render scale','scale',[['auto','Adaptive'],['1','100%'],['0.85','85%'],['0.7','70%'],['0.58','58%']])
     input('Frame rate','frameLimit',[['auto','Adaptive'],['30','30 Hz'],['60','60 Hz'],['90','90 Hz'],['120','120 Hz']])
     input('Field of view','fov',{min:36,max:71,step:1})

@@ -12,7 +12,11 @@ function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
 const preferred=preference('game.renderer.profile')
-const profile=['compact','standard'].includes(preferred)?preferred:innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
+// small screen whose primary pointer is coarse and cannot hover counts too.
+// Tablets, touch laptops and desktops keep the earlier automatic choice.
+const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
+const profile=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
 const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
@@ -70,7 +74,7 @@ function fatal(message){
   console.error(lastError)
 }
 function size(){
-  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile==='compact'
+  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile!=='standard'
   const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
   const scene=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
   const width=Math.round(w*ratio),height=Math.round(h*ratio)

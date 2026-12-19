@@ -18,12 +18,21 @@ const preferences = {
   ...local.get('banner-preferences',{})
 }
 const time = t => Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')
-const profile = preferences.profile==='auto' ? (navigator.hardwareConcurrency<=4||innerWidth<748?'compact':'standard'):preferences.profile
+// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
+// small screen whose primary pointer is coarse and cannot hover counts too.
+// Tablets, touch laptops and desktops keep the earlier automatic choice.
+const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
+const automatic=()=>phone()?'mobile':navigator.hardwareConcurrency<=4||innerWidth<748?'compact':'standard'
+// Mobile shares Compact's content, frame rate and display size, renders
+// fewer internal pixels and leaves out the lens passes.
+const reduced=quality=>quality==='compact'||quality==='mobile'
+const scaleFor=quality=>quality==='mobile'?.8:quality==='compact'?.85:.90
+const profile = preferences.profile==='auto' ? automatic():preferences.profile
 const canvas=$('valley')
 const modal=$('modal')
 const world={
   mode:'loading',hud:null,positions:null,seat:0,choice:0,watchSide:0,speed:1,paused:false,selected:[],queued:false,
-  sequences:0,latest:0,build,quality:profile,settings:preferences,scale:profile==='compact'?.85:.90,
+  sequences:0,latest:0,build,quality:profile,settings:preferences,scale:scaleFor(profile),
   recovering:false,suspended:false,events:[],seen:new Set(),pending:new Set(),game:null,tip:'',identify:null,
   camera:new CameraRig(),sound:new Sound(preferences),history:[],records:{},recording:null,review:null,resultsShown:false,
   get human(){return this.hud&&this.hud.seat!==255&&this.mode==='game'},
@@ -50,7 +59,7 @@ function observeGraphics(samples){
 }
 function cadence(active){
    if(!active)return 30
-   const compact=world.quality==='compact'
+   const compact=reduced(world.quality)
    if(preferences.frameLimit!=='auto')return [30,60,90,120].includes(Number(preferences.frameLimit))?Number(preferences.frameLimit):60
    const budget=compact?24:Math.max(7.3,displayMs)
    if(displayMs>11.7||gpuMs==null||gpuMs>budget*1.05)highRefresh=false
@@ -108,10 +117,10 @@ function prefs(){
 }
 function setQuality(profile){
   preferences.profile=profile
-  const next=profile==='auto'?(innerWidth<748||navigator.hardwareConcurrency<=4?'compact':'standard'):profile
+  const next=profile==='auto'?automatic():profile
   if(next!==world.quality){
     world.quality=next;world.recovering=true
-    world.scale=next==='compact'?.85:.90
+    world.scale=scaleFor(next)
     toast('Changing graphics quality…',6500)
     resize()
     post('quality',{quality:next})
@@ -489,7 +498,7 @@ function frame(now) {
   if(menuView&&!preferences.motion)menuTime+=Math.min(.1,delta)
   if(!menuView&&world.rate&&delta>0){
      if(preferences.scale==='auto'){
-        const goal=Math.min(targetFps,world.quality==='compact'?30:60)
+        const goal=Math.min(targetFps,reduced(world.quality)?30:60)
         slow=delta>1.45/goal||gpuMs>864/goal?slow+1:Math.max(0,slow-1)
         fast=delta<1.14/goal&&gpuMs!=null&&gpuMs<493/goal?fast+1:0
         if(slow>16&&world.scale>.59){world.scale=Math.max(.58,world.scale-.093);slow=0}

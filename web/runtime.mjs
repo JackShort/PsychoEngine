@@ -6,6 +6,14 @@ const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, tr
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
 // Optional host overrides forwarded to Renderer.connect, such as {textures:'astc'}.
 let rendererOptions
+// Mobile is Compact's content (256 px materials, no extra detail or photographed
+// sky) with smaller renderer targets. Standard and Compact pass no tier, so
+// their Renderer.connect call is the same as before the Mobile tier existed.
+const reduced=()=>quality==='compact'||quality==='mobile'
+const connectOptions=()=>{
+  const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions
+  return options&&JSON.stringify(options)
+}
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
@@ -230,7 +238,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight,rendererOptions&&JSON.stringify(rendererOptions))
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions())
   if (generation !== loadGeneration) { next.free(); return }
   if(interfacePack){
     next.interface_load(interfacePack)
@@ -247,15 +255,15 @@ async function connect() {
   mustRefresh = true
 }
 function queueMaterials(resident){
-  const edge=quality==='compact'?256:512
+  const edge=reduced()?256:512
   const layers=scenery.materials||[]
   materialRequests=[]
-  backgroundRequest=!!(skyMap?.length && quality!=='compact' && scenery.backgroundWidth)
+  backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
   for(const layer of layers){
     if(!(resident?.[layer.slot]>=edge))
       materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags})
   }
-  if(quality!=='compact')for(const layer of layers){
+  if(!reduced())for(const layer of layers){
     if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
       materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags})
   }

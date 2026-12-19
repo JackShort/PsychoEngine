@@ -232,6 +232,9 @@ try{
       else await offlineAudio(page)
       assert.deepEqual(errors,[])
       assert.deepEqual(outside,[])
+      // Automatic quality: a touch phone gets the Mobile tier, a desktop window never
+      // does. The precision run switches to Compact by hand above.
+      if(style!=='precision')assert.equal(info.quality==='mobile',small,style+' picked '+info.quality)
       console.log('PASS',style,info.width+'x'+info.height,info.quality)
     }catch(e){
       console.error((await page.locator('body').innerText()).slice(-540))

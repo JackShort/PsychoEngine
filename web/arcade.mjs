@@ -29,8 +29,15 @@ const settingsKey='arcade.preferences.1'
 const prefs={...defaults,keys:{}}
 const savedPrefs=storage.read(settingsKey)
 for(const [k,v] of Object.entries(defaults))if(typeof savedPrefs?.[k]===typeof v)prefs[k]=savedPrefs[k]
-const profile=()=>['standard','compact'].includes(prefs.quality)?prefs.quality:
+// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
+// small screen whose primary pointer is coarse and cannot hover counts too.
+// Tablets, touch laptops and desktops keep the earlier automatic choice.
+const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
+const profile=()=>['standard','compact','mobile'].includes(prefs.quality)?prefs.quality:phone()?'mobile':
   innerWidth<740||navigator.hardwareConcurrency<=4||navigator.maxTouchPoints>0&&innerHeight<680?'compact':'standard'
+// Mobile shares Compact's content, frame rate and display size, renders
+// fewer internal pixels and leaves out the lens passes.
+const reduced=()=>quality==='compact'||quality==='mobile'
 let quality=profile(),width,height,scale
 let worker,game,config,ui={},hud,sim,input,display,audio,menuCamera
 let cameraArm
@@ -554,10 +561,10 @@ function configure(data){
 }
 function resize(){
   const w=Math.max(innerWidth,1),h=Math.max(innerHeight,1)
-  const compact=quality==='compact'
+  const compact=reduced()
   const ratio=Math.min(devicePixelRatio,(compact?1280:1920)/Math.max(w,h),(compact?720:1080)/Math.min(w,h))
   width=Math.max(1,Math.round(w*ratio));height=Math.max(1,Math.round(h*ratio))
-  scale=compact?.74:.84
+  scale=quality==='mobile'?.7:compact?.74:.84
   display?.resize(w,h,compact)
   fitTitle()
   cut=true;metrics.resizes++
@@ -681,7 +688,7 @@ function frame(t){
   input?.poll()
   if(!ready||frameJob||operation||replay?.seek)return
   const active=playing()
-  const fps=active?(quality==='compact'?30:60):titleScreen()?30:12
+  const fps=active?(reduced()?30:60):titleScreen()?30:12
   if(deadline&&t<deadline-.65)return
   // Align requests to the display interval without slowing 60 Hz simulation
   // on a non-multiple refresh rate. At most one frame is in flight.

@@ -1,6 +1,6 @@
 # Mobile reach
 
-This page covers what the player does for phones and tablets: material block compression, which is chosen per device.
+This page covers what the player does for phones and tablets: [material block compression](#material-block-compression), which is chosen per device, and a [Mobile quality tier](#quality-tiers).
 
 Everything here was verified in desktop Chromium on an Apple silicon Mac, using device emulation and DevTools CPU throttling. No phone or tablet was attached. [What has not been run on a real device](#not-yet-run-on-a-real-device) lists the gaps.
 
@@ -101,11 +101,60 @@ Synthetic tile with albedo and response maps, at the edges the optional Standard
 
 ASTC takes 6–19% longer than BC7, and ETC2 40–55% longer. At ×6, a phone on the 256 edge would spend about 2.2 s encoding ASTC for the demo's 29 layers, in steps of roughly 75 ms each. Each step occupies the render worker for four to five frames at 60 Hz while materials stream in. Cooking blocks at build time would remove this cost. It would also add one stream per format to every build. This track does not decide that trade.
 
+## Quality tiers
+
+The player has three quality tiers. Standard and Compact are the two profiles that existed before this page, and their values are unchanged. Mobile starts from Compact and reduces what costs a phone GPU the most.
+
+| | Standard | Compact | Mobile |
+|---|---|---|---|
+| Material arrays | 512 px | 256 px | 256 px |
+| Optional 1K and 2K detail, photographed sky | Yes | No | No |
+| Sun cascades, two maps | 2048² | 1024² | 768² |
+| Volumetric fog grid | 120 × 68 × 48 | 72 × 40 × 32 | 48 × 28 × 24 |
+| Internal resolution | Host scale | Host scale | Host scale, at most 0.8 and 960 × 540 pixels |
+| Bokeh depth of field, motion blur | Yes | Yes | No. Targets shrink to one texel |
+| Bloom, auto exposure, grade | Yes | Yes | Yes |
+| SSR, cloud, fog and GI step counts | Standard | Compact | Compact |
+| Host frame rate target | 60 Hz | 30 Hz | 30 Hz |
+
+Mobile sets the same shader flag as Compact, so it adds no shader variant and compiles nothing extra. When a tier has no lens effects, the frame renders as it would for a game without a camera lens: the depth of field and motion blur passes never run, and the shader's inexpensive focus blur remains.
+
+### Choosing a tier
+
+Each page picks the tier when it starts, and players can change it.
+
+- **Automatically.** A phone gets Mobile: either Android reports `navigator.userAgentData.mobile`, or the primary pointer is coarse and cannot hover and the shorter screen side is under 600 CSS pixels, which covers iPhone. Tablets, touch laptops and desktops fall through to the earlier rule, so they get Standard or Compact exactly as before.
+- **By hand.** The army battle page's (`index.html`) Settings → Graphics list and the arcade page's Quality list both offer Mobile. The journey and portable pages read `localStorage['game.renderer.profile']`, which can be `standard`, `compact` or `mobile`. The embed API accepts `quality: 'mobile'` and `setQuality('mobile')`.
+- **In the renderer.** The worker passes `{"tier":"mobile"}` in the optional trailing JSON argument of `Renderer.connect`. Without that field, the `compact` argument picks Standard or Compact exactly as before. The device report has a `tier` object listing every value above, and `profile` reads `mobile`.
+
+### Desktop unchanged
+
+`tests/quality-tier.mjs` renders one deterministic shot in two players and compares them. The shot is the demo at 1366 × 632 with a moving camera, temporal jitter, the scene's grade, and a lens that turns on bokeh depth of field and motion blur. The reference player was built from `a8d651e`, before this track. The candidate has the texture formats and the Mobile tier. In both Standard and Compact the two players produced byte-identical results:
+
+- the pre-temporal linear image
+- the resolved HDR image
+- a screenshot of the presented canvas, after bloom, grade and lens effects
+- internal and display sizes, the memory estimate, the material bytes, and every allocation's name, size and format
+
+The same run then checks the candidate's Mobile tier. The sun maps are 768², the fog grid holds 48 × 28 × 24 cells, the six lens targets are 1 × 1, and the internal target is 1058 × 490. Its mean luminance is within 0.2% of Compact's.
+
+| Tier at 1366 × 632 | Internal target | GPU memory estimate | GPU frame, median of three runs | p90 |
+|---|---|---:|---:|---:|
+| Standard, scale 0.9 | 1230 × 568 | 160.1 MB | 7.67 ms | 8.52 ms |
+| Compact, scale 0.85 | 1162 × 538 | 98.2 MB | 5.51 ms | 6.75 ms |
+| Mobile, scale 0.8 | 1058 × 490 | 77.8 MB | 4.92 ms | 6.09 ms |
+
+GPU times come from WebGPU timestamp queries on the Apple GPU. The three tiers alternated over three rounds of 150 frames. The Mac was also compiling for other sessions, and an earlier run measured 10.2, 7.8 and 7.4 ms, so treat differences under about 10% as noise. On this desktop GPU, Mobile saves 21% of Compact's GPU memory and 5–11% of its frame time across the two runs. The tier adds 3,282 bytes to the Wasm. A tile-based phone GPU spends more of its frame on pixel and memory bandwidth than this one does, so it should benefit more, but no phone has measured it.
+
+The arcade host test asserts the automatic choice: a 1366 × 768 desktop window never gets Mobile, and a 390 × 844 touch viewport does.
+
 ## Not yet run on a real device
 
 - No phone or tablet GPU has decoded these ASTC or ETC2 blocks. The decode check ran on an Apple silicon GPU, which exposes BC, ASTC and ETC2 together. Every phone GPU has its own ASTC decoder, which should agree within the same 1-unit rounding.
 - No Android device has run the automatic choice. On a device without BC, `textureCompression` should read `astc-4x4-unorm`.
 - The encode times use CPU throttling as a stand-in for phone CPUs. Throttling scales the time a single thread takes. It does not model the phone's SIMD width, memory bandwidth or thermal limits.
+- The Mobile tier's frame times come from a desktop GPU. Its GPU and memory savings on a phone, and whether 30 Hz holds there, are unmeasured.
+- The automatic choice was checked in Chromium's touch emulation only. On a real iPhone it relies on the pointer and screen-size rule, because Safari has no `userAgentData`.
 
 ## Test commands
 
@@ -116,6 +165,10 @@ scripts/with-env node tests/texture-formats.mjs --root=target --content=demo
 scripts/with-env node tests/texture-formats.mjs --root=target --content=demo --compact=1
 scripts/with-env node tests/texture-compression.mjs --throttle=1,4,6,20 --materials=target/demo/materials --dump=1
 TEXTURE_DUMP=$PWD/target/texture-compression cargo test -p art --lib hardware_dump -- --ignored --nocapture
+cargo test -p player --lib tier::
+scripts/with-env node --test tests/resolution.mjs tests/embed.test.mjs
+scripts/with-env node tests/quality-tier.mjs --reference=reference --timing=150 --rounds=3
+scripts/with-env node tests/arcade.mjs
 ```
 
-The browser scripts need a built client in `target/client` and a built game in `target/demo`. `--materials` adds a folder of real `N-EDGE.mat` tiles to the synthetic set.
+The browser scripts need a built client in `target/client` and a built game in `target/demo`. `--materials` adds a folder of real `N-EDGE.mat` tiles to the synthetic set. For `quality-tier.mjs`, build the reference player from an earlier commit and copy its `player.js` and `player_bg.wasm` into `target/reference`.

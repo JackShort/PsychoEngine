@@ -22,6 +22,7 @@ mod visual;
 mod stream;
 mod levels;
 #[cfg(any(target_arch="wasm32",test))]mod camera_arm;
+#[cfg(any(target_arch="wasm32",test))]mod tier;
 #[cfg(target_arch="wasm32")]mod render;
 #[cfg(target_arch="wasm32")]mod ui;
 #[cfg(target_arch="wasm32")]mod effects;

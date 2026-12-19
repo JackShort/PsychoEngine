@@ -8,7 +8,15 @@ const build=document.querySelector('meta[name=build]').content
 const keys=new Set()
 const pressed=new Set()
 const preferred=(()=>{try{return localStorage.getItem('game.renderer.profile')}catch{return null}})()
-const compact=['compact','standard'].includes(preferred)?preferred==='compact':innerWidth<700||navigator.hardwareConcurrency<=4
+// A phone: Android reports userAgentData.mobile. iOS has no such field, so a
+// small screen whose primary pointer is coarse and cannot hover counts too.
+// Tablets, touch laptops and desktops keep the earlier automatic choice.
+const phone=()=>navigator.userAgentData?.mobile===true||matchMedia('(pointer:coarse) and (hover:none)').matches&&Math.min(screen.width,screen.height)<600
+const quality=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<700||navigator.hardwareConcurrency<=4?'compact':'standard'
+// Mobile shares Compact's content, frame rate and display size, renders
+// fewer internal pixels and leaves out the lens passes.
+const compact=quality!=='standard'
+const renderScale=quality==='mobile'?.75:compact?.8:.94
 let worker,game,hud,sim,ready=false,pending=false,mode='loading',seq=0,stamp=0,width,height
 let storage,saveData,notice,cut=true,follow=true,drag=null,lastReceipt='',dialogue='',lastDirection='',opId=0
 let intro,stored,targetPos
@@ -239,7 +247,7 @@ function frame(t){
       shot=camera.update(dt||.016,{hud:{groups:[{n:1,p:j.position}]}},0,t/1000,false)
   }
   pending=true
-  post('frame',{sequence:++seq,width,height,camera:shot,selected:[],menu:mode==='menu',time:t/1000,cut,scale:compact?.8:.94,
+  post('frame',{sequence:++seq,width,height,camera:shot,selected:[],menu:mode==='menu',time:t/1000,cut,scale:renderScale,
       elapsed:Math.min(.2,dt),speed:mode==='playing'?1:0,rebuild:cut})
   cut=false
 }
@@ -299,6 +307,6 @@ try{
    const surface=canvas.transferControlToOffscreen()
    worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
    worker.onmessage=onMessage;worker.onerror=e=>fail(e.message)
-   post('init',{canvas:surface,build,width,height,scale:compact?.8:.94,quality:compact?'compact':'standard'},[surface])
+   post('init',{canvas:surface,build,width,height,scale:renderScale,quality},[surface])
    requestAnimationFrame(frame)
 }catch(e){fail(e.message)}
