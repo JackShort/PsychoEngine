@@ -10,7 +10,6 @@ pub(super) struct Detail {
     // A bank may have been allocated by a partial or cancelled packet.
     // Bind it on the next publication, never expose partial residency.
     rebind: bool,
-    #[cfg(target_arch = "wasm32")]
     pending: Option<slices::Pending>,
 }
 struct Bank {
@@ -24,7 +23,6 @@ impl Detail {
             layout: Layout::new(layers)?,
             banks: [None, None],
             rebind: false,
-            #[cfg(target_arch = "wasm32")]
             pending: None,
         })
     }
@@ -190,7 +188,6 @@ impl Materials {
         } else {
             Some(material::parse(stream)?[0].decode()?)
         };
-        #[cfg(target_arch = "wasm32")]
         if self.detail.pending.as_ref().is_some_and(|p| p.slot == slot) {
             // Direct playback may supersede a worker upload of this slot.
             self.detail.pending = None;

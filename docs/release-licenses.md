@@ -43,6 +43,16 @@ The inventory covers the CLI and generated WebGPU bindings, including Psychoscri
 
 Web exports include `THIRD-PARTY-NOTICES.txt` with the engine grant, player dependencies, font credits and Rust notices. Keep it with the other export files. The game author's own code and imported assets have separate terms. Rebuild older exports to pick up new notices. After a dependency, toolchain or license change, review the changes from `python3 -B scripts/browser_notices.py --write`. Run the same command without `--write` to check the committed file.
 
+## Desktop games
+
+The collector resolves a third release root, the desktop player in `crates/desktop`, for the same native target as the CLI. Its packages carry the `desktop` or `desktop-build` role in `manifest.json`, beside `native` and `web`. `scripts/native.sh` runs `scripts/native_notices.py` after building the player and writes `NATIVE-THIRD-PARTY-NOTICES.txt` beside it. [`export.native`](native-player.md) copies that file into every desktop export as `THIRD-PARTY-NOTICES.txt` and refuses to export without it.
+
+```sh
+python3 -B scripts/native_notices.py --output target/native/NATIVE-THIRD-PARTY-NOTICES.txt
+```
+
+The summary lists `reviewRequired`: desktop packages with open review items. On macOS these are window, sound and controller bindings whose source archives declare MIT, Apache-2.0 or Zlib terms but contain no license file. Each is a `missingText` blocker in the inventory and is marked in the notice's dependency index with its declared terms. Supply and review the texts in `licenses/upstream/` with `third-party.json` before redistributing a desktop game, as for any other `missingText` entry. The tracked web notice does not change.
+
 Every current first-party plugin package carries `LICENSE` and `THIRD-PARTY-NOTICES.txt`. Generate the embedded third-party texts with `--from-source`. Check the actual ZIPs using the staged registry and the verified platform inventory. Use a new output path for each generation. This example creates and checks additional standalone copies with the first-party grant included.
 
 ```sh

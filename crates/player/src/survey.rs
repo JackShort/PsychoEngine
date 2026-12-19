@@ -1,6 +1,7 @@
 //! Observation-only WebGPU coverage. Reuse the committed geometry, transforms,
 //! exact alpha tests and indirect lists. No second simulation or camera change.
 use super::*;
+#[cfg(target_arch="wasm32")]
 use w::BufferUsages as Usage;
 pub(super) struct Survey{
     width:u32,height:u32,ids:Image,unused:Image,z:Image,reduce:ComputePipeline
@@ -18,6 +19,7 @@ impl Renderer{
     pub fn release_survey(&mut self){self.survey=None;}
     /// The promise owns only a staging buffer. A later draw can proceed
     /// immediately even when mapAsync completes several frames afterwards.
+    #[cfg(target_arch="wasm32")]
     pub fn survey(&mut self,requests:&str)->JsResult<js_sys::Promise>{
         let probes:Vec<(u32,[f32;3])>=world::parse_json(requests).map_err(err)?;
         if self.frames==0||probes.is_empty()||probes.len()>16||probes.iter().any(|(tag,p)|*tag==0||*tag>0xffffff||p.iter().any(|x|!x.is_finite())){

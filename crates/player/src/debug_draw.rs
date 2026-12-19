@@ -368,9 +368,7 @@ const FONT: [u64; 95] = [
     g(b"...../...../.#.../#.#.#/...#./...../....."), // ~
 ];
 
-#[cfg(target_arch = "wasm32")]
 pub(crate) use pass::Pass;
-#[cfg(target_arch = "wasm32")]
 mod pass {
     use super::{Built, MAX_MARKS, Mark, build};
     use crate::gpu::{attach, buf, empty, group, tex, upload};
