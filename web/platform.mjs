@@ -610,7 +610,7 @@ function receive({data:d}){
         }
       }
       if(startup.hidden)document.body.dataset.phase=frame.phase
-      sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode},120)
+      sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode,...(d.views&&{views:d.views})},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
       if(timings.length===16){mark('game-frames',timings);timings=[]}

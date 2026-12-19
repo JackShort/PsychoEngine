@@ -6,7 +6,7 @@ const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, tr
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
+let controlKey=null, cutTick=-1, viewCutTick=-1, interfacePack=null,layout=null,remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
@@ -17,6 +17,21 @@ function discardArm(){
   armController=null
   armFoundation=null
   armActive=false
+}
+// One camera per local player when the game returns `views`, each with its
+// screen area. A view's history restarts once per tick, like `camera.cut`.
+function seatViews(data,sample,alpha){
+  // The planar renderer draws one camera.
+  if(sample||data.camera||data.menu||!source.game.play||!g.game_views||!renderer.viewLayout)return []
+  const views=JSON.parse(g.game_views(alpha,width,height))
+  const fresh=viewCutTick!==g.tick()
+  if(views.some(v=>v.cut)&&fresh)viewCutTick=g.tick()
+  for(const v of views){
+    v.fov=normal(v.fov*normal(data.fovScale??1,.6,1.5),5,155)
+    if(data.reducedMotion)v.roll=0
+    v.cut=v.cut&&fresh
+  }
+  return views
 }
 function resolveArm(lens,opts,menu){
   if(!lens?.arm||menu){armActive=false;return}
@@ -207,7 +222,7 @@ function publishLevel(bundle,game){
     skyMap=bundle.sky
     queueMaterials(renderer.residentMaterials?.())
   }
-  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;controlKey=null
+  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;controlKey=null
 }
 async function navigate(mutate,beforeCommit){
   if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
@@ -474,7 +489,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;controlKey=null;cutTick=-1;mustRefresh=true
+    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -529,7 +544,9 @@ async function render(data) {
   const opts = {...lens, ...sample?.lighting, scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
-  const cameraArm=resolveArm(lens,opts,data.menu)
+  const views=seatViews(data,sample,alpha)
+  if(views.length)opts.views=views
+  const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
   if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
@@ -558,7 +575,7 @@ async function render(data) {
   }
   const feedback=interfacePack?renderer.interface_feedback():null
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
-      ...(cameraArm&&{cameraArm}),
+      ...(cameraArm&&{cameraArm}),...(views.length&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
       detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},[matrix.buffer])
 }
@@ -568,7 +585,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;mustRefresh=true;controlKey=null;cutTick=-1
+  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){

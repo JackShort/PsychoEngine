@@ -77,6 +77,17 @@ impl Lens{
         }
     }
 }
+/// Screen areas for local players: two side by side on a landscape display
+/// and stacked on a portrait one, three or four in a two by two grid with
+/// the fourth corner left dark for three.
+pub(crate) fn split(players:usize,[w,h]:[u32;2])->Vec<[f32;4]>{
+    match players{
+        0|1=>vec![[0.,0.,1.,1.]],
+        2 if w>=h=>vec![[0.,0.,0.5,1.],[0.5,0.,0.5,1.]],
+        2=>vec![[0.,0.,1.,0.5],[0.,0.5,1.,0.5]],
+        n=>[[0.,0.,0.5,0.5],[0.5,0.,0.5,0.5],[0.,0.5,0.5,0.5],[0.5,0.5,0.5,0.5]][..n.min(MAX_VIEWS)].to_vec(),
+    }
+}
 /// Where the lighting every view shares is placed: the sun cascades and the
 /// probe volume. One camera keeps its own target and near cascade size. With
 /// several, the centre moves between their targets and the near cascade
@@ -96,6 +107,18 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn players_split_the_display(){
+        assert_eq!(split(1,[1280,720]),vec![[0.,0.,1.,1.]]);
+        assert_eq!(split(2,[1280,720]),vec![[0.,0.,0.5,1.],[0.5,0.,0.5,1.]]);
+        assert_eq!(split(2,[720,1280]),vec![[0.,0.,1.,0.5],[0.,0.5,1.,0.5]]);
+        assert_eq!(split(3,[1280,720]).len(),3);
+        let four=split(9,[1280,720]);
+        assert_eq!(four.len(),4);
+        // Every pixel belongs to exactly one view.
+        let mut covered=vec![0u8;1281*721];
+        for r in &four{let [x,y,w,h]=place(*r,[1281,721]);for j in y..y+h{for i in x..x+w{covered[(j*1281+i)as usize]+=1}}}
+        assert!(covered.iter().all(|&c|c==1));
+    }
     #[test]fn rects_tile_the_display_without_gaps(){
         assert_eq!(place([0.,0.,0.5,1.],[1281,720]),[0,0,641,720]);
         assert_eq!(place([0.5,0.,0.5,1.],[1281,720]),[641,0,640,720]);

@@ -241,13 +241,62 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
         }
     }
     let dead = number(source, "deadzone", 0., 0.95, 0.17)?;
-    Ok(
-        json!({"bindings":rows,"move":movement,"look":look,"cursor":cursor,"invertY":source["invertY"]==true,
+    let mut plan = json!({"bindings":rows,"move":movement,"look":look,"cursor":cursor,"invertY":source["invertY"]==true,
         "moveDeadzone":number(source,"moveDeadzone",0.,0.95,dead)?,
         "lookDeadzone":number(source,"lookDeadzone",0.,0.95,dead)?,
         "sensitivity":number(source,"sensitivity",0.05,8.,1.)?,
-        "trigger":number(source,"trigger",0.05,1.,0.45)?}),
-    )
+        "trigger":number(source,"trigger",0.05,1.,0.45)?});
+    if let Some(suffixes) = players(source, &rows)? {
+        plan["players"] = json!(suffixes);
+    }
+    Ok(plan)
+}
+/// Local players sharing one screen. Seat 0 keeps the declared names and the
+/// keyboard. Every further seat is a controller whose actions and sticks carry
+/// its suffix, so all seats travel in the one input record of a tick, as the
+/// axes of network seats do. A single player adds nothing to the plan.
+pub const MAX_PLAYERS: u64 = 4;
+pub fn seat_suffix(seat: usize) -> String {
+    if seat == 0 {
+        String::new()
+    } else {
+        format!("P{}", seat + 1)
+    }
+}
+fn players(source: &Value, rows: &[Value]) -> Result<Option<Vec<String>>> {
+    let count = match source.get("players") {
+        None => return Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_PLAYERS).contains(n))
+            .ok_or_else(|| format!("controls.players expects 1 to {MAX_PLAYERS}"))?,
+    };
+    if count == 1 {
+        return Ok(None);
+    }
+    let suffixes = (0..count as usize).map(seat_suffix).collect::<Vec<_>>();
+    // Sticks are rows too, so this lists every name a seat can send.
+    let mut names = rows
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    for suffix in &suffixes[1..] {
+        for name in &names {
+            let seat = format!("{name}{suffix}");
+            if names.contains(&seat.as_str()) {
+                return Err(format!("binding {seat} collides with player {suffix}'s {name}"));
+            }
+            if !world::valid_id(&seat) {
+                return Err(format!("invalid action ID {seat}"));
+            }
+        }
+    }
+    if names.len() * suffixes.len() > 48 {
+        return Err("controls with these players exceed 48 input axes".into());
+    }
+    Ok(Some(suffixes))
 }
 #[cfg(test)]
 mod tests {
@@ -288,5 +337,33 @@ mod tests {
             resolve(&Value::Null, &Value::Null).unwrap()["bindings"],
             json!([])
         );
+    }
+    #[test]
+    fn local_players_get_suffixed_seats() {
+        let src = json!({"actions":[{"id":"fire"}],"look":true});
+        // One player, or none declared, leaves the plan exactly as before.
+        let single = resolve(&src, &Value::Null).unwrap();
+        assert!(single.get("players").is_none());
+        let mut one = src.clone();
+        one["players"] = json!(1);
+        assert_eq!(resolve(&one, &Value::Null).unwrap(), single);
+        let mut four = src.clone();
+        four["players"] = json!(4);
+        let plan = resolve(&four, &Value::Null).unwrap();
+        assert_eq!(plan["players"], json!(["", "P2", "P3", "P4"]));
+        assert_eq!(plan["bindings"], single["bindings"]);
+        for bad in [json!(0), json!(5), json!("2"), json!(2.5)] {
+            let mut s = src.clone();
+            s["players"] = bad;
+            assert!(resolve(&s, &Value::Null).is_err());
+        }
+        // A declared action may not take a later seat's name.
+        let clash = json!({"actions":[{"id":"fire"},{"id":"fireP2"}],"players":2});
+        assert!(resolve(&clash, &Value::Null).unwrap_err().contains("fireP2"));
+        let stick = json!({"actions":[{"id":"moveXP3"}],"players":3});
+        assert!(resolve(&stick, &Value::Null).is_err());
+        // Every seat's axes still fit one input record.
+        let many = json!({"actions":(0..12).map(|i|json!({"id":format!("a{i}")})).collect::<Vec<_>>(),"look":true,"players":4});
+        assert!(resolve(&many, &Value::Null).unwrap_err().contains("48"));
     }
 }

@@ -8,7 +8,7 @@ The player polls every connected controller on each display frame. Nothing needs
 
 | Shell | Behavior with more than one controller |
 |---|---|
-| Portable interface (`platform.mjs`) and network seat (`network/controls.mjs`) | Every controller drives the game. Buttons combine through the same action queue as the keyboard. Each stick axis takes the larger deflection. |
+| Portable interface (`platform.mjs`) and network seat (`network/controls.mjs`) | Every controller drives the game. Buttons combine through the same action queue as the keyboard. Each stick axis takes the larger deflection. A portable game that declares `players` gives each controller its own player instead, as described under [Split screen](#split-screen). |
 | DOM shell (`arcade.mjs`) | One controller is in use at a time. Press a button on another one while the first rests to switch. |
 
 A controller that connects while a button is held, or with a stick off centre, stays silent until that control returns to neutral. Unplugging a controller releases only what it held. In the DOM shell, unplugging the controller in use pauses the game, as before. A different device appearing on the same browser index is treated as a new controller.
@@ -113,12 +113,64 @@ Single-view output is unchanged. `tests/view-baseline.mjs` replays the same tick
 
 The figures are means over the shots of each shot's median, from four interleaved rounds per build. GPU pass timestamps are quantized at about 0.066 ms on this machine. The `bench-canopy` row is the one difference. In four separate runs this build measured 1.3 to 2.4 percent slower there, about 0.06 ms, all of it in the sky and forward pass. In one run with three builds interleaved, the build before this work and the structural commit that shares scene extraction between views both measured 4.30 ms and this build 4.37 ms. An identical copy of the earlier build measured 0.4 percent apart from it in another run. The images are bit for bit identical and no single-view pass records different work, so the cause was not found. It is within one or two timestamp ticks.
 
+## Split screen
+
+A scripted game with the portable interface can seat two to four players on one display. Each player gets a camera and an area of the screen, and every player's input travels in the one input record of each tick.
+
+Declare the number of players in the game's controls:
+
+```js
+const controls = {move: true, players: 2, actions: [{id: "fire", key: "Space", button: 0}]}
+```
+
+Player one is the keyboard, plus any controller that joins it. Players two to four are controllers. Each of them sends the same actions and sticks under its own names, with the suffix `P2`, `P3` or `P4`. Player two's stick arrives as `moveXP2` and `moveYP2` and its button as `fireP2`, so the step reads `f.input.moveXP2` and `f.pressed.fireP2`. Player one keeps the plain names. These are ordinary input axes. They are recorded, replayed and checked like any other, and the 48-axis limit of an input record applies to all seats together. A declared action whose name collides with another seat's name, such as `fireP2` beside `fire` with two players, is rejected.
+
+A controller joins on its first press after it has been at rest. That press does not reach the game. Controllers fill players two to four first and then share player one with the keyboard. An unplugged controller's place stays reserved for the same device, which rejoins it without a press. Another controller takes a reserved place only when no other is free. `inspect().input.pads` lists the number of seats, each controller's zero-based seat and the reservations.
+
+The world `step` returns one camera per player as `views`:
+
+```js
+return {state, actors, views: [
+  {eye: [a[0], 4.5, a[2] + 6], target: a, fov: 50},
+  {eye: [b[0], 4.5, b[2] + 6], target: b, fov: 50},
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `eye`, `target`, `fov` | Required. `fov` is vertical, 5 to 155 degrees. `eye` and `target` must differ. |
+| `roll` | Optional, in radians. |
+| `cut` | Optional. Restart this view's temporal history, as after a teleport. |
+
+The list holds up to four views and is committed with the tick, like `camera`, so a replay or a restored save shows the same split. The views are interpolated between ticks. A list of a different length starts in place. The list stays until a step returns a new one, and an empty list goes back to the single `camera`. A `camera` lock holds the list as it holds `camera`. A game that never returns `views` stores nothing new, so its state digests are unchanged.
+
+| Players | Layout |
+|---|---|
+| 2 | Side by side on a landscape display, stacked on a portrait one |
+| 3 | Two by two, the fourth corner left dark |
+| 4 | Two by two |
+
+While views are shown, interface nodes anchored in the world are hidden, because they follow one camera. The rest of the interface is drawn once over the whole display, so per-player panels belong in the game's own layout. `inspect().metrics.presented.views` gives each view's display rectangle.
+
+A rumble request with a zero-based `seat` reaches only that player's controllers. `seat: 1` is player two, so in the example below player two's button shakes only player two's controller.
+
+```js
+if (f.pressed.fireP2) out.rumble = [{seat: 1, strong: 0.6, weak: 0.3, ticks: 12}]
+```
+
+Limits of this version:
+
+- Split screen needs the portable interface (`platform.mjs`). The DOM shell (`arcade.mjs`) keeps one seat. In a network game each peer is one seat and `players` has no effect.
+- The keyboard always plays player one. There is no keyboard layout for a second player.
+- A film sequence, an explicit presentation camera and the planar renderer show one view. While views are shown, a spring-arm request on `camera` is not solved.
+
 ## Tests
 
 Run these from the repository root. `./scripts/with-env` finds the local Node, Playwright and Chromium.
 
 ```bash
-./scripts/with-env cargo test --locked -p world --lib arcade::haptics
+./scripts/with-env cargo test --locked -p world --lib -- arcade::haptics arcade::seats
+./scripts/with-env cargo test --locked -p interface --lib controls
 ./scripts/with-env cargo test --locked -p player --lib lens
 ./scripts/with-env node --test tests/pads.test.mjs
 ```
@@ -143,4 +195,11 @@ The browser tests need the player built into `target/client` and three web expor
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/couch.psy --engine target/release/engine --out target/couch
 REPORT=target/couch ./scripts/with-env node tests/couch.mjs
+```
+
+`tests/split.mjs` plays the two-player fixture `tests/fixtures/split.psy` with the keyboard and one virtual controller.
+
+```bash
+./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.psy --engine target/release/engine --out target/split
+REPORT=target/split ./scripts/with-env node tests/split.mjs
 ```
