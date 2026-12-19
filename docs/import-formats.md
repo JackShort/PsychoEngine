@@ -108,7 +108,7 @@ A `.ktx2` file is accepted wherever a PNG, JPEG, TGA or WebP texture is: as a na
 
 Colour values keep the encoding they were stored with, as they do for PNG, so the map's role decides between sRGB and linear. `KTXorientation` is honoured, and premultiplied alpha is divided out. A one-channel texture is grey. A two-channel texture, including the red-green layouts of ETC1S and UASTC, is read as a tangent-space normal and its Z is rebuilt.
 
-Not supported: mip levels other than the base, array, cube and 3D textures, video, float and packed formats, GPU block formats stored directly (BC1 to BC7, ETC2, ASTC), UASTC HDR and the newer Basis codecs, and KTX version 1. A `.basis` file is not read. Each is rejected by name, for example `unsupported KTX2 texture: ... (vkFormat 145)`.
+Not supported: mip levels other than the base, array, cube and 3D textures, video, float and packed formats, GPU block formats stored directly (BC1 to BC7, ETC2, ASTC), UASTC HDR and the newer Basis codecs, and KTX version 1. Each is rejected by name, for example `unsupported KTX2 texture: ... (vkFormat 145)`. A bare `.basis` file is not a texture source either: a named surface refuses it with the list of accepted formats. Give the same data a KTX2 container instead, for example with `basisu -ktx2`.
 
 Limits: 8,192 texels per edge, 14 levels in the index and 256 MiB of decoded pixels. Every offset and length in the header, level index, data format descriptor and metadata must lie inside the file, and a level must have exactly the size its dimensions imply before and after inflation. Basis Universal data decodes with the pure-Rust `basisu` crate, Zstandard with `ruzstd`.
 
