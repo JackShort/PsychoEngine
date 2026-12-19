@@ -111,6 +111,10 @@ impl<'a> Distance<'a> {
                 let h = f64::from(*half_height);
                 (p - DVec3::Y * p.y.clamp(-h, h)).length() - f64::from(*radius)
             }
+            Shape::Cylinder { .. } | Shape::Cone { .. } => self
+                .shape
+                .revolved_distance(p.to_array())
+                .unwrap_or(f64::INFINITY),
             Shape::Convex { .. } | Shape::Mesh { .. } | Shape::Compound{..} => self.planes.iter()
                 .map(|member|member.iter().map(|(n,w)|p.dot(*n)-w).fold(f64::NEG_INFINITY,f64::max))
                 .fold(f64::INFINITY,f64::min),

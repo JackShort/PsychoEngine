@@ -20,7 +20,8 @@ interface Aggregate { samples:number, missing:number, sum:number|null, min:numbe
 interface SelectionResult { count:number, truncated:boolean, aggregate?:Record<string,Aggregate>, rows:({id:string,ref:Handle,distance:number}&Data)[] }
 interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, limit?:number }
 interface SceneConvex {type:"convex",vertices:Vec3[],triangles:[number,number,number][]}
-type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneConvex | {type:"compound", parts:SceneConvex[]}
+interface SceneRevolved {type:"cylinder"|"cone", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
+type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneRevolved | SceneConvex | {type:"compound", parts:(SceneConvex|SceneRevolved)[]}
 interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number }
 interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean }
 interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }

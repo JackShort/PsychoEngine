@@ -11,6 +11,8 @@ mod polygons;
 mod solid;
 #[path = "compound.rs"]
 mod compound;
+#[path = "support.rs"]
+mod support;
 pub(super) use solid::part_gap;
 #[path = "surface.rs"]
 pub(super) mod surface;
@@ -91,10 +93,19 @@ impl<'a> Collider<'a> {
     }
     pub fn bounds(self) -> Bounds {
         match self.shape {
-            Shape::Compound { .. } => {
+            Shape::Compound { parts } => {
                 let mut points=self.shape.indexed_parts().flat_map(|(v,_)|v).map(|&p|self.p+self.q*vec(p));
-                let first=points.next().expect("validated compound points");
-                points.fold(Bounds::point(first),Bounds::with)
+                let mut bounds=points.next().map(|first|points.fold(Bounds::point(first),Bounds::with));
+                for f in parts.iter().filter_map(Shape::frustum) {
+                    let (min,max)=f.placed(self.q,self.p).bounds();
+                    let b=Bounds{min,max};
+                    bounds=Some(bounds.map_or(b,|old|old.union(b)));
+                }
+                bounds.expect("validated compound parts")
+            }
+            Shape::Cylinder { .. } | Shape::Cone { .. } => {
+                let (min, max) = self.frustum().bounds();
+                Bounds { min, max }
             }
             Shape::Convex { vertices, .. } => {
                 let transform = |v| self.p + self.q * vec(v);
@@ -129,8 +140,12 @@ impl<'a> Collider<'a> {
     }
     fn angular_radius(self) -> f64 {
         match self.shape {
-            Shape::Compound { .. } => self.shape.indexed_parts().flat_map(|(v,_)|v)
-                .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),
+            Shape::Compound { parts } => parts.iter().filter_map(Shape::frustum).map(|f|f.radius())
+                .fold(self.shape.indexed_parts().flat_map(|(v,_)|v)
+                    .map(|&p|vec(p).length_squared()).fold(0.,f64::max).sqrt(),f64::max),
+            Shape::Cylinder { .. } | Shape::Cone { .. } => {
+                self.shape.frustum().expect("solid of revolution").radius()
+            }
             Shape::Convex { vertices,.. } => vertices.iter().map(|&v|vec(v).length_squared()).fold(0.,f64::max).sqrt(),
             Shape::Box { half_extents } => vec(*half_extents).length(),
             Shape::Capsule { half_height, .. } => f64::from(*half_height),
@@ -144,11 +159,17 @@ impl<'a> Collider<'a> {
             return 0.;
         }
         match self.shape {
-            Shape::Compound { .. } => {
+            Shape::Compound { parts } => {
                 let axis=self.q.conjugate()*w;
-                self.shape.indexed_parts().flat_map(|(v,_)|v)
-                    .map(|&p|axis.cross(vec(p)).length_squared()).fold(0.,f64::max).sqrt()
+                parts.iter().filter_map(Shape::frustum).map(|f|f.turning(axis))
+                    .fold(self.shape.indexed_parts().flat_map(|(v,_)|v)
+                        .map(|&p|axis.cross(vec(p)).length_squared()).fold(0.,f64::max).sqrt(),f64::max)
             }
+            Shape::Cylinder { .. } | Shape::Cone { .. } => self
+                .shape
+                .frustum()
+                .expect("solid of revolution")
+                .turning(self.q.conjugate() * w),
             Shape::Convex {vertices,..} => {
                 let axis=self.q.conjugate()*w;
                 vertices.iter().map(|&v|axis.cross(vec(v)).length_squared()).fold(0.,f64::max).sqrt()
@@ -191,6 +212,13 @@ impl<'a> Collider<'a> {
             swept.grow(self.angular_travel(w).min(2. * self.angular_radius()))
         }
     }
+    /// The world-space cylinder or cone of this collider.
+    fn frustum(self) -> curved::Frustum {
+        self.shape
+            .frustum()
+            .expect("solid of revolution")
+            .placed(self.q, self.p)
+    }
     fn primitive(self) -> Primitive<'a> {
         match self.shape {
             Shape::Sphere { radius } => Primitive::Round(Round {
@@ -213,6 +241,7 @@ impl<'a> Collider<'a> {
                 Primitive::Poly(Poly::Box(Obb::new(self.p, self.q, vec(*half_extents))))
             }
             Shape::Convex { .. } => Primitive::Hull(self),
+            Shape::Cylinder { .. } | Shape::Cone { .. } => Primitive::Curved(self.frustum()),
             Shape::Compound { .. } => unreachable!("sets are split into convex parts"),
             Shape::Mesh { .. } => unreachable!("meshes are split into triangles"),
         }
@@ -341,6 +370,7 @@ enum Primitive<'a> {
     Hull(Collider<'a>),
     Round(Round),
     Poly(Poly),
+    Curved(curved::Frustum),
 }
 
 #[derive(Clone, Copy)]
@@ -575,6 +605,7 @@ fn separation(a: Primitive, b: Primitive) -> Contact {
         (Primitive::Poly(a), Primitive::Poly(b)) => polygons::separate(a, b, None),
         (Primitive::Round(r), Primitive::Hull(c)) => solid::round(r,c),
         (Primitive::Hull(c), Primitive::Round(r)) => solid::round(r,c).flipped(),
+        (Primitive::Curved(_), _) | (_, Primitive::Curved(_)) => support::separate(a, b),
         _ => solid::poly(a,b,None),
     }
 }
@@ -584,6 +615,12 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
         solid::poly(a,b,Some(&mut |c:Contact| {
             if c.gap<=margin {out.add(if flip{c.flipped()}else{c})}
         }));
+        return;
+    }
+    if matches!(a, Primitive::Curved(_)) || matches!(b, Primitive::Curved(_)) {
+        support::manifold(a, b, margin, &mut |c: Contact| {
+            out.add(if flip { c.flipped() } else { c })
+        });
         return;
     }
     let c = separation(a, b);
@@ -616,6 +653,12 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
             add(separation(a, Primitive::Round(Round { a: p, b: p, ..r })));
         }
     }
+}
+
+/// Signed separation of two convex colliders for narrow-phase tests.
+#[cfg(test)]
+pub(super) fn gap(a: Collider, b: Collider) -> Contact {
+    separation(a.primitive(), b.primitive())
 }
 
 pub(super) fn contacts_in(a: Collider, b: Collider, margin: f64, plane: Option<Plane>) -> Patch {
@@ -735,8 +778,11 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
     let spin_a = a.angular_bound();
     let spin_b = b.angular_bound();
     let mut fraction = 0.;
+    let faceted = |c: Collider| c.hull.is_some_and(|h| h.curve().is_none());
     let rotating_solid = (spin_a > 0. || spin_b > 0.)
-        && (a.collider.hull.is_some() || b.collider.hull.is_some());
+        && (faceted(a.collider) || faceted(b.collider))
+        && !matches!(a.collider.shape, Shape::Cylinder { .. } | Shape::Cone { .. })
+        && !matches!(b.collider.shape, Shape::Cylinder { .. } | Shape::Cone { .. });
     // Only rotating polyhedra can require the extra grazing iterations.
     let iterations = if rotating_solid { 128 } else { 48 };
     for iteration in 0..iterations {
@@ -825,11 +871,27 @@ fn cast_one(a:Motion,b:Motion,accept:&impl Fn(Cast)->bool)->Option<Cast> {
     match (a.collider.shape, b.collider.shape) {
         (Shape::Sphere { radius: 0. }, Shape::Convex { .. })
             if a.spin == V::ZERO && b.spin == V::ZERO => solid::ray(a,b).filter(|h| accept(*h)),
+        (Shape::Sphere { radius: 0. }, Shape::Cylinder { .. } | Shape::Cone { .. })
+            if a.spin == V::ZERO && b.spin == V::ZERO => ray_curved(a,b).filter(|h| accept(*h)),
         (Shape::Mesh { .. }, Shape::Mesh { .. }) => None,
         (Shape::Mesh { .. }, _) => cast_mesh(b, a, true, accept),
         (_, Shape::Mesh { .. }) => cast_mesh(a, b, false, accept),
         _ => cast_convex(a, b, None).filter(|h| accept(*h)),
     }
+}
+
+/// A ray through a cylinder or cone has one interval, found in closed form.
+fn ray_curved(a: Motion, b: Motion) -> Option<Cast> {
+    let origin = a.collider.p;
+    let (fraction, n, gap) = b.collider.frustum().ray(origin, a.travel - b.travel)?;
+    Some(Cast {
+        fraction,
+        contact: Contact {
+            n,
+            gap,
+            p: origin + a.travel * fraction - n * (0.5 * gap),
+        },
+    })
 }
 
 /// Count narrow-phase casts using the same world bounds, triangle BVH,

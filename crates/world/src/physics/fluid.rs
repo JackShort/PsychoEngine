@@ -218,7 +218,10 @@ impl Rigid<'_> {
                 radius,
                 half_height,
             } => vessel.capsule(radius.into(), half_height.into())?,
-            Shape::Convex { .. } | Shape::Compound { .. } => {
+            Shape::Convex { .. }
+            | Shape::Compound { .. }
+            | Shape::Cylinder { .. }
+            | Shape::Cone { .. } => {
                 let group = self.body.hull().unwrap();
                 for h in group.leaves() {
                     let offset = self.q * h.centroid();

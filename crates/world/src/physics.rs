@@ -10,6 +10,7 @@ mod checkpoint;
 mod cells;
 mod controller;
 mod convex;
+mod curved;
 pub use convex::{CompoundProperties, ConvexProperties, MassFrame, PartProperties};
 mod geometry;
 mod inertia_frame;
@@ -66,12 +67,32 @@ pub enum Shape {
         radius: f32,
         half_height: f32,
     },
+    /// A solid capped cylinder of length 2 * half_height. Its axis is a unit
+    /// local direction through center. Both default to local Y at the origin.
+    Cylinder {
+        radius: f32,
+        half_height: f32,
+        #[serde(default, skip_serializing_if = "mass::centered")]
+        center: [f32; 3],
+        #[serde(default = "upward", skip_serializing_if = "upright")]
+        axis: [f32; 3],
+    },
+    /// A solid right circular cone. Its base disc is centred half_height
+    /// below center along the unit axis and its apex half_height above.
+    Cone {
+        radius: f32,
+        half_height: f32,
+        #[serde(default, skip_serializing_if = "mass::centered")]
+        center: [f32; 3],
+        #[serde(default = "upward", skip_serializing_if = "upright")]
+        axis: [f32; 3],
+    },
     /// A closed, outward-wound, filled convex polyhedron in local space.
     Convex {
         vertices: Vec<[f32; 3]>,
         triangles: Vec<[u16; 3]>,
     },
-    /// Disjoint filled convex pieces, all vertices in the common body frame.
+    /// Disjoint filled convex, cylinder or cone pieces in the common body frame.
     Compound { parts: Vec<Shape> },
     /// Local-space triangle soup for static bodies.
     Mesh {
@@ -96,7 +117,10 @@ impl Shape {
                 radius,
                 half_height,
             } if size(radius) && (0.0..=1000.).contains(half_height) => Ok(()),
-            Self::Convex { .. } | Self::Compound { .. } => convex::prepare(self).map(drop),
+            Self::Convex { .. }
+            | Self::Compound { .. }
+            | Self::Cylinder { .. }
+            | Self::Cone { .. } => convex::prepare(self).map(drop),
             Self::Mesh {
                 vertices,
                 triangles,
@@ -667,6 +691,12 @@ fn zero(x: f32) -> f32 {
 }
 fn identity() -> [f32; 4] {
     IDENTITY
+}
+fn upward() -> [f32; 3] {
+    [0., 1., 0.]
+}
+fn upright(axis: &[f32; 3]) -> bool {
+    *axis == upward()
 }
 fn vec(a: [f32; 3]) -> V {
     V::from_array(a.map(f64::from))

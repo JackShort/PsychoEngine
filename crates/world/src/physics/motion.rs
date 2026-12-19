@@ -28,7 +28,10 @@ pub(super) fn inertia(body: &Body) -> V {
             let y = (0.5 * cyl + 0.4 * caps) * r * r;
             dvec3(x, y, x)
         }
-        Shape::Convex { .. } | Shape::Compound { .. } => body.derived_frame().0,
+        Shape::Convex { .. }
+        | Shape::Compound { .. }
+        | Shape::Cylinder { .. }
+        | Shape::Cone { .. } => body.derived_frame().0,
         Shape::Mesh { .. } => V::ZERO,
     }
 }

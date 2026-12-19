@@ -257,10 +257,35 @@ fn entity(
                 *radius *= s;
                 *half_height *= s;
             }
+            Shape::Cylinder {
+                radius,
+                half_height,
+                center,
+                ..
+            }
+            | Shape::Cone {
+                radius,
+                half_height,
+                center,
+                ..
+            } => {
+                *radius *= s;
+                *half_height *= s;
+                *center = center.map(|x| x * s);
+            }
             Shape::Compound{parts} => {
                 for part in parts {
-                    if let Shape::Convex {vertices,..}=part {
-                        for v in vertices { *v=v.map(|x|x*s) }
+                    match part {
+                        Shape::Convex {vertices,..} => {
+                            for v in vertices { *v=v.map(|x|x*s) }
+                        }
+                        Shape::Cylinder { radius, half_height, center, .. }
+                        | Shape::Cone { radius, half_height, center, .. } => {
+                            *radius *= s;
+                            *half_height *= s;
+                            *center = center.map(|x| x * s);
+                        }
+                        _ => {}
                     }
                 }
             }
