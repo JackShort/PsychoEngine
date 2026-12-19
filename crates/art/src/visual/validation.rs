@@ -115,8 +115,7 @@ impl Finish {
             && !s.valid()
         {
             return Err(format!(
-                "material.shading requires weight and roughness in 0..=1 and ior in 1..=2.5, got {:?}, {:?}, {:?}",
-                s.weight, s.roughness, s.ior
+                "material.shading requires weight and roughness in 0..=1, ior in 1..=2.5 and skinSpecular in 0..=1 on skin only, got {s:?}"
             ));
         }
         if !self.repeat.is_finite() {

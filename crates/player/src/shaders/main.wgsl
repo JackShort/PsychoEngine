@@ -1327,9 +1327,11 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool)->Pixel{
        spec/=max(.035,pane);
        ambient_spec/=max(.035,pane);
    }else if flesh{
-       // Pores hold no highlight.
-       spec*=cavity;
-       ambient_spec*=cavity;
+       // Skin uses the surface roughness for both lobes. The layer's width
+       // slot holds their strength, including the sky and local probes.
+       let reflection=cavity*layer.rough;
+       spec*=reflection;
+       ambient_spec*=reflection;
    }
    if hair{
        // Every light gets its own highlights, shadow and falloff. The share
@@ -1420,6 +1422,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool)->Pixel{
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
    if layer.family==1u{reflection=max(reflection,.44*layer.weight*(1.-smoothstep(.075,.29,layer.rough)));}
+   if flesh{reflection*=layer.rough;}
    o.motion=vec4f(velocity,reactive,reflection);
    /*OE_NORMAL_OUT*/
    /*OE_SCATTER_OUT*/

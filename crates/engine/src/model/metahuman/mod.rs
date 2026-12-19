@@ -181,6 +181,7 @@ fn tag(part: Part) -> Shading {
         weight: 0.,
         roughness: 0.,
         ior: 2. + k as f32 / 64.,
+        ..Default::default()
     }
 }
 fn finish(part: Part, overlays: bool) -> Option<Option<Shading>> {
@@ -189,6 +190,7 @@ fn finish(part: Part, overlays: bool) -> Option<Option<Shading>> {
         weight,
         roughness,
         ior,
+        ..Default::default()
     };
     Some(Some(match part {
         Part::Head | Part::Body | Part::Cartilage => layer(Family::Skin, 1., 0.18, 1.4),

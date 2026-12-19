@@ -641,6 +641,72 @@ fn material_layers_are_imported_with_per_piece_overrides() {
     );
 }
 
+#[test]
+fn skin_preserves_optics_and_textured_roughness_through_the_package() {
+    let (mut doc, data) = animated_panel(true);
+    let mat = &mut doc["materials"][0];
+    mat["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.49);
+    mat["pbrMetallicRoughness"]["metallicFactor"] = json!(0.);
+    mat["extensions"]["KHR_materials_specular"] = json!({"specularFactor":0.58});
+    mat["extensions"]["KHR_materials_ior"] = json!({"ior":1.42});
+    mat["extras"]["psychoengine"] = json!({"version":1,"shading":{"family":"skin"}});
+    let bytes = glb((doc, data));
+    let cook = |settings: Value| convert("panel.glb", &bytes, &settings).unwrap();
+    let inherited = cook(json!({"shading":{"family":"hair"}}));
+    let surface = inherited.imported.model.pieces[0].material;
+    let skin = surface.shading.unwrap();
+    assert_eq!(surface.roughness, 0.49);
+    assert_eq!((skin.ior, skin.skin_specular), (1.42, Some(0.58)));
+
+    let override_layer = |layer: Value| cook(json!({"materials":{"alloy":{"shading":layer}}}));
+    let authored = override_layer(json!({"family":"skin","roughness":0.58}));
+    let decoded = Package::read(&authored.encode().unwrap()).unwrap();
+    let surface = decoded.imported.model.pieces[0].material;
+    assert_eq!(surface.roughness, 0.58);
+    assert_eq!(surface.shading.unwrap().skin_specular, Some(0.58));
+    assert_eq!(decoded.maps, inherited.maps);
+    let tile = material::parse(&decoded.maps[0]).unwrap()[0].decode().unwrap();
+    assert!(tile.response[2].abs_diff(90) < 5);
+
+    let custom = override_layer(json!({"family":"skin","ior":1.36,"skinSpecular":0.}));
+    let skin = custom.imported.model.pieces[0].material.shading.unwrap();
+    assert_eq!((skin.ior, skin.skin_specular), (1.36, Some(0.)));
+    for layer in [
+        Value::Null,
+        json!({"family":"skin","weight":0.,"roughness":0.87}),
+        json!({"family":"hair","roughness":0.87}),
+    ] {
+        let other = override_layer(layer).imported.model.pieces[0].material;
+        assert_eq!(other.roughness, 0.49);
+        assert!(other.shading.and_then(|s| s.skin_specular).is_none());
+    }
+}
+
+#[test]
+fn skin_defaults_and_unsupported_specular_inputs_are_explicit() {
+    let (mut doc, data) = animated_panel(true);
+    let cook = |doc: &Value, layer: Value| {
+        convert("panel.glb", &glb((doc.clone(), data.clone())), &json!({"shading":layer}))
+    };
+    let skin = json!({"family":"skin"});
+    let plain = cook(&doc, skin.clone()).unwrap();
+    let surface = plain.imported.model.pieces[0].material;
+    assert_eq!(surface.roughness, 0.8);
+    assert_eq!(surface.shading.unwrap().skin_specular, None);
+    let spec = "KHR_materials_specular";
+    doc["materials"][0]["extensions"][spec] = json!({
+        "specularFactor":0.,"specularTexture":{"index":2},"specularColorFactor":[0.7,0.8,0.9]
+    });
+    let tinted = cook(&doc, skin.clone()).unwrap();
+    let surface = tinted.imported.model.pieces[0].material;
+    assert_eq!(surface.shading.unwrap().skin_specular, Some(0.));
+    assert!(tinted.report["warnings"].to_string().contains("Specular textures"));
+    assert!(cook(&doc, json!({"family":"skin","skinSpecular":1.1})).is_err());
+    assert!(cook(&doc, json!({"family":"fabric","skinSpecular":0.6})).is_err());
+    doc["materials"][0]["extensions"][spec]["specularFactor"] = json!(1.1);
+    assert!(cook(&doc, skin).is_err());
+}
+
 /// A closed box of `size` units, four cells to a face, under a node that
 /// scales it a hundredfold down: an ear lobe modelled in centimetres.
 fn lobe(size: [f32; 3]) -> Vec<u8> {

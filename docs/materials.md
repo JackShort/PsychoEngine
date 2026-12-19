@@ -50,7 +50,11 @@ Skin is the `skin` family on a material: `settings.materials.<name>.shading = {"
 
 The pass does not run when no visible skin could reach 0.75 pixels, on the compact profile, in a diagnostic view, or on a draw that sets `shading.subsurface` to `false`. A world with no skin does not allocate the target, and nor does the compact profile. A project whose plugins request normals, object IDs and material IDs together leaves no room for it, and skin then uses the distant form at every range.
 
-**Highlights.** Two GGX lobes at 0.75 and 1.3 times the surface roughness, mixed 85 to 15. `ior` sets their reflectance. The normal-variance filter that keeps highlights stable at a distance still applies.
+**Highlights.** The two GGX lobes use 0.75 and 1.3 times the surface roughness, mixed 85 to 15. The normal-variance filter keeps highlights stable at a distance. At import, an explicit `roughness` on an active skin layer sets the surface roughness factor. Omit it to keep the model's factor. In both cases the roughness texture still multiplies that factor. An instance layer uses the existing surface roughness.
+
+`ior` sets the Fresnel curve. `skinSpecular` scales the reflected light from 0 to 1 without changing diffuse light, pore relief or scattering distance. Its default is 1. For example, `{"family":"skin","roughness":0.58,"skinSpecular":0.6}` on an imported material broadens the highlights of a smoother surface and keeps 60% of its reflection strength.
+
+On glTF skin, the importer reads `KHR_materials_ior.ior` and `KHR_materials_specular.specularFactor` unless the selected layer supplies the corresponding field. A zero factor turns reflections off. The import report warns about unsupported specular textures and tint. Reimport the model and rebuild the game to pick up these values from an existing file.
 
 **Pores.** Without a pore map the shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
 

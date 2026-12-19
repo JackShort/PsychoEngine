@@ -97,7 +97,8 @@ pub fn component(name:&str)->Result<Value>{
             "color":color,"tint":color,"opacity":range(0.,1.,"fraction"),"emission":range(0.,128.,"multiplier"),"roughness":range(0.,1.,"fraction"),"metallic":range(0.,1.,"fraction"),
             "deformation":deformation_schema(),
             "shading":{"type":["object","null"],"required":["family"],"additionalProperties":false,"properties":{
-                "family":{"enum":world::shading::FAMILIES},"weight":range(0.,1.,"fraction"),"roughness":range(0.,1.,"layer roughness"),"ior":range(1.,2.5,"index of refraction")}},
+                "family":{"enum":world::shading::FAMILIES},"weight":range(0.,1.,"fraction"),"roughness":range(0.,1.,"layer roughness"),"ior":range(1.,2.5,"index of refraction"),
+                "skinSpecular":range(0.,1.,"reflection strength for skin only")}},
             "repeat":range(0.001,1024.,"UV multiplier"),
             "uvMeters":{"type":["array","null"],"minItems":2,"maxItems":2,"items":range(0.001,4096.,"metres per texture repeat"),"description":"Local horizontal and vertical tile size on boxes, planes, cylinders, cones or tubes."},
             "parts":{"type":"array","items":{"$ref":"#"},"description":"Nested Visual nodes. Maximum depth 16 and 2048 nodes in total."},
