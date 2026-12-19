@@ -230,6 +230,8 @@ async function connect() {
   renderer = null
   const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight)
   if (generation !== loadGeneration) { next.free(); return }
+  // Debug draw is off unless this export's manifest opted in.
+  if(manifest.debugDraw===true)next.set_debug_draw?.(true)
   if(interfacePack){
     next.interface_load(interfacePack)
     // A host drawing just the scene never submitted a UI model. Replaying

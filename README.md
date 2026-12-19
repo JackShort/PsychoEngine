@@ -81,6 +81,9 @@ Set up Psycho Engine, an agent-first Rust and WebGPU engine for games, simulatio
    Merge private branches (`branch.merge`) and write to disk (`workspace.sync`)
    before exporting, or build and export a session directly (`build.create`,
    `job.wait`, `export.web`). Close only your own session with `session.close`.
+   The server also offers MCP resources (`psychoengine://…` for guides, the
+   project summary, scripts, artifacts and runs) and prompts, under the same
+   grants as the tools. See [MCP resources and prompts](docs/mcp-resources.md).
 4. Check it: run `pe doctor`, `pe version`, and `pe browser status`
    (WebGPU previews and film provision a private browser runtime on demand, or
    explicitly via `pe browser install`).
@@ -179,7 +182,7 @@ Sequences support 36 mm lens and crop settings, keyframed camera rails, speed ra
 
 Browser tooling (Node, Playwright Core, and Chrome for Testing) is provisioned on demand on the first preview, live session, or film render — project creation, headless routes, and static exports need no downloads. Inspect or pre-stage the runtime with `pe browser status`, `pe browser install`, and `pe browser verify`, or configure `PSYCHOENGINE_BROWSER_CACHE`, `PSYCHOENGINE_BROWSER_OFFLINE=1`, and `PSYCHOENGINE_BROWSER_ARCHIVES` for managed or offline hosts. See [browser runtime](docs/browser-runtime.md).
 
-The OS user account is the local service boundary. Narrow access with `--root DIR` and `--grants read,stage,commit,execute` (`acquire` and `native` are opt-in). To share one daemon over a private socket, start `pe daemon --socket /absolute/path.sock` with root and grant limits applied at the daemon, and pass `--socket /absolute/path.sock` (or `ENGINE_SOCKET`) to CLI or MCP clients. Toolset selection never grants access.
+The OS user account is the local service boundary. Narrow access with `--root DIR` and `--grants read,stage,commit,execute` (`acquire` and `native` are opt-in). To share one daemon over a private socket, start `pe daemon --socket /absolute/path.sock` with root and grant limits applied at the daemon, and pass `--socket /absolute/path.sock` (or `ENGINE_SOCKET`) to CLI or MCP clients. On Windows the address is a named pipe, `\\.\pipe\NAME`, limited to the current user; that endpoint cross-compiles but has not been run on Windows. Toolset selection never grants access. See [local daemon](docs/daemon.md).
 
 ### Plugins and asset provenance
 
@@ -247,5 +250,5 @@ Use fresh output directories for independent runs. The default Rust suite exclud
 | Extensions | [Pinned development SDK](docs/plugin-sdk.md) · [Plugin registry](PLUGINS.md) · [Catalog](CATALOG.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
 | Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Streaming](docs/cells.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
 | Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Animation graphs](docs/animation-graph.md) · [Characters](docs/characters.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
-| Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Color & focus](docs/grading.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
+| Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Color & focus](docs/grading.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Debug draw](docs/debug-draw.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
 | Production | [Film](docs/cinema.md) · [Audio](docs/audio.md) · [VFX](plugins/vfx/README.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) · [Evidence](docs/evidence/) |

@@ -1,18 +1,20 @@
-//! A versioned request envelope shared by local CLI, stdio MCP and the optional Unix socket.
+//! A versioned request envelope shared by local CLI, stdio MCP and the optional local daemon.
+//! `protocol` frames one request and one response over any byte stream. The
+//! `unix` socket and Windows named `pipe` endpoints only bind, accept and connect.
 use crate::{service::Service,error::{self,Args},registry};
 use anyhow::{Result,Context,ensure};
 use serde_json::{Value,json};
-use std::{io::{self,BufRead,Read},path::PathBuf,sync::atomic::{AtomicU64,Ordering}};
-const LIMIT:u64=2*1024*1024;
-pub fn frame(input:&mut impl BufRead)->Result<Option<Value>>{
-    let mut bytes=vec![];
-    if input.take(LIMIT+1).read_until(b'\n',&mut bytes)?==0{return Ok(None)}
-    if bytes.len() as u64>LIMIT{
-        if !bytes.ends_with(b"\n"){input.skip_until(b'\n')?;}
-        anyhow::bail!("request exceeds 2 MiB")
-    }
-    Ok(Some(serde_json::from_slice(&bytes)?))
-}
+use std::{io,path::PathBuf,sync::atomic::{AtomicU64,Ordering}};
+pub mod protocol;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as endpoint;
+#[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+use pipe as endpoint;
+pub use protocol::frame;
 pub fn handle(service:&Service,request:&Value)->Value{
     let mut out=json!({"api":world::ENGINE_API,"id":request["id"],"actor":service.actor,"schema":&*registry::DIGEST});
     let response=(||->Result<Value>{
@@ -48,48 +50,19 @@ impl Client{
         Ok(out.get("result").context("missing response")?.clone())
     }
 }
-#[cfg(unix)]
-fn remote(path:&std::path::Path,request:&Value)->Result<Value>{
-    use std::{os::unix::net::UnixStream,io::{Write,BufReader},time::Duration};
-    let mut stream=UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(720)))?;
-    writeln!(stream,"{request}")?;
-    let mut input=BufReader::new(stream);
-    let mut line=vec![];
-    input.by_ref().take(8*1024*1024).read_until(b'\n',&mut line)?;
-    Ok(serde_json::from_slice(&line)?)
-}
-#[cfg(unix)]
+#[cfg(any(unix,windows))]
+fn remote(path:&std::path::Path,request:&Value)->Result<Value>{endpoint::connect(path,request)}
+/// Serve the registry to other processes of the same OS user: a Unix socket
+/// path on Unix, `\\.\pipe\NAME` on Windows. Both speak `protocol`.
+#[cfg(any(unix,windows))]
 pub fn listen(client:Client)->Result<()>{
-    use std::{fs,io::{Write,BufReader},os::unix::{fs::PermissionsExt,net::UnixListener},time::Duration,sync::{Arc,atomic::AtomicUsize}};
-    let path=client.socket.context("use daemon --socket /absolute/path.sock")?;
-    ensure!(path.is_absolute(),"socket path must be absolute");
-    let listener=UnixListener::bind(&path).with_context(||format!("could not bind {}. Choose a fresh socket",path.display()))?;
-    fs::set_permissions(&path,fs::Permissions::from_mode(0o600))?;
-    eprintln!("Listening on {}",path.display());
-    let count=Arc::new(AtomicUsize::new(0));
-    for socket in listener.incoming(){
-        let Ok(mut socket)=socket else{continue};
-        if count.load(Ordering::Acquire)>=16{continue}
-        let active=count.clone();active.fetch_add(1,Ordering::Relaxed);
-        let service=client.service.clone();
-        std::thread::spawn(move||{
-            let _=socket.set_read_timeout(Some(Duration::from_secs(30)));
-            let _=socket.set_write_timeout(Some(Duration::from_secs(30)));
-            let data=match frame(&mut BufReader::new(&socket)){
-                Ok(Some(request))=>handle(&service,&request),
-                _=>json!({"error":"invalid envelope"})
-            };
-            let _=writeln!(socket,"{data}");
-            active.fetch_sub(1,Ordering::Release);
-        });
-    }
-    Ok(())
+    let path=client.socket.context(endpoint::USAGE)?;
+    endpoint::listen(client.service,&path)
 }
-#[cfg(not(unix))]
-fn remote(_path:&std::path::Path,_request:&Value)->Result<Value>{anyhow::bail!("Unix socket transport unavailable, use the local service")}
-#[cfg(not(unix))]
-pub fn listen(_client:Client)->Result<()>{anyhow::bail!("Unix socket transport unavailable, use MCP stdio")}
+#[cfg(not(any(unix,windows)))]
+fn remote(_path:&std::path::Path,_request:&Value)->Result<Value>{anyhow::bail!("local daemon transport unavailable, use the local service")}
+#[cfg(not(any(unix,windows)))]
+pub fn listen(_client:Client)->Result<()>{anyhow::bail!("local daemon transport unavailable, use MCP stdio")}
 pub fn line_io(mut reply:impl FnMut(Result<Value>)->Option<Value>)->Result<()>{
     use io::Write;
     let mut input=io::stdin().lock();let mut out=io::stdout().lock();

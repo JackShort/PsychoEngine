@@ -177,8 +177,26 @@ interface CameraArm {
   /** Widening requires explicit permission in vertical degrees. */
   maxFov?:number
 }
+/** "#rrggbb", "#rrggbbaa", or [r, g, b] / [r, g, b, a] with channels from 0 to 1. */
+type DebugColor = string|[number,number,number]|[number,number,number,number]
+/** Shared by every debug primitive. xray draws through scene geometry. */
+interface DebugStyle { color?:DebugColor, xray?:boolean }
+/**
+ * Presentation-only debug primitives in world metres, replaced by every step.
+ * Drawn only where the host enabled debug draw. Never saved, recorded or hashed.
+ * Malformed entries are skipped. Widths and point sizes are pixels.
+ */
+interface DebugDraw {
+  lines?:(DebugStyle&{from:Vec3,to:Vec3,width?:number})[],
+  /** size is the full extent on each local axis. rotation is a quaternion XYZW. */
+  boxes?:(DebugStyle&{center:Vec3,size:Vec3,rotation?:[number,number,number,number],width?:number})[],
+  spheres?:(DebugStyle&{center:Vec3,radius:number,width?:number})[],
+  points?:(DebugStyle&{at:Vec3,size?:number})[],
+  /** Up to 64 printable ASCII characters. size is pixels per font cell, 1 to 6. */
+  labels?:(DebugStyle&{at:Vec3,text:string,size?:number})[]
+}
 interface GameChanges {
-  state?:Data, actors?:Record<string,ActorChange>, ui?:Data,
+  state?:Data, actors?:Record<string,ActorChange>, ui?:Data, debug?:DebugDraw|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,

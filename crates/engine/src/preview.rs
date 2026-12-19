@@ -369,13 +369,18 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
        "series":a["series"],"columns":a["columns"],"ranges":a["gpuRanges"],"measureDraw":a["measureDraw"],"extensionQueries":a["extensionQueries"],"candidate":candidate,"compact":profile=="compact",
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
        "views":views,"tick":tick,"warmup":warmup,"recording":a["recording"],"frames":frames,"fps":fps,
-       "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug}),
+       "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug,
+       "debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
     )?;
     meta["camera"] = meta["lenses"].clone();
     meta["profile"] = json!({"mode":"preview","warmup":warmup,"quality":profile});
     meta["operation"] = json!(op);
     if a.get("pass").is_some() {
         meta["pass"] = json!(pass_name);
+    }
+    if !sweep && a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false) {
+        // Mark the image so it is never mistaken for a clean frame.
+        meta["debugDraw"] = json!(true);
     }
     if !candidate.is_null() {
         meta["candidate"] = candidate.clone()

@@ -368,6 +368,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let proof=pack::verify(&dir)?;
     pack::require_notices(&project::json_file(dir.join("manifest.json"))?)?;
     let options=pack::ExportOptions::from_args(a)?;
+    let debug_draw=pack::debug_draw_requested(a)?;
     let input=Path::new(a.text("path")?);
     let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
     let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
@@ -399,6 +400,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
             ensure!(pack::verify(&temp)?==proof,"output copy verification failed");
             (proof.clone(),0)
         };
+        let exported_proof=if debug_draw{pack::mark_debug_draw(&temp,options.max_file_bytes)?}else{exported_proof};
         store::once(&db.sql,&s.actor,op,a,|sql|{
             store::check_active(sql,s)?;
             if dest.exists(){
@@ -406,6 +408,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
             }else{fs::rename(&temp,&dest)?;}
             let mut out=json!({"path":dest,"build":build,"revision":revision,"manifestSha256":exported_proof["manifestSha256"],"verified":exported_proof["verified"]});
             if let Some(profile)=a.get("deliveryProfile"){out["deliveryProfile"]=profile.clone();}
+            if debug_draw{out["debugDraw"]=json!(true);}
             if options.active(){
                 out["compressedOnlyFiles"]=json!(compressed_only_files);
                 if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
