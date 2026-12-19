@@ -534,7 +534,7 @@ impl Runtime {
         state.schedule = abi::order::resolve(play)?;
         // Skin light is the renderer's own attachment. A scene that gains
         // skin gains it through `Renderer::admit_skin`.
-        let wanted = opaque::Demand { scatter: p.signals.scatter, ..opaque::Demand::new(project,p.signals.fixed_products)? };
+        let wanted = opaque::Demand { scatter: p.signals.scatter, feedback: p.signals.feedback, ..opaque::Demand::new(project,p.signals.fixed_products)? };
         if wanted != p.signals {
             return Err("level changes required opaque GPU inputs".into());
         }

@@ -1,5 +1,6 @@
-//! Both variants must leave room for all other forward textures under
-//! WebGPU's portable sixteen-sampled-textures-per-stage default.
+//! Every variant, the virtual tile cache included, must leave room for all
+//! other forward textures under WebGPU's portable
+//! sixteen-sampled-textures-per-stage default.
 #[path = "../src/materials/link.rs"]
 mod detail;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
@@ -7,8 +8,10 @@ use std::collections::BTreeSet;
 
 #[test]
 fn linked_color_depth_and_observation_bind_only_declared_banks() {
-    for (enabled, deformation) in [(false, false), (true, false), (false, true), (true, true)] {
+    for mask in 0..8 {
+        let (enabled, deformation, tiles) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
         let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), enabled);
+        let main = detail::link_virtual(main, tiles);
         let main = if deformation {
             world::extension_gpu::deformation::link(main)
         } else {
@@ -44,11 +47,14 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
             let layer = sampled.contains(&10);
             assert_eq!(sampled.contains(&35), enabled && layer, "{}", entry.name);
             assert_eq!(sampled.contains(&36), enabled && layer, "{}", entry.name);
+            // The page table and tile cache bind wherever a layer is read.
+            assert_eq!(sampled.contains(&40), tiles && layer, "{}", entry.name);
+            assert_eq!(sampled.contains(&41), tiles && layer, "{}", entry.name);
             assert!(sampled.len() <= 16, "{} reached {:?}", entry.name, sampled);
             if entry.name == "surface" {
                 // Includes the distant sun cascade array at binding 37.
                 assert!(sampled.contains(&37));
-                assert_eq!(sampled.len(), if enabled { 11 } else { 9 });
+                assert_eq!(sampled.len(), 9 + 2 * enabled as usize + 2 * tiles as usize);
             }
         }
     }

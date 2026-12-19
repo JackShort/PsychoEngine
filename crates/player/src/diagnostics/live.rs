@@ -216,7 +216,7 @@ impl LiveInspector {
         let d = &r.device;
         let has_models = r.program.visuals.is_some();
         let mut forward =
-            super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail);
+            super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback);
         if r.program.signals.deformation {
             forward = world::extension_gpu::deformation::link(forward);
         }

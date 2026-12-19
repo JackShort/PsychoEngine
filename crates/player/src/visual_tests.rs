@@ -292,6 +292,7 @@ fn many_textured_models_batch_by_geometry_and_keep_stable_instance_ids() {
         manifest.materials.push(material::Layer {
             digest: None,
             detail_edge: None,
+            virtual_edge: None,
             id: model.clone(),
             slot: 50 + id,
             flags: material::MODEL,
@@ -332,6 +333,7 @@ fn named_surface_albedo_reaches_primitive_and_model_proxies() {
     manifest.materials.push(material::Layer {
         digest: None,
         detail_edge: None,
+        virtual_edge: None,
         id: "tile".into(),
         slot: 12,
         flags: 0,
@@ -358,6 +360,7 @@ fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
     manifest.materials.push(material::Layer {
         digest: None,
         detail_edge: None,
+        virtual_edge: None,
         id: "emission".into(),
         slot: 3,
         flags: material::MODEL,

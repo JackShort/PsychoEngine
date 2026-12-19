@@ -14,7 +14,38 @@ pub(super) struct Demand {
     /// Diffuse light on skin, kept apart for the subsurface filter. Present
     /// when the world holds skin and the attachments fit.
     pub scatter: bool,
+    /// The virtual material tile each pixel needs, written by the coverage
+    /// test. Present when the level holds virtual materials and it fits.
+    /// The forward shader then also reads the tile cache.
+    pub feedback: bool,
 }
+
+/// Attachment formats for every combination of the optional signals, in the
+/// order normals, IDs, material IDs, tile feedback, skin light.
+const fn layout(bits: usize) -> ([TextureFormat; 7], usize) {
+    use TextureFormat::{R32Uint, Rgba8Unorm};
+    let mut out = [HDR; 7];
+    let mut n = 2;
+    let kinds = [Rgba8Unorm, R32Uint, R32Uint, R32Uint, HDR];
+    let mut i = 0;
+    while i < kinds.len() {
+        if bits & (1 << i) != 0 {
+            out[n] = kinds[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    (out, n)
+}
+static LAYOUTS: [([TextureFormat; 7], usize); 32] = {
+    let mut table = [([HDR; 7], 0); 32];
+    let mut i = 0;
+    while i < 32 {
+        table[i] = layout(i);
+        i += 1;
+    }
+    table
+};
 
 /// A device without raised limits gives one sample of the forward pass this
 /// many bytes across its colour attachments.
@@ -53,29 +84,34 @@ impl Demand {
     /// Every plugin signal at once leaves no room for it. Skin then scatters
     /// on the surface alone, as it does at a distance.
     pub fn with_skin(mut self, held: bool) -> Self {
-        self.scatter = held && self.bytes() + 8 <= SAMPLE_BYTES;
+        self.scatter = held && self.bytes() + 4 * self.feedback as usize + 8 <= SAMPLE_BYTES;
         self
     }
+    /// Adds tile feedback for virtual materials when it fits after the
+    /// plugin signals and skin light, which keep their claim to the sample.
+    pub fn with_feedback(mut self, held: bool) -> Self {
+        self.feedback = held && self.bytes() + 8 * self.scatter as usize + 4 <= SAMPLE_BYTES;
+        self
+    }
+    /// Colour, motion and the plugin signals.
     fn bytes(&self) -> usize {
         16 + 4 * (self.normals as usize + self.ids as usize + self.material_ids as usize)
     }
 
     pub fn formats(&self) -> &'static [TextureFormat] {
-        use TextureFormat::{R32Uint, Rgba8Unorm};
-        let count = self.ids as usize + self.material_ids as usize;
         // Skin light comes last, so the plugin signals keep their places.
-        match (self.scatter, self.normals, count) {
-            (true, true, 0) => &[HDR, HDR, Rgba8Unorm, HDR],
-            (true, true, _) => &[HDR, HDR, Rgba8Unorm, R32Uint, HDR],
-            (true, false, _) => &[&[HDR, HDR, HDR][..], &[HDR, HDR, R32Uint, HDR], &[HDR, HDR, R32Uint, R32Uint, HDR]][count],
-            (false, true, _) => &[HDR, HDR, Rgba8Unorm, R32Uint, R32Uint][..3+count],
-            (false, false, _) => &[HDR, HDR, R32Uint, R32Uint][..2+count],
-        }
+        let bits = self.normals as usize
+            | (self.ids as usize) << 1
+            | (self.material_ids as usize) << 2
+            | (self.feedback as usize) << 3
+            | (self.scatter as usize) << 4;
+        let (formats, n) = &LAYOUTS[bits];
+        &formats[..*n]
     }
 
     pub fn link(&self, source: String) -> String {
         let source=if self.deformation{world::extension_gpu::deformation::link(source)}else{source};
-        if !self.normals && !self.ids && !self.material_ids && !self.scatter {
+        if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback {
             return source;
         }
         let mut fields = String::new();
@@ -97,6 +133,11 @@ impl Demand {
             let index = 2 + self.normals as usize + self.ids as usize;
             fields.push_str(&format!("@location({index}) materialId:u32,"));
             id.push_str("o.materialId=v.props.z+1u;");
+        }
+        if self.feedback {
+            let index = 2 + self.normals as usize + self.ids as usize + self.material_ids as usize;
+            fields.push_str(&format!("@location({index}) tileRequest:u32,"));
+            id.push_str("o.tileRequest=virtual_request(v);");
         }
         let mut skin = "";
         if self.scatter {
@@ -128,6 +169,8 @@ impl Demand {
                 .then(|| Image::new(d, "plugin.ids", width, height, TextureFormat::R32Uint)),
             material_ids: self.material_ids
                 .then(|| Image::new(d, "plugin.materialIds", width, height, TextureFormat::R32Uint)),
+            feedback: self.feedback
+                .then(|| Image::new(d, "virtual.feedback", width, height, TextureFormat::R32Uint)),
             scatter: self.scatter.then(|| Image::new(d, "skin.scatter", width, height, HDR)),
         }
     }
@@ -137,6 +180,7 @@ pub(super) struct Maps {
     pub normals: Option<Image>,
     pub ids: Option<Image>,
     pub material_ids: Option<Image>,
+    pub feedback: Option<Image>,
     pub scatter: Option<Image>,
 }
 impl Maps {
@@ -144,8 +188,9 @@ impl Maps {
     pub fn iter(&self) -> impl Iterator<Item = &Image> {
         self.normals.iter().chain(self.coverage()).chain(self.scatter.iter())
     }
+    /// Tags the coverage test writes, tile feedback included.
     pub fn coverage(&self) -> impl Iterator<Item = &Image> {
-        self.ids.iter().chain(self.material_ids.iter())
+        self.ids.iter().chain(self.material_ids.iter()).chain(self.feedback.iter())
     }
     fn holds_scatter(&self, image: &Image) -> bool {
         self.scatter.as_ref().is_some_and(|s| std::ptr::eq(s, image))
@@ -226,7 +271,7 @@ mod tests {
 
     #[test]
     fn skin_light_takes_the_last_attachment_when_the_sample_has_room() {
-        let source = super::super::graphics::forward(None, true);
+        let source = super::super::graphics::forward(None, true, false);
         for mask in 0..8 {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
             let wide = plain.with_skin(true);
@@ -247,6 +292,35 @@ mod tests {
             valid(&crate::gpu::shader_source::link(&linked, true));
         }
         valid(&crate::gpu::shader_source::link(&crate::skin::source(), false));
+    }
+
+    #[test]
+    fn tile_feedback_yields_to_signals_and_skin_and_links_a_valid_shader() {
+        let source = super::super::graphics::forward(None, true, true);
+        let bytes = |formats: &[TextureFormat]| formats.iter().map(|f| if *f == HDR { 8 } else { 4 }).sum::<usize>();
+        for mask in 0..16 {
+            let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
+            let skin = plain.with_skin(mask & 8 != 0);
+            let wide = skin.with_feedback(true);
+            let signals = (mask & 7usize).count_ones() as usize;
+            // Feedback takes four bytes after the signals and skin light.
+            assert_eq!(wide.feedback, !(skin.scatter && signals >= 2), "{mask}");
+            assert_eq!(wide.scatter, skin.scatter, "{mask}");
+            assert!(!skin.with_feedback(false).feedback);
+            assert!(bytes(wide.formats()) <= SAMPLE_BYTES, "{mask}");
+            // The plugin signals keep their places and skin light stays last.
+            assert_eq!(wide.formats()[..plain.formats().len()], *plain.formats(), "{mask}");
+            if wide.scatter {
+                assert_eq!(wide.formats().last(), Some(&HDR));
+            }
+            let linked = wide.link(source.clone());
+            let at = 2 + signals;
+            assert_eq!(linked.contains(&format!("@location({at}) tileRequest:u32,")), wide.feedback, "{mask}");
+            if wide.feedback {
+                assert_eq!(wide.formats()[at], TextureFormat::R32Uint);
+            }
+            valid(&crate::gpu::shader_source::link(&linked, true));
+        }
     }
 
     #[test]

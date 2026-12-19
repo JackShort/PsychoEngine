@@ -13,7 +13,9 @@ struct Skin{
 struct LayerTable{ layer:array<vec4f,128> }
 @group(0) @binding(12) var<uniform> surfaces:LayerTable;
 /*OE_MATERIAL_DETAIL*/
+/*OE_MATERIAL_VIRTUAL*/
 fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
+    /*OE_VIRTUAL_COLOR*/
     /*OE_DETAIL_COLOR*/
     return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
 }
@@ -22,6 +24,7 @@ struct SurfaceSample{
 }
 fn loaded(slot:u32)->bool{return surfaces.layer[slot].x>0.&&(u32(surfaces.layer[slot].z)&32u)==0u;}
 fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
+    /*OE_VIRTUAL_PAIR*/
     let config=surfaces.layer[slot];
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
     var tex:vec4f;
@@ -34,6 +37,11 @@ fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
     // so UV seams on smooth unperturbed surfaces cannot catch the light.
     let tangent=max(vec2f(-1.),(nrm.xy*255.-128.)/127.);
     return SurfaceSample(rgb(tex.rgb),tex.a,tangent,nrm.z,nrm.w);
+}
+// With both screen gradients, so a virtual layer can filter anisotropically.
+fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
+    /*OE_VIRTUAL_GRAD*/
+    return baked(slot,p,max(length(ds),length(dt)));
 }
 fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
     let a=cross(dy,n);
@@ -1022,7 +1030,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool)->Pixel{
    if model_slot&&kind<192u{
        let slot=kind-64u;
        if surfaces.layer[slot].x>0.{
-           let sample=baked(slot,v.uv,max(length(ds),length(dt)));
+           let sample=baked_grad(slot,v.uv,ds,dt);
            veil=sample.alpha;
            base*=sample.base;
            n=cotangent(n,sample.detail,dx,dy,ds,dt);
