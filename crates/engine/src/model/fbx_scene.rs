@@ -584,7 +584,7 @@ fn mesh(
         }
         source.check_morph_budget(width, vertices.len())?;
         let targets = if width > 0 {
-            shapes::displacements(mesh, &origins, &vertices, &indices, xf)?
+            shapes::displacements(mesh, &origins, &vertices, &indices, xf, source.morph_keep.as_ref())?
         } else {
             vec![]
         };

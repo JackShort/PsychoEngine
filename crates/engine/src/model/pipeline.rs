@@ -68,6 +68,8 @@ struct Source {
     warnings: BTreeSet<String>,
     material_names: BTreeSet<String>,
     lightmaps: Vec<Value>,
+    // FBX blend shape channels to read. None reads every channel.
+    morph_keep: Option<BTreeSet<String>>,
 }
 struct Package {
     imported: Imported,
