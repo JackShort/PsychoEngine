@@ -3,7 +3,7 @@
 //! order of operations: change-only controls, fixed 60 Hz steps from a carry
 //! accumulator, a draw, then at most a few stream jobs.
 use crate::bundle::{Bundle, Res};
-use crate::levels::{LevelBundle, Levels, Tick};
+use crate::levels::{CellFeed, LevelBundle, Levels, Tick};
 use player::{CameraController, Game, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
 use std::{
@@ -196,6 +196,7 @@ pub struct Runtime {
     recoveries: u32,
     // Levels.
     levels: Option<Levels>,
+    cells: Option<CellFeed>,
     level_catalog: Map<String, Value>,
     level_terrain: Value,
     level_prefix: String,
@@ -312,6 +313,7 @@ impl Runtime {
             suspended: false,
             recoveries: 0,
             levels: None,
+            cells: None,
             level_catalog: Map::new(),
             level_terrain: Value::Null,
             level_prefix: String::new(),
@@ -341,8 +343,9 @@ impl Runtime {
             if levels.index["initial"] != parse(&this.game.level_status())["id"]
                 || levels.index.get("cancelInput").unwrap_or(&null)
                     != catalog.get("cancelInput").unwrap_or(&null)
-                || levels.index["scenes"].as_object().map(Map::len) != Some(listed.len())
-                || listed.keys().any(|id| levels.index["scenes"].get(id).is_none())
+                || !levels.streamed()
+                    && (levels.index["scenes"].as_object().map(Map::len) != Some(listed.len())
+                        || listed.keys().any(|id| levels.index["scenes"].get(id).is_none()))
             {
                 return Err("Level index mismatch".into());
             }
@@ -352,6 +355,7 @@ impl Runtime {
                 }
             }
             this.level_terrain = this.source["game"]["terrain"].clone();
+            this.cells = levels.streamed().then(CellFeed::default);
             this.levels = Some(levels);
             this.select_level();
         }
@@ -409,6 +413,12 @@ impl Runtime {
         self.source["scene"]["entities"] = Value::Array(entities);
         let scene = header["scene"].as_str().unwrap_or_default();
         let terrain = match &self.source["game"]["play"]["levels"]["scenes"][scene]["terrain"] {
+            // A streamed world's shell has no ground. The cell renderer draws it.
+            _ if self.cells.is_some() => {
+                let mut void = self.level_terrain.clone();
+                void["form"] = json!("void");
+                void
+            }
             Value::Null => self.level_terrain.clone(),
             other => other.clone(),
         };
@@ -1009,6 +1019,12 @@ impl Runtime {
             return Ok(None);
         }
         let frame = view.frame_number();
+        if let (Some(feed), Some(renderer)) = (&mut self.cells, view.spatial()) {
+            feed.tick(&self.bundle, renderer, &self.game);
+            if feed.frame % 240 == 1 {
+                self.events.push(Event::Level(feed.report()));
+            }
+        }
         if let Some(arm) = &mut camera_arm {
             arm["tick"] = json!(tick);
             arm["frame"] = json!(frame);

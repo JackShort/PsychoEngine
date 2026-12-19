@@ -4,10 +4,10 @@
 //! the next level is not resident yet.
 use crate::bundle::{Bundle, Pin, Reader, Res};
 use crate::runtime::{Event, View, parse};
-use player::{Game, PreparedLevel};
+use player::{Game, PreparedLevel, Renderer};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::mpsc::{Receiver, Sender, channel},
 };
 
@@ -66,11 +66,21 @@ struct Store {
     pins: BTreeMap<String, Pin>,
     scenes: Map<String, Value>,
     initial: String,
+    /// A streamed world has one shell for every cell. Cells arrive separately.
+    stream: bool,
+}
+/// A cell name the streamed shell can stand for, as `web/levels.mjs` checks.
+fn cell_name(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id.len() <= 96
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 impl Store {
     fn fetch(&self, id: &str) -> Res<LevelBundle> {
-        let prefix = self.scenes.get(id).and_then(Value::as_str);
-        let Some(prefix) = prefix.filter(|p| id == self.initial || folder(p)) else {
+        let shell = self.stream && !self.scenes.contains_key(id) && cell_name(id);
+        let prefix = if shell { Some("") } else { self.scenes.get(id).and_then(Value::as_str) };
+        let Some(prefix) = prefix.filter(|p| shell || id == self.initial || folder(p)) else {
             return Err(format!("Unknown level {id}"));
         };
         let get = |name: &str, optional: bool| -> Res<Option<Vec<u8>>> {
@@ -158,6 +168,7 @@ impl Levels {
             }
         }
         let (tx, rx) = channel();
+        let stream = !index["stream"].is_null();
         Ok(Self {
             index,
             store: Store {
@@ -165,6 +176,7 @@ impl Levels {
                 pins,
                 scenes,
                 initial,
+                stream,
             },
             warm: None,
             job: None,
@@ -172,6 +184,10 @@ impl Levels {
             tx,
             rx,
         })
+    }
+    /// A streamed world, whose cells all share the opening shell.
+    pub fn streamed(&self) -> bool {
+        self.store.stream
     }
     fn report(events: &mut Vec<Event>, job: &Job, phase: &str, reason: Option<&str>, now: f64) {
         let mut line = json!({"phase":phase,"reason":reason,"from":job.from,"to":job.to,"at":job.at,
@@ -482,5 +498,147 @@ impl Levels {
                 Err(error)
             }
         }
+    }
+}
+
+/// Catalogue pages and cell packages of a streamed world, ported from
+/// `CellFeed` in `web/levels.mjs`. The player asks the renderer what it would
+/// draw, reads a few digest-checked files at a time on other threads and
+/// installs them between frames. Arrival order only changes what is drawn.
+pub struct CellFeed {
+    limit: usize,
+    every: u64,
+    pub frame: u64,
+    flight: BTreeSet<String>,
+    ready: VecDeque<Vec<u8>>,
+    failed: BTreeMap<String, u32>,
+    bytes: u64,
+    installed: u64,
+    stats: Option<Value>,
+    tx: Sender<(String, Res<Vec<u8>>)>,
+    rx: Receiver<(String, Res<Vec<u8>>)>,
+}
+impl Default for CellFeed {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            limit: 4,
+            every: 8,
+            frame: 0,
+            flight: BTreeSet::new(),
+            ready: VecDeque::new(),
+            failed: BTreeMap::new(),
+            bytes: 0,
+            installed: 0,
+            stats: None,
+            tx,
+            rx,
+        }
+    }
+}
+impl CellFeed {
+    fn collect(&mut self) {
+        while let Ok((key, result)) = self.rx.try_recv() {
+            self.flight.remove(&key);
+            match result {
+                Ok(bytes) => {
+                    self.bytes += bytes.len() as u64;
+                    self.ready.push_back(bytes);
+                }
+                Err(_) => *self.failed.entry(key).or_default() += 1,
+            }
+        }
+    }
+    /// Install what arrived, then every few frames request what is missing.
+    pub fn tick(&mut self, bundle: &Bundle, renderer: &mut Renderer, game: &Game) {
+        self.collect();
+        while let Some(bytes) = self.ready.pop_front() {
+            let text = String::from_utf8(bytes).map_err(|_| "invalid text".to_string());
+            match text.and_then(|t| renderer.cell_data(&t)) {
+                Ok(()) => self.installed += 1,
+                Err(_) => {
+                    self.failed.insert("decode".into(), 1);
+                }
+            }
+        }
+        let frame = self.frame;
+        self.frame += 1;
+        if frame % self.every != 0 {
+            return;
+        }
+        let want = parse(&renderer.cell_wants(game));
+        if want.is_null() {
+            return;
+        }
+        let names = |key: &str| -> Vec<String> {
+            want[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
+        };
+        let keys = [names("cells"), names("pages")].concat();
+        self.stats = Some(want);
+        for key in keys {
+            if self.flight.len() >= self.limit {
+                break;
+            }
+            if self.flight.contains(&key) || self.failed.get(&key).is_some_and(|n| *n >= 3) {
+                continue;
+            }
+            let Ok((reader, name, pin)) = bundle.job(&key) else { continue };
+            self.flight.insert(key);
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let result = reader.read(&name, &pin);
+                let _ = tx.send((name, result));
+            });
+        }
+    }
+    pub fn report(&self) -> Value {
+        let mut out = json!({"phase":"cells","inFlight":self.flight.len(),"installed":self.installed,
+            "bytes":self.bytes,"failed":self.failed.len()});
+        if let (Some(Value::Object(stats)), Value::Object(out)) = (&self.stats, &mut out) {
+            out.extend(stats.clone());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    /// A folder holding one foundation and a manifest that pins it.
+    fn content(name: &str) -> (std::path::PathBuf, Bundle) {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scenery")).unwrap();
+        let mut files = Map::new();
+        for (file, data) in [("scenery.json", &b"{}"[..]), ("scenery/foundation.mesh", &b"mesh"[..])] {
+            std::fs::write(dir.join(file), data).unwrap();
+            let sha: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+            files.insert(file.into(), json!({"bytes":data.len(),"sha256":sha}));
+        }
+        let manifest = json!({"schema":1,"build":"b","files":files});
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let bundle = Bundle::open(&dir).unwrap();
+        (dir, bundle)
+    }
+    #[test]
+    fn every_cell_of_a_streamed_world_maps_to_the_shell() {
+        let (dir, bundle) = content("stream-shell");
+        let index = json!({"version":1,"initial":"start","scenes":{"start":""},"stream":{"cells":4096}});
+        let levels = Levels::new(index.clone(), &bundle).unwrap();
+        assert!(levels.streamed());
+        for id in ["start", "c12_0_-3", "harbour"] {
+            let shell = levels.store.fetch(id).unwrap();
+            assert_eq!((shell.prefix.as_str(), shell.base.as_slice()), ("", &b"mesh"[..]), "{id}");
+        }
+        for id in ["", "../start", "-c1", &"c".repeat(97)] {
+            assert!(levels.store.fetch(id).is_err(), "{id}");
+        }
+        // Without streaming, only listed scenes exist.
+        let mut plain = index;
+        plain.as_object_mut().unwrap().remove("stream");
+        let levels = Levels::new(plain, &bundle).unwrap();
+        assert!(!levels.streamed() && levels.store.fetch("c12_0_-3").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
