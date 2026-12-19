@@ -222,6 +222,8 @@ pub struct Components {
     pub camera:Option<Camera>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub emitter:Option<Emitter>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub decal:Option<Decal>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub custom:BTreeMap<String,serde_json::Value>
 }
@@ -277,6 +279,29 @@ pub struct Camera {pub target:[f32;3],pub fov:f32,
 #[serde(deny_unknown_fields)]
 pub struct Emitter {pub kind:String,pub rate:f32,pub color:String,
     #[serde(default,skip_serializing_if="Option::is_none")]pub simulation:Option<crate::particles::Config>}
+/// A box that projects a colour onto the surfaces inside it, along the
+/// entity's local -Y axis. `size` is its width, depth along the projection
+/// and length in metres, before the transform's scale.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Decal {pub size:[f32;3],pub color:String,
+    #[serde(default="decal_opacity")]pub opacity:f32,
+    /// `box` fills the footprint. `disc` fills the ellipse inside it.
+    #[serde(default="decal_shape")]pub shape:String,
+    /// Fraction of the footprint, from the rim inward, over which it fades.
+    #[serde(default="decal_edge")]pub edge:f32,
+    /// Replaces the roughness of the surface under the decal.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub roughness:Option<f32>}
+fn decal_opacity()->f32{1.}
+fn decal_shape()->String{"box".into()}
+fn decal_edge()->f32{0.1}
+impl Decal {
+    pub const LIMIT:usize=256;
+    pub fn valid(&self)->bool{
+        valid_color(&self.color)&&self.size.iter().all(|v|(0.01..=64.).contains(v))&&(0.0..=1.).contains(&self.opacity)
+            &&matches!(self.shape.as_str(),"box"|"disc")&&(0.0..=1.).contains(&self.edge)&&self.roughness.is_none_or(|v|(0.0..=1.).contains(&v))
+    }
+}
 
 pub fn valid_id(s:&str)->bool{
     !s.is_empty()&&s.len()<=96&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.chars().all(|c|c.is_ascii_alphanumeric()||"_-.".contains(c))
@@ -359,6 +384,7 @@ impl Project {
         ids.clear();
         let mut lights=0;
         let (mut emitters,mut slots)=(0usize,0u32);
+        let mut decals=0usize;
         let mut driven=BTreeSet::new();
         for e in &self.scene.entities {
             let id=&e.id;
@@ -409,6 +435,11 @@ impl Project {
             }
             if !c.extensions.is_empty() && self.game.host().is_none(){check(false,"plugin.invalid",id,"Extensions require an installed module")}
             if let Some(v)=&c.body{if let Err(message)=v.validate(){check(false,"physics.invalid",id,&message)}}
+            if let Some(d)=&c.decal{
+                decals+=1;
+                check(d.valid(),"decal.bounds",id,"Invalid decal settings");
+                check(decals<=Decal::LIMIT,"decal.capacity",id,"Scene has more than 256 decals");
+            }
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&(0.0..=500.).contains(&d.rate),"emitter.bounds",id,"Invalid emitter settings");
                 if let Some(config)=&d.simulation{
                     emitters+=1;slots=slots.saturating_add(config.capacity);
@@ -417,7 +448,7 @@ impl Project {
                 }
             }
         }
-        check(lights<=64||crate::levels::config(self).is_some(),"light.capacity","scene","Scene has more than 64 local lights");
+        check(lights<=256||crate::levels::config(self).is_some(),"light.capacity","scene","Scene has more than 256 local lights");
         for (id,instance) in &self.scene.instances{
             check(self.by_id(id).is_some()&&self.scene.prefabs.contains_key(&instance.prefab),"prefab.binding",id,"Missing prefab or instance");
         }

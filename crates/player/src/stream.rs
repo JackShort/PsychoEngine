@@ -17,7 +17,7 @@ pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
     let mut ids=BTreeSet::new();
     if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>1056
       ||manifest.pages.iter().any(|p|p.id>=1056||!ids.insert(p.id)||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
-      ||manifest.proxies.len()>2048||manifest.lights.len()>64{return Err("incompatible scenery manifest".into())}
+      ||manifest.proxies.len()>2048||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
 

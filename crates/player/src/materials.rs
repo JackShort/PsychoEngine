@@ -3,8 +3,8 @@ use art::material::{self,Layer,MAX_LAYERS,block::Format};
 use wgpu as w;
 mod retain;
 mod detail;
-mod link;
-pub(crate) use link::link;
+#[cfg(target_arch="wasm32")]mod link;
+#[cfg(target_arch="wasm32")]pub(crate) use link::link;
 pub struct Materials{
     detail: detail::Detail,
     pub maps:[w::TextureView;2],

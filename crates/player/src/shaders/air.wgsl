@@ -50,12 +50,11 @@ fn air_sun_shadow(p:vec3f)->f32{
 }
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
     if f.counts.z==0u{return vec3f(0.);}
-    let tile=light_tile(p);
+    let list=lamp_list(p);
     var light=vec3f(0.);
-    for(var i=0u;i<8u;i++){
-        let key=tile_index(tile,i);
-        if key==0u{break;}
-        let lamp=lights[key-1u];
+    for(var i=0u;i<list.count;i++){
+        let index=lamp_at(list,i);
+        let lamp=lights[index];
         if lamp.cone.y<=0.{continue;}
         let d=lamp.pos_radius.xyz-p;
         let dd=dot(d,d);
@@ -64,7 +63,7 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
         let power=source_power(lamp,wi,dd)*lamp.cone.y;
         if all(power<vec3f(.002)){continue;}
         let phase=medium_phase(dot(ray,wi),.28);
-        let visibility=local_visibility(key-1u,lamp,p,vec3f(0.));
+        let visibility=local_visibility(index,lamp,p,vec3f(0.));
         light+=min(power,vec3f(50.))*visibility*phase*exp(-sigma*sqrt(dd));
     }
     return light;

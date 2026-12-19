@@ -315,6 +315,29 @@ impl Link {
         }
         Ok(())
     }
+    /// Switch every part on with its node at a world pose, one per part in
+    /// link order, moving as the node moved since `previous`.
+    pub fn enter(&self, w: &mut Physics, pose: &[BonePose], previous: &[BonePose]) -> Result<()> {
+        if pose.len() != self.parts.len() || previous.len() != self.parts.len() {
+            return Err("Expected one node pose per linked part".into());
+        }
+        let hz = f64::from(crate::HZ);
+        let body = |part: &LinkPart, (t, r): &BonePose| {
+            let q = (quat(*r) * quat(part.node_rotation).conjugate()).normalize();
+            (vec(*t) - q * vec(part.offset), q)
+        };
+        for ((part, now), before) in self.parts.iter().zip(pose).zip(previous) {
+            let ((p, q), (p0, q0)) = (body(part, now), body(part, before));
+            let velocity = ((p - p0) * hz).clamp_length_max(f64::from(MAX_SPEED) * 0.5);
+            let spin = (rotation_delta(q0, q) * hz).clamp_length_max(f64::from(MAX_SPIN) * 0.5);
+            check_transform(arr(p), turn(q))?;
+            w.apply(&part.body, BodyAction::Enabled(true))?;
+            w.apply(&part.body, BodyAction::Teleport { translation: arr(p), rotation: turn(q) })?;
+            w.apply(&part.body, BodyAction::Velocity(arr(velocity)))?;
+            w.apply(&part.body, BodyAction::AngularVelocity(arr(spin)))?;
+        }
+        Ok(())
+    }
     /// Switch the parts off.
     pub fn stop(&self, w: &mut Physics) -> Result<()> {
         for part in &self.parts {

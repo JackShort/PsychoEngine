@@ -166,31 +166,10 @@ fn water(p:vec3f,dir:vec3f,surface_p:vec3f,under:vec3f,uv:vec2f)->vec3f{
    let sky=mix(body,spec,fresnel)+sun*bright+wave*(sky_factor()*vec3f(.38,.44,.46)+sun*.1);
    return atmosphere(surface_p,sky,dir,dist);
 }
-fn contact(uv:vec2f,d:f32,z:f32)->f32{
-   let radius=clamp(.252*f.lens.x/d,1.84,9.62);
-   let x=vec2f(radius/f.screen.x,0.);let y=vec2f(0.,radius/f.screen.y);
-   let spread=.054*d/max(f.lens.x,1.);
-   var total=.0;
-   for(var i=0;i<3;i++){
-      let v=select(select(x,y,i==1),(x+y)*.682,i==2);
-      let za=z_at(uv+v);let zb=z_at(uv-v);
-      var a=(z-za)*d*d/.07;
-      var b=(z-zb)*d*d/.07;
-      if film_depth_override(){
-         let mid=film_axial(z);
-         a=mid-film_axial(za);
-         b=mid-film_axial(zb);
-      }
-      total+=sat((a+b-spread)/(.07+.39*radius*d/f.lens.x))
-                   *(1.-smoothstep(.38,1.22,max(abs(a),abs(b))));
-   }
-   return 1.-.138*total;
-}
-// Directional screen-space contact shadow: closes shadow-map bias gaps on
-// sun-lit ground contacts without darkening already-shadowed interiors.
-fn sun_contact_shadow(uv:vec2f,p:vec3f,d:f32,px_pos:vec2f)->f32{
-   if f.sun.w<=.01||f.sun.y<=.04||d>=48.{return 1.;}
-   // Depth-discontinuity-safe geometric normal from four neighbor taps.
+// Depth-discontinuity-safe geometric normal from four neighbor taps. Each
+// axis keeps the shorter of its two differences, so a silhouette cannot
+// tilt the plane of the nearer surface. Zero means no stable plane.
+fn depth_normal(uv:vec2f,p:vec3f)->vec3f{
    let px=1./f.screen.xy;
    let z_r=z_at(uv+vec2f(px.x,0.));
    let z_l=z_at(uv-vec2f(px.x,0.));
@@ -216,8 +195,82 @@ fn sun_contact_shadow(uv:vec2f,p:vec3f,d:f32,px_pos:vec2f)->f32{
    let dy=select(p-p_d,p_u-p,dot(p_u-p,p_u-p)<dot(p-p_d,p-p_d));
    let raw_n=cross(dy,dx);
    let nn=dot(raw_n,raw_n);
-   if nn<1e-12{return 1.;}
-   let gn=raw_n*inverseSqrt(nn);
+   if nn<1e-12{return vec3f(0.);}
+   return raw_n*inverseSqrt(nn);
+}
+// Cosine-weighted visibility of the arc between the view vector and one
+// horizon at angle h, for a projected normal at angle g in the same slice.
+fn occlusion_arc(h:f32,g:f32)->f32{
+   return .25*(-cos(2.*h-g)+cos(g)+2.*h*sin(g));
+}
+// Horizon-based ambient occlusion in world units (Jimenez et al. 2016).
+// Every slice is a plane through the view vector. Both horizons start at
+// the tangent plane and only rise for depth samples inside the radius.
+// The result is the visible share of the cosine lobe: visible arcs over
+// the same slices' unoccluded arcs, so an open plane returns exactly one
+// at any slope and any slice count.
+fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
+   let radius=f.occlusion.x;
+   if radius<=0.||d>=f.occlusion_range.y||dot(gn,gn)<.5{return 1.;}
+   let view=(f.eye.xyz-p)/d;
+   // Footprint of the world radius in internal pixels. A footprint under
+   // two pixels has no neighbours to gather.
+   let reach=min(radius*f.lens.x/d,f.occlusion_range.z);
+   if reach<2.{return 1.;}
+   let slices=u32(f.occlusion.z);let steps=u32(f.occlusion.w);
+   let px=1./f.screen.xy;
+   // Interleaved gradient noise. The jitter offset, zero with a locked
+   // camera, moves the pattern so temporal resolve integrates more slices.
+   let frame=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+   let phase=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+frame);
+   let stagger=.35+.65*fract(52.9829189*fract(dot(px_pos+vec2f(47.,17.),vec2f(.00583715,.06711056)))+frame*1.7);
+   let sky_z=select(.99999,1.,film_depth_override());
+   let limit=1./(radius*radius);
+   var seen=0.;var open=0.;
+   for(var i=0u;i<slices;i++){
+      let phi=(f32(i)+phase)*PI/f32(slices);
+      let dir=vec2f(cos(phi),sin(phi));
+      // The screen direction in world space on the receiver's depth plane.
+      let ahead=point(uv+dir*px*4.,z)-p;
+      let across=ahead-view*dot(ahead,view);
+      let aa=dot(across,across);
+      if aa<1e-14{continue;}
+      let tangent=across*inverseSqrt(aa);
+      let axis=cross(tangent,view);
+      let flat_n=gn-axis*dot(gn,axis);
+      let len=length(flat_n);
+      if len<1e-4{continue;}
+      let g=clamp(atan2(dot(flat_n,tangent),dot(flat_n,view)),-1.52,1.52);
+      let sg=sin(g);
+      var high=vec2f(-sg,sg);
+      for(var j=0u;j<steps;j++){
+         let s=(f32(j)+stagger)/f32(steps);
+         let offset=dir*px*max(1.,reach*s*s);
+         for(var k=0u;k<2u;k++){
+            let suv=uv+select(offset,-offset,k==1u);
+            if any(abs(suv-.5)>=vec2f(.5)){continue;}
+            let sz=z_at(suv);
+            if sz>=sky_z{continue;}
+            let h=point(suv,sz)-p;
+            let hh=dot(h,h);
+            let rise=dot(h,view)*inverseSqrt(max(hh,1e-10))-.03;
+            let near=sat(1.-hh*limit);
+            high[k]=max(high[k],mix(select(-sg,sg,k==1u),rise,near*near));
+         }
+      }
+      let h_plus=min(acos(clamp(high.x,-1.,1.)),g+1.5707963);
+      let h_minus=max(-acos(clamp(high.y,-1.,1.)),g-1.5707963);
+      seen+=len*(occlusion_arc(h_plus,g)+occlusion_arc(h_minus,g));
+      open+=len*(cos(g)+g*sg);
+   }
+   if open<1e-5{return 1.;}
+   let fade=(1.-smoothstep(f.occlusion_range.x,f.occlusion_range.y,d))*smoothstep(2.,4.,reach);
+   return 1.-f.occlusion.y*fade*(1.-sat(seen/open));
+}
+// Directional screen-space contact shadow: closes shadow-map bias gaps on
+// sun-lit ground contacts without darkening already-shadowed interiors.
+fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
+   if f.sun.w<=.01||f.sun.y<=.04||d>=48.||dot(gn,gn)<.5{return 1.;}
    let ndl=dot(gn,f.sun.xyz);
    if ndl<=.05{return 1.;}
    // Skip surfaces already occluded by the sun shadow map (e.g. indoor rooms).
@@ -262,8 +315,17 @@ fn sun_contact_shadow(uv:vec2f,p:vec3f,d:f32,px_pos:vec2f)->f32{
    let dist_fade=1.-smoothstep(34.,48.,d);
    return 1.-occ*share*.78*dist_fade;
 }
-// Half-resolution contact AO + directional contact shadow prepass (4x fewer pixels,
-// packed into r32uint as 2x16f to halve VRAM and bilateral upsample bandwidth).
+// One half-resolution texel: 8-bit ambient visibility, 8-bit sun contact
+// visibility and the FP16 eye distance used by the depth-aware filters.
+fn pack_contact(ao:f32,sun:f32,d:f32)->vec4u{
+   let depth=pack2x16float(vec2f(min(d,65000.),0.))&0xffffu;
+   return vec4u(u32(round(sat(ao)*255.))|(u32(round(sat(sun)*255.))<<8u)|(depth<<16u),0u,0u,0u);
+}
+fn unpack_contact(bits:u32)->vec3f{
+   return vec3f(f32(bits&255u)*(1./255.),f32((bits>>8u)&255u)*(1./255.),unpack2x16float(bits>>16u).x);
+}
+// Half-resolution ambient occlusion + directional contact shadow prepass
+// (4x fewer pixels than the composition pass that consumes them).
 @compute @workgroup_size(8,8)
 fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    let cdim=textureDimensions(contact_out);
@@ -273,18 +335,49 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    let uv=(vec2f(px_i)+.5)/f.screen.xy;
    let z=textureLoad(depth_map,px_i,0);
    if z>=.99999{
-      textureStore(contact_out,vec2i(gid.xy),vec4u(pack2x16float(vec2f(1.,490.)),0u,0u,0u));
+      textureStore(contact_out,vec2i(gid.xy),pack_contact(1.,1.,490.));
       return;
    }
    let p=point(uv,z);
    let d=max(.001,length(p-f.eye.xyz));
-   var mult=1.;
+   var terms=vec2f(1.);
    if d<112.{
-      mult=contact(uv,d,z)*sun_contact_shadow(uv,p,d,vec2f(gid.xy));
+      let gn=depth_normal(uv,p);
+      terms=vec2f(ambient_occlusion(uv,p,gn,d,z,vec2f(gid.xy)),sun_contact_shadow(uv,p,gn,d,vec2f(gid.xy)));
    }
-   textureStore(contact_out,vec2i(gid.xy),vec4u(pack2x16float(vec2f(mult,min(d,65000.))),0u,0u,0u));
+   textureStore(contact_out,vec2i(gid.xy),pack_contact(terms.x,terms.y,d));
 }
-fn sample_contact_bilateral(uv:vec2f,d:f32)->f32{
+// Slope-aware 5x5 tent over the traced texels. Each neighbour is compared
+// with the centre's own depth plane, so a wall seen at a grazing angle is
+// filtered as one surface while a silhouette still stops the kernel.
+@compute @workgroup_size(8,8)
+fn contact_filter(@builtin(global_invocation_id) gid:vec3u){
+   let cdim=textureDimensions(contact_out);
+   if gid.x>=cdim.x||gid.y>=cdim.y{return;}
+   let cmax=vec2i(cdim)-vec2i(1);
+   let at=vec2i(gid.xy);
+   var taps:array<vec3f,25>;
+   for(var i=0;i<25;i++){
+      taps[i]=unpack_contact(textureLoad(contact_map,clamp(at+vec2i(i%5-2,i/5-2),vec2i(0),cmax),0).x);
+   }
+   let mid=taps[12];
+   // The smaller one-sided difference on each axis follows the surface
+   // that the centre texel belongs to.
+   let east=taps[13].z-mid.z;let west=mid.z-taps[11].z;
+   let south=taps[17].z-mid.z;let north=mid.z-taps[7].z;
+   let slope=vec2f(select(west,east,abs(east)<abs(west)),select(north,south,abs(south)<abs(north)));
+   let inv_d=24./max(mid.z,.35);
+   var sum=vec2f(0.);var weight=0.;
+   for(var i=0;i<25;i++){
+      let o=vec2i(i%5-2,i/5-2);
+      let plane=mid.z+dot(slope,vec2f(o));
+      let w=f32((3-abs(o.x))*(3-abs(o.y)))/(1.+abs(taps[i].z-plane)*inv_d);
+      sum+=taps[i].xy*w;weight+=w;
+   }
+   let v=sum/max(weight,1e-5);
+   textureStore(contact_out,at,pack_contact(v.x,v.y,mid.z));
+}
+fn sample_contact_bilateral(uv:vec2f,d:f32)->vec2f{
    let cmax=vec2i(textureDimensions(contact_map))-vec2i(1);
    let pos=uv*f.screen.xy*.5-vec2f(.25);
    let base=vec2i(floor(pos));
@@ -293,21 +386,31 @@ fn sample_contact_bilateral(uv:vec2f,d:f32)->f32{
    let w10=frac.x*(1.-frac.y);
    let w01=(1.-frac.x)*frac.y;
    let w11=frac.x*frac.y;
-   let s00=unpack2x16float(textureLoad(contact_map,clamp(base,vec2i(0),cmax),0).x);
-   let s10=unpack2x16float(textureLoad(contact_map,clamp(base+vec2i(1,0),vec2i(0),cmax),0).x);
-   let s01=unpack2x16float(textureLoad(contact_map,clamp(base+vec2i(0,1),vec2i(0),cmax),0).x);
-   let s11=unpack2x16float(textureLoad(contact_map,clamp(base+vec2i(1,1),vec2i(0),cmax),0).x);
+   let s00=unpack_contact(textureLoad(contact_map,clamp(base,vec2i(0),cmax),0).x);
+   let s10=unpack_contact(textureLoad(contact_map,clamp(base+vec2i(1,0),vec2i(0),cmax),0).x);
+   let s01=unpack_contact(textureLoad(contact_map,clamp(base+vec2i(0,1),vec2i(0),cmax),0).x);
+   let s11=unpack_contact(textureLoad(contact_map,clamp(base+vec2i(1,1),vec2i(0),cmax),0).x);
    let inv_d=6./max(d,.35);
-   let bw00=w00/(1.+abs(d-s00.y)*inv_d);
-   let bw10=w10/(1.+abs(d-s10.y)*inv_d);
-   let bw01=w01/(1.+abs(d-s01.y)*inv_d);
-   let bw11=w11/(1.+abs(d-s11.y)*inv_d);
+   let bw00=w00/(1.+abs(d-s00.z)*inv_d);
+   let bw10=w10/(1.+abs(d-s10.z)*inv_d);
+   let bw01=w01/(1.+abs(d-s01.z)*inv_d);
+   let bw11=w11/(1.+abs(d-s11.z)*inv_d);
    let wsum=bw00+bw10+bw01+bw11;
-   return (s00.x*bw00+s10.x*bw10+s01.x*bw01+s11.x*bw11)/max(1e-5,wsum);
+   return (s00.xy*bw00+s10.xy*bw10+s01.xy*bw01+s11.xy*bw11)/max(1e-5,wsum);
 }
-fn contact_factor(uv:vec2f,p:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
-   if f.aux.x<0.{return contact(uv,d,z)*sun_contact_shadow(uv,p,d,px_pos);}
+// Ambient visibility and sun contact visibility for one composed pixel.
+fn contact_terms(uv:vec2f,p:vec3f,d:f32,z:f32,px_pos:vec2f)->vec2f{
+   if f.aux.x<0.{
+      let gn=depth_normal(uv,p);
+      return vec2f(ambient_occlusion(uv,p,gn,d,z,px_pos),sun_contact_shadow(uv,p,gn,d,px_pos));
+   }
    return sample_contact_bilateral(uv,d);
+}
+// The forward pass stores the share of each opaque pixel that arrived as
+// ambient light. Only that share is occluded, so a crease stays dark in
+// shade without dimming direct sun or lamp light on the same surface.
+fn occlude(c:vec3f,share:f32,terms:vec2f)->vec3f{
+   return c*(terms.y*(1.-sat(share)*(1.-terms.x)));
 }
 fn shafts(uv:vec2f)->vec3f{
    let sun_ndc=f.clip*vec4f(f.eye.xyz+f.sun.xyz*252.,1.);
@@ -337,7 +440,10 @@ fn shafts(uv:vec2f)->vec3f{
    if film_depth_override(){direction=film_ray(uv)*film_axial(z);}
    let d=max(.001,length(direction));
    let ray=direction/d;
-   var c=textureLoad(image,ipx,0).rgb;
+   let opaque=textureLoad(image,ipx,0);
+   // Refraction blends a difference of two scene samples over whatever
+   // lies behind the glass, which can dip below zero behind stacked panes.
+   var c=max(opaque.rgb,vec3f(0.));
    if f.settings.z!=0u{return vec4f(c,d);}
    var air_limit=d;
    let first=film_near_along(ray);
@@ -350,7 +456,7 @@ fn shafts(uv:vec2f)->vec3f{
           c=shade_water(hit,ray,d,c,uv,immersed);
           air_limit=hit.distance;
       }else if solid && d<105. {
-          c*=contact_factor(uv,p,d,z,v.pos.xy);
+          c=occlude(c,opaque.a,contact_terms(uv,p,d,z,v.pos.xy));
       }
       if immersed>0. {
           c=submerged_medium(c,ray,air_limit,immersed);
@@ -364,7 +470,7 @@ fn shafts(uv:vec2f)->vec3f{
          air_limit=distance(f.eye.xyz,surface_p);
       }
    }else if solid{
-      if d<112.{c*=contact_factor(uv,p,d,z,v.pos.xy);}
+      if d<112.{c=occlude(c,opaque.a,contact_terms(uv,p,d,z,v.pos.xy));}
       if d<72. {
          let data=textureLoad(vectors,ipx,0);
          if data.w>.16 {
@@ -435,6 +541,16 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
 // Fragment TAA resolve preserves hardware framebuffer compression (DCC/TBDR)
 // on history targets, reuses the center Catmull-Rom tap for depth rejection
 // (5 history fetches instead of 6), and skips redundant velocity fetches.
+// One level of the refraction scene from the level above it. Four
+// bilinear taps weigh a 4 x 4 block as a tent, which keeps a bright edge
+// from stepping as rough glass moves across it.
+@fragment fn scene_mip(v:Quad)->@location(0) vec4f{
+    let o=1./vec2f(textureDimensions(image));
+    return .25*(textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,-1.),0.)
+        +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(1.,-1.),0.)
+        +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,1.),0.)
+        +textureSampleLevel(image,interpolate_color,v.uv+o,0.));
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;

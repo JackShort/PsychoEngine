@@ -2,6 +2,7 @@
 @group(0) @binding(1) var oe_shadow_a:texture_depth_2d;
 @group(0) @binding(2) var oe_shadow_b:texture_depth_2d;
 @group(0) @binding(3) var oe_shadow_compare:sampler_comparison;
+@group(0) @binding(37) var sun_distant:texture_depth_2d_array;
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
    // bit 0 = valid, bits 1..15 = ray count, bits 16..31 = age frames.
@@ -39,17 +40,126 @@ fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{
 fn lamps(p:vec3f,n:vec3f)->vec3f{
    if f.counts.z==0u{return vec3f(0.);}
    var total=vec3f(0.);
-   let tile=light_tile(p);
-   for(var i=0u;i<8u;i++){
-      let key=tile_index(tile,i);
-      if key==0u{break;}
-      let sample=local_light(key-1u,p,n,n);
+   let list=lamp_list(p);
+   for(var i=0u;i<list.count;i++){
+      let sample=local_light(lamp_at(list,i),p,n,n);
       total+=sample.radiance*sample.cosine;
    }
    return total;
 }
-fn umbra(p:vec3f,n:vec3f,wide:bool)->f32{
-   return oe_cascade_visibility(p,n,f.sun.xyz,wide&&f.settings.x==0u,f.sun_near,f.sun_far,f.grade.zw);
+// Sun cascades. The near and far pair keep the textures and sampling
+// that GPU extensions share. Wider cascades are layers of one array.
+fn sun_clip(i:u32)->mat4x4f{
+   if i==0u{return f.sun_near;}
+   if i==1u{return f.sun_far;}
+   return f.sun_wide[i-2u];
+}
+fn sun_side(i:u32)->f32{
+   if i<2u{return f32(textureDimensions(oe_shadow_a).x);}
+   return f32(textureDimensions(sun_distant).x);
+}
+fn sun_compare(i:u32,uv:vec2f,z:f32)->f32{
+   if i==0u{return textureSampleCompareLevel(oe_shadow_a,oe_shadow_compare,uv,z);}
+   if i==1u{return textureSampleCompareLevel(oe_shadow_b,oe_shadow_compare,uv,z);}
+   return textureSampleCompareLevel(sun_distant,oe_shadow_compare,uv,i32(i)-2,z);
+}
+fn sun_depth(i:u32,uv:vec2f)->f32{
+   let side=sun_side(i);
+   let at=clamp(vec2i(uv*side),vec2i(0),vec2i(i32(side)-1));
+   if i==0u{return textureLoad(oe_shadow_a,at,0);}
+   if i==1u{return textureLoad(oe_shadow_b,at,0);}
+   return textureLoad(sun_distant,at,i32(i)-2,0);
+}
+// Sunflower points: even coverage of a disk for any tap count.
+fn sun_disk(k:u32,count:u32,spin:f32)->vec2f{
+   let a=f32(k)*2.39996323+spin;
+   return sqrt((f32(k)+.5)/f32(count))*vec2f(cos(a),sin(a));
+}
+// Percentage-closer soft shadow. A search finds the mean blocker depth,
+// which sets the disk that the comparison taps cover: a contact stays
+// sharp and a shadow widens with distance from its caster. Each tap
+// follows the receiver's own plane so a wide disk does not shade a slope.
+fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
+   let clip=sun_clip(i);
+   let metres=f.cascade_pitch[i];
+   let texel=1./sun_side(i);
+   let span=f.cascade_depth[i];
+   let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
+   let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
+   let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
+   let cx=cross(ay,n);let cy=cross(n,ax);
+   let det=dot(ax,cx);
+   var slope=vec2f(0.);
+   if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
+   let limit=1.5/span;
+   // The pattern turns with the temporal jitter and is fixed without it.
+   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+   let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+   let reach=clamp(f.soft.z/metres,1.5,24.)*texel;
+   let bias=(.5*metres+.02)/span;
+   var near=0.;var found=0.;
+   for(var k=0u;k<f.cascade.y;k++){
+      let o=sun_disk(k,f.cascade.y,spin)*reach;
+      let d=sun_depth(i,uv+o);
+      if d<z+clamp(dot(slope,o),-limit,limit)-bias{near+=d;found+=1.;}
+   }
+   // The comparison disk never leaves the searched one, so a search that
+   // is all open or all blocked already is the answer.
+   if found==0.{return 1.;}
+   if found==f32(f.cascade.y){return 0.;}
+   let gap=max(0.,z-near/found)*span;
+   let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
+   var lit=0.;
+   for(var k=0u;k<f.cascade.z;k++){
+      let o=sun_disk(k,f.cascade.z,spin)*radius;
+      lit+=sun_compare(i,uv+o,z+clamp(dot(slope,o),-limit,limit));
+   }
+   return lit/f32(f.cascade.z);
+}
+// `wide` asks for the profile's filtered lookup. Probe updates pass false.
+fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+   let filtered=wide&&f.settings.x==0u;
+   let soft=filtered&&f.cascade.z>0u;
+   if i<2u&&!soft{
+      return oe_sun_cascade_sample(i==0u,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);
+   }
+   let spacing=f.cascade_pitch[i];
+   let ndl=sat(dot(n,f.sun.xyz));
+   let q=p+n*(.68-.44*ndl)*spacing+f.sun.xyz*spacing*.34;
+   let coord=sun_clip(i)*vec4f(q,1.);
+   let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
+   if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
+   if soft{return sun_soft(i,uv,coord.z,n,px);}
+   if !filtered{return sun_compare(i,uv,coord.z);}
+   let r=1.15/sun_side(i);
+   let d0=vec2f(.3827,-.9239)*r;let d1=vec2f(.9239,.3827)*r;
+   return .25*(sun_compare(i,uv+d0,coord.z)+sun_compare(i,uv-d0,coord.z)+sun_compare(i,uv+d1,coord.z)+sun_compare(i,uv-d1,coord.z));
+}
+// How far `p` is toward the border of cascade `i`, where one is the border.
+// The near and far pair alone keep their square. With distant cascades each
+// one holds a sphere around its centre instead: a low sun stretches the
+// square's footprint along the ground past the casters the cascade drew.
+fn sun_edge(i:u32,p:vec3f)->f32{
+   let c=sun_clip(i)*vec4f(p,1.);
+   if f.cascade.x<=2u{return max(abs(c.x),abs(c.y));}
+   let half=.5*f.cascade_pitch[i]*sun_side(i);
+   return length(vec3f(c.xy*half,(c.z-f.cascade_mid[i])*f.cascade_depth[i]))/half;
+}
+// Walk outward to the first cascade that holds the point and blend into
+// the next one across its border. Beyond the last cascade the sun is open.
+fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+   let count=f.cascade.x;
+   var i=0u;var edge=0.;
+   for(;i<count;i++){
+      edge=sun_edge(i,p);
+      if edge<.985||i+1u==count{break;}
+   }
+   let a=sun_cascade(i,p,n,wide,px);
+   if edge<=.88{return a;}
+   let fade=smoothstep(.88,.985,edge);
+   if i+1u<count{return mix(a,sun_cascade(i+1u,p,n,wide,px),fade);}
+   // The last sphere fades to open sun. The pair alone ends at its square.
+   return select(a,mix(a,1.,fade),count>2u);
 }
 fn grid_offset(coord:vec3i,dims:vec4u)->u32{
    let c=vec3u(coord);

@@ -211,7 +211,19 @@ The stream returns ten stereo lanes under `spatial`: the five buses, then the fi
 
 The film mix runs the same page code offline, so under `spatial` it also renders positional clips and footfalls in the stream, with the camera keys as the listener. For a still camera the result equals `audio.render` of the same events sample for sample, zone reverb included, and two renders are identical. `tests/spatial-live.py` checks both. On a tracking shot the two are not sample-identical: the stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves. How far they differ there has not been measured.
 
-Film does not measure occlusion. Its events come from the film clock, not from one replayed run, and nothing casts rays for them yet. A film of a spatial bank is unobstructed. Use `audio.render` with a run when a master needs occlusion.
+Film measures occlusion as well. While it builds the mix input, the film clock replays the take a second time and runs `Probe::live` along the cut. Each listener window, the frames heard from one shot, is measured every 800 film samples from that frame's camera eye against the colliders of the source tick the shot shows at that moment. A clip that rings across a cut is measured again in the next shot, against that shot's tick. When a later shot cuts back in the take and repeats a sound, the repeat is a clip of its own, measured in that shot. Each window spends at most `occlusion.budget` rays per 800 film samples. The replay only reads the world and must end on the take's recorded digest.
+
+Every finite graph clip with `at` is named in its event's `voice`, `film.v0`, `film.v1` and so on in mix order, and the stream plays it under that name. The input's `acoustics` holds the rows on the film clock:
+
+```json
+{"voice": "film.v0", "sample": 16000, "obstruction": [0.2, 1000, 1, 20000]}
+```
+
+`soundtrack()` queues each row on the stream at its sample plus the 432-sample guard, after the clip's own start. A clip's first row applies from its start, as in `audio.render`, so it never opens clear. A row between two equal neighbours is left out because the stream interpolates between rows. Continuous positional sounds that film events start are measured under their `instance`. The input's `occlusion` reports `voices`, `rows`, `measured`, `rays`, `peakRaysPerTick`, `deferred`, `budget` and `unmeasuredShots`, and the plan's `mix.json` keeps it. A mix holds up to 32768 rows.
+
+A bank with no `spatial` block, or with `occlusion.enabled: false`, gets no `voice`, `acoustics` or `occlusion`, and no second replay. Its mix input and master are what they were before film measured occlusion.
+
+A shot whose source time runs backwards cannot be served by one forward replay. It is listed in `unmeasuredShots`, and a voice heard during it keeps its last row. Sounds that follow a sound cursor use the browser's stereo panner and are not measured.
 
 ## Where it applies
 
@@ -220,7 +232,7 @@ Film does not measure occlusion. Its events come from the film clock, not from o
 | `audio.render`, `SoundBank.mix` and `world::audio::render` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
 | Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same Rust code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
 | Graph sounds in a network session | None yet. The network page gives its mixer no player module, so the audio worklet does not start: positional clips use the stereo panner and continuous graphs are silent, as in the last row. No occlusion. |
-| Graph sounds in film | The same renderer, offline. No occlusion. |
+| Graph sounds in film | The same renderer, offline. Occlusion is measured shot by shot from a second replay of the take, except during reverse shots. |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
 
@@ -232,6 +244,7 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 - `node tests/spatial-audio-wasm.mjs target/client` mixes `tests/spatial-audio.json` in the built Wasm player. A native unit test mixes the same file. Both must reach the digests stored in it: a two-second mix with Doppler, both panning modes, portals, zone reverb and obstruction rows, its effects stem, and a continuous stream rendered in packets as the audio worklet does.
 - `python3 -B tests/spatial-audio.py --engine target/release/engine` authors a project with a boxed-in source, records a run and checks that `audio.render` measures the colliders during the replay, including a continuous sound that `moveSound` carries behind them.
 - `python3 -B tests/spatial-live.py --engine target/release/engine --trace target/release/examples/trace --client target/client --browser` exports a game with a boxed-in source, steps it in a muted browser as the player's worker does and plays it through the real worklet at 48 kHz and 44.1 kHz. The clip behind the colliders must arrive quieter and duller than its mirror image in the open, a source to the right must be louder in the right ear, and the film mix must equal the Rust mixer. A cue mapped from a game event behind the colliders must be measured like a scripted one. Last, it opens the exported player itself and checks that a voice behind the colliders is heard obstructed. On the reference machine the boxed clip arrived 27 dB down and the right-hand source 15 dB louder in the right ear.
+- `python3 -B tests/spatial-film.py --engine target/release/engine --client target/client --browser` exports a game with a boxed-in source and renders film masters of three shots: the second cuts back in the take and the third runs backwards. With occlusion the boxed clip must be at least 10 dB quieter and half as rough as with `occlusion.enabled: false` in both shots, the clips in the open must be sample-identical, two plans that differ only in title must render byte-identical masters, the reverse shot must be reported in `unmeasuredShots`, and the disabled plan's input must carry no `voice` or `occlusion`. On the reference machine the boxed clip arrived 27.8 dB down in both shots.
 - `node tests/worklet-clock.mjs target/client` drives the worklet through device dropouts, with five outputs and with the ten of a spatial bank.
 
 ## Limits
@@ -240,7 +253,7 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
 - Legs of a bent path between two openings are not measured.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
-- Film is unobstructed, as described under [Film](#film). Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
+- Film keeps each voice's last row through a reverse shot, as described under [Film](#film). Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
 - A network session does not render in 3D, as the table under [Where it applies](#where-it-applies) says.
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.
 - A continuous sound that started before `fromTick` is replayed to the start of the take without its zone reverb, so a tail from before the cut is missing.
