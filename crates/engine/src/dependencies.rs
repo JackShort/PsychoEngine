@@ -298,6 +298,10 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
                         self.edge(&c(&path),&asset(&name),&format!("{edge}px cooked material, layer {slot}"));
                     }
                 }
+                let pages=format!("{prefix}materials/{slot}-v");
+                for key in files.keys().filter(|k|k.starts_with(&pages)){
+                    self.edge(&c(&key[prefix.len()..]),&asset(&name),&format!("virtual material page, layer {slot}"));
+                }
                 self.edge(&c("materials/coarse.mat"),&asset(&name),&format!("resident material layer {slot}"));
             }
         }

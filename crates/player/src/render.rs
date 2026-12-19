@@ -83,7 +83,7 @@ struct SurfacePrograms{
 }
 impl SurfacePrograms{
  fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
-    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail)),true);
+    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail,signals.feedback)),true);
     let attachments=signals.formats();
     let shadow=|vs:&str|raster(d,&lighting,vs,None,&[],true);
     Self{
@@ -164,10 +164,17 @@ struct SteadyBindings{
     scenery:[BindGroup;2],figures:[BindGroup;2]
 }
 fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials,pass:&RenderPipeline,entries:&[w::BindGroupEntry<'a>])->BindGroup {
-    if !p.detail{return group(d,pass,entries)}
-    let [small,large]=maps.detail_views();
+    if !p.detail&&!p.signals.feedback{return group(d,pass,entries)}
     let mut inputs=entries.to_vec();
-    inputs.extend([tex(35,small),tex(36,large)]);
+    if p.detail{
+        let [small,large]=maps.detail_views();
+        inputs.extend([tex(35,small),tex(36,large)]);
+    }
+    if p.signals.feedback{
+        // Virtual layers: page table, tile cache, layer table and filter.
+        let (pages,cache)=maps.tiles.views();
+        inputs.extend([tex(40,pages),tex(41,cache),buf(42,&maps.tiles.table),sample(43,&maps.tiles.sampler)]);
+    }
     group(d,pass,&inputs)
 }
 impl SteadyBindings{
@@ -512,7 +519,8 @@ impl Renderer{
       // Unknown clients, changing worlds and input timelines keep all bindings.
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
       // The compact profile never spreads light on screen, so it holds no target for it.
-      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project));
+      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
+         .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()));
       let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
@@ -577,6 +585,39 @@ impl Renderer{
       let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
       self.material_ready(rebind);
       Ok(())
+   }
+   /// The tile cache now exists: bind it where the stand-in was.
+   fn tiles_ready(&mut self){
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+      self.extensions.material_change();self.invalidate_live_inspector();
+   }
+   fn virtual_report(&self)->Value{
+      let mut report=self.steady.materials.tiles.report();
+      report["feedback"]=json!(self.program.signals.feedback);
+      if !self.program.signals.feedback&&self.steady.materials.tiles.active(){
+         report["reason"]=json!("The forward attachments have no room for tile feedback. Layers draw from the 512 array.");
+      }
+      report["timing"]=match self.clock.as_ref().and_then(|c|c.lighting(6)){
+         Some((frame,ms))=>json!({"frame":frame,"gatherMs":ms,"source":"timestamp-query"}),
+         None=>json!({"unavailable":"No completed timestamp batch for an interactive frame."}),
+      };
+      report
+   }
+   /// Virtual pages the camera needs, five numbers each: slot, level,
+   /// column, row and a mask of the page's tiles.
+   #[wasm_bindgen(js_name=virtualRequests)]
+   pub fn virtual_requests(&self)->Vec<u32>{
+      if !self.program.signals.feedback{return vec![]}
+      self.steady.materials.virtual_requests()
+   }
+   /// Block format code the decoder must prepare pages in.
+   #[wasm_bindgen(js_name=virtualFormat)]
+   pub fn virtual_format(&self)->u32{art::material::tiled::format_code(self.steady.materials.tiles.format)}
+   /// A page prepared by `prepare_virtual_page`. Tiles upload over the next frames.
+   #[wasm_bindgen(js_name=virtualTiles)]
+   pub fn virtual_tiles(&mut self,slot:u32,data:&[u8])->JsResult<u32>{
+      self.steady.materials.virtual_receive(slot,data).map(|n|n as u32).map_err(err)
    }
    fn material_ready(&mut self,rebind:bool){
       if rebind {
@@ -648,6 +689,7 @@ impl Renderer{
        // A separate member keeps the literal above inside the macro's depth.
        report["shading"]=self.shading_report();
        report["tier"]=self.tier.report();
+       report["virtualTexture"]=self.virtual_report();
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
@@ -877,6 +919,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.frame=f;
       self.prepare_cells(game,camera.alpha.clamp(0.,1.));
       self.grade=grade;self.optics=lens;self.quality=quality;
+      if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
@@ -1133,6 +1176,10 @@ impl Renderer{
             m.draw(&mut pass,false,true);
         }
         }
+    }
+    // The coverage test has written every pixel's tile request by now.
+    if observe&&let Some(requests)=v.signals.feedback.as_ref(){
+        r.materials.tiles.encode(&self.device,&self.queue,e,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)));
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);

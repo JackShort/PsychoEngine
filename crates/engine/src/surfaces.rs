@@ -75,8 +75,16 @@ pub struct Maps{
 }
 pub(crate) fn texture_edge(settings:&Value)->Result<u32>{
     let edge=settings.int("textureEdge",512)?;
-    ensure!(matches!(edge,512|1024|2048),"textureEdge must be 512, 1024 or 2048");
+    ensure!(matches!(edge,512|1024|2048|4096),"textureEdge must be 512, 1024, 2048 or 4096");
     Ok(edge)
+}
+/// A virtual source is cut into tiles that stream by camera demand. 4096
+/// always streams this way, `virtual:true` also takes 1024 and 2048. A
+/// cutout keeps the whole-pyramid path, at most 2048, because its coverage
+/// test reads one alpha level the tiles do not hold.
+pub(crate) fn virtual_edge(settings:&Value,cap:u32,limit:u32,flags:u32)->Option<u32>{
+    if flags&material::ALPHA!=0||!(cap==4096||settings.flag("virtual")){return None}
+    material::tiled::VIRTUAL_EDGES.into_iter().rev().find(|edge|*edge<=limit.min(cap))
 }
 impl Maps{
     pub fn encode(&self,slot:u32,flags:u32,settings:&Value)->Result<Vec<u8>>{
@@ -91,7 +99,9 @@ impl Maps{
             let limit=[&self.color,&self.normal,&self.orm,&self.roughness,&self.metallic,&self.ao,&self.alpha]
                 .into_iter().filter_map(Option::as_ref).map(|im|im.width().max(im.height()))
                 .max().unwrap_or_default().min(cap);
-            if let Some(edge)=material::detail::DETAIL_EDGES.into_iter().rev().find(|edge|*edge<=limit){
+            if let Some(edge)=virtual_edge(settings,cap,limit,flags){
+                out.extend(self.encode_virtual(flags,settings,edge)?);
+            }else if let Some(edge)=material::detail::DETAIL_EDGES.into_iter().rev().find(|edge|*edge<=limit.min(2048)){
                 out.extend(self.encode_levels(slot,flags,settings,&[edge])?);
             }
         }
@@ -100,29 +110,10 @@ impl Maps{
     fn encode_levels(&self,slot:u32,flags:u32,settings:&Value,edges:&[u32])->Result<Vec<u8>>{
         ensure!((slot as usize)<material::MAX_LAYERS,"material slots are 0..127");
         ensure!(material::valid_flags(flags),"invalid material flags");
-        let flip=settings.flag("flipGreen");
-        let mul=settings["gain"].as_f64().unwrap_or(1.0).clamp(0.05,4.0)as f32;
-        let factor=settings["roughness"].as_f64().unwrap_or(0.74).clamp(0.,1.)as f32;
-        let default_m=settings["metallic"].as_f64().unwrap_or(0.).clamp(0.,1.)as f32;
         let mut out=vec![];
         for &n in edges{
             if flags&material::ALPHA!=0 && n<edges[edges.len()-1] {continue}
-            let resize=|img:&Option<RgbaImage>|img.as_ref().map(|img|image::imageops::resize(img,n,n,FilterType::Triangle));
-            let base=resize(&self.color).context("missing albedo image")?;
-            let norm=resize(&self.normal);
-            let orm=resize(&self.orm);
-            let ao=resize(&self.ao);let rough=resize(&self.roughness);let metal=resize(&self.metallic);let alpha=resize(&self.alpha);
-            let mut rgb=vec![];let mut response=vec![];let mut extra=vec![];
-            for (x,y,b)in base.enumerate_pixels(){
-                let pixel=|m:&Option<RgbaImage>,d:[u8;4]|m.as_ref().map_or(d,|img|img.get_pixel(x,y).0);
-                let [mut occ,mut r,mut m,_]=pixel(&orm,[255,(factor*255.)as u8,(default_m*255.)as u8,255]);
-                occ=pixel(&ao,[occ;4])[0];r=pixel(&rough,[r;4])[0];m=pixel(&metal,[m;4])[0];
-                let [nx,ny,_,_]=pixel(&norm,[128,128,255,255]);
-                let shade=(0.37+0.63*occ as f32/255.).sqrt()*mul;
-                for c in &b.0[..3]{rgb.push((*c as f32*shade).round().clamp(0.,255.)as u8)}
-                response.extend([nx,if flip{255-ny}else{ny},r]);
-                extra.extend([pixel(&alpha,[b[3];4])[0],m]);
-            }
+            let (mut rgb,mut response,mut extra)=self.planes(n,settings)?;
             if flags&material::ALPHA!=0 {
                 // Build every staged tile from a common source. Independent
                 // resizes of the opacity map would change silhouette on load.
@@ -148,6 +139,66 @@ impl Maps{
             } else {
                 out.extend(encode(n,slot,flags,&rgb,&response,&extra)?);
             }
+        }
+        Ok(out)
+    }
+}
+impl Maps{
+    /// Colour, normal XY with roughness, and alpha with metal at `n` square.
+    fn planes(&self,n:u32,settings:&Value)->Result<(Vec<u8>,Vec<u8>,Vec<u8>)>{
+        let flip=settings.flag("flipGreen");
+        let mul=settings["gain"].as_f64().unwrap_or(1.0).clamp(0.05,4.0)as f32;
+        let factor=settings["roughness"].as_f64().unwrap_or(0.74).clamp(0.,1.)as f32;
+        let default_m=settings["metallic"].as_f64().unwrap_or(0.).clamp(0.,1.)as f32;
+        let resize=|img:&Option<RgbaImage>|img.as_ref().map(|img|image::imageops::resize(img,n,n,FilterType::Triangle));
+        let base=resize(&self.color).context("missing albedo image")?;
+        let norm=resize(&self.normal);
+        let orm=resize(&self.orm);
+        let ao=resize(&self.ao);let rough=resize(&self.roughness);let metal=resize(&self.metallic);let alpha=resize(&self.alpha);
+        let mut rgb=vec![];let mut response=vec![];let mut extra=vec![];
+        for (x,y,b)in base.enumerate_pixels(){
+            let pixel=|m:&Option<RgbaImage>,d:[u8;4]|m.as_ref().map_or(d,|img|img.get_pixel(x,y).0);
+            let [mut occ,mut r,mut m,_]=pixel(&orm,[255,(factor*255.)as u8,(default_m*255.)as u8,255]);
+            occ=pixel(&ao,[occ;4])[0];r=pixel(&rough,[r;4])[0];m=pixel(&metal,[m;4])[0];
+            let [nx,ny,_,_]=pixel(&norm,[128,128,255,255]);
+            let shade=(0.37+0.63*occ as f32/255.).sqrt()*mul;
+            for c in &b.0[..3]{rgb.push((*c as f32*shade).round().clamp(0.,255.)as u8)}
+            response.extend([nx,if flip{255-ny}else{ny},r]);
+            extra.extend([pixel(&alpha,[b[3];4])[0],m]);
+        }
+        Ok((rgb,response,extra))
+    }
+    /// Every level above the 512 array as bordered tiles in pages. Each
+    /// level is resampled from the source as the 512 and 256 packets are, so
+    /// tiles and array agree where the trilinear blend crosses between them.
+    pub(crate) fn encode_virtual(&self,flags:u32,settings:&Value,edge:u32)->Result<Vec<u8>>{
+        use material::tiled::{self,SLOT};
+        tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
+        let mut out=vec![];
+        for level in 0..tiled::levels(edge){
+            let n=edge>>level;
+            let (rgb,response,extra)=self.planes(n,settings)?;
+            let mut color=Vec::with_capacity(rgb.len()/3*4);let mut params=Vec::with_capacity(color.capacity());
+            for ((c,r),e) in rgb.chunks_exact(3).zip(response.chunks_exact(3)).zip(extra.chunks_exact(2)){
+                color.extend([c[0],c[1],c[2],e[0]]);
+                params.extend([r[0],r[1],r[2],e[1]]);
+            }
+            drop((rgb,response,extra));
+            let side=tiled::side(edge,level);
+            let span=tiled::tiles(edge,level)/side;
+            for gy in 0..span{for gx in 0..span{
+                let mut tiles=Vec::with_capacity((side*side)as usize);
+                for ty in gy*side..(gy+1)*side{for tx in gx*side..(gx+1)*side{
+                    let a=tiled::window(&color,n,tx,ty);let b=tiled::window(&params,n,tx,ty);
+                    let mut c3=Vec::with_capacity((SLOT*SLOT*3)as usize);let mut r3=Vec::with_capacity(c3.capacity());
+                    let mut e2=Vec::with_capacity((SLOT*SLOT*2)as usize);
+                    for (p,q) in a.chunks_exact(4).zip(b.chunks_exact(4)){
+                        c3.extend_from_slice(&p[..3]);r3.extend_from_slice(&q[..3]);e2.extend([p[3],q[3]]);
+                    }
+                    tiles.push([jpg(&c3,SLOT,89)?,jpg(&r3,SLOT,88)?,miniz_oxide::deflate::compress_to_vec(&e2,5)]);
+                }}
+                out.extend(tiled::write_page(edge,level,gx,gy,flags,&tiles));
+            }}
         }
         Ok(out)
     }
@@ -273,6 +324,11 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
             let content=set.encode(slot,flags,&settings)?;
             if embedded||settings.get("textureEdge").is_some(){
                 report["levels"]=json!(material::parse(&content).map_err(anyhow::Error::msg)?.iter().map(|t|t.edge).collect::<Vec<_>>());
+                let pages=material::tiled::stream_pages(&content).map_err(anyhow::Error::msg)?;
+                if let Some(edge)=material::tiled::check_pages(&pages,flags).map_err(anyhow::Error::msg)?{
+                    report["virtualTexture"]=json!({"edge":edge,"pages":pages.len(),"tiles":material::tiled::total_tiles(edge),
+                        "bytes":pages.iter().map(|p|p.bytes.len()).sum::<usize>(),"tile":material::tiled::TILE,"border":material::tiled::BORDER});
+                }
             }
             stage(root,p,key,&meta,"surface",&content,&report,a.flag("dryRun"))
         }
@@ -286,6 +342,15 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         }
         _=>bail!("expected model, surface, actor, prototype or mesh")
     }
+}
+/// Write each virtual page of a material stream to its own file.
+fn write_pages(dir:&Path,slot:u32,flags:u32,stream:&[u8])->Result<Option<u32>>{
+    let pages=material::tiled::stream_pages(stream).map_err(anyhow::Error::msg)?;
+    let edge=material::tiled::check_pages(&pages,flags).map_err(anyhow::Error::msg)?;
+    for page in pages{
+        project::atomic(dir.join(material::tiled::page_file(slot,page.level,page.x,page.y)),page.bytes)?;
+    }
+    Ok(edge)
 }
 pub fn bake(root:&Path,p:&Project,index:&mut art::scene::Manifest,dir:&Path)->Result<()>{
     bake_with_models(root,p,index,dir,vec![])
@@ -308,7 +373,8 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
             if edge==material::initial_edge(slot,flags){small.extend_from_slice(tile.bytes)}
             if edge!=64{project::atomic(dir.join(format!("materials/{slot}-{edge}.mat")),tile.bytes)?}
         }
-        index.materials.push(Layer{slot,flags,id:k.clone(),average,coverage,detail_edge,digest:Some(a.digest.clone())});
+        let virtual_edge=write_pages(dir,slot,flags,&data)?;
+        index.materials.push(Layer{slot,flags,id:k.clone(),average,coverage,detail_edge,virtual_edge,digest:Some(a.digest.clone())});
     }
     for(layer,bytes)in layers{
         let slot=layer.slot;
@@ -319,6 +385,7 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
             if edge==64{small.extend_from_slice(tile.bytes)}
             else{project::atomic(dir.join(format!("materials/{slot}-{edge}.mat")),tile.bytes)?}
         }
+        ensure!(write_pages(dir,slot,layer.flags,&bytes)?==layer.virtual_edge,"virtual material pages do not match layer {slot}");
         index.materials.push(layer);
     }
     if let Some(play)=&p.game.play{

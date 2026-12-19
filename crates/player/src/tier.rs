@@ -84,10 +84,15 @@ impl Tier {
     pub fn texture_edge(self) -> u32 {
         if self.compact() { 256 } else { 512 }
     }
+    /// Bytes of the virtual material tile cache. Compact and Mobile keep the
+    /// 256 array path, which holds every material whole.
+    pub fn virtual_budget(self) -> usize {
+        if self.compact() { 0 } else { 64 * 1024 * 1024 }
+    }
     pub fn report(self) -> serde_json::Value {
         serde_json::json!({
             "name":self.name(),"sunShadow":self.sun_shadow(),"froxels":self.froxels(),
-            "textureEdge":self.texture_edge(),"materialDetail":!self.compact(),
+            "textureEdge":self.texture_edge(),"materialDetail":!self.compact(),"virtualCacheBytes":self.virtual_budget(),
             "maxScale":if self==Self::Mobile{0.8}else{1.0},
             "maxInternalPixels":if self==Self::Mobile{Some(MOBILE_PIXELS as u32)}else{None},
             "motionBlur":self.lens_effects(),"depthOfField":self.lens_effects(),"bloom":true,

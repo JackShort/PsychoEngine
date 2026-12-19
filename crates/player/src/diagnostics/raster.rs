@@ -395,7 +395,7 @@ pub(super) async fn capture(
     let image = |name, format| Image::new(d, name, width, height, format);
     // Match vertex displacement in the main pass without adding its
     // optional G-buffer outputs to the diagnostic fragment targets.
-    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail);
+    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback);
     if r.program.signals.deformation {
         forward = world::extension_gpu::deformation::link(forward);
     }

@@ -4,9 +4,12 @@ use wgpu as w;
 mod retain;
 mod detail;
 mod link;
-pub(crate) use link::link;
+pub(crate) mod tiles;
+pub(crate) use link::{link, link_virtual};
 pub struct Materials{
     detail: detail::Detail,
+    /// Virtual layers: tile cache, page table and feedback.
+    pub tiles: tiles::Tiles,
     pub maps:[w::TextureView;2],
     pub settings:w::Buffer,
     pub parameters:[[f32;4];MAX_LAYERS],
@@ -82,7 +85,10 @@ impl Materials{
             2*format.bytes(s,s)*count as usize
         }).sum::<usize>()+std::mem::size_of_val(&parameters);
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
-        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,inherited:Vec::new()})
+        let budget=crate::tier::Tier::new(compact,None)?.virtual_budget();
+        let tiles=tiles::Tiles::new(device,layers,format,if dim==512{budget}else{0})?;
+        let bytes=bytes+tiles.table_bytes();
+        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,tiles,inherited:Vec::new()})
     }
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..128 are the one-based slot numbers.
@@ -151,5 +157,21 @@ impl Materials{
             });
         }
         q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));Ok(())
+    }
+}
+impl Materials{
+    /// Once a frame: take the newest tile feedback and upload what has
+    /// arrived. True when the tile cache was just allocated.
+    pub fn virtual_frame(&mut self,d:&w::Device,q:&w::Queue)->bool{
+        let allocated=self.tiles.update(d,q);
+        if allocated{self.bytes+=self.tiles.cache_bytes()}
+        allocated
+    }
+    /// Pages the camera needs: slot, level, column, row and tile mask each.
+    pub fn virtual_requests(&self)->Vec<u32>{self.tiles.requests()}
+    /// A page prepared by `art::material::tiled::prepare` for this device.
+    pub fn virtual_receive(&mut self,slot:u32,packet:&[u8])->Result<usize,String>{
+        if !self.tiles.active(){return Err("this profile streams no virtual tiles".into())}
+        self.tiles.receive(slot,packet)
     }
 }

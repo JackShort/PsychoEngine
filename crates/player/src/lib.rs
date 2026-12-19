@@ -9,6 +9,13 @@ mod dome;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
+/// Decode the tiles of a virtual page named in `mask` and encode them in
+/// the renderer's block format (`Renderer.virtualFormat`). Worker side.
+#[wasm_bindgen]
+pub fn prepare_virtual_page(data:&[u8],mask:u32,format:u32)->JsResult<Vec<u8>>{
+    let format=art::material::tiled::format_from(format).map_err(err)?;
+    art::material::tiled::prepare(data,mask,format).map_err(err)
+}
 /// The block encoder the renderer runs at upload, for load-time measurement
 /// and decoder cross-checks. `format` is `bc7`, `astc` or `etc2`.
 #[wasm_bindgen]

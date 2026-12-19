@@ -14,7 +14,8 @@ fn edges_are_opt_in_and_addressable_per_named_material() {
     assert_eq!(maps::edge(&settings, "skin").unwrap(), 2048);
     assert_eq!(maps::edge(&settings, "strap").unwrap(), 1024);
     assert_eq!(maps::edge(&settings, "other").unwrap(), 1024);
-    for n in [256, 500, 960, 1536, 4096] {
+    assert_eq!(maps::edge(&json!({"textureEdge":4096}), "stone").unwrap(), 4096);
+    for n in [256, 500, 960, 1536, 8192] {
         assert!(maps::edge(&json!({"textureEdge":n}), "stone").is_err());
     }
     assert!(maps::edge(&json!({"materials":{"skin":{"textureEdge":"1K"}}}), "skin").is_err());
@@ -78,4 +79,73 @@ fn masked_pair_preserves_legacy_packets_and_prepares_one_complete_stream() {
     let mut report = Value::Null;
     maps::report_detail(&[raw], &mut report).unwrap();
     assert_eq!(report["textureDetail"]["gpuBytes"], 11184808);
+}
+
+/// A virtual map keeps the conventional packets byte for byte and adds
+/// bordered tiles for every level above 512, cut from the same planes.
+#[test]
+fn virtual_pair_keeps_legacy_packets_and_cuts_bordered_tiles() {
+    let n = 1024;
+    let image = RgbaImage::from_fn(n, n, |x, y| Rgba([(x / 4) as u8, (y / 4) as u8, ((x ^ y) & 255) as u8, 255]));
+    let mut png = vec![];
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let make = |settings: Value| {
+        let mut source = Source::default();
+        let (map, fallback) = maps::load(&mut source, &settings, "rock", |s| {
+            let data = surfaces::Maps { color: Some(s.decode(&png)?), ..Default::default() };
+            Ok(maps::Textures { data, ..Default::default() })
+        })
+        .unwrap();
+        map.cook(&mut source, Finish::default(), &settings, "rock", fallback).unwrap();
+        source.maps.remove(0)
+    };
+    let old = make(json!({}));
+    let raw = make(json!({"textureEdge":1024,"materials":{"rock":{"virtual":true}}}));
+    assert!(raw.starts_with(&old));
+    let tiles = material::parse(&raw).unwrap();
+    assert_eq!(tiles.len(), 3);
+    assert_eq!(material::detail::stack(&tiles).unwrap(), None);
+    let pages = material::tiled::stream_pages(&raw).unwrap();
+    assert_eq!(material::tiled::check_pages(&pages, tiles[0].flags).unwrap(), Some(1024));
+    assert_eq!(pages.len(), 4);
+    // Decode two neighbouring tiles. The right border of one is the first
+    // content column of the next, within JPEG error, and both match the source.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let (left, _) = pages[0].decode(0).unwrap();
+    let (right, response) = pages[0].decode(1).unwrap();
+    let texel = |m: &[u8], x: u32, y: u32| m[((y * SLOT + x) * 4) as usize] as i32;
+    let mut worst = 0;
+    for y in BORDER..BORDER + TILE {
+        for k in 0..BORDER {
+            worst = worst.max((texel(&left, BORDER + TILE + k, y) - texel(&right, BORDER + k, y)).abs());
+            worst = worst.max((texel(&right, k, y) - texel(&left, TILE + k, y)).abs());
+        }
+        // Tile 1 starts at source column 128: red is x / 4.
+        worst = worst.max((texel(&right, BORDER + 8, y) - (TILE + 8) as i32 / 4).abs());
+    }
+    assert!(worst <= 6, "border differs by {worst}");
+    // Opaque, flat normal and the model's unit roughness factor.
+    assert!(left.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(response.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 2 && p[1].abs_diff(128) <= 2));
+    // Prepared for the GPU: two tiles in BC7 and the whole mask in RGBA8.
+    use art::material::block::Format;
+    let packet = material::tiled::prepare(pages[3].bytes, 0b1000_0001, Format::Bc7).unwrap();
+    let ready = material::tiled::prepared(&packet).unwrap();
+    let placed: Vec<_> = ready.tiles().map(|(x, y, c, r)| (x, y, c.len(), r.len())).collect();
+    assert_eq!(placed, [(4, 4, 18496, 18496), (7, 5, 18496, 18496)]);
+    assert!(material::tiled::prepared(&packet[..packet.len() - 1]).is_err());
+    let all = material::tiled::prepare(pages[0].bytes, u32::MAX, Format::Rgba8).unwrap();
+    assert_eq!(material::tiled::prepared(&all).unwrap().tiles().count(), 16);
+    let mut report = Value::Null;
+    maps::report_detail(&[raw], &mut report).unwrap();
+    assert_eq!(report["virtualTexture"]["layers"][0]["edge"], 1024);
+    assert_eq!(report["textureDetail"]["layers"][0]["virtual"], true);
+    assert_eq!(report["textureDetail"]["gpuBytes"], 0);
+    // A cutout keeps the whole-pyramid path.
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), None);
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 3000, 0), Some(2048));
+    assert_eq!(surfaces::virtual_edge(&json!({}), 2048, 4096, 0), None);
+    assert_eq!(surfaces::virtual_edge(&json!({"virtual":true}), 2048, 4096, 0), Some(2048));
 }
