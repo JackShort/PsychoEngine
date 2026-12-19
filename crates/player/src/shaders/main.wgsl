@@ -949,7 +949,12 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
             let along_v=(bend_y*ds.x-bend_x*dt.x)/m;
             out.forward=normalize(gn-along_u*c.x-along_v*c.y+vec3f(1e-12,0.,0.));
         }
-        let metres=2./max(1e-6,length(gu)+length(gv));
+        // The iris is mapped across the plane facing `forward`, so lift the
+        // gradients off the cornea's tilted tangent plane onto that one.
+        let lift=1./max(dot(gn,out.forward),.2);
+        let pu=gu-gn*(dot(gu,out.forward)*lift);
+        let pv=gv-gn*(dot(gv,out.forward)*lift);
+        let metres=2./max(1e-6,length(pu)+length(pv));
         let deepest=layer.rough*radius*metres;
         let k=sqrt(layer.reflectance);
         let ray=refract(-V,gn,(1.-k)/(1.+k));
@@ -958,7 +963,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         for(var i=0;i<2;i++){
             let r=length(e-.5)/max(radius,1e-4);
             let lateral=ray*(deepest*max(0.,1.-r*r)/down);
-            e=uv0+vec2f(dot(gu,lateral),dot(gv,lateral));
+            e=uv0+vec2f(dot(pu,lateral),dot(pv,lateral));
         }
         out.iris=1.-smoothstep(radius*.94,radius*1.02,r0);
         out.uv=mix(uv0,e,out.iris);
@@ -1527,7 +1532,10 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    var coat_n=n;
    var coat_nv=nv;
    var coat_mirror=mirror;
+   var coat_var=spec_var;
    if detail.cornea>0.{
+       // The cornea lies on the eyeball, smooth under the iris's normal.
+       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
        coat=Coating(1u,detail.cornea,.02,layer.reflectance);
        coat_n=gn;
        coat_nv=sat(dot(gn,V));
@@ -1537,7 +1545,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    }
    if model_slot&&coat.family==1u {
        lobe_axis.w=0.;
-       let coat_r=sqrt(clamp(coat.rough*coat.rough+min(2.*spec_var,.18),.0016,1.));
+       let coat_r=sqrt(clamp(coat.rough*coat.rough+min(2.*coat_var,.18),.0016,1.));
        let coat_f=coat.reflectance+(1.-coat.reflectance)*pow(1.-coat_nv,5.);
        let beneath=1.-coat.weight*coat_f;
        var sky_coat=far_env;
