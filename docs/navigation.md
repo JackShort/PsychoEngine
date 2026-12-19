@@ -2,6 +2,8 @@
 
 A scripted level can bake walkable polygons from terrain and static Body geometry. Each agent profile sets its footprint, step height, grade, headroom and collision filters. The engine tracks moving obstacles separately. Planning proposes a corridor. A held `navigate` intent walks it through the same capsule controller, contact resolution and moving support logic as gameplay.
 
+Followers also [steer round each other](#followers-that-share-space), use [jumps, drops, climbs and ladders](#jumps-drops-climbs-and-ladders), keep their routes when [baked geometry moves](#when-baked-geometry-moves), [fly or swim through a volume](#flying-and-swimming) and follow a goal [into another level](#destinations-in-another-level).
+
 For a same-tick controller preview, route checks inside a binding and performance counters, see [Synchronous gameplay queries](scene-queries.md).
 
 For paged access to the same walk surfaces from a portable simulation guest, see [walk surfaces and physical controllers](controller-extensions.md). Guests can submit their own kinematic intents and inspect the solver's actual movement, support and contacts after physics.
@@ -90,14 +92,16 @@ Coordinates are world metres, Y up. `from` and `to` use `[x,y,z]` at the feet, i
 | `cell` | 0.5 m. Range 0.125–4. Use smaller cells for narrow turns or stairs. |
 | `profiles` | A map of 1–4 agent configurations. The default profile is `walk`. |
 | `blockers` | IDs of up to 512 additional live bodies. Declare static solids that may move or toggle here. |
-| `links` | Up to 64 named passages, doors or platform connections. |
+| `links` | Up to 64 named passages, doors, platform connections, jumps, drops, climbs or ladders. |
 | `expansionsPerTick` | 768. Range 1–4,096. All gameplay route queries and followers share this expansion budget. |
+| `avoidance` | `{enabled:true, horizon:1, range:3, neighbors:8}`. Steering among followers. `horizon` is 0.1–5 s, `range` 0.25–20 m, `neighbors` 1–16. |
+| `rebakePerTick` | 32. Range 0–1,024. Grid columns repaired each tick after a baked body moves. Zero turns the repair off. |
 
-Each profile sets `radius` (0.3 m), full `height` (1.8 m), `stepHeight` (0.3 m), `maxSlopeDegrees` (45), clearance `padding` (0.015 m), `terrain` (true), `layer` (1) and `mask` (all bits). `wadeDepth` defaults to the terrain setting and uses still water, independent of passing waves. `supportRadius` defaults to half the body radius and sets an eight-point footing check on static solids. Use the full body radius for wider footing or zero to permit balancing on a rail.
+Each profile sets `radius` (0.3 m), full `height` (1.8 m), `stepHeight` (0.3 m), `maxSlopeDegrees` (45), clearance `padding` (0.015 m), `terrain` (true), `layer` (1) and `mask` (all bits). `wadeDepth` defaults to the terrain setting and uses still water, independent of passing waves. `supportRadius` defaults to half the body radius and sets an eight-point footing check on static solids. Use the full body radius for wider footing or zero to permit balancing on a rail. A profile can also carry a `traversal` block that generates links and a `medium` with a `volume` block. Both are described below.
 
 An actor must be an enabled solid kinematic upright capsule or sphere. Dimensions, collision filters and `terrain` must match the chosen profile. Shape clearance uses a capsule swept above the step band. The bake samples intervening supports, slope and clearance, rejects unsupported corners and merges connected coplanar cells on the same support. The mesh covers up to 65,536 XZ samples across profiles, 1,024 columns per axis, eight stacked walkable floors per column and 65,536 total walkable floor spans. Floors may come from different triangles of one static mesh or exposed parts of one static [compound body](compound.md). The bake retains separated levels of the same body. Specify a physical connection or an explicit link to travel between levels.
 
-Kinematic and dynamic bodies, explicitly declared blockers, initially disabled solids, doors and platforms remain in a live obstacle index. Sensors never block routes. Moving a baked fixed body requires a new bake. If the game needs a mobile object, make it kinematic or declare it in `blockers` before starting.
+Kinematic and dynamic bodies, explicitly declared blockers, initially disabled solids, doors and platforms remain in a live obstacle index. Sensors never block routes. A baked fixed body that moves or is disabled during a run is [repaired in place](#when-baked-geometry-moves). For an object that moves often, make it kinematic or declare it in `blockers`. A live blocker costs a sweep on each edge it is near but never changes the mesh.
 
 ## Doors and moving platforms
 
@@ -119,9 +123,9 @@ A `platform` names a solid kinematic deck. Without `ride` the deck must bridge t
 
 | Operation | Result |
 | --- | --- |
-| `navigation.inspect` | Bake and profile counts, bounds, rejections, available links and limits. Include `source:true` to read the configuration. |
-| `navigation.inspect {table}` | Page `polygons`, `portals`, `cells`, `blockers` or `regions`. Use `offset` and `limit` (1–256) and send `expectedRevision` with the previous page's `navigationRevision`. |
-| `navigation.route` | Supply `actor` or `from`, `to`, optional `profile` and `budget` (1–65,536). A ready result includes a compressed path, polygon IDs, links, estimated cost, expansion counts and a ticket. |
+| `navigation.inspect` | Bake and profile counts, bounds, rejections, available links, the profile's `medium`, the count of generated `traversals`, the `avoidance` settings and limits. In a level of a cell grid, `exits` names the level beyond each side. Include `source:true` to read the configuration. |
+| `navigation.inspect {table}` | Page `polygons`, `portals`, `cells`, `blockers`, `traversals` or `regions`. Use `offset` and `limit` (1–256) and send `expectedRevision` with the previous page's `navigationRevision`. |
+| `navigation.route` | Supply `actor` or `from`, `to`, optional `profile` and `budget` (1–65,536). A ready result includes a compressed path, polygon IDs, links, estimated cost, expansion counts and a ticket. With `toLevel` the result is `partial` and carries a `handoff`. |
 | `navigation.check` | Supply the complete ticket and optional zero-based `fromIndex`. Read `valid`, `changed`, `invalidatedAt`, `reason` and `blocked`. |
 | `navigation.prove` | Supply `actor` and `goal`. Step a private physical copy for up to `ticks` (360 by default, maximum 1,200) at 60 Hz. The maximum is 400,000 body steps. |
 | `navigation.query` | Supply `run` and `query` with `type` set to `inspect`, `route`, `routeCheck` or `prove` and the corresponding fields. Reads the committed level and tick. |
@@ -132,12 +136,166 @@ Paths use integer millimetre edge costs with stable ties and refine the chosen c
 
 In a proof, `changes` accepts up to 512 scheduled actions on other live bodies. Each relative tick begins at 1. Valid actions are `enabled`, `velocity`, `angularVelocity`, `rotation`, `teleport` and `kinematicTarget`. Physical changes occur after the controller reads its start-of-tick scene. A proof runs no gameplay scripts. Inspect `agent`, `phases`, support IDs, unsupported ticks, steps, penetration, travelled 3D distance, horizontal `remaining` and `verticalError`. The trace samples every `stride` ticks and includes transitions and exceptional steps, up to 256 rows. `controllerVerified` requires arrival with continuous ground support. Run the actual game separately to verify its scripted motion.
 
-In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, either through the actor change or SDK `c.change` with Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Each active follower keeps up to 8,192 search labels and a path of up to 1,024 cells. Up to 32 followers get a rotating deterministic turn order. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
+In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, either through the actor change or SDK `c.change` with Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Each active follower keeps up to 8,192 search labels and a path of up to 1,024 cells. Up to 128 followers get a rotating deterministic turn order. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
 
-Read `actor.navigation` for current status, target, next point, active link, plan and invalidation counts and the last blocker. The live inspect query with `actor` also returns the current `follower.path`, ticket and search counts. Use `f.request` or SDK `c.request` with `type:"route"` or `type:"routeCheck"` for one-shot queries. These consume the shared expansion budget before held goals and have a 16-query per tick limit.
+Read `actor.navigation` for current status, target, next point, active link, plan and invalidation counts and the last blocker. `status` is one of `planning`, `moving`, `waiting`, `boarding`, `riding`, `departing`, `jumping`, `dropping`, `climbing`, `falling`, `handoff`, `arrived` or `blocked`. The live inspect query with `actor` also returns the current `follower.path`, ticket and search counts. Its `runtime` block lists every follower and, after a repair, the `rebake` state. Use `f.request` or SDK `c.request` with `type:"route"` or `type:"routeCheck"` for one-shot queries. These consume the shared expansion budget before held goals and have a 16-query per tick limit.
+
+## Followers that share space
+
+Followers plan against the static mesh and against bodies at rest. Two followers that are both under way do not block each other's routes. They resolve the meeting by steering. Each tick, after every follower has chosen the velocity its route wants, a second pass over that frozen frame gives each one the closest velocity that keeps it clear of its neighbours for `horizon` seconds. The result does not depend on the order followers are visited in.
+
+- A pair shares the correction, so two walkers that meet head on each step aside. A goal can set `priority` from 0.01 to 100, default 1. The follower with the larger value takes the smaller share. `avoid:false` makes a follower hold its route. Others still steer round it.
+- A steered step never leaves the cell the follower stands in or a cell joined to it by a plain edge, so steering cannot push anyone off a ledge or through a wall. It also never closes more than half the remaining gap to a neighbour in one tick, so bodies do not overlap.
+- Where two followers stall against each other, as in a doorway that admits one body, the one of lower rank backs off for a moment and lets the other through. Rank is the larger `priority`, and between equals the earlier ID, so two runs of the same scene resolve a doorway the same way.
+- A follower that has arrived, holds for a hand-off or is blocked by the world is an obstacle again, and routes plan round it. Two followers blocked only by each other stay mobile and steer.
+- A resting follower blocks cells like any other body. A gap between two of them, or between one and a wall, is open to the planner only where cell centres keep `radius` plus `padding` clear of both sides, so it needs roughly twice that plus one `cell` of width, about 1.13 m for a 0.3 m walker on the default 0.5 m cell. Followers that arrive in a tight row can close a passage the body would fit through, and a follower beyond it reports `blocked` with that follower as `body` until something moves. Use a smaller `cell` where that matters.
+- A follower pushed off its corridor with no joined cell leading back plans again. Its `invalidated.reason` is `displaced`.
+
+`actor.navigation.avoidance` reports `neighbors`, the `nearest` one, whether the tick was `steering` or `yielding`, and `stalled` ticks. Steering runs on links only while walking. A follower on a ride, a jump or a ladder keeps its course.
+
+The arithmetic is single-precision addition, subtraction, multiplication, division and square root, each of which rounds the same way on every target. The same scene and inputs give the same positions and digests natively and in WebAssembly, and a snapshot restore in the middle of a crossing changes nothing.
+
+The engine has two other crowd systems, and this one works beside them instead of replacing them. The battle solver in `crowd.rs` moves formation units on the 2D battlefield. It has no walk mesh and no kinematic bodies. The [`crowds` plugin](plugins.md) moves its own kinematic bodies through the controller interface. Navigation treats any solid kinematic capsule or sphere it does not drive as a neighbour that will not cooperate: a follower takes the whole correction against it. A moving plugin body is steered round, and one at rest blocks cells like any other body.
+
+## Jumps, drops, climbs and ladders
+
+Four more link kinds join floors that no walk connects. Author them in `links` like a passage, with foot positions on the two landings.
+
+```json
+[
+  {"id":"gap","kind":"jump","from":[-1.25,0,0.25],"to":[1.25,0,0.25]},
+  {"id":"ledge","kind":"drop","from":[3.25,2,0.25],"to":[4.25,0,0.25],"bidirectional":false},
+  {"id":"rungs","kind":"ladder","from":[-3.25,0,2.25],"to":[-3.25,3,2.75]}
+]
+```
+
+| Kind | Course | Constraints |
+| --- | --- | --- |
+| `jump` | A ballistic arc at `airSpeed`, clearing at least 0.05 m. | Either direction unless `bidirectional` is false. |
+| `drop` | Off the edge, then straight down under `gravity`. | One way. `to` must be lower. `bidirectional:false` is required. |
+| `climb` | Up the face at `climbSpeed`, then onto the top. | One way up when generated. An authored one also climbs down. |
+| `ladder` | The same course as a climb, authored for a fixed place. | Needs a height difference. |
+
+These links name no body. `extraCost` adds to the cost in metres, and `width` is unused. A link that cannot be made reports its reason in `navigation.inspect.links`: `dropRises`, `levelClimb`, a blocked course or a landing off the mesh.
+
+A profile can also generate them. Set any of the first four distances in its `traversal` block. All default to zero, which generates nothing.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `jumpDistance` | 0 | Longest horizontal gap to jump, 0–12 m. |
+| `jumpHeight` | 0 | Largest rise or fall between the two landings of a jump, 0–4 m. |
+| `dropHeight` | 0 | Tallest ledge to drop from, 0–8 m. |
+| `climbHeight` | 0 | Tallest face to climb, 0–8 m. |
+| `airSpeed`, `climbSpeed`, `gravity` | 4 m/s, 1.5 m/s, 9.81 m/s² | Shape and timing of the course. |
+| `jumpCost`, `dropCost`, `climbCost` | 1, 0.5, 2 | Metres added to the link's length, so a walk of similar length is preferred. |
+
+The bake looks outward from every floor cell that has no walkable neighbour on one of the four grid axes. It offers the nearest landing on that axis within reach and keeps the link only if the whole capsule sweeps the course without touching static geometry or terrain. `stats.traversals` counts kept links, `stats.rejected` the ones that failed the sweep and `stats.truncated` any past the limit of 4,096 per profile. Page them with `navigation.inspect {table:"traversals"}` for IDs such as `jump-812-840`, both landings, cost and whether the course is open now.
+
+A follower runs a link as a fixed function of the tick count through the same character controller, with no step-up, no ground snap and no carry. Before it leaves the ground it checks the course against live bodies and waits while one is in the way. Status is `jumping`, `dropping` or `climbing`. If something stops the body in the air, the route is invalidated with reason `missedLanding`, status becomes `falling`, and the follower plans again from where it lands. A goal that is withdrawn in the middle of a course leaves the body where it is. The controller applies no gravity of its own, so the script must bring it down or keep the goal held.
+
+Generated links run along the four grid axes only. Authored hop links apply to every profile. A [simulation guest](controller-extensions.md) sees these links with kinds `NAV_JUMP`, `NAV_DROP`, `NAV_CLIMB` and `NAV_LADDER`, always flagged unavailable, because the engine runs the course.
+
+## When baked geometry moves
+
+A static body that the bake included can move, be disabled or come back during a run. The engine notices on the next navigation tick and repairs the affected part of the mesh instead of baking again.
+
+1. Every grid column the body touched, at its old and its new pose, is emptied at once. No route can use floor that may be gone.
+2. Each tick rebuilds up to `rebakePerTick` of those columns: floors, clearance, edges and links to the columns around them. Generated traversal links near the change are offered again in the same budget.
+3. When no column is left, polygons and portals are merged again.
+
+The repaired mesh is equal to a fresh bake of the scene as it now stands: the same floors, edges, links, polygons and portals. `meshRevision` changes at each step that changes the mesh. A follower whose corridor avoids every repaired cell keeps its route, restamped to the new revision. Any other route is invalidated with reason `meshChanged` and planned again. A search in progress restarts only if it had explored a repaired cell.
+
+`navigation.query {query:{type:"inspect"}}` reports the repair under `runtime.rebake`: `moved` bodies, `pending` columns, `busy`, total `columns` rebuilt and `jobs`. The patch is part of the snapshot, so a replay or a seek reproduces the repair tick for tick. The repaired mesh itself is rebuilt from the bake and the patch after a restore.
+
+Limits to know about:
+
+- Detection runs inside the navigation pass. A query made from outside a tick in the one tick between the change and the first pass reports `static navigation input changed`.
+- Polygons, portals and the polygon overlay are unavailable while a repair is `busy`. Routes, followers and cell pages keep working.
+- A static body that was not in the bake, such as one enabled for the first time during the run, stays a live blocker. It closes routes but adds no floor.
+- With `rebakePerTick:0` a moved baked body is an error, as it was before this feature.
+
+## Flying and swimming
+
+A profile with `medium:"fly"` or `medium:"swim"` routes through a volume. Its layer is a lattice of open cells in place of floors. Every cell is a pose the whole body fits in, joined to its neighbours across faces and edges.
+
+```json
+{"bounds":[-6,-4,6,4],"profiles":{
+  "walk":{},
+  "fly":{"medium":"fly","radius":0.3,"height":0.6,
+         "volume":{"cell":1,"floor":0.5,"ceiling":6,"clearance":0.1}}
+}}
+```
+
+| `volume` field | Default | Meaning |
+| --- | --- | --- |
+| `cell` | 1 m | Horizontal spacing of the lattice, 0.25–8 m. Independent of the walk grid. |
+| `floor`, `ceiling` | 0, 8 | Lowest and highest height of the body's centre. Up to 64 levels of at most `cell` each. |
+| `clearance` | 0.1 m | Gap kept above terrain or the bed. |
+
+A flyer keeps above the ground and above any water surface. A swimmer keeps between the bed and the still-water surface, with its centre at or below the surface. Static geometry blocks cells and passages exactly as it does for a walker, with the full capsule or sphere. The actor is the same kind of body as any follower: an enabled solid kinematic capsule or sphere that matches the profile.
+
+`from`, `to` and reported points are still foot positions: the centre minus half the height. Routes, tickets, live blockers, avoidance, the runtime repair and travel into another level work unchanged. A volume follower steers in three dimensions, arrives when it is within `acceptance` of the target in space and needs no ground. Two flyers avoid each other in plan where their heights overlap.
+
+A volume layer has cells but no polygons or portals, and authored links do not apply to it. Each lattice cell counts against the 65,536 span limit, so choose `cell` and the height range to fit the space. A guest sees the profile flagged `NAV_VOLUME`.
+
+## Destinations in another level
+
+Only one [level](levels.md) is loaded at a time. A goal can still name a place in another one with `toLevel`. `to` is then a foot position in that level's own frame.
+
+```js
+function step(f) {
+  const nav = f.actors.scout.navigation
+  const out = {actors:{scout:{navigate:{to:[3,0,-4], toLevel:"east"}}}}
+  if (nav?.status === "handoff" && !f.level.pending)
+    out.level = {to:nav.handoff.level, carry:{entities:["scout"], rebase:true}}
+  return out
+}
+return {step}
+```
+
+While another level is loaded, the route runs as far as loaded space goes. In a [cell grid](cells.md) it ends at the first cell past the side of the grid cell that faces the destination. The follower walks there, holds with status `handoff` and reports `handoff:{level,exit,remaining}`: the adjoining level to load, where it stands, and the straight distance still to go. The script requests the level change and carries the actor with `rebase:true`. In the new level the same held goal is planned again from the carried pose. It either ends at the next boundary or, once `toLevel` is the loaded level, at `to` with status `arrived`. The engine never changes level on its own.
+
+The exit is chosen by one bounded search: the cell past the boundary with the smallest walked cost plus twice its straight distance to the destination. Only sides that lead towards the destination's cell and have a level beyond them count. With no such side, or with every such side walled off, the follower is `blocked` with reason `noExit`.
+
+For the hand-off to be seamless the two levels must agree on the ground near their shared side:
+
+- Let each level's navigation `bounds` reach past the cell by at least the agent radius plus two navigation cells, so there is floor on the far side of the boundary and the carried pose lands on the next level's mesh. Where the bounds stop at the cell edge, the follower holds in the last row inside it and the next level must cover that pose.
+- Use [`cells.terrain`](cells.md#ground) and [`cells.collision`](cell-collision.md) so both levels see the same ground and the same solids near the side.
+
+Levels that share no grid have no common frame. There the goal names where to leave: `navigate:{to:[1,0,1], toLevel:"cellar", exit:[4.25,0,2.25]}`. The follower walks to `exit`, holds with `handoff.level` set to `toLevel`, and the script chooses the arrival `place`. `exit` also overrides the boundary choice in a grid. It is ignored once `toLevel` is loaded.
+
+`navigation.route` and the in-game `route` request accept `toLevel` and `exit` too. The result is the part inside the queried level, with `partial:true` and the same `handoff`. `navigation.prove` drives one level and refuses a goal with `toLevel` or `exit`. Only the four horizontal neighbours take a hand-off. A destination directly above or below has no side to leave by and needs an `exit`.
+
+## Cost per tick
+
+Measured on an Apple M3 Max in a release build, timing the navigation pass alone (planning, live checks and steering, not physics or scripts). Reproduce with `cargo test --release --locked -p world --features compiler --lib measure_ -- --ignored --nocapture`.
+
+| Scene | Followers | Mean | 99th percentile | Worst tick |
+| --- | --- | --- | --- | --- |
+| Ring crossing, steering on | 32 | 96 µs | 334 µs | 753 µs |
+| Ring crossing, steering on | 128 | 434 µs | 934 µs | 1.7 ms |
+
+In the ring every follower crosses to the opposite side through the centre. All of them arrive, the 32 by tick 847 and the 128 by tick 2,044, and the smallest gap between two bodies never falls below zero. With steering off none arrive in 2,400 ticks, because each one blocks the others' routes, and repeated planning raises the mean to 355 µs and 5.2 ms.
+
+For the repair, a 12 m wall is moved across a room while followers cross it. "Repair alone" times an idle scene, so it is the cost of the rebuilt columns only.
+
+| Followers | Floor cells | Columns repaired | `rebakePerTick` | Ticks to finish | Repair alone, mean and worst | Repair ticks with followers, mean and worst |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32 | 2,066 | 540 | 8 | 68 | 36 µs, 0.53 ms | 0.72 ms, 0.82 ms |
+| 32 | 2,066 | 540 | 32 | 17 | 85 µs, 0.47 ms | 0.74 ms, 0.89 ms |
+| 32 | 2,066 | 540 | 128 | 5 | 271 µs, 0.47 ms | 0.86 ms, 0.91 ms |
+| 128 | 15,850 | 1,500 | 8 | 188 | 124 µs, 1.7 ms | 0.87 ms, 2.6 ms |
+| 128 | 15,850 | 1,500 | 32 | 47 | 172 µs, 1.3 ms | 0.79 ms, 2.1 ms |
+| 128 | 15,850 | 1,500 | 128 | 12 | 377 µs, 1.5 ms | 1.2 ms, 2.6 ms |
+
+Outside the repair the same scenes cost 64–95 µs a tick with 32 followers and 0.41–0.44 ms with 128. The worst single tick outside a repair was 5.1 ms, in the 128-follower scene. Every follower arrived within 2,400 ticks except in the small room at `rebakePerTick:128`, where 30 of 32 did. The other two never arrive: followers that had already arrived stand 1.57 m apart round the ring, and with the 0.5 m cell no cell centre fits between them and the end of the moved wall, so both report `blocked` by a resting follower (see [Followers that share space](#followers-that-share-space)). With `cell:0.25` all 32 arrive by tick 835. A second run of both measurements on the same machine while other builds were running reproduced every tick count and arrival exactly and every mean within 10%. The worst single ticks varied more, up to 7.4 ms outside a repair.
+
+`rebakePerTick` bounds the column work, not the whole repair tick. Every tick of a repair also re-indexes the edges of each changed layer and rebuilds the scene query index over the baked bodies, and the last tick merges the polygons of the whole layer as a bake does. That part grows with the size of the layer whatever the budget, which is why the worst repair tick on the 15,850-cell floor is 1.3–1.7 ms at every setting.
+
+The larger share of a repair tick is followers planning again through the changed area, which the shared `expansionsPerTick` budget bounds. These are wall-clock readings from one machine, not guarantees.
 
 ## Visual verification
 
 For a sealed build, call `view.diagnose` with `overlays:["navigation"]` and `navigation:{profile:"walk",actor:"courier",to:[4.25,0,0.25]}`. The player projects the level polygons in green, portals in cyan, live blockers or closed links in red, available links in violet and the proposed path in gold. Use `ceiling` to hide upper floors. Read `view.records` on the returned evidence with table `navigation` for per-row occupancy and `path` for the XYZ waypoints. Each column contains `1` if any visible floor is free, `0` if its floors are all blocked and `-` if no floor is sampled. Omit the profile to request the legacy XZ ground overlay. `navigation.path` also retains its planar terrain estimator for existing games.
 
-Run `cargo test --locked -p world --features compiler --lib navigation::walk`. With a host, trace example and browser client built, run `python3 -B tests/navigation.py --client target/client --browser` and `python3 -B tests/navigation_trail.py --client target/client`. The latter edits a [terrain layer](geometry.md), checks monotone UVs at all three levels of detail, verifies the regenerated collision surface and walks the physical trail without using underlying terrain support.
+Run `cargo test --locked -p world --features compiler --lib navigation::walk`. The headless scenes are in `crates/world/src/navigation/walk/tests`: `travel.rs` for a doorway, a ring of followers and a gap between resting bodies, `links.rs` for a jump, a ladder and a drop, `repair.rs` for a wall that is removed and one that arrives, `volumes.rs` for flyers and a swimmer, and `crossing.rs` for a goal followed across two cell boundaries through real level swaps. Each one compares digests between two runs and across a snapshot restore. With a host, trace example and browser client built, run `python3 -B tests/navigation.py --client target/client --browser` and `python3 -B tests/navigation_trail.py --client target/client`. `python3 -B tests/navigation_travel.py --client target/client` authors a generated climb, a flyer and a gate through CLI, Psychoscript and MCP, opens the gate during a run to watch the repair, and replays the recording in the WebAssembly build. The latter edits a [terrain layer](geometry.md), checks monotone UVs at all three levels of detail, verifies the regenerated collision surface and walks the physical trail without using underlying terrain support.

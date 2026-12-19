@@ -24,6 +24,13 @@ impl Block {
     }
 }
 
+/// The broad phase over live blockers is shared by every follower of one
+/// profile in a tick. A view adds the querying actor and its own revision.
+pub(super) struct Shared<'a> {
+    index: QueryIndex<'a>,
+    pub moved: Vec<String>,
+    stamp: String,
+}
 pub(super) struct View<'a> {
     pub mesh: &'a Mesh,
     pub terrain: &'a Terrain,
@@ -31,27 +38,23 @@ pub(super) struct View<'a> {
     pub layer: &'a Layer,
     pub actor: Option<String>,
     pub revision: String,
-    pub moved: Vec<String>,
-    index: QueryIndex<'a>,
-    empty: bool,
+    shared: std::rc::Rc<Shared<'a>>,
+    ignore: Option<String>,
 }
-impl<'a> View<'a> {
-    pub fn new(
+impl<'a> Shared<'a> {
+    fn collect(
         mesh: &'a Mesh,
-        t: &'a Terrain,
         physics: &'a Physics,
         name: &str,
         actor: Option<&str>,
+        skip: &BTreeSet<String>,
     ) -> Result<Self> {
-        let layer = mesh.layer(name)?;
-        let profile = &layer.profile;
-        if let Some(id) = actor {
-            profile.check_actor(physics, id)?;
-        }
-        Self::validate_static(mesh, physics)?;
+        let profile = &mesh.layer(name)?.profile;
+        View::validate_static(mesh, physics)?;
         let include = |id: &str, b: &crate::Body, _: &crate::physics::Pose| {
             !mesh.fixed.contains_key(id)
                 && Some(id) != actor
+                && !skip.contains(id)
                 && !b.sensor
                 && b.mask & profile.layer != 0
                 && b.layer & profile.mask != 0
@@ -63,21 +66,80 @@ impl<'a> View<'a> {
                 live.push((id, p.translation, p.rotation))
             }
         }
-        let revision = crate::fingerprint(&(&mesh.revision, name, actor, &live));
-        let empty = live.is_empty();
+        let stamp = crate::fingerprint(&(&mesh.revision, name, actor, &live));
         let moved = live.into_iter().map(|(id, _, _)| id.to_string()).collect();
         let index = physics.query_index_where(include);
+        Ok(Self {
+            index,
+            moved,
+            stamp,
+        })
+    }
+}
+impl<'a> View<'a> {
+    pub fn new(
+        mesh: &'a Mesh,
+        t: &'a Terrain,
+        physics: &'a Physics,
+        name: &str,
+        actor: Option<&str>,
+    ) -> Result<Self> {
+        let layer = mesh.layer(name)?;
+        if let Some(id) = actor {
+            layer.profile.check_actor(physics, id)?;
+        }
+        let shared = Shared::collect(mesh, physics, name, actor, &BTreeSet::new())?;
         Ok(Self {
             mesh,
             layer,
             physics,
             terrain: t,
-            index,
-            revision,
+            revision: shared.stamp.clone(),
             actor: actor.map(str::to_string),
-            empty,
-            moved,
+            shared: std::rc::Rc::new(shared),
+            ignore: None,
         })
+    }
+    /// One obstacle set for every follower of a profile. Followers that
+    /// steer around each other are left out and resolved by local avoidance.
+    pub fn crowd(
+        mesh: &'a Mesh,
+        physics: &'a Physics,
+        name: &str,
+        skip: &BTreeSet<String>,
+    ) -> Result<std::rc::Rc<Shared<'a>>> {
+        Ok(std::rc::Rc::new(Shared::collect(
+            mesh, physics, name, None, skip,
+        )?))
+    }
+    pub fn member(
+        shared: &std::rc::Rc<Shared<'a>>,
+        mesh: &'a Mesh,
+        t: &'a Terrain,
+        physics: &'a Physics,
+        name: &str,
+        actor: &str,
+    ) -> Result<Self> {
+        let layer = mesh.layer(name)?;
+        layer.profile.check_actor(physics, actor)?;
+        Ok(Self {
+            mesh,
+            layer,
+            physics,
+            terrain: t,
+            revision: crate::fingerprint(&(&shared.stamp, actor)),
+            actor: Some(actor.into()),
+            shared: shared.clone(),
+            // Only a follower at rest is part of its own obstacle set.
+            ignore: shared
+                .moved
+                .binary_search_by(|id| id.as_str().cmp(actor))
+                .is_ok()
+                .then(|| actor.into()),
+        })
+    }
+    pub fn moved(&self) -> &[String] {
+        &self.shared.moved
     }
     pub(super) fn validate_static(mesh: &Mesh, physics: &Physics) -> Result<()> {
         for (id, (p, q)) in &mesh.fixed {
@@ -99,10 +161,17 @@ impl<'a> View<'a> {
         &self.layer.profile
     }
     pub fn blocked(&self, from: Point, to: Point, link: Option<&Link>) -> Result<Option<Block>> {
-        if self.empty {
+        if self.shared.moved.is_empty() {
             return Ok(None);
         }
-        let hit = bake::blocked(&self.index, self.terrain, self.profile(), from, to, None)?;
+        let hit = bake::blocked(
+            &self.shared.index,
+            self.terrain,
+            self.profile(),
+            from,
+            to,
+            self.ignore.as_deref(),
+        )?;
         Ok(hit.map(|h| {
             let door = link.is_some_and(|l| l.kind == Kind::Door && l.body.as_ref() == Some(&h.id));
             Block::new(
@@ -112,28 +181,63 @@ impl<'a> View<'a> {
             )
         }))
     }
+    /// Blocked even without the profile's padding. A body that only rests
+    /// against its neighbour may still leave.
+    pub fn wedged(&self, from: Point, to: Point) -> Result<bool> {
+        let mut bare = self.profile().clone();
+        bare.padding = 0.;
+        Ok(bake::blocked(
+            &self.shared.index,
+            self.terrain,
+            &bare,
+            from,
+            to,
+            self.ignore.as_deref(),
+        )?
+        .is_some())
+    }
     pub fn dock(&self, link: &Link, at: Point, tolerance: f32) -> Result<bool> {
         let hit = bake::support(
-            &self.index,
+            &self.shared.index,
             self.terrain,
             self.profile(),
             at,
             tolerance,
-            None,
+            self.ignore.as_deref(),
         )?;
         Ok(hit.is_some_and(|h| Some(h.id.as_str()) == link.body.as_deref()))
     }
-    pub fn link(&self, id: u8) -> Result<Option<Block>> {
-        let l = &self.mesh.config.links[id as usize];
+    pub fn link_at(&self, id: u16) -> &'a Link {
+        self.layer.link(&self.mesh.config, id)
+    }
+    /// One direction of a jump, drop or climb against the live blockers.
+    pub fn hop(&self, l: &Link, a: Point, b: Point) -> Result<Option<Block>> {
+        if self.shared.moved.is_empty() {
+            return Ok(None);
+        }
+        let course = hop::Course::new(&self.profile().traversal, l.kind, a, b)
+            .map_err(|e| format!("{}: {e}", l.id))?;
+        for w in course.path().windows(2) {
+            if let Some(hit) = self.blocked(w[0], w[1], Some(l))? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+    pub fn link(&self, id: u16) -> Result<Option<Block>> {
+        let l = self.link_at(id);
         let [a, b] = match &self.layer.links[id as usize] {
             Ok(v) => *v,
             Err(e) => return Ok(Some(Block::new(e, None, Some(l)))),
         };
         let (a, b) = (self.at(a), self.at(b));
+        if l.kind.hop() {
+            return self.hop(l, a, b);
+        }
         if l.kind == Kind::Platform {
             let body = l.body.as_deref().unwrap();
             if self.physics.pose(body).is_none_or(|p| !p.enabled)
-                || !self.moved.iter().any(|name| name == body)
+                || !self.moved().iter().any(|name| name == body)
             {
                 return Ok(Some(Block::new("platformDisabled", Some(body), Some(l))));
             }
@@ -167,9 +271,13 @@ impl<'a> View<'a> {
     }
     pub fn edge(&self, n: Cell, e: &Edge) -> Result<Option<Block>> {
         if let Some(l) = e.link {
+            let link = self.link_at(l);
+            if link.kind.hop() {
+                return self.hop(link, self.at(n), self.at(e.to));
+            }
             return self.link(l);
         }
-        if self.empty {
+        if self.shared.moved.is_empty() {
             return Ok(None);
         }
         if let Some(sides) = e.sides {
@@ -183,7 +291,7 @@ impl<'a> View<'a> {
     }
     pub fn links(&self) -> Result<Vec<Value>> {
         self.mesh.config.links.iter().enumerate().map(|(i,l)|{
-            let hit=self.link(i as u8)?;
+            let hit=self.link(i as u16)?;
             let mut row=json!({"id":l.id,"kind":l.kind,"body":l.body,"from":l.from,"to":l.to,
                 "bidirectional":l.bidirectional,"open":hit.is_none(),"blocked":hit,
                 "cells":self.layer.links[i].as_ref().ok(),"width":l.width,"extraCost":l.extra_cost});
@@ -212,9 +320,12 @@ impl Mesh {
             "profile":profile,"agent":l.profile,"actor":actor,"grid":l.grid,
             "profiles":self.config.profiles.keys().collect::<Vec<_>>(),
             "stats":l.stats,"polygons":l.polygons.len(),"staticBodies":self.fixed.len(),
-            "blockerCount":v.moved.len(),"links":v.links()?,
+            "blockerCount":v.moved().len(),"links":v.links()?,
+            "medium":l.profile.medium,"traversals":l.hops.len()-l.spare.len(),
+            "avoidance":self.config.avoidance,
             "limits":{"expansionsPerTick":self.config.expansions_per_tick,"maxExpansions":MAX_EXPANSIONS,
-            "followers":MAX_FOLLOWERS,"followerSearch":MAX_SEARCH,"routeCells":MAX_ROUTE}});
+            "followers":MAX_FOLLOWERS,"followerSearch":MAX_SEARCH,"routeCells":MAX_ROUTE,
+            "rebakePerTick":self.config.rebake_per_tick}});
         if source {
             out["source"] = json!(self.config)
         }
@@ -238,9 +349,10 @@ impl Mesh {
             "polygons" => l.polygons.len(),
             "cells" => l.spans.len(),
             "portals" => l.portals.len(),
-            "blockers" => v.moved.len(),
+            "blockers" => v.moved().len(),
+            "traversals" => l.hops.len(),
             _ => {
-                return Err("navigation table must be polygons, cells, portals or blockers".into());
+                return Err("navigation table must be polygons, cells, portals, blockers or traversals".into());
             }
         };
         if offset > total {
@@ -252,8 +364,26 @@ impl Mesh {
             rows.push(match table {
                 "polygons" => json!(l.polygons[k]),
                 "portals" => json!(l.portals[k]),
+                "traversals" => {
+                    // Generated jumps, drops and climbs follow the authored links.
+                    let slot = self.config.links.len() + k;
+                    let hop = &l.hops[k];
+                    match &l.links[slot] {
+                        Ok(pair) if !l.spare.contains(&(k as u16)) => {
+                            let hit = v.link(slot as u16)?;
+                            let cost = l.spans[pair[0] as usize]
+                                .edges
+                                .iter()
+                                .find(|e| e.link == Some(slot as u16))
+                                .map(|e| e.cost as f32 / 1000.);
+                            json!({"id":hop.id,"kind":hop.kind,"from":hop.from,"to":hop.to,"cells":pair,
+                                "bidirectional":hop.bidirectional,"cost":cost,"open":hit.is_none(),"blocked":hit})
+                        }
+                        _ => json!({"id":hop.id,"removed":true}),
+                    }
+                }
                 "blockers" => {
-                    let id = &v.moved[k];
+                    let id = &v.moved()[k];
                     let b = p.body(id).unwrap();
                     let s = p.pose(id).unwrap();
                     json!({"id":id,"kind":b.kind,"translation":s.translation,"rotation":s.rotation,
@@ -261,9 +391,13 @@ impl Mesh {
                 }
                 _ => {
                     let cell = &l.spans[k];
-                    json!({"id":k,"polygon":cell.poly,"foot":cell.at,"normal":cell.normal,
+                    if cell.dead() {
+                        json!({"id":k,"removed":true})
+                    } else {
+                        json!({"id":k,"polygon":cell.poly,"foot":cell.at,"normal":cell.normal,
                        "support":cell.support,"blocked":v.blocked(cell.at,cell.at,None)?,
                        "edges":cell.edges})
+                    }
                 }
             })
         }
