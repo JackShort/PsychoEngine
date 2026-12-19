@@ -322,3 +322,47 @@ fn a_driven_ragdoll_reaches_and_holds_a_pose() {
     assert!(limp);
     assert!(doll.drive(&mut w, Some((&target, Drive { frequency: 99., ..drive }))).is_err());
 }
+
+/// Enough moving box pairs for several contact workers, with ragdolls
+/// falling among them.
+fn crowd() -> Physics {
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for i in 0..960 {
+        let (column, level) = (i / 4, (i % 4) as f32);
+        let at = [(column % 16) as f32 * 0.8 - 6., 0.3 + level * 0.56, (column / 16) as f32 * 0.8 - 6.];
+        let tilt = Q::from_rotation_y(0.1 * level as f64).to_array().map(|x| x as f32);
+        w.insert(&format!("box{i:04}"), &body(cube(0.25, 0.25, 0.25)), at, tilt).unwrap();
+    }
+    let bones = skeleton();
+    for i in 0..4u32 {
+        let options = Options { prefix: format!("doll{i}"), group: i + 1, ..Default::default() };
+        let doll = Ragdoll::assemble(&bones, &options).unwrap();
+        doll.install(&mut w, [i as f32 * 2.5 - 4., 2.6, 0.3 * i as f32], IDENTITY, true).unwrap();
+    }
+    w.validate().unwrap();
+    w
+}
+
+#[test]
+fn thread_count_never_changes_a_result() {
+    let terrain = flat();
+    let run_with = |threads: usize| {
+        crate::physics::set_threads(threads);
+        let mut w = crowd();
+        let mut digests = vec![];
+        for _ in 0..4 {
+            run(&mut w, &terrain, 6);
+            digests.push(crate::fingerprint(&w));
+        }
+        digests
+    };
+    let single = run_with(1);
+    for threads in [2, 3, 8] {
+        assert_eq!(run_with(threads), single, "{threads} threads diverged");
+    }
+    // Zero restores the automatic count.
+    crate::physics::set_threads(0);
+    assert!(crate::physics::threads() >= 1);
+    assert_eq!(run_with(0), single);
+    crate::physics::set_threads(0);
+}

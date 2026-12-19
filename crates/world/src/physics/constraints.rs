@@ -512,8 +512,31 @@ pub(super) fn solve(
         r.support = None;
     }
     let mut contacts = vec![];
-    for pair @ (i, j) in scene.candidates(bodies, None)? {
-        let patch = scene.patch(bodies, pair);
+    let candidates = scene.candidates(bodies, None)?;
+    let earlier = std::mem::take(&mut memory.patches);
+    let mut cursor = 0;
+    let mut fresh = vec![];
+    memory.patches.reserve(candidates.len());
+    for pair @ (i, j) in candidates {
+        let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
+        while earlier.get(cursor).is_some_and(|w| w.pair < pair) {
+            cursor += 1;
+        }
+        let patch = match earlier.get(cursor) {
+            Some(w) if w.pair == pair && w.poses == poses => w.patch,
+            _ => {
+                fresh.push(memory.patches.len());
+                Patch::default()
+            }
+        };
+        memory.patches.push(Witnessed { pair, poses, patch });
+    }
+    // Contact generation reads poses and writes nothing shared, so the
+    // pairs that moved may be examined on any number of threads.
+    scene.examine(bodies, &mut memory.patches, &fresh);
+    for k in 0..memory.patches.len() {
+        let Witnessed { pair, patch, .. } = memory.patches[k];
+        let (i, j) = pair;
         let Some(c) = patch.deepest() else { continue };
         let (a, b) = pair_mut(bodies, pair);
         let sensor = a.body.sensor || b.body.sensor;

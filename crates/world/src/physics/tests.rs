@@ -1171,7 +1171,8 @@ fn rotating_capsule_is_invariant_to_axial_spin() {
 #[test]
 fn contact_and_snapshot_limits_are_enforced_atomically() {
     let mut w = free();
-    for i in 0..130 {
+    // 182 coincident sensors touch in 16,471 pairs, just past the budget.
+    for i in 0..182 {
         put(
             &mut w,
             &format!("s{i}"),

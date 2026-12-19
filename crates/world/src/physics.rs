@@ -6,6 +6,7 @@ use glam::{DQuat as Q, DVec3 as V, dvec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod broad;
 mod checkpoint;
 mod cells;
 mod controller;
@@ -25,6 +26,7 @@ mod planar;
 pub use planar::Plane;
 mod query;
 mod solver;
+pub use solver::{set_threads, threads};
 mod wheel;
 pub use controller::{CharacterMove, Movement};
 pub use query::{Hit, PhysicsQuery, QueryFilter, QueryIndex};
@@ -32,9 +34,9 @@ pub(crate) use query::{FrameQueries,ScanStats};
 pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 
 pub const GROUND_ID: &str = "@terrain";
-pub const MAX_BODIES: usize = 4096;
-pub const MAX_CONTACTS: usize = 8192;
-pub const MAX_JOINTS: usize = 1024;
+pub const MAX_BODIES: usize = 8192;
+pub const MAX_CONTACTS: usize = 16384;
+pub const MAX_JOINTS: usize = 4096;
 const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;

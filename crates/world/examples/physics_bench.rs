@@ -6,6 +6,7 @@
 //!   cargo run --release -p world --example physics_bench boxes 4096 240
 //!   PHYSICS_THREADS=1 cargo run --release -p world --example physics_bench
 use std::time::Instant;
+use world::physics::ragdoll::{Bone, Options, Ragdoll};
 use world::physics::{Joint, JointKind};
 use world::{Body, BodyKind, Physics, PhysicsConfig, Shape, Terrain};
 
@@ -110,12 +111,74 @@ fn chains(n: usize) -> Physics {
     w
 }
 
+/// A 1.78 m T-pose with the usual bone names.
+fn skeleton() -> Vec<Bone> {
+    let mut bones: Vec<Bone> = vec![];
+    let mut add = |name: &str, parent: Option<&str>, translation: [f32; 3]| {
+        let parent = parent.map(|p| bones.iter().position(|b| b.name == p).expect("parent first"));
+        bones.push(Bone { name: name.into(), parent, translation, rotation: IDENTITY });
+    };
+    add("Hips", None, [0., 1., 0.]);
+    add("Spine", Some("Hips"), [0., 1.1, 0.]);
+    add("Spine2", Some("Spine"), [0., 1.34, 0.]);
+    add("Neck", Some("Spine2"), [0., 1.5, 0.]);
+    add("Head", Some("Neck"), [0., 1.58, 0.]);
+    add("HeadTop_End", Some("Head"), [0., 1.78, 0.]);
+    for (side, x) in [("Left", 1f32), ("Right", -1.)] {
+        let name = |part: &str| format!("{side}{part}");
+        add(&name("Arm"), Some("Spine2"), [0.18 * x, 1.46, 0.]);
+        add(&name("ForeArm"), Some(&name("Arm")), [0.46 * x, 1.46, 0.]);
+        add(&name("Hand"), Some(&name("ForeArm")), [0.72 * x, 1.46, 0.]);
+        add(&name("HandMiddle1"), Some(&name("Hand")), [0.81 * x, 1.46, 0.]);
+        add(&name("UpLeg"), Some("Hips"), [0.09 * x, 0.93, 0.]);
+        add(&name("Leg"), Some(&name("UpLeg")), [0.09 * x, 0.5, 0.]);
+        add(&name("Foot"), Some(&name("Leg")), [0.09 * x, 0.08, 0.]);
+        add(&name("ToeBase"), Some(&name("Foot")), [0.09 * x, 0., 0.14]);
+    }
+    bones
+}
+
+/// Ragdolls of sixteen bodies and fifteen limited joints dropped lying into
+/// a walled pit in three staggered layers. The four walls count toward n.
+fn ragdolls(n: usize) -> Physics {
+    let count = (n.saturating_sub(4) / 16).max(1);
+    let bones = skeleton();
+    let per_row = ((count as f32 / 3.).sqrt().ceil() as usize).max(1);
+    // A lying doll covers 1.8 m by 1.8 m: arms out along X, head toward −Z.
+    let (dx, dz) = (1.9f32, 2.0f32);
+    let (half_x, half_z) = (per_row as f32 * dx / 2. + 0.5, per_row as f32 * dz / 2. + 0.5);
+    let mut w = world(vec![]);
+    for (k, (x, z, hx, hz)) in
+        [(-half_x, 0., 0.2, half_z), (half_x, 0., 0.2, half_z), (0., -half_z, half_x, 0.2), (0., half_z, half_x, 0.2)]
+            .into_iter()
+            .enumerate()
+    {
+        let shape = Shape::Box { half_extents: [hx + 0.2, 50., hz + 0.2] };
+        w.insert(&format!("wall{k}"), &fixed(shape), [x + x.signum() * 0.4, 50., z + z.signum() * 0.4], IDENTITY).unwrap();
+    }
+    let mut r = Random(11);
+    // Lying face up: model +Y along world −Z.
+    let lying = [-std::f32::consts::FRAC_1_SQRT_2, 0., 0., std::f32::consts::FRAC_1_SQRT_2];
+    for i in 0..count {
+        let options = Options { prefix: format!("r{i:04}"), group: i as u32 + 1, ..Default::default() };
+        let doll = Ragdoll::assemble(&bones, &options).expect("a humanoid skeleton");
+        let (layer, cell) = (i / (per_row * per_row), i % (per_row * per_row));
+        // Upper layers are offset so limbs land across the dolls below.
+        let shift = layer as f32 * 0.35;
+        let x = -half_x + 1.45 + (cell % per_row) as f32 * dx - shift + r.unit() * 0.05;
+        let z = -half_z + 2.35 + (cell / per_row) as f32 * dz - shift + r.unit() * 0.05;
+        doll.install(&mut w, [x, 0.2 + layer as f32 * 0.5, z], lying, true).unwrap();
+    }
+    w
+}
+
 fn scene(name: &str, n: usize) -> Physics {
     match name {
         "boxes" => boxes(n),
         "spheres" => spheres(n),
         "chains" => chains(n),
-        other => panic!("unknown scene {other}. Expected boxes, spheres or chains"),
+        "ragdolls" => ragdolls(n),
+        other => panic!("unknown scene {other}. Expected boxes, spheres, chains or ragdolls"),
     }
 }
 
@@ -151,6 +214,10 @@ fn run(name: &str, n: usize, ticks: usize) {
 }
 
 fn main() {
+    if let Some(count) = std::env::var("PHYSICS_THREADS").ok().and_then(|v| v.parse().ok()) {
+        world::physics::set_threads(count);
+    }
+    println!("threads={}", world::physics::threads());
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if let [name, n, rest @ ..] = args.as_slice() {
         let ticks = rest.first().and_then(|t| t.parse().ok()).unwrap_or(240);
@@ -158,9 +225,10 @@ fn main() {
         return;
     }
     for (name, sizes) in [
-        ("boxes", &[1024usize, 4096][..]),
-        ("spheres", &[1024, 4096]),
-        ("chains", &[544, 1088]),
+        ("boxes", &[1024usize, 4096, 8192][..]),
+        ("spheres", &[1024, 2048, 4096]),
+        ("chains", &[1088, 4352]),
+        ("ragdolls", &[516, 1028, 2052]),
     ] {
         for &n in sizes {
             run(name, n, 240);

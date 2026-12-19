@@ -279,7 +279,7 @@ impl Contact {
 
 /// Keep non-redundant witnesses spanning the contact patch. In particular two
 /// triangles sharing an edge must not apply the same constraint twice.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Patch {
     data: [Contact; 4],
     count: usize,
