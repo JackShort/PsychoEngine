@@ -304,6 +304,7 @@ fn material(
         (factor("anisotropyStrength", 0.).clamp(0., 1.), factor("anisotropyRotation", 0.), map)
     });
     let height = texture(carried_texture(&m, "height")?);
+    let layer = carried_value(&m, "layer")?;
     let (maps, base) = maps::load(source, settings, &name, |source| {
         let mut maps = maps::Textures::default();
         maps.alpha = !opaque;
@@ -362,6 +363,12 @@ fn material(
             let map = map.map(&mut get).transpose()?;
             maps.anisotropy = Some(maps::Anisotropy { strength, rotation, map });
         }
+        if let Some(value) = layer.as_ref().filter(|_| !replaced("layer")) {
+            maps.layer = maps::Second::parse(value, |v| {
+                let index = v["index"].as_u64().context("extras.psychoengine.layer maps must be {\"index\":N}")?;
+                get(texture(Some(index)).with_context(|| format!("missing texture {index}"))?)
+            })?;
+        }
         maps.override_maps(source, files, file, settings, &name)?;
         if let Some(atlas) = atlas {
             atlas.bake(
@@ -385,16 +392,21 @@ fn material(
 }
 /// A texture a material carries in `extras.psychoengine`, as `{"index":N}`.
 fn carried_texture(m: &gl::Material, key: &str) -> Result<Option<u64>> {
-    let Some(raw) = m.extras() else { return Ok(None) };
-    let extras: Value = serde_json::from_str(raw.get()).context("Material extras are not JSON")?;
-    match extras.get("psychoengine").and_then(|p| p.get(key)) {
-        None | Some(Value::Null) => Ok(None),
+    match carried_value(m, key)? {
+        None => Ok(None),
         Some(v) => Ok(Some(v["index"].as_u64().with_context(|| format!("extras.psychoengine.{key} must be {{\"index\":N}}"))?)),
     }
 }
+/// A value a material carries in `extras.psychoengine`, null as none.
+fn carried_value(m: &gl::Material, key: &str) -> Result<Option<Value>> {
+    let Some(raw) = m.extras() else { return Ok(None) };
+    let extras: Value = serde_json::from_str(raw.get()).context("Material extras are not JSON")?;
+    Ok(extras.get("psychoengine").and_then(|p| p.get(key)).filter(|v| !v.is_null()).cloned())
+}
 /// The import settings with those a file carries for one material:
 /// `extras.psychoengine` on the glTF material, in version 1 its `shading`,
-/// `groom`, `relief` and `heightMm`, and a `height` texture. A setting given
+/// `groom`, `relief` and `heightMm`, a `height` texture and a second `layer`
+/// whose maps are textures of the file. A setting given
 /// for the material at import wins, and a carried one wins over a setting
 /// for the whole model.
 fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Value>> {
@@ -412,7 +424,7 @@ fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Valu
     let mut merged = settings.clone();
     for (key, value) in fields {
         match key.as_str() {
-            "version" | "height" => {}
+            "version" | "height" | "layer" => {}
             "shading" | "groom" | "relief" | "heightMm" => {
                 if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
                     merged["materials"][name][key] = value.clone();

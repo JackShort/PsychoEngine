@@ -143,6 +143,8 @@ pub(super) struct Relief {
     pub occlusion: Option<RgbaImage>,
     pub height: Option<RgbaImage>,
     pub anisotropy: Option<Anisotropy>,
+    /// Where a second layer covers the material. Red is read.
+    pub mask: Option<RgbaImage>,
 }
 impl Relief {
     /// One tile per conventional edge, as for a colour map without opacity.
@@ -154,6 +156,7 @@ impl Relief {
             let occlusion = resize(self.occlusion.as_ref());
             let height = resize(self.height.as_ref());
             let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
+            let mask = resize(self.mask.as_ref());
             let count = (n * n) as usize;
             let mut rgb = Vec::with_capacity(3 * count);
             let mut response = Vec::with_capacity(3 * count);
@@ -171,7 +174,8 @@ impl Relief {
                             ([dx * cos - dy * sin, dx * sin + dy * cos], a.strength * s)
                         }
                     };
-                    let (color, params) = art::material::relief::texel(red(&occlusion), 0., red(&height), along, strength);
+                    let cover = mask.as_ref().map_or(0., |i| i.get_pixel(x, y)[0] as f32 / 255.);
+                    let (color, params) = art::material::relief::texel(red(&occlusion), cover, red(&height), along, strength);
                     rgb.extend_from_slice(&color[..3]);
                     response.extend_from_slice(&params[..3]);
                     extra.extend([color[3], params[3]]);
@@ -183,6 +187,72 @@ impl Relief {
     }
 }
 
+/// A second layer over a material, from the `layer` setting: its own maps,
+/// the mask that places it, and how its edge follows the height.
+pub(super) struct Second {
+    pub maps: Maps,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub mask: RgbaImage,
+    /// How far the height draws the layer into hollows first. None takes
+    /// the default, which depends on whether the material has a height.
+    pub height: Option<f32>,
+    pub sharpness: f32,
+}
+/// A second layer's edge with no `height`: half, when there is a height map.
+pub(super) const LAYER_HEIGHT: f32 = 0.5;
+impl Second {
+    /// `read` loads an image named by a setting's path or a carried
+    /// texture's `{"index":N}`.
+    pub fn parse(value: &Value, mut read: impl FnMut(&Value) -> Result<RgbaImage>) -> Result<Option<Self>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let fields = value.as_object().context("layer must be an object or null")?;
+        for key in fields.keys() {
+            ensure!(
+                matches!(key.as_str(), "color" | "normal" | "roughness" | "metallic" | "mask" | "height" | "sharpness"),
+                "layer has no setting {key}"
+            );
+        }
+        let mut image = |key: &str, required: bool| -> Result<Option<RgbaImage>> {
+            match fields.get(key) {
+                None if required => anyhow::bail!("layer.{key} must name an image"),
+                Some(v @ (Value::String(_) | Value::Object(_))) => Ok(Some(read(v)?)),
+                Some(v) if !v.is_number() => anyhow::bail!("layer.{key} must name an image"),
+                _ => Ok(None),
+            }
+        };
+        let color = image("color", true)?;
+        let normal = image("normal", false)?;
+        let mask = image("mask", true)?.context("layer.mask must name an image")?;
+        let roughness_map = image("roughness", false)?;
+        let metallic_map = image("metallic", false)?;
+        let unit = |key: &str, default: f32| -> Result<f32> {
+            match fields.get(key) {
+                None | Some(Value::String(_) | Value::Object(_)) => Ok(default),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|v| (0.0..=1.).contains(v))
+                    .map(|v| v as f32)
+                    .with_context(|| format!("layer.{key} must be in 0..1")),
+            }
+        };
+        let height = match fields.get("height") {
+            None => None,
+            Some(_) => Some(unit("height", 0.)?),
+        };
+        Ok(Some(Self {
+            roughness: unit("roughness", 1.)?,
+            metallic: unit("metallic", 0.)?,
+            sharpness: unit("sharpness", 0.5)?,
+            height,
+            mask,
+            maps: Maps { color, normal, roughness: roughness_map, metallic: metallic_map, ..Default::default() },
+        }))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Textures {
     pub data: Maps,
@@ -190,6 +260,8 @@ pub(super) struct Textures {
     /// Height for parallax, white at the top. Red is read.
     pub height: Option<RgbaImage>,
     pub anisotropy: Option<Anisotropy>,
+    /// A second layer from the `layer` setting.
+    pub layer: Option<Second>,
     pub alpha: bool,
     pub lightmap: bool,
     /// Every map was redrawn in the lightmap's coordinates.
@@ -250,6 +322,18 @@ impl Textures {
                     .map(Vec::as_slice)
                     .or_else(|| lookup(files, file, path))
                     .with_context(|| format!("missing anisotropy map {path}"))?;
+                source.decode(bytes)
+            })?;
+        }
+        let setting = named.and_then(|v| v.get("layer")).or_else(|| global.and_then(|v| v.get("layer")));
+        if let Some(value) = setting {
+            self.layer = Second::parse(value, |path| {
+                let path = path.as_str().context("layer maps are named by filename")?;
+                let bytes = files
+                    .get(path)
+                    .map(Vec::as_slice)
+                    .or_else(|| lookup(files, file, path))
+                    .with_context(|| format!("missing layer map {path}"))?;
                 source.decode(bytes)
             })?;
         }
@@ -338,15 +422,20 @@ impl Textures {
                 .with_context(|| format!("heightMm must be in 0..{most}"))?,
             None => HEIGHT_MM,
         };
-        if living && (self.height.is_some() || self.anisotropy.is_some()) {
+        if living && (self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some()) {
             source.warnings.insert(format!(
-                "{name} is skin or hair, which draw without relief. Its height and anisotropy are not used."
+                "{name} is skin or hair, which draw without relief. Its height, anisotropy and second layer are not used."
             ));
         }
         // A lightmapped material is drawn in the lightmap's coordinates,
         // where its occlusion already lies in its colour.
-        if self.atlas && (self.height.is_some() || self.anisotropy.is_some()) {
-            source.warnings.insert(format!("{name} is lightmapped. Its height and anisotropy are not used."));
+        if self.atlas && (self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some()) {
+            source.warnings.insert(format!(
+                "{name} is lightmapped. Its height, anisotropy and second layer are not used."
+            ));
+        }
+        if !wanted && self.layer.is_some() {
+            source.warnings.insert(format!("{name} has relief:false. Its second layer, masked by the relief map, is not used."));
         }
         let mapped = m.color.is_some()
             || m.normal.is_some()
@@ -355,22 +444,26 @@ impl Textures {
             || m.metallic.is_some()
             || m.ao.is_some()
             || m.alpha.is_some();
-        let relief = (mapped || self.height.is_some() || self.anisotropy.is_some())
+        let relief = (mapped || self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some())
             && wanted
             && !living
             && !self.atlas
-            && (m.ao.is_some() || self.height.is_some() || self.anisotropy.is_some());
+            && (m.ao.is_some() || self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some());
+        // The second layer's mask lies in the relief map.
+        let mut second = self.layer.take().or_else(|| fallback.as_mut().and_then(|f| f.layer.take())).filter(|_| relief);
         let relief = relief.then(|| {
             // Relief maps keep the conventional edges, so prefer the reading
             // made at that size when a larger one was also made.
             let (occlusion, height, anisotropy) = (m.ao.take(), self.height.take(), self.anisotropy.take());
+            let mask = second.as_mut().map(|s| std::mem::take(&mut s.mask));
             match fallback.as_mut() {
                 Some(f) => Relief {
                     occlusion: f.data.ao.take().or(occlusion),
                     height: f.height.take().or(height),
                     anisotropy: f.anisotropy.take().or(anisotropy),
+                    mask,
                 },
-                None => Relief { occlusion, height, anisotropy },
+                None => Relief { occlusion, height, anisotropy, mask },
             }
         });
         if mapped || relief.is_some() {
@@ -439,10 +532,40 @@ impl Textures {
                     .anisotropy
                     .as_ref()
                     .map(|a| json!({"strength":a.strength,"rotation":a.rotation,"map":a.map.is_some()}));
-                source.relief.insert(
-                    name.to_string(),
-                    json!({"occlusion":relief.occlusion.is_some(),"heightMm":height,"anisotropy":anisotropy}),
-                );
+                let layer = match second {
+                    Some(mut s) => {
+                        // The height draws the layer into hollows only where
+                        // there is a height to follow.
+                        let follow = match (s.height, height.is_some()) {
+                            (Some(h), true) => h,
+                            (None, true) => LAYER_HEIGHT,
+                            (Some(h), false) if h > 0. => {
+                                source.warnings.insert(format!(
+                                    "{name} has no height map. Its second layer's edge follows the mask alone."
+                                ));
+                                0.
+                            }
+                            _ => 0.,
+                        };
+                        prepare_color(&mut s.maps, false);
+                        let options = json!({"roughness":s.roughness,"metallic":s.metallic,
+                            "flipGreen":settings.flag("flipGreen")});
+                        let raw = encode(&s.maps, None, art::material::MODEL, &options, source.image_edge)?;
+                        finish.layer_map = Some(source.texture(raw)?);
+                        finish.layer_edge = [follow, s.sharpness];
+                        let maps: Vec<_> = [("color", s.maps.color.is_some()), ("normal", s.maps.normal.is_some()),
+                            ("roughness", s.maps.roughness.is_some()), ("metallic", s.maps.metallic.is_some())]
+                            .into_iter().filter(|(_, present)| *present).map(|(k, _)| k).collect();
+                        Some(json!({"maps":maps,"roughness":s.roughness,"metallic":s.metallic,
+                            "height":follow,"sharpness":s.sharpness}))
+                    }
+                    None => None,
+                };
+                let mut held = json!({"occlusion":relief.occlusion.is_some(),"heightMm":height,"anisotropy":anisotropy});
+                if let Some(layer) = layer {
+                    held["layer"] = layer;
+                }
+                source.relief.insert(name.to_string(), held);
             }
             if groom.is_some() {
                 let edge = ((tile.color.len() / 4) as f64).sqrt() as u32;

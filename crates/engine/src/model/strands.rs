@@ -177,6 +177,8 @@ pub(super) fn grow(card: &RawPiece, setting: &Setting, unit: f32, share: f32, pi
     material.emissive_map = None;
     material.relief_map = None;
     material.height = 0.;
+    material.layer_map = None;
+    material.layer_edge = [0.; 2];
     material.emissive_average = None;
     material.cutoff = 0.;
     material.blend = false;
