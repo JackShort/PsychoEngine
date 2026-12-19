@@ -231,7 +231,11 @@ impl Shared<'_> {
         let (old, r) = (self.old, &self.old.recording);
         let seed = v.seed.unwrap_or(r.seed);
         let mut run = self.programs.root(seed, r.seat)?;
-        let Some(_) = v.seed else {
+        let mut place = (self.revision.to_string(), old.build.clone(), vec![]);
+        // A new seed starts the first program again with the stored commands
+        // only. Plan::parse refused a base whose module epochs or interventions
+        // up to the fork are bound to the stored seed.
+        if v.seed.is_none() {
             let kept = r.epochs.iter().take_while(|e| e.tick <= v.tick).count();
             for (k, epoch) in r.epochs[..kept].iter().enumerate() {
                 // As in `restore`: the last epoch of the run targets its pinned revision.
@@ -243,24 +247,13 @@ impl Shared<'_> {
                 run.trust_epoch(epoch.clone(), &next).map_err(anyhow::Error::msg)?;
             }
             run.trust_edits(old.edits.iter().filter(|e| e.tick <= v.tick).cloned().collect()).map_err(anyhow::Error::msg)?;
+            // Applies epochs and interventions at tick 0, as `Run::restore` does.
             run.reset(seed, r.seat).map_err(anyhow::Error::msg)?;
-            self.inputs(&mut run, |tick| tick <= v.tick)?;
-            let (revision, build, patches) = fork_point(&r.epochs, self.revision, &old.build, &old.patches, v.tick);
-            return Ok(Live { origin: Some(self.parent.to_string()), build, base_build: old.base(), stream: 0, revision, run, version: 0, patches });
-        };
-        // A new seed starts the first program again. Plan::parse refused runs
-        // whose epochs or interventions are bound to the stored seed.
+            place = fork_point(&r.epochs, self.revision, &old.build, &old.patches, v.tick);
+        }
         self.inputs(&mut run, |tick| tick <= v.tick)?;
-        Ok(Live {
-            origin: Some(self.parent.to_string()),
-            build: old.build.clone(),
-            base_build: old.base(),
-            stream: 0,
-            revision: self.revision.to_string(),
-            run,
-            version: 0,
-            patches: vec![],
-        })
+        let (revision, build, patches) = place;
+        Ok(Live { origin: Some(self.parent.to_string()), build, base_build: old.base(), stream: 0, revision, run, version: 0, patches })
     }
     /// Enqueue the stored run's commands for the selected ticks, in ledger order.
     fn inputs(&self, run: &mut Run, select: impl Fn(u32) -> bool) -> Result<()> {
