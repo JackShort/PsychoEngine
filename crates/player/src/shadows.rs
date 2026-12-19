@@ -55,12 +55,22 @@ impl Budget {
     pub fn levels(&self) -> usize {
         (self.largest / self.smallest).trailing_zeros() as usize + 1
     }
-    /// Atlas edge for tiles wanting `texels` in all: the smallest power of
-    /// two they fill to at most three quarters, at least one largest tile
-    /// and at most the profile's edge.
-    pub fn atlas(&self, texels: u64) -> u32 {
-        let side = ((texels as f64 * 4. / 3.).sqrt().ceil() as u32).max(1);
+    /// Atlas edge for `faces` tiles wanting `texels` in all: the smallest
+    /// power of two they fill to at most three quarters, at least one
+    /// largest tile and at most the profile's edge. A lone face may fill
+    /// all of it, so a single spot is not given four times its tile.
+    pub fn atlas(&self, texels: u64, faces: usize) -> u32 {
+        let side = ((texels as f64 * fill(faces)).sqrt().ceil() as u32).max(1);
         side.next_power_of_two().clamp(self.largest, self.edge)
+    }
+}
+/// The atlas area per wished texel: a quarter is left over for hysteresis
+/// and fragmentation, which one face alone does not have.
+fn fill(faces: usize) -> f64 {
+    if faces == 1 {
+        1.
+    } else {
+        4. / 3.
     }
 }
 
@@ -330,7 +340,7 @@ impl Plan {
     pub fn with_faces(ids: Vec<(String, Shadow)>, tier: Tier, faces: usize) -> Self {
         let budget = Budget::new(tier);
         // Start at one largest tile and grow with what the view asks for.
-        let edge = if faces == 0 { 1 } else { budget.atlas(0) };
+        let edge = if faces == 0 { 1 } else { budget.atlas(0, 0) };
         let legacy = faces.min(budget.legacy.1);
         Self {
             ids,
@@ -448,8 +458,8 @@ impl Plan {
         let requests = &requests[..requests.len().min(VIEWS)];
         self.demand = requests.iter().map(|r| area(r.want)).sum();
         let kept: u64 = requests.iter().map(|r| area(held.get(&(r.key.lamp, r.key.face)).map_or(r.want, |&l| (l + 1).min(r.want)))).sum();
-        self.wanted = self.budget.atlas(self.demand);
-        self.shrink = self.budget.atlas(self.demand.max(kept));
+        self.wanted = self.budget.atlas(self.demand, requests.len());
+        self.shrink = self.budget.atlas(self.demand.max(kept), requests.len());
         if self.wanted > self.edge {
             (self.resize, self.small) = (Some(self.wanted), 0);
         } else if self.shrink < self.edge {
@@ -690,13 +700,13 @@ impl Plan {
     }
     /// Under pressure, halve the largest wishes first, the least important
     /// of them first, until the wishes fill at most three quarters of the
-    /// atlas. The quarter left over absorbs hysteresis and fragmentation.
+    /// atlas, or all of it for a lone face, as `Budget::atlas` sizes it.
     fn fit(&self, requests: &mut [Request]) {
         let largest = self.budget.largest.min(self.edge);
         let area = |level: u8| ((largest >> level) as u64).pow(2);
-        let limit = (self.edge as u64).pow(2) * 3 / 4;
         let last = self.budget.levels() as u8 - 1;
         let n = requests.len().min(VIEWS);
+        let limit = ((self.edge as u64).pow(2) as f64 / fill(n)) as u64;
         let mut total: u64 = requests[..n].iter().map(|r| area(r.want)).sum();
         while total > limit {
             let Some(level) = requests[..n].iter().map(|r| r.want).filter(|&w| w < last).min() else { break };
@@ -888,9 +898,10 @@ mod tests {
     #[test]
     fn tiles_split_and_merge_back_to_whole_roots() {
         let b = Budget::new(Tier::Standard);
-        let full = 1024 * 1024 * 3 / 4;
-        assert_eq!((b.atlas(0), b.atlas(full), b.atlas(full + 1), b.atlas(4 * full + 1), b.atlas(u64::MAX >> 8)), (1024, 1024, 2048, 4096, 4096));
-        assert_eq!(Budget::new(Tier::Mobile).atlas(u64::MAX >> 8), 1024);
+        // A lone largest tile fills its own edge; several fill three quarters.
+        let (one, full) = (1024 * 1024, 2048 * 2048 * 3 / 4);
+        assert_eq!((b.atlas(0, 0), b.atlas(one, 1), b.atlas(one, 2), b.atlas(full, 9), b.atlas(full + 1, 9)), (1024, 1024, 2048, 2048, 4096));
+        assert_eq!((b.atlas(u64::MAX >> 8, 9), Budget::new(Tier::Mobile).atlas(u64::MAX >> 8, 9)), (4096, 1024));
         let mut t = Tiles::new(2048, 1024, 5);
         let small = (0..20).map(|_| t.take(4).unwrap()).collect::<Vec<_>>();
         let big = t.take(0).unwrap();
@@ -1101,6 +1112,21 @@ mod tests {
         assert_eq!((p.views, p.entries.len()), (0, 1));
         run(&mut p, &[l], &[], &[]);
         assert_eq!((p.hits, p.updates.len()), (1, 0));
+    }
+    #[test]
+    fn a_lone_spot_fills_an_atlas_of_its_own_tile() {
+        let mut p = plan(&[("a", Shadow::Map)], Tier::Standard);
+        let mut l = lamp(0.);
+        l.pos_radius[3] = 8.;
+        l.direction = [0., 0., -1., 0.7];
+        l.cone[0] = 0.92;
+        let eye = vec3(0., 1., 2.);
+        let near = Camera { eye, forward: Vec3::NEG_Z, clip: Mat4::perspective_rh(1.4, 1., 0.1, 300.) * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y), focal: 400. };
+        for _ in 0..3 {
+            look(&mut p, &[l], &[], &[], &near);
+        }
+        let tile = p.entries[0].tile.unwrap();
+        assert_eq!((p.requested, p.edge, p.wanted, tile.size, p.resizes), (1, 1024, 1024, 1024, 0));
     }
     #[test]
     fn rectangles_skip_faces_behind_them_and_plugins_get_stable_layers() {
