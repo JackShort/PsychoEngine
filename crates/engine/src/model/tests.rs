@@ -349,6 +349,43 @@ fn a_second_layer_cooks_its_own_maps_and_a_mask_in_the_relief_map() {
 }
 
 #[test]
+fn skin_keeps_its_scattering_and_cavity_in_a_relief_map_of_its_own() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let config = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("panel.glb", glb(animated_panel(true))),
+        ("reach.png", png([64, 0, 0, 255])),
+        ("cavity.png", png([200, 0, 0, 255])),
+    ] {
+        zip.start_file(name, config).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let skin = json!({"family":"skin","weight":1,"roughness":0.5,"ior":1.4});
+    let settings = json!({"shading":skin,"maps":{"scattering":"reach.png","cavity":"cavity.png"}});
+    let package = convert("panel.zip", &archive, &settings).unwrap();
+    let m = package.imported.model.pieces[0].material;
+    assert_eq!((m.relief_map, m.height, m.layer_map), (Some(1), 0., None));
+    assert_eq!(
+        package.report["relief"]["materials"]["alloy"],
+        json!({"occlusion":false,"heightMm":null,"anisotropy":null,"scattering":true,"cavity":true})
+    );
+    // Scattering as its square root, beside no occlusion and no height.
+    let tile = material::parse(&package.maps[1]).unwrap()[0].decode().unwrap();
+    assert!(tile.color.chunks(4).all(|p| p[0] == 255 && p[2] == 128 && p[3] == 255));
+    assert!(tile.response.chunks(4).all(|p| p[3] == 200));
+    // Occlusion stays in skin's colour, as without the maps.
+    let plain = convert("panel.zip", &archive, &json!({"shading":skin})).unwrap();
+    let base = |p: &Package| material::parse(&p.maps[0]).unwrap()[0].decode().unwrap().color[1];
+    assert_eq!(base(&package), base(&plain));
+    assert_eq!(plain.imported.model.pieces[0].material.relief_map, None);
+    // Other families say the maps go unused.
+    let metal = convert("panel.zip", &archive, &json!({"maps":{"cavity":"cavity.png"}})).unwrap();
+    assert!(metal.report["warnings"].to_string().contains("not skin"));
+    assert!(metal.report["relief"]["materials"]["alloy"].get("cavity").is_none());
+}
+
+#[test]
 fn direct_import_preparation_is_identical_to_inspected_stream() {
     let bytes = glb(animated_panel(true));
     let package = convert(

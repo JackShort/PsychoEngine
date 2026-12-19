@@ -145,6 +145,9 @@ pub(super) struct Relief {
     pub anisotropy: Option<Anisotropy>,
     /// Where a second layer covers the material. Red is read.
     pub mask: Option<RgbaImage>,
+    /// Skin's scattering share and cavity. Red is read.
+    pub scattering: Option<RgbaImage>,
+    pub cavity: Option<RgbaImage>,
 }
 impl Relief {
     /// One tile per conventional edge, as for a colour map without opacity.
@@ -157,6 +160,7 @@ impl Relief {
             let height = resize(self.height.as_ref());
             let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
             let mask = resize(self.mask.as_ref());
+            let (scattering, cavity) = (resize(self.scattering.as_ref()), resize(self.cavity.as_ref()));
             let count = (n * n) as usize;
             let mut rgb = Vec::with_capacity(3 * count);
             let mut response = Vec::with_capacity(3 * count);
@@ -175,7 +179,10 @@ impl Relief {
                         }
                     };
                     let cover = mask.as_ref().map_or(0., |i| i.get_pixel(x, y)[0] as f32 / 255.);
-                    let (color, params) = art::material::relief::texel(red(&occlusion), cover, red(&height), along, strength);
+                    let (mut color, mut params) = art::material::relief::texel(red(&occlusion), cover, red(&height), along, strength);
+                    if scattering.is_some() || cavity.is_some() {
+                        (color[2], params[3]) = art::material::relief::skin(red(&scattering), red(&cavity));
+                    }
                     rgb.extend_from_slice(&color[..3]);
                     response.extend_from_slice(&params[..3]);
                     extra.extend([color[3], params[3]]);
@@ -262,6 +269,11 @@ pub(super) struct Textures {
     pub anisotropy: Option<Anisotropy>,
     /// A second layer from the `layer` setting.
     pub layer: Option<Second>,
+    /// Skin only: how far light scatters under each texel as a share of
+    /// the family's distance, and how much of the highlight its pores and
+    /// creases keep. Red is read.
+    pub scattering: Option<RgbaImage>,
+    pub cavity: Option<RgbaImage>,
     pub alpha: bool,
     pub lightmap: bool,
     /// Every map was redrawn in the lightmap's coordinates.
@@ -311,6 +323,8 @@ impl Textures {
         read("alpha", &mut m.alpha)?;
         read("emissive", &mut self.emissive)?;
         read("height", &mut self.height)?;
+        read("scattering", &mut self.scattering)?;
+        read("cavity", &mut self.cavity)?;
         if m.alpha.is_some() {
             self.alpha = true
         }
@@ -422,6 +436,14 @@ impl Textures {
                 .with_context(|| format!("heightMm must be in 0..{most}"))?,
             None => HEIGHT_MM,
         };
+        let skin = finish.shading.is_some_and(|s| s.family == world::shading::Family::Skin);
+        if !skin && (self.scattering.is_some() || self.cavity.is_some()) {
+            source.warnings.insert(format!("{name} is not skin. Its scattering and cavity maps are not used."));
+            (self.scattering, self.cavity) = (None, None);
+        }
+        // Skin's own maps lie in a relief map of their own, read by the
+        // program for skin and hair.
+        let skin_maps = skin && wanted && !self.atlas && (self.scattering.is_some() || self.cavity.is_some());
         if living && (self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some()) {
             source.warnings.insert(format!(
                 "{name} is skin or hair, which draw without relief. Its height, anisotropy and second layer are not used."
@@ -451,6 +473,14 @@ impl Textures {
             && (m.ao.is_some() || self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some());
         // The second layer's mask lies in the relief map.
         let mut second = self.layer.take().or_else(|| fallback.as_mut().and_then(|f| f.layer.take())).filter(|_| relief);
+        let skin_relief = skin_maps.then(|| Relief {
+            occlusion: None,
+            height: None,
+            anisotropy: None,
+            mask: None,
+            scattering: self.scattering.take(),
+            cavity: self.cavity.take(),
+        });
         let relief = relief.then(|| {
             // Relief maps keep the conventional edges, so prefer the reading
             // made at that size when a larger one was also made.
@@ -462,10 +492,12 @@ impl Textures {
                     height: f.height.take().or(height),
                     anisotropy: f.anisotropy.take().or(anisotropy),
                     mask,
+                    scattering: None,
+                    cavity: None,
                 },
-                None => Relief { occlusion, height, anisotropy, mask },
+                None => Relief { occlusion, height, anisotropy, mask, scattering: None, cavity: None },
             }
-        });
+        }).or(skin_relief);
         if mapped || relief.is_some() {
             prepare_color(m, self.alpha);
             if let Some(base) = &mut fallback {
@@ -564,6 +596,10 @@ impl Textures {
                 let mut held = json!({"occlusion":relief.occlusion.is_some(),"heightMm":height,"anisotropy":anisotropy});
                 if let Some(layer) = layer {
                     held["layer"] = layer;
+                }
+                if skin {
+                    held["scattering"] = json!(relief.scattering.is_some());
+                    held["cavity"] = json!(relief.cavity.is_some());
                 }
                 source.relief.insert(name.to_string(), held);
             }
