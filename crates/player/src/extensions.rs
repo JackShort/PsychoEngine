@@ -1,7 +1,8 @@
 //! GPU ABI 1. A package sees only the resources declared in its grant-checked
 //! graph. No renderer handles, device queues or simulation pointers cross it.
 use super::*;
-use std::{cell::RefCell, collections::BTreeMap as Map, rc::Rc};
+use crate::shared::{Flag, Shared};
+use std::collections::BTreeMap as Map;
 use w::{BindingType as Ty, BufferUsages as B, ShaderStages as Mask, TextureUsages as T};
 use world::extension_gpu::{
     self as abi, Access, Binding, Blend, Depth, Format, Graph, Resource, Stage,
@@ -888,7 +889,7 @@ json!({"name":pass.name,"order":pass.index,"beforeGeometry":(pass.index as usize
     }
 }
 
-type Measurements = Rc<RefCell<Option<(u32, Vec<Option<f32>>)>>>;
+type Measurements = Shared<Option<(u32, Vec<Option<f32>>)>>;
 struct Profile {
     set: w::QuerySet,
     results: Buffer,
@@ -896,7 +897,7 @@ struct Profile {
     capacity: u32,
     period: f32,
     sampling: bool,
-    pending: Rc<std::cell::Cell<bool>>,
+    pending: Flag,
     last: Measurements,
 }
 impl Profile {
@@ -917,8 +918,8 @@ impl Profile {
             capacity: count * 2,
             period: q.get_timestamp_period(),
             sampling: false,
-            pending: Rc::default(),
-            last: Rc::default(),
+            pending: Flag::default(),
+            last: Shared::default(),
         })
     }
     fn start(&mut self, frame: u32, offline: bool) {
@@ -1076,6 +1077,7 @@ impl Runtime {
 impl Renderer {
     /// Explicit, bounded inspection. Texture rectangles are returned as
     /// tightly packed native texels. For buffers x and width are byte counts.
+    #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name=extensionData)]
     pub fn extension_data(
         &self,
