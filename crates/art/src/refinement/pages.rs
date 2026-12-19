@@ -70,7 +70,12 @@ impl Packed<crate::Vertex> {
 #[derive(Default, Clone, Copy)]
 struct Use {
     placements: usize,
+    /// A placement whose transform the simulation drives. Presentation
+    /// only: the hierarchy follows the interpolated matrix like any rigid
+    /// draw and never reaches collision or replay.
     moving: bool,
+    /// A clip or bound deformation changes the mesh itself.
+    animated: bool,
     blend: bool,
 }
 
@@ -109,7 +114,8 @@ impl Models {
             if let Some(name) = &v.asset {
                 let u = out.entry(name.clone()).or_default();
                 u.placements += 1;
-                u.moving |= moving || v.clip.is_some() || v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
+                u.moving |= moving;
+                u.animated |= v.clip.is_some() || v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
                 u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
             }
             for child in &v.parts {
@@ -142,6 +148,13 @@ impl Models {
         Self { uses, budget }
     }
 
+    /// The placement verdict alone, before any mesh is examined.
+    #[cfg(test)]
+    pub(crate) fn cook_reason(&self, name: &str) -> Option<&'static str> {
+        let u = self.uses.get(name)?;
+        Some(if u.animated { "animated" } else if u.blend { "transparent" } else { "clustered" })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn cook(
         &mut self,
@@ -160,8 +173,8 @@ impl Models {
         let Some(u) = self.uses.get(name) else {
             return Ok("unplaced");
         };
-        if u.moving {
-            return Ok("moving");
+        if u.animated {
+            return Ok("animated");
         }
         let model = &data.model;
         if u.blend
