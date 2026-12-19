@@ -457,7 +457,10 @@ impl Ragdoll {
                     let axis = limb.dir.cross(bend).try_normalize().unwrap_or(forward.cross(up));
                     let (axis_a, axis_b) = (local(rotation, axis), local(qp, axis));
                     let rest = Frames::new(rotation, qp, axis_a, axis_b).hinge();
-                    let bent = limb.dir.cross(s.dir).dot(axis).atan2(limb.dir.dot(s.dir));
+                    // Through glam's portable libm, which gives one answer on
+                    // every platform. The standard library calls the
+                    // platform's own, which need not agree in the last bit.
+                    let bent = glam::DVec2::new(limb.dir.dot(s.dir), limb.dir.cross(s.dir).dot(axis)).to_angle();
                     let straight = (rest - bent) as f32;
                     let rest = rest as f32;
                     JointKind::Hinge {
