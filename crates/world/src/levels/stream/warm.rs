@@ -38,6 +38,7 @@ impl World {
                     if !w.cached(c) && w.content(c).is_ok() {
                         w.queue.lock().unwrap().derived += 1;
                     }
+                    let _ = w.tile(c);
                 }
             });
             if spawned.is_err() {
@@ -53,6 +54,7 @@ impl World {
             if !self.cached(c) && self.content(c).is_ok() {
                 done += 1;
             }
+            let _ = self.tile(c);
         }
         done
     }

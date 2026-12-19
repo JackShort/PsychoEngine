@@ -125,6 +125,8 @@ pub struct Mesh {
     /// Poses whose geometry is baked into walkability. A moving body
     /// belongs in the live index, never silently on a stale static surface.
     pub(super) fixed: BTreeMap<String, (Point, [f32; 4])>,
+    /// Set when the mesh joins the tiles of a streamed region.
+    pub tiled: Option<Arc<super::tiles::Tiled>>,
 }
 impl Mesh {
     pub fn from_project(p: &Project) -> Result<Option<Arc<Self>>> {
@@ -257,6 +259,7 @@ impl Mesh {
             revision,
             layers,
             fixed,
+            tiled: None,
         })
     }
     pub(super) fn layer(&self, name: &str) -> Result<&Layer> {

@@ -10,6 +10,7 @@ fn add(p: &mut Point, d: [f32; 3]) {
 impl Agents {
     pub(crate) fn forget(&mut self, id: &str) {
         self.followers.remove(id);
+        self.long.remove(id);
     }
     pub(crate) fn shift(&mut self, d: [f32; 3]) {
         for a in self.followers.values_mut() {

@@ -24,6 +24,7 @@ mod proof;
 #[cfg(any(test, feature = "compiler"))]
 mod regions;
 mod search;
+pub mod tiles;
 #[cfg(any(test, feature = "compiler"))]
 pub use proof::{Action, Proof};
 #[cfg(test)]

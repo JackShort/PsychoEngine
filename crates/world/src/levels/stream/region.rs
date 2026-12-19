@@ -95,7 +95,7 @@ impl Region {
         };
         let mut nav = Navigation::cook(&project);
         let walk = match &navigation {
-            Some(config) => content::assemble(w, live, &contents, config, &project)?,
+            Some(config) => content::assemble(w, live, config)?,
             None => None,
         };
         let stage = nav.stage.as_mut().ok_or("streaming requires a gameplay stage")?;

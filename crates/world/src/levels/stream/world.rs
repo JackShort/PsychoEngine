@@ -215,6 +215,7 @@ impl World {
     /// Keep cached content within `keep` cells of `around`.
     pub fn trim(&self, around: Cell, keep: u32) {
         self.cache.lock().unwrap().retain(|&c, _| cells::distance(c, around) <= keep);
+        self.memo.lock().unwrap().trim(around, keep);
     }
     pub(super) fn authored(&self, c: Cell) -> impl Iterator<Item = (&[usize], [f32; 3])> {
         self.roots.get(&c).into_iter().flatten().map(|r| (r.tree.as_slice(), r.local))
@@ -234,7 +235,6 @@ pub struct Content {
     pub actors: Vec<String>,
     /// A one-cell ground patch with a border, the same lattice as a region.
     pub ground: Terrain,
-    pub(super) tile: Option<Arc<content::Tile>>,
 }
 impl Content {
     fn new(w: &World, c: Cell) -> Result<Self> {
@@ -265,8 +265,7 @@ impl Content {
         }
         let actors = trees.iter().map(|&(i, _)| &entities[i]).filter(|e| actor(e)).map(|e| e.id.clone()).collect();
         let ground = w.ground(c, 1)?;
-        let mut out = Self { cell: c, name: w.name(c), entities, trees, actors, ground, tile: None };
-        out.tile = content::tile(w, &out)?;
+        let out = Self { cell: c, name: w.name(c), entities, trees, actors, ground };
         Ok(out)
     }
     pub fn root(&self, id: &str) -> Option<&Entity> {

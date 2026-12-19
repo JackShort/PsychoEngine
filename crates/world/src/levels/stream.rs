@@ -163,6 +163,12 @@ impl Config {
         if play.sdk.is_some() {
             return Err("cells.stream does not yet support the component SDK. Use step(f) scripts".into());
         }
+        if let Some(nav) = &play.navigation {
+            crate::navigation::walk::tiles::side(nav, g.size).map_err(|e| format!("play.navigation: {e}"))?;
+            if !nav.links.is_empty() || !nav.blockers.is_empty() {
+                return Err("play.navigation: streamed navigation does not support links or blockers yet".into());
+            }
+        }
         for (name, d) in &c.scenes {
             if d.navigation.is_some() || d.environment.is_some() {
                 return Err(format!("{name}: a streamed cell uses play.navigation and the project environment"));

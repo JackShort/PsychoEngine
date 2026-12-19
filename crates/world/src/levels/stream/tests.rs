@@ -266,3 +266,89 @@ fn delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged() {
     assert_eq!(c.state.digest(), *base.last().unwrap());
     assert_eq!(c.stream_region().unwrap().key, live(&a).key());
 }
+
+/// The generated world with a walking hero and tiled navigation.
+fn walker(src: &str, w: i32) -> Project {
+    let mut p = world(src, [0, 0, 0], w, 32, [0.; 3]);
+    let hero = p.scene.entities.iter_mut().find(|e| e.id == "hero").unwrap();
+    hero.components.body = Some(serde_json::from_value(json!({"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}})).unwrap());
+    hero.components.transform.translation = [0., 0.9, 0.];
+    let play = p.game.play.as_mut().unwrap();
+    play.navigation = Some(serde_json::from_value(json!({"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096})).unwrap());
+    play.physics = serde_json::from_value(json!({"gravity":[0,-9.81,0]})).unwrap();
+    p
+}
+
+#[test]
+fn tiles_join_at_seams_into_one_region_mesh() {
+    let p = walker(IDLE, 12);
+    p.validate().unwrap();
+    let w = Arc::new(World::new(Arc::new(p.clone())).unwrap());
+    let a = w.tile([0, 0, 0]).unwrap().unwrap();
+    let b = w.tile([1, 0, 0]).unwrap().unwrap();
+    assert_eq!(a.side, 32);
+    assert!(a.spans() > 600 && a.seams() > 40, "{} {}", a.spans(), a.seams());
+    // The same tile from a cold world is identical.
+    let again = Arc::new(World::new(Arc::new(p.clone())).unwrap());
+    assert_eq!(again.tile([1, 0, 0]).unwrap().unwrap().digest, b.digest);
+    let live = Live::open(&w, [0, 0, 0], &[Address::new([0; 3], [0., 0., 0.], 32).unwrap()]);
+    let config = p.game.play.as_ref().unwrap().navigation.clone().unwrap();
+    let mesh = content::assemble(&w, &live, &config).unwrap().unwrap();
+    let t = mesh.tiled.as_ref().unwrap();
+    assert_eq!(t.cells.len(), 9);
+    // Every pair of horizontally adjacent live cells shares a seam.
+    // Diagonal neighbours join through corner edges too.
+    let adjacent = t.cells.iter().flat_map(|a| t.cells.iter().map(move |b| (*a, *b))).filter(|(a, b)| a < b && (a[0].abs_diff(b[0]) + a[2].abs_diff(b[2])) == 1).collect::<Vec<_>>();
+    assert_eq!(adjacent.len(), 12);
+    assert!(adjacent.iter().all(|p| t.joined.contains(p)) && t.joined.len() == 20, "{}", t.joined.len());
+    // Shifting the origin moves the mesh but not its topology.
+    let moved = Live::open(&w, [1, 0, 0], &[Address::new([1, 0, 0], [-32., 0., 0.], 32).unwrap()]);
+    let other = content::assemble(&w, &moved, &config).unwrap().unwrap();
+    assert_eq!(other.tiled.as_ref().unwrap().joined, t.joined);
+}
+
+const TRAVEL: &str = r#"return {step(f){
+    const nav=f.actors.hero.navigation
+    return {actors:{hero:{navigate:{to:[3,0,-4],cell:[9,0,-2],speed:12,acceptance:0.3}}},
+        state:{status:nav?nav.status:"none",nav:nav||null,cell:f.level.stream.focus,long:nav&&nav.longRange?nav.longRange.status:"none",
+            live:f.level.stream.live.length}}
+}}"#;
+
+#[test]
+fn a_follower_routes_to_a_cell_that_was_unloaded_when_asked() {
+    let p = walker(TRAVEL, 40);
+    let mut r = run(&p);
+    let w = r.stream_world().unwrap();
+    assert!(!live(&r).contains([9, 0, -2]) && !w.cached([9, 0, -2]));
+    let mut statuses = Set::new();
+    let mut ticks = 0;
+    while ticks < 3600 {
+        r.step().unwrap();
+        ticks += 1;
+        let s = &r.state.play.as_ref().unwrap().state;
+        statuses.insert(s["long"].as_str().unwrap().to_string());
+        if s["status"] == "arrived" {
+            break;
+        }
+    }
+    let s = r.state.play.as_ref().unwrap().state.clone();
+    assert_eq!(s["status"], "arrived", "{s} after {ticks} ticks, saw {statuses:?}");
+    assert!(statuses.contains("seam") && statuses.contains("local"), "{statuses:?}");
+    let l = live(&r);
+    let hero = Address::new(l.origin, r.state.play.as_ref().unwrap().poses["hero"].translation, 32).unwrap();
+    assert_eq!(hero.cell, [9, 0, -2]);
+    // The destination snaps to the nearest 1 m walk column.
+    assert!((hero.local[0] - 3.).abs() <= 0.75 && (hero.local[2] + 4.).abs() <= 0.75, "{hero:?}");
+    assert!(l.rebases >= 3);
+    assert!(r.events.iter().all(|e| e.kind != "level.loaded"));
+    // The same route under delayed, cold loads ends in the same state.
+    let mut q = run(&p);
+    q.stream_world().unwrap().delay.store(25, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..ticks {
+        q.step().unwrap();
+        if q.state.tick % 11 == 0 {
+            q.stream_world().unwrap().trim([i32::MIN, 0, 0], 0)
+        }
+    }
+    assert_eq!(q.state.digest(), r.state.digest());
+}

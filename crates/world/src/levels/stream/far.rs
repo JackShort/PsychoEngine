@@ -124,7 +124,7 @@ pub fn package(w: &World, c: Cell) -> Result<Value> {
             heights.push(w.lattice(i64::from(c[0]) * n - n / 2 + i, i64::from(c[2]) * n - n / 2 + j, c[1]));
         }
     }
-    let tile = content.tile.as_ref().map(|t| crate::fingerprint(&**t));
+    let tile = w.tile(c)?.map(|t| json!({"digest":t.digest,"spans":t.spans(),"seams":t.seams()}));
     Ok(json!({"cell":c,"name":content.name,"size":w.size(),"segments":n,"heights":heights,
         "proxies":proxies,"actors":ids,"entities":content.entities.len(),"navigation":tile}))
 }

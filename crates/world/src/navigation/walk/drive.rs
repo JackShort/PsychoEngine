@@ -3,6 +3,7 @@
 use super::*;
 use live::{Block, View};
 use search::{Outcome, Search};
+mod coarse;
 mod stream;
 
 fn speed() -> f32 {
@@ -21,6 +22,10 @@ pub struct Goal {
     pub speed: f32,
     #[serde(default = "acceptance")]
     pub acceptance: f32,
+    /// In a streamed world, the cell whose frame `to` is given in. The
+    /// destination may lie many cells beyond the live region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[i32; 3]>,
 }
 impl Goal {
     fn validate(&self) -> Result<()> {
@@ -364,6 +369,9 @@ pub struct Agents {
     spent: usize,
     queries: usize,
     followers: BTreeMap<String, Agent>,
+    /// Coarse routes of followers in a streamed world.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    long: BTreeMap<String, coarse::Plan>,
 }
 impl Agents {
     fn begin(&mut self, tick: u32) {
@@ -374,7 +382,11 @@ impl Agents {
         }
     }
     pub fn report(&self, id: &str) -> Option<Value> {
-        self.followers.get(id).map(Agent::report)
+        let mut r = self.followers.get(id).map(Agent::report)?;
+        if let Some(plan) = self.long.get(id) {
+            r["longRange"] = plan.report();
+        }
+        Some(r)
     }
     pub fn inspect(&self, id: &str) -> Option<Value> {
         let a = self.followers.get(id)?;
@@ -467,6 +479,7 @@ impl Agents {
             return Err(format!("at most {MAX_FOLLOWERS} active navigation goals"));
         }
         self.followers.retain(|key, _| goals.contains_key(key));
+        self.long.retain(|key, _| goals.contains_key(key));
         let mut result = BTreeMap::new();
         if goals.is_empty() {
             return Ok(result);
@@ -475,6 +488,19 @@ impl Agents {
         for (id, goal) in goals.iter().cycle().skip(start).take(goals.len()) {
             goal.validate()?;
             let view = View::new(mesh, t, physics, &goal.profile, Some(id))?;
+            let steered;
+            let goal = match &mesh.tiled {
+                Some(tiled) => {
+                    let at = view.profile().check_actor(physics, id)?;
+                    let prior = self.followers.get(id);
+                    let failed = prior.is_some_and(|a| a.track.status == "blocked");
+                    let current = prior.map(|a| a.goal.to);
+                    steered = self.long.entry(id.clone()).or_default().steer(tiled, &view, goal, at, failed, current);
+                    &steered
+                }
+                None if goal.cell.is_some() => return Err("navigate cell goals need a streamed world".into()),
+                None => goal,
+            };
             let state = self
                 .followers
                 .entry(id.clone())
