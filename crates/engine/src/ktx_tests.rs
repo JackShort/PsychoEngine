@@ -156,6 +156,11 @@ fn uncompressed_formats_and_both_deflaters_decode_to_the_same_pixels() {
     // The public texture decoder recognises the container by its signature.
     let file = File::new(37, (12, 8), &source).bytes();
     assert_eq!(crate::surfaces::rgba(&file).unwrap().as_raw(), &source);
+    // A version 1 container is named, not left to the image format sniffers.
+    let mut old = file.clone();
+    old[5..7].copy_from_slice(b"11");
+    let error = format!("{:#}", crate::surfaces::rgba(&old).err().unwrap());
+    assert!(error.contains("KTX version 1 textures are not supported"), "{error}");
 }
 
 #[test]

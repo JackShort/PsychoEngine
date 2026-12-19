@@ -27,8 +27,10 @@ const ZLIB: u32 = 3;
 const ETC1S: u8 = 163;
 const UASTC: u8 = 166;
 
+/// Any KTX container: version 1 shares the identifier around its version
+/// digits, and is refused by name rather than left to the image sniffers.
 pub fn matches(bytes: &[u8]) -> bool {
-    bytes.starts_with(&MAGIC)
+    bytes.len() >= MAGIC.len() && bytes[..5] == MAGIC[..5] && bytes[7..12] == MAGIC[7..]
 }
 
 fn word(bytes: &[u8], at: usize) -> Result<u32> {
@@ -112,7 +114,11 @@ struct Header<'a> {
 }
 
 fn header(bytes: &[u8]) -> Result<Header<'_>> {
-    ensure!(matches(bytes), "not a KTX2 file");
+    ensure!(
+        !bytes.starts_with(b"\xABKTX 11"),
+        "KTX version 1 textures are not supported. Convert the texture to KTX2"
+    );
+    ensure!(bytes.starts_with(&MAGIC), "not a KTX2 file");
     ensure!(bytes.len() >= HEADER + LEVEL, "truncated KTX2 file");
     let field = |at| word(bytes, at);
     let (format, width, height) = (field(12)?, field(20)?, field(24)?);
