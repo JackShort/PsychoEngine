@@ -299,6 +299,25 @@ impl SoundTimeline {
             }
             return self.push(sample, Action::Stop(id.into()));
         }
+        if obj.contains_key("move") {
+            let t: Trigger = serde_json::from_value(packet.clone())
+                .map_err(|e| format!("invalid sound move: {e}"))?;
+            t.placement()?;
+            let fields = 1 + usize::from(t.at.is_some()) + usize::from(t.velocity.is_some());
+            if !t.moved.as_deref().is_some_and(valid_id)
+                || packet.as_object().unwrap().len() != fields
+                || t.at
+                    .is_some_and(|v| v.into_iter().any(|n| !(-100000.0..=100000.).contains(&n)))
+            {
+                return Err("a sound move takes an instance, at and velocity".into());
+            }
+            return self.push(sample, Action::Packet(packet));
+        }
+        if obj.contains_key("velocity") || obj.contains_key("spatial") {
+            serde_json::from_value::<Trigger>(packet.clone())
+                .map_err(|e| format!("invalid sound placement: {e}"))?
+                .placement()?;
+        }
         let cue = packet["cue"].as_str().unwrap_or_default();
         if plan.continuous.contains(cue) {
             let id = packet["instance"]
@@ -412,6 +431,11 @@ impl SoundTimeline {
                     choice
                 }
                 Action::Packet(p) => {
+                    if let Some(id) = p["move"].as_str()
+                        && !self.streams.contains_key(id)
+                    {
+                        return Err(format!("unknown continuous sound instance {id}"));
+                    }
                     if let Some(id) = p["instance"].as_str() {
                         if self.streams.contains_key(id) {
                             return Err(format!("stream {id} is already playing"));

@@ -38,6 +38,8 @@ pub struct Binding {
     pub range: f32,
     pub priority: u8,
     pub duck: bool,
+    #[serde(skip_serializing_if = "Emitter::is_default")]
+    pub spatial: Emitter,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +55,8 @@ struct Alias {
     caption: Option<String>,
     caption_ms: Option<u32>,
     rise: Option<f32>,
+    #[serde(default)]
+    spatial: Emitter,
 }
 impl Alias {
     fn resolve(&self, plans: &BTreeMap<String, Arc<Plan>>, bed: Option<Bus>) -> Result<Binding> {
@@ -84,6 +88,7 @@ impl Alias {
                 self.graph
             ));
         }
+        self.spatial.validate()?;
         Ok(Binding {
             graph: self.graph.clone(),
             bus,
@@ -92,6 +97,7 @@ impl Alias {
             range,
             priority: if bed.is_some() { 5 } else { priority },
             duck: self.duck.unwrap_or(bus == Bus::Dialogue),
+            spatial: self.spatial.over(&source.spatial),
         })
     }
 }
@@ -128,6 +134,9 @@ impl Bank {
             return Err("audio.graphMix accepts 1–32 simultaneous voices, master and bus gains 0–4 and duck 0–1".into());
         }
         Zone::validate(&routing.zones)?;
+        if let Some(spatial) = &routing.spatial {
+            spatial.validate(&routing.zones)?
+        }
         let mut plans = BTreeMap::new();
         let mut bindings = BTreeMap::new();
         let (mut samples, mut work) = (0, 0);
@@ -154,6 +163,10 @@ impl Bank {
                     ));
                 }
                 let bus = plan.spec.bus;
+                plan.spec
+                    .spatial
+                    .validate()
+                    .map_err(|e| format!("audio.graphs.{name}: {e}"))?;
                 let priority = plan.spec.priority.unwrap_or_else(|| bus.priority());
                 bindings.insert(
                     name.clone(),
@@ -165,6 +178,7 @@ impl Bank {
                         range: plan.spec.range,
                         priority,
                         duck: bus == Bus::Dialogue,
+                        spatial: plan.spec.spatial.clone(),
                     },
                 );
                 plans.insert(name.clone(), Arc::new(plan));
@@ -258,9 +272,14 @@ impl Bank {
             .plans
             .get(name)
             .ok_or_else(|| format!("unknown graph {name}"))?;
-        let clip = Arc::new(dsp::bake(plan).map_err(|e| format!("graph {name}: {e}"))?);
+        let clip = plan.clip().map_err(|e| format!("graph {name}: {e}"))?;
         self.cache.insert(name.to_string(), clip.clone());
         Ok(clip)
+    }
+    /// Give a finite graph the clip another bank of this config baked.
+    pub fn adopt(&self, name: &str, samples: &[f32]) -> Result<()> {
+        let plan = self.plans.get(name).ok_or_else(|| format!("unknown graph {name}"))?;
+        plan.adopt(samples).map_err(|e| format!("graph {name}: {e}"))
     }
     pub fn inspect(&self) -> Value {
         let graphs=self.plans.iter().map(|(name,plan)|{

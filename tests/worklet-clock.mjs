@@ -31,15 +31,23 @@ const config=JSON.stringify({
     {id:'tail',type:'delay',input:'band',seconds:.003,mix:.3}
   ]}}
 })
+// The same graph in 3D: the stream then has five more outputs for its
+// placed voices, and plays a positional clip once.
+const spatial=JSON.stringify({...JSON.parse(config),
+  graphs:{...JSON.parse(config).graphs,
+    tick:{duration:.05,gain:.6,nodes:[{id:'n',type:'noise',seed:5}]}},
+  graphMix:{spatial:{},zones:[{id:'room',center:[0,1,0],halfExtents:[8,3,8],send:.4}]}})
+let wide=false
 function start(rate){
   globalThis.sampleRate=rate
   globalThis.currentFrame=0
-  return new Player({processorOptions:{module,config}})
+  return wide?new Player({numberOfOutputs:10,processorOptions:{module,config:spatial}}):
+    new Player({processorOptions:{module,config}})
 }
 function block(engine,at,events=[]){
   globalThis.currentFrame=at
   if(events.length)engine.port.onmessage({data:events})
-  const out=Array.from({length:5},()=>[new Float32Array(128),new Float32Array(128)])
+  const out=Array.from({length:wide?10:5},()=>[new Float32Array(128),new Float32Array(128)])
   assert.equal(engine.process([],out),true)
   return out.flat()
 }
@@ -51,7 +59,10 @@ function trial(rate,lost){
   const first=rate,at=first+128+lost
   const continuous=start(rate),paused=start(rate)
   for(const m of [continuous,paused]){
-    block(m,first,[{cue:'hum',instance:'voice',sample:toSource(first+17)},tone(first+172,320)])
+    const at=wide?{at:[3,1,-2],velocity:[0,0,4]}:{}
+    block(m,first,[{cue:'hum',instance:'voice',sample:toSource(first+17),...at},tone(first+172,320),
+      ...(wide?[{cue:'tick',at:[-2,1,1],sample:toSource(first+140+lost)},
+        {instance:'voice',obstruction:[.3,900,1,20000],sample:toSource(first+150+lost)}]:[])])
     assert.equal(m.timing.transport.late,0)
     assert.equal(clock(m).active[0].start,toSource(first+17)-48000)
   }
@@ -61,11 +72,14 @@ function trial(rate,lost){
     const now=at+i*128
     const ref=block(continuous,now,i===0?[tone(now+52,810)]:[])
     const test=block(paused,now,i===0?[tone(now+52,810)]:[])
-    for(let b=0;b<10;b++)for(let j=0;j<128;j++){
+    for(let b=0;b<ref.length;b++)for(let j=0;j<128;j++){
       peak=Math.max(peak,Math.abs(ref[b][j]))
       error=Math.max(error,Math.abs(test[b][j]-ref[b][j]))
+      // 3D voices leave on the second five outputs only.
+      if(wide&&b<10)assert.equal(ref[b][j],0)
     }
   }
+  if(wide)assert.equal(clock(paused).starts,2)
   const device=paused.timing.device
   assert.deepEqual(clock(continuous),clock(paused))
   assert.equal(clock(paused).edits,2)
@@ -96,4 +110,7 @@ function rebase(){
   return {device:m.timing.device,starts:active.map(v=>v.start)}
 }
 const gaps=[44100,48000,96000].flatMap(rate=>[128,384].map(lost=>trial(rate,lost)))
-console.log(JSON.stringify({gaps,longAndRepeated:rebase()}))
+const longAndRepeated=rebase()
+wide=true
+const placed=[44100,48000,96000].flatMap(rate=>[128,384].map(lost=>trial(rate,lost)))
+console.log(JSON.stringify({gaps,longAndRepeated,placed}))

@@ -1,0 +1,740 @@
+use super::head::{Binaural, Shadow, ears};
+use super::*;
+use crate::{Body, BodyKind, Landform, Physics, Shape, Terrain};
+use std::f32::consts::{FRAC_PI_2, PI};
+
+const A: f32 = 0.0875;
+const C: f32 = 343.;
+
+/// Power of one frequency in a mono signal, by the Goertzel recurrence.
+pub(in crate::audio) fn power(x: &[f32], hz: f32) -> f64 {
+    let w = 2. * std::f64::consts::PI * f64::from(hz) / f64::from(RATE);
+    let k = 2. * w.cos();
+    let (mut a, mut b) = (0., 0.);
+    for &v in x {
+        (a, b) = (f64::from(v) + k * a - b, a);
+    }
+    (a * a + b * b - k * a * b) / (x.len() as f64 * x.len() as f64)
+}
+/// Mean power of a band, in decibels.
+pub(in crate::audio) fn band(x: &[f32], from: f32, to: f32) -> f64 {
+    let steps = 24;
+    let sum: f64 = (0..steps)
+        .map(|i| power(x, from + (to - from) * (i as f32 + 0.5) / steps as f32))
+        .sum();
+    10. * (sum / f64::from(steps)).max(1e-30).log10()
+}
+pub(in crate::audio) fn rms(x: &[f32]) -> f64 {
+    10. * (x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len() as f64)
+        .max(1e-30)
+        .log10()
+}
+pub(in crate::audio) fn channel(frames: &[Vec2], right: bool) -> Vec<f32> {
+    frames.iter().map(|f| if right { f.y } else { f.x }).collect()
+}
+fn hiss(n: usize) -> Vec<f32> {
+    let mut state = 0x2545_f491u32;
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 * (1. / 8388608.) - 1.
+        })
+        .collect()
+}
+/// Direction at an azimuth to the right and an elevation, in degrees.
+fn toward(azimuth: f32, elevation: f32) -> (f32, f32, f32) {
+    let (az, el) = (Vec2::from_angle(azimuth.to_radians()), Vec2::from_angle(elevation.to_radians()));
+    (az.y * el.x, el.y, az.x * el.x)
+}
+fn binaural(azimuth: f32, elevation: f32, input: &[f32]) -> Vec<Vec2> {
+    let (x, y, z) = toward(azimuth, elevation);
+    let (e, k) = (ears(x, y, z, A, C), Shadow::new(A, C));
+    let mut head = Binaural::new();
+    input.iter().map(|&v| head.process(v, &e, &k)).collect()
+}
+/// Lag in samples by which the left ear trails the right.
+fn lag(frames: &[Vec2]) -> i32 {
+    let (l, r) = (channel(frames, false), channel(frames, true));
+    (-48i32..=48)
+        .max_by(|a, b| {
+            let at = |d: i32| -> f64 {
+                (64..l.len() - 64)
+                    .map(|i| f64::from(l[(i as i32 + d) as usize]) * f64::from(r[i]))
+                    .sum()
+            };
+            at(*a).total_cmp(&at(*b))
+        })
+        .unwrap()
+}
+
+#[test]
+fn distance_models_clamp_and_match_their_definitions() {
+    let d = |model, min, max, rolloff| Distance { model, min, max, rolloff };
+    let inverse = d(Model::Inverse, 2., 50., 1.);
+    assert_eq!(inverse.gain(0.5, 20.), 1.);
+    assert_eq!(inverse.gain(2., 20.), 1.);
+    assert_eq!(inverse.gain(4., 20.), 0.5);
+    assert_eq!(inverse.gain(50., 20.), 2. / 50.);
+    assert_eq!(inverse.gain(900., 20.), 2. / 50.);
+    assert_eq!(d(Model::Inverse, 1., 100., 3.).gain(3., 20.), 1. / 7.);
+    let linear = d(Model::Linear, 1., 11., 1.);
+    assert_eq!(linear.gain(1., 20.), 1.);
+    assert_eq!(linear.gain(6., 20.), 0.5);
+    assert_eq!(linear.gain(11., 20.), 0.);
+    assert_eq!(linear.gain(40., 20.), 0.);
+    assert_eq!(d(Model::Linear, 1., 11., 0.25).gain(11., 20.), 0.75);
+    let exponential = d(Model::Exponential, 1., 100., 2.);
+    assert!((exponential.gain(4., 20.) - 1. / 16.).abs() < 1e-6);
+    assert!((exponential.gain(1000., 20.) - 1e-4).abs() < 1e-8);
+    assert_eq!(exponential.gain(0.2, 20.), 1.);
+    // The original range curve ignores min and max.
+    let range = d(Model::Range, 1., 2., 1.);
+    assert_eq!(range.gain(20., 20.), 0.5);
+    assert_eq!(range.gain(60., 20.), 0.1);
+    for model in [Model::Inverse, Model::Linear, Model::Exponential] {
+        let m = d(model, 1., 80., 1.);
+        let mut last = 1.;
+        for step in 0..200 {
+            let g = m.gain(step as f32 * 0.5, 20.);
+            assert!(g <= last && (0.0..=1.).contains(&g));
+            last = g;
+        }
+    }
+    assert!(!d(Model::Linear, 1., 10., 1.5).valid());
+    assert!(!d(Model::Inverse, 5., 5., 1.).valid());
+    assert!(!d(Model::Inverse, 0., 5., 1.).valid());
+}
+
+#[test]
+fn air_absorption_follows_the_iso_9613_loss_at_distance() {
+    assert_eq!(air::cutoff(1., 1.), OPEN);
+    assert_eq!(air::cutoff(100., 0.), OPEN);
+    let corner = air::cutoff(100., 1.);
+    assert!((corner - 4041.).abs() < 2., "{corner}");
+    assert!(air::cutoff(400., 1.) < 0.51 * corner && air::cutoff(100., 4.) < 0.51 * corner);
+    assert_eq!(air::series(OPEN, 3000.), 3000.);
+    assert!((air::series(3000., 3000.) - 3000. / 2f32.sqrt()).abs() < 0.01);
+
+    // A mix at 100 and 300 metres against the same mix with dry air.
+    let render = |metres: f32, air: f32| {
+        let mut bank = Bank::compile(&json!({
+            "graphs":{"hiss":{"duration":1,"gain":1,"fade":0,"nodes":[{"id":"n","type":"noise","seed":5}]}},
+            "graphMix":{"spatial":{"panning":"pan","air":air,"doppler":0,
+                "distance":{"model":"linear","min":1,"max":10000,"rolloff":0}}}
+        }))
+        .unwrap();
+        let request = Request {
+            events: vec![Trigger { cue: "hiss".into(), at: Some([0., 0., -metres]), ..Default::default() }],
+            ..Default::default()
+        };
+        channel(&render(&mut bank, &request).unwrap().frames, false)
+    };
+    // ISO 9613-1, 20 °C, 50 % relative humidity, decibels per kilometre.
+    for (metres, hz, iso) in [(100., 2000., 9.86), (100., 4000., 29.4), (100., 8000., 104.), (300., 2000., 9.86), (300., 4000., 29.4)] {
+        let loss = band(&render(metres, 0.), hz * 0.94, hz * 1.06) - band(&render(metres, 1.), hz * 0.94, hz * 1.06);
+        let expected = f64::from(iso * metres / 1000.);
+        assert!((loss - expected).abs() < 0.2 * expected + 0.8, "{metres} m {hz} Hz: {loss:.2} dB, ISO {expected:.2} dB");
+    }
+}
+
+#[test]
+fn doppler_ratio_follows_the_line_of_sight_velocities() {
+    let toward = Vec3::X;
+    let ratio = |source: Vec3, listener: Vec3, scale| doppler::ratio(C, scale, toward, source, listener, [0.5, 2.]);
+    assert_eq!(ratio(Vec3::ZERO, Vec3::ZERO, 1.), 1.);
+    assert!((ratio(Vec3::X * 34.3, Vec3::ZERO, 1.) - 1. / 0.9).abs() < 1e-6);
+    assert!((ratio(Vec3::X * -34.3, Vec3::ZERO, 1.) - 1. / 1.1).abs() < 1e-6);
+    assert!((ratio(Vec3::ZERO, Vec3::X * -34.3, 1.) - 1.1).abs() < 1e-6);
+    assert!((ratio(Vec3::ZERO, Vec3::X * 34.3, 1.) - 0.9).abs() < 1e-6);
+    // Motion across the line of sight has no effect, and scale exaggerates.
+    assert_eq!(ratio(Vec3::Z * 90., Vec3::Y * 20., 1.), 1.);
+    assert_eq!(ratio(Vec3::X * 34.3, Vec3::ZERO, 0.), 1.);
+    assert!((ratio(Vec3::X * 34.3, Vec3::ZERO, 2.) - 1. / 0.8).abs() < 1e-6);
+    assert_eq!(ratio(Vec3::X * 5000., Vec3::ZERO, 1.), 2.);
+    assert_eq!(ratio(Vec3::X * -5000., Vec3::X * 5000., 1.), 0.5);
+}
+
+#[test]
+fn head_model_matches_the_rigid_sphere_delay_and_shadow() {
+    // Woodworth's interaural delay for a rigid sphere, (a / c)(θ + sin θ).
+    for degrees in [0., 15., 30., 45., 60., 75., 90.] {
+        let (x, y, z) = toward(degrees, 0.);
+        let e = ears(x, y, z, A, C);
+        let theta = degrees.to_radians();
+        let expected = A / C * HZ * (theta + Vec2::from_angle(theta).y);
+        assert!((e.delay[0] - e.delay[1] - expected).abs() < 2e-3, "{degrees}°: {:?} vs {expected}", e.delay);
+        // The other side mirrors it.
+        let m = ears(-x, y, z, A, C);
+        for ear in 0..2 {
+            assert!((m.delay[ear] - e.delay[1 - ear]).abs() < 1e-3 && (m.alpha[ear] - e.alpha[1 - ear]).abs() < 1e-5);
+        }
+        assert_eq!(m.pinna.map(|v| (v * 1e3).round()), e.pinna.map(|v| (v * 1e3).round()));
+    }
+    // The greatest delay is 0.656 ms, at the side. It is the same on a cone.
+    let side = ears(1., 0., 0., A, C);
+    assert!(((side.delay[0] - side.delay[1]) / HZ - 0.000656).abs() < 2e-6);
+    let (x, y, z) = toward(40., 0.);
+    let level = ears(x, y, z, A, C);
+    let raised = ears(x, (1. - x * x).sqrt() * 0.6, (1. - x * x).sqrt() * 0.8, A, C);
+    assert!((level.delay[0] - raised.delay[0]).abs() < 1e-3 && (level.alpha[1] - raised.alpha[1]).abs() < 1e-5);
+
+    let noise = hiss(24000);
+    let mut previous = -2.;
+    for degrees in [0., 20., 40., 60., 80., 90.] {
+        let out = binaural(degrees, 0., &noise);
+        // The measured lag is the model's delay to the nearest sample.
+        let theta = degrees.to_radians();
+        let expected = A / C * HZ * (theta + Vec2::from_angle(theta).y);
+        assert!((lag(&out) as f32 - expected).abs() <= 1., "{degrees}°: lag {} vs {expected}", lag(&out));
+        // Level difference grows toward the side, mostly at high frequency.
+        // It is deepest where the far ear sits 150° round the sphere, at 60°,
+        // and eases at the side where the waves meet again behind the head.
+        let (l, r) = (channel(&out, false), channel(&out, true));
+        let high = band(&r, 5000., 8000.) - band(&l, 5000., 8000.);
+        let low = band(&r, 150., 400.) - band(&l, 150., 400.);
+        if degrees <= 60. {
+            assert!(high > previous + 1., "{degrees}°: {high:.2} after {previous:.2}");
+        }
+        assert!(low < 3. && low <= high + 0.1, "{degrees}°: low {low:.2}, high {high:.2}");
+        assert!(degrees < 40. || high > 12., "{degrees}°: {high:.2}");
+        previous = high;
+    }
+    let front = binaural(0., 0., &noise);
+    assert_eq!(channel(&front, false), channel(&front, true));
+    // Unit gain at low frequency: a centred source is neither louder nor quieter.
+    assert!((band(&channel(&front, false), 100., 300.) - band(&noise, 100., 300.)).abs() < 0.6);
+}
+
+#[test]
+fn head_model_separates_front_from_back_and_tracks_elevation() {
+    let noise = hiss(24000);
+    let (front, back) = (binaural(30., 0., &noise), binaural(150., 0., &noise));
+    // Same cone, same delay. The rear is duller in both ears.
+    assert_eq!(lag(&front), lag(&back));
+    for right in [false, true] {
+        let dull = band(&channel(&front, right), 6000., 12000.) - band(&channel(&back, right), 6000., 12000.);
+        assert!(dull > 1.5, "{dull}");
+    }
+    // The deepest pinna notch between 8 and 17.5 kHz climbs with elevation,
+    // as measured notches do.
+    let mut impulse = vec![0.; 512];
+    impulse[0] = 1.;
+    let mut previous = 0.;
+    let mut last = [0.; head::TAPS];
+    for elevation in [-30., 0., 30., 60.] {
+        let (x, y, z) = toward(0., elevation);
+        let e = ears(x, y, z, A, C);
+        if elevation > -30. {
+            assert!(e.pinna.iter().zip(last).skip(1).all(|(now, was)| *now < was), "{elevation}");
+        }
+        last = e.pinna;
+        let response = channel(&binaural(0., elevation, &impulse), false);
+        let notch = (80..=175)
+            .map(|i| i as f32 * 100.)
+            .min_by(|a, b| power(&response, *a).total_cmp(&power(&response, *b)))
+            .unwrap();
+        assert!(notch > previous, "{elevation}°: {notch} Hz after {previous} Hz");
+        previous = notch;
+    }
+    // Straight up and straight down are finite and distinct.
+    let (up, down) = (ears(0., 1., 0., A, C), ears(0., -1., 0., A, C));
+    assert!(up.pinna.iter().chain(&up.delay).chain(&down.pinna).all(|v| v.is_finite() && *v >= 0.));
+    assert_ne!(up.pinna, down.pinna);
+    assert!((arc(-1.) - PI).abs() < 1e-6 && (arc(0.) - FRAC_PI_2).abs() < 1e-6 && arc(1.) == 0.);
+}
+
+fn tone_bank(spatial: Value) -> Bank {
+    Bank::compile(&json!({
+        "graphs":{
+            "tone":{"duration":1,"gain":0.5,"fade":0.01,"nodes":[{"id":"n","type":"oscillator","hz":1000}]},
+            "hiss":{"duration":1,"gain":0.5,"fade":0.01,"nodes":[{"id":"n","type":"noise","seed":9}]},
+            "hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}
+        },
+        "graphMix":{"spatial":spatial}
+    }))
+    .unwrap()
+}
+fn request(v: Value) -> Request {
+    serde_json::from_value(v).unwrap()
+}
+/// Mean frequency of a tone from its positive-going zero crossings.
+fn pitch(x: &[f32]) -> f32 {
+    let crossings = x.windows(2).filter(|w| w[0] <= 0. && w[1] > 0.).count();
+    crossings as f32 * HZ / x.len() as f32
+}
+
+#[test]
+fn doppler_shifts_a_passing_tone_and_reserves_its_longer_voice() {
+    let mut bank = tone_bank(json!({"panning":"pan","air":0}));
+    // 34.3 m/s along the line of sight, toward and then away.
+    let mut heard = |velocity: [f32; 3], listener: Value| {
+        let mut r = request(json!({"samples":72000,"events":[{"cue":"tone","at":[0,0,-200],"id":"a"}],"listeners":listener}));
+        r.events[0].velocity = Some(velocity);
+        let mix = render(&mut bank, &r).unwrap();
+        let v = mix.report.voices[0].clone();
+        (pitch(&channel(&mix.frames[4800..38400], false)), v)
+    };
+    let still = json!([]);
+    let (hz, v) = heard([0.; 3], still.clone());
+    assert!((hz - 1000.).abs() < 1.5, "{hz}");
+    assert_eq!(v.end, 48000);
+    let (hz, v) = heard([0., 0., 34.3], still.clone());
+    assert!((hz - 1000. / 0.9).abs() < 2., "{hz}");
+    assert!(v.spatial.as_ref().unwrap().rate.iter().all(|r| (r - 1. / 0.9).abs() < 1e-6));
+    // A receding source plays slower. Its slot is held for the stretched clip.
+    assert!(v.end.abs_diff(52800) <= 1, "{}", v.end);
+    let (hz, _) = heard([0., 0., -34.3], still);
+    assert!((hz - 1000. / 1.1).abs() < 2., "{hz}");
+    // A listener closing at the same speed, from its keys or stated outright.
+    let moving = json!([{"sample":0,"eye":[0,0,0],"target":[0,0,-1]},{"sample":48000,"eye":[0,0,-34.3],"target":[0,0,-35.3]}]);
+    let (hz, v) = heard([0.; 3], moving);
+    assert!((hz - 1100.).abs() < 2., "{hz}");
+    assert!(v.end > 48000);
+    let stated = json!([{"sample":0,"eye":[0,0,0],"target":[0,0,-1],"velocity":[0,0,-34.3]}]);
+    assert!((heard([0.; 3], stated).0 - 1100.).abs() < 2.);
+    // Off for this source alone.
+    let mut r = request(json!({"samples":48000,"events":[{"cue":"tone","at":[0,0,-200],"velocity":[0,0,34.3],"spatial":{"doppler":0}}]}));
+    let hz = pitch(&channel(&render(&mut bank, &r).unwrap().frames[4800..38400], false));
+    assert!((hz - 1000.).abs() < 1.5, "{hz}");
+    r.events[0].velocity = Some([0., 2000., 0.]);
+    assert!(render(&mut bank, &r).is_err());
+}
+
+#[test]
+fn spatial_mix_is_reproducible_across_runs_crops_stems_and_blocks() {
+    let config = json!({
+        "graphs":{
+            "tone":{"duration":0.6,"gain":0.5,"nodes":[{"id":"n","type":"oscillator","hz":700,"wave":"sawtooth"}]},
+            "hiss":{"duration":0.5,"gain":0.4,"bus":"dialogue","nodes":[{"id":"n","type":"noise","seed":9}]},
+            "hum":{"continuous":true,"gain":0.4,"bus":"ambient","nodes":[{"id":"n","type":"oscillator","hz":300}]}
+        },
+        "graphMix":{
+            "spatial":{"occlusion":{"smoothMs":40},"distance":{"model":"inverse","min":1,"max":60},
+                "portals":[{"id":"door","zones":["hall","cell"],"center":[4.5,1,-6],"halfExtents":[0.6,1,0.6]}]},
+            "zones":[{"id":"hall","center":[0,1,-6],"halfExtents":[4,3,4],"room":0.8,"wall":0.1},
+                     {"id":"cell","center":[9,1,-6],"halfExtents":[4,3,4],"send":0.5}]}
+    });
+    let r = request(json!({
+        "samples":60000,
+        "listeners":[{"sample":0,"eye":[0,1,0],"target":[0,1,-1]},
+                     {"sample":30000,"eye":[3,1,-5],"target":[9,1,-6],"roll":0.2},
+                     {"sample":30400,"eye":[9,1,-8],"target":[0,1,-6],"cut":true}],
+        "events":[
+            {"id":"a","cue":"tone","sample":100,"at":[10,1,-6],"velocity":[-4,0,0]},
+            {"id":"b","cue":"hiss","sample":9000,"at":[-2,2,-7],"spatial":{"panning":"pan","doppler":0}},
+            {"id":"c","cue":"tone","sample":20000,"at":[0,6,-3],"pitch":1.3,"spatial":{"distance":{"model":"exponential","min":2,"max":40,"rolloff":1.5}}},
+            {"cue":"hum","instance":"h","sample":4000,"at":[9,1,-5],"velocity":[0,0,3]},
+            {"move":"h","sample":20000,"at":[8,1,-4],"velocity":[-6,0,0]},
+            {"stop":"h","sample":50000},
+            {"id":"flat","cue":"hiss","sample":12000}
+        ],
+        "acoustics":[
+            {"voice":"a","sample":100,"transmission":0.3,"lowpass":1200,"portalTransmission":0.8},
+            {"voice":"a","sample":16000,"transmission":1},
+            {"voice":"h","sample":8000,"transmission":0.2,"lowpass":700},
+            {"voice":"h","sample":30000}
+        ]
+    }));
+    let mut bank = Bank::compile(&config).unwrap();
+    let first = render(&mut bank, &r).unwrap();
+    assert!(first.report.rms > 0.01 && first.report.voices.iter().filter(|v| v.spatial.is_some()).count() == 3);
+    // The same inputs give the same samples, from a warm or a fresh bank.
+    let again = render(&mut bank, &r).unwrap();
+    let fresh = render(&mut Bank::compile(&config).unwrap(), &r).unwrap();
+    assert_eq!(first.frames, again.frames);
+    assert_eq!(first.report.digest, fresh.report.digest);
+    // A pre-roll reproduces the tail exactly, with every filter, delay line,
+    // room and smoothed obstruction carried across the crop.
+    let mut cropped = r.clone();
+    cropped.offset = 23117;
+    cropped.samples -= cropped.offset;
+    assert_eq!(render(&mut bank, &cropped).unwrap().frames.as_slice(), &first.frames[23117..]);
+    // Stems keep their own room lanes and sum back to the mix.
+    let mut sum = vec![Vec2::ZERO; first.frames.len()];
+    for bus in Bus::ALL {
+        let mut stem = r.clone();
+        stem.stem = Some(bus);
+        for (acc, v) in sum.iter_mut().zip(render(&mut bank, &stem).unwrap().frames) {
+            *acc += v
+        }
+    }
+    let worst = sum.iter().zip(&first.frames).map(|(a, b)| (*a - *b).abs().max_element()).fold(0., f32::max);
+    assert!(worst < 2e-6, "{worst}");
+
+    // A live stream renders the same samples whatever its packet sizes.
+    let events: Vec<StreamEvent> = serde_json::from_value(json!([
+        {"sample":0,"listener":{"eye":[0,1,0],"target":[0,1,-1]}},
+        {"sample":37,"cue":"hum","instance":"h","at":[9,1,-5],"velocity":[0,0,3]},
+        {"sample":900,"listener":{"eye":[0.5,1,-0.4],"target":[9,1,-6]}},
+        {"sample":1500,"instance":"h","obstruction":[0.2,700,1,20000]},
+        {"sample":1700,"listener":{"eye":[1,1,-0.8],"target":[9,1,-6]}},
+        {"sample":2100,"move":"h","at":[8,1,-4],"velocity":[-6,0,0]},
+        {"sample":3000,"listener":{"eye":[9,1,-8],"target":[0,1,-6],"cut":true}},
+        {"sample":3900,"stop":"h"}
+    ]))
+    .unwrap();
+    let mut whole = Stream::new(&bank);
+    whole.schedule(&events).unwrap();
+    let reference = whole.render(4096, false).unwrap();
+    assert!(reference.iter().any(|v| v.abs() > 0.01) && reference.iter().all(|v| v.is_finite()));
+    let mut split = Stream::new(&bank);
+    split.schedule(&events).unwrap();
+    let mut packets = Vec::new();
+    for size in [1, 255, 256, 257, 1000, 77, 2250] {
+        packets.extend(split.render(size, false).unwrap())
+    }
+    assert_eq!(packets, reference);
+    assert!(Stream::new(&bank)
+        .schedule(&serde_json::from_value::<Vec<StreamEvent>>(json!([{"sample":0,"instance":"h","obstruction":[2,700,1,20000]}])).unwrap())
+        .is_err());
+}
+
+#[test]
+fn panning_modes_place_a_source_and_the_legacy_mix_is_untouched() {
+    let events = json!([{"id":"a","cue":"hiss","at":[6,0,-2]}]);
+    let level = |panning: &str, right: bool| {
+        let mut bank = tone_bank(json!({"panning":panning}));
+        let mix = render(&mut bank, &request(json!({"events":events}))).unwrap();
+        (rms(&channel(&mix.frames, right)), mix.report.voices[0].clone())
+    };
+    for mode in ["binaural", "pan"] {
+        let ((l, _), (r, v)) = (level(mode, false), level(mode, true));
+        assert!(r - l > 6., "{mode}: {l:.1} dB left, {r:.1} dB right");
+        let placed = v.spatial.unwrap();
+        assert!((placed.azimuth - 71.565).abs() < 0.01 && placed.elevation.abs() < 1e-4, "{placed:?}");
+        assert!((placed.distance - 40f32.sqrt()).abs() < 1e-5 && (v.initial_pan - 0.9487).abs() < 1e-3);
+    }
+    // One source can keep the stereo fold under a binaural listener.
+    let mut bank = tone_bank(json!({}));
+    let mut r = request(json!({"events":events}));
+    let binaural = render(&mut bank, &r).unwrap();
+    r.events[0].spatial = Some(Emitter { panning: Some(Panning::Pan), ..Default::default() });
+    let folded = render(&mut bank, &r).unwrap();
+    assert_eq!(folded.report.voices[0].spatial.as_ref().unwrap().panning, Panning::Pan);
+    assert_ne!(binaural.frames, folded.frames);
+    // A source with no position is not spatialized at all.
+    r.events[0].at = None;
+    let flat = render(&mut bank, &r).unwrap();
+    assert!(flat.report.voices[0].spatial.is_none());
+    assert!(flat.frames.iter().all(|f| f.x == f.y));
+    // Without the block nothing changes, including the report's shape.
+    let mut legacy = Bank::compile(&json!({"graphs":{"hiss":{"duration":1,"gain":0.5,"fade":0.01,"nodes":[{"id":"n","type":"noise","seed":9}]}}})).unwrap();
+    let old = render(&mut legacy, &request(json!({"events":events}))).unwrap();
+    let report = serde_json::to_value(&old.report).unwrap();
+    assert!(report["voices"][0].get("spatial").is_none());
+    assert!(legacy.inspect()["graphMix"].get("spatial").is_none());
+    assert!(serde_json::to_value(Request::default()).unwrap().get("acoustics").is_none());
+    assert!(render(&mut legacy, &request(json!({"events":events,"acoustics":[{"voice":"a","sample":0}]}))).is_err());
+    for invalid in [
+        json!({"headRadius":0.5}),
+        json!({"air":-1}),
+        json!({"distance":{"model":"linear","rolloff":2}}),
+        json!({"occlusion":{"rays":12}}),
+        json!({"occlusion":{"surfaces":{"wall":"brick"}}}),
+        json!({"portals":[{"id":"door","zones":["nowhere"],"center":[0,0,0],"halfExtents":[1,1,1]}]}),
+        json!({"unknown":1}),
+    ] {
+        let config = json!({"graphs":{"t":{"duration":0.1,"nodes":[{"id":"n","type":"noise"}]}},"graphMix":{"spatial":invalid}});
+        assert!(Bank::compile(&config).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn measured_obstruction_attenuates_dulls_and_never_steps() {
+    let mut bank = tone_bank(json!({"panning":"pan","air":0,"occlusion":{"smoothMs":60}}));
+    let mut r = request(json!({"samples":96000,"events":[
+        {"id":"n","cue":"hiss","at":[0,0,-3],"window":{"sourceSample":0,"rate":1,"loop":true,"untilSample":96000}}]}));
+    let open = channel(&render(&mut bank, &r).unwrap().frames, false);
+    r.acoustics = serde_json::from_value(json!([
+        {"voice":"n","sample":0},
+        {"voice":"n","sample":24000},
+        {"voice":"n","sample":24800,"transmission":0.1,"lowpass":800}
+    ]))
+    .unwrap();
+    let shut = channel(&render(&mut bank, &r).unwrap().frames, false);
+    // Identical until the wall arrives.
+    assert_eq!(open[..23800], shut[..23800]);
+    let (a, b) = (&open[60000..], &shut[60000..]);
+    let (low, high) = (band(a, 150., 350.) - band(b, 150., 350.), band(a, 4000., 6000.) - band(b, 4000., 6000.));
+    assert!((low - 20.).abs() < 1.5, "{low}");
+    assert!(high > 45., "{high}");
+    // A source that ignores obstruction, and one that takes half of it.
+    r.events[0].spatial = Some(Emitter { occlusion: Some(0.), ..Default::default() });
+    assert_eq!(channel(&render(&mut bank, &r).unwrap().frames, false), open);
+    r.events[0].spatial = Some(Emitter { occlusion: Some(0.5), ..Default::default() });
+    let half = channel(&render(&mut bank, &r).unwrap().frames, false);
+    let drop = band(a, 150., 350.) - band(&half[60000..], 150., 350.);
+    assert!((drop + 20. * f64::from(0.55f32.log10())).abs() < 0.8, "{drop}");
+
+    // A steady tone through the same closing wall: the envelope glides.
+    let mut r = request(json!({"samples":72000,"events":[
+        {"id":"t","cue":"tone","at":[0,0,-3],"window":{"sourceSample":0,"rate":1,"loop":true,"untilSample":72000}}],
+        "acoustics":[{"voice":"t","sample":0},{"voice":"t","sample":24000},{"voice":"t","sample":24800,"transmission":0.05,"lowpass":500}]}));
+    let tone = channel(&render(&mut bank, &r).unwrap().frames, false);
+    let envelope: Vec<f32> = tone[480..].chunks(48).map(|c| c.iter().fold(0f32, |m, v| m.max(v.abs()))).collect();
+    let step = envelope.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+    assert!(envelope[100] > 0.04 && envelope[1400] < 0.1 * envelope[100], "{} then {}", envelope[100], envelope[1400]);
+    assert!(step < 0.04 * envelope[100], "largest 1 ms envelope step {step}");
+    // And no sample jumps further than the open tone itself does.
+    let slope = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+    assert!(slope(&tone[23000..40000]) <= slope(&tone[4800..20000]) * 1.001);
+    r.acoustics[2].sample = Some(24000);
+    assert!(render(&mut bank, &r).is_err());
+}
+
+fn wall(w: &mut Physics, id: &str, at: [f32; 3], half: [f32; 3], layer: u32) {
+    let body = Body { kind: BodyKind::Static, shape: Shape::Box { half_extents: half }, layer, ..Default::default() };
+    w.insert(id, &body, at, [0., 0., 0., 1.]).unwrap()
+}
+fn void() -> Terrain {
+    Terrain { form: Landform::Void, ..Default::default() }
+}
+
+#[test]
+fn tracer_folds_materials_softens_edges_and_respects_filters() {
+    let config: Occlusion = serde_json::from_value(json!({
+        "materials":{"glass":{"transmission":0.6,"lowpass":6000},"curtain":{"transmission":0.8,"lowpass":3000}},
+        "surfaces":{"window":"glass"},"layers":[{"mask":4,"material":"curtain"}],
+        "default":{"transmission":0.1,"lowpass":900},"ignore":["player"],"rays":1
+    }))
+    .unwrap();
+    config.validate().unwrap();
+    let mut w = Physics::default();
+    wall(&mut w, "brick", [0., 1., -4.], [3., 2., 0.1], 1);
+    wall(&mut w, "window", [10., 1., -4.], [3., 2., 0.05], 1);
+    wall(&mut w, "drape", [10., 1., -6.], [3., 2., 0.05], 4);
+    wall(&mut w, "player", [20., 1., -1.], [0.4, 1., 0.4], 1);
+    wall(&mut w, "speaker", [30., 1., -8.], [0.3, 0.3, 0.3], 1);
+    let terrain = void();
+    let mut t = Tracer::new(&w, &terrain, &config);
+    let path = |t: &mut Tracer, x: f32, rays| t.path(vec3(x, 1., 0.), vec3(x, 1., -8.), rays).unwrap();
+    use glam::vec3;
+    assert_eq!(path(&mut t, 0., 1), Obstruction { transmission: 0.1, lowpass: 900. });
+    // Two obstacles multiply and the lower corner wins.
+    let both = path(&mut t, 10., 1);
+    assert!((both.transmission - 0.48).abs() < 1e-6 && both.lowpass == 3000.);
+    // Ignored bodies, the source's own collider and open air do not block.
+    assert_eq!(path(&mut t, 20., 1), Obstruction::CLEAR);
+    assert_eq!(path(&mut t, 30., 1), Obstruction::CLEAR);
+    assert_eq!(path(&mut t, -20., 5), Obstruction::CLEAR);
+    assert_eq!(t.rays, 9);
+    // Sliding a source out from behind the wall's edge at x = 3 opens it in
+    // steps of one ray, never all at once.
+    let mut last = 0.;
+    let mut levels = vec![];
+    for step in 0..=40 {
+        let x = 2.4 + step as f32 * 0.03;
+        let o = t.path(vec3(x, 1., 0.), vec3(x, 1., -4.6), 9).unwrap();
+        assert!(o.transmission >= last - 1e-6 && o.transmission - last <= 0.31, "{x}: {} after {last}", o.transmission);
+        last = o.transmission;
+        levels.push(o.transmission);
+    }
+    assert!((levels[0] - 0.1).abs() < 1e-6 && levels[40] == 1.);
+    assert!(levels.iter().filter(|v| **v > 0.11 && **v < 0.99).count() >= 8, "{levels:?}");
+    // A collision mask can leave a layer out of the acoustics entirely.
+    let mut masked = config.clone();
+    masked.mask = !4;
+    let mut t = Tracer::new(&w, &terrain, &masked);
+    assert_eq!(path(&mut t, 10., 1).transmission, 0.6);
+    // The ground blocks, and a source resting on it is not buried.
+    let ground = Terrain::default();
+    let mut t = Tracer::new(&w, &ground, &config);
+    assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., 0., -8.), 5).unwrap(), Obstruction::CLEAR);
+    assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., -3., -8.), 1).unwrap(), Obstruction { transmission: 0.03, lowpass: 500. });
+}
+
+/// The same file is mixed by the Wasm player in tests/spatial-audio-wasm.mjs.
+/// Both must reach these digests of the floating point samples.
+#[test]
+fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
+    let v: Value = serde_json::from_str(include_str!("../../../../../tests/spatial-audio.json")).unwrap();
+    let mut bank = Bank::compile(&v["config"]).unwrap();
+    for (stem, key) in [(Value::Null, "mix"), (json!("effects"), "effects")] {
+        let mut request = v["mix"].clone();
+        request["stem"] = stem;
+        let m = render(&mut bank, &serde_json::from_value(request).unwrap()).unwrap();
+        assert_eq!(m.report.voices.iter().filter(|v| v.spatial.is_some()).count(), 6);
+        assert_eq!(m.report.digest, v["digest"][key].as_str().unwrap(), "{key}");
+    }
+    // The live stream as the audio worklet drives it: five buses for the
+    // host's room send, then five of 3D voices and zone returns.
+    let mut stream = Stream::new(&bank);
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(v["stream"]["events"].clone()).unwrap()).unwrap();
+    let mut pcm: Vec<f32> = vec![];
+    for n in v["stream"]["packets"].as_array().unwrap() {
+        pcm.extend(stream.render(n.as_u64().unwrap() as usize, true).unwrap())
+    }
+    assert!(pcm.len() == 401540 && pcm.iter().any(|x| x.abs() > 0.01));
+    assert_eq!(stream.report()["starts"], 4);
+    // FNV-1a over the little-endian sample bytes, which the script can also compute.
+    let fnv = bytemuck::cast_slice::<_, u8>(&pcm).iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    assert_eq!(format!("{fnv:016x}"), v["stream"]["fnv"].as_str().unwrap());
+}
+
+/// A positional trigger of a finite cue plays once in the live stream. With
+/// the listener still and Doppler off it is the offline mix sample for sample.
+#[test]
+fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
+    let config = json!({
+        "graphs":{
+            "hiss":{"duration":0.25,"gain":0.5,"fade":0.01,"nodes":[{"id":"n","type":"noise","seed":9}]},
+            "tone":{"duration":0.25,"gain":0.5,"fade":0.01,"bus":"dialogue","nodes":[{"id":"n","type":"oscillator","hz":700}]},
+            "hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}
+        },
+        "cues":{"low":{"graph":"hiss","pitch":0.8,"gain":0.7,"spatial":{"panning":"pan"}}},
+        "graphMix":{"voices":4,"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":50},
+            "portals":[{"id":"door","zones":["a","b"],"center":[4,1,0],"halfExtents":[0.5,1,1]}]},
+          "zones":[{"id":"a","center":[0,1,0],"halfExtents":[4,2,4],"send":0.3,"wall":0.3},
+                   {"id":"b","center":[8,1,0],"halfExtents":[4,2,4],"send":0.6,"room":0.8}]}
+    });
+    let mut bank = Bank::compile(&config).unwrap();
+    let listener = json!({"eye":[1,1,-2],"target":[2,1,-2.5]});
+    let shots = json!([
+        {"sample":40,"cue":"hiss","at":[9,1,-3]},
+        {"sample":3000,"cue":"low","at":[-2,1.5,1],"gain":0.9},
+        {"sample":5000,"cue":"tone","instance":"line","at":[2,1,3],"pitch":1.3}
+    ]);
+    let mut offline = request(json!({"samples":24000,"listeners":[listener.clone()],"events":shots.clone()}));
+    offline.acoustics = serde_json::from_value(json!([{"voice":"voice-0","sample":40,"transmission":0.2,"lowpass":900,"portalTransmission":0.6,"portalLowpass":5000}])).unwrap();
+    let expected = render(&mut bank, &offline).unwrap();
+    assert_eq!(expected.report.voices.len(), 3, "{:?}", expected.report.voices.iter().map(|v| (&v.cue, v.start, v.end, v.at)).collect::<Vec<_>>());
+
+    let mut events = vec![json!({"sample":0,"listener":listener})];
+    events.extend(shots.as_array().unwrap().iter().cloned());
+    events[1]["instance"] = json!("first");
+    events.push(json!({"sample":40,"instance":"first","obstruction":[0.2,900,0.6,5000]}));
+    let events: Vec<StreamEvent> = serde_json::from_value(Value::Array(events)).unwrap();
+    let mut stream = Stream::new(&bank);
+    stream.schedule(&events).unwrap();
+    let mut live = vec![];
+    for size in [100, 4096, 4096, 3000, 4096, 4096, 4096, 420] {
+        live.extend(stream.render(size, false).unwrap())
+    }
+    assert_eq!(stream.report()["starts"], 3);
+    assert_eq!(stream.active(), 0);
+    let live: Vec<Vec2> = live.chunks(2).map(|p| vec2(p[0], p[1])).collect();
+    let worst = live.iter().zip(&expected.frames).map(|(a, b)| (*a - *b).abs().max_element()).fold(0., f32::max);
+    assert!(expected.report.peak > 0.02 && worst == 0., "peak {}, worst difference {worst}", expected.report.peak);
+
+    // The wide form keeps the 3D voices and zone returns apart from the
+    // lanes a host sends to its own listener room.
+    let mut stream = Stream::new(&bank);
+    stream.schedule(&events).unwrap();
+    assert_eq!(stream.lanes(), 10);
+    let wide = stream.render(4096, true).unwrap();
+    assert_eq!(wide.len(), 4096 * 20);
+    assert!(wide.chunks(20).all(|f| f[..10].iter().all(|x| *x == 0.)));
+    assert!(wide.chunks(20).any(|f| f[14].abs() > 0.01) && wide.chunks(20).skip(3100).any(|f| f[14] != f[15]));
+    for (i, f) in wide.chunks(20).enumerate() {
+        let sum = vec2(f[10..].iter().step_by(2).sum(), f[11..].iter().skip(0).step_by(2).sum());
+        assert!((sum - live[i]).abs().max_element() < 1e-6, "{i}");
+    }
+
+    // With Doppler on and nothing moving the one-shots are still exact. A
+    // moving source keeps the offline mixer's pitch within its resampler.
+    let mut moving = config.clone();
+    moving["graphMix"]["spatial"]["doppler"] = json!(1);
+    let mut doppler = Bank::compile(&moving).unwrap();
+    let still = render(&mut doppler, &offline).unwrap();
+    let mut stream = Stream::new(&doppler);
+    stream.schedule(&events).unwrap();
+    let live: Vec<f32> = (0..6).flat_map(|_| stream.render(4000, false).unwrap()).collect();
+    assert_eq!(bytemuck::cast_slice::<_, f32>(&still.frames), &live[..]);
+    let pass = json!([{"sample":0,"cue":"tone","at":[-6,1,3],"velocity":[30,0,0]}]);
+    let flown = render(&mut doppler, &request(json!({"samples":14000,"listeners":[listener.clone()],"events":pass.clone()}))).unwrap();
+    let mut stream = Stream::new(&doppler);
+    let mut fly = vec![json!({"sample":0,"listener":listener})];
+    fly.extend(pass.as_array().unwrap().iter().cloned());
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(Value::Array(fly)).unwrap()).unwrap();
+    let live: Vec<f32> = (0..7).flat_map(|_| stream.render(2000, false).unwrap()).collect();
+    let near = bytemuck::cast_slice::<_, f32>(&flown.frames).iter().zip(&live).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+    assert!(flown.report.peak > 0.02 && near < 0.02 * flown.report.peak, "{near} of {}", flown.report.peak);
+
+    // A bank that is handed the clips never bakes, and plays the same samples.
+    let handed = Bank::compile(&config).unwrap();
+    for graph in ["hiss", "tone"] {
+        let pcm = bank.clip(graph).unwrap().interleaved().to_vec();
+        assert!(handed.adopt(graph, &pcm[2..]).is_err() && handed.plans[graph].baked.get().is_none());
+        handed.adopt(graph, &pcm).unwrap();
+        assert_eq!(handed.plans[graph].clip().unwrap().report(), bank.clip(graph).unwrap().report());
+    }
+    assert!(handed.adopt("hum", &[]).is_err());
+    let mut stream = Stream::new(&handed);
+    stream.schedule(&events).unwrap();
+    let again = stream.render(4096, true).unwrap();
+    assert_eq!(again, wide);
+    // The report shows what the voice now hears: the measured row through
+    // the wall of zone a, which passes 0.3.
+    let heard = stream.report()["active"][0]["obstruction"].clone();
+    assert!((heard[0].as_f64().unwrap() - 0.06).abs() < 1e-6 && heard[2] == json!(0.6f32) && heard[3] == 5000., "{heard}");
+
+    // Finite cues stay out of a stream with no position or no spatial block,
+    // a stop ends a one-shot early and priorities bound the voices. The
+    // sixth, more important shot takes the place of the oldest.
+    let reject = |stream: &mut Stream, e: Value| stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(json!([e])).unwrap()).is_err();
+    assert!(reject(&mut Stream::new(&bank), json!({"sample":0,"cue":"hiss"})));
+    assert!(reject(&mut Stream::new(&bank), json!({"sample":0,"cue":"hiss","at":[0,0,0],"pitch":9})));
+    let mut plain = config.clone();
+    plain["graphMix"] = json!({});
+    assert!(reject(&mut Stream::new(&Bank::compile(&plain).unwrap()), json!({"sample":0,"cue":"hiss","at":[0,0,0]})));
+    let mut stream = Stream::new(&bank);
+    let burst: Vec<Value> = (0..6).map(|i| json!({"sample":i,"cue":"hiss","at":[1,1,0],"priority":if i == 5 { 3 } else { 1 }})).collect();
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(Value::Array(burst)).unwrap()).unwrap();
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(json!([{"sample":900,"stop":"shot-1"}])).unwrap()).unwrap();
+    stream.render(800, false).unwrap();
+    let report = stream.report();
+    assert_eq!((report["starts"].as_u64(), report["dropped"].as_u64(), report["stolen"].as_u64()), (Some(5), Some(1), Some(1)), "{report}");
+    assert!(report["active"].as_array().unwrap().iter().all(|v| v["once"] == true && v["cost"] == 2));
+    stream.render(2000, false).unwrap();
+    assert_eq!(stream.active(), 3);
+}
+
+/// A live host names its voices as they start. The probe follows their
+/// moves and stops, shares the rays and hands back each tick's rows.
+#[test]
+fn live_probe_follows_started_moved_and_stopped_voices() {
+    let mut bank = tone_bank(json!({"occlusion":{"rays":1,"budget":2,"default":{"transmission":0.25,"lowpass":800}}}));
+    bank.clip("hiss").unwrap();
+    let mut physics = Physics::default();
+    wall(&mut physics, "slab", [5., 1., 0.], [0.2, 3., 3.], 1);
+    let terrain = void();
+    let eye = [0., 1., 0.];
+    let mut probe = Probe::live(&bank).unwrap();
+    assert!(Probe::live(&tone_bank(json!({"occlusion":{"enabled":false}}))).is_none());
+    let trigger = |v: Value| serde_json::from_value::<Trigger>(v).unwrap();
+    assert!(probe.track(&bank, "a", &trigger(json!({"cue":"hiss","at":[10,1,0]})), 800));
+    assert!(probe.track(&bank, "engine", &trigger(json!({"cue":"hum","at":[10,1,8],"velocity":[0,0,-240]})), 800));
+    assert!(!probe.track(&bank, "flat", &trigger(json!({"cue":"hiss"})), 800));
+    assert!(!probe.track(&bank, "deaf", &trigger(json!({"cue":"hiss","at":[10,1,0],"spatial":{"occlusion":0}})), 800));
+    probe.tick(800, eye, &physics, &terrain).unwrap();
+    let rows = probe.drain(800);
+    // Both are new. The clip is behind the slab, the engine starts beside it.
+    assert_eq!(rows.iter().map(|r| (r.voice.as_str(), r.sample, r.transmission)).collect::<Vec<_>>(), [("a", Some(800), 0.25), ("engine", Some(800), 1.)]);
+    // One tick on, the engine has driven 4 m and is behind the slab too.
+    probe.track(&bank, "late", &trigger(json!({"cue":"hiss","at":[10,1,1]})), 1700);
+    probe.tick(1600, eye, &physics, &terrain).unwrap();
+    let rows = probe.drain(1600);
+    // The budget is two rays: the voice about to start, then the one measured longest ago.
+    assert_eq!(rows.iter().map(|r| r.voice.as_str()).collect::<Vec<_>>(), ["late", "a"]);
+    probe.tick(2400, eye, &physics, &terrain).unwrap();
+    assert_eq!(probe.drain(2400).iter().map(|r| (r.voice.as_str(), r.transmission)).collect::<Vec<_>>(), [("engine", 0.25), ("a", 0.25)]);
+    // Moved back into the open and parked, it is clear again.
+    probe.moved("engine", Some([10., 1., 9.]), [0.; 3], 3000);
+    probe.halt("late", 3000);
+    for tick in 4..8 {
+        probe.tick(tick * 800, eye, &physics, &terrain).unwrap()
+    }
+    let rows = probe.drain(6400);
+    assert!(rows.iter().filter(|r| r.voice == "engine").all(|r| r.transmission == 1.));
+    // The one-second clip and the stopped voice have ended. The engine plays on.
+    for tick in 8..140 {
+        probe.tick(tick * 800, eye, &physics, &terrain).unwrap()
+    }
+    probe.drain(140 * 800);
+    assert_eq!(probe.following(), 1);
+    probe.halt("engine", 140 * 800);
+    assert_eq!((probe.drain(141 * 800).len(), probe.following()), (0, 1));
+    assert_eq!((probe.drain(201 * 800).len(), probe.following()), (0, 0));
+}

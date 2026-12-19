@@ -143,6 +143,7 @@ export function installGameAudio(readMixer,mainUrl,worklet,sealed){
       graph.stream?.node?.port.close()
       for(const [id,node]of graph.meters||[]){
         try{(id==='master'?m.master:m.bus[id]).disconnect(node)}catch{}
+        try{m.placed?.[id]?.disconnect(node)}catch{}
       }
     }
     try{

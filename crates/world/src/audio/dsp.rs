@@ -243,7 +243,11 @@ pub(super) struct Room {
 }
 impl Room {
     pub(super) fn zone() -> Self {
-        Self::new(0.42, 0.45, Lane::Fixed(1.))
+        Self::sized(zone::ROOM, zone::DAMPING)
+    }
+    /// A fully wet return of the given size and damping.
+    pub(super) fn sized(room: f32, damp: f32) -> Self {
+        Self::new(room, damp, Lane::Fixed(1.))
     }
     fn new(room: f32, damp: f32, mix: Lane) -> Self {
         Self {
@@ -451,6 +455,19 @@ impl VoiceDsp {
     }
 }
 
+/// Take a clip another bank of the same config baked, as a live stream's
+/// bank does on the audio thread, where baking would stall the device.
+pub(super) fn adopt(plan: &Plan, samples: &[f32]) -> Result<Clip> {
+    if plan.spec.continuous || samples.len() != 2 * plan.samples as usize || samples.iter().any(|x| !x.is_finite()) {
+        return Err("a clip must hold every frame of a finite graph".into());
+    }
+    let mut levels = Meter::default();
+    let data: Vec<Vec2> = samples.chunks_exact(2).map(|p| vec2(p[0], p[1])).collect();
+    for frame in &data {
+        levels.measure(*frame)
+    }
+    Ok(Clip::new(data, levels.read()))
+}
 pub(super) fn bake(plan: &Plan) -> Result<Clip> {
     if plan.spec.continuous {
         return Err("a continuous graph needs a sample-clock stream".into());

@@ -36,7 +36,7 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem},ba
   m.master.connect(ctx.destination)
   m.master.gain.cancelScheduledValues(0)
   m.master.gain.setValueAtTime(1,0)
-  for(const node of Object.values(m.bus))node.gain.cancelScheduledValues(0)
+  for(const node of [...Object.values(m.bus),...Object.values(m.placed)])node.gain.cancelScheduledValues(0)
   m.startLoops()
   for(const key of listeners){
     const time=when(key.sample)
@@ -46,7 +46,12 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem},ba
       else node.gain.linearRampToValueAtTime(gain,time)
     }
     set(m.master,key.gains?.master??.82)
-    for(const [name,node] of Object.entries(m.bus))set(node,stem&&stem!==name?0:key.gains?.[name]??1)
+    for(const [name,node] of Object.entries(m.bus)){
+      const gain=stem&&stem!==name?0:key.gains?.[name]??1
+      set(node,gain)
+      // 3D voices from the stream take the same bus level.
+      set(m.placed[name],gain)
+    }
     for(const bed of m.beds)set(bed.v.out,bed.level*(1+bed.rise*(key.tension||0)))
   }
   let beats=0

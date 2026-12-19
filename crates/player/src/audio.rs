@@ -75,6 +75,12 @@ impl SoundBank {
     pub fn bind_sample(&mut self, id: &str, wav: &[u8]) -> JsResult<()> {
         self.bank.bind_sample(id, wav).map_err(err)
     }
+    /// Hand this bank the samples `clip` returned in another bank of the
+    /// same config, so a stream on the audio thread never bakes a graph.
+    #[wasm_bindgen(js_name=bindClip)]
+    pub fn bind_clip(&mut self, id: &str, pcm: &[f32]) -> JsResult<()> {
+        self.bank.adopt(id, pcm).map_err(err)
+    }
     pub fn clip(&mut self, id: &str) -> JsResult<Vec<f32>> {
         let clip = self.bank.clip(id).map_err(err)?;
         Ok(clip.interleaved().to_vec())
@@ -112,5 +118,64 @@ impl SoundBank {
             self.stream.schedule(&packet).map_err(err)?;
         }
         self.stream.render(frames, buses).map_err(err)
+    }
+}
+
+/// Occlusion for live play. It follows the positional sounds a running game
+/// starts and measures them against that game's colliders, a few rays each
+/// tick. It reads the game and never changes it, so replays are unaffected.
+#[wasm_bindgen]
+pub struct SoundProbe {
+    bank: Bank,
+    probe: audio::Probe,
+    tick: u32,
+}
+
+#[wasm_bindgen]
+impl SoundProbe {
+    /// Nothing unless the config has graphMix.spatial with occlusion enabled.
+    pub fn open(config: &str) -> JsResult<Option<SoundProbe>> {
+        if config.len() > 262144 {
+            return Err(err("audio config exceeds 256 KiB"));
+        }
+        let audio = world::parse_json(config).map_err(err)?;
+        let bank = Bank::compile(&audio).map_err(err)?;
+        Ok(audio::Probe::live(&bank).map(|probe| Self { bank, probe, tick: 0 }))
+    }
+    /// `sounds` is a JSON array of `{tick, voice?, packet}`: the sound packets
+    /// since the last call, with the name the host gave each one-shot voice.
+    /// Returns `[{voice, obstruction:[transmission, lowpass, portal
+    /// transmission, portal lowpass]}]` for the stream, measured from the
+    /// listener at `x, y, z` in the game's current tick.
+    pub fn measure(&mut self, game: &super::Game, x: f32, y: f32, z: f32, sounds: &str) -> JsResult<String> {
+        if sounds.len() > 262144 {
+            return Err(err("sound packets exceed 256 KiB"));
+        }
+        let state = &game.run.state;
+        if state.tick < self.tick {
+            // A restart, restore or seek. Voices from the old timeline are gone.
+            if let Some(probe) = audio::Probe::live(&self.bank) {
+                self.probe = probe
+            }
+        }
+        self.tick = state.tick;
+        let rows: Vec<serde_json::Value> = world::parse_json(sounds).map_err(err)?;
+        for row in &rows {
+            // A packet this mixer would not play is not a voice to measure.
+            let Ok(e) = serde_json::from_value::<audio::Trigger>(row["packet"].clone()) else {
+                continue;
+            };
+            let tick = row["tick"].as_u64().unwrap_or(u64::from(state.tick)) as u32;
+            let sample = tick.saturating_mul(audio::TICK).saturating_add(e.offset_samples);
+            self.probe.observe(&self.bank, row["voice"].as_str(), &e, sample);
+        }
+        let now = state.tick.saturating_mul(audio::TICK);
+        if let (Some(play), Some(stage)) = (state.host(), game.run.nav.stage.as_ref()) {
+            self.probe.tick(now, [x, y, z], &play.physics, &stage.terrain).map_err(err)?;
+        }
+        let rows = self.probe.drain(now).into_iter().map(|r| {
+            serde_json::json!({"voice":r.voice,"obstruction":[r.transmission,r.lowpass,r.portal_transmission,r.portal_lowpass]})
+        });
+        Ok(serde_json::Value::Array(rows.collect()).to_string())
     }
 }

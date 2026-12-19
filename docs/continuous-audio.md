@@ -106,7 +106,7 @@ The [controlled interruption proof](evidence/worklet-clock.json) ran the actual 
 
 - Use named starts for sustained sound. Automatic ambient and music beds, clip playback cursors and random seeking require finite sources.
 - The stream has its own bounded pool using `graphMix.voices` (1–32). Its aggregate limits are 96 processor units per sample and 12 stereo seconds of delay memory. Lower-priority voices can be stolen. Equal priority preserves the earlier voice. The stream report includes clipping, starts, stops, steals, drops, parameters and per-instance age.
-- The Wasm `SoundBank` offers `stream(json,frames)`, `streamBuses(json,frames)`, `resetStream()` and `streamInspect()`. Schedule absolute 48 kHz samples for a maximum of 4,096 outstanding commands. Render 1–4,096 frames at a time. Separate lanes are frame-major stereo pairs in music, ambient, effects, dialogue and UI order.
+- The Wasm `SoundBank` offers `stream(json,frames)`, `streamBuses(json,frames)`, `resetStream()` and `streamInspect()`. Under [`graphMix.spatial`](spatial-audio.md#reverb) `streamBuses` returns ten stereo lanes a frame instead of five. Schedule absolute 48 kHz samples for a maximum of 4,096 outstanding commands. Render 1–4,096 frames at a time. Separate lanes are frame-major stereo pairs in music, ambient, effects, dialogue and UI order.
 - Live playback requires AudioWorklet on a secure origin, including localhost. It waits for sound activation. Film uses the same Rust stream in bounded offline packets routed directly to Web Audio buses. Device playback never enters authoritative simulation.
 
 

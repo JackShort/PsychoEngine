@@ -273,12 +273,17 @@ export class Mixer {
     room.buffer=impulse
     room.connect(this.master)
     this.bus={}
+    // 3D voices from the Rust stream carry their own zone reverb. They take
+    // each bus's level and skip both room sends.
+    this.placed={}
     this.duck=ctx.createGain()
     this.duck.connect(this.master)
     for(const name of buses){
       const node=ctx.createGain()
       this.bus[name]=node
       node.connect(name==='music'?this.duck:this.master)
+      this.placed[name]=ctx.createGain()
+      this.placed[name].connect(name==='music'?this.duck:this.master)
       if(name==='effects'||name==='music'){
         const wet=ctx.createGain()
         wet.gain.value=clamp(this.config.reverb??.19)*(name==='music'?.7:1)
@@ -292,7 +297,10 @@ export class Mixer {
     if(!this.ctx)return
     const t=this.ctx.currentTime
     this.master.gain.setTargetAtTime(this.prefs.sound?clamp(this.prefs.volume):0,t,.022)
-    for(const name of buses)this.bus[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
+    for(const name of buses){
+      this.bus[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
+      this.placed[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
+    }
     if(!this.prefs.sound)this.stop()
   }
   get playing(){return this.phase==='playing'||this.phase==='replay'}
@@ -584,7 +592,7 @@ export class Mixer {
         if(e.tick>=last&&e.tick-last<mapping.minTicks)continue
         this.lastCue.set(e.kind,e.tick)
       }
-      if(data?.parameter||data?.stop){
+      if(data?.parameter||data?.stop||data?.move){
         if(!this.graphLoad||!this.ctx||!this.prefs.sound)continue
         const control={...data,tick:e.tick,clockTick:tick}
         if(this.graphs)this.graphs.play(null,control,now)
@@ -600,9 +608,14 @@ export class Mixer {
       }
       const delta=(e.tick-tick)/60
       if(delta<-.2){this.late++;this.graphs?.late(data.cue,e.tick);continue}
-      this.play(data.cue,{...data,tick:e.tick,clockTick:tick},now+clamp(.026+delta,.003,.26))
+      this.play(data.cue,{...data,tick:e.tick,clockTick:tick,voice:e.voice},now+clamp(.026+delta,.003,.26))
     }
   }
+  // The linked sound config for a SoundProbe beside the game, once the
+  // graphs are ready, when the bank places sounds in 3D.
+  get occlusion(){return this.graphs?.stream?.wide?this.graphs.stream.config:null}
+  // What that probe measured since the last update.
+  acoustics(rows){if(this.running&&this.prefs.sound)this.graphs?.obstruct(rows)}
   texture(v,parts,t){
     const c=this.ctx
     for(const [i,[type,hz,level,pan,rate,depth]] of parts.entries()){

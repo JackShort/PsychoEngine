@@ -154,6 +154,8 @@ pub(super) struct Graph {
     pub range: f32,
     #[serde(default)]
     pub priority: Option<u8>,
+    #[serde(default)]
+    pub spatial: Emitter,
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub output: Option<String>,
@@ -452,8 +454,28 @@ pub(super) struct Plan {
     pub work: u64,
     pub live_cost: u64,
     pub delay_frames: u32,
+    /// The baked clip of a finite graph, shared by the bank and its streams.
+    pub baked: std::sync::OnceLock<std::sync::Arc<Clip>>,
 }
 impl Plan {
+    /// Bake a finite graph once. A stream on the audio thread then finds
+    /// the clip that the bank baked while loading.
+    /// Use interleaved samples that `clip` returned for this graph in
+    /// another bank. Ignored once this plan has a clip of its own.
+    pub fn adopt(&self, samples: &[f32]) -> Result<()> {
+        if self.baked.get().is_none() {
+            let clip = std::sync::Arc::new(dsp::adopt(self, samples)?);
+            self.baked.get_or_init(|| clip);
+        }
+        Ok(())
+    }
+    pub fn clip(&self) -> Result<std::sync::Arc<Clip>> {
+        if let Some(clip) = self.baked.get() {
+            return Ok(clip.clone());
+        }
+        let clip = std::sync::Arc::new(dsp::bake(self)?);
+        Ok(self.baked.get_or_init(|| clip).clone())
+    }
     pub fn compile(mut spec: Graph, parameters: &BTreeMap<String, Parameter>) -> Result<Self> {
         let n = spec.nodes.len();
         if !(1..=MAX_NODES).contains(&n)
@@ -577,6 +599,7 @@ impl Plan {
             work,
             live_cost,
             delay_frames: delay,
+            baked: Default::default(),
         })
     }
 }
