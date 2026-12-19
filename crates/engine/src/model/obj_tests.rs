@@ -256,6 +256,20 @@ fn malformed_obj_is_rejected_with_the_line_and_never_panics() {
     assert!(convert("m.zip", &mtl("newmtl a\nmap_Kd -s 1\n"), &Value::Null).is_err());
     assert!(convert("m.zip", &mtl("newmtl a\nmap_Kd -bm 1e9 a.png\n"), &Value::Null).is_err());
     assert!(convert("m.zip", &mtl("newmtl\n"), &Value::Null).is_err());
+    // A library is read once however often it is named, and the distinct
+    // names a file lists are counted after splitting, not per statement.
+    let library = "newmtl a\nKd 1 0 0\n".repeat(64);
+    let repeated = format!("{}usemtl a\n{base}f 1 2 3\n", format!("mtllib{}\n", " m.mtl ./m.mtl".repeat(140)).repeat(16));
+    let package = convert(
+        "m.zip",
+        &archive(&[("m.obj", repeated.as_bytes()), ("m.mtl", library.as_bytes())]),
+        &Value::Null,
+    )
+    .unwrap();
+    assert_eq!(package.report["materials"], json!(["a"]));
+    let many = format!("mtllib {}\n{base}f 1 2 3\n", (0..17).map(|i| format!("l{i}.mtl")).collect::<Vec<_>>().join(" "));
+    let error = format!("{:#}", convert("many.obj", many.as_bytes(), &Value::Null).err().unwrap());
+    assert!(error.contains("more than 16 material libraries"), "{error}");
     // Unlinked maps, spectral colours and unknown statements degrade to warnings.
     let lenient = convert(
         "m.zip",

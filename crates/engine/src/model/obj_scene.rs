@@ -738,26 +738,44 @@ impl Source {
             ));
         }
         let mut library_data = BTreeMap::new();
+        // Each library is read once, and at most MAX_LIBRARIES of them, however
+        // many names the statements list or repeat.
+        let mut names = Vec::new();
+        let mut members = BTreeSet::new();
         for reference in &mesh.libraries {
             // A filename may contain spaces. Otherwise the statement lists several.
-            let names = if lookup(files, file, reference).is_some() {
+            let listed = if lookup(files, file, reference).is_some() {
                 vec![reference.as_str()]
             } else {
                 reference.split_whitespace().collect()
             };
-            for name in names {
-                let Some(bytes) = lookup(files, file, name) else {
-                    self.warnings.insert(format!(
-                        "Material library {} is missing from the archive. Import a ZIP with the MTL and its textures.",
-                        short(name)
-                    ));
+            for name in listed {
+                if names.contains(&name) {
                     continue;
-                };
-                let parent = FilePath::new(file).parent().unwrap_or(FilePath::new(""));
-                let path = parent.join(name.replace('\\', "/"));
-                let path = path.to_str().unwrap_or(file).to_string();
-                library(bytes, &path, &mut library_data, &mut self.warnings)?;
+                }
+                ensure!(
+                    names.len() < MAX_LIBRARIES,
+                    "the OBJ names more than {MAX_LIBRARIES} material libraries"
+                );
+                names.push(name);
             }
+        }
+        for name in names {
+            let Some(bytes) = lookup(files, file, name) else {
+                self.warnings.insert(format!(
+                    "Material library {} is missing from the archive. Import a ZIP with the MTL and its textures.",
+                    short(name)
+                ));
+                continue;
+            };
+            // Two spellings can resolve to the same archive member.
+            if !members.insert(bytes.as_ptr()) {
+                continue;
+            }
+            let parent = FilePath::new(file).parent().unwrap_or(FilePath::new(""));
+            let path = parent.join(name.replace('\\', "/"));
+            let path = path.to_str().unwrap_or(file).to_string();
+            library(bytes, &path, &mut library_data, &mut self.warnings)?;
         }
         let used = mesh
             .faces
