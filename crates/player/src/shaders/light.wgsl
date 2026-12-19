@@ -22,35 +22,53 @@ fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,age:u32)->vec4u{
    let packed=select(0u,1u,valid>.5)|((rays&0x7FFFu)<<1u)|(min(age,65535u)<<16u);
    return vec4u(bitcast<u32>(pos.x),bitcast<u32>(pos.y),bitcast<u32>(pos.z),packed);
 }
+// `kind` is the lamp's packed shape when it shades as one (area.wgsl), or
+// zero for a point.
 struct Incident{
-    wi:vec3f, radiance:vec3f, cosine:f32,
+    wi:vec3f, radiance:vec3f, cosine:f32, kind:u32,
 }
 // Light from one lamp. Every caller shares this one body, so the shadow
 // lookup is compiled into a shader once. `mode` 0 is a surface lit on the
 // side `n` faces, with the lookup leaning along `side`. 1 is a fibre or a
 // thin card, lit from either side, the lookup leaning towards the lamp. 2 is
 // the side `side` names, whichever way the surface turns to the lamp. Modes
-// 1 and 2 keep the sign of the cosine against `side`.
+// 1 and 2 keep the sign of the cosine against `side`. Adding 8 asks for the
+// plain shadow comparison, for probe updates. A rectangle or tube returns
+// the direction and radiance that reproduce its irradiance.
 fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{
     let light=lights[index];
     var result:Incident;
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
-    if dd>=sq(light.pos_radius.w)||dd<.000001||(mode==0u&&dot(d,n)<=0.){return result;}
-    let wi=d*inverseSqrt(dd);
-    let flux=source_power(light,wi,dd);
+    let shape=(mode&3u);
+    let plain=shape==0u;
+    let kind=select(0u,lamp_kind(light),(f.shading.x&AREA_BIT)!=0u);
+    if dd>=sq(light.pos_radius.w)||dd<.000001{return result;}
+    var wi=vec3f(0.);
+    var flux=vec3f(0.);
+    if kind==1u||kind==2u{
+        let area=area_light(lamp_area(light),p,n,plain);
+        if area.w<=0.{return result;}
+        wi=area.xyz;
+        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/sq(light.pos_radius.w)))*area.w);
+    }else{
+        if plain&&dot(d,n)<=0.{return result;}
+        wi=d*inverseSqrt(dd);
+        flux=source_power(light,wi,dd);
+    }
     if all(flux<=vec3f(0.)){return result;}
     let facing=dot(wi,side);
-    let transmittance=local_visibility(index,light,p,select(side,-side,mode==1u&&facing<0.));
+    let transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u);
     if transmittance<=0.{return result;}
-    return Incident(wi,flux*transmittance,select(facing,sat(dot(wi,n)),mode==0u));
+    return Incident(wi,flux*transmittance,select(facing,sat(dot(wi,n)),plain),kind);
 }
 fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
+// Probe updates take the plain comparison: they average many directions.
 fn lamps(p:vec3f,n:vec3f)->vec3f{
    if f.counts.z==0u{return vec3f(0.);}
    var total=vec3f(0.);
    let list=lamp_list(p);
    for(var i=0u;i<list.count;i++){
-      let sample=local_light(lamp_at(list,i),p,n,n);
+      let sample=lamp_sample(lamp_at(list,i),p,n,n,8u);
       total+=sample.radiance*sample.cosine;
    }
    return total;

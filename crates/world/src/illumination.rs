@@ -30,6 +30,76 @@ impl Spot {
     }
 }
 
+/// The emitting surface. Without one a light is a point. A sphere keeps
+/// the point's shading and softens mapped shadows with its radius. A
+/// rectangle and a tube are area lights. Sizes are metres, independent of
+/// the transform's scale. A rectangle spans local X by local Y and emits
+/// from one side, towards local -Z. A tube lies along local X.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Source {
+    Sphere { radius: f32 },
+    Rect { width: f32, height: f32 },
+    Tube { length: f32, #[serde(default)] radius: f32 },
+}
+impl Source {
+    /// Farthest point of the source from its centre, in metres.
+    pub fn reach(&self) -> f32 {
+        match *self {
+            Self::Sphere { radius } => radius,
+            Self::Rect { width, height } => 0.5 * width.hypot(height),
+            Self::Tube { length, radius } => 0.5 * length + radius,
+        }
+    }
+    /// Radius of the disc or sphere that the soft shadow filter assumes:
+    /// a rectangle's disc of equal area, a tube's half length plus radius.
+    pub fn penumbra_radius(&self) -> f32 {
+        match *self {
+            Self::Sphere { radius } => radius,
+            Self::Rect { width, height } => (width * height / std::f32::consts::PI).sqrt(),
+            Self::Tube { length, radius } => 0.5 * length + radius,
+        }
+    }
+    pub fn area(&self) -> bool {
+        !matches!(self, Self::Sphere { .. })
+    }
+    /// Problem with this source on a light of `range` metres, if any.
+    pub fn check(&self, range: f32, spot: bool) -> std::result::Result<(), &'static str> {
+        let size = |v: f32| (0.01..=20.).contains(&v);
+        let ok = match *self {
+            Self::Sphere { radius } => (0.001..=2.).contains(&radius),
+            Self::Rect { width, height } => size(width) && size(height),
+            Self::Tube { length, radius } => size(length) && (0.0..=1.).contains(&radius),
+        };
+        if !ok {
+            return Err("Use a sphere radius of 0.001–2 m, rectangle sides of 0.01–20 m, or a tube 0.01–20 m long with a radius of 0–1 m");
+        }
+        if spot && self.area() {
+            return Err("A rectangle or tube light cannot also be a spot");
+        }
+        if self.reach() >= range {
+            return Err("The light's radius must reach past its source");
+        }
+        Ok(())
+    }
+    fn interpolate(&self, old: &Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        match (old, self) {
+            (Self::Sphere { radius: a }, Self::Sphere { radius: b }) => Self::Sphere { radius: mix(*a, *b) },
+            (Self::Rect { width: a, height: c }, Self::Rect { width: b, height: d }) => {
+                Self::Rect { width: mix(*a, *b), height: mix(*c, *d) }
+            }
+            (Self::Tube { length: a, radius: c }, Self::Tube { length: b, radius: d }) => {
+                Self::Tube { length: mix(*a, *b), radius: mix(*c, *d) }
+            }
+            _ => self.clone(),
+        }
+    }
+}
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct LightEdit {
@@ -39,6 +109,9 @@ pub struct LightEdit {
     pub spot: Option<Spot>,
     pub point: bool,
     pub scattering: Option<f32>,
+    /// A source replaces the current one. `null` returns to a point.
+    #[serde(deserialize_with = "present")]
+    pub source: Option<Option<Source>>,
 }
 impl Light {
     /// Visibility algorithms belong to the renderer. Keep the authored mode in
@@ -61,8 +134,14 @@ impl Light {
             } else {
                 c.spot.or_else(|| self.spot.clone())
             },
+            source: c.source.unwrap_or_else(|| self.source.clone()),
             ..self.clone()
         };
+        if let Some(s) = &next.source
+            && let Err(message) = s.check(next.radius, next.spot.is_some())
+        {
+            return Err(format!("invalid Light source. {message}").into());
+        }
         if next.scattering.is_some_and(|g| !(0.0..=4.).contains(&g))
             || !valid_color(&next.color)
             || !(0.1..=100.).contains(&next.radius)
@@ -76,6 +155,9 @@ impl Light {
     }
     pub fn interpolate(&self, old: &Self, t: f32) -> Self {
         let mut value = self.clone();
+        if let (Some(n), Some(o)) = (&mut value.source, &old.source) {
+            *n = n.interpolate(o, t);
+        }
         value.radius = old.radius + (self.radius - old.radius) * t;
         value.lumens = old.lumens + (self.lumens - old.lumens) * t;
         if let (Some(n), Some(o)) = (&mut value.spot, &old.spot) {
@@ -161,5 +243,40 @@ mod tests {
         })
         .unwrap();
         assert!(new.spot.is_none());
+    }
+    #[test]
+    fn sources_validate_edit_and_interpolate() {
+        let mut lamp: Light = serde_json::from_value(
+            json!({"color":"#ffffff","radius":4,"lumens":800,"source":{"kind":"rect","width":1.2,"height":0.4}}),
+        )
+        .unwrap();
+        assert_eq!(lamp.source, Some(Source::Rect { width: 1.2, height: 0.4 }));
+        let tube: Source = serde_json::from_value(json!({"kind":"tube","length":1})).unwrap();
+        assert_eq!(tube, Source::Tube { length: 1., radius: 0. });
+        for bad in [
+            json!({"kind":"rect","width":0,"height":1}),
+            json!({"kind":"sphere","radius":3}),
+            json!({"kind":"tube","length":2,"radius":2}),
+        ] {
+            let source: Source = serde_json::from_value(bad).unwrap();
+            assert!(source.check(4., false).is_err());
+        }
+        assert!(serde_json::from_value::<Source>(json!({"kind":"disc","radius":1})).is_err());
+        assert!(serde_json::from_value::<Source>(json!({"kind":"rect","width":1,"height":1,"depth":1})).is_err());
+        // An area light cannot be a spot and its range must reach past it.
+        let spot = json!({"spot":{"inner":10,"outer":20}});
+        assert!(lamp.edit(serde_json::from_value(spot).unwrap()).is_err());
+        assert!(lamp.edit(serde_json::from_value(json!({"radius":0.5})).unwrap()).is_err());
+        assert_eq!(lamp.radius, 4.);
+        let old = lamp.clone();
+        lamp.edit(serde_json::from_value(json!({"source":{"kind":"rect","width":2.2,"height":0.6}})).unwrap()).unwrap();
+        assert_eq!(lamp.interpolate(&old, 0.5).source, Some(Source::Rect { width: 1.7, height: 0.5 }));
+        lamp.edit(serde_json::from_value(json!({"source":null})).unwrap()).unwrap();
+        assert!(lamp.source.is_none());
+        lamp.edit(serde_json::from_value(json!({"source":{"kind":"sphere","radius":0.1},"spot":{"inner":10,"outer":20}})).unwrap()).unwrap();
+        assert_eq!(lamp.source.as_ref().map(Source::penumbra_radius), Some(0.1));
+        // An edit without a source keeps it.
+        lamp.edit(serde_json::from_value(json!({"lumens":10})).unwrap()).unwrap();
+        assert!(lamp.source.is_some());
     }
 }

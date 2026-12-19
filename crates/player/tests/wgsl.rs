@@ -45,4 +45,10 @@ fn validate_shaders() {
             );
         }
     }
+    // Depth copies between local shadow tiles stand alone, unlinked.
+    let code = shader("local_blit");
+    let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("local_blit\n{}", e.emit_to_string(&code)));
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("local_blit\n{}\n{e:?}", e.emit_to_string(&code)));
 }

@@ -355,6 +355,7 @@ impl LiveInspector {
                     tex(22, &s.dome.view),
                     tex(32, &t.reflection_map.view),
                     tex(33, &s.local.image.view),
+                    buf(44, &s.local.book),
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);

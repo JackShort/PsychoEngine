@@ -265,6 +265,8 @@ pub struct Light {
     #[serde(default,skip_serializing_if="Option::is_none")] pub spot:Option<crate::illumination::Spot>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub shadow:Option<crate::illumination::Shadow>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub scattering:Option<f32>,
+    /// Size and shape of the emitter. A point light without one.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub source:Option<crate::illumination::Source>,
     /// Optional source of the switch and the lamp mesh to drive with it.
     #[serde(default,rename="whenComplete",skip_serializing_if="Option::is_none")] pub when_complete:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub emissive:Option<String>,
@@ -421,6 +423,7 @@ impl Project {
                 }
                 check(l.scattering.is_none_or(|g|(0.0..=4.).contains(&g)),"light.scattering",id,"Use an in-scattering gain in 0–4");
                 check(l.spot.as_ref().is_none_or(|s|s.valid()),"light.spot",id,"Use a nonzero local direction and 0 ≤ inner < outer ≤ 89 degrees");
+                if let Some(Err(message))=l.source.as_ref().map(|s|s.check(l.radius,l.spot.is_some())){check(false,"light.source",id,message)}
                 check(valid_color(&l.color)&&(0.1..=100.).contains(&l.radius)&&(0.0..=200000.).contains(&l.lumens),"light.range",id,"Invalid light units");
             }
             if let Some(d)=&c.collider{check(d.radius>0.&&d.radius<=40.,"collider.radius",id,"Radius outside (0,40]")}

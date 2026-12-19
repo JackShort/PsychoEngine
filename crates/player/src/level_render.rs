@@ -63,7 +63,7 @@ impl Renderer {
         let transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {
-            local:local_shadow::Atlas::new(d,project,self.compact),
+            local:local_shadow::Atlas::new(d,project,self.tier),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
             lamps:crate::lamps::Lamps::new(project),

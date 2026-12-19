@@ -1,18 +1,71 @@
-//! Reuse a local shadow only with the current projection and casters.
-//! A missing or stale face always falls back to proxy visibility.
-use art::{scene::Radiance, *};
+//! Paged local shadow views. Every mapped light face that the camera can see
+//! asks for a square tile of one depth atlas, sized by the light's projected
+//! size on screen. A tile keeps its depth while the face's projection and
+//! static casters stay the same. Rigged actors draw over a cached copy of
+//! the static depth each frame, so a walking figure does not redraw the room
+//! around it. A face without a tile, or with a stale one, falls back to proxy
+//! visibility: a stale image never leaves a dark patch behind a moved caster.
+use art::{scene::{Radiance, SHAPE_RECT}, *};
 use serde_json::{Value, json};
 use world::illumination::Shadow;
 use crate::lighting::clusters::MAX_LAMPS;
+use crate::tier::Tier;
+use std::collections::BTreeSet;
 
-pub const CAPACITY: usize = 12;
+/// Faces mirrored into the fixed layers of the public plugin ABI.
+pub const LEGACY: usize = 12;
+/// Timestamp pairs: static depth, composition and the plugin copy.
 pub const UPDATES: usize = 3;
+/// Views the shader can read in one frame.
+pub const VIEWS: usize = 512;
+/// Face entries of every lamp, two 16-bit view numbers per word.
+pub const FACE_ROWS: usize = MAX_LAMPS * 6 / 8;
+
+/// Atlas and update limits of one graphics profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Budget {
+    /// Largest atlas edge in texels.
+    pub edge: u32,
+    pub largest: u32,
+    pub smallest: u32,
+    /// Tile edge used to size the atlas to the project's mapped faces.
+    pub preferred: u32,
+    /// Texels across a face per pixel of the light's projected radius.
+    pub detail: f32,
+    /// Faces whose static casters may be drawn in one frame.
+    pub statics: usize,
+    /// Faces that may restore their static depth and draw actors in one frame.
+    pub composed: usize,
+    /// Edge and layers of the copy that plugins read.
+    pub legacy: (u32, usize),
+}
+impl Budget {
+    pub fn new(tier: Tier) -> Self {
+        match tier {
+            Tier::Standard => Self { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1., statics: 4, composed: 24, legacy: (256, 12) },
+            Tier::Compact => Self { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, composed: 8, legacy: (128, 6) },
+            Tier::Mobile => Self { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, composed: 4, legacy: (128, 6) },
+        }
+    }
+    pub fn levels(&self) -> usize {
+        (self.largest / self.smallest).trailing_zeros() as usize + 1
+    }
+    /// Atlas edge for `faces` mapped views: room for half of them at the
+    /// preferred size, as the camera seldom sees every face of a light, at
+    /// least one largest tile and at most the profile's edge.
+    pub fn atlas(&self, faces: usize) -> u32 {
+        let texels = faces as f64 * (self.preferred as f64).powi(2) / 2.;
+        (texels.sqrt().ceil() as u32).next_power_of_two().clamp(self.largest, self.edge)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Caster {
     pub center: Vec3,
     pub radius: f32,
     pub stamp: u64,
 }
+/// What a static draw must match to be reused.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Key {
     pub lamp: usize,
@@ -20,41 +73,172 @@ pub struct Key {
     pub clip: Mat4,
     pub group: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub level: u8,
+    pub x: u32,
+    pub y: u32,
+    pub size: u32,
+}
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub key: Key,
     pub axis: Vec3,
     pub range: f32,
     pub half: f32,
+    pub near: f32,
     pub importance: f32,
-    pub slot: usize,
+    pub want: u8,
+    pub tile: Option<Tile>,
     pub age: u32,
+    /// The shader reads this face's tile this frame.
     pub valid: bool,
+    /// Rigged actors overlap the face this frame.
+    pub actors: bool,
+    /// Static depth held by the cache tile.
+    drawn: Option<Key>,
+    /// Static depth under the atlas tile, and whether actors are drawn over it.
+    shown: Option<Key>,
+    shown_actors: bool,
+    seen: u64,
+    pub state: State,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Proxy,
+    Cached,
+    Updated,
+    Composed,
+}
+/// One face to draw this frame. `slot` names its pose uniform.
+#[derive(Clone, Copy, Debug)]
+pub struct Draw {
+    pub slot: usize,
+    pub tile: Tile,
+    pub clip: Mat4,
+    pub axis: Vec3,
+    pub actors: bool,
+}
+/// The view of the camera that decides which faces matter.
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub clip: Mat4,
+    /// Focal length in pixels.
+    pub focal: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct View {
+    pub clip: Mat4,
+    /// Atlas UV origin and size.
+    pub rect: Vec4,
+    /// Tile texels, near and far planes, tangent of the half angle.
+    pub lens: Vec4,
+}
+/// The shader's directory of views. Matches `LampBook` in sources.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Book {
+    pub faces: [[u32; 4]; FACE_ROWS],
+    pub views: [View; VIEWS],
+}
+pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
+/// Bytes of the book that a frame with `views` views must upload.
+pub fn book_bytes(views: usize) -> usize {
+    FACE_ROWS * 16 + views * std::mem::size_of::<View>()
+}
+
+/// Quadtree buddy allocation of square tiles. Each level halves the edge.
+pub struct Tiles {
+    largest: u32,
+    free: Vec<BTreeSet<(u32, u32)>>,
+}
+impl Tiles {
+    pub fn new(edge: u32, largest: u32, levels: usize) -> Self {
+        let mut free = vec![BTreeSet::new(); levels];
+        for y in (0..edge).step_by(largest as usize) {
+            for x in (0..edge).step_by(largest as usize) {
+                free[0].insert((y, x));
+            }
+        }
+        Self { largest, free }
+    }
+    fn size(&self, level: usize) -> u32 {
+        self.largest >> level
+    }
+    /// The first free tile of `level`, splitting the smallest larger block.
+    pub fn take(&mut self, level: usize) -> Option<Tile> {
+        let mut k = (0..=level).rev().find(|&k| !self.free[k].is_empty())?;
+        let (y, x) = self.free[k].pop_first()?;
+        while k < level {
+            k += 1;
+            let s = self.size(k);
+            self.free[k].extend([(y, x + s), (y + s, x), (y + s, x + s)]);
+        }
+        Some(Tile { level: level as u8, x, y, size: self.size(level) })
+    }
+    /// Return a tile, merging it with free siblings into their parent.
+    pub fn give(&mut self, tile: Tile) {
+        let (mut level, mut x, mut y) = (tile.level as usize, tile.x, tile.y);
+        while level > 0 {
+            let s = self.size(level);
+            let (px, py) = (x / (2 * s) * (2 * s), y / (2 * s) * (2 * s));
+            let others = [(py, px), (py, px + s), (py + s, px), (py + s, px + s)]
+                .into_iter()
+                .filter(|&b| b != (y, x))
+                .collect::<Vec<_>>();
+            if !others.iter().all(|b| self.free[level].contains(b)) {
+                break;
+            }
+            for b in others {
+                self.free[level].remove(&b);
+            }
+            (level, x, y) = (level - 1, px, py);
+        }
+        self.free[level].insert((y, x));
+    }
+    pub fn free_texels(&self) -> u64 {
+        self.free.iter().enumerate().map(|(k, f)| f.len() as u64 * (self.size(k) as u64).pow(2)).sum()
+    }
+}
+
 pub struct Plan {
     pub ids: Vec<(String, Shadow)>,
-    pub capacity: usize,
-    pub budget: usize,
-    pub resolution: u32,
+    pub budget: Budget,
+    pub edge: u32,
+    /// Mapped faces the project can request at most.
+    pub faces: usize,
+    tiles: Tiles,
+    /// Every face with state: this frame's requests first, by importance,
+    /// then parked faces that keep their tile until the space is needed.
     pub entries: Vec<Entry>,
-    pub updates: Vec<Entry>,
-    pub slots: [[u32; 4]; MAX_LAMPS],
-    pub matrices: [Mat4; CAPACITY],
+    /// Static depth draws, then compositions, of this frame.
+    pub updates: Vec<Draw>,
+    pub compositions: Vec<Draw>,
+    /// Draw slots in use this frame.
+    pub slots_used: usize,
+    /// Whether static depth is cached apart from the atlas.
+    pub cache: bool,
+    /// 0 proxy, 1 map and 2 unshadowed, per lamp.
+    pub modes: [u8; MAX_LAMPS],
+    pub book: Box<Book>,
+    pub views: usize,
     pub requested: usize,
     pub hits: usize,
     pub generation: u64,
-    previous: Vec<Entry>,
-    pool: Vec<Entry>,
+    /// Plugin copy: the face in each layer and the layers to copy this frame.
+    pub legacy: Vec<Option<(usize, u32)>>,
+    pub exports: Vec<(usize, Tile, Mat4)>,
+    pub legacy_matrices: [Mat4; LEGACY],
+    pub legacy_slots: [[u8; 6]; MAX_LAMPS],
+    /// Lamps and faces skipped for lying outside the view.
+    pub culled: usize,
+    pub evicted: usize,
 }
 fn face_axis(k: u32) -> Vec3 {
-    [
-        Vec3::X,
-        Vec3::NEG_X,
-        Vec3::Y,
-        Vec3::NEG_Y,
-        Vec3::Z,
-        Vec3::NEG_Z,
-    ][k as usize]
+    [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z][k as usize]
 }
 // A sphere can touch a 90-degree cube face only if its center
 // lies within one radius of all four inward planes. The padded
@@ -65,192 +249,430 @@ fn touches_face(q: Vec3, r: f32, face: usize) -> bool {
     let across = q[(i + 1) % 3].abs().max(q[(i + 2) % 3].abs());
     along + std::f32::consts::SQRT_2 * r >= across
 }
-fn projection(origin: Vec3, axis: Vec3, half: f32, range: f32) -> Mat4 {
-    let up = if axis.y.abs() > 0.99 {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    };
-    let near = (range * 0.0007).clamp(0.012, 0.055);
-    Mat4::perspective_rh(2. * half, 1., near, range) * Mat4::look_to_rh(origin, axis, up)
+/// Whether a cube face of a one-sided rectangle with this normal can see
+/// anything in front of it: the most frontal corner of its pyramid.
+fn faces_front(axis: Vec3, normal: Vec3) -> bool {
+    let (u, v) = (axis.any_orthonormal_vector(), axis.cross(axis.any_orthonormal_vector()));
+    axis.dot(normal) + u.dot(normal).abs() + v.dot(normal).abs() > 0.
 }
+fn near_plane(range: f32) -> f32 {
+    (range * 0.0007).clamp(0.012, 0.055)
+}
+fn projection(origin: Vec3, axis: Vec3, half: f32, range: f32) -> Mat4 {
+    let up = if axis.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    Mat4::perspective_rh(2. * half, 1., near_plane(range), range) * Mat4::look_to_rh(origin, axis, up)
+}
+/// Whether a sphere touches the frustum of a WebGPU clip matrix.
+fn visible(clip: &Mat4, center: Vec3, radius: f32) -> bool {
+    let r = |i: usize| clip.row(i);
+    let planes = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)];
+    planes.iter().all(|p| {
+        let n = p.truncate().length().max(1e-12);
+        (p.truncate().dot(center) + p.w) / n >= -radius
+    })
+}
+/// One face that the camera can see, before allocation.
+struct Request {
+    key: Key,
+    axis: Vec3,
+    range: f32,
+    half: f32,
+    importance: f32,
+    want: u8,
+    actors: bool,
+}
+
 impl Plan {
-    pub fn new(ids: Vec<(String, Shadow)>, compact: bool) -> Self {
-        let count = ids.iter().filter(|v| v.1 == Shadow::Map).count();
-        let capacity = (6 * count).min(if compact { 6 } else { CAPACITY });
-        let budget = capacity.min(if compact { 2 } else { UPDATES });
+    /// `ids` lists every Light entity, each mapped one with six faces.
+    #[cfg(test)]
+    pub fn new(ids: Vec<(String, Shadow)>, tier: Tier) -> Self {
+        let faces = 6 * ids.iter().filter(|v| v.1 == Shadow::Map).count();
+        Self::with_faces(ids, tier, faces)
+    }
+    /// `faces` counts the mapped faces the project can request at most,
+    /// which sizes the atlas and the plugin layers.
+    pub fn with_faces(ids: Vec<(String, Shadow)>, tier: Tier, faces: usize) -> Self {
+        let budget = Budget::new(tier);
+        let edge = if faces == 0 { 1 } else { budget.atlas(faces) };
+        let legacy = faces.min(budget.legacy.1);
         Self {
             ids,
-            capacity,
             budget,
-            resolution: if capacity == 0 {
-                1
-            } else if compact {
-                128
-            } else {
-                256
-            },
+            edge,
+            faces,
+            tiles: Tiles::new(edge, budget.largest.min(edge), budget.levels()),
             entries: vec![],
             updates: vec![],
-            previous: vec![],
-            pool: vec![],
-            slots: [[0; 4]; MAX_LAMPS],
-            matrices: [Mat4::IDENTITY; CAPACITY],
+            compositions: vec![],
+            slots_used: 0,
+            cache: false,
+            modes: [0; MAX_LAMPS],
+            book: bytemuck::zeroed_box(),
+            views: 0,
             requested: 0,
             hits: 0,
             generation: 0,
+            legacy: vec![None; legacy],
+            exports: vec![],
+            legacy_matrices: [Mat4::IDENTITY; LEGACY],
+            legacy_slots: [[0; 6]; MAX_LAMPS],
+            culled: 0,
+            evicted: 0,
         }
     }
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.previous.clear();
-        self.updates.clear()
+    /// Draw slots that one frame may need.
+    pub fn slots(&self) -> usize {
+        if self.faces == 0 { 0 } else { self.budget.statics + self.budget.composed }
     }
+    /// Forget every depth image. Tiles return to the allocator.
+    pub fn clear(&mut self) {
+        for e in self.entries.drain(..) {
+            if let Some(t) = e.tile {
+                self.tiles.give(t);
+            }
+        }
+        self.updates.clear();
+        self.compositions.clear();
+        self.legacy.iter_mut().for_each(|l| *l = None);
+    }
+    fn reset_frame(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.modes = [0; MAX_LAMPS];
+        self.book.faces = [[0; 4]; FACE_ROWS];
+        self.legacy_slots = [[0; 6]; MAX_LAMPS];
+        self.views = 0;
+        self.requested = 0;
+        self.hits = 0;
+        self.culled = 0;
+        self.evicted = 0;
+        self.slots_used = 0;
+        self.updates.clear();
+        self.compositions.clear();
+        self.exports.clear();
+    }
+    /// Plan one frame. `wind` invalidates every static draw, as wind moves
+    /// terrain cards. `maps` false keeps every tile but has the shader use
+    /// proxies, for measurement. `plugins` asks for the plugin copy.
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &mut self,
         lamps: &[Radiance],
-        eye: Vec3,
-        forward: Vec3,
+        camera: &Camera,
         casters: &[Caster],
-        dynamic: bool,
+        actors: &[Caster],
+        wind: bool,
         overrides: bool,
         skip: bool,
+        maps: bool,
+        plugins: bool,
     ) {
-        self.generation = self.generation.wrapping_add(1);
-        self.slots.fill([0; 4]);
-        self.requested = 0;
-        self.hits = 0;
-        self.updates.clear();
-        self.pool.clear();
+        self.reset_frame();
         if overrides || skip {
             self.clear();
             return;
         }
-        std::mem::swap(&mut self.entries, &mut self.previous);
-        self.entries.clear();
+        let mut requests = self.requests(lamps, camera, casters, actors, wind);
+        if !maps {
+            requests.clear();
+        }
+        self.requested = requests.len();
+        requests.sort_by(|l, r| r.importance.total_cmp(&l.importance));
+        self.allocate(requests);
+        self.schedule();
+        if plugins {
+            self.export();
+        }
+    }
+    fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool) -> Vec<Request> {
+        let mut out = vec![];
+        let tiles = self.budget.levels();
         for (k, ((_, mode), light)) in self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate() {
             if *mode == Shadow::None {
-                self.slots[k][2] = 2;
+                self.modes[k] = 2;
                 continue;
             }
             if *mode != Shadow::Map || light.color_watts[3] <= 0. {
                 continue;
             }
-            self.slots[k][2] = 1;
+            self.modes[k] = 1;
             let pos = Vec4::from_array(light.pos_radius);
             let range = pos.w;
             let origin = pos.truncate();
-            let delta = origin - eye;
+            let delta = origin - camera.eye;
             let distance = delta.length();
             let spot = light.cone[0] > 0.;
             let power = (1. + light.color_watts[3]).ln();
             let coverage = (range / (distance + range * 0.25)).min(2.);
-            let importance =
-                power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(forward));
-            let mut stamps = [if dynamic { self.generation } else { 0 }; 6];
-            for c in casters {
-                let offset = c.center - origin;
-                let r = c.radius + 0.001;
-                if offset.length_squared() > (r + range).powi(2) {
-                    continue;
-                }
-                if spot {
-                    stamps[0] = stamps[0].wrapping_mul(1099511628211) ^ c.stamp;
-                } else {
-                    for (face, group) in stamps.iter_mut().enumerate() {
-                        if touches_face(offset, r, face) {
-                            *group = group.wrapping_mul(1099511628211) ^ c.stamp;
+            let importance = power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(camera.forward));
+            // Texels a face needs to match the screen's detail near the light.
+            let pixels = camera.focal * range / distance.max(0.5 * range);
+            let texels = (self.budget.detail * pixels).max(1.);
+            let want = ((self.budget.largest as f32 / texels).log2().round().max(0.) as usize).min(tiles - 1) as u8;
+            let mut stamps = [if wind { self.generation } else { 0 }; 6];
+            let mut moving = [false; 6];
+            for (list, actor) in [(casters, false), (actors, true)] {
+                for c in list {
+                    let offset = c.center - origin;
+                    let r = c.radius + 0.001;
+                    if offset.length_squared() > (r + range).powi(2) {
+                        continue;
+                    }
+                    for face in 0..if spot { 1 } else { 6 } {
+                        if spot || touches_face(offset, r, face) {
+                            if actor {
+                                moving[face] = true;
+                            } else {
+                                stamps[face] = stamps[face].wrapping_mul(1099511628211) ^ c.stamp;
+                            }
                         }
                     }
                 }
             }
+            let rect = light.shape_kind() == SHAPE_RECT;
+            let normal = Vec3::from_slice(&light.direction[..3]);
             for face in 0..if spot { 1 } else { 6 } {
                 let (axis, half) = if spot {
                     let axis = Vec4::from_array(light.direction);
-                    (
-                        axis.truncate().normalize_or_zero(),
-                        axis.w.clamp(0., 1.).acos().clamp(0.001, 1.557),
-                    )
+                    (axis.truncate().normalize_or_zero(), axis.w.clamp(0., 1.).acos().clamp(0.001, 1.557))
                 } else {
                     (face_axis(face), std::f32::consts::FRAC_PI_4)
                 };
-                if axis.length_squared() < 0.5 || range <= 0.055 {
+                if axis.length_squared() < 0.5 || range <= 0.055 || (rect && !faces_front(axis, normal)) {
                     continue;
                 }
-                let clip = projection(origin, axis, half, range);
-                let key = Key {
-                    lamp: k,
-                    face,
-                    clip,
-                    group: stamps[face as usize],
-                };
-                let prev = self
-                    .previous
-                    .iter()
-                    .find(|e| e.key.lamp == k && e.key.face == face);
-                let face_direction = (forward * (distance + range * 0.5) - delta).normalize_or_zero();
+                let reach = range * (1.25 - half.max(0.9553).cos()).sqrt().max(0.5);
+                if !visible(&camera.clip, origin + axis * 0.5 * range, reach) {
+                    self.culled += 1;
+                    continue;
+                }
+                let key = Key { lamp: k, face, clip: projection(origin, axis, half, range), group: stamps[face as usize] };
+                let prev = self.entries.iter().find(|e| e.key.lamp == k && e.key.face == face && e.seen + 1 == self.generation);
+                let face_direction = (camera.forward * (distance + range * 0.5) - delta).normalize_or_zero();
                 let starved = prev.is_some_and(|e| !e.valid);
                 let score = importance
                     * (1.3 + axis.dot(face_direction))
                     * if starved { 1.18 } else if prev.is_some() { 1.1 } else { 1. };
-                let valid = prev.is_some_and(|e| e.valid && e.key == key);
-                self.pool.push(Entry {
-                    key,
-                    axis,
-                    range,
-                    half,
-                    importance: score,
-                    slot: prev.map_or(CAPACITY, |e| e.slot),
-                    age: if valid {
-                        prev.unwrap().age.saturating_add(1)
-                    } else {
-                        0
-                    },
-                    valid,
-                });
+                out.push(Request { key, axis, range, half, importance: score, want, actors: moving[face as usize] });
             }
         }
-        self.requested = self.pool.len();
-        self.pool
-            .sort_by(|l, r| r.importance.total_cmp(&l.importance));
-        // Keep physical face assignment stable even when the ranking changes.
-        let mut used = [false; CAPACITY];
-        self.entries
-            .extend(self.pool.iter().copied().take(self.capacity));
-        for e in &self.entries {
-            if e.slot < self.capacity {
-                used[e.slot] = true;
+        out
+    }
+    /// Carry state over to this frame's requests and find each a tile.
+    fn allocate(&mut self, mut requests: Vec<Request>) {
+        self.fit(&mut requests);
+        let mut old = std::mem::take(&mut self.entries);
+        let mut next = Vec::with_capacity(requests.len());
+        for r in requests {
+            let found = old.iter().position(|e| e.key.lamp == r.key.lamp && e.key.face == r.key.face);
+            let mut e = found.map(|i| old.swap_remove(i)).unwrap_or(Entry {
+                key: r.key,
+                axis: r.axis,
+                range: r.range,
+                half: r.half,
+                near: 0.,
+                importance: 0.,
+                want: r.want,
+                tile: None,
+                age: 0,
+                valid: false,
+                actors: false,
+                drawn: None,
+                shown: None,
+                shown_actors: false,
+                seen: 0,
+                state: State::Proxy,
+            });
+            // Hysteresis: a tile within one level of the wish stays. A tile
+            // two levels too large shrinks. One two levels too small, which
+            // a full atlas handed out, grows only when the space is free.
+            if let Some(t) = e.tile {
+                if t.level + 1 < r.want {
+                    self.tiles.give(t);
+                    e.tile = None;
+                } else if t.level > r.want + 1
+                    && let Some(larger) = self.tiles.take(r.want as usize)
+                {
+                    self.tiles.give(t);
+                    e.tile = Some(larger);
+                    (e.drawn, e.shown) = (None, None);
+                }
             }
+            if e.tile.is_none() {
+                (e.drawn, e.shown) = (None, None);
+            }
+            (e.key, e.axis, e.range, e.half, e.near) = (r.key, r.axis, r.range, r.half, near_plane(r.range));
+            (e.importance, e.want, e.actors, e.seen) = (r.importance, r.want, r.actors, self.generation);
+            next.push(e);
         }
-        for e in &mut self.entries {
-            if e.slot >= self.capacity {
-                e.slot = used.iter().position(|taken| !*taken).unwrap();
-                used[e.slot] = true;
-            }
-            if e.valid {
-                self.hits += 1;
-            } else if self.updates.len() < self.budget {
-                e.valid = true;
-                self.updates.push(*e);
-            } else {
+        // Parked faces keep their depth, the least recently seen first out.
+        old.sort_by_key(|e| std::cmp::Reverse(e.seen));
+        for i in 0..next.len() {
+            if next[i].tile.is_some() {
                 continue;
             }
-            let face = e.key.face as usize;
-            self.slots[e.key.lamp][face / 4] |= (e.slot as u32 + 1) << (8 * (face % 4));
-            self.matrices[e.slot] = e.key.clip;
+            let levels = next[i].want as usize..self.budget.levels();
+            loop {
+                if let Some(t) = levels.clone().find_map(|level| self.tiles.take(level)) {
+                    next[i].tile = Some(t);
+                    break;
+                }
+                // Free the space of a parked face, then of the least important request.
+                if let Some(e) = old.pop() {
+                    if let Some(t) = e.tile {
+                        self.tiles.give(t);
+                        self.evicted += 1;
+                    }
+                    continue;
+                }
+                let Some(j) = (i + 1..next.len()).rev().find(|&j| next[j].tile.is_some()) else { break };
+                self.tiles.give(next[j].tile.take().unwrap());
+                (next[j].drawn, next[j].shown) = (None, None);
+                self.evicted += 1;
+            }
+        }
+        old.retain(|e| e.tile.is_some());
+        for e in &mut old {
+            (e.valid, e.state, e.actors) = (false, State::Proxy, false);
+        }
+        next.extend(old);
+        self.entries = next;
+    }
+    /// Under pressure, halve the largest wishes first, the least important
+    /// of them first, until the wishes fill at most three quarters of the
+    /// atlas. The quarter left over absorbs hysteresis and fragmentation.
+    fn fit(&self, requests: &mut [Request]) {
+        let largest = self.budget.largest.min(self.edge);
+        let area = |level: u8| ((largest >> level) as u64).pow(2);
+        let limit = (self.edge as u64).pow(2) * 3 / 4;
+        let last = self.budget.levels() as u8 - 1;
+        let n = requests.len().min(VIEWS);
+        let mut total: u64 = requests[..n].iter().map(|r| area(r.want)).sum();
+        while total > limit {
+            let Some(level) = requests[..n].iter().map(|r| r.want).filter(|&w| w < last).min() else { break };
+            for r in requests[..n].iter_mut().rev().filter(|r| r.want == level) {
+                total -= area(level) - area(level + 1);
+                r.want += 1;
+                if total <= limit {
+                    break;
+                }
+            }
         }
     }
+    /// Choose this frame's draws within the budget and fill the book.
+    fn schedule(&mut self) {
+        let requested = self.entries.iter().take_while(|e| e.seen == self.generation);
+        let count = requested.count();
+        self.cache |= self.entries[..count].iter().any(|e| e.actors && e.tile.is_some());
+        let mut slot = 0;
+        for i in 0..count {
+            let e = &mut self.entries[i];
+            e.valid = false;
+            e.state = State::Proxy;
+            let Some(tile) = e.tile else { continue };
+            if self.views >= VIEWS {
+                continue;
+            }
+            let key = Key { group: e.key.group ^ ((tile.x as u64) << 32 | tile.y as u64), ..e.key };
+            let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, actors: e.actors };
+            if !self.cache {
+                if e.shown == Some(key) {
+                    e.state = State::Cached;
+                } else if self.updates.len() < self.budget.statics {
+                    self.updates.push(draw);
+                    e.shown = Some(key);
+                    e.state = State::Updated;
+                } else {
+                    continue;
+                }
+            } else if !e.actors && !e.shown_actors && e.shown == Some(key) {
+                e.state = State::Cached;
+            } else {
+                let fresh = e.drawn != Some(key);
+                if (fresh && self.updates.len() >= self.budget.statics) || self.compositions.len() >= self.budget.composed {
+                    continue;
+                }
+                if fresh {
+                    self.updates.push(draw);
+                    e.drawn = Some(key);
+                }
+                self.compositions.push(draw);
+                e.shown = Some(key);
+                e.shown_actors = e.actors;
+                e.state = if fresh { State::Updated } else { State::Composed };
+            }
+            if e.state == State::Cached {
+                self.hits += 1;
+                e.age = e.age.saturating_add(1);
+            } else {
+                slot += 1;
+                e.age = 0;
+            }
+            e.valid = true;
+            let v = self.views;
+            let index = e.key.lamp * 6 + e.key.face as usize;
+            self.book.faces[index / 8][index / 2 % 4] |= (v as u32 + 1) << (16 * (index % 2));
+            let edge = self.edge as f32;
+            self.book.views[v] = View {
+                clip: e.key.clip,
+                rect: vec4(tile.x as f32, tile.y as f32, tile.size as f32, tile.size as f32) / edge,
+                lens: vec4(tile.size as f32, e.near, e.range, e.half.tan()),
+            };
+            self.views += 1;
+        }
+        self.slots_used = slot;
+    }
+    /// Mirror the most important valid faces of the first 64 lamps into
+    /// the plugin layers. A layer keeps its face while that face is valid.
+    fn export(&mut self) {
+        let valid = |e: &Entry| e.valid && e.key.lamp < crate::lighting::clusters::TILE_LAMPS;
+        for layer in 0..self.legacy.len() {
+            let keep = self.legacy[layer].and_then(|(lamp, face)| {
+                self.entries.iter().find(|e| valid(e) && e.key.lamp == lamp && e.key.face == face)
+            });
+            if keep.is_none() {
+                self.legacy[layer] = None;
+            }
+        }
+        let mut fresh = vec![false; self.legacy.len()];
+        for e in self.entries.iter().filter(|e| valid(e)) {
+            if self.legacy.iter().flatten().any(|&(l, f)| l == e.key.lamp && f == e.key.face) {
+                continue;
+            }
+            let Some(layer) = self.legacy.iter().position(Option::is_none) else { break };
+            self.legacy[layer] = Some((e.key.lamp, e.key.face));
+            fresh[layer] = true;
+        }
+        for (layer, held) in self.legacy.iter().enumerate() {
+            let Some((lamp, face)) = *held else { continue };
+            let e = self.entries.iter().find(|e| e.valid && e.key.lamp == lamp && e.key.face == face).unwrap();
+            self.legacy_matrices[layer] = e.key.clip;
+            self.legacy_slots[lamp][face as usize] = layer as u8 + 1;
+            if fresh[layer] || e.state != State::Cached {
+                self.exports.push((layer, e.tile.unwrap(), e.key.clip));
+            }
+        }
+    }
+    /// Texels across a face of this frame's views at 1 m from the light.
     pub fn report(&self) -> Value {
-        let assigned=self.entries.iter().map(|e|json!({
-       "source":self.ids[e.key.lamp].0,"index":e.key.lamp,"face":e.key.face,"layer":e.slot,
-       "direction":e.axis.to_array(),"metresPerTexelAtOneMetre":2.*e.half.tan()/self.resolution as f32,
-       "range":e.range,"importance":e.importance,"ageFrames":e.age,
-       "state":if !e.valid{"proxy"}else if e.age==0{"updated"}else{"cached"}
-   })).collect::<Vec<_>>();
-        json!({"resolution":self.resolution,"capacity":self.capacity,"updateBudget":self.budget,"requests":self.requested,
-       "cached":self.hits,"updated":self.updates.len(),"fallback":self.requested-self.hits-self.updates.len(),
-       "assignments":assigned,"depthFormat":"Depth32Float","filter":"bilinear comparison","bias":"world normal and source offsets proportional to texel width"})
+        let assigned = self.entries.iter().filter(|e| e.tile.is_some()).map(|e| {
+            let t = e.tile.unwrap();
+            json!({"source":self.ids[e.key.lamp].0,"index":e.key.lamp,"face":e.key.face,
+                "tile":[t.x,t.y,t.size],"texels":t.size,"wantedTexels":self.budget.largest>>e.want,
+                "direction":e.axis.to_array(),"metresPerTexelAtOneMetre":2.*e.half.tan()/t.size as f32,
+                "range":e.range,"importance":e.importance,"ageFrames":e.age,"actors":e.actors,
+                "state":match e.state{State::Proxy if e.seen!=self.generation=>"parked",State::Proxy=>"proxy",State::Cached=>"cached",State::Updated=>"updated",State::Composed=>"composed"}})
+        }).collect::<Vec<_>>();
+        let parked = self.entries.iter().filter(|e| e.seen != self.generation).count();
+        let free = self.tiles.free_texels();
+        json!({"atlas":self.edge,"largestTile":self.budget.largest,"smallestTile":self.budget.smallest,
+            "capacity":VIEWS,"updateBudget":self.budget.statics,"compositionBudget":self.budget.composed,
+            "requests":self.requested,"views":self.views,"cached":self.hits,"updated":self.updates.len(),
+            "composed":self.compositions.len(),"fallback":self.requested-self.views,"parked":parked,
+            "culled":self.culled,"evicted":self.evicted,"staticCache":self.cache,
+            "freeTexels":free,"usedTexels":(self.edge as u64).pow(2)-free,
+            "pluginLayers":self.legacy.iter().flatten().count(),
+            "assignments":assigned,"depthFormat":"Depth32Float",
+            "bias":"world normal and source offsets proportional to texel width"})
     }
 }
 
@@ -258,110 +680,220 @@ impl Plan {
 mod tests {
     use super::*;
     fn lamp(x: f32) -> Radiance {
-        Radiance {
-            pos_radius: [x, 1., 0., 3.],
-            color_watts: [1., 1., 1., 20.],
-            ..Default::default()
-        }
+        Radiance { pos_radius: [x, 1., 0., 3.], color_watts: [1., 1., 1., 20.], ..Default::default() }
     }
-    fn run(p: &mut Plan, lights: &[Radiance], casters: &[Caster]) {
-        p.plan(lights, Vec3::Z, Vec3::NEG_Z, casters, false, false, false);
-        let mut marked = [false; CAPACITY];
+    /// Eye at +Z looking along -Z, wide enough to see every face near the origin.
+    fn camera() -> Camera {
+        let eye = vec3(0., 1., 12.);
+        let clip = Mat4::perspective_rh(1.4, 1., 0.1, 300.) * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y);
+        Camera { eye, forward: Vec3::NEG_Z, clip, focal: 400. }
+    }
+    fn plan(ids: &[(&str, Shadow)], tier: Tier) -> Plan {
+        Plan::new(ids.iter().map(|(a, b)| (a.to_string(), *b)).collect(), tier)
+    }
+    fn run(p: &mut Plan, lights: &[Radiance], casters: &[Caster], actors: &[Caster]) {
+        p.plan(lights, &camera(), casters, actors, false, false, false, true, true);
+        check(p, lights);
+    }
+    /// Tiles never overlap, the book points at valid faces only and every
+    /// view projects its own axis to the tile centre.
+    fn check(p: &Plan, lights: &[Radiance]) {
+        let tiles = p.entries.iter().filter_map(|e| e.tile).collect::<Vec<_>>();
+        for (i, a) in tiles.iter().enumerate() {
+            assert!(a.x + a.size <= p.edge && a.y + a.size <= p.edge);
+            for b in &tiles[i + 1..] {
+                assert!(a.x + a.size <= b.x || b.x + b.size <= a.x || a.y + a.size <= b.y || b.y + b.size <= a.y, "{a:?} {b:?}");
+            }
+        }
+        let used: u64 = tiles.iter().map(|t| (t.size as u64).pow(2)).sum();
+        assert_eq!(used + p.tiles.free_texels(), (p.edge as u64).pow(2));
+        let mut views = 0;
         for e in &p.entries {
-            assert!(!marked[e.slot]);
-            marked[e.slot] = true;
-            let face = e.key.face as usize;
-            let index = (p.slots[e.key.lamp][face / 4] >> (8 * (face % 4))) & 255;
-            assert_eq!(index, if e.valid { e.slot as u32 + 1 } else { 0 });
+            let index = e.key.lamp * 6 + e.key.face as usize;
+            let v = (p.book.faces[index / 8][index / 2 % 4] >> (16 * (index % 2))) & 0xffff;
+            assert_eq!(v != 0, e.valid);
+            if !e.valid {
+                continue;
+            }
+            views += 1;
+            let view = p.book.views[v as usize - 1];
+            let t = e.tile.unwrap();
+            assert_eq!(view.rect * p.edge as f32, vec4(t.x as f32, t.y as f32, t.size as f32, t.size as f32));
             let origin = Vec4::from_array(lights[e.key.lamp].pos_radius).truncate();
-            let projected = e.key.clip.project_point3(origin + e.axis);
+            let projected = view.clip.project_point3(origin + e.axis);
             assert!(projected.truncate().length() < 1e-5 && (0.0..1.).contains(&projected.z));
         }
+        assert_eq!(views, p.views);
+    }
+    #[test]
+    fn tiles_split_and_merge_back_to_whole_roots() {
+        let b = Budget::new(Tier::Standard);
+        assert_eq!((b.atlas(1), b.atlas(13), b.atlas(18), b.atlas(240)), (1024, 2048, 2048, 4096));
+        assert_eq!(Budget::new(Tier::Mobile).atlas(240), 1024);
+        let mut t = Tiles::new(2048, 1024, 5);
+        let small = (0..20).map(|_| t.take(4).unwrap()).collect::<Vec<_>>();
+        let big = t.take(0).unwrap();
+        assert_eq!((small[0].size, big.size), (64, 1024));
+        assert_eq!(t.free_texels(), 4 * 1024 * 1024 - 20 * 64 * 64 - 1024 * 1024);
+        for s in small {
+            t.give(s);
+        }
+        t.give(big);
+        assert_eq!(t.free[0].len(), 4);
+        assert!(t.free[1..].iter().all(BTreeSet::is_empty));
+        assert!(t.take(0).is_some() && t.take(0).is_some() && t.take(0).is_some() && t.take(0).is_some());
+        assert!(t.take(4).is_none());
     }
     #[test]
     fn retain_depth_for_color_changes_and_discard_moving_casters() {
-        let mut p = Plan::new(vec![("entry".into(), Shadow::Map)], false);
+        let mut p = plan(&[("entry", Shadow::Map)], Tier::Standard);
         let mut lights = [lamp(0.)];
-        let mut objects = [Caster {
-            center: Vec3::Y,
-            radius: 0.5,
-            stamp: 3,
-        }];
-        run(&mut p, &lights, &objects);
-        assert_eq!((p.updates.len(), p.hits), (3, 0));
-        run(&mut p, &lights, &objects);
-        assert_eq!((p.updates.len(), p.hits), (3, 3));
+        let mut objects = [Caster { center: Vec3::Y, radius: 0.5, stamp: 3 }];
+        run(&mut p, &lights, &objects, &[]);
+        // Faces looking at the camera's side of the room come first.
+        assert_eq!((p.updates.len(), p.hits, p.requested), (4, 0, 6));
+        run(&mut p, &lights, &objects, &[]);
+        assert_eq!((p.updates.len(), p.hits), (2, 4));
         lights[0].color_watts = [1., 0., 0., 1.];
-        run(&mut p, &lights, &objects);
+        run(&mut p, &lights, &objects, &[]);
         assert_eq!((p.updates.len(), p.hits), (0, 6));
         objects[0].stamp = 4;
-        run(&mut p, &lights, &objects);
-        assert_eq!((p.updates.len(), p.hits), (3, 0));
+        run(&mut p, &lights, &objects, &[]);
+        assert_eq!((p.updates.len(), p.hits), (4, 0));
         lights[0].pos_radius[0] = 0.05;
-        run(&mut p, &lights, &objects);
+        run(&mut p, &lights, &objects, &[]);
         assert_eq!(p.hits, 0);
     }
     #[test]
-    fn compact_prioritizes_visible_lights_and_never_shows_stale_faces() {
-        let mut p = Plan::new(
-            vec![
-                ("a".into(), Shadow::Map),
-                ("b".into(), Shadow::Map),
-                ("c".into(), Shadow::None),
-            ],
-            true,
-        );
-        let mut lights = [lamp(22.), lamp(0.), lamp(0.)];
-        let mut objects = [Caster {
-            center: vec3(22., 0., 0.),
-            radius: 1.,
-            stamp: 1,
-        }];
+    fn coverage_sizes_tiles_and_far_lights_take_small_ones() {
+        let mut p = plan(&[("near", Shadow::Map), ("far", Shadow::Map), ("behind", Shadow::Map)], Tier::Standard);
+        let mut near = lamp(0.);
+        near.pos_radius = [0., 1., 9., 6.];
+        let mut far = lamp(0.);
+        far.pos_radius = [0., 1., -120., 3.];
+        let mut behind = lamp(0.);
+        behind.pos_radius = [0., 1., 40., 3.];
         for _ in 0..4 {
-            run(&mut p, &lights, &objects)
+            run(&mut p, &[near, far, behind], &[], &[]);
         }
-        assert!(p.entries.iter().all(|e| e.key.lamp == 1 && e.valid));
-        assert_eq!((p.hits, p.requested), (6, 12));
-        assert_eq!(p.slots[2][2], 2);
-        objects[0].center = Vec3::Y;
-        run(&mut p, &lights, &objects);
-        assert_eq!((p.hits, p.updates.len()), (0, 2));
-        lights[1].color_watts[3] = 0.;
-        run(&mut p, &lights, &objects);
-        assert!(p.entries.iter().all(|e| e.key.lamp == 0));
-        assert_eq!(p.slots[1], [0; 4]);
+        let size = |lamp: usize| p.entries.iter().filter(|e| e.key.lamp == lamp).filter_map(|e| e.tile).map(|t| t.size).max().unwrap();
+        assert_eq!((p.edge, size(0)), (2048, 1024));
+        assert!(size(1) <= 64, "{}", size(1));
+        let near = p.entries.iter().filter(|e| e.key.lamp == 0 && e.valid).map(|e| e.tile.unwrap().size).collect::<Vec<_>>();
+        assert!(near.iter().all(|&s| s >= 512) && near.len() == p.entries.iter().filter(|e| e.key.lamp == 0).count(), "{near:?}");
+        // A light behind the camera requests nothing.
+        assert_eq!(p.culled, 6);
+        assert!(p.entries.iter().all(|e| e.key.lamp != 2));
     }
     #[test]
-    fn animating_one_view_preserves_other_views_including_after_motion() {
-        let mut p = Plan::new(vec![("bulb".into(), Shadow::Map)], false);
+    fn many_lights_exceed_the_old_twelve_views() {
+        let n = 40;
+        let ids = (0..n).map(|i| (format!("l{i}"), Shadow::Map)).collect::<Vec<_>>();
+        let mut p = Plan::new(ids, Tier::Standard);
+        assert_eq!(p.edge, 4096);
+        let lights = (0..n).map(|i| {
+            let mut l = lamp(0.);
+            l.pos_radius = [(i % 8) as f32 * 4. - 14., 1., -(i / 8) as f32 * 4. - 4., 2.5];
+            l
+        }).collect::<Vec<_>>();
+        for _ in 0..80 {
+            run(&mut p, &lights, &[], &[]);
+        }
+        assert!(p.views > 150, "{} of {}", p.views, p.requested);
+        assert_eq!(p.views, p.requested);
+        assert_eq!(p.updates.len(), 0);
+        let compact = Plan::new((0..n).map(|i| (format!("l{i}"), Shadow::Map)).collect(), Tier::Compact);
+        assert_eq!((compact.edge, compact.budget.largest), (2048, 512));
+    }
+    #[test]
+    fn actors_compose_over_cached_static_depth() {
+        let mut p = plan(&[("bulb", Shadow::Map)], Tier::Standard);
         let lights = [lamp(0.)];
-        let mut objects = [Caster { center: vec3(1.,1.,0.), radius: 0.2, stamp: 12 }];
-        for _ in 0..3 { run(&mut p, &lights, &objects); }
-        assert_eq!(p.hits, 6);
-        objects[0].stamp = 41;
-        run(&mut p, &lights, &objects);
-        assert_eq!(p.hits, 5);
-        assert_eq!(p.updates[0].key.face, 0);
-        objects[0].center = vec3(-1.,1.,1.);
-        objects[0].stamp = 45;
-        run(&mut p, &lights, &objects);
-        let mut faces = p.updates.iter().map(|e|e.key.face).collect::<Vec<_>>();
-        faces.sort();
-        assert_eq!(faces, [0,1,4]);
+        let walls = [Caster { center: vec3(1., 1., 0.), radius: 0.2, stamp: 12 }];
+        let mut actor = [Caster { center: vec3(0., 1., 1.2), radius: 0.4, stamp: 0 }];
+        for _ in 0..3 {
+            run(&mut p, &lights, &walls, &[]);
+        }
+        assert!(!p.cache && p.hits == 6);
+        // The actor reaches the +Z face and its neighbours. Only those draw
+        // the static layer again, once, into the new cache.
+        run(&mut p, &lights, &walls, &actor);
+        assert!(p.cache);
+        let touched = p.entries.iter().filter(|e| e.actors).count();
+        assert!((1..6).contains(&touched));
+        assert_eq!(p.compositions.len(), touched);
+        let statics = p.updates.len();
+        assert!(statics <= touched);
+        for _ in 0..6 {
+            actor[0].center.x += 0.01;
+            run(&mut p, &lights, &walls, &actor);
+        }
+        // Moving actors now cost compositions alone.
+        assert_eq!((p.updates.len(), p.compositions.len(), p.hits), (0, touched, 6 - touched));
+        assert!(p.entries.iter().filter(|e| e.actors).all(|e| e.state == State::Composed && e.valid));
+        // When the actor leaves, one more composition erases it.
+        run(&mut p, &lights, &walls, &[]);
+        assert_eq!((p.updates.len(), p.compositions.len()), (0, touched));
+        run(&mut p, &lights, &walls, &[]);
+        assert_eq!((p.compositions.len(), p.hits), (0, 6));
+    }
+    #[test]
+    fn compact_prioritizes_visible_lights_and_never_shows_stale_faces() {
+        let mut p = plan(&[("a", Shadow::Map), ("b", Shadow::Map), ("c", Shadow::None)], Tier::Compact);
+        let mut lights = [lamp(22.), lamp(0.), lamp(0.)];
+        let mut objects = [Caster { center: vec3(22., 0., 0.), radius: 1., stamp: 1 }];
+        for _ in 0..6 {
+            run(&mut p, &lights, &objects, &[])
+        }
+        assert_eq!(p.modes[2], 2);
+        assert_eq!(p.views, p.requested);
+        objects[0].center = Vec3::Y;
+        run(&mut p, &lights, &objects, &[]);
+        assert!(p.updates.len() <= 2);
+        assert!(p.entries.iter().filter(|e| !e.valid).all(|e| e.state == State::Proxy));
+        lights[1].color_watts[3] = 0.;
+        run(&mut p, &lights, &objects, &[]);
+        assert!(p.entries.iter().filter(|e| e.valid).all(|e| e.key.lamp == 0));
+        assert_eq!(p.modes[1], 0);
     }
     #[test]
     fn spot_uses_one_face_and_mask_override_bypasses_maps() {
-        let mut p = Plan::new(vec![("a".into(), Shadow::Map)], true);
+        let mut p = plan(&[("a", Shadow::Map)], Tier::Compact);
         let mut l = lamp(0.);
         l.direction = [0., -1., 0., 0.7];
         l.cone[0] = 0.92;
-        run(&mut p, &[l], &[]);
+        run(&mut p, &[l], &[], &[]);
         assert_eq!(p.requested, 1);
-        run(&mut p, &[l], &[]);
+        run(&mut p, &[l], &[], &[]);
         assert_eq!(p.hits, 1);
-        p.plan(&[l], Vec3::ZERO, Vec3::Z, &[], false, true, false);
-        assert!(p.entries.is_empty() && p.slots[0] == [0; 4]);
-        run(&mut p, &[l], &[]);
+        p.plan(&[l], &camera(), &[], &[], false, true, false, true, false);
+        assert!(p.entries.is_empty() && p.views == 0);
+        run(&mut p, &[l], &[], &[]);
         assert_eq!(p.updates.len(), 1);
+        // Switching maps off keeps the tile parked, and on again it is cached.
+        run(&mut p, &[l], &[], &[]);
+        p.plan(&[l], &camera(), &[], &[], false, false, false, false, false);
+        assert_eq!((p.views, p.entries.len()), (0, 1));
+        run(&mut p, &[l], &[], &[]);
+        assert_eq!((p.hits, p.updates.len()), (1, 0));
+    }
+    #[test]
+    fn rectangles_skip_faces_behind_them_and_plugins_get_stable_layers() {
+        let mut p = plan(&[("panel", Shadow::Map)], Tier::Standard);
+        let mut l = lamp(0.);
+        l.direction = [0., -1., 0., 0.5];
+        l.cone = [0., 0., 8. * SHAPE_RECT as f32, 0.25];
+        run(&mut p, &[l], &[], &[]);
+        assert!(p.entries.iter().all(|e| e.key.face != 2));
+        for _ in 0..3 {
+            run(&mut p, &[l], &[], &[]);
+        }
+        let layers = p.legacy.clone();
+        assert_eq!(layers.iter().flatten().count(), 5);
+        assert!(p.exports.is_empty());
+        run(&mut p, &[l], &[], &[]);
+        assert_eq!(p.legacy, layers);
+        let (lamp, face) = layers[0].unwrap();
+        assert_eq!(p.legacy_slots[lamp][face as usize], 1);
     }
 }

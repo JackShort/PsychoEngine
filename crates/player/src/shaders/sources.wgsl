@@ -43,5 +43,139 @@ fn lamp_list(p:vec3f)->LampList{
 fn lamp_at(list:LampList,i:u32)->u32{return clusters[list.start+i];}
 fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd);}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
-    return oe_lamp_visibility(index,light,p,n).value;
+    return lamp_visibility(index,light,p,n,false);
+}
+// Native local shadow maps: tiles of one depth atlas and a directory of
+// views, which shadows.rs fills each frame. The plugin ABI reads its own
+// fixed layers through oe_lamp_visibility instead.
+struct LampView { clip:mat4x4f, rect:vec4f, lens:vec4f } // atlas UV origin and size; tile texels, near, far, tan(half angle)
+struct LampBook { faces:array<vec4u,192>, views:array<LampView,512> } // 16-bit view + 1 per lamp face
+@group(0) @binding(44) var<uniform> lamp_book:LampBook;
+const LOCAL_SOFT_BIT:u32=256u;
+const LOCAL_MAPS_BIT:u32=1024u;
+fn lamp_view(index:u32,face:u32)->u32{
+    let i=index*6u+face;
+    return (lamp_book.faces[i/8u][(i/2u)%4u]>>(16u*(i%2u)))&0xffffu;
+}
+// Radius of the disc or sphere the soft filter assumes for a source. Matches
+// world::illumination::Source::penumbra_radius.
+fn lamp_source_radius(light:OESceneLamp)->f32{
+    let kind=u32(max(0.,floor(light.cone.z*.125)));
+    if kind==1u{return sqrt(4.*light.direction.w*light.cone.w/PI);}
+    if kind==2u{return light.direction.w+light.cone.w;}
+    if kind==3u{return light.cone.w;}
+    return 0.;
+}
+fn lamp_disk(k:u32,count:u32,spin:f32)->vec2f{
+    let a=f32(k)*2.39996323+spin;
+    return sqrt((f32(k)+.5)/f32(count))*vec2f(cos(a),sin(a));
+}
+fn lamp_linear(view:LampView,z:f32)->f32{
+    return view.lens.y*view.lens.z/max(1e-9,view.lens.z-z*(view.lens.z-view.lens.y));
+}
+fn lamp_clip_depth(view:LampView,d:f32)->f32{
+    return view.lens.z*(d-view.lens.y)/(max(d,1e-6)*(view.lens.z-view.lens.y));
+}
+// Rotated four-tap comparison inside the tile, or one tap in compact profiles.
+fn lamp_pcf(view:LampView,at:vec2f,z:f32)->f32{
+    let texel=view.rect.z/view.lens.x;
+    let lo=view.rect.xy+.5*texel;let hi=view.rect.xy+view.rect.zw-.5*texel;
+    if f.settings.x!=0u{return textureSampleCompareLevel(local_depth,local_filter,clamp(at,lo,hi),0,z);}
+    let r=1.1*texel;
+    let d0=vec2f(.3827,-.9239)*r;
+    let d1=vec2f(.9239,.3827)*r;
+    let a=textureSampleCompareLevel(local_depth,local_filter,clamp(at+d0,lo,hi),0,z);
+    let b=textureSampleCompareLevel(local_depth,local_filter,clamp(at-d0,lo,hi),0,z);
+    let c=textureSampleCompareLevel(local_depth,local_filter,clamp(at+d1,lo,hi),0,z);
+    let e=textureSampleCompareLevel(local_depth,local_filter,clamp(at-d1,lo,hi),0,z);
+    return (a+b+c+e)*.25;
+}
+// Percentage-closer soft shadow for a lamp with a source of `radius`
+// metres, like sun_soft. The mean blocker distance sets the disk: a contact
+// stays sharp and the edge widens with distance from the caster. Taps lie
+// on a disk in the light's view, and each compares against the depth where
+// its ray meets the receiver's plane, so a wide disk does not shade a slope.
+fn lamp_soft(view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f32)->f32{
+    let m=view.clip;
+    let row0=vec3f(m[0].x,m[1].x,m[2].x);
+    let row1=vec3f(m[0].y,m[1].y,m[2].y);
+    let axis=vec3f(m[0].w,m[1].w,m[2].w);
+    // Ray directions per clip unit, so that axis+ndc.x*sx+ndc.y*sy reaches
+    // depth one along the axis.
+    let sx=row0/max(1e-12,dot(row0,row0));
+    let sy=row1/max(1e-12,dot(row1,row1));
+    let plane=dot(q-origin,n);
+    let tile=view.lens.x;
+    let texel=view.rect.z/tile;
+    let lo=view.rect.xy+.5*texel;let hi=view.rect.xy+view.rect.zw-.5*texel;
+    let side=f32(textureDimensions(local_depth).x);
+    // A blocker a third of the way from the source shades this far across
+    // the map: twice its radius at the receiver.
+    let unit=2./tile;
+    let reach=clamp(radius*tile/(d*view.lens.w),1.5,16.)*unit;
+    let s=f.clip*vec4f(q,1.);
+    let px=(s.xy/max(s.w,1e-6)*vec2f(.5,-.5)+.5)*f.screen.xy;
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
+    let search=max(f.cascade.y,8u);
+    let taps=max(f.cascade.z,12u);
+    var near=0.;var found=0.;
+    for(var k=0u;k<search;k++){
+        let c=ndc+lamp_disk(k,search,spin)*reach;
+        let ray=axis+c.x*sx+c.y*sy;
+        let along=dot(ray,n);
+        let t=select(d,clamp(plane/along,.5*d,2.*d),abs(along)>1e-4);
+        let at=clamp(view.rect.xy+(c*vec2f(.5,-.5)+.5)*view.rect.zw,lo,hi);
+        let z=textureLoad(local_depth,vec2i(at*side),0,0);
+        if z<lamp_clip_depth(view,t){near+=lamp_linear(view,z);found+=1.;}
+    }
+    if found==0.{return 1.;}
+    if found==f32(search){return 0.;}
+    let blocker=near/found;
+    // Penumbra radius at the receiver in metres, then in clip units.
+    let width=radius*max(0.,d-blocker)/max(blocker,1e-4);
+    let disk=clamp(width/(d*view.lens.w),unit,reach);
+    var lit=0.;
+    for(var k=0u;k<taps;k++){
+        let c=ndc+lamp_disk(k,taps,spin)*disk;
+        let ray=axis+c.x*sx+c.y*sy;
+        let along=dot(ray,n);
+        let t=select(d,clamp(plane/along,.5*d,2.*d),abs(along)>1e-4);
+        let at=clamp(view.rect.xy+(c*vec2f(.5,-.5)+.5)*view.rect.zw,lo,hi);
+        lit+=textureSampleCompareLevel(local_depth,local_filter,at,0,lamp_clip_depth(view,t));
+    }
+    return lit/f32(taps);
+}
+// Visibility of lamp `index` from `p`. A mapped face with a view reads the
+// atlas; `soft` allows the contact-hardening filter, which fog and probe
+// updates skip. Everything else traces the proxy hierarchy.
+fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool)->f32{
+    let mode=oe_face_entries(index)>>24u;
+    if mode==2u{return 1.;}
+    let origin=light.pos_radius.xyz;
+    if oe_lamp_maps()&&mode==1u&&(f.shading.x&LOCAL_MAPS_BIT)!=0u{
+        let ray=p-origin;
+        let spot=light.cone.x>0.;
+        let v=lamp_view(index,select(oe_shadow_face(ray),0u,spot));
+        if v!=0u{
+            let view=lamp_book.views[v-1u];
+            let direction=ray*inverseSqrt(max(1e-8,dot(ray,ray)));
+            let axial=select(max(abs(ray.x),max(abs(ray.y),abs(ray.z))),dot(ray,light.direction.xyz),spot);
+            let metre=2.*max(0.,axial)*view.lens.w/view.lens.x;
+            let slope=sqrt(max(0.,1.-oe_lamp_square(clamp(dot(n,-direction),0.,1.))));
+            let q=p+n*(.002+metre*f.shadow_pitch.y*slope)-direction*(.001+metre*f.shadow_pitch.z);
+            let pos=view.clip*vec4f(q,1.);
+            let ndc=pos.xy/max(pos.w,.000001);
+            if pos.w>0.&&pos.z>=0.&&pos.z<=pos.w&&all(abs(ndc)<=vec2f(1.)){
+                let radius=lamp_source_radius(light);
+                if soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&f.settings.x==0u&&dot(n,n)>.5{
+                    return lamp_soft(view,q,n,origin,ndc,pos.w,radius);
+                }
+                return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);
+            }
+        }
+    }
+    let start=p+n*.025;
+    let delta=origin-start;
+    return oe_proxy_visibility(start,delta,oe_inverse_ray(delta)).value;
 }

@@ -16,6 +16,13 @@ pub const STRANDS: u32 = 128;
 /// Probe and reflection rays trace static triangles instead of boxes. A
 /// high bit leaves room for other features. See docs/mesh-tracing.md.
 pub const MESH_TRACING: u32 = 1 << 12;
+/// Mapped local lights with a source size widen their edges with distance
+/// from the caster.
+pub const LOCAL_SOFT: u32 = 256;
+/// Rectangle and tube lights shade as areas instead of points.
+pub const AREA_LIGHTS: u32 = 512;
+/// Mapped local lights read the shadow atlas instead of proxies.
+pub const LOCAL_MAPS: u32 = 1024;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -31,6 +38,9 @@ pub struct Overrides {
     pub subsurface: Option<bool>,
     pub strands: Option<bool>,
     pub mesh_tracing: Option<bool>,
+    pub local_soft_shadows: Option<bool>,
+    pub area_lights: Option<bool>,
+    pub local_shadow_maps: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +61,8 @@ pub struct Quality {
     pub mesh: [f32; 4],
     /// Nodes a probe ray may visit in the traced geometry.
     pub mesh_visits: u32,
+    /// Compact shadow maps take one hardware comparison per lookup.
+    pub compact: bool,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -94,6 +106,16 @@ impl Quality {
         } else {
             ([48., 0.2, 0.42, 1024.], 4096)
         };
+        // Like the sun, the compact profiles keep a fixed comparison.
+        if request.local_soft_shadows.unwrap_or(true) && !compact {
+            features |= LOCAL_SOFT;
+        }
+        if request.area_lights.unwrap_or(true) {
+            features |= AREA_LIGHTS;
+        }
+        if request.local_shadow_maps.unwrap_or(true) {
+            features |= LOCAL_MAPS;
+        }
         // One tap bends the image. More taps blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
             0.
@@ -120,12 +142,18 @@ impl Quality {
             offline,
             mesh,
             mesh_visits,
+            compact,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
     }
     pub fn has(&self, feature: u32) -> bool {
         self.features & feature != 0
+    }
+    /// Blocker and comparison taps of the soft local filter, the sun's counts.
+    pub fn local_taps(&self) -> [u32; 2] {
+        let [search, filter] = self.cascades.taps;
+        [search.max(8), filter.max(12)]
     }
     /// Depth taps traced per half-resolution texel.
     pub fn occlusion_taps(&self) -> u32 {
@@ -151,7 +179,13 @@ impl Quality {
             "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"},
             "meshTracing":{"requested":self.has(MESH_TRACING),"probeVisits":self.mesh_visits,"reflectionReachM":self.mesh[0],
             "reflectionRoughness":[self.mesh[1],self.mesh[2]],"reflectionVisits":self.mesh[3],
-            "appliesTo":"irradiance probe rays and glossy reflections of static opaque models and scenery; box proxies elsewhere"}})
+            "appliesTo":"irradiance probe rays and glossy reflections of static opaque models and scenery; box proxies elsewhere"},
+            "localSoftShadows":{"enabled":self.has(LOCAL_SOFT),"method":"blocker search and variable disk",
+                "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},
+                "maxSearchTexels":16,"appliesTo":"mapped local lights with a source"},
+            "areaLights":{"enabled":self.has(AREA_LIGHTS),"diffuse":"exact polygon and line irradiance clipped to the surface's horizon",
+                "specular":"representative point with energy normalization","appliesTo":"rect and tube sources; points at their centre when off"},
+            "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"}})
     }
 }
 
@@ -173,7 +207,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -214,5 +248,14 @@ mod tests {
         let forced: Overrides = serde_json::from_value(json!({"meshTracing":true})).unwrap();
         assert!(!Quality::new(true, false, &forced, 480.).has(MESH_TRACING));
         assert_eq!(MESH_TRACING & (AMBIENT_OCCLUSION | LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS), 0);
+        // Local soft shadows follow the sun: standard and film only.
+        assert!(standard.has(LOCAL_SOFT) && film.has(LOCAL_SOFT) && !compact.has(LOCAL_SOFT));
+        assert_eq!((standard.local_taps(), film.local_taps()), ([8, 12], [16, 24]));
+        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false})).unwrap();
+        let q = Quality::new(false, false, &off, 720.);
+        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && q.has(SOFT_SHADOWS));
+        assert_eq!(q.report()["localSoftShadows"]["comparisonTaps"], 4);
+        assert_eq!(compact.report()["localSoftShadows"]["comparisonTaps"], 1);
+        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS));
     }
 }
