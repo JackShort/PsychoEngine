@@ -250,6 +250,8 @@ pub(super) fn navigation(
         let Some(mesh) = stage.walk.as_ref().map_err(err)?.as_ref() else {
             return Ok(json!({"available":false,"reason":"No navigation surfaces on the active level"}));
         };
+        // A baked body that moved during the run is repaired in the game's own copy.
+        let mesh = arcade.walk_mesh(stage).unwrap_or(&**mesh);
         return mesh.overlay(&stage.terrain, &arcade.physics, &q, |mark, a, b| {
             let (rgb, radius, lift) = match mark {
                 Mark::Clear => (0x5de9a4, 1.1, 0.04),
