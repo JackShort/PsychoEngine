@@ -41,6 +41,103 @@ await fixture(async page=>{
     check('roster',report.samples.every(s=>s.soldiers===200&&s.mounts===40&&s.vehicles===8),
       [full.soldiers,full.mounts,full.vehicles])
   }
+  if(!battle){
+    // A simulation-driven copy keeps the shared hierarchy. Its own cut must
+    // follow it, its motion vectors must match its pose change and current
+    // depth rejection must not change what it shows.
+    const motion=await page.evaluate(async view=>{
+      const tag=Number(Object.entries(meta.labels).find(([key,value])=>value==='mover'||key==='mover')?.[0])
+      if(!tag)throw Error('the relief scene needs its mover')
+      const near={...view,debug:0,jitter:false,audit:true,seconds:1.5}
+      const half=h=>{const e=(h>>10)&31,f=h&1023,s=h&0x8000?-1:1;return e?(e===31?NaN:s*(1+f/1024)*2**(e-15)):s*f*2**-24}
+      // Rotate by a unit XYZW quaternion, or by its inverse.
+      const turn=(q,v,inverse)=>{
+        const u=inverse?[-q[0],-q[1],-q[2]]:[q[0],q[1],q[2]],w=q[3]
+        const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+        const t=cross(u,v).map(x=>2*x),c=cross(u,t)
+        return [0,1,2].map(k=>v[k]+w*t[k]+c[k])
+      }
+      const snapshot=async()=>{
+        const s=JSON.parse(await r.clusterSnapshot(0,8192))
+        const rows=s.clusters.filter(c=>c.tag===tag)
+        return {valid:s.valid,errors:s.errors,proxies:s.proxies.digest,selected:rows.filter(c=>c.selected).length,
+          indices:rows.reduce((n,c)=>n+c.drawnIndices,0),levels:[...new Set(rows.filter(c=>c.selected).map(c=>c.level))].sort()}
+      }
+      const frames=[]
+      await draw({...near,cut:true})
+      // At least 24 ticks, then on to one where the slide is brisk, so
+      // the last tick's motion is several pixels.
+      for(let i=0;i<70&&(i<24||Math.abs(Math.cos(g.tick()*.07))<.8);i++){
+        g.advance(1)
+        await draw({...near,cut:false})
+        frames.push({tick:g.tick(),...await snapshot()})
+      }
+      // The last frame moved the mover by one tick against a still camera.
+      // Each mover pixel's surface point, carried back by the pose change,
+      // gives the motion vector it must carry: current minus previous
+      // screen position, in pixels, +Y down.
+      const tick=g.tick()
+      const pose=JSON.parse(g.motion_sample('["mover"]',1)).actors.mover
+      const before=JSON.parse(g.motion_sample('["mover"]',0)).actors.mover
+      const out=await r.diagnosticFrame(g,JSON.stringify({passes:['ids','velocity']}))
+      const info=JSON.parse(out.report)
+      const ids=new Uint32Array(out.sight.buffer,out.sight.byteOffset,out.sight.byteLength/4)
+      const depth=new Float32Array(out.sight.buffer,out.sight.byteOffset,out.sight.byteLength/4)
+      const speed=new Uint16Array(out.velocity.buffer,out.velocity.byteOffset,out.velocity.byteLength/2)
+      const m=info.matrix,inv=info.inverse,[w,h]=[info.width,info.height]
+      const apply=(m,p)=>[0,1,2,3].map(k=>m[k]*p[0]+m[4+k]*p[1]+m[8+k]*p[2]+m[12+k]*p[3])
+      const screen=p=>{const c=apply(m,[...p,1]);return [(c[0]/c[3]*.5+.5)*w,(.5-c[1]/c[3]*.5)*h]}
+      let pixels=0,still=0,stillMax=0,sum=[0,0],expect=[0,0],magnitude=0
+      const errors=[]
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+        const i=y*w+x,v=[half(speed[i*4]),half(speed[i*4+1])]
+        if(ids[i*4]!==tag){
+          if(ids[i*4]){still++;stillMax=Math.max(stillMax,Math.hypot(...v))}
+          continue
+        }
+        const c=apply(inv,[(x+.5)/w*2-1,1-(y+.5)/h*2,depth[i*4+3],1])
+        const p=[c[0]/c[3],c[1]/c[3],c[2]/c[3]]
+        const local=turn(pose.rotation,p.map((q,k)=>q-pose.translation[k]),true)
+        const prior=turn(before.rotation,local).map((q,k)=>q+before.translation[k])
+        const [a,b]=[screen(prior),screen(p)],e=[b[0]-a[0],b[1]-a[1]]
+        pixels++
+        sum[0]+=v[0];sum[1]+=v[1];expect[0]+=e[0];expect[1]+=e[1];magnitude+=Math.hypot(...e)
+        errors.push(Math.hypot(v[0]-e[0],v[1]-e[1]))
+      }
+      errors.sort((a,b)=>a-b)
+      const n=Math.max(1,pixels),rank=q=>errors[Math.min(errors.length-1,Math.floor(q*errors.length))]??Infinity
+      const velocity={pixels,mean:sum.map(v=>v/n),expected:expect.map(v=>v/n),magnitude:magnitude/n,
+        median:rank(.5),p90:rank(.9),still,stillMax,pose,before}
+      // Occlusion. Same tick, depth rejection off then on.
+      const capture=async clusterDepth=>{
+        await draw({...near,cut:false,clusterDepth})
+        const o=await r.diagnosticFrame(g,JSON.stringify({passes:['ids','depth']}))
+        return new Uint32Array(o.sight.buffer,o.sight.byteOffset,o.sight.byteLength/4)
+      }
+      const off=await capture(false),on=await capture(true)
+      let moverPixels=0,changed=0
+      for(let i=0;i<off.length;i+=4){
+        if(off[i]!==tag&&on[i]!==tag)continue
+        moverPixels++
+        if(off[i]!==on[i]||off[i+1]!==on[i+1]||off[i+2]!==on[i+2]||off[i+3]!==on[i+3])changed++
+      }
+      // Geometry choice at a moved tick leaves simulation and proxies alone.
+      await draw({...near,cut:false,clusterError:0})
+      const fine={...await snapshot(),digest:g.digest()}
+      await draw({...near,cut:false,clusterError:1e6})
+      const coarse={...await snapshot(),digest:g.digest()}
+      return {tag,frames,velocity,
+        occlusion:{moverPixels,changed},fine,coarse}
+    },view)
+    const v=motion.velocity
+    check('moving.cut',motion.frames.every(f=>f.valid&&f.selected>0),motion.frames.map(f=>[f.tick,f.selected,f.indices]))
+    check('moving.velocity',v.pixels>50&&v.magnitude>.5&&v.median<=Math.max(.05,.1*v.magnitude)&&
+      v.p90<=Math.max(.15,.25*v.magnitude)&&v.stillMax<.01,v)
+    check('moving.occlusion',motion.occlusion.moverPixels>50&&motion.occlusion.changed===0,motion.occlusion)
+    check('moving.authoritative',motion.fine.digest===motion.coarse.digest&&motion.fine.proxies===motion.coarse.proxies&&
+      motion.fine.valid&&motion.coarse.valid&&motion.fine.indices>motion.coarse.indices,{fine:motion.fine,coarse:motion.coarse})
+    report.motion=motion
+  }
   const steady=record('coarse')
   check('coarse',cold.indices-cold.supportIndices===steady.indices&&steady.supportIndices===0,
     {counts,supportTriangles:cold.supportIndices/3})

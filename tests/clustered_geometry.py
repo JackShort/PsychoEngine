@@ -76,15 +76,33 @@ def relief(path):
                      + blob + struct.pack("<I4s", len(data), b"BIN\0") + data)
 
 
-def build(c, stage, revision):
-    job = c("build.create", revision=revision, requestKey="build")["id"]
+MOVER = """const CROWD=%s
+function step(f){
+  const a=f.tick*.05
+  const actors={mover:{translation:[-1+Math.sin(f.tick*.07),4.35,.5],rotation:[0,Math.sin(a/2),0,Math.cos(a/2)]}}
+  for(const [id,x,z] of CROWD){
+    const b=a+x*.3
+    actors[id]={translation:[x+.4*Math.sin(f.tick*.04+z),.25,z],rotation:[0,Math.sin(b/2),0,Math.cos(b/2)]}
+  }
+  return {actors,state:{n:f.tick}}
+}
+return {step}"""
+
+
+def crowd(count):
+    """Driven copies in rows behind the scene, for measurement only."""
+    return [("crowd%d" % k, -13.5+3*(k%10), -6-3.5*(k//10)) for k in range(count)]
+
+
+def build(c, stage, revision, key="build"):
+    job = c("build.create", revision=revision, requestKey=key)["id"]
     result = c("job.wait", job=job, timeoutMs=180000)
     assert result["state"] == "succeeded", result
     key = result["result"]["build"]
     return dict(build=key, session=c.session, app=str(stage / ".engine" / "builds" / key / ("app-"+key)))
 
 
-def author(c, out):
+def author(c, out, count=0):
     stage = out / "project"
     c("project.create", path=str(stage), template="blank", requestKey="create")
     opened = c("session.open", project=str(stage), requestKey="open")
@@ -99,19 +117,38 @@ def author(c, out):
     visual = dict(kind="model", asset="relief")
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
-        dict(op="game.set", field="play", value=dict(state=dict(n=0))),
-        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="game.set", field="play", value=dict(state=dict(n=0), sdk={"version":1})),
+        # The mover is a simulation-driven copy of the relief above the ridge.
+        # It slides and turns every tick and keeps the shared hierarchy.
+        dict(op="script.set", id="game", source=MOVER % json.dumps(crowd(count))),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0,2.25,7.5])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0,2.25,0], fov=45)),
         dict(op="create", id="ridge", at=[0,.25,0], components={"Visual":visual}),
         dict(op="create", id="copy", at=[6.5,.25,-1.2], components={"Visual":dict(**visual, scale=[.55,.81,.6])}),
+        dict(op="create", id="mover", at=[-1,4.35,.5],
+             components={"Driver":{},"Visual":dict(**visual, scale=[.3,.2,.2])}),
         dict(op="create", id="blocker", at=[-2.5,2.25,1.1],
              components={"Visual":dict(kind="box", size=[2.7,3.1,.25], bevel=.024, color="#30373c")}),
-    ]
+    ] + [dict(op="create", id=id, at=[x,.25,z], components={"Driver":{},"Visual":dict(**visual, scale=[.3,.3,.3])})
+         for id,x,z in crowd(count)]
     revision = c("scene.patch", base=imported["revision"], ops=ops, requestKey="scene")["revision"]
     state = build(c, stage, revision)
     state["source"] = imported["details"]["report"]
     return state
+
+
+def conventional(c, out):
+    """Rebuild the authored relief with conventional levels for comparison."""
+    stage = out / "project"
+    base = c("session.attach")["revision"]
+    original = c("asset.inspect", revision=base, id="relief", verify=True)
+    changed = c("models.refinement", base=base, id="relief", digest=original["asset"]["digest"], mode="off",
+                requestKey="conventional")
+    state = build(c, stage, changed["revision"], "build-conventional")
+    meta = json.loads((Path(state["app"])/"scenery.json").read_text())
+    assert not meta["visuals"].get("hierarchy") and meta["visuals"]["conventional"], meta["visuals"].get("conventional")
+    (out/"state-conventional.json").write_text(json.dumps(state, indent=2))
+    print("Conventional", state["build"], meta["visuals"]["conventional"], flush=True)
 
 
 def observe(c,state,out):
@@ -168,6 +205,10 @@ def main():
     parser.add_argument("--agent",action="store_true")
     parser.add_argument("--agent-only",action="store_true")
     parser.add_argument("--compact",action="store_true")
+    parser.add_argument("--crowd",type=int,default=0,
+                        help="add this many driven copies behind the relief; use with --prepare --conventional")
+    parser.add_argument("--conventional",action="store_true",
+                        help="also build the relief with conventional levels for tests/cluster-measure.mjs")
     args = parser.parse_args()
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root/"target",prefix="cluster-check-"))
     out.mkdir(parents=True,exist_ok=True)
@@ -184,12 +225,17 @@ def main():
         state = build(c, stage, opened["revision"])
         state["battle"] = True
     else:
-        state = author(c,out)
+        state = author(c,out,args.crowd)
     state_path.write_text(json.dumps(state,indent=2))
     meta = json.loads((Path(state["app"])/"scenery.json").read_text())
     groups = meta.get("prototypeHierarchy",[]) if state.get("battle") else meta["visuals"].get("hierarchy",[])
     print("Prepared", state["build"], len(groups), "groups", len(meta["pages"]), "pages at", out, flush=True)
     assert groups, meta.get("visuals",{}).get("conventional")
+    if not state.get("battle"):
+        # The moving copy shares the relief's forest instead of demoting it.
+        assert not meta["visuals"].get("conventional"), meta["visuals"]["conventional"]
+    if args.conventional and not state.get("battle"):
+        conventional(c, out)
     if args.prepare:
         return
     if not args.agent_only:

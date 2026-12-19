@@ -89,8 +89,19 @@ impl Tier {
     pub fn virtual_budget(self) -> usize {
         if self.compact() { 0 } else { 64 * 1024 * 1024 }
     }
+    /// Bytes of clustered model pages (vertices and indices) that may stay
+    /// resident. Past it the least recently needed pages are evicted. A
+    /// scene whose hierarchy pages all fit never evicts.
+    pub fn geometry_budget(self) -> usize {
+        match self {
+            Self::Standard => 128 << 20,
+            Self::Compact => 48 << 20,
+            Self::Mobile => 24 << 20,
+        }
+    }
     pub fn report(self) -> serde_json::Value {
         serde_json::json!({
+            "geometryBudget":self.geometry_budget(),
             "name":self.name(),"sunShadow":self.sun_shadow(),"froxels":self.froxels(),
             "textureEdge":self.texture_edge(),"materialDetail":!self.compact(),"virtualCacheBytes":self.virtual_budget(),
             "maxScale":if self==Self::Mobile{0.8}else{1.0},

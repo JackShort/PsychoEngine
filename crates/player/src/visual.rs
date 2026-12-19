@@ -1197,10 +1197,84 @@ impl Planner {
         }
     }
 }
+/// Scratch space and a rebase pass to slide resident cluster pages together.
+/// WebGPU forbids a copy within one buffer, so each range goes through
+/// scratch. Indices hold absolute vertex numbers and shift with them.
+struct Relocation {
+    vertices: Buffer,
+    indices: Buffer,
+    pipeline: wgpu::ComputePipeline,
+}
+impl Relocation {
+    fn new(d: &Device, (v, i): (u32, u32)) -> Self {
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cluster page relocation"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/relocate.wgsl").into()),
+        });
+        Self {
+            vertices: empty(d, "relocated cluster vertices", B::COPY_SRC | B::COPY_DST, (v as usize * std::mem::size_of::<ModelVertex>()).max(4)),
+            indices: empty(d, "relocated cluster indices", B::COPY_SRC | B::COPY_DST | B::STORAGE, (i as usize * 4).max(4)),
+            pipeline: crate::gpu::cs(d, &module, "rebase"),
+        }
+    }
+    /// Submit the moves before any later write to the pools, then publish
+    /// the new addresses. Earlier frames finished with the old ranges, and
+    /// the next frame's cut reads only the new ones.
+    #[allow(clippy::too_many_arguments)]
+    fn apply(&self, d: &Device, q: &Queue, vertices: &Buffer, indices: &Buffer, (fv, fi): (usize, usize), cuts: &mut Cuts, moves: &[crate::residency::Move]) {
+        let stride = std::mem::size_of::<ModelVertex>() as u64;
+        let mut e = d.create_command_encoder(&Default::default());
+        let mut order = moves.to_vec();
+        order.sort_unstable_by_key(|m| m.vertex[1]);
+        for m in order.iter().filter(|m| m.vertex[0] != m.vertex[1] && m.vertices > 0) {
+            let bytes = u64::from(m.vertices) * stride;
+            e.copy_buffer_to_buffer(vertices, (fv as u64 + u64::from(m.vertex[0])) * stride, &self.vertices, 0, bytes);
+            e.copy_buffer_to_buffer(&self.vertices, 0, vertices, (fv as u64 + u64::from(m.vertex[1])) * stride, bytes);
+        }
+        order.sort_unstable_by_key(|m| m.index[1]);
+        let align = u64::from(d.limits().min_storage_buffer_offset_alignment);
+        for m in order.iter().filter(|m| m.indices > 0) {
+            let bytes = u64::from(m.indices) * 4;
+            e.copy_buffer_to_buffer(indices, (fi as u64 + u64::from(m.index[0])) * 4, &self.indices, 0, bytes);
+            let at = (fi as u64 + u64::from(m.index[1])) * 4;
+            let start = at / align * align;
+            let shift = m.vertex[1].wrapping_sub(m.vertex[0]);
+            let job = crate::gpu::upload(d, "relocation job", B::UNIFORM, &[m.indices, shift, ((at - start) / 4) as u32, 0]);
+            let window = wgpu::BufferBinding { buffer: indices, offset: start, size: std::num::NonZeroU64::new(at - start + bytes) };
+            let group = crate::gpu::group(d, &self.pipeline, &[
+                crate::gpu::buf(0, &self.indices),
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(window) },
+                crate::gpu::buf(2, &job),
+            ]);
+            let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("rebase relocated cluster page"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(m.indices.div_ceil(64), 1, 1);
+        }
+        q.submit([e.finish()]);
+        for m in moves {
+            cuts.install(q, m.page, (fi + m.index[1] as usize) as u32, m.indices);
+        }
+    }
+}
+
 pub struct Visuals {
     pub cuts:Option<Cuts>,
     /// Model trees of the parts that the traced scene holds.
     pub traced: crate::traced::Library,
+    /// Bounded pool for hierarchy pages behind the fixed region.
+    pub residency:Option<crate::residency::Residency>,
+    /// Pages evicted, or refused for lack of room, since the last drain.
+    /// The streaming client may request them again.
+    pub released:Vec<u32>,
+    /// Elements reserved at the front of the model buffers for the
+    /// foundation and conventional detail pages, which never move.
+    fixed_vertices: usize,
+    fixed_indices: usize,
+    /// Created on the first compaction of the pool.
+    relocation: Option<Relocation>,
+    largest_page: (u32, u32),
+    device: Device,
     planner: Planner,
     pub(crate) vertices: Buffer,
     pub(crate) indices: Buffer,
@@ -1220,6 +1294,7 @@ impl Visuals {
         manifest: &Manifest,
         mut stream: Stream,
         trace_rows: usize,
+        budget: usize,
     ) -> Result<Option<Self>, String> {
         if manifest.visuals.is_empty() {
             if !stream.vertices.is_empty()
@@ -1250,6 +1325,18 @@ impl Visuals {
         if max_v > scene::MAX_VERTICES || max_i > scene::MAX_INDICES {
             return Err("scene exceeds model capacity".into());
         }
+        // Hierarchy pages move to a pool sized by the profile budget. Every
+        // other model page keeps its permanent place in the fixed region.
+        let stride = std::mem::size_of::<ModelVertex>();
+        let clustered = cuts.as_ref().map(|c| manifest.pages.iter().filter(|p| c.pages.contains(&p.id))
+            .map(|p| (p.visual_vertices, p.visual_indices)).collect::<Vec<_>>()).unwrap_or_default();
+        let fixed_vertices = max_v - clustered.iter().map(|p| p.0 as usize).sum::<usize>();
+        let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
+        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(budget, stride, &clustered));
+        let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+        let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
+        let max_v = fixed_vertices + pool_v as usize;
+        let max_i = fixed_indices + pool_i as usize;
         let mut pieces = 0;
         let mut bones = 0;
         for &slot in &manifest.visuals.slots {
@@ -1313,6 +1400,13 @@ impl Visuals {
         Ok(Some(Self {
             cuts,
             traced,
+            residency,
+            released: vec![],
+            fixed_vertices,
+            fixed_indices,
+            relocation: None,
+            largest_page,
+            device: d.clone(),
             planner,
             vertices,
             indices,
@@ -1331,23 +1425,38 @@ impl Visuals {
         id: u32,
         catalog: &Catalog,
         mut stream: Stream,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if let Some(cuts)=self.cuts.as_mut().filter(|c|c.pages.contains(&id)){
             let stride=std::mem::size_of::<ModelVertex>();
+            let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
+            let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||
-                (self.vertex_count+stream.vertices.len())*stride>self.vertices.size()as usize||
-                (self.index_count+stream.indices.len())*4>self.indices.size()as usize{
+                stream.vertices.len()>pool_v as usize||stream.indices.len()>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
+            if cuts.offsets[id as usize][1]!=0{return Err("duplicate cluster page".into())}
             art::refinement::verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
-            for index in &mut stream.indices{*index+=self.vertex_count as u32;}
-            q.write_buffer(&self.vertices,(self.vertex_count*stride)as u64,bytemuck::cast_slice(&stream.vertices));
-            q.write_buffer(&self.indices,(self.index_count*4)as u64,bytemuck::cast_slice(&stream.indices));
+            let demand=cuts.need();
+            let Some(room)=residency.admit(id,stream.vertices.len()as u32,stream.indices.len()as u32,cuts.frame,&demand)else{
+                // Every resident page is still in use. Keep the parent and
+                // let the client ask again once the cut lets one go.
+                self.released.push(id);
+                return Ok(false)
+            };
+            for &page in &room.evicted{cuts.evict(q,page);}
+            self.released.extend_from_slice(&room.evicted);
+            if !room.moves.is_empty(){
+                let relocation=self.relocation.get_or_insert_with(||Relocation::new(&self.device,self.largest_page));
+                relocation.apply(&self.device,q,&self.vertices,&self.indices,(self.fixed_vertices,self.fixed_indices),cuts,&room.moves);
+            }
+            let vertex=(self.fixed_vertices+room.vertex as usize) as u32;
+            let first=(self.fixed_indices+room.index as usize) as u32;
+            for index in &mut stream.indices{*index+=vertex;}
+            q.write_buffer(&self.vertices,u64::from(vertex)*stride as u64,bytemuck::cast_slice(&stream.vertices));
+            q.write_buffer(&self.indices,u64::from(first)*4,bytemuck::cast_slice(&stream.indices));
             // The page table becomes visible only after both payload writes.
-            cuts.install(q,id,self.index_count as u32);
-            self.vertex_count+=stream.vertices.len();
-            self.index_count+=stream.indices.len();
-            return Ok(())
+            cuts.install(q,id,first,stream.indices.len()as u32);
+            return Ok(true)
         }
         let (slot, m) = catalog
             .models
@@ -1359,9 +1468,8 @@ impl Visuals {
         if self.planner.models[slot].loaded.is_some() {
             return Err("duplicate visual detail page".into());
         }
-        let stride = std::mem::size_of::<ModelVertex>();
-        if (self.vertex_count + stream.vertices.len()) * stride > self.vertices.size() as usize
-            || (self.index_count + stream.indices.len()) * 4 > self.indices.size() as usize
+        if self.vertex_count + stream.vertices.len() > self.fixed_vertices
+            || self.index_count + stream.indices.len() > self.fixed_indices
             || self
                 .planner
                 .morphs
@@ -1402,7 +1510,7 @@ impl Visuals {
         }
         q.write_buffer(
             &self.vertices,
-            (self.vertex_count * stride) as u64,
+            (self.vertex_count * std::mem::size_of::<ModelVertex>()) as u64,
             bytemuck::cast_slice(&stream.vertices),
         );
         q.write_buffer(
@@ -1414,7 +1522,7 @@ impl Visuals {
         self.planner.models[slot].loaded = Some(self.index_count as u32);
         self.vertex_count += stream.vertices.len();
         self.index_count += stream.indices.len();
-        Ok(())
+        Ok(true)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -1454,7 +1562,27 @@ impl Visuals {
         self.planner.requests.iter().copied()
     }
     pub fn prepare_cut(&mut self,q:&Queue,pixels:f32){
-        if let Some(c)=&mut self.cuts{c.prepare(q,&self.planner.jobs,pixels)}
+        if let Some(c)=&mut self.cuts{
+            // A lowered ceiling takes effect before the page table snapshot.
+            if let Some(r)=&mut self.residency{
+                for page in r.trim(&c.need()){c.evict(q,page);self.released.push(page);}
+            }
+            c.prepare(q,&self.planner.jobs,pixels)
+        }
+    }
+    /// Whether a missing hierarchy page has room to land now. Other pages
+    /// always do.
+    pub fn admissible(&self,manifest:&Manifest,page:u32)->bool{
+        let (Some(c),Some(r))=(&self.cuts,&self.residency)else{return true};
+        if !c.pages.contains(&page){return true}
+        manifest.pages.iter().find(|p|p.id==page)
+            .is_some_and(|p|r.admissible(p.visual_vertices,p.visual_indices,&c.need()))
+    }
+    pub fn residency_report(&self)->Value{
+        match (&self.cuts,&self.residency){
+            (Some(c),Some(r))=>r.report(&c.need()),
+            _=>Value::Null,
+        }
     }
     pub(crate) fn submitted(&self) -> impl Iterator<Item = (Range<u32>, Range<u32>)> + '_ {
         self.planner
@@ -1464,8 +1592,13 @@ impl Visuals {
             .chain(&self.planner.transparent.draws)
             .map(|entry| (entry.indices.clone(), entry.instances.clone()))
     }
+    /// Indices to cover when replaying any submitted span: the fixed
+    /// region's fill, or through the last pooled page.
     pub(crate) fn index_count(&self) -> u32 {
-        self.index_count as u32
+        match self.residency.as_ref().map(|r| r.index_end()) {
+            Some(end) if end > 0 => (self.fixed_indices + end as usize) as u32,
+            _ => self.index_count as u32,
+        }
     }
     pub fn shadow_keys(&self)->&[crate::shadows::Caster]{self.planner.shadow_keys.as_deref().unwrap_or_default()}
     pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
@@ -1586,6 +1719,7 @@ impl Visuals {
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
+        report["residency"]=self.residency_report();
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);
         report["sharedPalettes"]=json!(s.shared_palettes);

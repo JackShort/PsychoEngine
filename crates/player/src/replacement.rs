@@ -59,6 +59,7 @@ impl Renderer {
             next,
             geometry.visuals,
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
+            self.tier.geometry_budget(),
         )?;
         let mut materials = Materials::new(&self.device, &next.materials, self.compact)?;
         materials.install(&self.queue, coarse)?;
@@ -270,7 +271,7 @@ impl Renderer {
                 &manifest.materials,
             );
             let cast = Cast::new(&game.project);
-            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.compact, &[])?;
+            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.tier, &[])?;
             let transport = Transport::new(
                 d,
                 &world.manifest,

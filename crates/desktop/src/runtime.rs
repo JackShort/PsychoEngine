@@ -811,6 +811,12 @@ impl Runtime {
         if !self.requests.iter().any(|r| !r.extra) {
             self.stream_virtual();
         }
+        // An evicted hierarchy page, or one refused room, may be fetched again.
+        if let Some(View::Spatial(r)) = &mut self.view {
+            for id in r.released() {
+                self.held.remove(&id);
+            }
+        }
         if self.active >= 2 {
             return;
         }

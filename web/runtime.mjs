@@ -562,6 +562,8 @@ function stream() {
     virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())
   }
   if(decoder&&!materialRequests.length&&!activeLoads&&!loading.size&&!virtualPages.busy)stopDecoder()
+  // An evicted hierarchy page, or one refused room, may be fetched again.
+  if (renderer.released) for (const id of renderer.released()) held.delete(id)
   if (activeLoads >= 2) return
   for (const id of renderer.requests()) {
     // At most one staged packet and two additional page jobs.

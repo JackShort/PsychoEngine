@@ -206,6 +206,11 @@ fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     let offset=choices[i].destination;
     span=vec3u(0u);
     support=vec2u(0u);
+    // Residency marks follow the request keys, one word per page. A page
+    // is needed when the cut draws from it or opens a node stored on it:
+    // an opened ancestor's page gates every descendant it leads to.
+    let marks=16u+arrayLength(&pages);
+    if reason<=4u&&node.mesh.x!=0u{atomicOr(&feedback[marks+node.mesh.x],1u);}
     if reason<=3u{
       let page=pages[node.mesh.x];
       let first=page.x+node.mesh.y;
@@ -230,6 +235,10 @@ fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
           atomicMax(&feedback[9],error);
         }
         if reason==3u{atomicAdd(&feedback[12],1u);}
+        // A resident child page close to its threshold stays protected.
+        if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u{
+          atomicOr(&feedback[marks+node.mesh.w],1u);
+        }
         if (flags&(AVAILABLE|PREFETCH))==PREFETCH{
           let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
           atomicMax(&feedback[16u+node.mesh.w],priority);

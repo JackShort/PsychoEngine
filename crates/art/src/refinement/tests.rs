@@ -221,13 +221,31 @@ mod cooker{
  }
 
  #[test]
- fn shared_moving_or_translucent_placements_keep_the_conventional_path(){
+ fn moving_placements_keep_the_hierarchy_and_translucent_ones_fall_back(){
+    let still=cook(&scene());
     let mut p=scene();
+    // A simulation-driven copy and a copy under a kinematic parent share
+    // the static copy's forest and pages.
     p.scene.entities[0].components.driver=Some(serde_json::from_value(json!({})).unwrap());
-    let (manifest,_,details)=cook(&p);
-    assert!(details.is_empty());
-    assert_eq!(manifest.visuals.conventional[&0],"moving");
+    let mut child=p.scene.entities[1].clone();
+    child.id="c".into();
+    child.parent=Some("d".into());
+    p.scene.entities.push(child);
+    p.scene.entities.push(serde_json::from_value(json!({"id":"d","name":"D","components":{
+        "Body":{"kind":"kinematic"}}})).unwrap());
+    let (manifest,base,details)=cook(&p);
+    assert!(manifest.visuals.conventional.is_empty(),"{:?}",manifest.visuals.conventional);
+    assert_eq!(manifest.visuals.slots,[0,0,0]);
+    assert_eq!(serde_json::to_value(&manifest.visuals.hierarchy).unwrap(),serde_json::to_value(&still.0.visuals.hierarchy).unwrap());
+    assert_eq!(details.keys().collect::<Vec<_>>(),still.2.keys().collect::<Vec<_>>());
+    assert!(details.iter().all(|(id,page)|bytemuck::cast_slice::<_,u8>(&page.indices)==bytemuck::cast_slice::<_,u8>(&still.2[id].indices)));
+    validate_models(&manifest,&base).unwrap();
+    // A clip changes the mesh, not only its placement.
+    p.scene.entities.truncate(2);
     p.scene.entities[0].components.driver=None;
+    p.scene.entities[0].components.visual.as_mut().unwrap().clip=Some("wave".into());
+    assert_eq!(super::super::pages::Models::new(&p,&BTreeMap::new()).cook_reason("panels"),Some("animated"));
+    p.scene.entities[0].components.visual.as_mut().unwrap().clip=None;
     p.scene.entities[1].components.visual.as_mut().unwrap().opacity=0.5;
     assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");
     p.assets.get_mut("panels").unwrap().settings=json!({"clustered":false});
