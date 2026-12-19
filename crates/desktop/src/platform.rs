@@ -1095,7 +1095,7 @@ impl Platform {
     fn drain(&mut self) {
         for event in self.runtime.take_events() {
             match event {
-                Event::State { hud, events, all, listener } => {
+                Event::State { hud, events, all, listener, acoustics } => {
                     self.hud = hud;
                     if all {
                         self.camera_arm = None;
@@ -1107,6 +1107,13 @@ impl Platform {
                     }
                     self.mixer.update(tick, &state);
                     self.mixer.events(&events, tick);
+                    if let Some(rows) = acoustics {
+                        self.mixer.acoustics(&rows);
+                    }
+                    // Sound plays without occlusion if the probe cannot start.
+                    if let Some(config) = self.mixer.take_occlusion() {
+                        self.runtime.occlusion = audio::occlusion::Occlusion::open(&config);
+                    }
                 }
                 Event::Notice { text, reason } => self.note(if reason.is_empty() { text } else { reason }),
                 Event::Level(metrics) => sample(&mut self.level_metrics, metrics, 48),

@@ -299,6 +299,9 @@ pub struct Mixer {
     graph_load: Option<Receiver<Result<graphs::Prepared, String>>>,
     graph_failure: Option<String>,
     wants_graphs: bool,
+    /// The linked config for a probe beside the game, once, when the
+    /// graphs are ready and the bank places sounds in 3D.
+    occlusion: Option<String>,
     pub running: bool,
     /// False while the device is paused, like a suspended audio context.
     pub live: bool,
@@ -359,6 +362,7 @@ impl Mixer {
             graph_load: None,
             graph_failure: None,
             wants_graphs,
+            occlusion: None,
             running: false,
             live: true,
             beds: vec![],
@@ -455,6 +459,7 @@ impl Mixer {
             match result {
                 Ok(prepared) => {
                     let mut graphs = Graphs::new(prepared, e);
+                    self.occlusion = graphs.occlusion.clone();
                     if self.running {
                         graphs.start_loops(self, e, e.now() + 0.009);
                         self.tension = -1.;
@@ -1174,6 +1179,18 @@ impl Mixer {
                 }
                 m.beat += 1;
                 m.next += m.step;
+            }
+        })
+    }
+    /// The config to open an `Occlusion` with, handed out once.
+    pub fn take_occlusion(&mut self) -> Option<String> {
+        self.occlusion.take()
+    }
+    /// What that probe measured since the last update.
+    pub fn acoustics(&mut self, rows: &Value) {
+        self.with(|m, e| {
+            if let (true, Some(g)) = (m.running && m.prefs.sound(), &m.graphs) {
+                g.obstruct(e, rows);
             }
         })
     }

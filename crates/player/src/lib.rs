@@ -34,7 +34,7 @@ mod emission;
 mod timing;
 mod shared;
 #[cfg(not(target_arch="wasm32"))]
-pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Image8}},camera_arm::CameraController,audio::SoundBank,shared::Packet};
+pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Image8}},camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
 /// Milliseconds since first use, like `performance.now()` on the page. It
 /// labels presentation and profiling samples and never reaches the simulation.
 #[cfg(not(target_arch="wasm32"))]

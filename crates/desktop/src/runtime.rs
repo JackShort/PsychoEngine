@@ -130,6 +130,8 @@ pub enum Event {
         events: Vec<Value>,
         all: bool,
         listener: Option<Value>,
+        /// Occlusion rows for the mixer, measured beside the game.
+        acoustics: Option<Value>,
     },
     Notice {
         text: String,
@@ -217,6 +219,8 @@ pub struct Runtime {
     rx: Receiver<(u64, Loaded, Res<Vec<u8>>)>,
     events: Vec<Event>,
     origin: Instant,
+    /// Live occlusion under graphMix.spatial, opened once the mixer's graphs are ready.
+    pub occlusion: Option<crate::audio::occlusion::Occlusion>,
 }
 
 pub struct World {
@@ -330,6 +334,7 @@ impl Runtime {
             rx,
             events: vec![],
             origin: Instant::now(),
+            occlusion: None,
             bundle,
         };
         if !this.source["game"]["play"]["levels"].is_null() {
@@ -791,16 +796,20 @@ impl Runtime {
     fn state(&mut self, all: bool, listener: Option<Value>) {
         self.last_hud = self.game.tick() as i64;
         let hud = parse(&self.game.hud());
-        let events = match parse(&self.game.events(if all { 0 } else { self.events_index })) {
+        let mut events = match parse(&self.game.events(if all { 0 } else { self.events_index })) {
             Value::Array(list) => list,
             _ => vec![],
         };
         self.events_index = if all { events.len() } else { self.events_index + events.len() };
+        // Occlusion for the sounds now playing, measured beside the simulation.
+        let eye = crate::audio::mixer::vector(&listener.as_ref().unwrap_or(&hud["play"]["camera"])["eye"]);
+        let acoustics = self.occlusion.as_mut().filter(|_| !all).and_then(|o| o.measure(&self.game, eye, &mut events));
         self.events.push(Event::State {
             hud,
             events,
             all,
             listener,
+            acoustics,
         });
     }
     fn changed(&mut self) {
