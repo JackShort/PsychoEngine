@@ -1,5 +1,5 @@
 use art::{*,scene::*};
-use crate::{rig::View,gpu::empty};
+use crate::{rig::Sight,gpu::empty};
 use crate::refinement::{Cuts,Jobs};
 use wgpu::{Buffer,BufferUsages as B,Device,Queue};
 use std::ops::Range;
@@ -40,7 +40,8 @@ impl Instances{
         let cuts=Cuts::new(d,forest,&jobs,true)?;
         Ok(Self{buffer,cuts,jobs,cluster_base,items:Vec::with_capacity(n*2+1),batches:vec![],shadows:vec![],draws:0,fine:0,count:n,deferred:0,peak:0.,requests:vec![],triangles:0})
     }
-    pub fn update(&mut self,q:&Queue,groups:&[Prototype],clusters:&[Cluster],view:&View){
+    pub fn update(&mut self,q:&Queue,groups:&[Prototype],clusters:&[Cluster],sight:Sight<'_>){
+        let compact=sight.first().compact;
         self.items.clear();self.batches.clear();self.shadows.clear();self.requests.clear();
         self.items.push(Object{model:Mat4::IDENTITY,tint_tag:vec4(1.,1.,1.,0.)});
         self.draws=0;self.fine=0;self.deferred=0;self.peak=0.;self.triangles=0;
@@ -49,7 +50,7 @@ impl Instances{
             let clustered=self.cluster_base[group];
             let Some(c)=clusters.iter().find(|c|c.coarse[2]==proto.id)else{continue};
             let local=Vec3::from_slice(&c.sphere[..3]);
-            let th=c.fine[3]as f32*if view.compact{1.34}else{1.};
+            let th=c.fine[3]as f32*if compact{1.34}else{1.};
             // The last bin uses extra near-view source faces only during
             // a page miss. It never changes the distant or shadow draws.
             let mut bins:[Vec<Object>;5]=std::array::from_fn(|_|vec![]);
@@ -58,9 +59,10 @@ impl Instances{
                 let model=Mat4::from_cols_array(&v.matrix);
                 let p=model.transform_point3(local);
                 let r=c.sphere[3]*model.x_axis.length().max(model.y_axis.length()).max(model.z_axis.length());
+                let view=sight.nearest(p,r+0.25);
                 let dist=p.distance(view.eye);
                 let px=r*view.px*2./(dist-0.32*r).max(0.1);
-                let visible=view.visible(p,r+0.25);
+                let visible=sight.visible(p,r+0.25);
                 let actor=Object{model,tint_tag:Vec3::from_array(v.color).extend(v.tag as f32)};
                 let near=clustered.is_none()&&px>=th&&(v.tag!=1003||dist<22.);
                 let high=near&&c.fine[1]>0;
@@ -75,7 +77,7 @@ impl Instances{
                    bins[bin].push(actor);
                    self.draws+=1;self.fine+=high as usize;
                 }
-                if v.shadow&&dist<=131.+r{
+                if v.shadow&&sight.distance(p)<=131.+r{
                    bins[2+(high&&px>th*1.25)as usize].push(actor);
                 }
             }

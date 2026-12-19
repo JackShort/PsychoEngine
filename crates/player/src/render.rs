@@ -1,7 +1,7 @@
 use art::{*,scene::{Manifest,BoxProxy,Radiance}};
 use wgpu::{self as w,BindGroup,Buffer,Device,Queue,RenderPipeline,ComputePipeline,TextureFormat};
 use std::sync::{Arc,Mutex};
-use super::{Game,JsResult,err,gpu::*,rig::{Cast,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
+use super::{Game,JsResult,err,gpu::*,rig::{Cast,Sight,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
 use wasm_bindgen::prelude::*;
 use serde::Deserialize;
 #[path="cinema.rs"]
@@ -637,14 +637,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(film)=&self.film{film.pose(&mut r.cast,ticks,camera.alpha)?;}
       r.cast.realtime=!offline;
       r.cast.wind=weather.x;
-      r.cast.prepare(t,&game.run.state,view,camera.seconds,camera.alpha.clamp(0.0,1.),reset&&!offline,&camera.selected,camera.audit);
+      let sight=Sight::from(&view);
+      r.cast.prepare(t,&game.run.state,sight,camera.seconds,camera.alpha.clamp(0.0,1.),reset&&!offline,&camera.selected,camera.audit);
       let poses=super::timestamp();
       let layered=if offline&&!camera.film_actors.is_empty(){
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,camera.alpha.clamp(0.,1.),weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
-      r.world.update(&self.queue,&r.cast,&view,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
+      r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}));
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
