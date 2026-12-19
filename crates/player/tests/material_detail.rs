@@ -27,6 +27,7 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
         let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
             .unwrap();
+        let mut counts = std::collections::BTreeMap::new();
         for (index, entry) in module.entry_points.iter().enumerate() {
             let reads = info.get_entry_point(index);
             let sampled: BTreeSet<_> = module
@@ -45,12 +46,17 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
             assert_eq!(sampled.contains(&35), enabled && layer, "{}", entry.name);
             assert_eq!(sampled.contains(&36), enabled && layer, "{}", entry.name);
             assert!(sampled.len() <= 16, "{} reached {:?}", entry.name, sampled);
+            counts.insert(entry.name.clone(), sampled.len());
             if entry.name == "surface" {
                 // Includes the distant sun cascade array at binding 37.
                 assert!(sampled.contains(&37));
                 assert_eq!(sampled.len(), if enabled { 11 } else { 9 });
             }
         }
+        // Relief maps, decal surfaces and eyes read the two material banks
+        // the plain program already binds.
+        assert_eq!(counts["deep_surface"], counts["model_surface"]);
+        assert_eq!(counts["deep_surface"], counts["living_surface"]);
     }
 }
 

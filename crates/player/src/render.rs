@@ -70,6 +70,8 @@ struct VisualPrograms{
     /// shader, and a program that holds it runs slower on every surface, so
     /// `solid` is compiled without it and these take the rest.
     living:RenderPipeline,
+    /// Pieces with a relief map, and eyes, which read more of the material.
+    deep:RenderPipeline,
 }
 #[path = "extensions/scene.rs"]
 mod opaque;
@@ -93,6 +95,7 @@ impl SurfacePrograms{
            coverage:std::array::from_fn(|i|raster(d,&lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
            solid:forward_surface(d,&lighting,"visual","model_surface",attachments,forward),
            living:forward_surface(d,&lighting,"visual","living_surface",attachments,forward),
+           deep:forward_surface(d,&lighting,"visual","deep_surface",attachments,forward),
            blend:forward_surface(d,&lighting,"visual","transparent",attachments,forward),
        }),
        fixed:[raster(d,&lighting,"terrain_near",Some("cutout"),&[],true),raster(d,&lighting,"terrain_far",Some("cutout"),&[],true)],animated:[shadow("figure_near"),shadow("figure_far")],
@@ -155,7 +158,7 @@ struct Persistent{
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],living:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
 }
 struct SteadyBindings{
     medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
@@ -206,6 +209,7 @@ impl SteadyBindings{
             coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
             living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
+            deep:std::array::from_fn(|i|forward(i,&programs.deep,Some((14,&models.joints)))),
             blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
         }
     });
@@ -833,8 +837,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.
       let posed=layered.as_ref().unwrap_or(&game.run.state);
-      if r.decals.update(quality.has(quality::DECALS),[center.x,center.z],|id|posed.presentation(id,camera.alpha)){
+      if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],|id|posed.presentation(id,camera.alpha),|id|r.materials.slot(id)){
           self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
+      }
+      // Each material's relief map follows the decal rows.
+      if let Some((offset,links))=r.decals.links(&r.materials.links){
+          self.queue.write_buffer(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
       }
       f.decal=r.decals.header();f.decal_grid=r.decals.grids();
       let signature=if camera.boxes.is_empty(){String::new()}else{world::fingerprint(&camera.boxes)};
@@ -1075,11 +1083,11 @@ impl Renderer{
         geo.instances.draw(&mut pass,&geo.source,false);
         pass.set_pipeline(&p.figures);pass.set_bind_group(0,&b.figures[i],&[]);geo.draw_actors(&mut pass,&r.cast);
         if let Some(((v,program),bind))=models{
-            pass.set_pipeline(&program.solid);pass.set_bind_group(0,&bind.solid[i],&[]);
-            v.draw_opaque(&mut pass,false);
-            if v.living(){
-                pass.set_pipeline(&program.living);pass.set_bind_group(0,&bind.living[i],&[]);
-                v.draw_opaque(&mut pass,true);
+            use crate::visual::Program;
+            for (kind,pipeline,group) in [(Program::Plain,&program.solid,&bind.solid),(Program::Deep,&program.deep,&bind.deep),(Program::Living,&program.living,&bind.living)]{
+                if !v.uses(kind){continue}
+                pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
+                v.draw_opaque(&mut pass,kind);
             }
         }
         self.cells.draw(&mut pass,&self.queue,&self.frame);

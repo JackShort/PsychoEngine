@@ -103,7 +103,7 @@ pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[
 fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
  let shadow=fs.is_none()||fs==Some("cutout")||fs==Some("visual_cutout");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
- let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"|"living_surface"));let transparent=fs==Some("transparent");
+ let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];

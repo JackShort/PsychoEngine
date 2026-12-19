@@ -21,7 +21,7 @@ fn fragment_overrides_preserve_resource_layouts() {
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .unwrap();
-    for entry in ["surface", "model_surface", "transparent"] {
+    for entry in ["surface", "model_surface", "deep_surface", "transparent"] {
         let mut reference = None;
         for mask in [0u32, 1, 2, 4, 8, 16, 31] {
             let mut constants = PipelineConstants::default();
