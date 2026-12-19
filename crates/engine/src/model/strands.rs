@@ -175,6 +175,8 @@ pub(super) fn grow(card: &RawPiece, setting: &Setting, unit: f32, share: f32, pi
     let mut material = card.material;
     material.texture = None;
     material.emissive_map = None;
+    material.relief_map = None;
+    material.height = 0.;
     material.emissive_average = None;
     material.cutoff = 0.;
     material.blend = false;

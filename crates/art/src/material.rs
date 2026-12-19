@@ -38,6 +38,7 @@ pub fn valid_flags(flags:u32)->bool{
 pub const LIGHTMAP:u32=128;
 pub mod filter;
 pub mod detail;
+pub mod relief;
 pub mod bc7;
 pub mod astc;
 pub mod etc2;
@@ -64,6 +65,13 @@ pub struct Layer{
     /// transport through masked meshes. Rasterization uses actual alpha.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub coverage:Option<f32>,
+    /// Slot of this material's relief map: ambient occlusion, height, an
+    /// anisotropy direction and strength, and a blend mask. See `relief`.
+    #[serde(default,rename="reliefMap",skip_serializing_if="Option::is_none")]
+    pub relief:Option<u32>,
+    /// Metres from the lowest to the highest point of the relief map's height.
+    #[serde(default,rename="heightM",skip_serializing_if="Option::is_none")]
+    pub height:Option<f32>,
 }
 pub fn mean_coverage(rgba:&[u8])->f32{
     if rgba.len()<4{return 0.}

@@ -181,6 +181,7 @@ fn tag(part: Part) -> Shading {
         weight: 0.,
         roughness: 0.,
         ior: 2. + k as f32 / 64.,
+        ..Default::default()
     }
 }
 fn finish(part: Part, overlays: bool) -> Option<Option<Shading>> {
@@ -189,11 +190,13 @@ fn finish(part: Part, overlays: bool) -> Option<Option<Shading>> {
         weight,
         roughness,
         ior,
+        ..Default::default()
     };
     Some(Some(match part {
         Part::Head | Part::Body | Part::Cartilage => layer(Family::Skin, 1., 0.18, 1.4),
         Part::Teeth => layer(Family::Clearcoat, 0.35, 0.2, 1.5),
-        Part::Eye => layer(Family::Clearcoat, 1., 0.04, 1.376),
+        // The eye family refracts the view through the cornea onto the iris.
+        Part::Eye => layer(Family::Eye, 1., 0.04, 1.376),
         Part::Eyelashes | Part::HairCards | Part::HairMesh => layer(Family::Hair, 1., 0.18, 1.55),
         Part::Clothing => layer(Family::Fabric, 1., 0.18, 1.5),
         Part::EyeShell | Part::EyeEdge | Part::Saliva if overlays => {
@@ -862,7 +865,7 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
     }
     for (part, text) in [
         (Part::Head, "skin uses the local skin approximation without Epic's scatter profile, animated wrinkle maps or peach fuzz"),
-        (Part::Eye, "eyes are opaque with a clear coat. There is no corneal refraction, iris parallax or limbus shading"),
+        (Part::Eye, "eyes use the eye family: the view refracts through the cornea onto the iris, centred on the texture with a radius of 0.16. Set shading.iris for another layout. The eye occlusion and lacrimal overlays are not drawn"),
         (Part::Teeth, "teeth use a partial clear coat in place of Epic's teeth shader"),
         (Part::HairCards, "hair cards use one colour from metahuman.hairColor with the hair family. Melanin, root and tip variation are not read"),
     ] {
@@ -941,7 +944,7 @@ impl Source {
         let used = self
             .pieces
             .iter()
-            .flat_map(|p| [p.material.texture, p.material.emissive_map])
+            .flat_map(|p| [p.material.texture, p.material.emissive_map, p.material.relief_map])
             .flatten()
             .collect::<BTreeSet<_>>();
         let mut mapping = BTreeMap::new();
@@ -953,7 +956,7 @@ impl Source {
             }
         }
         for p in &mut self.pieces {
-            for index in [&mut p.material.texture, &mut p.material.emissive_map]
+            for index in [&mut p.material.texture, &mut p.material.emissive_map, &mut p.material.relief_map]
                 .into_iter()
                 .flatten()
             {

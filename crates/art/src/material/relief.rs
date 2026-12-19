@@ -1,0 +1,65 @@
+//! Relief maps. Ambient occlusion, height, an anisotropy direction with its
+//! strength, and a blend mask share one extra pair of a material, at a slot
+//! of its own, so no shader samples another texture binding for them. The
+//! material's `Layer` names that slot and the height range in metres.
+//!
+//! | Slice | R | G | B | A |
+//! | --- | --- | --- | --- | --- |
+//! | colour | occlusion | blend mask | 255 | height, 255 at the top |
+//! | response | anisotropy X | anisotropy Y | anisotropy strength | 255 |
+//!
+//! The shader squares colour channels as it reads them, so occlusion and the
+//! mask are stored as square roots. Height and the response slice are linear,
+//! and the height and fourth response channel travel without loss. The
+//! anisotropy direction is a tangent-space vector stored as a normal map
+//! stores one: 128 is zero.
+use super::Layer;
+
+/// Height range in the link word, in steps of a quarter millimetre.
+pub const HEIGHT_STEP_M: f32 = 0.00025;
+/// The most height range a link word holds: 255 steps.
+pub const MAX_HEIGHT_M: f32 = 255. * HEIGHT_STEP_M;
+
+/// One texel of a relief map: colour and response bytes. Occlusion, mask,
+/// height and strength range from 0 to 1. `direction` is the anisotropy
+/// direction in tangent space and need not be unit length.
+pub fn texel(occlusion: f32, mask: f32, height: f32, direction: [f32; 2], strength: f32) -> ([u8; 4], [u8; 4]) {
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    let signed = |v: f32| (v.clamp(-1., 1.) * 127. + 128.).round() as u8;
+    let length = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
+    let unit = if length > 1e-6 { [direction[0] / length, direction[1] / length] } else { [1., 0.] };
+    (
+        [byte(occlusion.clamp(0., 1.).sqrt()), byte(mask.clamp(0., 1.).sqrt()), 255, byte(height)],
+        [signed(unit[0]), signed(unit[1]), byte(strength), 255],
+    )
+}
+
+/// The word the player keeps for a material slot: the relief slot plus one
+/// in the low byte, zero for none, and the height range in quarter
+/// millimetres in the next byte. Match `relief_link` in main.wgsl.
+pub fn link(layer: &Layer) -> u32 {
+    let Some(slot) = layer.relief else { return 0 };
+    let steps = layer.height.map_or(0, |h| (h / HEIGHT_STEP_M).round().clamp(0., 255.) as u32);
+    (slot + 1).min(255) | steps << 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn texels_store_square_roots_of_colour_channels_and_signed_directions() {
+        let (color, response) = texel(0.25, 1., 0.5, [0., 2.], 0.6);
+        assert_eq!(color, [128, 255, 255, 128]);
+        assert_eq!(response, [128, 255, 153, 255]);
+        // No direction reads as the tangent.
+        assert_eq!(texel(1., 0., 1., [0., 0.], 0.).1[..2], [255, 128]);
+    }
+    #[test]
+    fn the_link_word_holds_the_slot_and_height_in_quarter_millimetres() {
+        let layer = |relief, height| Layer { relief, height, ..Default::default() };
+        assert_eq!(link(&layer(None, Some(0.01))), 0);
+        assert_eq!(link(&layer(Some(4), None)), 5);
+        assert_eq!(link(&layer(Some(4), Some(0.012))), 5 | 48 << 8);
+        assert_eq!(link(&layer(Some(127), Some(1.))) >> 8, 255);
+    }
+}

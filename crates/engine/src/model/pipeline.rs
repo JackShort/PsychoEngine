@@ -94,6 +94,8 @@ struct Source {
     grooms: Vec<(Finish, strands::Setting)>,
     /// Materials that took settings the file carries for them.
     carried: BTreeSet<String>,
+    /// What each material's relief map holds, by material name.
+    relief: BTreeMap<String, Value>,
     /// What their cards are painted with, by texture layer.
     pigments: BTreeMap<u32, art::visual::groom::Pigment>,
     lightmaps: Vec<Value>,
@@ -492,6 +494,10 @@ impl Source {
         }
         if !self.carried.is_empty() {
             report["carried"] = json!({"version":CARRIED,"materials":self.carried});
+        }
+        if !self.relief.is_empty() {
+            // Occlusion, height and anisotropy held apart from the colour map.
+            report["relief"] = json!({"materials":self.relief});
         }
         if let Some(d) = depths {
             // Body under skin vertices, measured at rest. Thin ones pass light.

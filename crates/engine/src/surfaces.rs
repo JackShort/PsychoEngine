@@ -308,7 +308,7 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
             if edge==material::initial_edge(slot,flags){small.extend_from_slice(tile.bytes)}
             if edge!=64{project::atomic(dir.join(format!("materials/{slot}-{edge}.mat")),tile.bytes)?}
         }
-        index.materials.push(Layer{slot,flags,id:k.clone(),average,coverage,detail_edge,digest:Some(a.digest.clone())});
+        index.materials.push(Layer{slot,flags,id:k.clone(),average,coverage,detail_edge,digest:Some(a.digest.clone()),..Default::default()});
     }
     for(layer,bytes)in layers{
         let slot=layer.slot;

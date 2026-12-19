@@ -92,12 +92,95 @@ fn prepare_color(maps: &mut Maps, alpha: bool) {
     }
 }
 
+/// `KHR_materials_anisotropy`, or the `anisotropy` setting of a material.
+#[derive(Clone)]
+pub(super) struct Anisotropy {
+    /// 0 to 1. Roughness along the direction grows towards 1 by its square.
+    pub strength: f32,
+    /// Radians counter-clockwise from the tangent.
+    pub rotation: f32,
+    /// Direction in red and green, strength in blue.
+    pub map: Option<RgbaImage>,
+}
+impl Anisotropy {
+    pub fn parse(value: &Value, mut read: impl FnMut(&str) -> Result<RgbaImage>) -> Result<Option<Self>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let fields = value.as_object().context("anisotropy must be an object or null")?;
+        for key in fields.keys() {
+            ensure!(matches!(key.as_str(), "strength" | "rotation" | "map"), "anisotropy has no setting {key}");
+        }
+        let strength = value.get("strength").map_or(Some(1.), Value::as_f64).filter(|v| (0.0..=1.).contains(v));
+        let strength = strength.context("anisotropy.strength must be in 0..1")?;
+        let rotation = value.get("rotation").map_or(Some(0.), Value::as_f64).filter(|v| v.is_finite());
+        let rotation = rotation.context("anisotropy.rotation must be a number of radians")?;
+        let map = match value.get("map") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(read(v.as_str().context("anisotropy.map must name an image")?)?),
+        };
+        Ok(Some(Self { strength: strength as f32, rotation: rotation as f32, map }))
+    }
+}
+/// Height range when a material has a height map and no `heightMm`.
+pub(super) const HEIGHT_MM: f64 = 10.;
+/// Occlusion, height and anisotropy that leave the colour map for a
+/// relief map of their own. See art::material::relief.
+pub(super) struct Relief {
+    pub occlusion: Option<RgbaImage>,
+    pub height: Option<RgbaImage>,
+    pub anisotropy: Option<Anisotropy>,
+}
+impl Relief {
+    /// One tile per conventional edge, as for a colour map without opacity.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        let (sin, cos) = self.anisotropy.as_ref().map_or((0., 1.), |a| a.rotation.sin_cos());
+        for n in art::material::EDGES {
+            let resize = |img: Option<&RgbaImage>| img.map(|img| image::imageops::resize(img, n, n, FilterType::Triangle));
+            let occlusion = resize(self.occlusion.as_ref());
+            let height = resize(self.height.as_ref());
+            let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
+            let count = (n * n) as usize;
+            let mut rgb = Vec::with_capacity(3 * count);
+            let mut response = Vec::with_capacity(3 * count);
+            let mut extra = Vec::with_capacity(2 * count);
+            for y in 0..n {
+                for x in 0..n {
+                    let red = |img: &Option<RgbaImage>| img.as_ref().map_or(1., |i| i.get_pixel(x, y)[0] as f32 / 255.);
+                    let (along, strength) = match &self.anisotropy {
+                        None => ([1., 0.], 0.),
+                        Some(a) => {
+                            let ([dx, dy], s) = direction.as_ref().map_or(([1., 0.], 1.), |i| {
+                                let p = i.get_pixel(x, y);
+                                ([p[0] as f32 / 127.5 - 1., p[1] as f32 / 127.5 - 1.], p[2] as f32 / 255.)
+                            });
+                            ([dx * cos - dy * sin, dx * sin + dy * cos], a.strength * s)
+                        }
+                    };
+                    let (color, params) = art::material::relief::texel(red(&occlusion), 0., red(&height), along, strength);
+                    rgb.extend_from_slice(&color[..3]);
+                    response.extend_from_slice(&params[..3]);
+                    extra.extend([color[3], params[3]]);
+                }
+            }
+            out.extend(surfaces::encode(n, 0, art::material::MODEL, &rgb, &response, &extra)?);
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Textures {
     pub data: Maps,
     pub emissive: Option<RgbaImage>,
+    /// Height for parallax, white at the top. Red is read.
+    pub height: Option<RgbaImage>,
+    pub anisotropy: Option<Anisotropy>,
     pub alpha: bool,
     pub lightmap: bool,
+    /// Every map was redrawn in the lightmap's coordinates.
+    pub atlas: bool,
     /// Where the model's triangles sample these maps, when the reader knows.
     pub usage: Option<std::sync::Arc<super::usage::Usage>>,
 }
@@ -142,8 +225,20 @@ impl Textures {
         read("metallic", &mut m.metallic)?;
         read("alpha", &mut m.alpha)?;
         read("emissive", &mut self.emissive)?;
+        read("height", &mut self.height)?;
         if m.alpha.is_some() {
             self.alpha = true
+        }
+        let setting = named.and_then(|v| v.get("anisotropy")).or_else(|| global.and_then(|v| v.get("anisotropy")));
+        if let Some(value) = setting {
+            self.anisotropy = Anisotropy::parse(value, |path| {
+                let bytes = files
+                    .get(path)
+                    .map(Vec::as_slice)
+                    .or_else(|| lookup(files, file, path))
+                    .with_context(|| format!("missing anisotropy map {path}"))?;
+                source.decode(bytes)
+            })?;
         }
         Ok(())
     }
@@ -211,14 +306,61 @@ impl Textures {
         if let Some(value) = settings["emission"].as_f64() {
             finish.glow = [value as f32; 3];
         }
-        if m.color.is_some()
+        // Occlusion, height and anisotropy move to a relief map, read by
+        // the forward program for detailed surfaces. Skin and hair draw with
+        // a program of their own that reads none, so occlusion stays in
+        // their colour as it always was, and so it does with `relief:false`.
+        let living = finish
+            .shading
+            .is_some_and(|s| matches!(s.family, world::shading::Family::Skin | world::shading::Family::Hair));
+        let wanted = match option("relief") {
+            Some(v) => v.as_bool().context("relief must be a boolean")?,
+            None => true,
+        };
+        let most = art::material::relief::MAX_HEIGHT_M as f64 * 1e3;
+        let height_mm = match option("heightMm") {
+            Some(v) => v
+                .as_f64()
+                .filter(|v| (0.0..=most).contains(v))
+                .with_context(|| format!("heightMm must be in 0..{most}"))?,
+            None => HEIGHT_MM,
+        };
+        if living && (self.height.is_some() || self.anisotropy.is_some()) {
+            source.warnings.insert(format!(
+                "{name} is skin or hair, which draw without relief. Its height and anisotropy are not used."
+            ));
+        }
+        // A lightmapped material is drawn in the lightmap's coordinates,
+        // where its occlusion already lies in its colour.
+        if self.atlas && (self.height.is_some() || self.anisotropy.is_some()) {
+            source.warnings.insert(format!("{name} is lightmapped. Its height and anisotropy are not used."));
+        }
+        let mapped = m.color.is_some()
             || m.normal.is_some()
             || m.orm.is_some()
             || m.roughness.is_some()
             || m.metallic.is_some()
             || m.ao.is_some()
-            || m.alpha.is_some()
-        {
+            || m.alpha.is_some();
+        let relief = (mapped || self.height.is_some() || self.anisotropy.is_some())
+            && wanted
+            && !living
+            && !self.atlas
+            && (m.ao.is_some() || self.height.is_some() || self.anisotropy.is_some());
+        let relief = relief.then(|| {
+            // Relief maps keep the conventional edges, so prefer the reading
+            // made at that size when a larger one was also made.
+            let (occlusion, height, anisotropy) = (m.ao.take(), self.height.take(), self.anisotropy.take());
+            match fallback.as_mut() {
+                Some(f) => Relief {
+                    occlusion: f.data.ao.take().or(occlusion),
+                    height: f.height.take().or(height),
+                    anisotropy: f.anisotropy.take().or(anisotropy),
+                },
+                None => Relief { occlusion, height, anisotropy },
+            }
+        });
+        if mapped || relief.is_some() {
             prepare_color(m, self.alpha);
             if let Some(base) = &mut fallback {
                 prepare_color(&mut base.data, self.alpha);
@@ -275,6 +417,19 @@ impl Textures {
             finish.average = average(&tile.color, true);
             let layer = source.texture(raw)?;
             finish.texture = Some(layer);
+            if let Some(relief) = relief {
+                finish.relief_map = Some(source.texture(relief.encode()?)?);
+                let height = relief.height.is_some().then_some(height_mm).filter(|mm| *mm > 0.);
+                finish.height = height.map_or(0., |mm| (mm * 1e-3) as f32);
+                let anisotropy = relief
+                    .anisotropy
+                    .as_ref()
+                    .map(|a| json!({"strength":a.strength,"rotation":a.rotation,"map":a.map.is_some()}));
+                source.relief.insert(
+                    name.to_string(),
+                    json!({"occlusion":relief.occlusion.is_some(),"heightMm":height,"anisotropy":anisotropy}),
+                );
+            }
             if groom.is_some() {
                 let edge = ((tile.color.len() / 4) as f64).sqrt() as u32;
                 if let Some(pigment) = art::visual::groom::Pigment::reduce(&tile.color, edge, 128) {
