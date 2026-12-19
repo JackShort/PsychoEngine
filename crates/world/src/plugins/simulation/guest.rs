@@ -11,6 +11,8 @@ pub(crate) struct View<'a> {
     pub tick: u32,
     pub seed: u32,
     pub stage: &'a crate::Stage,
+    /// The walk mesh with any runtime rebake applied, where a game is at hand.
+    pub walk: Option<&'a crate::navigation::walk::Mesh>,
     pub physics: &'a crate::Physics,
     pub locks: Option<&'a crate::Locks>,
     pub poses: &'a Map<String, crate::arcade::Presentation>,

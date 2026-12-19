@@ -78,6 +78,7 @@ impl Barrier {
         providers::Water::bind(
             View {
                 stage,
+                walk: None,
                 physics,
                 tick,
                 locks: None,
@@ -106,6 +107,7 @@ impl Barrier {
         }
         let view = View {
             stage,
+            walk: None,
             physics,
             tick,
             locks: None,

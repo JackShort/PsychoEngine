@@ -6,10 +6,10 @@ use serde_json::{Value, json};
 use world::{
     Arcade, Physics, Project, Stage, Terrain,
     geometry::AuthoredSpace,
-    navigation::walk::{Check, Config, MAX_EXPANSIONS, Mesh, Proof, Request},
+    navigation::walk::{Check, Config, Frame, MAX_EXPANSIONS, Mesh, Proof, Request},
 };
 
-pub const GUIDE: &str = "navigation.path is the planar ground estimator. For 3D scripted games set navigation.configure {base,value:{bounds:[-8,-6,8,6],cell:0.5}}. Inspect polygons, portals and stacked cells with navigation.inspect {table:'polygons'}. navigation.route uses [x,y,z] foot coordinates. Choose from or actor and a destination to. Recheck a ticket with navigation.check. navigation.prove steps a private physics copy using the real controller. Hold actor change {navigate:{to:[3,0,1],speed:3}} to walk in game and inspect actor.navigation. Use navigation.query {run,query:{type:'route',actor:'walker',to:[3,0,1]}} for committed poses. See docs/navigation.md.";
+pub const GUIDE: &str = "navigation.path is the planar ground estimator. For 3D scripted games set navigation.configure {base,value:{bounds:[-8,-6,8,6],cell:0.5}}. Inspect polygons, portals and stacked cells with navigation.inspect {table:'polygons'}. navigation.route uses [x,y,z] foot coordinates. Choose from or actor and a destination to. Recheck a ticket with navigation.check. navigation.prove steps a private physics copy using the real controller. Hold actor change {navigate:{to:[3,0,1],speed:3}} to walk in game and inspect actor.navigation. Followers steer round each other unless avoidance.enabled is false. A profile with traversal distances generates jump, drop and climb links, listed by navigation.inspect {table:'traversals'}. A profile with medium fly or swim routes through a volume. A baked body that moves is repaired at rebakePerTick columns a tick. Add toLevel to a goal or route whose destination is in another level. The follower holds with status handoff and names the level to load. Use navigation.query {run,query:{type:'route',actor:'walker',to:[3,0,1]}} for committed poses. See docs/navigation.md.";
 pub fn example(op: &str, a: &mut Value) {
     match op {
         "navigation.configure" => a["value"] = json!({"bounds":[-8,-6,8,6],"cell":0.5}),
@@ -69,6 +69,7 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
 }
 
 struct View<'a> {
+    frame: Frame<'a>,
     mesh: &'a Mesh,
     terrain: &'a Terrain,
     water_y: f32,
@@ -122,13 +123,19 @@ impl View<'_> {
                         (a.int("offset", 0)? as usize, a.int("limit", 64)? as usize),
                     )
                 } else {
-                    mesh.inspect(t, p, name, actor, a.flag("source"))
+                    mesh.inspect(t, p, name, actor, a.flag("source")).map(|mut out| {
+                        // The level a follower is handed to on each side.
+                        if let Some(exits) = self.frame.exits() {
+                            out["exits"] = exits
+                        }
+                        out
+                    })
                 }
             }
             "navigation.route" => {
                 let request: Request =
                     serde_json::from_value(data).context("invalid navigation route")?;
-                mesh.route(t, p, &request, MAX_EXPANSIONS)
+                mesh.route_in(t, p, &request, MAX_EXPANSIONS, &self.frame)
             }
             "navigation.check" => {
                 let check: Check =
@@ -155,6 +162,11 @@ impl View<'_> {
 }
 
 pub fn authored(p: &Project, revision: &str, op: &str, a: &Value) -> Result<Value> {
+    let catalog = world::levels::config(p);
+    let frame = Frame {
+        level: catalog.map(|c| a.opt("level").unwrap_or(&c.initial)),
+        grid: catalog.and_then(|c| c.cells.as_ref()),
+    };
     let p = crate::levels::scope(p, a)?;
     let Some(cfg) = p.game.play.as_ref().and_then(|p| p.navigation.as_ref()) else {
         ensure!(
@@ -168,6 +180,7 @@ pub fn authored(p: &Project, revision: &str, op: &str, a: &Value) -> Result<Valu
     let water_y = p.game.environment.water_y;
     let mesh = Mesh::bake(cfg, terrain, water_y, &physics).map_err(anyhow::Error::msg)?;
     let view = View {
+        frame,
         mesh: &mesh,
         terrain,
         water_y,
@@ -200,7 +213,10 @@ pub fn live(game: &Arcade, stage: &Stage, tick: u32, query: &Value) -> Result<Va
         );
         return Ok(json!({"tick":tick,"configured":false}));
     };
+    // A baked body that moved at runtime is repaired in the game's own copy.
+    let mesh = game.walk_mesh(stage).unwrap_or(&**mesh);
     let view = View {
+        frame: Frame::of(stage),
         mesh,
         terrain: &stage.terrain,
         water_y: stage.water_y,
@@ -247,13 +263,18 @@ pub fn schema(op: &str, input: &mut Value) {
                 "bounds":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"},"description":"[minX,minZ,maxX,maxZ] in metres"},
                 "cell":{"type":"number","minimum":0.125,"maximum":4},
                 "expansionsPerTick":{"type":"integer","minimum":1,"maximum":4096},
+                "rebakePerTick":{"type":"integer","minimum":0,"maximum":1024,
+                    "description":"Grid columns repaired each tick after a baked body moves. 0 reports the change as an error instead"},
+                "avoidance":{"type":"object","additionalProperties":false,"properties":{
+                    "enabled":{"type":"boolean"},"horizon":{"type":"number"},"range":{"type":"number"},"neighbors":{"type":"integer"}},
+                    "description":"Local steering among followers. horizon in seconds, range in metres"},
                 "profiles":{"type":"object","minProperties":1,"maxProperties":4,
-                    "description":"Agent settings by name. Use radius, height, stepHeight, maxSlopeDegrees, padding, supportRadius, wadeDepth, terrain, layer and mask."},
+                    "description":"Agent settings by name. Use radius, height, stepHeight, maxSlopeDegrees, padding, supportRadius, wadeDepth, terrain, layer and mask. traversal {jumpDistance,jumpHeight,dropHeight,climbHeight} generates links. medium fly or swim with volume {cell,floor,ceiling,clearance} routes through air or water."},
                 "blockers":{"type":"array","items":{"type":"string"},"maxItems":512,
                     "description":"Additional static Body IDs that may move or toggle at runtime"},
                 "links":{"type":"array","maxItems":64,"items":{
                     "type":"object","required":["id","from","to"],
-                    "properties":{"id":{"type":"string"},"kind":{"enum":["passage","door","platform"]},
+                    "properties":{"id":{"type":"string"},"kind":{"enum":["passage","door","platform","jump","drop","climb","ladder"]},
                         "from":xyz,"to":xyz,"body":{"type":"string"},"width":{"type":"number"},"extraCost":{"type":"number"},
                         "bidirectional":{"type":"boolean"},
                         "ride":{"type":"object","required":["board","exit"],"properties":{"board":xyz,"exit":xyz,"tolerance":{"type":"number"}}}
@@ -262,7 +283,7 @@ pub fn schema(op: &str, input: &mut Value) {
         }
         "navigation.inspect" => {
             fields["table"]["enum"] =
-                json!(["polygons", "cells", "portals", "blockers", "regions"]);
+                json!(["polygons", "cells", "portals", "blockers", "traversals", "regions"]);
             fields["from"] = xyz;
             fields["limit"] = json!({"type":"integer","minimum":1,"maximum":256});
             fields["expectedRevision"]["description"] =
@@ -272,6 +293,13 @@ pub fn schema(op: &str, input: &mut Value) {
             fields["from"] = xyz.clone();
             fields["to"] = xyz;
             fields["budget"] = json!({"type":"integer","minimum":1,"maximum":MAX_EXPANSIONS});
+            if fields.get("toLevel").is_some() {
+                fields["toLevel"]["description"] = json!(
+                    "Level that to belongs to. The result is the part of the route inside the queried level, with handoff naming the level that takes over"
+                );
+                fields["exit"] = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-10000,"maximum":10000},
+                    "description":"Foot position in the queried level where the route leaves it. Required where levels share no cell grid"});
+            }
             input["oneOf"] = json!([{"required":["actor"]},{"required":["from"]}]);
         }
         "navigation.check" => {
@@ -282,7 +310,8 @@ pub fn schema(op: &str, input: &mut Value) {
         "navigation.prove" => {
             fields["goal"] = json!({"type":"object","required":["to"],"additionalProperties":false,
                 "properties":{"profile":profile,"to":xyz,"speed":{"type":"number","minimum":0.02,"maximum":18},
-                    "acceptance":{"type":"number","minimum":0.002,"maximum":1}}});
+                    "acceptance":{"type":"number","minimum":0.002,"maximum":1},
+                    "avoid":{"type":"boolean"},"priority":{"type":"number","minimum":0.01,"maximum":100}}});
             for key in ["ticks", "stride"] {
                 fields[key] = json!({"type":"integer","minimum":1,"maximum":1200});
             }
