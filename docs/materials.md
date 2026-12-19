@@ -48,6 +48,8 @@ A model material can carry three channels besides colour, normal, roughness and 
 | Occlusion | glTF `occlusionTexture` (red), an `_ao` member of a map archive, or `maps.occlusion` | Indirect diffuse light and environment reflections. The sun and lamps are not occluded by it. |
 | Height | `extras.psychoengine.height` as `{"index":N}` on the glTF material, or `maps.height` / `materials.<name>.height` naming an image. Red is read, white is the top. | Parallax |
 | Anisotropy | `KHR_materials_anisotropy`, or an `anisotropy` setting | [Anisotropy](#anisotropy) |
+| Blend mask | The `mask` of a `layer` setting | [Two-layer blend](#two-layer-blend) |
+| Scattering and cavity | `scattering` and `cavity` maps on skin | [Skin](#skin) |
 
 Height spans `heightMm` millimetres, 0 to 63.75, default 10, in quarter millimetres. Set it in the import settings for the whole model or for one material, or carry it in `extras.psychoengine`. `relief: false` keeps occlusion folded into the colour map as it was before and drops height and anisotropy. Skin and hair draw with their own program, which reads no relief map, so their occlusion stays in colour, and a lightmapped material keeps its occlusion in the lightmap; both are warned about when they carry height or anisotropy.
 
@@ -55,7 +57,7 @@ Height spans `heightMm` millimetres, 0 to 63.75, default 10, in quarter millimet
 {"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png"}}}
 ```
 
-The relief map takes one more slot of the 128. Occlusion and a blend mask (reserved, see Limits) sit in its colour, height in the lossless fourth channel, and the anisotropy direction and strength in its response. The import report lists `relief.materials` with, per material, `occlusion`, `heightMm` (null without a height map) and `anisotropy` (`strength`, `rotation` and whether it has a `map`).
+The relief map takes one more slot of the 128. Occlusion and the blend mask sit in its colour, height in the lossless fourth channel, and the anisotropy direction and strength in its response. Skin uses the colour's third channel for its scattering and the response's fourth for its cavity, and nothing else. The import report lists `relief.materials` with, per material, `occlusion`, `heightMm` (null without a height map) and `anisotropy` (`strength`, `rotation` and whether it has a `map`), plus `layer` on a material with a second layer and `scattering` and `cavity` on skin.
 
 **Parallax.** The standard profile marches the view through the height field: 8 steps seen head on, up to 32 at a grazing angle, and never more steps than the relief spans pixels. It then traces 8 steps toward the sun and darkens the point by the relief that rises over that ray, softly, so a low sun leaves the shadow of each brick in the joint beside it. The compact profile moves the texture once, by the height under the pixel, and casts no shadow. Neither runs where the whole relief spans less than half a pixel on screen. A view more grazing than 78° moves the texture no further than at 78°. Colour, normal, roughness and metalness are all read at the moved point.
 
@@ -63,7 +65,40 @@ The relief map takes one more slot of the 128. Occlusion and a blend mask (reser
 
 ### Limits
 
-Parallax moves the texture, not the surface: silhouettes stay flat, the depth buffer and shadows cast on other surfaces keep the flat surface, and a cutout's edge is tested where the surface is, not where its texture moved. A cluster cut draws all its pieces with the most detailed program any of them needs. Surface assets imported on their own keep occlusion in their colour; only model materials get a relief map. The anisotropy direction travels in the lossy response channel and can turn by a few degrees. The blend mask in green is reserved for a two-layer blend that is not built yet.
+Parallax moves the texture, not the surface: silhouettes stay flat, the depth buffer and shadows cast on other surfaces keep the flat surface, and a cutout's edge is tested where the surface is, not where its texture moved. A cluster cut draws all its pieces with the most detailed program any of them needs. Surface assets imported on their own keep occlusion in their colour; only model materials get a relief map. The anisotropy direction travels in the lossy response channel and can turn by a few degrees. A bundle keeps one relief map per colour map, so two materials that share a colour map must share their relief map, second layer and heights too; the build names the asset that breaks this.
+
+### With other features
+
+- **Virtual tiles.** On a material whose colour streams as [virtual tiles](virtual-texturing.md), parallax marches the relief map, which keeps the conventional array, and reads colour, normal, roughness and metalness from the tiles at the moved point. The shading fixture checks that the moved texture is as sharp as the tiles hold and as far moved as with the array.
+- **Area lights.** A [rectangle or tube light](local-shadows.md#area-lights) widens a highlight by its size. A stretched highlight is widened by its own width along the stretch, so it keeps 88% of the energy of the round highlight under the same panel (87% compact), where it kept 44% before. The fixture checks it stays within 0.8 to 1.25 of the round one.
+- **Traced reflections.** [Mesh tracing](mesh-tracing.md) skips reflections whose Fresnel weight is under 0.04. A cornea is always traced, whatever its weight, so an eye shows a sharp catchlight of the room. Clearcoats still fall under the cutoff: a coat of weight 1 reflects about 0.04 head on, so it traces only toward grazing angles.
+
+## Two-layer blend
+
+A model material can carry a second layer, such as moss, dust, rust or paint, that covers it where a mask says. The layer has its own colour, normal, roughness and metalness. Set it in the import settings for the whole model (`maps.layer`) or for one material (`materials.<name>.layer`):
+
+```json
+{"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png",
+  "layer":{"color":"moss.png","normal":"moss_normal.png","roughness":0.9,"mask":"moss_mask.png","height":0.6,"sharpness":0.75}}}}
+```
+
+| Key | Value |
+| --- | --- |
+| `color`, `mask` | Images, required. Red of the mask is read: 0 bare, 1 covered. |
+| `normal` | An image, optional. |
+| `roughness`, `metallic` | An image, or a number 0 to 1. Default 1 and 0. |
+| `height` | 0 to 1: how far the material's height draws the layer into hollows before it covers what stands above them. Default 0.5 with a height map, and 0 without one. |
+| `sharpness` | 0 to 1: how quickly the edge goes from bare to covered. Default 0.5. |
+
+A glTF file can carry the same object as `extras.psychoengine.layer` on the material, with each image as `{"index":N}`, a texture of the file. The importer cooks the layer as a colour map of its own, one more slot, and puts the mask in the relief map, so a material with a second layer always has a relief map. The import report lists `relief.materials.<name>.layer` with the `maps` it got, `roughness`, `metallic`, `height` and `sharpness`.
+
+Where the mask is 0 the material draws as it would without the layer, and where it is 1 the layer replaces it. Between the two, a point is covered once `mask + height × (mask − material height)` passes one half, softened by the sharpness: mortar joints fill before brick tops. The blend reads the layer at the point parallax moved to, so the layer lies in the hollows the march found. Anisotropy fades under the layer.
+
+`shading.layerBlend` in the report says whether the draw used it, and `shading: {layerBlend: false}` draws the material bare. It is on in every profile.
+
+### Limits
+
+The mask comes from the relief map only. Vertex colour cannot drive the blend: its RGB tints the albedo and its alpha is coverage, cutouts and shadow opacity, and the one spare vertex byte belongs to skin and hair. A vertex mask needs a vertex channel neither uses, and the vertex format is not changed here. The material's colour factor and the piece's tint stay with the first layer. The layer is drawn only by the detailed program, so skin, hair, lightmapped materials and `relief: false` drop it with a warning. The layer keeps the conventional texture sizes and does not stream as virtual tiles. There are two layers, not more, and one mask.
 
 ## Anisotropy
 
@@ -74,6 +109,12 @@ The standard and clearcoat families take it. Following the extension, roughness 
 ### Limits
 
 Meshes carry no tangents. The direction follows the texture's U and V as they change across each triangle, so on a coarse curved mesh a strongly anisotropic highlight steps at triangle edges. A UV sphere of 48 rings by 96 segments shows faint steps at strength 0.9; denser meshes and lower strengths show fewer. Skin, hair, glass, fabric and foliage ignore anisotropy.
+
+A smooth direction needs a tangent per vertex; no derivative of the existing vertex data gives one, because the texture's U and V change at a constant rate across each triangle. What it needs:
+
+- **Data.** A unit tangent in the plane of the normal and a handedness sign, in the MikkTSpace convention: glTF `TANGENT` where the file has it, otherwise generated from the UVs at import, before welding and simplification.
+- **Room.** The 40-byte vertex has 12 bytes a rigid piece never reads (`joints` and `weights`: a rigid instance skips skinning), enough for an octahedral tangent as two 16-bit values and a sign. Grooms already reuse `joints` on hair cards, and a skinned piece needs both fields, so a tangent for every piece needs the vertex to grow to 44 bytes with one packed 32-bit tangent. Either is a change to the vertex format and to every cooker that writes it.
+- **Shader.** The vertex stage turns the tangent by the instance's matrix, or the skin's, and passes it on in one more varying. The detailed program then builds the direction from the tangent and `sign × cross(normal, tangent)` in place of the per-triangle U and V. The plain and living programs need not read it.
 
 ## Eyes
 
@@ -93,9 +134,9 @@ The texture must be centred on the iris and laid out so that U and V turn the no
 
 ## Profiles and cost
 
-Relief maps, anisotropy and eyes are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
+Relief maps, anisotropy, eyes, the two-layer blend and skin's own maps are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
 
-A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy and eye code. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p player --test material_detail` checks.
+A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map in its skin branch. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p player --test material_detail` checks.
 
 Forward pass time in milliseconds, Apple M3 Max, Chrome 147 on Metal, 1280 by 720, mean of the frames in each run, three runs of each build in alternating order. Both builds draw the shading fixture's two stages as they were before this work, so the frames are the same:
 
@@ -108,6 +149,17 @@ Forward pass time in milliseconds, Apple M3 Max, Chrome 147 on Metal, 1280 by 72
 
 The ranges overlap and a run varies by about 0.3 ms, so no change in the cost of plain surfaces can be measured. The stages of the current fixture, which adds the detail row out of their view, measure 0.2 to 0.5 ms faster on the same build; that comes from the scene, not from a feature, and is left out of the comparison.
 
+Measured again on the combined build, with virtual tiles, traced reflections, area lights and local shadow maps merged in. One engine authored one fixture, the stages as they were before the two-layer blend and skin maps, and only the client differs: the merged build before this work's second round, and after it. Each session ran six to eight runs per client in rotating order, and each cell spans the medians of two or three sessions:
+
+| Stage | Profile | Before | After |
+| --- | --- | --- | --- |
+| Seven families | standard | 1.17 to 1.19 | 1.31 to 1.37 |
+| Standard surfaces | standard | 1.47 to 1.53 | 1.45 to 1.49 |
+| Seven families | compact | 1.51 to 1.60 | 1.63 to 1.67 |
+| Standard surfaces | compact | 1.71 to 1.92 | 1.74 to 1.76 |
+
+Plain surfaces cost what they did. The seven families stage gained about 0.1 ms in the standard profile, and clients built at each commit place it at the stretched highlight under area lights, 0.08 ms; a client without the skin-map read measures the same as the final one. The compact differences are inside the spread between runs.
+
 What each feature adds to the forward pass, as the median of twelve differences between alternating blocks of 48 frames with it on and off in one session:
 
 | Feature | View | Standard | Compact |
@@ -117,8 +169,11 @@ What each feature adds to the forward pass, as the median of twelve differences 
 | Occlusion map alone | The same | −0.02 | −0.06 |
 | Anisotropy | Brushed sphere over about a quarter of the frame | +0.02 | 0.00 |
 | Eye | One eye over about half the frame | +0.09 | +0.10 |
+| Eye, combined build | The same, its cornea now traced | +0.30 | 0.00 |
+| Two-layer blend | Layered brick tile over about half the frame | +0.11 | −0.03 |
+| Skin maps | Skin tile over about a third of the frame | +0.09 | +0.09 |
 
-Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. `tests/material-depth-timing.mjs` repeats these measurements on any export, and [the record](evidence/material-depth.json) holds every run.
+Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export, and [the record](evidence/material-depth.json) holds every run.
 
 ## Skin
 
@@ -134,7 +189,17 @@ The pass does not run when no visible skin could reach 0.75 pixels, on the compa
 
 **Highlights.** Two GGX lobes at 0.75 and 1.3 times the surface roughness, mixed 85 to 15. `ior` sets their reflectance. The normal-variance filter that keeps highlights stable at a distance still applies.
 
-**Pores.** Without a pore map the shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
+**Pores.** The shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
+
+**Scattering and cavity maps.** Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
+
+```json
+{"materials":{"Head":{"shading":{"family":"skin"},"scattering":"head_scatter.png","cavity":"head_cavity.png"}}}
+```
+
+They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families warn that the maps are not used.
+
+The screen pass takes each pixel's spread from the pixel it filters, so where the scattering share changes sharply, light from a neighbour that scatters farther is spread as far as the pixel's own share allows.
 
 **Light through thin parts.** Each skin vertex stores how much body lies under it. The share of light that crosses is `¼e^(−s/d) + ¾e^(−s/3d)` per colour, so red passes first. The sun is tested for shadow on the far side. A lamp is looked up a second time only where the skin is thin enough to matter.
 
@@ -260,7 +325,12 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 python3 -B tests/character_payload.py --engine ./pe --keep target/example-character.glb
 ```
 
-Pore, scattering, mask and wrinkle textures have no slot yet. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
+[Scattering and cavity maps](#skin) have a slot in skin's relief map. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. Region masks and wrinkle maps have no slot:
+
+- A mask over skin would drive a second layer such as makeup. The [two-layer blend](#two-layer-blend) puts its mask in the same relief map, but the program for skin does not draw the second layer.
+- Wrinkle maps need two more normal maps, one stretched and one compressed, a mask of up to four face regions, and a weight per region each frame from the face's animation. That is three slots and per-instance weights, which no free relief channel holds.
+
+Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 
 ## Check a build
 
