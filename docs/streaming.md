@@ -98,7 +98,20 @@ Measured on the development machine with a release build. The world is 64 × 64 
 | Navigation tile memory | about 0.5 MB per cell |
 | Cache after the route | 45 cells: 55 kB of content, 23 MB of tiles |
 
-A live-set change rebuilds the whole region: stage, physics and the joined navigation layer. This costs about 1 ms per live cell and dominates the tick budget during travel. Warm workers keep tile bakes off the tick. See the agent test report for per-tick cost through the public API, export sizes and browser frame times.
+A live-set change rebuilds the whole region: stage, physics and the joined navigation layer. This costs about 1 ms per live cell and dominates the tick budget during travel. Warm workers keep tile bakes off the tick.
+
+The agent test's 4,096-cell world (`tests/levels_stream.py`) gives these figures:
+
+| Quantity | Value |
+| --- | --- |
+| Through the engine API | 0.59 ms per simulated tick |
+| Native and Wasm replay | 5,701 identical states |
+| Export | 4,096 cell packages, 8.7 MB. 16 pages, 3.4 MB. `level.inspect` 16 ms |
+| Browser, headless Chromium | 60 ticks per second. Frame interval 16.7 ms at p50 and p95 (vsync) |
+| Browser, after eight cells | 49 files fetched (3.5 MB). 16 pages and 15 packages resident |
+| Browser draw | 100,488 ground triangles (2.5 MB of buffers), 2,048 stand-ins, 35 live static visuals |
+
+Each engine call replays the saved recording before it steps, so a call's wall time grows with the run's length. Per simulated tick, the cost matches the native figure.
 
 ## Tests
 
