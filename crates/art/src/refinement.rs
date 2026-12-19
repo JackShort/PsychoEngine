@@ -19,9 +19,16 @@ pub(crate) use support::Support;
 #[cfg(feature = "cook")]
 pub(crate) use pages::{Budget, Models, prototype};
 
-pub const MAX_PLACED_NODES: usize = 65535;
-pub const MAX_PLACED_GROUPS: usize = 4096;
-pub const MAX_CUT_INDICES: usize = 6_000_000;
+/// Nodes of every placed copy in one domain. The packer folds its
+/// workgroups into rows, so this is bounded by the 64-byte records within
+/// one 128 MiB storage binding, with room to spare.
+pub const MAX_PLACED_NODES: usize = 1 << 20;
+/// Placed copies in one domain: one indirect command and grant each. The
+/// single allocate workgroup walks them 64 to a lane at most.
+pub const MAX_PLACED_GROUPS: usize = 16_384;
+/// Indices of one domain's shared output when it must hold every floor and
+/// the largest cut together. The profile budget is usually far smaller.
+pub const MAX_CUT_INDICES: usize = 16 << 20;
 pub const MAX_DEPTH: u32 = 12;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

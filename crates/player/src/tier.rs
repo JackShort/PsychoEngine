@@ -99,9 +99,21 @@ impl Tier {
             Self::Mobile => 24 << 20,
         }
     }
+    /// Indices one clustered domain's cut may emit in a frame, shared by
+    /// all its placements. Past it the farthest draw their coarsest level
+    /// and the pixel limit widens until the cut fits. A scene whose every
+    /// full cut fits is unaffected; the output never drops below every
+    /// placement's coarsest level plus one full cut.
+    pub fn cut_indices(self) -> usize {
+        match self {
+            Self::Standard => 2 << 20,
+            Self::Compact => 1 << 20,
+            Self::Mobile => 1 << 19,
+        }
+    }
     pub fn report(self) -> serde_json::Value {
         serde_json::json!({
-            "geometryBudget":self.geometry_budget(),
+            "geometryBudget":self.geometry_budget(),"cutIndices":self.cut_indices(),
             "name":self.name(),"sunShadow":self.sun_shadow(),"froxels":self.froxels(),
             "textureEdge":self.texture_edge(),"materialDetail":!self.compact(),"virtualCacheBytes":self.virtual_budget(),
             "maxScale":if self==Self::Mobile{0.8}else{1.0},

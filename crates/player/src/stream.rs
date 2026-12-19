@@ -46,9 +46,9 @@ impl Resources{
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,if compact{0}else{crate::traced::SCENERY_ROWS});
-    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},tier.geometry_budget())?;
+    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},tier)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
-    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy)?;
+    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,tier.cut_indices())?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
     let max_vertices=manifest.pages.iter().skip(1).try_fold(vertex_count,|s,t|s.checked_add(t.vertex_count as usize)).ok_or("vertex capacity")?;
     let max_indices=manifest.pages.iter().skip(1).try_fold(index_count,|s,t|s.checked_add(t.index_count as usize)).ok_or("index capacity")?;

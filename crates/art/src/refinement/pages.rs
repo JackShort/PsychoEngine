@@ -83,7 +83,9 @@ struct Use {
 pub(crate) struct Budget {
     placed_nodes: usize,
     indirect: usize,
-    output: usize,
+    /// The shared output must hold every placed floor and the largest cut.
+    floors: usize,
+    largest: usize,
     vertices: usize,
     indices: usize,
     support: Support,
@@ -97,10 +99,11 @@ impl Budget {
     fn reserve(&mut self, g: &Group, count: usize) -> bool {
         self.placed_nodes += g.nodes.len() * count;
         self.indirect += count;
-        self.output += g.capacity() * count;
+        self.floors += g.floor().min(g.capacity()) * count;
+        self.largest = self.largest.max(g.capacity());
         self.placed_nodes <= MAX_PLACED_NODES
             && self.indirect <= MAX_PLACED_GROUPS
-            && self.output <= MAX_CUT_INDICES
+            && self.floors + self.largest <= MAX_CUT_INDICES
     }
 }
 pub(crate) struct Models {

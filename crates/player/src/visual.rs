@@ -508,9 +508,9 @@ impl Batch {
 }
 #[derive(Default)]
 struct Stats {
-    /// The program of the dense meshes drawn as clusters: the last that any
-    /// of them needs, since they share one draw list.
-    cut_program: Program,
+    /// Placements drawn as clusters, by the forward program each needs.
+    /// Each program draws only its own placements from the shared cut.
+    cut_programs: [usize; 3],
     /// Opaque pieces shaded by each program, those drawn as clusters included.
     programs: [usize; 3],
     hidden: usize,
@@ -1136,9 +1136,9 @@ impl Planner {
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            self.jobs.submit(job,self.instances.len(),matrix);
+                            self.jobs.submit_with(job,self.instances.len(),matrix,program as u32);
                             self.instances.push(object);
-                            self.stats.cut_program = self.stats.cut_program.max(program);
+                            self.stats.cut_programs[program as usize] += 1;
                             self.stats.programs[program as usize] += 1;
                         } else {
                             self.stats.programs[program as usize] += 1;
@@ -1349,7 +1349,7 @@ impl Visuals {
         manifest: &Manifest,
         mut stream: Stream,
         trace_rows: usize,
-        budget: usize,
+        tier: crate::tier::Tier,
     ) -> Result<Option<Self>, String> {
         if manifest.visuals.is_empty() {
             if !stream.vertices.is_empty()
@@ -1364,7 +1364,7 @@ impl Visuals {
         }
         let mut planner = Planner::new(p, manifest, &mut stream)?;
         let traced = planner.trace(&manifest.visuals, &stream, trace_rows);
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false)?;
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,tier.cut_indices())?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest
@@ -1387,7 +1387,7 @@ impl Visuals {
             .map(|p| (p.visual_vertices, p.visual_indices)).collect::<Vec<_>>()).unwrap_or_default();
         let fixed_vertices = max_v - clustered.iter().map(|p| p.0 as usize).sum::<usize>();
         let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
-        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(budget, stride, &clustered));
+        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(tier.geometry_budget(), stride, &clustered));
         let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
         let max_v = fixed_vertices + pool_v as usize;
@@ -1709,16 +1709,15 @@ impl Visuals {
     /// drawn, since it also takes the dense meshes when nothing else does.
     pub fn uses(&self, program: Program) -> bool {
         let p = &self.planner;
-        program == Program::Plain || p.stats.cut_program == program || !p.opaque.of(program).is_empty()
+        program == Program::Plain || p.stats.cut_programs[program as usize] > 0 || !p.opaque.of(program).is_empty()
     }
-    /// The opaque pieces of one forward program. Dense meshes drawn as
-    /// clusters share one draw list, so the last program any of them needs
-    /// takes them all.
+    /// The opaque pieces of one forward program, clustered placements
+    /// included. The cut is shared; each program draws its own commands.
     pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
         let planner = &self.planner;
-        if let Some(c) = self.cuts.as_ref().filter(|_| program == planner.stats.cut_program) {
+        if let Some(c) = self.cuts.as_ref().filter(|_| planner.stats.cut_programs[program as usize] > 0) {
             p.set_vertex_buffer(0, self.vertices.slice(..));
-            c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64);
+            c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64, Some(program as u32));
         }
         let draws = planner.opaque.of(program);
         if draws.is_empty() {
@@ -1734,7 +1733,7 @@ impl Visuals {
     pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
         if !shadow&&!transparent&&let Some(c)=&self.cuts{
             p.set_vertex_buffer(0,self.vertices.slice(..));
-            c.draw(p,&self.instances,std::mem::size_of::<Object>()as u64);
+            c.draw(p,&self.instances,std::mem::size_of::<Object>()as u64,None);
         }
         let batch = if shadow {
             &self.planner.shadow
@@ -1775,10 +1774,10 @@ impl Visuals {
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["residency"]=self.residency_report();
-        // Opaque pieces by forward program, and the one that draws clusters.
+        // Opaque pieces by forward program, and those that draw clusters.
         let names = ["plain", "deep", "living"];
         report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],
-            "clusters":names[s.cut_program as usize]});
+            "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);
         report["sharedPalettes"]=json!(s.shared_palettes);

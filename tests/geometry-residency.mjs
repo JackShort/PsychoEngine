@@ -28,6 +28,8 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
         supportIndices:domains.reduce((n,d)=>n+(d.supportIndices??0),0),
         refined:sum(domains,'refined'),substitutions:sum(domains,'substitutions'),frustum:sum(domains,'frustum'),
         occluded:sum(domains,'occluded'),leaves:sum(domains,'leafDraws'),misses:s.pageMisses,
+        apexDraws:sum(domains,'apexDraws'),shedDraws:sum(domains,'shedDraws'),demand:sum(domains,'demand'),
+        outputLimit:domains.reduce((n,d)=>n+d.gpu.outputLimit,0),errorScale:Math.max(...domains.map(d=>d.gpu.errorScale)),
         levels:[...new Set(domains.flatMap(d=>d.levels))].sort((a,b)=>a-b),
         projectedError:Math.max(0,...domains.map(d=>d.projectedError)),
         missingError:Math.max(0,...domains.map(d=>d.missingError)),
@@ -223,6 +225,30 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
       leaves:{indices:leaves.indices},final:{indices:restored.indices,substitutions:restored.substitutions,misses:restored.misses},
       rows:t.rows.slice(mark),digest:g.digest()}
   })
+  // Shared output. Lower every domain's limit to its floors plus its
+  // largest cut: the full cut no longer fits, so the farthest placements
+  // draw their floor. Without an explicit pixel limit the error scale then
+  // widens until the cut fits; restoring the limit brings back the same cut.
+  const output=await page.evaluate(async()=>{
+    const t=cutTest
+    const mark=t.rows.length
+    const near=t.rows.findLast(v=>v.name==='near')
+    const limits=r.cutBudget(0)
+    const shed=await t.sample('budget-shed',t.full)
+    const trace=[]
+    for(let i=0;i<40;i++){
+      const row=await t.sample('budget-adapt',t.near)
+      trace.push({indices:row.indices,demand:row.demand,shed:row.shedDraws,scale:row.errorScale,limit:row.outputLimit})
+      if(i>=8&&!row.shedDraws&&row.errorScale>1)break
+    }
+    const adapted=t.rows.at(-1)
+    r.cutBudget()
+    let relaxed=adapted
+    for(let i=0;i<80&&relaxed.errorScale>1;i++)relaxed=await t.sample('budget-relax',t.near)
+    await t.sample('budget-reset',{...t.near,clusterError:1e6})
+    const back=await t.sample('budget-near',t.near)
+    return {limits,shed,adapted,relaxed,back,near,trace,rows:t.rows.slice(mark),digest:g.digest()}
+  })
   const outcomes=post.rows
   const peak=field=>Math.max(...outcomes.map(r=>r[field]))
   const total=field=>outcomes.reduce((s,r)=>s+r[field],0)
@@ -257,6 +283,16 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     check('eviction.restored',e.final.indices===e.leaves.indices&&!e.final.substitutions&&!e.final.misses,
       {...e.final,compactions:e.restored.compactions,movedBytes:e.restored.movedBytes})
   }
+  {
+    const o=output
+    check('output.shed',o.shed.cutValid&&o.shed.shedDraws>0&&o.shed.demand>o.shed.outputLimit&&o.shed.indices<=o.shed.outputLimit,
+      {indices:o.shed.indices,demand:o.shed.demand,limit:o.shed.outputLimit,shed:o.shed.shedDraws})
+    check('output.adapt',o.adapted.errorScale>1&&(o.adapted.shedDraws===0||o.adapted.errorScale>=16)&&o.adapted.indices<=o.adapted.outputLimit,o.trace)
+    check('output.restored',o.relaxed.errorScale===1&&o.back.shedDraws===0&&o.back.indices===o.near.indices,
+      {scale:o.relaxed.errorScale,indices:o.back.indices,near:o.near.indices})
+    check('output.partition',o.rows.every(v=>v.cutValid),o.rows.length)
+    check('output.authoritative',o.rows.every(v=>v.digest===ready.digest&&v.proxies.digest===held.proxies.digest)&&o.digest===ready.digest,o.digest)
+  }
   const summary={
     entity,tag:ready.tag,pages:ready.pages,peakProjectedError:peak('projectedError'),peakMissingError:peak('missingError'),
     pageMisses:total('misses'),peakPageMisses:peak('misses'),substitutions:total('substitutions'),peakSubstitutions:peak('substitutions'),
@@ -264,9 +300,10 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     peakCutBufferBytes:peak('cutBufferBytes'),peakRendererBytes:peak('rendererBytes'),peakWasmBytes:peak('wasmBytes'),
     digest:post.digest,coverage,depth:post.depth,albedo:post.albedo,repeated:post.repeated,
     residency:eviction.skipped?eviction:{limit:eviction.limit,before:eviction.before,held:eviction.held,away:eviction.away,
-      settled:eviction.back,restored:eviction.restored,asked:eviction.asked,released:eviction.released,trace:eviction.trace}
+      settled:eviction.back,restored:eviction.restored,asked:eviction.asked,released:eviction.released,trace:eviction.trace},
+    output:{limits:output.limits,shed:output.shed,adapted:output.adapted,trace:output.trace}
   }
-  return {checks,geometry:summary,samples:outcomes.concat(eviction.rows??[]),verdict:checks.every(c=>c.pass)?'pass':'fail'}
+  return {checks,geometry:summary,samples:outcomes.concat(eviction.rows??[],output.rows),verdict:checks.every(c=>c.pass)?'pass':'fail'}
 }
 
 export async function inspectResidency(ctx){

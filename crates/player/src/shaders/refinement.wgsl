@@ -8,13 +8,24 @@ struct PatchNode {
 }
 struct Placement {
   a:vec4f,b:vec4f,c:vec4f,
-  control:vec4u, // first output, active bits, max stretch, optional pixel limit
-  span:vec4u, // first node, node count, maximum indices in a valid cut, reserved
+  control:vec4u, // shared output limit, active bits, max stretch, optional pixel limit
+  span:vec4u, // first node, node count, maximum indices in a valid cut, error scale
 }
 struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
 }
+// The coarsest level of a placement: its apex below the roots, or the
+// roots themselves. One contiguous range of the foundation either way.
+struct Floor {
+  lower:vec4f, // object minimum, apex error or -1 without an apex
+  upper:vec4f, // object maximum, base pixel limit
+  range:vec4u, // first source index, index count, reserved, reserved
+}
+// Written by rank_cut, settled by allocate, read by pack_cut. The floor's
+// first source index and the first node ride along, so pack_cut stays
+// within eight storage buffers.
+struct Grant { wanted:u32, least:u32, first:u32, mode:u32, floor:u32, node:u32, pad:vec2u }
 @group(0) @binding(1) var<storage,read> nodes:array<PatchNode>;
 @group(0) @binding(2) var<storage,read> placements:array<Placement>;
 @group(0) @binding(3) var<storage,read> pages:array<vec2u>; // first, verified
@@ -25,6 +36,14 @@ struct DrawIndexed {
 @group(0) @binding(8) var<storage,read_write> draws:array<DrawIndexed>;
 @group(0) @binding(9) var<storage,read_write> feedback:array<atomic<u32>>;
 @group(0) @binding(10) var wide_tiles:texture_2d<f32>;
+@group(0) @binding(11) var<storage,read> floors:array<Floor>;
+@group(0) @binding(12) var<storage,read_write> grants:array<Grant>;
+
+// Counters before the request keys. The Rust side reads the same layout.
+const FIELDS:u32=20u;
+// Grant modes. The distance bucket sits in bits 8 to 12.
+const APEX:u32=1u;   // far enough that the apex meets the pixel limit
+const SHED:u32=2u;   // the shared output was full; draw the floor
 
 const IN_VIEW:u32=1u;
 const WANTS_DETAIL:u32=2u;
@@ -55,6 +74,20 @@ fn intersects(box:Box)->bool{
       && p.z>=-dot(abs(axes[2].xyz),e)
       && p.w-p.z>=-dot(abs(w-axes[2].xyz),e);
 }
+// The profile's pixel limit, widened by the error scale that keeps the cut
+// inside the shared output. An explicit limit is exact and unscaled.
+fn pixel_limit(base:f32,place:Placement)->f32{
+  let custom=bitcast<f32>(place.control.w);
+  let scale=max(1.,bitcast<f32>(place.span.w));
+  return select(base*select(1.,1.65,f.settings.x!=0u)*scale,custom,custom>=0.);
+}
+fn projected(lower:vec4f,box:Box,place:Placement)->f32{
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=max(camera_near(),depth-dot(abs(transpose(f.clip)[3].xyz),box.extent));
+  let stretch=bitcast<f32>(place.control.z);
+  let oblique=max(1.,distance(box.mid,f.eye.xyz)/max(camera_near(),depth));
+  return min(1e6,lower.w*stretch*f.lens.x*oblique/front);
+}
 @compute @workgroup_size(64)
 fn assess(@builtin(global_invocation_id) id:vec3u){
   let i=id.x;
@@ -68,14 +101,9 @@ fn assess(@builtin(global_invocation_id) id:vec3u){
     let box=world_box(node,placement);
     if intersects(box){
       flags|=IN_VIEW;
-      let depth=(f.clip*vec4f(box.mid,1.)).w;
-      let front=max(camera_near(),depth-dot(abs(transpose(f.clip)[3].xyz),box.extent));
-      let stretch=bitcast<f32>(placement.control.z);
-      let oblique=max(1.,distance(box.mid,f.eye.xyz)/max(camera_near(),depth));
-      error=min(1e6,node.lower.w*stretch*f.lens.x*oblique/front);
+      error=projected(node.lower,box,placement);
       if node.mesh.w!=0u{
-        let custom=bitcast<f32>(placement.control.w);
-        let px=select(node.upper.w*select(1.,1.65,f.settings.x!=0u),custom,custom>=0.);
+        let px=pixel_limit(node.upper.w,placement);
         let previous=(choices[i].flags&WANTS_DETAIL)!=0u&&f.settings.y==0u;
         if error>=px*select(1.,.8,previous){flags|=WANTS_DETAIL;}
         if error>=px*.62{flags|=PREFETCH;}
@@ -177,63 +205,192 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     var size=0u;
     for(var j=0u;j<64u;j++){
       let length=offsets[j];
-      offsets[j]=place.control.x+size;
+      offsets[j]=size;
       size+=length;
     }
-    atomicStore(&draws[draw].count,select(size,0u,size>place.span.z));
-    draws[draw].instances=1u;
-    draws[draw].first=place.control.x;
-    draws[draw].base=0;
-    // Bind one actual instance row, even on adapters without
-    // indirect-first-instance support.
-    draws[draw].first_instance=0u;
+    if size>place.span.z{size=0u;}
+    // Destinations stay relative to the placement until allocate grants
+    // it a range of the shared output. Nearer placements are served first.
+    let low=floors[draw];
+    let box=world_box(PatchNode(low.lower,low.upper,vec4u(0u),vec4u(0u)),place);
+    let reach=max(distance(box.mid,f.eye.xyz)-length(box.extent),.25);
+    let bucket=min(31u,u32(max(0.,3.*log2(reach/.25))));
+    var mode=bucket<<8u;
+    var wanted=size;
+    var least=min(size,low.range.y);
+    // Below the roots: the apex replaces the whole cut once its error is
+    // under the limit. It holds until the error passes the full limit.
+    if size>0u&&low.lower.w>=0.&&(place.control.y&1u)!=0u{
+      let held=(grants[draw].mode&APEX)!=0u&&f.settings.y==0u;
+      if projected(low.lower,box,place)<pixel_limit(low.upper.w,place)*select(.8,1.,held){
+        mode|=APEX;
+        wanted=low.range.y;
+        least=wanted;
+      }
+    }
+    if size==0u{least=0u;}
+    grants[draw]=Grant(wanted,least,0u,mode,low.range.x,place.span.x,vec2u(0u));
   }
   workgroupBarrier();
   for(var i=a;i<b;i++){
     if choices[i].reason<=3u{choices[i].destination+=offsets[lane];}
   }
 }
+
+// One workgroup settles the shared output for every placement. When all
+// cuts fit, every placement gets its whole cut. Otherwise distance buckets
+// are served nearest first; the bucket at the edge is served in placement
+// order while room remains, and everything beyond draws its floor. The CPU
+// sizes the output so that every floor always fits.
+var<workgroup> wanted_by:array<atomic<u32>,32>;
+var<workgroup> least_by:array<atomic<u32>,32>;
+var<workgroup> lanes:array<u32,256>;
+var<workgroup> edge:vec2u;
+fn bucket_of(g:Grant)->u32{return (g.mode>>8u)&31u;}
+fn scan_lanes(lane:u32){
+  workgroupBarrier();
+  if lane==0u{
+    var sum=0u;
+    for(var j=0u;j<256u;j++){let n=lanes[j];lanes[j]=sum;sum+=n;}
+  }
+  workgroupBarrier();
+}
+@compute @workgroup_size(256)
+fn allocate(@builtin(local_invocation_index) lane:u32){
+  let n=arrayLength(&grants);
+  let block=(n+255u)/256u;
+  let a=min(lane*block,n);
+  let b=min(a+block,n);
+  if lane<32u{atomicStore(&wanted_by[lane],0u);atomicStore(&least_by[lane],0u);}
+  workgroupBarrier();
+  for(var e=a;e<b;e++){
+    let g=grants[e];
+    atomicAdd(&wanted_by[bucket_of(g)],g.wanted);
+    atomicAdd(&least_by[bucket_of(g)],g.least);
+  }
+  workgroupBarrier();
+  if lane==0u{
+    let budget=min(arrayLength(&compacted),placements[0].control.x);
+    var demand=0u;
+    var cost=0u;
+    for(var j=0u;j<32u;j++){demand+=atomicLoad(&wanted_by[j]);cost+=atomicLoad(&least_by[j]);}
+    var cut=32u;
+    var room=0u;
+    if demand>budget{
+      cut=0u;
+      for(var j=0u;j<32u;j++){
+        let next=cost+atomicLoad(&wanted_by[j])-atomicLoad(&least_by[j]);
+        if next>budget{break;}
+        cost=next;
+        cut=j+1u;
+      }
+      room=select(0u,budget-cost,cost<=budget);
+    }
+    edge=vec2u(cut,room);
+    atomicStore(&feedback[18],demand);
+    atomicStore(&feedback[19],cut);
+  }
+  workgroupBarrier();
+  let cut=edge.x;
+  var more=0u;
+  for(var e=a;e<b;e++){
+    let g=grants[e];
+    if bucket_of(g)==cut{more+=g.wanted-g.least;}
+  }
+  lanes[lane]=more;
+  scan_lanes(lane);
+  var before=lanes[lane];
+  var total=0u;
+  for(var e=a;e<b;e++){
+    var g=grants[e];
+    let bucket=bucket_of(g);
+    var whole=bucket<cut;
+    if bucket==cut{
+      let extra=g.wanted-g.least;
+      whole=before+extra<=edge.y;
+      before+=extra;
+    }
+    g.mode=(g.mode&~SHED)|select(0u,SHED,!whole&&g.least<g.wanted);
+    g.first=select(g.least,g.wanted,whole);
+    total+=g.first;
+    grants[e]=g;
+  }
+  workgroupBarrier();
+  lanes[lane]=total;
+  scan_lanes(lane);
+  var first=lanes[lane];
+  for(var e=a;e<b;e++){
+    let size=grants[e].first;
+    grants[e].first=first;
+    atomicStore(&draws[e].count,size);
+    draws[e].instances=1u;
+    draws[e].first=first;
+    draws[e].base=0;
+    // Bind one actual instance row, even on adapters without
+    // indirect-first-instance support.
+    draws[e].first_instance=0u;
+    first+=size;
+  }
+}
 var<workgroup> span:vec3u;
 var<workgroup> support:vec2u;
 @compute @workgroup_size(64)
 fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=id.x+id.y*65535u;
+  if i>=arrayLength(&nodes){return;}
   if lane==0u{
-    let i=id.x;
     let node=nodes[i];
     let flags=choices[i].flags;
     let reason=choices[i].reason;
     let error=choices[i].projected;
-    let offset=choices[i].destination;
+    let draw=node.tree.y;
+    let grant=grants[draw];
+    let whole=(grant.mode&(APEX|SHED))==0u;
+    let offset=grant.first+choices[i].destination;
     span=vec3u(0u);
     support=vec2u(0u);
+    // A placement drawing its floor copies that range once, from the
+    // workgroup of its first node, in place of every node it selected.
+    let count=select(grant.wanted,grant.least,(grant.mode&SHED)!=0u);
+    if !whole&&i==grant.node&&count>0u{
+      if grant.floor+count>arrayLength(&source)||grant.first+count>arrayLength(&compacted){
+        atomicAdd(&feedback[7],1u);
+      }else{
+        span=vec3u(grant.floor,count,grant.first);
+        atomicAdd(&feedback[10],count);
+        atomicAdd(&feedback[13],1u);
+        atomicAdd(&feedback[select(17u,16u,(grant.mode&APEX)!=0u)],1u);
+      }
+    }
     // Residency marks follow the request keys, one word per page. A page
     // is needed when the cut draws from it or opens a node stored on it:
     // an opened ancestor's page gates every descendant it leads to.
-    let marks=16u+arrayLength(&pages);
+    let marks=FIELDS+arrayLength(&pages);
     if reason<=4u&&node.mesh.x!=0u{atomicOr(&feedback[marks+node.mesh.x],1u);}
     if reason<=3u{
       let page=pages[node.mesh.x];
       let first=page.x+node.mesh.y;
-      let draw=node.tree.y;
       let extra=select(0u,node.tree.w>>8u,reason==2u);
-      let count=node.mesh.z+extra;
+      let size=node.mesh.z+extra;
       let level=node.tree.w&255u;
-      let start=draws[draw].first;
-      if page.y==0u||first+node.mesh.z>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||offset+count>arrayLength(&compacted)||offset+count>start+atomicLoad(&draws[draw].count){
+      if page.y==0u||first+node.mesh.z>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
+          (whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>count)){
         atomicAdd(&feedback[7],1u);
       }else{
-        span=vec3u(first,node.mesh.z,offset);
-        support=vec2u(node.tree.z,extra);
-        atomicAdd(&feedback[0],1u);
-        atomicAdd(&feedback[10],count);
-        atomicMax(&feedback[8],error);
-        atomicMax(&feedback[14],level);
-        atomicOr(&feedback[15],1u<<level);
-        if offset==start{atomicAdd(&feedback[13],1u);}
-        if reason==2u{
-          atomicAdd(&feedback[2],1u);
-          atomicMax(&feedback[9],error);
+        // Decisions are counted for every placement. Only a placement
+        // drawing its whole cut copies the nodes and reports their error.
+        if whole{
+          span=vec3u(first,node.mesh.z,offset);
+          support=vec2u(node.tree.z,extra);
+          atomicAdd(&feedback[10],size);
+          atomicMax(&feedback[8],error);
+          atomicMax(&feedback[14],level);
+          atomicOr(&feedback[15],1u<<level);
+          if choices[i].destination==0u{atomicAdd(&feedback[13],1u);}
+          if reason==2u{atomicMax(&feedback[9],error);}
         }
+        atomicAdd(&feedback[0],1u);
+        if reason==2u{atomicAdd(&feedback[2],1u);}
         if reason==3u{atomicAdd(&feedback[12],1u);}
         // A resident child page close to its threshold stays protected.
         if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u{
@@ -241,7 +398,7 @@ fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
         }
         if (flags&(AVAILABLE|PREFETCH))==PREFETCH{
           let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
-          atomicMax(&feedback[16u+node.mesh.w],priority);
+          atomicMax(&feedback[FIELDS+node.mesh.w],priority);
           atomicAdd(&feedback[11],1u);
         }
       }

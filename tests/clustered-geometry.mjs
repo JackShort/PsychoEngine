@@ -139,8 +139,12 @@ await fixture(async page=>{
     report.motion=motion
   }
   const steady=record('coarse')
-  check('coarse',cold.indices-cold.supportIndices===steady.indices&&steady.supportIndices===0,
-    {counts,supportTriangles:cold.supportIndices/3})
+  // The coarsest cut is the roots, or the apex below them where a group
+  // has one and every placement drawing it is far enough to use it.
+  const roots=cold.indices-cold.supportIndices
+  check('coarse',steady.supportIndices===0&&steady.shedDraws===0&&
+    steady.indices<=roots&&(steady.apexDraws>0)===(steady.indices<roots),
+    {counts,roots:roots/3,apexDraws:steady.apexDraws,supportTriangles:cold.supportIndices/3})
   check('support.onlyOnMiss',report.samples.every(v=>v.supportIndices%3===0&&v.supportIndices<=v.indices&&
     (!v.supportIndices||v.substitutions>0)),report.samples.map(v=>v.supportIndices/3))
   report.verdict=report.checks.every(c=>c.pass)?'pass':'fail'
