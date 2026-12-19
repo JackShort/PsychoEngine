@@ -204,16 +204,23 @@ impl SteadyBindings{
         }
         material_group(d,p,maps,program,&list)
     };
+    // Tile feedback reads textured decals from the cluster words.
+    let decals=p.signals.feedback.then(||buf(29,&t.cluster_words));
     let coverage=std::array::from_fn(|i|{
         let mut bindings=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
         if i%2==1{bindings.push(buf(7,&r.world.poses))}
+        bindings.extend(decals.clone());
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
-        let visibility=|pass:&RenderPipeline|material_group(d,p,maps,pass,&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)]);
+        let visibility=|pass:&RenderPipeline,feedback:bool|{
+            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)];
+            if feedback{list.extend(decals.clone())}
+            material_group(d,p,maps,pass,&list)
+        };
         VisualBindings{
-            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
-            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
+            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i],false)),
+            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i],true)),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
             living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
             deep:std::array::from_fn(|i|forward(i,&programs.deep,Some((14,&models.joints)))),

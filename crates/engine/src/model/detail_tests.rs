@@ -149,3 +149,56 @@ fn virtual_pair_keeps_legacy_packets_and_cuts_bordered_tiles() {
     assert_eq!(surfaces::virtual_edge(&json!({}), 2048, 4096, 0), None);
     assert_eq!(surfaces::virtual_edge(&json!({"virtual":true}), 2048, 4096, 0), Some(2048));
 }
+
+#[test]
+fn a_virtual_colour_map_carries_its_relief_map_into_tiles_of_the_same_grid() {
+    let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));
+        let mut out = vec![];
+        image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    };
+    let colour = png(1024, &|x, y| [(x / 4) as u8, (y / 4) as u8, 90, 255]);
+    // A slope across x with a ridge every 64 texels.
+    let ridge = |x: u32, y: u32| ((x % 256) as f32 * 0.6 + if x % 64 < 3 { 90. } else { 0. } + (y % 7) as f32) as u8;
+    let make = |height: &[u8]| {
+        let mut source = Source::default();
+        let settings = json!({"textureEdge":1024,"virtual":true});
+        let (map, fallback) = maps::load(&mut source, &settings, "rock", |s| {
+            let data = surfaces::Maps { color: Some(s.decode(&colour)?), ..Default::default() };
+            Ok(maps::Textures { data, height: Some(s.decode(height)?), ..Default::default() })
+        })
+        .unwrap();
+        map.cook(&mut source, Finish::default(), &settings, "rock", fallback).unwrap();
+        source.maps
+    };
+    let maps = make(&png(1024, &|x, y| [ridge(x, y), 0, 0, 255]));
+    assert_eq!(maps.len(), 2);
+    let relief = material::tiled::stream_pages(&maps[1]).unwrap();
+    let flags = material::parse(&maps[1]).unwrap()[0].flags;
+    assert_eq!(material::tiled::check_pages(&relief, flags).unwrap(), Some(1024));
+    assert!(relief.iter().all(|p| p.layout == material::tiled::RELIEF_PLANES));
+    // Height comes back from its own plane within JPEG error, in the same
+    // place on the same grid as the colour map's tiles.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let colours = material::tiled::stream_pages(&maps[0]).unwrap();
+    assert_eq!(colours.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>(), relief.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>());
+    let (color, response) = relief[1].decode(5).unwrap();
+    let (tx, ty) = (relief[1].x * relief[1].side + 1, relief[1].y * relief[1].side + 1);
+    let mut worst = 0;
+    for y in BORDER..BORDER + TILE {
+        for x in BORDER..BORDER + TILE {
+            let source = ridge(tx * TILE + x - BORDER, ty * TILE + y - BORDER) as i32;
+            worst = worst.max((color[((y * SLOT + x) * 4 + 3) as usize] as i32 - source).abs());
+        }
+    }
+    assert!(worst <= 12, "height differs by {worst}");
+    assert!(response.chunks_exact(4).all(|p| p[3] == 255));
+    let mut report = Value::Null;
+    maps::report_detail(&maps, &mut report).unwrap();
+    assert_eq!(report["virtualTexture"]["layers"].as_array().unwrap().len(), 2);
+    // A relief map no larger than the array keeps the array alone.
+    let small = make(&png(512, &|x, y| [ridge(x, y), 0, 0, 255]));
+    assert!(material::tiled::stream_pages(&small[1]).unwrap().is_empty());
+    assert_eq!(material::parse(&small[1]).unwrap().len(), material::EDGES.len());
+}

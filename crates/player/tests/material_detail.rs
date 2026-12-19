@@ -34,6 +34,8 @@ fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
         let linked = |tiles: bool| {
             let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), detail_on);
             let main = detail::link_virtual(main, tiles);
+            // The coverage test writes a request where the scene links one.
+            let main = if tiles { main.replace("/*OE_COVERAGE_ID*/", "_=virtual_request(v);") } else { main };
             let src = [
                 include_str!("../src/shaders/global.wgsl"),
                 world::extension_gpu::illumination::NATIVE_LOCAL,
@@ -54,6 +56,10 @@ fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
             let mut expected = before.clone();
             if before.contains(&10) {
                 expected.extend([40, 41, 42, 43]);
+            }
+            // Requests also read textured decals from the cluster words.
+            if name == "coverage" {
+                expected.insert(29);
             }
             assert_eq!(after, &expected, "{name} detail={detail_on}");
         }
