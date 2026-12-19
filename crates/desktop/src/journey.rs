@@ -1,7 +1,9 @@
 //! A reduced native counterpart of `web/journey.mjs` for single-character
 //! levels without an engine interface. The page draws its menu, goal, bag
 //! and dialogue as HTML. Here the window title carries that text and every
-//! action still travels through the same recorded commands.
+//! action still travels through the same recorded commands. Its sounds are
+//! the page's own footsteps, chimes and clicks.
+use crate::audio::pulse::{EFFECTS, MUSIC, Pulses};
 use crate::bundle::{Bundle, Res};
 use crate::input::Pad;
 use crate::platform::{Mods, Options, truthy};
@@ -58,6 +60,7 @@ pub struct Journey {
     hidden: bool,
     pub tick: u32,
     errors: Vec<String>,
+    pub sound: Pulses,
 }
 fn ease(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * (1. - (-t).exp())
@@ -76,6 +79,9 @@ impl Journey {
         let (runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &mut progress)?;
         let position = &world.initial["journey"]["position"];
         let start = Orbit { x: position[0].as_f64().unwrap_or(0.), z: position[1].as_f64().unwrap_or(0.), yaw: 0., pitch: 0.5, lift: 1.13, r: 9.7 };
+        // The page starts muted until a click because a browser asks for a
+        // gesture first. A desktop program plays at once. M toggles it.
+        let sound = Pulses::open(options.audio.clone(), store.get("journey.sound").as_deref() != Some("off"));
         let saved = store.get(&format!("journey.{}", world.game["id"].as_str().unwrap_or(&id))).filter(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| v["simulation"] == world.simulation.as_str()));
         Ok(Self {
             terrain: runtime.game.terrain(),
@@ -107,6 +113,7 @@ impl Journey {
             hidden: false,
             tick: 0,
             errors: vec![],
+            sound,
             game: world.game,
         })
     }
@@ -150,6 +157,7 @@ impl Journey {
         self.play();
     }
     fn play(&mut self) {
+        self.sound.rebase();
         self.mode = "playing";
         self.stamp = 0.;
         self.dialogue.clear();
@@ -262,6 +270,13 @@ impl Journey {
             return;
         }
         match (code, self.mode) {
+            ("KeyM", _) if !repeat => {
+                let on = !self.sound.on;
+                self.sound.set(on);
+                self.sound.ui("pick");
+                let _ = self.store.set("journey.sound", if on { "on" } else { "off" });
+                return self.flash(if on { "Sound on" } else { "Sound off" });
+            }
             ("Escape", "paused") => return self.play(),
             ("Escape", _) if !self.dialogue.is_empty() => return self.command("cancel", json!({})),
             ("Escape", _) => return self.pause(),
@@ -335,8 +350,11 @@ impl Journey {
     pub fn visible(&mut self, visible: bool) {
         self.stamp = 0.;
         self.hidden = !visible;
-        if !visible {
+        if visible {
+            self.sound.output.resume();
+        } else {
             self.pause();
+            self.sound.output.suspend();
         }
     }
     pub fn resized(&mut self) {
@@ -423,7 +441,10 @@ impl Journey {
     fn drain(&mut self) {
         for event in self.runtime.take_events() {
             match event {
-                Event::State { hud, .. } => {
+                Event::State { hud, events, all, .. } => {
+                    if !all && self.mode == "playing" {
+                        self.play_events(&events, &self.hud["journey"]["actor"]["walked"].clone(), &hud["journey"]["actor"]["walked"]);
+                    }
                     self.hud = hud;
                     self.sync();
                 }
@@ -435,7 +456,36 @@ impl Journey {
             }
         }
     }
+    /// `playEvents` of the page: a click for each dialogue line, a rush for
+    /// a dash, chimes for a completed stop or journey, and a footstep each
+    /// 74 cm walked.
+    fn play_events(&mut self, events: &[Value], before: &Value, after: &Value) {
+        let s = &mut self.sound;
+        for e in events {
+            match e["kind"].as_str().unwrap_or_default() {
+                "dialogue.line" => s.ui("pick"),
+                "ability.started" => s.pulse(EFFECTS, "noise", 376., 0.44, 0.33, 0., 0., 0.13, 376.),
+                kind @ ("interaction.completed" | "match.ended") => {
+                    let notes: &[f64] = if kind == "match.ended" { &[293.66, 440., 587.33, 739.99, 880.] } else { &[440., 659.25, 880.] };
+                    for (i, &hz) in notes.iter().enumerate() {
+                        s.pulse(MUSIC, "sine", hz, 2., 0.145, 0., 0.13 * i as f64, 0.011, hz);
+                        s.pulse(MUSIC, "triangle", hz / 2., 2.2, 0.047, 0., 0.13 * i as f64, 0.036, hz / 2.);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let steps = |v: &Value| (v.as_f64().unwrap_or(0.) / 74.).floor();
+        let step = steps(after);
+        if step > steps(before) {
+            let pan = if step as i64 % 2 == 1 { 0.12 } else { -0.12 };
+            let hz = 403. + (step as i64 % 5) as f64 * 27.;
+            s.pulse(EFFECTS, "noise", hz, 0.155, 0.18, pan, 0., 0.009, hz);
+            s.pulse(EFFECTS, "sine", 106., 0.114, 0.087, pan, 0., 0.004, 62.);
+        }
+    }
     pub fn frame(&mut self, time: f64) -> Res<bool> {
+        self.sound.output.pump();
         if self.hidden {
             return Ok(false);
         }
@@ -494,7 +544,7 @@ impl Journey {
     pub fn inspect(&mut self) -> Value {
         json!({"game":self.game["id"],"build":self.runtime.bundle.build(),"shell":"journey","phase":self.mode,"tick":self.tick,"hud":self.hud,
             "errors":self.errors,"title":self.title,"simulation":self.simulation,"camera":{"yaw":self.current.yaw,"pitch":self.current.pitch,"r":self.current.r},
-            "metrics":{"frames":self.sequence},"digest":self.runtime.game.digest()})
+            "metrics":{"frames":self.sequence},"audio":self.sound.inspect(),"digest":self.runtime.game.digest()})
     }
 }
 const FOV: f64 = 49.;

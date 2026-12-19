@@ -5,6 +5,7 @@ pub mod dsp;
 pub mod engine;
 pub mod graphs;
 pub mod mixer;
+pub mod pulse;
 pub mod tables;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use engine::Engine;

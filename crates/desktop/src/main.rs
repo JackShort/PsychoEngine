@@ -194,11 +194,15 @@ impl Shell {
         }
     }
     fn finish(&mut self) {
-        if let Self::Platform(p) = self {
-            p.cursor.release();
-            if let Err(e) = p.output.finish() {
-                eprintln!("{e}");
+        let output = match self {
+            Self::Platform(p) => {
+                p.cursor.release();
+                &mut p.output
             }
+            Self::Journey(j) => &mut j.sound.output,
+        };
+        if let Err(e) = output.finish() {
+            eprintln!("{e}");
         }
     }
 }
