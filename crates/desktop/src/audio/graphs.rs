@@ -123,6 +123,7 @@ fn valid_trigger(e: &Value) -> bool {
         && (e["at"].is_null() || e["at"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 100000.))))
         && (e["bus"].is_null() || bus_index(&e["bus"]).is_some())
         && (e["id"].is_null() || e["id"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_control())))
+        && (e["velocity"].is_null() || e["velocity"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 1000.))))
         && in_range(&e["gain"], 0., 3.)
         && in_range(&e["pitch"], 0.22, 4.)
         && in_range(&e["range"], 0.1, 10000.)
@@ -159,7 +160,7 @@ impl Graphs {
             .filter_map(|g| g["id"].as_str().map(String::from))
             .collect();
         e.stream = stream.map(|bank| {
-            let mut stream = Stream::new(bank, e.rate);
+            let mut stream = Stream::new(bank, e.rate, !plan["graphMix"]["spatial"].is_null());
             stream.reset(e.frame);
             stream
         });
@@ -309,7 +310,8 @@ impl Graphs {
         let mut row = Map::new();
         row.insert("sample".into(), json!((time * SOURCE_RATE).round() as u64));
         row.insert("cue".into(), json!(cue));
-        for key in ["instance", "gain", "pitch", "priority", "bus", "at", "range", "parameter", "value", "stop"] {
+        // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
+        for key in ["instance", "gain", "pitch", "priority", "bus", "at", "range", "parameter", "value", "stop", "velocity", "spatial", "move"] {
             if let Some(v) = event.get(key) {
                 row.insert(key.into(), v.clone());
             }

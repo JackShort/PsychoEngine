@@ -34,6 +34,15 @@ SCRIPT = """return {step(f){
     if(f.tick===2) f.sound("bed")
     return {state:{presses,last,travel:(old.travel||0)+(f.input.moveX||0)}}
 }}"""
+# Under graphMix.spatial the bank's stream returns five more lanes, for its 3D
+# voices, which the player adds after its room send.
+SPATIAL = dict(
+    graphs={"hum": {"continuous": True, "gain": .3, "nodes": [dict(id="n", type="oscillator", hz=330)]}},
+    graphMix={"spatial": {"distance": {"model": "linear", "min": 1, "max": 10000, "rolloff": 0}, "air": 0}})
+SPATIAL_SCRIPT = """return {step(f){
+    if(f.tick===2) f.sound("hum", {instance:"h", at:[0,2,0]})
+    return {state:{}}
+}}"""
 BROWSER_ONLY = (".mjs", ".js", ".wasm", ".css", ".svg", ".html", ".woff2")
 
 
@@ -316,6 +325,37 @@ def windowed(p, folder, binary):
                 replay=again["checks"], desktop=desktop["checks"])
 
 
+def spatial(p, rev):
+    """A positional continuous voice under graphMix.spatial plays through the stream's 3D lanes."""
+    ops = [dict(op="game.set", field="play.audio", value=SPATIAL), dict(op="script.set", id="game", source=SPATIAL_SCRIPT)]
+    rev = p.mcp("scene.patch", base=rev, ops=ops, requestKey="spatial")["revision"]
+    job = p.call("build.create", revision=rev, requestKey="spatial-build")
+    build = p.wait_job(job["id"])["build"]
+    out = p.call("export.native", build=build, path="dist/desktop-spatial", requestKey="native-spatial")
+    work = p.temp/"spatial"
+    work.mkdir()
+    (work/"script.json").write_text(json.dumps([
+        {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"key": "Enter", "down": True}, {"key": "Enter", "down": False},
+        {"wait": {"phase": "playing"}}, {"wait": {"tick": 90}}, {"inspect": "spatial.json"}, {"exit": True}]))
+    proc = subprocess.run([out["executable"], "--size", "640x360", "--data", str(work/"data"), "--audio-dump", str(work/"mix.wav"),
+                           "--script", str(work/"script.json")], capture_output=True, text=True, timeout=300, cwd=work)
+    assert not proc.returncode, proc.stderr[-4000:]
+    audio = json.loads((work/"spatial.json").read_text())["audio"]
+    stream = audio["graphs"]["continuous"]
+    assert stream["ready"], stream
+    assert not audio["errors"], audio["errors"]
+    with wave.open(str(work/"mix.wav")) as f:
+        samples = struct.unpack("<%dh" % (f.getnframes()*2), f.readframes(f.getnframes()))
+    peak = max(map(abs, samples), default=0)
+    assert peak > 300, "the spatial mix is silent"
+    # The last second holds only the 330 Hz voice. Lanes read at the wrong
+    # stride would scramble it.
+    left = samples[-2*48000::2]
+    rising = sum(1 for a, b in zip(left, left[1:]) if a < 0 <= b)
+    assert 315 <= rising <= 345, "the spatial voice plays at %d Hz" % rising
+    return dict(build=build, peak=peak, hz=rising, late=stream["late"])
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     with fixture("desktop-player") as (p, browser):
@@ -331,6 +371,8 @@ if __name__ == "__main__":
             assert report["window"]["inputs"] >= 2, report["window"]
             assert report["window"]["peak"] > 300, "the mix is silent"
         report["example"] = example(p, os.environ.get("DESKTOP_WINDOW", "1") != "0")
+        if os.environ.get("DESKTOP_WINDOW", "1") != "0":
+            report["spatial"] = spatial(p, rev)
         if "DESKTOP_PROOF" in os.environ:
             Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n")
         print(json.dumps(report))

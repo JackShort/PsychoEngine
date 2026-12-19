@@ -142,6 +142,9 @@ pub struct Voice {
 /// rendered at 48 kHz and resampled linearly to the device.
 pub struct Stream {
     bank: SoundBank,
+    /// Samples in each source frame: five stereo lanes, and under
+    /// graphMix.spatial five more for the 3D voices and zone returns.
+    width: usize,
     ratio: f64,
     phase: f64,
     carry: Vec<f32>,
@@ -154,9 +157,10 @@ pub struct Stream {
     pub error: Option<String>,
 }
 impl Stream {
-    pub fn new(bank: SoundBank, device_rate: f64) -> Self {
+    pub fn new(bank: SoundBank, device_rate: f64, wide: bool) -> Self {
         Self {
             bank,
+            width: if wide { 20 } else { 10 },
             ratio: SOURCE_RATE / device_rate,
             phase: 0.,
             carry: vec![],
@@ -200,14 +204,15 @@ impl Stream {
             self.pending.push(row);
         }
     }
-    fn render(&mut self, buses: &mut [[Vec<f32>; 2]; 5], count: usize) {
+    fn render(&mut self, buses: &mut [[Vec<f32>; 2]; 5], placed: &mut [[Vec<f32>; 2]; 5], count: usize) {
         if self.error.is_some() {
             return;
         }
         let next = self.phase + count as f64 * self.ratio;
         let consumed = next.floor() as usize;
         let need = if self.ratio == 1. { count } else { consumed.max((next - self.ratio).floor() as usize + 2) };
-        let prior = self.carry.len() / 10;
+        let width = self.width;
+        let prior = self.carry.len() / width;
         let n = need.saturating_sub(prior);
         let mut events = String::new();
         if !self.pending.is_empty() {
@@ -227,7 +232,11 @@ impl Stream {
         while left > 0 {
             let part = left.min(4096);
             match self.bank.stream_buses(&events.take().unwrap_or_default(), part) {
-                Ok(pcm) => buffer.extend_from_slice(&pcm),
+                Ok(pcm) if pcm.len() == part * width => buffer.extend_from_slice(&pcm),
+                Ok(_) => {
+                    self.error = Some("Stream lanes do not match the sound bank".into());
+                    return;
+                }
                 Err(e) => {
                     self.error = Some(e);
                     return;
@@ -240,13 +249,14 @@ impl Stream {
             let x = self.phase + i as f64 * self.ratio;
             let j = x.floor() as usize;
             let t = (x - j as f64) as f32;
-            for k in 0..10 {
-                let a = buffer[j * 10 + k];
-                let b = buffer.get((j + 1) * 10 + k).copied().unwrap_or(a);
-                buses[k >> 1][k & 1][i] += a + t * (b - a);
+            for k in 0..width {
+                let a = buffer[j * width + k];
+                let b = buffer.get((j + 1) * width + k).copied().unwrap_or(a);
+                let lane = if k < 10 { &mut buses[k >> 1] } else { &mut placed[(k - 10) >> 1] };
+                lane[k & 1][i] += a + t * (b - a);
             }
         }
-        buffer.drain(..(consumed * 10).min(buffer.len()));
+        buffer.drain(..(consumed * width).min(buffer.len()));
         self.carry = buffer;
         self.phase = next - consumed as f64;
     }
@@ -272,6 +282,9 @@ pub struct Engine {
     ready: VecDeque<[f32; 2]>,
     scratch: [Vec<f32>; 2],
     lanes: [[Vec<f32>; 2]; 5],
+    /// The stream's 3D voices and zone returns by bus. They carry their own
+    /// reverb, so they take each bus's level and skip both room sends.
+    placed: [[Vec<f32>; 2]; 5],
     pub peak: f32,
     /// Largest output sample since the engine was created.
     pub loudest: f32,
@@ -316,6 +329,7 @@ impl Engine {
             ready: VecDeque::new(),
             scratch: buffer(),
             lanes: std::array::from_fn(|_| buffer()),
+            placed: std::array::from_fn(|_| buffer()),
             peak: 0.,
             loudest: 0.,
             callbacks: 0,
@@ -454,12 +468,12 @@ impl Engine {
     fn quantum(&mut self) {
         let n = QUANTUM;
         let rate = self.rate as f32;
-        for lane in &mut self.lanes {
+        for lane in self.lanes.iter_mut().chain(&mut self.placed) {
             lane[0].fill(0.);
             lane[1].fill(0.);
         }
         if let Some(mut stream) = self.stream.take() {
-            stream.render(&mut self.lanes, n);
+            stream.render(&mut self.lanes, &mut self.placed, n);
             self.stream = Some(stream);
         }
         let mut voices = std::mem::take(&mut self.voices);
@@ -480,7 +494,9 @@ impl Engine {
             for (b, lane) in self.lanes.iter().enumerate() {
                 let gain = self.bus[b].tick(frame, rate);
                 let (mut l, mut r) = (lane[0][i] * gain, lane[1][i] * gain);
+                let mut placed = [self.placed[b][0][i] * gain, self.placed[b][1][i] * gain];
                 if b == MUSIC {
+                    placed = placed.map(|x| x * duck);
                     room_l[i] += l * self.wet[1];
                     room_r[i] += r * self.wet[1];
                     l *= duck;
@@ -493,8 +509,8 @@ impl Engine {
                     zone_l[i] += l * send;
                     zone_r[i] += r * send;
                 }
-                mix_l[i] += l;
-                mix_r[i] += r;
+                mix_l[i] += l + placed[0];
+                mix_r[i] += r + placed[1];
             }
         }
         self.room.process(&mut room_l, &mut room_r);
