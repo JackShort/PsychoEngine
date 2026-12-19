@@ -81,13 +81,17 @@ impl Reader {
         };
         self.at(clip, f64::from(frame) * self.speed)
     }
-    /// One frame of a voice that keeps its own source position: `travelled`
-    /// when the reader interpolates, else the whole frame `index`.
-    pub fn at_rate(&self, clip: &Clip, travelled: f64, index: u32) -> Vec2 {
+    /// Whether `read` can take this position: any when the reader
+    /// interpolates, else only a whole frame.
+    pub fn reads(&self, travelled: f64) -> bool {
+        self.weights.is_some() || travelled.fract() == 0.
+    }
+    /// One frame of a voice that keeps its own source position.
+    pub fn read(&self, clip: &Clip, travelled: f64) -> Vec2 {
         if self.weights.is_some() {
             self.at(clip, travelled)
         } else {
-            clip.samples.get(index as usize).copied().unwrap_or(Vec2::ZERO)
+            clip.samples.get(travelled as usize).copied().unwrap_or(Vec2::ZERO)
         }
     }
     /// Read at an accumulated source position, in frames past the offset.

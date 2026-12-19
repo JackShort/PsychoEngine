@@ -632,6 +632,44 @@ fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
         assert!((sum - live[i]).abs().max_element() < 1e-6, "{i}");
     }
 
+    // With Doppler on and nothing moving the one-shots are still exact. A
+    // moving source keeps the offline mixer's pitch within its resampler.
+    let mut moving = config.clone();
+    moving["graphMix"]["spatial"]["doppler"] = json!(1);
+    let mut doppler = Bank::compile(&moving).unwrap();
+    let still = render(&mut doppler, &offline).unwrap();
+    let mut stream = Stream::new(&doppler);
+    stream.schedule(&events).unwrap();
+    let live: Vec<f32> = (0..6).flat_map(|_| stream.render(4000, false).unwrap()).collect();
+    assert_eq!(bytemuck::cast_slice::<_, f32>(&still.frames), &live[..]);
+    let pass = json!([{"sample":0,"cue":"tone","at":[-6,1,3],"velocity":[30,0,0]}]);
+    let flown = render(&mut doppler, &request(json!({"samples":14000,"listeners":[listener.clone()],"events":pass.clone()}))).unwrap();
+    let mut stream = Stream::new(&doppler);
+    let mut fly = vec![json!({"sample":0,"listener":listener})];
+    fly.extend(pass.as_array().unwrap().iter().cloned());
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(Value::Array(fly)).unwrap()).unwrap();
+    let live: Vec<f32> = (0..7).flat_map(|_| stream.render(2000, false).unwrap()).collect();
+    let near = bytemuck::cast_slice::<_, f32>(&flown.frames).iter().zip(&live).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+    assert!(flown.report.peak > 0.02 && near < 0.02 * flown.report.peak, "{near} of {}", flown.report.peak);
+
+    // A bank that is handed the clips never bakes, and plays the same samples.
+    let handed = Bank::compile(&config).unwrap();
+    for graph in ["hiss", "tone"] {
+        let pcm = bank.clip(graph).unwrap().interleaved().to_vec();
+        assert!(handed.adopt(graph, &pcm[2..]).is_err() && handed.plans[graph].baked.get().is_none());
+        handed.adopt(graph, &pcm).unwrap();
+        assert_eq!(handed.plans[graph].clip().unwrap().report(), bank.clip(graph).unwrap().report());
+    }
+    assert!(handed.adopt("hum", &[]).is_err());
+    let mut stream = Stream::new(&handed);
+    stream.schedule(&events).unwrap();
+    let again = stream.render(4096, true).unwrap();
+    assert_eq!(again, wide);
+    // The report shows what the voice now hears: the measured row through
+    // the wall of zone a, which passes 0.3.
+    let heard = stream.report()["active"][0]["obstruction"].clone();
+    assert!((heard[0].as_f64().unwrap() - 0.06).abs() < 1e-6 && heard[2] == json!(0.6f32) && heard[3] == 5000., "{heard}");
+
     // Finite cues stay out of a stream with no position or no spatial block,
     // a stop ends a one-shot early and priorities bound the voices. The
     // sixth, more important shot takes the place of the oldest.

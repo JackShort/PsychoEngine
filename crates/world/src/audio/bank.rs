@@ -276,6 +276,11 @@ impl Bank {
         self.cache.insert(name.to_string(), clip.clone());
         Ok(clip)
     }
+    /// Give a finite graph the clip another bank of this config baked.
+    pub fn adopt(&self, name: &str, samples: &[f32]) -> Result<()> {
+        let plan = self.plans.get(name).ok_or_else(|| format!("unknown graph {name}"))?;
+        plan.adopt(samples).map_err(|e| format!("graph {name}: {e}"))
+    }
     pub fn inspect(&self) -> Value {
         let graphs=self.plans.iter().map(|(name,plan)|{
             let g=&plan.spec;

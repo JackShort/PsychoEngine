@@ -75,6 +75,12 @@ impl SoundBank {
     pub fn bind_sample(&mut self, id: &str, wav: &[u8]) -> JsResult<()> {
         self.bank.bind_sample(id, wav).map_err(err)
     }
+    /// Hand this bank the samples `clip` returned in another bank of the
+    /// same config, so a stream on the audio thread never bakes a graph.
+    #[wasm_bindgen(js_name=bindClip)]
+    pub fn bind_clip(&mut self, id: &str, pcm: &[f32]) -> JsResult<()> {
+        self.bank.adopt(id, pcm).map_err(err)
+    }
     pub fn clip(&mut self, id: &str) -> JsResult<Vec<f32>> {
         let clip = self.bank.clip(id).map_err(err)?;
         Ok(clip.interleaved().to_vec())
@@ -122,6 +128,7 @@ impl SoundBank {
 pub struct SoundProbe {
     bank: Bank,
     probe: audio::Probe,
+    tick: u32,
 }
 
 #[wasm_bindgen]
@@ -133,7 +140,7 @@ impl SoundProbe {
         }
         let audio = world::parse_json(config).map_err(err)?;
         let bank = Bank::compile(&audio).map_err(err)?;
-        Ok(audio::Probe::live(&bank).map(|probe| Self { bank, probe }))
+        Ok(audio::Probe::live(&bank).map(|probe| Self { bank, probe, tick: 0 }))
     }
     /// `sounds` is a JSON array of `{tick, voice?, packet}`: the sound packets
     /// since the last call, with the name the host gave each one-shot voice.
@@ -145,6 +152,13 @@ impl SoundProbe {
             return Err(err("sound packets exceed 256 KiB"));
         }
         let state = &game.run.state;
+        if state.tick < self.tick {
+            // A restart, restore or seek. Voices from the old timeline are gone.
+            if let Some(probe) = audio::Probe::live(&self.bank) {
+                self.probe = probe
+            }
+        }
+        self.tick = state.tick;
         let rows: Vec<serde_json::Value> = world::parse_json(sounds).map_err(err)?;
         for row in &rows {
             // A packet this mixer would not play is not a voice to measure.

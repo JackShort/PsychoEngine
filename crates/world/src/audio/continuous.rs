@@ -84,10 +84,13 @@ impl Start {
         }
     }
 }
-/// A finite clip read at the voice's pitch and Doppler rate.
+/// A finite clip read at the voice's pitch and Doppler rate. While nothing
+/// moves it is read as the offline mixer reads a still voice, sample for
+/// sample. `moving` reserves the passband of the fastest Doppler rate.
 struct Shot {
     clip: Arc<Clip>,
-    reader: Reader,
+    still: Reader,
+    moving: Option<Reader>,
     travelled: f64,
 }
 enum Command {
@@ -299,10 +302,13 @@ impl Stream {
                 let (base, plan) = shot
                     .or_else(|| self.bindings.get(cue))
                     .ok_or_else(|| format!("unknown continuous cue {cue}"))?;
-                plan.require_samples()?;
+                // A clip the host handed over needs none of the graph's samples.
                 let clip = match shot {
                     Some(_) => Some(plan.clip().map_err(|e| format!("graph {}: {e}", base.graph))?),
-                    None => None,
+                    None => {
+                        plan.require_samples()?;
+                        None
+                    }
                 };
                 let unnamed = String::new();
                 let instance = match (&e.instance, shot) {
@@ -482,7 +488,8 @@ impl Stream {
             let fastest = spatial.as_ref().map_or(1., |r| r.bounds()[1]);
             Shot {
                 clip,
-                reader: if fastest == 1. { Reader::new(rate, false, 0.) } else { Reader::moving(rate, rate * f64::from(fastest), false, 0.) },
+                still: Reader::new(rate, false, 0.),
+                moving: (fastest != 1.).then(|| Reader::moving(rate, rate * f64::from(fastest), false, 0.)),
                 travelled: 0.,
             }
         });
@@ -598,8 +605,12 @@ impl Stream {
     /// One frame with this stream's own rooms, as a live device hears it.
     pub(super) fn frame(&mut self) -> Result<[Vec2; 5]> {
         let (mut frame, placed) = self.frame_split()?;
-        for bus in 0..5 {
-            frame[bus] += placed[bus]
+        // A stream with no spatial block has nothing placed. Leave its
+        // samples exactly as they were.
+        if self.scene.is_some() {
+            for bus in 0..5 {
+                frame[bus] += placed[bus]
+            }
         }
         Ok(frame)
     }
@@ -674,8 +685,13 @@ impl Stream {
             if let (Some(shot), Some(r)) = (&mut voice.shot, &mut voice.spatial) {
                 // As the offline mixer reads it: the source position advances
                 // by the pitch and the Doppler ratio of each sample.
-                let dry = shot.reader.at_rate(&shot.clip, shot.travelled, age);
-                shot.travelled += shot.reader.speed() * f64::from(r.rate());
+                let ratio = r.rate();
+                let reader = match &shot.moving {
+                    Some(moving) if ratio != 1. || !shot.still.reads(shot.travelled) => moving,
+                    _ => &shot.still,
+                };
+                let dry = reader.read(&shot.clip, shot.travelled);
+                shot.travelled += shot.still.speed() * f64::from(ratio);
                 placed[b.bus as usize] += r.frame(dry * (b.gain * gate), b.bus, rooms.as_deref_mut());
                 i += 1;
                 continue;
@@ -727,12 +743,13 @@ impl Stream {
             return Err("stream packet must contain 1–4096 frames".into());
         }
         let wide = separate && self.scene.is_some();
+        let merged = !separate && self.scene.is_some();
         let mut out = Vec::with_capacity(block * if separate { 2 * self.lanes() } else { 2 });
         for _ in 0..block {
             let (raw, placed) = self.frame_split()?;
             let mut stereo = Vec2::ZERO;
             for bus in Bus::ALL {
-                let lane = if wide { raw[bus as usize] } else { raw[bus as usize] + placed[bus as usize] };
+                let lane = if merged { raw[bus as usize] + placed[bus as usize] } else { raw[bus as usize] };
                 let pair = lane * self.gains.at(bus);
                 stereo += pair;
                 if separate {
@@ -761,6 +778,7 @@ impl Stream {
             "start":v.since,"age":self.cursor-v.since,"stop":v.release,"cost":v.start.load().0
         });
         if v.shot.is_some(){row["once"]=json!(true)}
+        if let Some(r)=&v.spatial{row["obstruction"]=json!(r.heard())}
         if let Some(readers)=v.dsp.as_ref().and_then(|d|d.readers(&v.start.plan)){row["readers"]=readers}
         row}).collect::<Vec<_>>();
         json!({"rate":RATE,"sample":self.cursor,"starts":self.starts,"stops":self.stops,

@@ -502,11 +502,10 @@ impl Probe {
         let Some(binding) = bank.bindings.get(&e.cue) else {
             return false;
         };
-        let name = match (bank.plans[&binding.graph].spec.continuous, &e.instance, voice) {
-            (true, id, _) => id.as_deref().unwrap_or(&e.cue),
-            (false, None, Some(voice)) => voice,
-            // A finite cue with an instance follows a sound cursor, outside the stream.
-            _ => return false,
+        let name = match (bank.plans[&binding.graph].spec.continuous, voice) {
+            (true, _) => e.instance.as_deref().unwrap_or(&e.cue),
+            (false, Some(voice)) => voice,
+            (false, None) => return false,
         };
         self.track(bank, name, e, sample)
     }

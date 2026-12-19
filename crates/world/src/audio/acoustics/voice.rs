@@ -123,6 +123,11 @@ impl Renderer {
     pub fn bounds(&self) -> [f32; 2] {
         self.bounds
     }
+    /// The smoothed obstruction now applied, zone walls included: direct
+    /// transmission and lowpass, then the same for the path through portals.
+    pub fn heard(&self) -> [f32; 4] {
+        self.heard
+    }
     pub fn moving(&self) -> bool {
         self.bounds != [1.; 2]
     }

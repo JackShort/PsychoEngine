@@ -460,6 +460,15 @@ pub(super) struct Plan {
 impl Plan {
     /// Bake a finite graph once. A stream on the audio thread then finds
     /// the clip that the bank baked while loading.
+    /// Use interleaved samples that `clip` returned for this graph in
+    /// another bank. Ignored once this plan has a clip of its own.
+    pub fn adopt(&self, samples: &[f32]) -> Result<()> {
+        if self.baked.get().is_none() {
+            let clip = std::sync::Arc::new(dsp::adopt(self, samples)?);
+            self.baked.get_or_init(|| clip);
+        }
+        Ok(())
+    }
     pub fn clip(&self) -> Result<std::sync::Arc<Clip>> {
         if let Some(clip) = self.baked.get() {
             return Ok(clip.clone());
