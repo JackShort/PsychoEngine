@@ -28,6 +28,22 @@ Three bounds did not move, and they shape a large room:
 - A `ws` listener and a relay room each accept 32 WebSocket peers. Seated players, spectators and browsers still on the join screen all count. Sixteen seats and the default eight spectators leave eight sockets for the join screen. With `maxSpectators: 16` a full room has none, and a late visitor receives `503` until someone leaves.
 - The host steps the authority and two replicas for each connected seat on every tick, so a full 16-seat room runs 33 simulations per tick where an 8-seat room runs 17.
 
+### What holds the limit at 16
+
+One constant sets it: `MAX_SEATS` in `crates/engine/src/network/config.rs`. `network.open`, the `clients` of `network.listen`, the `lobby` service record and `pe host --min-ready` all read it. Sixteen is where the room still fits the other bounds without moving them:
+
+- **Sockets.** A `ws` listener and a relay room each accept 32 WebSocket peers (`MAX_WS_PEERS` in `ws.rs`, `MAX_PEERS_PER_ROOM` in `relay.rs`), and a datagram listener 32 sessions (`MAX_SESSIONS` in `datagram.rs`). Sixteen seats and the default eight spectators leave eight for the join screen.
+- **Control fields.** The simulation reads at most 48 axes in one input record (`crates/world/src/arcade.rs`), shared by all seats. At 16 seats that is three axes each.
+- **Host work.** The host steps the authority and two replicas, confirmed and predicted, for each connected seat.
+
+Going higher needs no change to the wire, the journal or recordings: a seat index is a JSON number on the wire and a `u8` in a recorded command, where 255 means no player (`PLAYER_NONE`), so up to 255 seats fit. It does take these changes together:
+
+1. Raise `MAX_SEATS`. The client-ID and journal-operation budgets already scale with the seat count.
+2. Raise the peer and session caps above, and with them the live-connection caps (128 for a `ws` host, 33 per room for `pe relay`) and the `maxSpectators` cap of 16. Otherwise seats exist that no browser can reach.
+3. Past 48 seats a seat cannot own even one axis. Raising the 48-axis input record changes the simulation's input format, so it is a new simulation version with new build fingerprints, and old recordings keep replaying on the old one.
+4. Keep the host's per-tick cost in check: 32 seats would step 65 simulations per tick. The per-seat host replicas serve diagnostics and correction checks and would have to become optional first.
+5. The journal's 8 MiB size bound does not scale with seats, so a long match with many players reaches it sooner. A full journal stops the clock.
+
 ### Compatibility
 
 The handshake still reports `engine-local-v1`. Peer messages, snapshots, recordings and saves have the same fields as before. A journal or recording written by an earlier release loads unchanged, because every room of one to eight seats keeps its earlier budgets. An earlier release refuses to create a room with more than eight seats in `network.open`, and it stops a larger room's journal at 10,000 operations and 32 client IDs.
