@@ -103,7 +103,7 @@ commands!{
  "script.read" "read" "read" "revision? id" => "id source" "Read the source of one project gameplay program.";
  "script.submit" "execute" "job" "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer" => "id state revision" "Queue a background authoring script. Use await checkpoint(percent,data) for progress, job.wait for results and job.cancel to withdraw.";
  "render.sweep" "execute" "capture" "requestKey revision? build? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object gpuRanges?:array extensionQueries?:array measureDraw?:object" => "build revision image:object previews:array tiles:array" "Compare up to 36 labelled views. Each series specifies independent seed, seat, commands, optional state, samples [{tick,camera,label}]. A candidate may replace scripts, state, plugin input bindings or exposure on this private instance. No commit. Optional gpuRanges [{plugin,resource,offset,bytes}] return same-frame counter snapshots. measureDraw {plugin,pass} instruments one OESurface draw with a coverage image, fragment counts, overlap and saturation per tile. extensionQueries [{plugin,method,args}] read pure guest methods at the committed tick.";
- "render.capture" "execute" "capture" "requestKey candidate?:object profile? jitter?:boolean revision? build? tick?:integer camera?:any views?:array source? attachment? passes?:any pass? run? hdrPoints?:array previewStops?:object resolution?:array warmup?:integer recording?:object frames?:integer duration?:number durationMs?:integer fps?:integer audio?:boolean buses?:array format?" => "build revision tick:integer image:object previews:array video?:object videoPath? audio?:object audioPath? hasAudio?:boolean format? duration?:number encoding?:object captures?:object buffers?:object camera?:object frameStamp?:object manifest? unavailable?:array" "Capture a still, contact sheet, diagnostic bundle, or video+audio clip. Set frames (2..600) or duration (seconds) with optional fps (1..60), audio (true for deterministic 48 kHz mix), format (webm or mp4) and optional pass (beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility). Set passes array or all for single-frame synchronized images and lossless buffers. Use source live with attachment for presented pixels or live clips. Auto-build on changes. See guide preview.";
+ "render.capture" "execute" "capture" "requestKey candidate?:object profile? jitter?:boolean revision? build? tick?:integer camera?:any views?:array source? attachment? passes?:any pass? run? hdrPoints?:array previewStops?:object resolution?:array warmup?:integer recording?:object frames?:integer duration?:number durationMs?:integer fps?:integer audio?:boolean buses?:array format? debugDraw?:boolean" => "build revision tick:integer image:object previews:array video?:object videoPath? audio?:object audioPath? hasAudio?:boolean format? duration?:number encoding?:object captures?:object buffers?:object camera?:object frameStamp?:object manifest? unavailable?:array" "Capture a still, contact sheet, diagnostic bundle, or video+audio clip. Set frames (2..600) or duration (seconds) with optional fps (1..60), audio (true for deterministic 48 kHz mix), format (webm or mp4) and optional pass (beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility). Set passes array or all for single-frame synchronized images and lossless buffers. Use source live with attachment for presented pixels or live clips. Auto-build on changes. See guide preview.";
  "render.export" "execute" "capture" "manifest path requestKey" => "path files:array" "Export one captured frame with previews, numeric buffers and metadata to a fresh private project .engine/captures subdirectory.";
  "render.close" "execute" "capture" "" => "closed:boolean" "Release this session's private preview renderer.";
  "script.run" "execute" "program" "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer" => "result:any calls:integer usage:object previews:array thumbnails:array videos?:array audios?:array" "Run a bounded Psychoscript program with ctx and call(name,args). Calls use the session's capabilities.";
@@ -191,7 +191,7 @@ commands!{
  "job.list" "read" "read" "limit?:integer" => "jobs:array" "Find this session's jobs. Call job.wait to reconcile interrupted work.";
  "job.status" "read" "read" "job" => "id state" "Inspect a job lease, completion or interruption.";
  "job.cancel" "execute" "cancel" "job requestKey" => "id state" "Withdraw the job's lease before its output is promoted.";
- "export.web" "execute" "export" "path revision? build? deliveryProfile? compressedOnly?:boolean maxFileBytes?:integer requestKey" => "build path" "Write a verified static game folder beneath dist. Use deliveryProfile portable (default), static-10mib or static-25mib. Tighten limits with maxFileBytes or prefer standalone Brotli assets with compressedOnly. No service is required to play.";
+ "export.web" "execute" "export" "path revision? build? deliveryProfile? compressedOnly?:boolean maxFileBytes?:integer debugDraw?:boolean requestKey" => "build path" "Write a verified static game folder beneath dist. Use deliveryProfile portable (default), static-10mib or static-25mib. Tighten limits with maxFileBytes or prefer standalone Brotli assets with compressedOnly. No service is required to play.";
  "publish.plan" "read" "read" "build" => "build files:array" "List the files, MIME types and rollback entry. Never uploads or publishes.";
  "route.list" "read" "read" "revision?" => "routes:array" "List named recordings, seeds and assertions.";
  "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust or browser Wasm.";
@@ -661,7 +661,7 @@ fn typed(op: &str, key: &str, text: &str) -> Result<Value> {
     }
     if matches!(key, "port" | "maxFileBytes")
         || matches!(kind, Some("array" | "integer" | "object" | "number" | "boolean"))
-        || (op == "export" && key == "compressedOnly")
+        || (op == "export" && matches!(key, "compressedOnly" | "debugDraw"))
         || (op == "verify" && key == "hosted")
     {
         return serde_json::from_str(text).with_context(|| format!("expected JSON for --{key}"));
@@ -708,7 +708,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
             } else {
                 key
             };
-            let is_bool = (op == "export" && key == "compressedOnly")
+            let is_bool = (op == "export" && matches!(key.as_str(), "compressedOnly" | "debugDraw"))
                 || (op == "verify" && key == "hosted")
                 || get(op).is_ok_and(|c| c.input()["properties"][&key]["type"] == "boolean");
             let text = if let Some(v) = fixed {

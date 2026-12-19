@@ -19,6 +19,7 @@ mod levels;
 #[cfg(target_arch="wasm32")]mod emission;
 #[cfg(target_arch="wasm32")]mod timing;
 mod gpu;mod lighting;
+mod debug_draw;
 mod lamps;
 mod shadows;
 mod rig;

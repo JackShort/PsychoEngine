@@ -14,6 +14,7 @@ pub mod params;
 pub use params::{ParamSource,ParamSpec,ParamType,ParamValue,RuntimeParams,TriggerSpec};
 pub mod sequence;
 pub mod arcade;
+pub mod debug_draw;
 pub mod climate;
 pub mod graphics;
 pub mod extension_gpu;

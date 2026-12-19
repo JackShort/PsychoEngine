@@ -180,6 +180,8 @@ pub struct Arcade{
     pub hits:Value,
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
+    /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
+    #[serde(skip)]pub debug:crate::debug_draw::Layer,
 }
 // Only finite validated numbers enter an authoritative frame.
 impl Eq for Arcade{}
@@ -199,6 +201,7 @@ struct Changes{
     sounds:Vec<Value>,
     queries:BTreeMap<String,Value>,
     finish:Option<Finish>,
+    debug:Option<Value>,
 }
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -337,7 +340,7 @@ impl Arcade{
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
         let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,state,
-            ui:json!({}),controls:Default::default(),hits:json!({}),params};
+            ui:json!({}),controls:Default::default(),hits:json!({}),params,debug:Default::default()};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -580,6 +583,8 @@ impl State{
             if !ui.is_object()||ui.to_string().len()>32768{return Err("ui must be an object up to 32 KiB".into())}
             game.ui=ui;
         }
+        // Immediate mode: each step replaces the set. Stored as returned and never read here.
+        game.debug.set(changes.debug.take());
         game.previous_camera.clone_from(&game.camera);
         game.camera.cut=false;
         if let Some(cam)=changes.camera.take(){cam.validate()?;if !locks.has("camera"){game.camera=cam;}}
@@ -750,6 +755,50 @@ mod tests{
     r.restore(&saved).unwrap();r.advance(140).unwrap();assert_eq!(end,r.state.digest());
     let mut branch=r.branch(5).unwrap();branch.enqueue(input(6,"back",-1.)).unwrap();branch.advance(245).unwrap();
     assert_ne!(end,branch.state.digest());assert_eq!(branch.state.result.unwrap().winner,None);
+ }
+ #[test]fn debug_draw_is_carried_for_presentation_and_absent_from_state(){
+    let script=|debug:&str|format!(r#"
+      function step(f) {{
+        const x=(f.state.x||0)+(f.input.right||0)
+        return {{state:{{x}},actors:{{mover:{{translation:[x,0,0]}}}},camera:{{eye:[x,4,7],target:[x,0,0],fov:53}}{debug}}}
+      }}
+      return {{step}}"#);
+    let drawn=script(r##",debug:x%2?{lines:[{from:[0,0,0],to:[x,1,0],color:"#ff0000"}],labels:[{at:[x,2,0],text:"x="+x}],junk:[1,{a:null}]}:null"##);
+    let mut with=start(&drawn);let mut without=start(&script(""));
+    for r in [&mut with,&mut without]{r.enqueue(input(1,"go",1.)).unwrap();r.advance(7).unwrap();}
+    // The value arrives as returned, replaced each tick and cleared by null.
+    let layer=|r:&Run|r.state.play.as_ref().unwrap().debug.shared().map(|v|(**v).clone());
+    assert_eq!(layer(&with).unwrap()["lines"][0]["to"],json!([7,1,0]));
+    assert_eq!(layer(&with).unwrap()["labels"][0]["text"],"x=7");
+    assert!(layer(&without).is_none());
+    with.advance(1).unwrap();without.advance(1).unwrap();
+    assert!(layer(&with).is_none());
+    with.advance(1).unwrap();without.advance(1).unwrap();
+    assert!(layer(&with).is_some());
+    // Same simulation: digest, serialized state, events and recording agree.
+    assert_eq!(with.state.digest(),without.state.digest());
+    assert_eq!(with.state,without.state);
+    let text=serde_json::to_string(&with.state).unwrap();
+    assert_eq!(text,serde_json::to_string(&without.state).unwrap());
+    assert!(!text.contains("debug")&&!text.contains("x=9"));
+    assert_eq!(serde_json::to_value(&with.events).unwrap(),serde_json::to_value(&without.events).unwrap());
+    let (a,b)=(with.recording(),without.recording());
+    assert_eq!(a.digest,b.digest);
+    assert_eq!(serde_json::to_string(&a.inputs).unwrap(),serde_json::to_string(&b.inputs).unwrap());
+    assert!(!serde_json::to_string(&a).unwrap().contains("debug"));
+    // Restore and seek reproduce the same digest, and a seek shows that tick's set.
+    with.advance(20).unwrap();without.advance(20).unwrap();
+    let end=with.state.digest();assert_eq!(end,without.state.digest());
+    with.restore(&a).unwrap();with.advance(20).unwrap();assert_eq!(end,with.state.digest());
+    with.seek(5).unwrap();
+    assert_eq!(layer(&with).unwrap()["lines"][0]["to"],json!([5,1,0]));
+    // A restored state starts with an empty layer until the next step.
+    let copy:crate::sim::State=serde_json::from_str(&text).unwrap();
+    assert!(copy.play.as_ref().unwrap().debug.shared().is_none());
+    // Malformed debug content never fails a tick.
+    let mut odd=start(&script(r#",debug:f.tick<3?"text":[1,2,3]"#));
+    odd.advance(5).unwrap();
+    assert_eq!(layer(&odd).unwrap(),json!([1,2,3]));
  }
  #[test]fn camera_arm_script_records_requests_and_fails_bad_edits_atomically(){
     let mut r=start(r#"return {step(f) {
