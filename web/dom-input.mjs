@@ -1,5 +1,5 @@
 // Compatibility adapter for older, DOM-based projects.
-import {clamp,bindable,pointerName,bindings,ActionQueue,radial,keyName,padName} from './input.mjs'
+import {clamp,bindable,pointerName,bindings,ActionQueue,radial,keyName,padName,Haptics,pulse,still} from './input.mjs'
 export {keyName,padName}
 const $=id=>document.getElementById(id)
 const touchCapable=()=>matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0
@@ -21,6 +21,11 @@ export class PlayerInput {
     this.points=new Map()
     this.device=touchCapable()?'touch':'keyboard'
     this.trace=[]
+    // This shell has one seat, served by whichever controller is in use.
+    this.haptics=new Haptics({
+      rumble:cue=>Number((cue.seat??0)===0&&this.device==='gamepad'&&pulse(this.pad,cue)),
+      stop:()=>still(this.pad)
+    })
     this.deactivate()
     this.refresh()
     window.addEventListener('keydown',e=>this.key(e))
@@ -93,6 +98,7 @@ export class PlayerInput {
     this.queue.clear()
     for(const [id,p] of this.points)if(p.el.hasPointerCapture(id))p.el.releasePointerCapture(id)
     this.points.clear()
+    this.haptics.stop()
     this.padId=-1
     this.padAxes=this.joy={}
     this.drag=[0,0]
@@ -204,9 +210,14 @@ export class PlayerInput {
     this.joy={}
     $('knob').style.transform=''
   }
+  releasePad(){
+    for(const key of [...this.queue.sources.keys()])if(key.startsWith('pad:'))this.release(key)
+    this.padAxes={}
+  }
   disconnect(){
     this.padId=-1
-    this.padAxes={}
+    this.pad=null
+    this.releasePad()
     if(this.active&&this.device==='gamepad'){
       this.api.pause()
       this.api.notice('Controller disconnected')
@@ -229,17 +240,27 @@ export class PlayerInput {
     }else selectMenu(dir)
   }
   poll(){
-    let pad
-    try{pad=navigator.getGamepads?.().find(p=>p?.connected)}catch{return}
-    if(!pad){if(this.padId!==-1)this.disconnect();return}
-    const buttons=pad.buttons.map(b=>b.pressed)
-    if(this.padId!==pad.index){
-      if(this.padId!==-1)this.disconnect()
-      this.padId=pad.index
-      this.padButtons=buttons
-      this.padBlocked=[true,true]
-      return
+    let pads
+    try{pads=[...(navigator.getGamepads?.()||[])].filter(p=>p?.connected)}catch{return}
+    const held=p=>p.buttons.some(b=>b.pressed)
+    let pad=pads.find(p=>p.index===this.padId)
+    if(!pad&&this.padId!==-1)this.disconnect()
+    // Stay with the controller in use. Another one takes over when a button
+    // is pressed on it while this one rests, and must then pass through neutral.
+    if(!pad||!held(pad)){
+      const next=pads.find(p=>p!==pad&&held(p))||pad||pads[0]
+      if(next&&next!==pad){
+        this.releasePad()
+        this.pad=next
+        this.padId=next.index
+        this.padButtons=next.buttons.map(b=>b.pressed)
+        this.padBlocked=[true,true]
+        return
+      }
     }
+    if(!pad)return
+    this.pad=pad
+    const buttons=pad.buttons.map(b=>b.pressed)
     const before=this.padButtons
     this.padButtons=buttons
     const edge=i=>buttons[i]&&!before[i]
@@ -282,6 +303,6 @@ export class PlayerInput {
   }
   inspect(){
     return {device:this.device,active:this.active,locked:!!this.locked,controller:this.padId,
-      lockError:this.lastLockError,bindings:this.bindings,trace:this.trace,dropped:this.queue.dropped,levels:this.last}
+      lockError:this.lastLockError,haptics:this.haptics.inspect(),bindings:this.bindings,trace:this.trace,dropped:this.queue.dropped,levels:this.last}
   }
 }

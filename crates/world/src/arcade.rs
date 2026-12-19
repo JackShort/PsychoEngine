@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 #[path="camera_arm.rs"]
 mod camera_arm;
 pub use camera_arm::CameraArm;
+mod haptics;
+pub use haptics::{MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -197,6 +199,7 @@ struct Changes{
     actors:BTreeMap<String,Change>,
     events:Vec<Signal>,
     sounds:Vec<Value>,
+    rumble:Vec<haptics::Rumble>,
     queries:BTreeMap<String,Value>,
     finish:Option<Finish>,
 }
@@ -469,6 +472,7 @@ impl Arcade{
             if !valid_id(&signal.kind)||signal.detail.to_string().len()>1024{return Err("invalid game event".into())}
             step.events.push(Event::new(tick,&format!("game.{}",signal.kind),None,None,None,&signal.detail.to_string()));
         }
+        haptics::emit(std::mem::take(&mut changes.rumble),step,tick)?;
         Ok(())
     }
 }

@@ -61,8 +61,12 @@ async function inputDevices(page,inspect){
   await until(r=>!Object.keys(r.input.levels).length)
   // Virtual devices exercise the real browser polling and reconnect paths.
   await page.evaluate(()=>{
-    window.pad={index:8,connected:true,buttons:Array.from({length:16},(_,i)=>({pressed:i===0})),axes:[1,0,0,0]}
-    Object.defineProperty(navigator,'getGamepads',{value:()=>window.pad?[window.pad]:[]})
+    const motor=calls=>({playEffect:(...a)=>{calls.push(a);return Promise.resolve('complete')},reset:()=>Promise.resolve()})
+    window.pad={index:8,connected:true,buttons:Array.from({length:16},(_,i)=>({pressed:i===0})),axes:[1,0,0,0],calls:[]}
+    window.pad.vibrationActuator=motor(window.pad.calls)
+    window.other={index:3,connected:false,buttons:Array.from({length:16},()=>({pressed:false})),axes:[0,0,0,0],calls:[]}
+    window.other.vibrationActuator=motor(window.other.calls)
+    Object.defineProperty(navigator,'getGamepads',{value:()=>[null,window.other,window.pad].filter(p=>!p||p.connected)})
   })
   await until(r=>r.input.controller===8)
   await delay(90)
@@ -71,8 +75,31 @@ async function inputDevices(page,inspect){
   await delay(95)
   await page.evaluate(()=>{window.pad.buttons[0].pressed=true;window.pad.axes=[.72,-.5,.67,.52]})
   await until(r=>r.input.levels.moveX>0&&r.input.levels.moveY>0&&r.input.levels.lookY<0&&r.input.levels.pulse===1)
-  await page.evaluate(()=>{window.pad=null})
-  await until(r=>r.phase==='paused')
+  // The fixture answers each pulse with a rumble cue for the controller in use.
+  await until(r=>r.input.haptics.last?.reached===1)
+  assert.deepEqual(await page.evaluate(()=>window.pad.calls[0]),
+    ['dual-rumble',{startDelay:0,duration:200,strongMagnitude:.6,weakMagnitude:.3}])
+  // Plug in a second controller. It takes over on a press while the first
+  // rests, without pausing, and its held button waits for a release.
+  await page.evaluate(()=>{window.pad.buttons[0].pressed=false;window.pad.axes.fill(0);window.other.connected=true})
+  await until(r=>!r.input.levels.pulse)
+  await delay(90)
+  assert.equal((await inspect()).input.controller,8)
+  await page.evaluate(()=>{window.other.buttons[0].pressed=true})
+  await until(r=>r.input.controller===3)
+  await delay(90)
+  assert.deepEqual([(await inspect()).input.levels,(await inspect()).phase],[{},'playing'])
+  await page.evaluate(()=>{window.other.buttons[0].pressed=false})
+  await delay(90)
+  const before=(await inspect()).input.haptics.delivered
+  await page.evaluate(()=>{window.other.buttons[0].pressed=true})
+  await until(r=>r.input.levels.pulse===1&&r.input.haptics.delivered>before)
+  assert.deepEqual(await page.evaluate(()=>[window.other.calls.length,window.pad.calls.length]),[1,1])
+  // Unplugging the controller in use pauses. The remaining one is adopted.
+  await page.evaluate(()=>{window.other.connected=false})
+  await until(r=>r.phase==='paused'&&r.input.controller===8)
+  await page.evaluate(()=>{window.pad.connected=false})
+  await until(r=>r.input.controller===-1)
   await page.locator('#guide').click()
   await page.check('#pointerLock')
   await page.locator('#close').click()

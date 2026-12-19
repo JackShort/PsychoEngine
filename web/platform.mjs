@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadAdapter,ActionQueue,PlayCursor} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence} from './resolution.mjs'
@@ -27,7 +27,8 @@ let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
 const input=new ActionQueue((source,binding,down,value)=>{
   device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
-}),padAdapter=new PadAdapter(),levelMetrics=[]
+}),pads=new PadHub(),haptics=new Haptics(pads),levelMetrics=[]
+haptics.enabled=preference('game.input.haptics')!=='off'
 let bindingState={mode:'default'},focused=true
 const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
@@ -79,9 +80,9 @@ function size(){
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
-function resetInput(){input.clear();aim=[0,0];pending={};pendingCount=0;padAdapter.reset();sentControls=''}
+function resetInput(){input.clear();aim=[0,0];pending={};pendingCount=0;pads.reset();sentControls=''}
 function bind(mapping){
-   controls=mapping;axes=controls.bindings;resetInput()
+   controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
 }
 function route(event){
   if(!ready)return
@@ -90,7 +91,7 @@ function route(event){
   events.push({source:'device',...event})
 }
 function change(next){
-  if(phase!==next){if(next!=='playing')cursor.release()
+  if(phase!==next){if(next!=='playing'){cursor.release();haptics.stop()}
     resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick);resetInput();cut=true;previous=0}
 }
 // Audio initialization can take hundreds of milliseconds on the first click.
@@ -288,6 +289,11 @@ function command(c){
     }
     case 'settings':settings={...settings,...d};view=size();break
     case 'sound':audio?.play(d.cue,d);break
+    case 'haptics':
+      haptics.enabled=d.enabled!==false
+      if(!haptics.enabled)haptics.stop()
+      try{localStorage.setItem('game.input.haptics',haptics.enabled?'on':'off')}catch{}
+      break
     case 'save':send('save',{id:d.slot||'local'});break
     case 'load':case 'replay':restore(saves.open(d.slot||'local'),c.name);break
     case 'exportRecording':download(d.slot||'local');break
@@ -330,10 +336,12 @@ function command(c){
   }
 }
 function pollDevices(){
-   let pad
-   if(focused)try{pad=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected)}catch{}
+   // Every connected controller is polled. An unfocused page sees none,
+   // which releases whatever they held.
+   let list=[]
+   if(focused)try{list=[...(navigator.getGamepads?.()||[])]}catch{}
    const menu=phase!=='playing'||feedback.modal||feedback.editing
-   const analog=padAdapter.poll(pad,controls,!!menu,input,route)
+   const analog=pads.poll(list,controls,!!menu,input,route)
    if(!cursor.locked&&(aim[0]||aim[1])){analog.lookX=aim[0];analog.lookY=aim[1]}
    return menu||!focused?{}:input.sample(analog)
 }
@@ -432,9 +440,11 @@ function actions(){
   addEventListener('blur',()=>{
     composing=false;justCommitted=null
     if(phase==='playing'&&(cursor.locked||cursor.pending))change('paused')
-    cursor.release();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
+    cursor.release();haptics.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
-  addEventListener('gamepaddisconnected',()=>{device({kind:'disconnect',source:'pad',owner:'platform'});padAdapter.detach(input)})
+  // The next poll would notice too. Release a pulled controller's input now.
+  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});pads.drop(e.gamepad?.index,input)})
+  addEventListener('gamepadconnected',e=>device({kind:'connect',source:'pad',owner:'platform',index:e.gamepad?.index}))
   addEventListener('resize',()=>{resetPresentation();view=size()})
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
@@ -530,7 +540,8 @@ function receive({data:d}){
       hud=d.hud
       if(d.all)cameraArm=undefined
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
-      audio?.events(d.events||[],hud.tick);break
+      audio?.events(d.events||[],hud.tick)
+      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)
@@ -654,7 +665,7 @@ export function inspect(){
     camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
-    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:padAdapter.id!==null,trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
+    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:pads.connected,pads:pads.inspect(),haptics:haptics.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
 }
 try{
  if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('This game requires WebGPU on a secure connection or localhost.')
