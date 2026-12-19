@@ -1,10 +1,8 @@
 //! A prepared MLV1 packet holds the color pyramid followed by the response
 //! pyramid. Keep its buffer in JS. Copy only complete rows into Wasm each turn.
 use super::material;
-#[cfg(target_arch = "wasm32")]
 use super::{Layout, Materials, w};
-#[cfg(target_arch = "wasm32")]
-use js_sys::Uint8Array;
+use crate::shared::{Packet as Uint8Array, same};
 
 const BUDGET: u32 = 2 * 1024 * 1024;
 const HEADER: u32 = 16;
@@ -73,7 +71,6 @@ impl Cursor {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 pub(super) struct Pending {
     pub(super) slot: u32,
     flags: u32,
@@ -82,7 +79,6 @@ pub(super) struct Pending {
     scratch: Vec<u8>,
 }
 
-#[cfg(target_arch = "wasm32")]
 impl Materials {
     /// Offset zero starts a new packet. Require both the original transferred
     /// array and the exact offset thereafter. Replacing the material set
@@ -128,7 +124,7 @@ impl Materials {
         };
         if p.slot != slot
             || p.cursor.edge != edge
-            || !js_sys::Object::is(&p.packet, packet)
+            || !same(&p.packet, packet)
             || (offset != 0 && offset != p.cursor.offset)
         {
             return Err("stale or out-of-order detail upload".into());

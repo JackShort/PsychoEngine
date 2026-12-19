@@ -195,9 +195,10 @@ commands!{
  "job.status" "read" "read" "job" => "id state" "Inspect a job lease, completion or interruption.";
  "job.cancel" "execute" "cancel" "job requestKey" => "id state" "Withdraw the job's lease before its output is promoted.";
  "export.web" "execute" "export" "path revision? build? deliveryProfile? compressedOnly?:boolean maxFileBytes?:integer debugDraw?:boolean requestKey" => "build path" "Write a verified static game folder beneath dist. Use deliveryProfile portable (default), static-10mib or static-25mib. Tighten limits with maxFileBytes or prefer standalone Brotli assets with compressedOnly. No service is required to play.";
+ "export.native" "execute" "export" "path revision? build? icon? app?:boolean requestKey" => "build path executable" "Write a desktop player and the same verified game files beneath dist. Run scripts/native.sh once to build the player for this platform. The game needs an engine interface, or to be a single-character journey. icon is a project PNG, else the PsychoEngine seal. app wraps it in a macOS application bundle.";
  "publish.plan" "read" "read" "build" => "build files:array" "List the files, MIME types and rollback entry. Never uploads or publishes.";
  "route.list" "read" "read" "revision?" => "routes:array" "List named recordings, seeds and assertions.";
- "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust or browser Wasm.";
+ "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust, browser Wasm or the desktop player.";
  "run.start" "execute" "run" "revision? build? baseBuild? seat?:integer seed?:integer recording?:object requestKey" => "run tick:integer digest" "Start a pinned simulation, optionally from a verified save.";
  "run.input" "execute" "run" "run expectedTick:integer command:object requestKey" => "run scheduled:integer" "Record a player action. Scripted worlds use action input with a map of normalized axes and buttons. Ground points use centimetres.";
  "run.step" "execute" "run" "run expectedTick:integer ticks?:integer requestKey" => "run tick:integer digest" "Advance exactly up to N fixed ticks, stopping at victory or a script failure.";
@@ -367,7 +368,7 @@ fn schema(fields:&str,extra:bool)->Value{
             "stage"=>Some("Save a validated overlay without committing"),
             "dryRun"=>Some("Preview without making any change"),
             "expectedTick"=>Some("Last observed committed tick"),
-            "runner"=>Some("native or browser"),
+            "runner"=>Some("native, browser or desktop"),
             "path"=>Some("Local path under the permitted root"),
             _=>None
         }{d["description"]=json!(desc)}
@@ -626,7 +627,7 @@ fn positional(op: &str, value: &str) -> Result<Value> {
         "describe" | "schema.describe" => "name",
         "rule.explain" => "rule",
         "session.open" => "project",
-        "project.create" | "serve" | "verify" | "export.web" => "path",
+        "project.create" | "serve" | "verify" | "export.web" | "export.native" => "path",
         "route.play" => "route",
         "cook" | "export" | "dev.route" | "play" => "project",
         "job.wait" | "job.status" | "job.cancel" => "job",
@@ -669,7 +670,7 @@ fn typed(op: &str, key: &str, text: &str) -> Result<Value> {
     }
     if matches!(key, "port" | "maxFileBytes" | "width" | "height")
         || matches!(kind, Some("array" | "integer" | "object" | "number" | "boolean"))
-        || (op == "export" && matches!(key, "compressedOnly" | "debugDraw"))
+        || (op == "export" && matches!(key, "compressedOnly" | "debugDraw" | "app"))
         || (op == "verify" && key == "hosted")
         || (op == "play" && matches!(key, "edit" | "headless"))
     {
@@ -717,7 +718,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
             } else {
                 key
             };
-            let is_bool = (op == "export" && matches!(key.as_str(), "compressedOnly" | "debugDraw"))
+            let is_bool = (op == "export" && matches!(key.as_str(), "compressedOnly" | "debugDraw" | "app"))
                 || (op == "verify" && key == "hosted")
                 || (op == "play" && matches!(key.as_str(), "edit" | "headless"))
                 || get(op).is_ok_and(|c| c.input()["properties"][&key]["type"] == "boolean");

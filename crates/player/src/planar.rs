@@ -8,7 +8,7 @@ use crate::{
 #[wasm_bindgen]
 pub struct PlanarRenderer {
     pub(crate) device: Device,
-    queue: Queue,
+    pub(super) queue: Queue,
     output: w::Surface<'static>,
     pub(crate) config: w::SurfaceConfiguration,
     pub(crate) overlay: Option<Overlay>,
@@ -20,15 +20,28 @@ pub struct PlanarRenderer {
     last_tick: u32,
     compact: bool,
     depth: Image,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) capture: Option<native::Capture>,
 }
 #[derive(Deserialize)]
 struct Options {
     alpha: f32,
 }
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl PlanarRenderer {
     pub async fn connect(
         canvas: web_sys::OffscreenCanvas,
+        compact: bool,
+        width: u32,
+        height: u32,
+    ) -> JsResult<PlanarRenderer> {
+        Self::assemble(canvas, compact, width, height).await
+    }
+}
+impl PlanarRenderer {
+    pub(super) async fn assemble(
+        canvas: Canvas,
         compact: bool,
         width: u32,
         height: u32,
@@ -59,8 +72,13 @@ impl PlanarRenderer {
             presented: false,
             last_tick: 0,
             compact,
+            #[cfg(not(target_arch = "wasm32"))]
+            capture: None,
         })
     }
+}
+#[wasm_bindgen]
+impl PlanarRenderer {
     pub fn resize(&mut self, w: u32, h: u32) {
         let [_, _, width, height] = dims(w, h, 1.);
         if width != self.config.width || height != self.config.height {
@@ -143,6 +161,8 @@ impl PlanarRenderer {
             .as_mut()
             .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1));
         self.queue.submit([commands.finish()]);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.record_capture(&tex.texture);
         if let (Some(data), Some(clock)) = (sample, &mut self.clock) {
             clock.collect(data)
         }
