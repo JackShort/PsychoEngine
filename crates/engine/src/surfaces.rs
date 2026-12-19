@@ -374,7 +374,7 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
             if edge!=64{project::atomic(dir.join(format!("materials/{slot}-{edge}.mat")),tile.bytes)?}
         }
         let virtual_edge=write_pages(dir,slot,flags,&data)?;
-        index.materials.push(Layer{slot,flags,id:k.clone(),average,coverage,detail_edge,virtual_edge,digest:Some(a.digest.clone())});
+        index.materials.push(Layer{slot,flags,id:k.clone(),average,coverage,detail_edge,virtual_edge,digest:Some(a.digest.clone()),..Default::default()});
     }
     for(layer,bytes)in layers{
         let slot=layer.slot;

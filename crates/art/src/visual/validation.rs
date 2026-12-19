@@ -125,10 +125,14 @@ impl Finish {
                 self.repeat
             ));
         }
+        if !(0.0..=crate::material::relief::MAX_HEIGHT_M).contains(&self.height) || self.height > 0. && self.relief_map.is_none() {
+            return Err(format!("material.height is {:?}, expected 0 to {} m over a relief map", self.height, crate::material::relief::MAX_HEIGHT_M));
+        }
         let layers = crate::material::MAX_LAYERS as u32;
         for (field, slot) in [
             ("texture", self.texture),
             ("emissiveMap", self.emissive_map),
+            ("reliefMap", self.relief_map),
         ] {
             if let Some(i) = slot
                 && i >= layers

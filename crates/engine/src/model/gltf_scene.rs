@@ -133,6 +133,7 @@ fn material_name(m: &gl::Material) -> String {
 }
 
 struct Materials<'a> {
+    doc: &'a gl::Document,
     files: &'a Files,
     file: &'a str,
     settings: &'a Value,
@@ -257,6 +258,7 @@ fn material(
             weight: transmission.transmission_factor(),
             roughness: finish.roughness,
             ior: ior.clamp(1., 2.5),
+            ..Default::default()
         });
     } else if let Some(coat) = coat {
         let factor = |field: &str| coat[field].as_f64().unwrap_or(0.) as f32;
@@ -279,6 +281,7 @@ fn material(
                 weight,
                 roughness: factor("clearcoatRoughnessFactor"),
                 ior: ior.clamp(1., 2.5),
+                ..Default::default()
             });
         }
     }
@@ -293,6 +296,14 @@ fn material(
         finish.color[3] = 1.;
     }
     let name = material_name(&m);
+    // KHR_materials_anisotropy, and a height map the file carries.
+    let texture = |index: Option<u64>| index.and_then(|i| textures.doc.textures().nth(i as usize));
+    let anisotropy = m.extension_value("KHR_materials_anisotropy").map(|a| {
+        let factor = |key: &str, or: f64| a[key].as_f64().unwrap_or(or) as f32;
+        let map = texture(a["anisotropyTexture"]["index"].as_u64());
+        (factor("anisotropyStrength", 0.).clamp(0., 1.), factor("anisotropyRotation", 0.), map)
+    });
+    let height = texture(carried_texture(&m, "height")?);
     let (maps, base) = maps::load(source, settings, &name, |source| {
         let mut maps = maps::Textures::default();
         maps.alpha = !opaque;
@@ -344,6 +355,13 @@ fn material(
         if let Some(tex) = m.emissive_texture().filter(|_| !replaced("emissive")) {
             maps.emissive = Some(get(tex.texture())?)
         }
+        if let Some(tex) = height.clone().filter(|_| !replaced("height")) {
+            maps.height = Some(get(tex)?)
+        }
+        if let Some((strength, rotation, map)) = anisotropy.clone().filter(|a| a.0 > 0. && !replaced("anisotropy")) {
+            let map = map.map(&mut get).transpose()?;
+            maps.anisotropy = Some(maps::Anisotropy { strength, rotation, map });
+        }
         maps.override_maps(source, files, file, settings, &name)?;
         if let Some(atlas) = atlas {
             atlas.bake(
@@ -353,6 +371,7 @@ fn material(
                 &mut textures.budget,
             )?;
             maps.lightmap = atlas.layout.emissive;
+            maps.atlas = true;
         }
         Ok(maps)
     })?;
@@ -364,10 +383,20 @@ fn material(
         None => maps.cook(source, finish, settings, &name, base),
     }
 }
+/// A texture a material carries in `extras.psychoengine`, as `{"index":N}`.
+fn carried_texture(m: &gl::Material, key: &str) -> Result<Option<u64>> {
+    let Some(raw) = m.extras() else { return Ok(None) };
+    let extras: Value = serde_json::from_str(raw.get()).context("Material extras are not JSON")?;
+    match extras.get("psychoengine").and_then(|p| p.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(v["index"].as_u64().with_context(|| format!("extras.psychoengine.{key} must be {{\"index\":N}}"))?)),
+    }
+}
 /// The import settings with those a file carries for one material:
-/// `extras.psychoengine` on the glTF material, in version 1 its `shading`
-/// and `groom`. A setting given for the material at import wins, and a
-/// carried one wins over a setting for the whole model.
+/// `extras.psychoengine` on the glTF material, in version 1 its `shading`,
+/// `groom`, `relief` and `heightMm`, and a `height` texture. A setting given
+/// for the material at import wins, and a carried one wins over a setting
+/// for the whole model.
 fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Value>> {
     let Some(raw) = m.extras() else { return Ok(None) };
     let extras: Value = serde_json::from_str(raw.get()).context("Material extras are not JSON")?;
@@ -383,8 +412,8 @@ fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Valu
     let mut merged = settings.clone();
     for (key, value) in fields {
         match key.as_str() {
-            "version" => {}
-            "shading" | "groom" => {
+            "version" | "height" => {}
+            "shading" | "groom" | "relief" | "heightMm" => {
                 if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
                     merged["materials"][name][key] = value.clone();
                 }
@@ -945,6 +974,7 @@ impl Source {
             nodes(&mut self.rig, node, None, &mut mapping, 0)?;
         }
         let mut materials = Materials {
+            doc: &doc,
             files,
             file,
             settings,

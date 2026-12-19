@@ -421,20 +421,45 @@ struct Draw {
     indices: Range<u32>,
     instances: Range<u32>,
 }
+/// The forward programs that draw opaque model pieces, in drawing order.
+/// Each holds only the shading its pieces need: one that held all of it
+/// would run slower on every surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Program {
+    /// Every family but skin, hair and eyes, without a relief map.
+    #[default]
+    Plain = 0,
+    /// Pieces with a relief map, and eyes.
+    Deep = 1,
+    /// Skin and hair.
+    Living = 2,
+}
+impl Program {
+    /// The program for a family and whether its colour map has a relief map.
+    pub fn of(family: usize, relief: bool) -> Self {
+        match family {
+            3 | 4 => Self::Living,
+            7 => Self::Deep,
+            _ if relief => Self::Deep,
+            _ => Self::Plain,
+        }
+    }
+}
 struct Pending {
     start: u32,
     count: u32,
     distance: f32,
     object: Object,
-    /// Skin or hair, which the forward pass shades with a program of its own.
-    living: bool,
+    /// The forward program that shades the piece when it is opaque.
+    program: Program,
 }
 #[derive(Default)]
 struct Batch {
     pending: Vec<Pending>,
     draws: Vec<Draw>,
-    /// How many of the opaque draws come before the first of skin or hair.
-    plain: usize,
+    /// Where the opaque draws of each program begin. Each program's draws
+    /// end where the next one's begin; the last end with the list.
+    starts: [usize; 3],
 }
 impl Batch {
     fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
@@ -443,17 +468,21 @@ impl Batch {
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
         } else {
-            self.pending.sort_unstable_by_key(|p| (p.living, p.start));
+            self.pending.sort_unstable_by_key(|p| (p.program, p.start));
         }
-        self.plain = usize::MAX;
+        let mut program = Program::Plain;
+        self.starts = [0; 3];
         for item in self.pending.drain(..) {
             let start = instances.len() as u32;
             instances.push(item.object);
-            // The first of skin or hair starts a draw of its own, so no
-            // draw holds pieces of both programs.
-            let first = item.living && !transparent && self.plain == usize::MAX;
+            // The first piece of each program starts a draw of its own, so
+            // no draw holds pieces of two programs.
+            let first = !transparent && item.program != program;
             if first {
-                self.plain = self.draws.len();
+                for p in program as usize + 1..=item.program as usize {
+                    self.starts[p] = self.draws.len();
+                }
+                program = item.program;
             }
             if let Some(last) = self.draws.last_mut() {
                 if last.indices.start == item.start && !first {
@@ -466,13 +495,24 @@ impl Batch {
                 instances: start..start + 1,
             });
         }
-        self.plain = self.plain.min(self.draws.len());
+        for p in program as usize + 1..3 {
+            self.starts[p] = self.draws.len();
+        }
+    }
+    /// The opaque draws of one program.
+    fn of(&self, program: Program) -> &[Draw] {
+        let i = program as usize;
+        let end = if i + 1 < 3 { self.starts[i + 1] } else { self.draws.len() };
+        &self.draws[self.starts[i]..end]
     }
 }
 #[derive(Default)]
 struct Stats {
-    /// Whether skin or hair is among the dense meshes drawn as clusters.
-    living_cuts: bool,
+    /// The program of the dense meshes drawn as clusters: the last that any
+    /// of them needs, since they share one draw list.
+    cut_program: Program,
+    /// Opaque pieces shaded by each program, those drawn as clusters included.
+    programs: [usize; 3],
     hidden: usize,
     visible: usize,
     submitted: usize,
@@ -490,7 +530,7 @@ struct Stats {
     strand_px: f32,
     strand_parts: usize,
     strand_triangles: usize,
-    families: [usize;7],
+    families: [usize;8],
     skinned: usize,
     logical_joints: usize,
     sampled: usize,
@@ -538,6 +578,8 @@ struct Planner {
     requests: BTreeSet<u32>,
     /// Whether hair that has strands may draw them.
     strands: bool,
+    /// Per colour map slot, the slot of its relief map.
+    relief: [Option<u32>; material::MAX_LAYERS],
 }
 impl Planner {
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
@@ -601,7 +643,7 @@ impl Planner {
                 }
             }
             for piece in &m.pieces {
-                for layer in [piece.material.texture, piece.material.emissive_map]
+                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map]
                     .into_iter()
                     .flatten()
                 {
@@ -622,7 +664,14 @@ impl Planner {
             });
         }
         let mut coverage = [1.; material::MAX_LAYERS];
+        let mut relief = [None; material::MAX_LAYERS];
         for layer in &manifest.materials {
+            if let Some(r) = layer.relief {
+                if !manifest.materials.iter().any(|m| m.slot == r) {
+                    return Err(format!("missing relief layer {r}"));
+                }
+                *relief.get_mut(layer.slot as usize).ok_or("invalid material slot")? = Some(r);
+            }
             if let Some(mean) = layer.coverage {
                 if !(0.0..=1.).contains(&mean) { return Err("invalid material coverage".into()); }
                 *coverage.get_mut(layer.slot as usize).ok_or("invalid material slot")? = mean;
@@ -656,6 +705,7 @@ impl Planner {
             shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
+            relief,
         })
     }
 
@@ -999,9 +1049,12 @@ impl Planner {
                         self.stats.culled += 1;
                         continue;
                     }
+                    let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     if visible {
                         self.demand.include(b, travel, opacity, response.texture,
                             response.emissive_map.filter(|_| glow.max_element() > 0.));
+                        // A relief map is read where its colour map is.
+                        self.demand.include(b, travel, opacity, relief, None);
                     }
                     let joints = piece
                         .skin
@@ -1058,13 +1111,13 @@ impl Planner {
                         (piece.first, piece.count)
                     };
                     if show && visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
-                        let living = matches!(shading.family as usize, 3 | 4);
+                        let program = Program::of(shading.family as usize, relief.is_some());
                         let item = Pending {
                             start,
                             count,
                             distance: b.center().distance_squared(view.eye),
                             object,
-                            living,
+                            program,
                         };
                         self.stats.families[shading.family as usize] += 1;
                         if strand {
@@ -1085,8 +1138,10 @@ impl Planner {
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
                             self.jobs.submit(job,self.instances.len(),matrix);
                             self.instances.push(object);
-                            self.stats.living_cuts |= living;
+                            self.stats.cut_program = self.stats.cut_program.max(program);
+                            self.stats.programs[program as usize] += 1;
                         } else {
+                            self.stats.programs[program as usize] += 1;
                             self.opaque.pending.push(item);
                         }
                         self.stats.submitted += 1;
@@ -1129,13 +1184,13 @@ impl Planner {
                             count,
                             distance,
                             object,
-                            living: false,
+                            program: Program::Plain,
                         });
                         self.stats.shadow += 1;
                     }
                     for layer in 0..2 {
                         if distant[layer] && casts {
-                            self.distant[layer].pending.push(Pending { start, count, distance, object, living: false });
+                            self.distant[layer].pending.push(Pending { start, count, distance, object, program: Program::Plain });
                         }
                     }
                 }
@@ -1650,22 +1705,22 @@ impl Visuals {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
     }
-    /// Whether any opaque skin or hair is in view.
-    pub fn living(&self) -> bool {
+    /// Whether a forward program has opaque pieces in view. Plain is always
+    /// drawn, since it also takes the dense meshes when nothing else does.
+    pub fn uses(&self, program: Program) -> bool {
         let p = &self.planner;
-        p.stats.living_cuts || p.opaque.plain < p.opaque.draws.len()
+        program == Program::Plain || p.stats.cut_program == program || !p.opaque.of(program).is_empty()
     }
-    /// The opaque pieces of one of the two forward programs: skin and hair,
-    /// or everything else. Dense meshes drawn as clusters share one draw
-    /// list, so any skin or hair among them takes them all to its program.
-    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, living: bool) {
+    /// The opaque pieces of one forward program. Dense meshes drawn as
+    /// clusters share one draw list, so the last program any of them needs
+    /// takes them all.
+    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
         let planner = &self.planner;
-        if let Some(c) = self.cuts.as_ref().filter(|_| living == planner.stats.living_cuts) {
+        if let Some(c) = self.cuts.as_ref().filter(|_| program == planner.stats.cut_program) {
             p.set_vertex_buffer(0, self.vertices.slice(..));
             c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64);
         }
-        let batch = &planner.opaque;
-        let draws = if living { &batch.draws[batch.plain..] } else { &batch.draws[..batch.plain] };
+        let draws = planner.opaque.of(program);
         if draws.is_empty() {
             return;
         }
@@ -1704,7 +1759,7 @@ impl Visuals {
         let mut report=json!({"entities":p.roots.len(),"models":p.models.len(),"visible":s.visible,"hidden":s.hidden,
             "materialDemand":p.demand.report(),
             "surfaceFamilies":world::shading::FAMILIES.into_iter().zip(s.families).collect::<std::collections::BTreeMap<_,_>>(),
-            "skinReachPx":s.flesh,
+                        "skinReachPx":s.flesh,
             "hairStrands":{"allowed":p.strands,"widestPx":s.strand_px,"parts":s.strand_parts,"triangles":s.strand_triangles},
             "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
             "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
@@ -1720,6 +1775,10 @@ impl Visuals {
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["residency"]=self.residency_report();
+        // Opaque pieces by forward program, and the one that draws clusters.
+        let names = ["plain", "deep", "living"];
+        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],
+            "clusters":names[s.cut_program as usize]});
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);
         report["sharedPalettes"]=json!(s.shared_palettes);
@@ -1739,7 +1798,13 @@ mod strand_tests {
 
     #[test]
     fn skin_and_hair_draw_after_everything_else_and_never_share_a_draw() {
-        let piece = |start, living| Pending { start, count: 3, distance: 0., object: Object::zeroed(), living };
+        let piece = |start, living: bool| Pending {
+            start,
+            count: 3,
+            distance: 0.,
+            object: Object::zeroed(),
+            program: if living { Program::Living } else { Program::Plain },
+        };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
         batch.pending.extend([piece(30, true), piece(10, false), piece(30, false), piece(30, false), piece(20, true), piece(20, true)]);
@@ -1747,17 +1812,44 @@ mod strand_tests {
         batch.compile(&mut instances, false);
         let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
         assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
-        assert_eq!(batch.plain, 2);
+        assert_eq!(batch.starts, [0, 2, 2]);
         // With no skin or hair, every draw is plain.
         batch.pending.extend([piece(30, false), piece(10, false)]);
         batch.compile(&mut instances, false);
-        assert_eq!(batch.plain, batch.draws.len());
+        assert_eq!((batch.starts[2], batch.of(Program::Plain).len()), (batch.draws.len(), 2));
         // The last plain piece and the first of skin can be the same piece.
         batch.pending.extend([piece(30, true), piece(30, false)]);
         batch.compile(&mut instances, false);
-        assert_eq!((batch.plain, batch.draws.len()), (1, 2));
+        assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
         batch.compile(&mut instances, false);
-        assert_eq!((batch.plain, batch.draws.len()), (0, 0));
+        assert_eq!((batch.starts, batch.draws.len()), ([0; 3], 0));
+    }
+    #[test]
+    fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program };
+        let mut batch = Batch::default();
+        batch.pending.extend([
+            piece(30, Program::Living),
+            piece(20, Program::Deep),
+            piece(10, Program::Plain),
+            piece(20, Program::Plain),
+            piece(20, Program::Deep),
+        ]);
+        let mut instances = vec![];
+        batch.compile(&mut instances, false);
+        let starts = |d: &[Draw]| d.iter().map(|d| (d.indices.start, d.instances.len())).collect::<Vec<_>>();
+        assert_eq!(starts(batch.of(Program::Plain)), [(10, 1), (20, 1)]);
+        assert_eq!(starts(batch.of(Program::Deep)), [(20, 2)]);
+        assert_eq!(starts(batch.of(Program::Living)), [(30, 1)]);
+        // Without deep pieces, skin starts where plain ends.
+        batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1], 0));
+        // Families: skin and hair live, eyes are deep with or without relief.
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [
+            Program::Plain, Program::Plain, Program::Plain, Program::Living,
+            Program::Living, Program::Plain, Program::Plain, Program::Deep]);
+        assert_eq!((Program::of(0, true), Program::of(3, true)), (Program::Deep, Program::Living));
     }
 
     #[test]

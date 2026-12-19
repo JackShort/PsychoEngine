@@ -298,6 +298,7 @@ fn many_textured_models_batch_by_geometry_and_keep_stable_instance_ids() {
             flags: material::MODEL,
             average: None,
             coverage: None,
+            ..Default::default()
         });
         for k in 0..3 {
             manifest.visuals.slots.push(id);
@@ -339,6 +340,7 @@ fn named_surface_albedo_reaches_primitive_and_model_proxies() {
         flags: 0,
         average: Some([0.5, 0.25, 0.125]),
         coverage: None,
+        ..Default::default()
     });
     let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
     plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| None);
@@ -366,6 +368,7 @@ fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
         flags: material::MODEL,
         average: None,
         coverage: None,
+        ..Default::default()
     });
     for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
         stream.indices.push(stream.vertices.len() as u32);
@@ -498,7 +501,7 @@ fn coating_and_pane_keep_layer_references_and_gi_visibility() {
     let mut plan = Planner::new(&p, &m, &mut stream).unwrap();
     plan.extract(&m.visuals, &camera(), 0., true, false, 12, None, |_| None);
     assert_eq!(plan.stats.transparent, 1);
-    assert_eq!(plan.stats.families, [1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(plan.stats.families, [1, 1, 1, 0, 0, 0, 0, 0]);
     assert!(
         plan.instances
             .iter()

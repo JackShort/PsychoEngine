@@ -212,6 +212,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                     flags,
                     average: None,
                     coverage,
+                    ..Default::default()
                 },
                 bytes,
             ));
@@ -224,6 +225,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             for slot in [
                 &mut piece.material.texture,
                 &mut piece.material.emissive_map,
+                &mut piece.material.relief_map,
             ]
             .into_iter()
             .flatten()
@@ -231,6 +233,21 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 *slot = *remap
                     .get(*slot as usize)
                     .context("missing material layer")?
+            }
+            // A relief map belongs to the colour layer it lies under. The
+            // player finds it, and the height range, through that layer.
+            if let (Some(base), Some(relief)) = (piece.material.texture, piece.material.relief_map) {
+                let height = (piece.material.height > 0.).then_some(piece.material.height);
+                let (layer, _) = materials
+                    .iter_mut()
+                    .find(|(l, _)| l.slot == base)
+                    .context("missing material layer")?;
+                ensure!(
+                    layer.relief.is_none_or(|r| r == relief) && (layer.relief.is_none() || layer.height == height),
+                    "Visual asset {name:?} lays two relief maps or heights under one colour map. Give the materials distinct colour maps"
+                );
+                layer.relief = Some(relief);
+                layer.height = height;
             }
         }
         asset.model.source = name.clone();

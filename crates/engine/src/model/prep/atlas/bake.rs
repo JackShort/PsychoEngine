@@ -278,6 +278,10 @@ impl Baker {
             }
             f.texture = Some(0);
             f.emissive_map = f.emissive_map.map(|_| 1);
+            // The atlas holds colour, response and glow. Relief stays with
+            // the source materials, so atlased pieces lie flat.
+            f.relief_map = None;
+            f.height = 0.;
             f.roughness = 1.;
             f.metallic = 1.;
             f.repeat = 1.;

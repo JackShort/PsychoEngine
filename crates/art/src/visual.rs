@@ -474,6 +474,13 @@ pub struct Finish {
     pub glow: [f32; 3],
     pub texture: Option<u32>,
     pub emissive_map: Option<u32>,
+    /// Occlusion, height and anisotropy of `texture`. See material::relief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relief_map: Option<u32>,
+    /// Metres from the lowest to the highest point of the relief map's
+    /// height. Zero leaves the surface flat.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub height: f32,
     /// Linear mean radiance multiplier. Older packages can recover this from
     /// the base tile when loading a model with a mapped emissive channel.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -493,6 +500,8 @@ impl Default for Finish {
             glow: [0.; 3],
             texture: None,
             emissive_map: None,
+            relief_map: None,
+            height: 0.,
             emissive_average: None,
             cutoff: 0.,
             blend: false,
@@ -500,6 +509,9 @@ impl Default for Finish {
             average: [1.; 3],
         }
     }
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.
 }
 impl Finish {
     fn is_default(&self) -> bool {

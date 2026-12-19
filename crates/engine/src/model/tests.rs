@@ -169,7 +169,9 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     let model = &package.imported.model;
     let stream = &package.imported.stream;
     assert_eq!(package.report["inputTriangles"], 2);
-    assert_eq!(package.report["textureLayers"], 2);
+    // Colour, the relief map holding its occlusion, and emission.
+    assert_eq!(package.report["textureLayers"], 3);
+    assert_eq!(package.report["relief"]["materials"]["alloy"], json!({"occlusion":true,"heightMm":null,"anisotropy":null}));
     assert_eq!(package.report["size"], json!([4., 4., 0.]));
     assert_eq!(package.report["min"], json!([-2., 0., 0.]));
     assert_eq!(model.rig.joint_count(), 2);
@@ -198,7 +200,16 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     let m = model.pieces[0].material;
     assert_eq!(m.cutoff, 0.43);
     assert_eq!(m.texture, Some(0));
-    assert_eq!(m.emissive_map, Some(1));
+    assert_eq!((m.relief_map, m.height), (Some(1), 0.));
+    assert_eq!(m.emissive_map, Some(2));
+    // Occlusion leaves the colour for the relief map: lossless height and
+    // strength at their rest values, the occlusion's square root in red.
+    let relief = material::parse(&package.maps[1]).unwrap();
+    assert_eq!(relief.iter().map(|t| t.edge).collect::<Vec<_>>(), material::EDGES);
+    let tile = relief[0].decode().unwrap();
+    assert_eq!(tile.flags, material::MODEL);
+    assert!(tile.color.chunks(4).all(|p| p[3] == 255 && p[2] == 255));
+    assert!(tile.response.chunks(4).all(|p| p[2] == 0));
     assert_eq!(
         m.emissive_average,
         Some([20., 50., 80.].map(|x| x * x / 65025.))
@@ -234,6 +245,43 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     assert!(
         Vec3::from_array(average).abs_diff_eq(Vec3::from_array(m.emissive_average.unwrap()), 0.01)
     );
+}
+
+#[test]
+fn relief_maps_hold_occlusion_carried_height_and_khr_anisotropy() {
+    let (mut doc, bin) = animated_panel(true);
+    doc["extensionsUsed"] = json!(["KHR_texture_transform", "KHR_materials_emissive_strength", "KHR_materials_anisotropy"]);
+    doc["materials"][0]["extensions"]["KHR_materials_anisotropy"] =
+        json!({"anisotropyStrength":0.6,"anisotropyRotation":std::f64::consts::FRAC_PI_2});
+    doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,"height":{"index":3},"heightMm":4}});
+    let bytes = glb((doc, bin));
+    let package = convert("panel.glb", &bytes, &json!({})).unwrap();
+    let m = package.imported.model.pieces[0].material;
+    assert_eq!((m.relief_map, m.height), (Some(1), 0.004));
+    assert_eq!(
+        package.report["relief"]["materials"]["alloy"],
+        json!({"occlusion":true,"heightMm":4.0,"anisotropy":{"strength":0.6000000238418579,"rotation":std::f32::consts::FRAC_PI_2,"map":false}})
+    );
+    let tile = material::parse(&package.maps[1]).unwrap()[0].decode().unwrap();
+    // Height comes from the red of the fourth image, without loss. A
+    // quarter turn takes the direction from the tangent to the bitangent.
+    assert!(tile.color.chunks(4).all(|p| p[3] == 20));
+    assert!(tile.color[0].abs_diff(175) < 4, "occlusion is stored as its square root");
+    assert!(tile.response[0].abs_diff(128) < 4 && tile.response[1] > 250 && tile.response[2].abs_diff(153) < 4);
+    // Settings win over the file, and relief:false keeps occlusion in the colour.
+    let flat = convert("panel.glb", &bytes, &json!({"relief":false})).unwrap();
+    let f = flat.imported.model.pieces[0].material;
+    assert_eq!((f.relief_map, f.height, flat.report["textureLayers"].as_u64()), (None, 0., Some(2)));
+    let base = |p: &Package| material::parse(&p.maps[0]).unwrap()[0].decode().unwrap().color[1];
+    assert!(base(&flat) < base(&package), "occlusion darkens the colour only without a relief map");
+    let named = convert("panel.glb", &bytes, &json!({"materials":{"alloy":{"heightMm":0,"anisotropy":null}}})).unwrap();
+    assert_eq!(named.report["relief"]["materials"]["alloy"], json!({"occlusion":true,"heightMm":null,"anisotropy":null}));
+    assert!(convert("panel.glb", &bytes, &json!({"materials":{"alloy":{"heightMm":80}}})).is_err());
+    assert!(convert("panel.glb", &bytes, &json!({"maps":{"anisotropy":{"strength":2}}})).is_err());
+    // Skin keeps occlusion in its colour and says height goes unused.
+    let skin = convert("panel.glb", &bytes, &json!({"shading":{"family":"skin","weight":0.5,"roughness":0.5,"ior":1.4}})).unwrap();
+    assert_eq!(skin.imported.model.pieces[0].material.relief_map, None);
+    assert!(skin.report["warnings"].to_string().contains("draw without relief"));
 }
 
 #[test]
@@ -416,7 +464,9 @@ fn public_asset_import_compiles_and_deduplicates_model_maps() {
     assert_eq!(exported.simulation_id(), p.simulation_id());
     let manifest: art::scene::Manifest = project::json_file(output.join("scenery.json")).unwrap();
     assert_eq!(manifest.visuals.models.len(), 2);
-    assert_eq!(manifest.materials.len(), 2);
+    assert_eq!(manifest.materials.len(), 3);
+    // The colour layer links to its relief map.
+    assert_eq!(manifest.materials[0].relief, Some(manifest.materials[1].slot));
     assert_eq!(manifest.labels[&2001], "unit-a");
     assert!(output.join("materials/1-512.mat").is_file());
     assert!(output.join("materials/coarse.mat").is_file());
@@ -440,11 +490,12 @@ fn public_asset_import_compiles_and_deduplicates_model_maps() {
         p.assets.insert(format!("reserved-{n}"), a);
     }
     let assigned = for_project(&base, &p).unwrap();
-    assert_eq!(assigned.materials.len(), 2);
+    assert_eq!(assigned.materials.len(), 3);
     assert_eq!(assigned.materials[0].0.slot, 32);
+    assert_eq!(assigned.materials[0].0.relief, Some(33));
     assert_eq!(
         assigned.models["b"].model.pieces[0].material.emissive_map,
-        Some(33)
+        Some(34)
     );
 }
 

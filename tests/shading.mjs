@@ -1,5 +1,6 @@
 import {exercise} from './device.mjs'
-import {readFile} from 'node:fs/promises'
+import {material} from './material-depth.mjs'
+import {readFile,writeFile} from 'node:fs/promises'
 import {createRequire} from 'node:module'
 import path from 'node:path'
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?path.join(process.env.NODE_LIB,'pngjs'):'pngjs')
@@ -37,3 +38,10 @@ await exercise(async({capture,check,key,tick,wait,phase})=>{
    for(const k of families.slice(1))check(readings[k].changed>50,k+' response missing')
    return {active,control:control.metrics.graphics.surfaceFamilies,readings}
 })
+// Material depth in the fixture's detail row, out of both stages' view:
+// relief maps, anisotropy and the eye family, each against a draw with that
+// feature off, in both profiles. See material-depth.mjs.
+const author=JSON.parse(await readFile(path.join(process.env.REPORT,'author.json')))
+const depth={}
+for(const compact of [false,true])depth[compact?'compact':'standard']=await material(author.export,'app-'+author.build,compact)
+await writeFile(path.join(process.env.FRAMES??process.env.REPORT+'-device','material-depth.json'),JSON.stringify(depth,null,1)+'\n')

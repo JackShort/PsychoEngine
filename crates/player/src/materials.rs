@@ -15,6 +15,8 @@ pub struct Materials{
     pub parameters:[[f32;4];MAX_LAYERS],
     pub bytes:usize,
     pub inherited:Vec<[u32;3]>,
+    /// Per slot, its relief map and height. See art::material::relief::link.
+    pub links:[u32;MAX_LAYERS],
     textures:[w::Texture;2],
     format:Format,
     dim:u32,
@@ -88,8 +90,14 @@ impl Materials{
         let budget=crate::tier::Tier::new(compact,None)?.virtual_budget();
         let tiles=tiles::Tiles::new(device,layers,format,if dim==512{budget}else{0})?;
         let bytes=bytes+tiles.table_bytes();
-        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,tiles,inherited:Vec::new()})
+        let mut links=[0;MAX_LAYERS];
+        for layer in layers{
+            if layer.relief.is_some_and(|r|r<count){links[layer.slot as usize]=material::relief::link(layer)}
+        }
+        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,tiles,inherited:Vec::new(),links})
     }
+    /// The slot of a level surface by its asset ID.
+    pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..128 are the one-based slot numbers.
     pub fn terrain(&self,frame:&mut crate::lighting::Frame,t:&world::Terrain)->Result<(),String>{

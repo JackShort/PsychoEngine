@@ -58,6 +58,33 @@ async function compare(page,camera,variants,regions,frames=40,tracks={}){
   },{camera,variants,regions,frames,tracks})
 }
 
+// Like compare, but returns the 3 x 3 pixel mean of each channel at every
+// point, in the linear view the camera's debug mode selects.
+async function probe(page,camera,variants,points,frames=20){
+  return page.evaluate(async({camera,variants,points,frames})=>{
+    const out={points:{},report:{}}
+    for(const [name,extra] of Object.entries(variants)){
+      const c={...camera,jitter:false,effects:false,seconds:g.tick()/60,...extra}
+      await draw({...c,cut:true,clearGi:true},1)
+      await draw(c,frames)
+      const report=JSON.parse(r.report())
+      const [w,h]=report.internal.slice(2)
+      const px=await r.linearPixels(0,0,w,h)
+      for(const [point,list] of Object.entries(points)){
+        (out.points[point]??={})[name]=list.map(([u,v])=>{
+          const sum=[0,0,0]
+          for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+            const x=Math.min(w-1,Math.max(0,Math.round(u*w-.5)+dx)),y=Math.min(h-1,Math.max(0,Math.round(v*h-.5)+dy))
+            for(let k=0;k<3;k++)sum[k]+=px[3*(y*w+x)+k]/9
+          }
+          return sum
+        })
+      }
+      out.report[name]=report.shading
+    }
+    return out
+  },{camera,variants,points,frames})
+}
 const results={}
 for(const compact of [false,true]){
   const profile=compact?'compact':'standard'
@@ -212,8 +239,8 @@ for(const compact of [false,true]){
     const decals=Object.fromEntries(Object.keys(marks).map(k=>[k,painted(k)]))
     row.decals={kept:decals,sheen,settings:paint.report.on.decals,control:paint.report.off.decals,gpuMs:paint.gpu}
     console.log(profile,'decals',decals,sheen,paint.report.on.decals)
-    check.equal(paint.report.on.decals.decals,4)
-    check.equal(paint.report.on.decals.active,4)
+    check.equal(paint.report.on.decals.decals,5)
+    check.equal(paint.report.on.decals.active,5)
     check.equal(paint.report.off.decals.active,0)
     check.equal(paint.report.on.decals.overflow,0)
     check.equal(paint.report.on.decals.cellLimit,compact?8:16)
@@ -232,6 +259,61 @@ for(const compact of [false,true]){
     check(Math.abs(decals.blueTop-(.5+.5*.346/.476))<.02,'A decal must cover a crate inside its box')
     check(Math.abs(decals.bare-1)<.005&&Math.abs(decals.bareWall-1)<.005,'Surfaces outside every decal must not change')
     check(Math.abs(sheen.green-1.2/1.9)<.04&&Math.abs(sheen.bare-1)<.005,'A decal with a roughness must replace the roughness under it and nothing else')
+
+    {
+    // A textured decal, against the same decal with its maps off (its flat
+    // colour across the box) and with every decal off. The sign is 1.6 m
+    // across, centred at x -3.5, z 122.2; its texture's top edge is toward
+    // -Z. Texture coordinates from the centre map to the floor at 1.6 m each.
+    const sign=(u,v)=>project(decalView,[-3.5+1.6*u,.04,122.2+1.6*v],aspect)
+    const stripeLine=Array.from({length:49},(_,i)=>sign(-.3+.6*i/48,.02))
+    const signPoints={
+      border:[sign(.41,0),sign(-.41,0),sign(0,.41),sign(0,-.41)],
+      clear:[sign(.49,0),sign(-.49,0),sign(.47,.47)],
+      centre:[sign(0,0)],ring:[sign(.16,0),sign(-.16,0),sign(0,.16)],
+      stripes:stripeLine,
+    }
+    const variants={on:{},flat:{shading:{decalMaps:false}},off:{shading:{decals:false}}}
+    const texture=await probe(page,decalView,variants,signPoints)
+    const look=await probe(page,{...decalView,debug:15},variants,signPoints)
+    const bent=await probe(page,{...decalView,debug:5},variants,signPoints)
+    const lit=await probe(page,{...decalView,debug:10},variants,signPoints)
+    const mean=c=>(c[0]+c[1]+c[2])/3
+    const at=(probe,point,variant)=>probe.points[point][variant]
+    const lum=at(texture,'stripes','on').map(mean)
+    const roughness=at(look,'stripes','on').map(c=>c[0])
+    const tilt=at(bent,'stripes','on').map(c=>Math.hypot(c[0]-.5,c[2]-.5))
+    const textured={
+      border:at(texture,'border','on').map(mean),
+      clear:at(texture,'clear','on').map((c,i)=>mean(c)/mean(at(texture,'clear','off')[i])),
+      stripes:[Math.min(...lum),Math.max(...lum)],
+      flat:mean(at(texture,'centre','flat')[0])/mean(at(texture,'centre','off')[0]),
+      borderMetal:at(look,'border','on').map(c=>c[1]),
+      stripeMetal:Math.max(...at(look,'stripes','on').map(c=>c[1])),
+      roughness:[Math.min(...roughness),Math.max(...roughness)],
+      tilt:Math.max(...tilt),flatTilt:Math.max(...at(bent,'stripes','flat').map(c=>Math.hypot(c[0]-.5,c[2]-.5))),
+      ring:at(lit,'ring','on').map(mean),centreGlow:mean(at(lit,'centre','on')[0]),
+      offGlow:Math.max(...at(lit,'ring','off').map(mean)),
+    }
+    row.decals.textured={...textured,settings:texture.report.on.decals,flat:texture.report.flat.decals}
+    console.log(profile,'textured decal',JSON.stringify(textured,(k,v)=>round(v)))
+    check.equal(texture.report.on.decals.textured,1)
+    check.deepEqual(texture.report.on.decals.missingSurfaces,[])
+    check.equal(texture.report.on.decalMaps.enabled,true)
+    check.equal(texture.report.flat.decalMaps.enabled,false)
+    check.equal(texture.report.flat.decals.active,5)
+    check.equal(texture.report.flat.decals.textured,0)
+    // Linear base colour: the border #28282c is about 0.026, the yellow
+    // stripe 0.527 and the dark one 0.014.
+    check(textured.border.every(v=>v<.05),'The texture must reach the edge of the decal at its own mip')
+    check(textured.clear.every(v=>Math.abs(v-1)<.05),'Where the texture is clear the floor must show through')
+    check(textured.stripes[0]<.06&&textured.stripes[1]>.4,'The stripes must stay sharp: the mip must follow the decal\'s own footprint')
+    check(Math.abs(textured.flat-1/.476)<.03,'With its maps off a textured decal must paint its flat colour')
+    check(textured.borderMetal.every(v=>v>.9)&&textured.stripeMetal<.1,'Metalness must come from the texture')
+    check(textured.roughness[0]<.4&&textured.roughness[1]>.8,'Roughness must come from the texture')
+    check(textured.tilt>.1&&textured.flatTilt<.01,'The texture\'s normal map must bend the floor\'s normal')
+    check(textured.ring.every(v=>v>1)&&textured.centreGlow<.05&&textured.offGlow<.01,'The emissive surface must give its own light')
+    }
     check.deepEqual(errors,[])
   },{root:game.export,client:content,content,width:960,height:540,compact})
 }

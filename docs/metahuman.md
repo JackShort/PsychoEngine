@@ -104,7 +104,7 @@ Each material section is assigned a part by its material name, then its mesh nam
 |---|---|---|
 | Head, body, cartilage | skin | Base colour, normal and cavity as occlusion. Head up to `textureEdge` pixels, body up to 1024. |
 | Teeth | clearcoat, partial | |
-| Eyes | clearcoat | Opaque. No refraction, iris parallax or limbus shading. |
+| Eyes | eye | Opaque. The view [refracts through the cornea](materials.md#eyes) onto an iris that lies deeper than the sclera, the limbus darkens and the cornea carries its own sharp highlight. The eye texture must be centred on the iris. |
 | Eyelashes, hair cards, hair mesh | hair | Cut out by a coverage map. Tinted with `hairColor`. Eyelashes without a coverage map are dropped. |
 | Clothing | fabric | |
 | Eye occlusion, lacrimal fluid, saliva | dropped | They are overlays for Unreal Engine shaders. `overlays:true` keeps them as faint glass. |
@@ -164,7 +164,7 @@ The engine does not acquire MetaHumans, so there is no acceptance step like [Fab
 - DNA files and rig logic are not read. Joint-driven expressions beyond the baked shapes, corrective shapes and animated wrinkle maps stay in Unreal Engine.
 - Strand grooms are not supported. Export cards or a hair mesh.
 - Four skin influences per vertex are kept. The face has up to 12 at level 0.
-- Eyes are opaque. Skin uses the engine's skin family without Epic's scatter profile or peach fuzz.
+- Eyes are opaque and their cornea does not bulge in the silhouette. Skin uses the engine's skin family without Epic's scatter profile or peach fuzz.
 - One material per part. Clothing from the body mesh is recognised only by a material name containing clothing words.
 - Each instance animates the kept skeleton. With `faceJoints:"all"` that is several hundred extra joints.
 
