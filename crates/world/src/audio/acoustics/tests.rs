@@ -652,3 +652,51 @@ fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
     stream.render(2000, false).unwrap();
     assert_eq!(stream.active(), 3);
 }
+
+/// A live host names its voices as they start. The probe follows their
+/// moves and stops, shares the rays and hands back each tick's rows.
+#[test]
+fn live_probe_follows_started_moved_and_stopped_voices() {
+    let mut bank = tone_bank(json!({"occlusion":{"rays":1,"budget":2,"default":{"transmission":0.25,"lowpass":800}}}));
+    bank.clip("hiss").unwrap();
+    let mut physics = Physics::default();
+    wall(&mut physics, "slab", [5., 1., 0.], [0.2, 3., 3.], 1);
+    let terrain = void();
+    let eye = [0., 1., 0.];
+    let mut probe = Probe::live(&bank).unwrap();
+    assert!(Probe::live(&tone_bank(json!({"occlusion":{"enabled":false}}))).is_none());
+    let trigger = |v: Value| serde_json::from_value::<Trigger>(v).unwrap();
+    assert!(probe.track(&bank, "a", &trigger(json!({"cue":"hiss","at":[10,1,0]})), 800));
+    assert!(probe.track(&bank, "engine", &trigger(json!({"cue":"hum","at":[10,1,8],"velocity":[0,0,-240]})), 800));
+    assert!(!probe.track(&bank, "flat", &trigger(json!({"cue":"hiss"})), 800));
+    assert!(!probe.track(&bank, "deaf", &trigger(json!({"cue":"hiss","at":[10,1,0],"spatial":{"occlusion":0}})), 800));
+    probe.tick(800, eye, &physics, &terrain).unwrap();
+    let rows = probe.drain(800);
+    // Both are new. The clip is behind the slab, the engine starts beside it.
+    assert_eq!(rows.iter().map(|r| (r.voice.as_str(), r.sample, r.transmission)).collect::<Vec<_>>(), [("a", Some(800), 0.25), ("engine", Some(800), 1.)]);
+    // One tick on, the engine has driven 4 m and is behind the slab too.
+    probe.track(&bank, "late", &trigger(json!({"cue":"hiss","at":[10,1,1]})), 1700);
+    probe.tick(1600, eye, &physics, &terrain).unwrap();
+    let rows = probe.drain(1600);
+    // The budget is two rays: the voice about to start, then the one measured longest ago.
+    assert_eq!(rows.iter().map(|r| r.voice.as_str()).collect::<Vec<_>>(), ["late", "a"]);
+    probe.tick(2400, eye, &physics, &terrain).unwrap();
+    assert_eq!(probe.drain(2400).iter().map(|r| (r.voice.as_str(), r.transmission)).collect::<Vec<_>>(), [("engine", 0.25), ("a", 0.25)]);
+    // Moved back into the open and parked, it is clear again.
+    probe.moved("engine", Some([10., 1., 9.]), [0.; 3], 3000);
+    probe.halt("late", 3000);
+    for tick in 4..8 {
+        probe.tick(tick * 800, eye, &physics, &terrain).unwrap()
+    }
+    let rows = probe.drain(6400);
+    assert!(rows.iter().filter(|r| r.voice == "engine").all(|r| r.transmission == 1.));
+    // The one-second clip and the stopped voice have ended. The engine plays on.
+    for tick in 8..140 {
+        probe.tick(tick * 800, eye, &physics, &terrain).unwrap()
+    }
+    probe.drain(140 * 800);
+    assert_eq!(probe.following(), 1);
+    probe.halt("engine", 140 * 800);
+    assert_eq!((probe.drain(141 * 800).len(), probe.following()), (0, 1));
+    assert_eq!((probe.drain(201 * 800).len(), probe.following()), (0, 0));
+}
