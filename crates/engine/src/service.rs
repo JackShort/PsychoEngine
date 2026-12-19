@@ -302,6 +302,7 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         "terrain.sample"=>runner::terrain(crate::levels::scope(p,a)?.as_ref(),a),
         "water.sample"|"water.inspect"=>crate::water::authored(p,rev,op,a),
         "audio.inspect"=>crate::audio::inspect(&db.root,p,rev,a),
+        "animation.inspect"=>crate::animation::inspect(p,rev,a),
         _ if op.starts_with("level.")=>crate::levels::inspect(p,rev,op,a),
         "plugin.documents"=>crate::packages::cook::documents(p,rev,a),
         "plugin.deformation.inspect"=>crate::plugins::deformation::inspect(&db.root,p,rev,a),

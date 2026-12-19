@@ -386,6 +386,7 @@ impl Timelines {
         tick: u32,
         locks: &crate::Locks,
     ) -> Result<()> {
+        self.drive_graphs(game, tick, locks)?;
         if self.indexes.is_empty() {
             return Ok(());
         }

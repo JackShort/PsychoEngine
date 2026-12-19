@@ -416,8 +416,30 @@ impl Rig {
                 stats.fades += 1;
             }
         };
+        // A graph resolves its states and fades to weighted clips on the
+        // simulation tick. Fold them in order by running share, which is
+        // a weighted mean for vectors and stays within two skeletons.
+        let graph = a
+            .graph
+            .as_deref()
+            .map(|g| g.samples.as_slice())
+            .filter(|list| list.iter().any(|s| s.weight > 0. && s.seconds.is_finite()));
         let mut weight = None;
-        if let Some(transition) = &a.transition {
+        if let Some(samples) = graph {
+            let mut total = 0.;
+            for s in samples.iter().take(crate::visual::graph::MAX_SAMPLES) {
+                if !(s.weight > 0.) || !s.seconds.is_finite() {
+                    continue;
+                }
+                let index = self.clip_index(&s.clip);
+                if index.is_none() {
+                    stats.missing_clips += 1;
+                }
+                let share = (total > 0.).then(|| s.weight / (total + s.weight));
+                total += s.weight;
+                append(index, s.seconds, s.looping, share, out, &mut stats);
+            }
+        } else if let Some(transition) = &a.transition {
             let ending = (transition, gait.map_or(looping, |g| g.previous_looping), transition.weight());
             for (source, repeat, w) in a.history.sources().iter()
                 .map(|s| (&s.clip, s.looping.unwrap_or(sample.looping), s.weight()))
@@ -431,7 +453,9 @@ impl Rig {
                 weight = Some(w);
             }
         }
-        append(clip, time, looping, weight, out, &mut stats);
+        if graph.is_none() {
+            append(clip, time, looping, weight, out, &mut stats);
+        }
         for layer in &a.layers {
             if layer.weight <= 0. {
                 continue;
@@ -577,11 +601,77 @@ impl Rig {
         if blend.apply(&mut out.local, true) {
             self.compose(out, 0);
         }
+        if let Some(ragdoll) = a.ragdoll.as_deref() {
+            self.ragdoll(out, ragdoll, model, &mut stats);
+        }
         if let Some(gait) = gait {
             self.measure_feet(out, gait, model);
         }
         self.palette(out);
         stats
+    }
+
+    /// Blend supplied world-space bones over the finished pose. Parents are
+    /// visited before children, so each bone is expressed in the parent
+    /// frame it will really have and one pass recomposes the skeleton.
+    fn ragdoll(
+        &self,
+        out: &mut Pose,
+        ragdoll: &crate::visual::ragdoll::Ragdoll,
+        model: Mat4,
+        stats: &mut PoseStats,
+    ) {
+        let weight = ragdoll.weight.clamp(0., 1.);
+        if !(weight > 0.) || ragdoll.bones.is_empty() {
+            return;
+        }
+        let mut order: Vec<(usize, usize)> = Vec::with_capacity(ragdoll.bones.len());
+        for (k, bone) in ragdoll.bones.iter().enumerate() {
+            match self.node_index(&bone.node) {
+                Some(i) if self.nodes[i].matrix.is_none() && !order.iter().any(|o| o.0 == i) => {
+                    order.push((i, k))
+                }
+                _ => stats.unresolved += 1,
+            }
+        }
+        order.sort_unstable();
+        let Some(&(first, _)) = order.first() else {
+            return;
+        };
+        let inverse = model.inverse();
+        let frame = inverse.to_scale_rotation_translation().1;
+        let mut next = 0;
+        out.world.truncate(first);
+        for i in first..self.nodes.len() {
+            let node = &self.nodes[i];
+            let parent = node.parent.map_or(Mat4::IDENTITY, |p| out.world[p]);
+            if order.get(next).is_some_and(|o| o.0 == i) {
+                let bone = &ragdoll.bones[order[next].1];
+                next += 1;
+                let local = &mut out.local[i];
+                let space = parent.to_scale_rotation_translation().1;
+                let target = space.conjugate() * frame * Quat::from_array(bone.rotation);
+                local.rotation = Quat::from_array(local.rotation)
+                    .slerp(target, weight)
+                    .normalize()
+                    .to_array();
+                if let Some(p) = bone.translation {
+                    let p = parent
+                        .inverse()
+                        .transform_point3(inverse.transform_point3(Vec3::from_array(p)));
+                    if p.is_finite() {
+                        local.translation =
+                            Vec3::from_array(local.translation).lerp(p, weight).to_array();
+                    }
+                }
+                stats.ragdoll += 1;
+            }
+            let m = node
+                .matrix
+                .as_ref()
+                .map_or_else(|| out.local[i].matrix(), Mat4::from_cols_array);
+            out.world.push(parent * m);
+        }
     }
 
     /// Compute the shortest swing in parent space, preserving authored twist.
@@ -698,6 +788,8 @@ pub struct PoseStats {
     pub ik: usize,
     pub unresolved: usize,
     pub missing_clips: usize,
+    /// Bones driven by a supplied physics pose.
+    pub ragdoll: usize,
 }
 
 impl Rig {

@@ -28,6 +28,8 @@ impl ClipTime {
             || sample.animation.is_some_and(|a| {
                 a.transition.is_some()
                     || a.locomotion.is_some()
+                    || a.graph.is_some()
+                    || a.ragdoll.is_some()
                     || !a.look.is_empty()
                     || !a.ik.is_empty()
                     || !a.layers.is_empty()
