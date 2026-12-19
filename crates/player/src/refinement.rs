@@ -32,11 +32,13 @@ pub(crate) struct Job{
     /// The forward program that shades this placement's clusters.
     pub program:u32,
     matrix:Mat4,
+    /// Model-space skinning matrices of a skinned placement's skin.
+    joints:Vec<Mat4>,
 }
 impl Jobs{
     pub fn add(&mut self,index:usize,tag:u32)->usize{
         let entry=self.rows.len();
-        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY});
+        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joints:vec![]});
         entry
     }
     pub fn reset(&mut self){
@@ -50,6 +52,13 @@ impl Jobs{
         row.instance=Some(instance as u32);
         row.program=program;
         row.matrix=matrix;
+        row.joints.clear();
+    }
+    /// A skinned placement also hands over its skin's current matrices,
+    /// from which its node bounds are posed.
+    pub fn submit_skinned(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joints:&[Mat4]){
+        self.submit_with(index,instance,matrix,program);
+        self.rows[index].joints.extend_from_slice(joints);
     }
 }
 
@@ -89,6 +98,17 @@ pub(crate) struct Element{
     pub nodes:[u32;2],
     pub instance:Option<u32>,
     pub program:u32,
+    /// Range of `Cuts::bones` for a skinned element, and its root count.
+    pub bones:[u32;2],
+    pub roots:u32,
+}
+/// One joint's bind-pose box over a node of a skinned placement.
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct Posed{
+    pub record:u32,
+    pub joint:u16,
+    pub min:Vec3,
+    pub max:Vec3,
 }
 impl Element{
     /// What the element costs when it draws its floor, or its whole cut
@@ -160,6 +180,11 @@ pub(crate) struct Cuts{
     pub feedback:Buffer,
     pub grants:Buffer,
     pub sizing:Sizing,
+    /// Bind-pose joint boxes of every skinned node, by element.
+    pub bones:Vec<Posed>,
+    floor_rows:Vec<Floor>,
+    /// Scratch for one element's posed records.
+    posed:Vec<Record>,
     /// Indices of the shared output every element draws into.
     pub output:usize,
     /// The part of it allocate may grant: all of it unless a test lowers it.
@@ -197,7 +222,9 @@ fn floor(g:&Group)->Floor{
     Floor{lower:min.extend(error).to_array(),upper:max.extend(g.pixels).to_array(),range:[range[0],range[1],0,0]}
 }
 
-fn flatten(groups:&[Group],jobs:&Jobs)->Result<(Vec<Record>,Vec<Element>,Vec<Floor>,Sizing),String>{
+type Flat=(Vec<Record>,Vec<Element>,Vec<Floor>,Sizing,Vec<Posed>);
+fn flatten(groups:&[Group],jobs:&Jobs)->Result<Flat,String>{
+    let mut bones=vec![];
     let mut records=vec![];
     let mut elements=vec![];
     let mut floors=vec![];
@@ -207,8 +234,13 @@ fn flatten(groups:&[Group],jobs:&Jobs)->Result<(Vec<Record>,Vec<Element>,Vec<Flo
         let capacity=g.capacity();
         let start=records.len();
         let low=floor(g);
+        let first=bones.len() as u32;
+        for (k,list) in g.bones.iter().enumerate(){
+            bones.extend(list.iter().map(|b|Posed{record:(start+k) as u32,joint:b.0,min:b.1.into(),max:b.2.into()}));
+        }
         let element=Element{slot:g.slot,piece:g.piece,tag:placement.tag,instance:None,program:0,capacity:capacity as u32,
-            floor:[low.range[0],low.range[1]],apex:g.apex.is_some(),nodes:[start as u32,g.nodes.len()as u32]};
+            floor:[low.range[0],low.range[1]],apex:g.apex.is_some(),nodes:[start as u32,g.nodes.len()as u32],
+            bones:[first,bones.len() as u32],roots:g.roots};
         sizing.whole+=capacity;
         sizing.floors+=element.least() as usize;
         sizing.largest=sizing.largest.max(capacity);
@@ -228,14 +260,44 @@ fn flatten(groups:&[Group],jobs:&Jobs)->Result<(Vec<Record>,Vec<Element>,Vec<Flo
                 mesh:[id,first,count,page],tree:[parent,i as u32,extra,depth|(amount<<8)]});
         }
     }
-    Ok((records,elements,floors,sizing))
+    Ok((records,elements,floors,sizing,bones))
+}
+
+/// The box around a matrix's image of a box.
+fn transformed(m:Mat4,min:Vec3,max:Vec3)->(Vec3,Vec3){
+    let center=m.transform_point3((min+max)*0.5);
+    let half=(max-min)*0.5;
+    let extent=Vec3::new(m.row(0).truncate().abs().dot(half),m.row(1).truncate().abs().dot(half),m.row(2).truncate().abs().dot(half));
+    (center-extent,center+extent)
+}
+/// Pose one skinned element's records: each node's box becomes the box
+/// around every joint's transform of that joint's bind-pose box, and its
+/// error grows with the largest joint stretch. Returns the posed records
+/// in node order, and the box of the posed roots.
+fn pose(records:&[Record],bones:&[Posed],first:u32,roots:u32,joints:&[Mat4],out:&mut Vec<Record>)->Option<(Vec3,Vec3)>{
+    out.clear();
+    out.extend(records.iter().map(|r|Record{lower:[f32::INFINITY,f32::INFINITY,f32::INFINITY,0.],upper:[f32::NEG_INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY,r.upper[3]],..*r}));
+    for b in bones{
+        let m=*joints.get(b.joint as usize)?;
+        let (lo,hi)=transformed(m,b.min,b.max);
+        let r=out.get_mut((b.record-first) as usize)?;
+        r.lower=Vec3::from_slice(&r.lower).min(lo).extend(r.lower[3].max(stretch(m))).to_array();
+        r.upper=Vec3::from_slice(&r.upper).max(hi).extend(r.upper[3]).to_array();
+    }
+    let mut floor=(Vec3::INFINITY,Vec3::NEG_INFINITY);
+    for (k,(r,rest)) in out.iter_mut().zip(records).enumerate(){
+        if !(r.lower[0]<=r.upper[0]){return None}
+        r.lower[3]*=rest.lower[3];
+        if k<roots as usize{floor=(floor.0.min(Vec3::from_slice(&r.lower)),floor.1.max(Vec3::from_slice(&r.upper)));}
+    }
+    Some(floor)
 }
 
 impl Cuts{
     /// `budget` is the profile's shared output in indices; see `Sizing::output`.
     pub fn new(device:&Device,groups:&[Group],jobs:&Jobs,prototype:bool,budget:usize)->Result<Option<Self>,String>{
         if jobs.rows.is_empty(){return Ok(None)}
-        let (records,elements,floor_rows,sizing)=flatten(groups,jobs)?;
+        let (records,elements,floor_rows,sizing,bones)=flatten(groups,jobs)?;
         let output=sizing.output(budget);
         let pages=records.iter().map(|v|v.mesh[0]).filter(|&p|p!=0).collect::<BTreeSet<_>>();
         let last=*pages.last().ok_or("cluster hierarchy requires detail pages")?;
@@ -258,7 +320,7 @@ impl Cuts{
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
         let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
         Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,
-            sizing,output,cap:output,scale:1.,adjusted:0,status,commands,compacted,feedback,
+            sizing,bones,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     /// Publish a page after its vertex and index writes are queued.
@@ -320,6 +382,18 @@ impl Cuts{
             });
         }
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
+        // Skinned elements carry this frame's pose in their node bounds.
+        for (e,(entry,job)) in self.elements.iter().zip(&jobs.rows).enumerate(){
+            let [a,b]=entry.bones;
+            if a==b||entry.instance.is_none(){continue}
+            let [first,count]=entry.nodes;
+            let rest=&self.records[first as usize..(first+count) as usize];
+            let Some((lo,hi))=pose(rest,&self.bones[a as usize..b as usize],first,entry.roots,&job.joints,&mut self.posed)else{continue};
+            q.write_buffer(&self.nodes,u64::from(first)*64,bytemuck::cast_slice(&self.posed));
+            let low=self.floor_rows[e];
+            let floor=Floor{lower:lo.extend(low.lower[3]).to_array(),upper:hi.extend(low.upper[3]).to_array(),..low};
+            q.write_buffer(&self.floors,(e*std::mem::size_of::<Floor>()) as u64,bytemuck::bytes_of(&floor));
+        }
     }
 
     /// `view` selects which cached bindings to use, so several views with
@@ -465,7 +539,7 @@ mod tests{
         let mut group=Group{nodes:vec![root,first,second],slot:5,piece:1,roots:1,pixels:1.25,..Default::default()};
         let mut jobs=Jobs::default();
         for tag in [2000,2100]{jobs.add(0,tag);}
-        let (records,draws,floors,sizing)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (records,draws,floors,sizing,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
         assert_eq!(records.len(),6);
         assert_eq!(sizing,Sizing{whole:30,floors:6,largest:15});
         assert_eq!((floors[0].range,floors[0].lower[3]),([9,3,0,0],-1.));
@@ -475,13 +549,13 @@ mod tests{
         assert_eq!(records[4].tree,[3,1,0,1]);
         assert_eq!((draws[1].floor,draws[1].tag,draws[1].nodes),([9,3],2100,[3,3]));
         group.support=vec![[12,6]];
-        let (rows,_,_,again)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (rows,_,_,again,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
         assert_eq!(again,sizing);
         assert_eq!(rows[3].tree,[u32::MAX,1,12,6<<8]);
         assert_eq!(rows[4].tree,[3,1,0,1]);
         // An apex replaces the roots as the floor.
         group.apex=Some(art::refinement::Apex{first:18,count:3,error:0.2});
-        let (_,draws,floors,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (_,draws,floors,_,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
         assert!(draws[0].apex);
         assert_eq!((floors[0].range,floors[0].lower[3]),([18,3,0,0],0.2));
         group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
@@ -491,7 +565,7 @@ mod tests{
         group.nodes[2].geometry[2]=6000;
         let mut crowd=Jobs::default();
         for tag in 0..MAX_PLACED_GROUPS as u32{crowd.add(0,tag);}
-        let (_,_,_,sizing)=flatten(std::slice::from_ref(&group),&crowd).unwrap();
+        let (_,_,_,sizing,_)=flatten(std::slice::from_ref(&group),&crowd).unwrap();
         assert!(sizing.whole>MAX_CUT_INDICES&&sizing.floors+sizing.largest<=MAX_CUT_INDICES);
         crowd.add(0,0);
         assert!(flatten(&[group],&crowd).is_err());
@@ -499,6 +573,38 @@ mod tests{
         assert_eq!(jobs.rows[1].instance,Some(5));
         jobs.reset();
         assert!(jobs.rows.iter().all(|v|v.instance.is_none()));
+    }
+    #[test]
+    fn posed_skinned_bounds_follow_each_joint_and_enclose_every_child(){
+        use art::refinement::Bone;
+        // A root over two leaves. Joint 0 weights the left leaf, joint 1
+        // the right one; the root holds both.
+        let root=Node{min:[-1.,0.,0.],max:[1.,1.,0.],geometry:[0,0,3],children:[1,2],error:0.1};
+        let left=Node{min:[-1.,0.,0.],max:[0.,1.,0.],geometry:[32,0,3],children:[0;2],error:0.};
+        let right=Node{min:[0.,0.,0.],max:[1.,1.,0.],geometry:[32,3,3],..left};
+        let l=Bone(0,[-1.,0.,0.],[0.,1.,0.]);
+        let r=Bone(1,[0.,0.,0.],[1.,1.,0.]);
+        let group=Group{nodes:vec![root,left,right],roots:1,pixels:1.,bones:vec![vec![l,r],vec![l],vec![r]],..Default::default()};
+        let mut jobs=Jobs::default();
+        jobs.add(0,7);
+        let (records,elements,_,_,bones)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        assert_eq!((elements[0].bones,elements[0].roots,bones.len()),([0,4],1,4));
+        // Joint 1 turns the right leaf up a quarter turn about the origin
+        // and doubles it: the posed root reaches above its rest box.
+        let lift=Mat4::from_rotation_z(art::FRAC_PI_2)*Mat4::from_scale(Vec3::splat(2.));
+        let mut out=vec![];
+        let (lo,hi)=pose(&records,&bones,0,1,&[Mat4::IDENTITY,lift],&mut out).unwrap();
+        assert_eq!(out[1].lower,[-1.,0.,0.,0.]);
+        let close=|a:[f32;4],b:[f32;4]|a.iter().zip(b).all(|(x,y)|(x-y).abs()<1e-5);
+        assert!(close(out[2].lower,[-2.,0.,0.,0.])&&close(out[2].upper,[0.,2.,0.,1.]));
+        assert!(close(out[0].lower,[-2.,0.,0.,0.2])&&close(out[0].upper,[0.,2.,0.,1.]));
+        assert!((lo-Vec3::new(-2.,0.,0.)).length()<1e-5&&(hi-Vec3::new(0.,2.,0.)).length()<1e-5);
+        // The posed parent holds both posed children.
+        for c in [1,2]{
+            assert!((0..3).all(|k|out[0].lower[k]<=out[c].lower[k]&&out[c].upper[k]<=out[0].upper[k]));
+        }
+        // A joint the pose lacks leaves the rest bounds alone.
+        assert!(pose(&records,&bones,0,1,&[Mat4::IDENTITY],&mut out).is_none());
     }
     #[test]
     fn the_shared_output_holds_every_floor_and_never_exceeds_every_cut(){

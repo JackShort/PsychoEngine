@@ -10,6 +10,14 @@ pub(super) trait Vertex: Point + bytemuck::Pod {
     fn section(&self) -> u8 {
         0
     }
+    /// Joints and weights of a skinned vertex. Zero weights for rigid ones.
+    fn influences(&self) -> [(u16, u8); 4] {
+        [(0, 0); 4]
+    }
+}
+/// The joint with the largest weight, lowest joint on a tie.
+fn dominant<V: Vertex>(v: &V) -> Option<u16> {
+    v.influences().into_iter().filter(|i| i.1 > 0).max_by_key(|&(j, w)| (w, std::cmp::Reverse(j))).map(|i| i.0)
 }
 impl Vertex for crate::visual::ModelVertex {
     fn attributes(&self) -> [f32; 5] {
@@ -20,6 +28,9 @@ impl Vertex for crate::visual::ModelVertex {
             self.uv[0],
             self.uv[1],
         ]
+    }
+    fn influences(&self) -> [(u16, u8); 4] {
+        std::array::from_fn(|k| (self.joints[k], self.weights[k]))
     }
 }
 impl Vertex for crate::Vertex {
@@ -58,6 +69,8 @@ pub(super) struct Draft {
 
 struct Builder<'a, V> {
     vertices: &'a [V],
+    /// Some vertex carries skin weights: lock dominant joint changes.
+    skinned: bool,
     // Scratch map remaps sparse source indices locally for each simplifier
     // invocation. Never allocate the complete asset's vertex set per patch.
     remap: Vec<u32>,
@@ -170,6 +183,20 @@ impl<V: Vertex> Builder<'_, V> {
                 seen[k] = true;
                 for &i in v {
                     locks[i as usize] = true
+                }
+            }
+        }
+        // A skinned surface collapses only inside one dominant joint. Where
+        // the dominant joint changes, vertices keep their weights at every
+        // level, so the bend reads the same on parent and children.
+        if self.skinned {
+            for t in local.chunks_exact(3) {
+                for k in 0..3 {
+                    let (a, b) = (t[k] as usize, t[(k + 1) % 3] as usize);
+                    if dominant(&self.vertices[original[a] as usize]) != dominant(&self.vertices[original[b] as usize]) {
+                        locks[a] = true;
+                        locks[b] = true;
+                    }
                 }
             }
         }
@@ -304,6 +331,42 @@ impl<V: Vertex> Builder<'_, V> {
     }
 }
 
+/// Per node, each joint's box over the node's own vertices, then merged
+/// upward. Children follow their parents, so a reverse pass sees every
+/// child complete before its parent.
+fn bones<V: Vertex>(vertices: &[V], indices: &[Vec<u32>], nodes: &[Node]) -> Vec<Vec<Bone>> {
+    let mut out = indices.iter().map(|ids| {
+        let mut joints = BTreeMap::<u16, (Vec3, Vec3)>::new();
+        for &i in ids {
+            let v = &vertices[i as usize];
+            let p = v.position();
+            for (joint, weight) in v.influences() {
+                if weight > 0 {
+                    let b = joints.entry(joint).or_insert((p, p));
+                    *b = (b.0.min(p), b.1.max(p));
+                }
+            }
+        }
+        joints.into_iter().map(|(j, (lo, hi))| Bone(j, lo.to_array(), hi.to_array())).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
+    for n in (0..nodes.len()).rev() {
+        for c in nodes[n].child_range() {
+            let child = std::mem::take(&mut out[c]);
+            for b in &child {
+                match out[n].binary_search_by_key(&b.0, |x| x.0) {
+                    Ok(k) => {
+                        let a = &mut out[n][k];
+                        *a = Bone(a.0, Vec3::from(a.1).min(b.1.into()).to_array(), Vec3::from(a.2).max(b.2.into()).to_array());
+                    }
+                    Err(k) => out[n].insert(k, *b),
+                }
+            }
+            out[c] = child;
+        }
+    }
+    out
+}
+
 pub(super) fn build<V: Vertex>(
     vertices: &[V],
     indices: &[u32],
@@ -354,8 +417,10 @@ pub(super) fn build<V: Vertex>(
         .div_ceil(target)
         .max(count.div_ceil(target * 64))
         .min((count / (target * 3)).max(1));
+    let skinned = settings.skinned;
     let mut builder = Builder {
         vertices,
+        skinned,
         remap: vec![u32::MAX; vertices.len()],
         target,
         // Bound the per-step simplification error even when a patch is
@@ -387,6 +452,9 @@ pub(super) fn build<V: Vertex>(
     }
     if group.nodes.len() == roots {
         return None;
+    }
+    if skinned {
+        group.bones = bones(vertices, &encoded, &group.nodes);
     }
     Some(Draft {
         group,

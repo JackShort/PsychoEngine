@@ -74,8 +74,10 @@ struct Use {
     /// only: the hierarchy follows the interpolated matrix like any rigid
     /// draw and never reaches collision or replay.
     moving: bool,
-    /// A clip or bound deformation changes the mesh itself.
-    animated: bool,
+    /// A clip poses the model's joints, or moves its nodes rigidly.
+    clip: bool,
+    /// A bound deformation rewrites the vertices themselves.
+    deformed: bool,
     blend: bool,
 }
 
@@ -118,7 +120,8 @@ impl Models {
                 let u = out.entry(name.clone()).or_default();
                 u.placements += 1;
                 u.moving |= moving;
-                u.animated |= v.clip.is_some() || v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
+                u.clip |= v.clip.is_some();
+                u.deformed |= v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
                 u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
             }
             for child in &v.parts {
@@ -155,7 +158,7 @@ impl Models {
     #[cfg(test)]
     pub(crate) fn cook_reason(&self, name: &str) -> Option<&'static str> {
         let u = self.uses.get(name)?;
-        Some(if u.animated { "animated" } else if u.blend { "transparent" } else { "clustered" })
+        Some(if u.deformed { "animated" } else if u.blend { "transparent" } else { "clustered" })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -176,7 +179,7 @@ impl Models {
         let Some(u) = self.uses.get(name) else {
             return Ok("unplaced");
         };
-        if u.animated {
+        if u.deformed {
             return Ok("animated");
         }
         let model = &data.model;
@@ -188,13 +191,10 @@ impl Models {
         {
             return Ok("transparent");
         }
-        if !model.rig.clips.is_empty()
-            || !model.rig.morphs.is_empty()
-            || model
-                .pieces
-                .iter()
-                .any(|p| p.skin.is_some() || p.morph.is_some())
-        {
+        // Skinning keeps clusters: nodes carry per-joint bounds and the
+        // simplifier keeps weights where the dominant joint changes. Blend
+        // shapes move vertices no bound can follow, so they stay conventional.
+        if !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some()) {
             return Ok("deformed");
         }
         let source = if model.detail.is_some() {
@@ -228,7 +228,7 @@ impl Models {
                 input.len() / 30
             };
             let Some(mut draft) =
-                builder::build(vertices, input, coarse, settings_value, slot, i as u32)
+                builder::build(vertices, input, coarse, Settings { skinned: piece.skin.is_some(), ..settings_value }, slot, i as u32)
             else {
                 ranges.push(foundation.append(vertices, input));
                 continue;

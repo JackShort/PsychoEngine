@@ -13,6 +13,7 @@ import tempfile
 import zlib
 
 from motion_roster import copy_project
+from skinned_bend import bend
 from visual_diagnostics import Client, binary, root
 
 
@@ -114,6 +115,19 @@ def author(c, out, count=0):
                  author="Engine test", license="Original generated fixture", distribute=True, requestKey="import",
                  settings=dict(visual=True, triangles=40000, coarseTriangles=1600,
                                clustered=dict(leafTriangles=128, pixelError=1.25, pageKiB=96)))
+    revision = imported["revision"]
+    bender = []
+    if not count:
+        # A skinned tube behind the blocker. Its clip bends the upper part
+        # out through the blocker toward the camera, where only bounds
+        # posed from its joints keep it in the cut.
+        bend(stage / "assets/bend.glb")
+        revision = c("asset.import", base=revision, id="bend", path="assets/bend.glb",
+                     author="Engine test", license="Original generated fixture", distribute=True, requestKey="import-bend",
+                     settings=dict(visual=True, triangles=20000, coarseTriangles=1200,
+                                   clustered=dict(leafTriangles=128, pixelError=1.25, pageKiB=96)))["revision"]
+        bender = [dict(op="create", id="bender", at=[-3.2,.3,.65],
+                       components={"Visual":dict(kind="model", asset="bend", clip="bend")})]
     visual = dict(kind="model", asset="relief")
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
@@ -130,8 +144,8 @@ def author(c, out, count=0):
         dict(op="create", id="blocker", at=[-2.5,2.25,1.1],
              components={"Visual":dict(kind="box", size=[2.7,3.1,.25], bevel=.024, color="#30373c")}),
     ] + [dict(op="create", id=id, at=[x,.25,z], components={"Driver":{},"Visual":dict(**visual, scale=[.3,.3,.3])})
-         for id,x,z in crowd(count)]
-    revision = c("scene.patch", base=imported["revision"], ops=ops, requestKey="scene")["revision"]
+         for id,x,z in crowd(count)] + bender
+    revision = c("scene.patch", base=revision, ops=ops, requestKey="scene")["revision"]
     state = build(c, stage, revision)
     state["source"] = imported["details"]["report"]
     return state
@@ -144,7 +158,12 @@ def conventional(c, out):
     original = c("asset.inspect", revision=base, id="relief", verify=True)
     changed = c("models.refinement", base=base, id="relief", digest=original["asset"]["digest"], mode="off",
                 requestKey="conventional")
-    state = build(c, stage, changed["revision"], "build-conventional")
+    revision = changed["revision"]
+    if (stage / "assets/bend.glb").exists():
+        skinned = c("asset.inspect", revision=revision, id="bend", verify=True)
+        revision = c("models.refinement", base=revision, id="bend", digest=skinned["asset"]["digest"], mode="off",
+                     requestKey="conventional-bend")["revision"]
+    state = build(c, stage, revision, "build-conventional")
     meta = json.loads((Path(state["app"])/"scenery.json").read_text())
     assert not meta["visuals"].get("hierarchy") and meta["visuals"]["conventional"], meta["visuals"].get("conventional")
     (out/"state-conventional.json").write_text(json.dumps(state, indent=2))

@@ -1136,7 +1136,15 @@ impl Planner {
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            self.jobs.submit_with(job,self.instances.len(),matrix,program as u32);
+                            // A skinned cluster poses its node bounds from the
+                            // same matrices the vertex shader skins with.
+                            if let Some(skin)=piece.skin {
+                                let a=part.pose.starts[skin];
+                                let n=model.rig.skins[skin].joints.len();
+                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,&part.pose.joints[a..a+n]);
+                            } else {
+                                self.jobs.submit_with(job,self.instances.len(),matrix,program as u32);
+                            }
                             self.instances.push(object);
                             self.stats.cut_programs[program as usize] += 1;
                             self.stats.programs[program as usize] += 1;

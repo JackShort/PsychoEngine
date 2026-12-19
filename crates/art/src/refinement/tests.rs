@@ -99,6 +99,88 @@ mod cooker{
     source
  }
 
+ /// The grid bent by two joints, the second taking over past a quarter of
+ /// its width.
+ fn skinned()->Imported{
+    let mut source=grid();
+    for v in &mut source.stream.vertices{
+        let w=((v.pos[0]-0.15)*5.).clamp(0.,1.);
+        let second=(w*255.).round() as u8;
+        v.joints=[0,1,0,0];
+        v.weights=[255-second,second,0,0];
+    }
+    source.model.pieces[0].skin=Some(0);
+    source.model.rig.nodes=vec![Default::default(),Default::default()];
+    source.model.rig.skins.push(world::visual::evaluator::Skin{joints:vec![0,1],inverse:vec![crate::Mat4::IDENTITY.to_cols_array();2]});
+    source
+ }
+
+ #[test]
+ fn skinned_nodes_bound_every_joint_and_keep_weights_where_the_dominant_joint_changes(){
+    let source=skinned();
+    let mesh=&source.stream;
+    let settings=Settings{leaf_triangles:96,skinned:true,..Default::default()};
+    let tree=builder::build(&mesh.vertices,&mesh.indices,200,settings,0,0).unwrap();
+    let g=&tree.group;
+    assert_eq!(g.bones.len(),g.nodes.len());
+    for (i,node) in g.nodes.iter().enumerate(){
+        // Each joint's box holds every vertex of the node that it weights.
+        for &id in &tree.indices[i]{
+            let v=&mesh.vertices[id as usize];
+            for (j,w) in v.joints.iter().zip(v.weights){
+                if w==0{continue}
+                let b=g.bones[i].iter().find(|b|b.0==*j).unwrap();
+                assert!((0..3).all(|k|b.1[k]<=v.pos[k]&&v.pos[k]<=b.2[k]));
+            }
+        }
+        for c in node.child_range(){
+            assert!(g.bones[c].iter().all(|child|g.bones[i].iter().any(|b|b.contains(child))));
+        }
+    }
+    // Every position where the dominant joint changes along a source edge
+    // survives in the roots, and so at every coarser level.
+    let dominant=|i:u32|{let v=&mesh.vertices[i as usize];if v.weights[1]>v.weights[0]{1}else{0}};
+    let mut kept=BTreeSet::new();
+    for f in mesh.indices.chunks_exact(3){
+        for k in 0..3{
+            let (a,b)=(f[k],f[(k+1)%3]);
+            if dominant(a)!=dominant(b){
+                kept.insert(mesh.vertices[a as usize].pos.map(f32::to_bits));
+                kept.insert(mesh.vertices[b as usize].pos.map(f32::to_bits));
+            }
+        }
+    }
+    let roots=tree.indices[..g.roots as usize].iter().flatten().map(|&i|mesh.vertices[i as usize].pos.map(f32::to_bits)).collect::<BTreeSet<_>>();
+    assert!(!kept.is_empty()&&kept.is_subset(&roots));
+ }
+
+ #[test]
+ fn skinned_models_cook_with_bones_and_reject_missing_or_shrunken_ones(){
+    let mut manifest=Manifest::default();
+    let mut base=Stream::default();
+    let models=BTreeMap::from([("panels".to_owned(),skinned())]);
+    let details=crate::visual::compile(&scene(),&BTreeMap::new(),models,&mut manifest.visuals,&mut base).unwrap();
+    let page=|id,g:&Stream|Page{id,visual_vertices:g.vertices.len()as u32,visual_indices:g.indices.len()as u32,..Default::default()};
+    manifest.pages.push(page(0,&base));
+    manifest.pages.extend(details.iter().map(|(&id,g)|page(id,g)));
+    assert!(manifest.visuals.conventional.is_empty(),"{:?}",manifest.visuals.conventional);
+    let g=&manifest.visuals.hierarchy[0];
+    assert_eq!((g.bones.len(),g.joints()),(g.nodes.len(),2));
+    validate_models(&manifest,&base).unwrap();
+    let json=serde_json::to_value(&manifest).unwrap();
+    let mut broken:Manifest=serde_json::from_value(json.clone()).unwrap();
+    // A parent box that no longer holds its child's.
+    let child=broken.visuals.hierarchy[0].nodes[0].children[0] as usize;
+    broken.visuals.hierarchy[0].bones[0][0].2[0]=broken.visuals.hierarchy[0].bones[child][0].2[0]-0.01;
+    assert!(validate_models(&broken,&base).is_err());
+    let mut broken:Manifest=serde_json::from_value(json.clone()).unwrap();
+    broken.visuals.hierarchy[0].bones.clear();
+    assert!(validate_models(&broken,&base).is_err());
+    let mut broken:Manifest=serde_json::from_value(json).unwrap();
+    broken.visuals.hierarchy[0].bones[0].push(Bone(7,[0.;3],[0.;3]));
+    assert!(validate_models(&broken,&base).is_err());
+ }
+
  fn boundary(mesh:&Stream, indices:&[u32])->BTreeMap<([u32;3],[u32;3]),i32>{
     let mut edges=BTreeMap::new();
     for face in indices.chunks_exact(3){
@@ -260,11 +342,11 @@ mod cooker{
     assert_eq!(details.keys().collect::<Vec<_>>(),still.2.keys().collect::<Vec<_>>());
     assert!(details.iter().all(|(id,page)|bytemuck::cast_slice::<_,u8>(&page.indices)==bytemuck::cast_slice::<_,u8>(&still.2[id].indices)));
     validate_models(&manifest,&base).unwrap();
-    // A clip changes the mesh, not only its placement.
+    // A clip poses joints or moves nodes: the hierarchy follows either.
     p.scene.entities.truncate(2);
     p.scene.entities[0].components.driver=None;
     p.scene.entities[0].components.visual.as_mut().unwrap().clip=Some("wave".into());
-    assert_eq!(super::super::pages::Models::new(&p,&BTreeMap::new()).cook_reason("panels"),Some("animated"));
+    assert_eq!(super::super::pages::Models::new(&p,&BTreeMap::new()).cook_reason("panels"),Some("clustered"));
     p.scene.entities[0].components.visual.as_mut().unwrap().clip=None;
     p.scene.entities[1].components.visual.as_mut().unwrap().opacity=0.5;
     assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");

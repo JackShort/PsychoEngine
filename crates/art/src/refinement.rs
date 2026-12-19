@@ -47,6 +47,9 @@ pub struct Settings {
     /// Optional raw allowance for branches and steep-angle cards under a dense canopy.
     #[serde(rename = "canopySupportKiB", skip_serializing_if = "zero_kib")]
     pub canopy_support_kib: usize,
+    /// Set by the cooker for a skinned piece, never authored.
+    #[serde(skip)]
+    pub skinned: bool,
 }
 fn zero_kib(v: &usize) -> bool {
     *v == 0
@@ -60,6 +63,7 @@ impl Default for Settings {
             contour_support: false,
             near_support_kib: 0,
             canopy_support_kib: 0,
+            skinned: false,
         }
     }
 }
@@ -134,6 +138,22 @@ pub struct Group {
     /// after the support spans. Only the group's open border is locked.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub apex: Option<Apex>,
+    /// A skinned group's bounds. Per node, sorted by joint: the bind-pose
+    /// box of the vertices each joint weights, merged with every
+    /// descendant's, so a posed parent always encloses its posed children.
+    /// Empty for a rigid group.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub bones: Vec<Vec<Bone>>,
+}
+/// A joint and the bind-pose box of the vertices it weights. A skinned
+/// vertex is a weighted mean of its joints' transforms of it, so the union
+/// of every joint's transformed box encloses the posed surface.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct Bone(pub u16, pub [f32; 3], pub [f32; 3]);
+impl Bone {
+    pub fn contains(&self, other: &Bone) -> bool {
+        self.0 == other.0 && (0..3).all(|k| self.1[k] <= other.1[k] && other.2[k] <= self.2[k])
+    }
 }
 /// The coarsest level of a group, drawn instead of every root at once.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -192,6 +212,27 @@ impl Group {
         } else {
             n.child_range().map(|j| self.terminal_indices(j)).sum()
         }
+    }
+    /// Joints used by any node, one past the largest.
+    pub fn joints(&self) -> u32 {
+        self.bones.iter().flatten().map(|b| u32::from(b.0) + 1).max().unwrap_or(0)
+    }
+    fn validate_bones(&self) -> Result<(), String> {
+        if self.bones.len() != self.nodes.len() {
+            return Err("cluster bones do not match the nodes".into());
+        }
+        for (i, list) in self.bones.iter().enumerate() {
+            let valid = !list.is_empty()
+                && list.windows(2).all(|w| w[0].0 < w[1].0)
+                && list.iter().all(|b| b.1.iter().chain(&b.2).all(|v| v.is_finite()) && (0..3).all(|k| b.1[k] <= b.2[k]));
+            let enclosed = self.nodes[i].child_range().all(|j| {
+                self.bones[j].iter().all(|child| list.binary_search_by_key(&child.0, |b| b.0).is_ok_and(|k| list[k].contains(child)))
+            });
+            if !valid || !enclosed {
+                return Err(format!("invalid cluster bones at node {i}"));
+            }
+        }
+        Ok(())
     }
     pub fn validate(&self, base: [u32; 2], pages: &BTreeMap<u32, u32>) -> Result<(), String> {
         let n = self.nodes.len();
@@ -282,6 +323,9 @@ impl Group {
         if end != n || first.checked_sub(base[0]) != Some(base[1]) {
             return Err("incomplete clustered foundation".into());
         }
+        if !self.bones.is_empty() {
+            self.validate_bones()?;
+        }
         if let Some(apex) = self.apex {
             let roots = &self.nodes[..self.roots as usize];
             let inherited = roots.iter().fold(0f32, |e, r| e.max(r.error));
@@ -363,8 +407,11 @@ pub fn validate_models(m:&crate::scene::Manifest,base:&crate::visual::Stream)->R
     for group in groups{
         let model=m.visuals.models.get(group.slot as usize).ok_or("missing clustered model")?;
         let piece=model.pieces.get(group.piece as usize).ok_or("missing clustered material section")?;
-        if !placed.contains(&group.slot)||model.detail.is_some()||piece.morph.is_some()||piece.skin.is_some()||piece.material.blend||
-            !model.rig.clips.is_empty()||!group.materials.iter().copied().eq(piece.material.texture){
+        // A skinned group carries bones for every node, within its skin.
+        let joints=piece.skin.and_then(|k|model.rig.skins.get(k)).map(|s|s.joints.len() as u32);
+        if !placed.contains(&group.slot)||model.detail.is_some()||piece.morph.is_some()||piece.material.blend||
+            !model.rig.morphs.is_empty()||!group.materials.iter().copied().eq(piece.material.texture)||
+            joints.is_some()!=!group.bones.is_empty()||piece.skin.is_some()&&joints.is_none()||joints.is_some_and(|n|group.joints()>n){
            return Err("invalid clustered model binding".into())
         }
         group.validate([piece.first,piece.count],&lengths)?;
