@@ -26,6 +26,7 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe mcp [--session <id>] [--tools fab,view] [--direct] [--no-output-schema]
   pe daemon --socket /absolute/path.sock
   pe --socket /absolute/path.sock session.list
+  pe daemon --socket \\.\pipe\NAME      On Windows, a named pipe for this user
   pe dev.route [project] --route ID   Run a route from disk
   pe cook [project] --output dist/core
   pe export [project] --output dist/web [--compressed-only] [--max-file-bytes N]

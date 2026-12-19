@@ -179,7 +179,7 @@ Sequences support 36 mm lens and crop settings, keyframed camera rails, speed ra
 
 Browser tooling (Node, Playwright Core, and Chrome for Testing) is provisioned on demand on the first preview, live session, or film render — project creation, headless routes, and static exports need no downloads. Inspect or pre-stage the runtime with `pe browser status`, `pe browser install`, and `pe browser verify`, or configure `PSYCHOENGINE_BROWSER_CACHE`, `PSYCHOENGINE_BROWSER_OFFLINE=1`, and `PSYCHOENGINE_BROWSER_ARCHIVES` for managed or offline hosts. See [browser runtime](docs/browser-runtime.md).
 
-The OS user account is the local service boundary. Narrow access with `--root DIR` and `--grants read,stage,commit,execute` (`acquire` and `native` are opt-in). To share one daemon over a private socket, start `pe daemon --socket /absolute/path.sock` with root and grant limits applied at the daemon, and pass `--socket /absolute/path.sock` (or `ENGINE_SOCKET`) to CLI or MCP clients. Toolset selection never grants access.
+The OS user account is the local service boundary. Narrow access with `--root DIR` and `--grants read,stage,commit,execute` (`acquire` and `native` are opt-in). To share one daemon over a private socket, start `pe daemon --socket /absolute/path.sock` with root and grant limits applied at the daemon, and pass `--socket /absolute/path.sock` (or `ENGINE_SOCKET`) to CLI or MCP clients. On Windows the address is a named pipe, `\\.\pipe\NAME`, limited to the current user; that endpoint cross-compiles but has not been run on Windows. Toolset selection never grants access. See [local daemon](docs/daemon.md).
 
 ### Plugins and asset provenance
 
