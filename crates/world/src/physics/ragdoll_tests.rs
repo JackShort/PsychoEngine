@@ -479,3 +479,105 @@ fn links_are_validated_with_the_configuration() {
     let json = serde_json::to_string(&PhysicsConfig::default()).unwrap();
     assert!(!json.contains("ragdolls"));
 }
+
+/// The skeleton as a rig with both arms hanging 1.2 rad below the ragdoll's
+/// T-pose, bound to the fixture's model so the simulation can evaluate it.
+fn bind_rig(p: &mut crate::Project) -> crate::visual::evaluator::Rig {
+    use crate::visual::evaluator::{Local, Node, Rig};
+    use glam::{Quat, Vec3};
+    let bones = skeleton();
+    let model = |b: &Bone| (Vec3::from_array(b.translation), Quat::from_array(b.rotation));
+    let nodes = bones
+        .iter()
+        .map(|b| {
+            let (t, mut q) = model(b);
+            if b.name.ends_with("LeftArm") || b.name.ends_with("RightArm") {
+                let down = if b.name.ends_with("LeftArm") { -1.2 } else { 1.2 };
+                q = Quat::from_rotation_z(down) * q;
+            }
+            let (t, q) = match b.parent {
+                Some(i) => {
+                    let (pt, pq) = model(&bones[i]);
+                    (pq.inverse() * (t - pt), pq.inverse() * q)
+                }
+                None => (t, q),
+            };
+            let rest = Local { translation: t.to_array(), rotation: q.normalize().to_array(), ..Default::default() };
+            Node { name: b.name.clone(), parent: b.parent, rest, matrix: None }
+        })
+        .collect();
+    let rig = Rig { nodes, ..Default::default() };
+    let asset = p.assets.get_mut("rig").unwrap();
+    let mesh = blake3::hash(b"doll").to_hex();
+    let binding = crate::plugins::simulation::bones::asset::encode(asset, mesh.as_str(), &rig, &[], None).unwrap();
+    asset.settings[crate::plugins::simulation::bones::asset::FIELD] = binding;
+    rig
+}
+
+/// Walks along +X at 1.2 m/s, 0.3 m up so no foot starts in the ground,
+/// turned to face the walk, and falls on tick 20.
+const WALKING: &str = r#"function step(f){
+    const animation={graph:{id:"hero"}}
+    if(f.tick>=20) animation.ragdoll={active:true}
+    const actor={animation}
+    if(f.tick<=20) actor.translation=[1+0.02*f.tick,0.3,2]
+    return {actors:{actor}}
+} return {step}"#;
+
+#[test]
+fn a_bound_character_starts_its_ragdoll_on_the_animated_bones() {
+    use crate::visual::evaluator::{Playback, Pose};
+    use glam::{Mat4, Quat, Vec3};
+    let (mut p, doll) = linked_project();
+    let rig = bind_rig(&mut p);
+    let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let mut scene = serde_json::to_value(&p.scene).unwrap();
+    for e in scene["entities"].as_array_mut().unwrap() {
+        if e["id"] == "actor" {
+            e["components"]["Transform"]["rotation"] = serde_json::json!(turned.to_array());
+            e["components"]["Visual"].as_object_mut().unwrap().remove("clip");
+        }
+    }
+    p.scene = serde_json::from_value(scene).unwrap();
+    let mut run = crate::visual::graph::tests::start(&mut p, WALKING, 400);
+    run.advance(20).unwrap();
+    let f = run.state.play.as_ref().unwrap().clone();
+
+    // Where the bound model shows each linked node on tick 20.
+    let at = Mat4::from_rotation_translation(turned, Vec3::new(1.4, 0.3, 2.));
+    let mut pose = Pose::default();
+    rig.controlled(&[], Playback { clip: None, seconds: 0., speed: 1., looping: true, animation: None, model: at }, &mut pose);
+    let shown = |node: &str| {
+        let (_, q, t) = (at * pose.world[rig.node_index(node).unwrap()]).to_scale_rotation_translation();
+        (t, q)
+    };
+    // One physics tick after the switch, every bone is within the 2 cm the
+    // walk carries it, and turned as the animation turned it.
+    for (bone, (t, q), velocity, _) in doll.pose(&f.physics).unwrap() {
+        let (want_t, want_q) = shown(&skeleton()[bone].name);
+        let off = (Vec3::from_array(t) - want_t).length();
+        assert!(off < 0.03, "{} is {off} m from its animated place", skeleton()[bone].name);
+        assert!(Quat::from_array(q).dot(want_q).abs() > 0.999, "{} turned away by {} at {t:?}", skeleton()[bone].name, Quat::from_array(q).angle_between(want_q));
+        assert!((velocity[0] - 1.2).abs() < 0.05 && velocity[2].abs() < 0.05, "{} moves at {velocity:?}", skeleton()[bone].name);
+    }
+    // The arms hang, as the rig shows them, not out in the T-pose.
+    let forearm = doll.parts.iter().position(|part| part.name.ends_with("LeftForeArm")).unwrap();
+    let (_, (hand_at, _), _, _) = doll.pose(&f.physics).unwrap()[forearm];
+    assert!(hand_at[1] < 1.5, "the left forearm is {} m up", hand_at[1]);
+
+    // The switch replays bit for bit after a seek.
+    run.advance(40).unwrap();
+    let digest = run.state.digest();
+    run.seek(10).unwrap();
+    run.advance(50).unwrap();
+    assert_eq!(run.state.digest(), digest);
+
+    // A linked node the bound rig lacks stops the run on its first tick,
+    // naming the actor and the node.
+    let mut play = serde_json::to_value(p.game.play.as_ref().unwrap()).unwrap();
+    play["physics"]["ragdolls"][0]["parts"][3]["node"] = serde_json::json!("nowhere");
+    p.game.play = Some(serde_json::from_value(play).unwrap());
+    let mut run = crate::visual::graph::tests::start(&mut p, WALKING, 400);
+    let error = run.advance(1).unwrap_err();
+    assert!(error.contains("ragdolls.actor") && error.contains("no node nowhere"), "{error}");
+}

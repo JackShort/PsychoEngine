@@ -101,6 +101,8 @@ pub struct Stage{
     pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
     pub trigger_specs:BTreeMap<String,crate::params::TriggerSpec>,
     pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
+    /// Evaluable models of the actors linked to physics ragdolls.
+    pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
 }
 impl Stage{
     pub fn from_project(p:&Project)->Self{
@@ -115,7 +117,7 @@ impl Stage{
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,ragdoll_models:crate::physics::animated::prepare(p)}
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -439,8 +441,11 @@ impl Arcade{
         self.apply(id,c)
     }
     /// Switch each linked ragdoll's bodies on when its actor's animation starts
-    /// a ragdoll and off when it lets go. See physics::ragdoll::Link.
-    fn switch_ragdolls(&mut self,locks:&crate::Locks)->Result<()>{
+    /// a ragdoll and off when it lets go. See physics::ragdoll::Link. A bound
+    /// model starts the bodies on its animated bones, moving as they moved
+    /// since the last tick, and an unbound one from the rest pose.
+    fn switch_ragdolls(&mut self,stage:&Stage,tick:u32,locks:&crate::Locks)->Result<()>{
+        let models=stage.ragdoll_models.as_ref().map_err(Clone::clone)?;
         for link in self.physics.config().ragdolls.clone(){
             if locks.actors.contains(&link.actor){continue}
             let pose=self.poses.get(&link.actor).ok_or_else(||format!("ragdolls.{}: unknown actor",link.actor))?;
@@ -449,8 +454,14 @@ impl Arcade{
             match(simulated,link.live(&self.physics)?){
                 (true,false)=>{
                     if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
-                    let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
-                    link.start(&mut self.physics,at,turn,velocity).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?
+                    let started=if let Some(model)=models.get(&link.actor){
+                        let (now,before)=(model.bones(&self.poses,tick)?,model.bones(&self.previous,tick-1)?);
+                        link.enter(&mut self.physics,&now,&before)
+                    }else{
+                        let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
+                        link.start(&mut self.physics,at,turn,velocity)
+                    };
+                    started.map_err(|e|format!("ragdolls.{}: {e}",link.actor))?
                 }
                 (false,true)=>link.stop(&mut self.physics).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?,
                 _=>{}
@@ -698,7 +709,7 @@ impl State{
         }
         if !locks.has("physics"){
             for(id,edit)in std::mem::take(&mut changes.joints){game.physics.tune(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
-            if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(&locks)?;}
+            if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(stage,tick,&locks)?;}
         }
         temp.measure(3);
         if !game.extensions.is_empty()&&!locks.has("physics"){
