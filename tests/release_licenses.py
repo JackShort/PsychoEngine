@@ -316,7 +316,13 @@ class Distribution(unittest.TestCase):
 
     def test_vendored_credits_and_exact_corresponding_source(self):
         data = self.data
-        self.assertTrue(all(p["notices"] or p.get("upstream") for p in data["packages"]))
+        # The engine and the browser player are complete. A desktop player
+        # dependency without a text in its archive stays an open review item.
+        open_items = {b["component"] for b in data["blockers"] if b["code"] == "missingText"}
+        for p in data["packages"]:
+            if not (p["notices"] or p.get("upstream")):
+                self.assertTrue(set(p["uses"]) <= {"desktop", "desktop-build"}, p["name"])
+                self.assertIn(p["name"] + "-" + p["version"], open_items)
         self.assertEqual(self.package("self_cell")["selectedLicense"], "Apache-2.0")
         sources = [p for p in data["packages"] if "sourceArchive" in p]
         self.assertEqual(len(sources), 10)
@@ -373,7 +379,8 @@ class Distribution(unittest.TestCase):
             for rel in p["notices"]:
                 self.assertIn(rel, self.data["files"])
         psy = self.package("psychoscript")
-        self.assertEqual(psy["uses"], ["native", "web"])
+        self.assertEqual(psy["uses"], ["desktop", "native", "web"])
+        self.assertTrue(any("desktop" in p["uses"] for p in packages if p["name"] == "winit"))
         self.assertEqual(psy["license"], "MIT")
         self.assertIn(b"Permission is hereby granted", self.book.files[psy["notices"][0]])
         self.assertIn("web", self.package("wasm-bindgen")["uses"])

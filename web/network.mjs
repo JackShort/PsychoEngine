@@ -674,6 +674,13 @@ export class LobbyClient{
   }
 }
 
+let playerModule
+async function compilePlayer(link){
+  if(link)return WebAssembly.compile(await link.asset('player_bg.wasm'))
+  const reply=await fetch(new URL('player_bg.wasm',import.meta.url),{mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(30000)})
+  if(!reply.ok)throw Error('Missing sealed simulation file player_bg.wasm')
+  return reply.headers.get('Content-Type')==='application/wasm'?WebAssembly.compileStreaming(reply):WebAssembly.compile(await reply.arrayBuffer())
+}
 async function load(name,text=false){
   const result=await fetch(new URL(name,import.meta.url),{mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(20000)})
   if(!result.ok)throw Error('Missing sealed simulation file '+name)
@@ -737,14 +744,11 @@ export class NetworkPeer{
       }
     }
     const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchAsset('orders.psbc')])
-    if(options?.remoteAssets&&typeof link.asset==='function'){
-      const wasmBytes=await link.asset('player_bg.wasm')
-      await init({module_or_path:wasmBytes})
-    }else{
-      await init({module_or_path:new Request(new URL('player_bg.wasm',import.meta.url),{
-        mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(30000)
-      })})
-    }
+    // Compile the player once. The sound bank's audio worklet runs the same
+    // module, so graph sounds play in 3D as in single-player.
+    playerModule??=await compilePlayer(options?.remoteAssets&&typeof link.asset==='function'?link:null)
+    await init({module_or_path:playerModule})
+    peer.module=playerModule
     if(initial.protocol!=='engine-local-v1'||initial.handshake.tickRate!==60)throw Error('Unsupported peer protocol')
     peer.#verified=new Game(world,code)
     peer.game=new Game(world,code)

@@ -363,9 +363,7 @@ impl Cast{
 // The interactive player estimates stride at presentation time. A film instead
 // steps this same solver once at each authoritative tick, independent of camera
 // count, shutter samples, seeking and GPU speed. Store only compact clip state.
-#[cfg(target_arch="wasm32")]
 pub(super) struct FilmPose(Vec<Motion>);
-#[cfg(target_arch="wasm32")]
 impl Cast {
     pub(super) fn film_key(&mut self,state:&State)->FilmPose{
         if let Some(w)=&state.walker{
@@ -387,7 +385,6 @@ impl Cast {
         }
     }
 }
-#[cfg(target_arch="wasm32")]
 impl FilmPose{
     pub(super) fn bytes(&self)->usize{self.0.len()*std::mem::size_of::<Motion>()}
 }

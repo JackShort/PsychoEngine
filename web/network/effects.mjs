@@ -37,12 +37,22 @@ export class NetworkEffects{
     for(const [name,result] of Object.entries(this.#bindings)){
       if(result.cue)events[name]={...events[name],cue:result.cue}
     }
+    // With the player module the sound bank's audio worklet starts, so graph
+    // sounds play in 3D under graphMix.spatial.
     this.mixer=new Mixer({...cfg,events},this.settings,manifest.build,
-      (text,ms)=>this.caption(text,ms),undefined,description.plugins)
+      (text,ms)=>this.caption(text,ms),peer.module,description.plugins)
     if(context)this.mixer.install(context)
     else this.settings.sound=false
     this.prepared=this.mixer.preload().catch(error=>this.mixer.error(error.message))
     this.mixer.scene('playing',peer.tick)
+    // Occlusion under graphMix.spatial, measured against the peer's game.
+    // Sound plays without it if this cannot start.
+    this.mixer.graphLoad?.then(async()=>{
+      const config=this.mixer.occlusion
+      if(!config||this.closed)return
+      const [{SoundProbe},{Occlusion}]=await Promise.all([import('./player.js'),import('./audio-graphs.mjs')])
+      if(!this.closed)this.occlusion=new Occlusion(SoundProbe,config)
+    }).catch(()=>{})
   }
   caption(text,ms=1800){
     this.#caption=String(text||'').slice(0,240)
@@ -57,7 +67,8 @@ export class NetworkEffects{
   }
   consume(peer){
     if(this.#cursor>peer.events.length)throw Error('The host replaced the committed event log.')
-    this.mixer.update(peer.tick,peer.confirmedHUD?.play||{})
+    const play=peer.confirmedHUD?.play||{}
+    this.mixer.update(peer.tick,play)
     const batch=[]
     this.#recent=[]
     while(this.#cursor<peer.events.length){
@@ -86,14 +97,21 @@ export class NetworkEffects{
       this.#target.dispatchEvent(new CustomEvent('network-event',{detail:structuredClone({...event,recovered:summary.recovered})}))
       batch.push(event)
     }
+    // Colliders come from the predicted game, time from the confirmed tick,
+    // since a prediction can rewind. Measuring names each positional voice.
+    const measured=this.occlusion&&peer.game?this.occlusion.measure(peer.game,play.camera?.eye,batch,peer.tick):null
     if(batch.length)this.mixer.events(batch,peer.tick)
+    this.mixer.acoustics(measured)
   }
   report(){
     return {cursor:this.#cursor,delivered:this.#delivered,duplicates:this.#duplicates,labels:this.#labels,
       lateLabels:this.#late,summaryOverflow:this.#dropped,byKind:Object.fromEntries(this.#kinds),recent:this.#last.slice(),
-      caption:this.text,audio:this.mixer.inspect()}
+      caption:this.text,audio:this.mixer.inspect(),
+      occlusion:this.occlusion?{voices:this.occlusion.voices,error:this.occlusion.error??null}:null}
   }
   close(){
+    this.closed=true
+    this.occlusion?.free()
     this.mixer.stop()
     this.mixer.ctx?.close().catch(()=>{})
   }

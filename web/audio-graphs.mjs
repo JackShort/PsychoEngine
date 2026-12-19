@@ -111,6 +111,7 @@ function load(config,module,libraries,build,samples){
 // simulation worker: `SoundProbe` is the player export and `config` the
 // linked sound config of the mixer (`Mixer.occlusion`). It reads the game's
 // colliders and never changes the game, so replays and digests are unaffected.
+// A network peer runs it on the page against its predicted game.
 export class Occlusion{
   constructor(SoundProbe,config){
     this.probe=SoundProbe?.open(config)??null
@@ -122,9 +123,10 @@ export class Occlusion{
   }
   // Name each positional sound in this batch of game events (`event.voice`,
   // which the mixer gives the stream as its instance), then measure the
-  // voices still playing from the listener's eye. Returns the rows for
-  // `Mixer.acoustics`, or nothing when occlusion is off.
-  measure(game,eye,events){
+  // voices still playing from the listener's eye. `clock` is the tick the
+  // events are timed by, the game's own tick when omitted. Returns the rows
+  // for `Mixer.acoustics`, or nothing when occlusion is off.
+  measure(game,eye,events,clock){
     if(!this.probe||eye?.length!==3||!eye.every(Number.isFinite))return
     const sounds=[]
     for(const e of events){
@@ -145,7 +147,7 @@ export class Occlusion{
       if(packet.cue&&packet.at)e.voice='v'+(this.voices++)
       sounds.push({tick:e.tick,voice:e.voice,packet})
     }
-    try{return JSON.parse(this.probe.measure(game,eye[0],eye[1],eye[2],JSON.stringify(sounds)))}
+    try{return JSON.parse(this.probe.measure(game,eye[0],eye[1],eye[2],JSON.stringify(sounds),clock))}
     catch(e){
       // Sound goes on without occlusion.
       this.error=errorText(e)

@@ -82,6 +82,7 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Navigation covers one stratum. It has no links or blockers, no generated jumps, drops or climbs, and no fly or swim profiles.
 - Cell visuals draw as primitives. Model assets in cells, vegetation and terrain materials are not drawn for streamed cells.
+- Streamed worlds play in the browser only. The [desktop player](native-player.md) does not fetch or draw cell and page packages, and its level index holds at most 32 scenes.
 
 ## Measurements
 

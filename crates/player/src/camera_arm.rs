@@ -12,9 +12,7 @@ use world::{
     physics::{GROUND_ID, PhysicsQuery, QueryFilter},
 };
 
-#[cfg(target_arch = "wasm32")]
 use crate::{Game, JsResult, err, render::Renderer};
-#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 struct Cast<'a> {
@@ -295,7 +293,6 @@ fn resolve(
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct CameraController {
     scene: String,
@@ -306,7 +303,6 @@ pub struct CameraController {
     predictor: Option<forecast::Predictor>,
 }
 
-#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl CameraController {
     #[wasm_bindgen(js_name = foundationLimit)]

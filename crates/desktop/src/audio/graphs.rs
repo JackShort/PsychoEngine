@@ -1,0 +1,506 @@
+//! The engine's own sound graphs, as `web/audio-graphs.mjs` plays them:
+//! finite graphs are rendered once into clips off the main thread, and
+//! continuous graphs run in one Rust sound bank on the output callback.
+use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
+use super::mixer::{Library, Meta, Mixer, bus_index, clamp, spatial, vector};
+use player::SoundBank;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, mpsc::Receiver},
+    time::Instant,
+};
+
+const PER_TICK: u64 = 800;
+
+/// Everything the loader thread hands to the mixer.
+pub struct Prepared {
+    plan: Value,
+    clips: Vec<(String, Arc<Clip>, Value)>,
+    impulse: Option<Vec<f32>>,
+    stream: Option<SoundBank>,
+    milliseconds: f64,
+}
+
+fn parse(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) -> Result<Prepared, String> {
+    let start = Instant::now();
+    let raw = config.to_string();
+    let linked = if libraries.is_empty() { raw } else { SoundBank::link(&raw, &Value::Object(libraries).to_string())? };
+    let mut bank = SoundBank::new(&linked)?;
+    let mut plan = parse(&bank.inspect())?;
+    if plan["rate"].as_f64() != Some(SOURCE_RATE) || plan["samplesPerTick"].as_u64() != Some(PER_TICK) {
+        return Err("Incompatible audio clock".into());
+    }
+    // Resolve only identities requested by the validated Rust plan. The
+    // same PCM16 bytes feed the clips and the continuous stream.
+    let mut files = vec![];
+    if plan["samples"].is_object() {
+        let mut remaining = (plan["samples"]["limits"]["bytes"].as_u64().unwrap_or(0) as usize).min(8388608);
+        let streaming: HashSet<String> = parse(&linked)?["graphs"]
+            .as_object()
+            .into_iter()
+            .flat_map(|g| g.values())
+            .filter(|g| g["continuous"] == true)
+            .flat_map(|g| g["nodes"].as_array().cloned().unwrap_or_default())
+            .filter(|n| n["type"] == "sample")
+            .filter_map(|n| n["file"].as_str().map(String::from))
+            .collect();
+        let ids: Vec<String> = plan["samples"]["files"].as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
+        for id in ids {
+            let bytes = library.sample(&id, remaining)?;
+            remaining -= bytes.len();
+            bank.bind_sample(&id, &bytes)?;
+            if streaming.contains(&id) {
+                files.push((id, bytes));
+            }
+        }
+        plan["samples"] = parse(&bank.inspect())?["samples"].take();
+    }
+    let mut clips = vec![];
+    let mut continuous = false;
+    for graph in plan["graphs"].as_array().cloned().unwrap_or_default() {
+        let id = graph["id"].as_str().unwrap_or_default();
+        if graph["continuous"] == true {
+            continuous = true;
+            continue;
+        }
+        let pcm = bank.clip(id)?;
+        let info = parse(&bank.clip_info(id)?)?;
+        let frames = info["frames"].as_u64().unwrap_or(0) as usize;
+        if pcm.len() != frames * 2 || graph["frames"].as_u64() != Some(frames as u64) || frames == 0 {
+            return Err(format!("Incomplete graph {id}"));
+        }
+        clips.push((id.to_string(), Arc::new(Clip { channels: 2, rate: SOURCE_RATE, frames, data: pcm }), info));
+    }
+    let wanted = plan["impulseBytes"].as_u64().unwrap_or(0) as usize;
+    let impulse = (wanted > 0).then(|| bank.impulse());
+    if impulse.as_ref().map_or(0, |i| i.len() * 4) != wanted {
+        return Err("Incomplete room response".into());
+    }
+    let stream = if continuous {
+        let mut bank = SoundBank::new(&linked)?;
+        for (id, bytes) in &files {
+            bank.bind_sample(id, bytes)?;
+        }
+        Some(bank)
+    } else {
+        None
+    };
+    Ok(Prepared { plan, clips, impulse, stream, milliseconds: start.elapsed().as_secs_f64() * 1000. })
+}
+/// Compile the graph bank once, off the main and output threads.
+pub fn load(config: Value, plugins: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut libraries = Map::new();
+    for (id, p) in plugins.as_object().into_iter().flatten() {
+        let dsp = &p["manifest"]["dsp"];
+        if dsp.is_null() || *dsp == false {
+            continue;
+        }
+        if !p["grants"].as_array().is_some_and(|g| g.iter().any(|g| g == "audio.dsp")) {
+            let _ = tx.send(Err(format!("Missing audio.dsp grant for {id}")));
+            return rx;
+        }
+        libraries.insert(id.clone(), dsp.clone());
+    }
+    std::thread::spawn(move || {
+        let _ = tx.send(synthesize(&config, libraries, &library));
+    });
+    rx
+}
+
+fn whole(v: &Value) -> Option<u64> {
+    v.as_f64().filter(|x| *x >= 0. && x.fract() == 0. && *x <= 9007199254740991.).map(|x| x as u64)
+}
+fn in_range(v: &Value, lo: f64, hi: f64) -> bool {
+    v.is_null() || v.as_f64().is_some_and(|x| x.is_finite() && x >= lo && x <= hi)
+}
+fn valid_trigger(e: &Value) -> bool {
+    (e["offsetSamples"].is_null() || whole(&e["offsetSamples"]).is_some_and(|o| o < PER_TICK))
+        && (e["at"].is_null() || e["at"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 100000.))))
+        && (e["bus"].is_null() || bus_index(&e["bus"]).is_some())
+        && (e["id"].is_null() || e["id"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_control())))
+        && (e["velocity"].is_null() || e["velocity"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 1000.))))
+        && in_range(&e["gain"], 0., 3.)
+        && in_range(&e["pitch"], 0.22, 4.)
+        && in_range(&e["range"], 0.1, 10000.)
+        && (e["priority"].is_null() || whole(&e["priority"]).is_some_and(|p| p <= 5))
+}
+
+pub struct Graphs {
+    plan: Value,
+    clips: HashMap<String, (Arc<Clip>, Value)>,
+    live: HashSet<String>,
+    /// How far ahead of the device clock a listener update is stamped.
+    lead: u64,
+    room: bool,
+    milliseconds: f64,
+    scheduled: u64,
+    dropped: u64,
+    rebases: u64,
+    drops: VecDeque<Value>,
+    recent: VecDeque<Value>,
+    anchor: Option<(i64, f64)>,
+    batch_tick: Option<i64>,
+    ids: VecDeque<String>,
+    last_send: Option<f64>,
+    zone: Option<String>,
+}
+impl Graphs {
+    pub fn new(prepared: Prepared, e: &mut Engine) -> Self {
+        let Prepared { plan, clips, impulse, stream, milliseconds } = prepared;
+        let live = plan["graphs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["continuous"] == true)
+            .filter_map(|g| g["id"].as_str().map(String::from))
+            .collect();
+        e.stream = stream.map(|bank| {
+            let mut stream = Stream::new(bank, e.rate, !plan["graphMix"]["spatial"].is_null());
+            stream.reset(e.frame);
+            stream
+        });
+        let room = impulse.is_some();
+        if let Some(impulse) = impulse {
+            e.set_zone(&impulse);
+        }
+        Self {
+            plan,
+            clips: clips.into_iter().map(|(id, clip, info)| (id, (clip, info))).collect(),
+            live,
+            // A listener stamped "now" would reach the bank after that
+            // sample has passed. Leave 12 ms or two device quanta.
+            lead: (0.012f64.max(256. / e.rate) * SOURCE_RATE).ceil() as u64,
+            room,
+            milliseconds,
+            scheduled: 0,
+            dropped: 0,
+            rebases: 0,
+            drops: VecDeque::new(),
+            recent: VecDeque::new(),
+            anchor: None,
+            batch_tick: None,
+            ids: VecDeque::new(),
+            last_send: None,
+            zone: None,
+        }
+    }
+    fn policy(&self) -> &Value {
+        &self.plan["graphMix"]
+    }
+    pub fn binding(&self, cue: &str) -> Option<&Value> {
+        self.plan["bindings"].get(cue)
+    }
+    pub fn clip(&self, graph: &str) -> Option<Arc<Clip>> {
+        self.clips.get(graph).map(|c| c.0.clone())
+    }
+    pub fn bus_gain(&self, bus: usize) -> f64 {
+        let gains = &self.policy()["gains"];
+        gains["master"].as_f64().unwrap_or(1.) * gains[BUSES[bus]].as_f64().unwrap_or(1.)
+    }
+    pub fn duck(&self) -> f64 {
+        self.policy()["duck"].as_f64().unwrap_or(0.34)
+    }
+    /// Whether a cue is bound to a continuous graph.
+    pub fn is_live(&self, cue: &str) -> bool {
+        self.binding(cue).and_then(|b| b["graph"].as_str()).is_some_and(|g| self.live.contains(g))
+    }
+    pub fn reset(&mut self, e: &mut Engine) {
+        if let Some(stream) = &mut e.stream {
+            stream.reset(e.frame);
+        }
+        self.anchor = None;
+        self.batch_tick = None;
+        self.ids.clear();
+    }
+    /// Commands queued before the bank was ready keep their separation:
+    /// move the whole group so its earliest lands just ahead of the device.
+    pub fn settle(&mut self, e: &mut Engine) {
+        let soon = ((e.now() + 0.012) * SOURCE_RATE).round() as u64;
+        if let Some(stream) = &mut e.stream {
+            stream.shift(soon);
+        }
+    }
+    pub fn late(&mut self, m: &mut Mixer, cue: &str, tick: u64) {
+        if self.binding(cue).is_some() {
+            self.drop_cue(m, cue, "late", tick, false, None);
+        }
+    }
+    pub fn drop_cue(&mut self, m: &mut Mixer, cue: &str, reason: &str, tick: u64, count: bool, by: Option<&str>) {
+        self.dropped += 1;
+        if count {
+            m.counters().dropped += 1;
+        }
+        if self.drops.len() >= 32 {
+            self.drops.pop_front();
+        }
+        self.drops.push_back(json!({"cue":cue,"tick":tick,"reason":reason,"by":by}));
+    }
+    /// One epoch pins the simulation lattice to the device clock. Commands
+    /// from one simulation batch retain their original sub-frame separation.
+    pub fn batch(&mut self, events: &[Value], tick: i64, now: f64, live: bool) {
+        if !live || tick < 0 || events.is_empty() {
+            return;
+        }
+        let mut oldest = tick;
+        for e in events {
+            if let Some(t) = e["tick"].as_i64().filter(|t| *t >= 0 && *t >= tick - 12) {
+                oldest = oldest.min(t);
+            }
+        }
+        let jitter = self.anchor.map_or(0., |(t, time)| time + (tick - t) as f64 / 60. - now);
+        let span = (tick - oldest) as f64 / 60.;
+        if self.anchor.is_none() || jitter < span + 0.003 || jitter > (span + 0.06).max(0.128) {
+            // Keep even a catch-up batch on one clock. Clamping each cue to
+            // "now" separately would collapse the gaps between earlier ticks.
+            self.anchor = Some((tick, now + (span + 0.009).max(0.042)));
+            self.rebases += 1;
+        }
+        self.batch_tick = Some(tick);
+    }
+    pub fn time(&mut self, event: &Value, now: f64, when: f64) -> f64 {
+        let mut t = when;
+        if let (Some(clock), Some(tick)) = (whole(&event["clockTick"]), whole(&event["tick"])) {
+            if self.batch_tick != Some(clock as i64) {
+                self.batch(std::slice::from_ref(event), clock as i64, now, true);
+            }
+            if let Some((anchor, time)) = self.anchor {
+                t = time + (tick as i64 - anchor) as f64 / 60.;
+            }
+        }
+        let shifted = t + event["offsetSamples"].as_f64().unwrap_or(0.) / SOURCE_RATE;
+        ((now + 0.002).max(shifted) * SOURCE_RATE).round() / SOURCE_RATE
+    }
+    fn reserve_with(&mut self, m: &mut Mixer, e: &mut Engine, priority: f64, t: f64, cue: &str) -> bool {
+        let limit = self.policy()["voices"].as_u64().unwrap_or(u64::MAX) as usize;
+        let active: Vec<&Meta> = m.active.iter().filter(|v| v.graph.is_some() && !v.ending && v.until > t).collect();
+        if active.len() < limit {
+            return true;
+        }
+        let victim = active
+            .iter()
+            .filter(|v| v.priority < priority)
+            .min_by(|a, b| a.priority.total_cmp(&b.priority).then(a.order.cmp(&b.order)))
+            .map(|v| (v.id, v.name.clone()));
+        let Some((id, name)) = victim else {
+            return false;
+        };
+        if let Some(v) = m.active.iter_mut().find(|v| v.id == id) {
+            v.until = t;
+        }
+        m.release(e, id, t);
+        let tick = m.tick as u64;
+        self.drop_cue(m, &name, "stolen", tick, true, Some(cue));
+        true
+    }
+    /// Make room for one more graph voice, stealing a lower priority.
+    pub fn reserve(m: &mut Mixer, e: &mut Engine, priority: f64, t: f64, cue: &str) -> bool {
+        let Some(mut graphs) = m.graphs.take() else {
+            return true;
+        };
+        let free = graphs.reserve_with(m, e, priority, t, cue);
+        m.graphs = Some(graphs);
+        free
+    }
+    fn submit(&self, e: &mut Engine, cue: Option<&str>, event: &Value, time: f64) {
+        let mut row = Map::new();
+        row.insert("sample".into(), json!((time * SOURCE_RATE).round() as u64));
+        row.insert("cue".into(), json!(cue));
+        // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
+        for key in ["instance", "gain", "pitch", "priority", "bus", "at", "range", "parameter", "value", "stop", "velocity", "spatial", "move"] {
+            if let Some(v) = event.get(key) {
+                row.insert(key.into(), v.clone());
+            }
+        }
+        if let Some(stream) = &mut e.stream {
+            stream.queue(Value::Object(row));
+        }
+    }
+    pub fn play(&mut self, m: &mut Mixer, e: &mut Engine, cue: Option<&str>, event: &Value, when: f64) {
+        let tick = event["tick"].as_u64().unwrap_or(m.tick as u64);
+        let now = e.now();
+        let Some(cue) = cue else {
+            if e.stream.is_some() {
+                let t = self.time(event, now, when);
+                self.submit(e, None, event, t);
+            }
+            return;
+        };
+        let Some(def) = self.binding(cue).cloned() else {
+            return self.drop_cue(m, cue, "unknownGraph", tick, true, None);
+        };
+        if !valid_trigger(event) {
+            return self.drop_cue(m, cue, "invalidEvent", tick, true, None);
+        }
+        let key = event["id"].as_str().map(String::from);
+        if let Some(key) = &key {
+            if self.ids.contains(key) {
+                return self.drop_cue(m, cue, "duplicate", tick, true, None);
+            }
+            if self.ids.len() >= 768 {
+                self.ids.pop_front();
+            }
+            self.ids.push_back(key.clone());
+        }
+        let graph = def["graph"].as_str().unwrap_or_default().to_string();
+        let offset = event["offsetSamples"].as_u64().unwrap_or(0);
+        if e.stream.is_some() && self.live.contains(&graph) {
+            let t = self.time(event, now, when);
+            self.submit(e, Some(cue), event, t);
+            self.scheduled += 1;
+            m.counters().scheduled += 1;
+            let bus = if event["bus"].is_null() { &def["bus"] } else { &event["bus"] };
+            m.log(json!({"cue":cue,"bus":bus,"instance":event["instance"],"time":t,"tick":tick,"graph":graph,
+                "continuous":true,"offsetSamples":offset,"clockSample":(t*SOURCE_RATE).round()}));
+            return;
+        }
+        let Some((clip, info)) = self.clips.get(&graph).cloned() else {
+            return self.drop_cue(m, cue, "unavailable", tick, true, None);
+        };
+        let bus = bus_index(&event["bus"]).or(bus_index(&def["bus"])).unwrap_or(2);
+        let number = |key: &str, default: f64| event[key].as_f64().unwrap_or(default);
+        let gain = clamp(number("gain", 1.) * def["gain"].as_f64().unwrap_or(1.), 0., 3.) * self.bus_gain(bus);
+        let pitch = clamp(number("pitch", 1.) * def["pitch"].as_f64().unwrap_or(1.), 0.22, 4.);
+        let priority = clamp(number("priority", def["priority"].as_f64().unwrap_or(1.)), 0., 5.);
+        let range = clamp(number("range", def["range"].as_f64().unwrap_or(20.)), 0.1, 10000.);
+        let t = self.time(event, now, when);
+        if !self.reserve_with(m, e, priority, t, cue) {
+            return self.drop_cue(m, cue, "voiceLimit", tick, true, None);
+        }
+        let duration = clip.duration() / pitch;
+        let at = vector(&event["at"]);
+        let mut meta = Meta::new(0, cue, bus, gain);
+        meta.at = at;
+        meta.range = range;
+        meta.priority = priority;
+        meta.graph = Some(graph.clone());
+        meta.until = t + duration;
+        meta.key = key.clone();
+        meta.start = t;
+        meta.pitch = pitch;
+        meta.order = self.scheduled as i64;
+        let Some(id) = m.voice(e, meta) else {
+            return self.drop_cue(m, cue, "mixerLimit", tick, false, None);
+        };
+        if at.is_none() {
+            let frame = e.at(t);
+            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+                v.gain.cancel(0);
+                v.gain.set(gain as f32, frame);
+            }
+        }
+        m.file(e, id, &clip, t, pitch, false);
+        if BUSES[bus] == "dialogue" || def["duck"] == true {
+            Mixer::duck(e, self.duck(), t, t + duration);
+        }
+        self.scheduled += 1;
+        m.counters().scheduled += 1;
+        let location = spatial(at, m.camera.as_ref(), range);
+        let row = json!({"cue":cue,"bus":BUSES[bus],"time":t,"tick":tick,"gain":gain,"pitch":pitch,"pan":location.pan,"file":null,"graph":graph,
+            "id":key,"priority":priority,"range":range,"attenuation":location.gain,"cutoff":location.hz,
+            "duration":duration,"offsetSamples":offset,"clockSample":(t*SOURCE_RATE).round(),
+            "eventSample":tick*PER_TICK+offset,"sourcePeak":info["levels"]["peak"],"sourceClipped":info["levels"]["clipped"]});
+        m.log(row.clone());
+        if self.recent.len() >= 32 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(row);
+    }
+    pub fn start_loops(&mut self, m: &mut Mixer, e: &mut Engine, t: f64) {
+        for bed in self.plan["loops"].as_array().cloned().unwrap_or_default() {
+            let (name, b) = (bed["name"].as_str().unwrap_or_default(), &bed["binding"]);
+            let Some(clip) = b["graph"].as_str().and_then(|g| self.clip(g)) else {
+                continue;
+            };
+            let bus = bus_index(&b["bus"]).unwrap_or(1);
+            let level = b["gain"].as_f64().unwrap_or(1.).min(2.) * self.bus_gain(bus);
+            let pitch = clamp(b["pitch"].as_f64().unwrap_or(1.), 0.4, 2.);
+            let mut meta = Meta::new(0, name, bus, level);
+            meta.priority = 5.;
+            meta.looping = true;
+            meta.graph = b["graph"].as_str().map(String::from);
+            meta.start = t;
+            meta.pitch = pitch;
+            meta.order = -1;
+            let Some(id) = m.voice(e, meta) else {
+                let tick = m.tick as u64;
+                self.drop_cue(m, name, "mixerLimit", tick, false, None);
+                continue;
+            };
+            m.file(e, id, &clip, t, pitch, true);
+            m.add_bed(id, level, bed["rise"].as_f64().unwrap_or(0.));
+        }
+    }
+    /// Move the stream's listener and the send into the zone room.
+    pub fn listener(&mut self, e: &mut Engine, camera: Option<&Value>, time: f64) {
+        let eye = camera.and_then(|c| vector(&c["eye"]));
+        let cut = camera.is_some_and(|c| c["cut"] == true);
+        if let (Some(camera), Some(_), true) = (camera, eye, e.stream.is_some()) {
+            if !camera["target"].is_null() {
+                let at = (e.now() * SOURCE_RATE).round() as u64 + self.lead;
+                let mut listener = json!({"eye":camera["eye"],"target":camera["target"],"roll":camera["roll"].as_f64().unwrap_or(0.),"cut":cut});
+                if !camera["up"].is_null() {
+                    listener["up"] = camera["up"].clone();
+                }
+                let sample = at.max((time * SOURCE_RATE).round() as u64);
+                if let Some(stream) = &mut e.stream {
+                    stream.queue(json!({"sample":sample,"listener":listener}));
+                }
+            }
+        }
+        if !self.room {
+            return;
+        }
+        let (mut send, mut id) = (0f64, None);
+        if let Some(eye) = eye {
+            for z in self.policy()["zones"].as_array().into_iter().flatten() {
+                let (Some(center), Some(half)) = (vector(&z["center"]), vector(&z["halfExtents"])) else {
+                    continue;
+                };
+                let d = (0..3).map(|i| ((center[i] - eye[i]).abs() - half[i]).max(0.).powi(2)).sum::<f64>().sqrt();
+                let (level, fade) = (z["send"].as_f64().unwrap_or(0.), z["fade"].as_f64().unwrap_or(0.));
+                let level = if d == 0. { level } else if d >= fade { 0. } else { level * (1. - d / fade) };
+                if level > send {
+                    send = level;
+                    id = z["id"].as_str().map(String::from);
+                }
+            }
+        }
+        let frame = e.at(time);
+        if cut {
+            e.zone_send.set(send as f32, frame);
+        } else if self.last_send != Some(send) {
+            e.zone_send.approach(send as f32, frame, 0.035);
+        }
+        self.last_send = Some(send);
+        self.zone = id;
+    }
+    pub fn inspect(&self, e: &Engine, active: &[Meta]) -> Value {
+        let voices: Vec<Value> = active
+            .iter()
+            .filter(|v| v.graph.is_some())
+            .map(|v| {
+                let voice = e.voices.iter().find(|x| x.id == v.id);
+                json!({"id":v.key,"cue":v.name,"graph":v.graph,"bus":BUSES[v.bus],"priority":v.priority,"start":v.start,
+                    "end":if v.looping||!v.until.is_finite(){Value::Null}else{json!(v.until)},"looping":v.looping,"pitch":v.pitch,
+                    "gain":voice.map(|x|x.gain.value),"pan":voice.and_then(|x|x.placement.as_ref()).map_or(0.,|p|p.pan.value),"at":v.at,"ending":v.ending})
+            })
+            .collect();
+        let continuous = e.stream.as_ref().map(|s| match &s.error {
+            Some(error) => json!({"ready":false,"error":error}),
+            None => json!({"ready":true,"state":parse(&s.inspect()).unwrap_or_default(),"deviceRate":e.rate,"late":s.late,"listenerLeadSamples":self.lead,"cursor":s.cursor}),
+        });
+        json!({"ready":true,"rate":SOURCE_RATE,"channels":2,"bytes":self.plan["bytes"],"renderMs":self.milliseconds,
+            "scheduled":self.scheduled,"dropped":self.dropped,"rebases":self.rebases,
+            "anchor":self.anchor.map(|(tick,time)|json!({"tick":tick,"time":time})),
+            "limits":self.plan["limits"],"routing":self.policy(),"history":self.recent,"drops":self.drops,
+            "continuous":continuous,"samples":self.plan["samples"],
+            "clips":self.clips.iter().map(|(id,(_,info))|{let mut row=info.clone();row["id"]=json!(id);row}).collect::<Vec<_>>(),
+            "reverb":if self.room{json!({"zone":self.zone,"send":e.zone_send.value,"target":self.last_send,"impulseBytes":self.plan["impulseBytes"]})}else{Value::Null},
+            "active":voices,"meters":null,"scope":"peak after device limiting","physicalOutput":"unmeasured"})
+    }
+}
