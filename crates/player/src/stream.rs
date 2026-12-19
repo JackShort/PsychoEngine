@@ -121,9 +121,13 @@ impl Resources{
     self.resident.insert(id);
     Ok(())
  }
+ /// Clear the indirect draw and its counters before a view culls into them.
+ pub fn rewind(&self,q:&w::Queue){
+    q.write_buffer(&self.commands,0,bytemuck::cast_slice(&[0u32,1,0,0,0,0,0,0,0,0,0,0]));
+ }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,cast:&Cast,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
-    q.write_buffer(&self.commands,0,bytemuck::cast_slice(&[0u32,1,0,0,0,0,0,0,0,0,0,0]));
+    self.rewind(q);
     if !cast.skins.is_empty(){q.write_buffer(&self.poses,0,bytemuck::cast_slice(&cast.skins));}
     self.instances.update(q,&self.manifest.prototypes,&self.ranges,sight);
     self.requests.clone_from(&self.instances.requests);self.pending=self.instances.deferred;self.max_extent=self.instances.peak;self.checks+=1;

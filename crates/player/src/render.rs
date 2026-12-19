@@ -17,6 +17,8 @@ use frame_graph::{Journal,Pass};
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
+#[path="views.rs"]mod views;
+use crate::lens::Lens;
 #[path="level_render.rs"]
 mod level_render;
 #[path="replacement.rs"]
@@ -37,12 +39,14 @@ struct Camera{
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
+    /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
+    views:Vec<Lens>,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
       grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false}}
+      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![]}}
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
@@ -300,6 +304,8 @@ pub struct Renderer{
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
+   subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -404,15 +410,13 @@ impl Renderer{
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
-      let mut exposure_init=[0u32;68];
-      exposure_init[64]=1.0f32.to_bits();exposure_init[65]=1.0f32.to_bits();exposure_init[66]=0.18f32.to_bits();
-      let exposure=upload(&device,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&exposure_init);
+      let exposure=views::exposure_buffer(&device);
       let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![]})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -466,7 +470,8 @@ impl Renderer{
        if display[0]!=self.config.width||display[1]!=self.config.height{
           self.config.width=display[0];self.config.height=display[1];self.output.configure(&self.device,&self.config);
        }
-       if value==self.targets.dimensions(){return}
+       // A split layout is sized per view by the next draw.
+       if value==self.targets.dimensions()||!self.ports.is_empty(){return}
        self.targets=Targets::new(&self.device,&self.program,&self.steady,value);
        self.extensions.targets_changed();
        self.generation=0;
@@ -491,6 +496,9 @@ impl Renderer{
            bytes+=img.bytes;
            allocations.push(json!({"id":img.name,"bytes":img.bytes,"width":img.width,"height":img.height,"format":format!("{:?}",img.texture.format())}))
        }
+       for (k,size) in self.subs.iter().map(views::Sub::bytes).enumerate(){
+           bytes+=size;allocations.push(json!({"id":format!("view{}",k+1),"bytes":size}));
+       }
        json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
           "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
@@ -507,10 +515,16 @@ impl Renderer{
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
-      let camera:Camera=world::parse_json(options).map_err(err)?;
+      let mut camera:Camera=world::parse_json(options).map_err(err)?;
+      let lenses=std::mem::take(&mut camera.views);
+      if let Some(first)=lenses.first(){
+          camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
+      }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>64){return Err(err("presentation capacity exceeded"))}
-      if (camera.scale-self.frame.lens.w).abs()>0.002{
+      if !lenses.is_empty()||!self.ports.is_empty(){
+          self.arrange(&game.project,&lenses,camera.scale).map_err(err)?;
+      }else if (camera.scale-self.frame.lens.w).abs()>0.002{
           let (rw,rh)=self.resolve.map_or((None,None),|[x,y]|(Some(x),Some(y)));
           self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
       }
@@ -557,6 +571,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let fov=camera.fov.clamp(5.,155.).to_radians();
       let proj=Mat4::perspective_rh(fov,width/height,near,far);
       let px=height/(2.*(fov*0.5).tan());
+      // A headset pose or an off-axis frustum replaces the look-at camera.
+      let (view,proj,px)=match lenses.first().filter(|l|l.orientation.is_some()||l.tangents.is_some()){
+          Some(lens)=>{let o=lens.optic(width,height);(o.view,o.proj,o.px)}
+          None=>(view,proj,px),
+      };
       let ticks=game.run.state.tick;
       let last=self.frame;
       let delta=last.eye.truncate().distance(eye);
@@ -577,8 +596,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Gameplay time, camera distance and lighting may change arbitrarily
       // within that shot. Explicit cuts and all real-time resets still win.
       let pair=offline&&camera.film_previous;
-      let reset=camera.cut||self.generation==0||camera.debug!=last.settings[2]||camera.clear_gi||
-          !pair&&(ticks<self.last_tick||delta>8.||sky.discontinuity(&last));
+      let cut=camera.cut||camera.debug!=last.settings[2]||camera.clear_gi||!pair&&(ticks<self.last_tick||sky.discontinuity(&last));
+      let reset=cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
       if reset{self.generation=0}
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
@@ -587,9 +606,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let t=game.project.game.terrain();
       let sun=sky.sun;
       let sun_position=sun.truncate();
-      let near_size=(eye.distance(focus)*0.895).clamp(18.,56.);
+      // Sun cascades and probes are drawn once for every view.
+      let (anchor,near_size)=crate::lens::anchor(focus,(eye.distance(focus)*0.895).clamp(18.,56.),&lenses);
       let shadows=self.steady.shadow[0].width;
-      let center=vec3(focus.x,focus.y.clamp(-128.,256.),focus.z);
+      let center=vec3(anchor.x,anchor.y.clamp(-128.,256.),anchor.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
       let mut display_params=grade.compile().params;
       if offline{display_params[4].z=0.;}
@@ -630,14 +650,17 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.extensions.dispatch_history(&self.device,&self.queue,&self.targets);
           return Ok(true);
       }
-      let interface_clip=proj*view;
+      // World-anchored interface nodes follow one camera. With several views
+      // none is projected, so no marker lands in another player's view.
+      let interface_clip=if self.ports.is_empty(){proj*view}else{Mat4::ZERO};
       let view=View{eye,clip,px,compact:self.compact};
+      let (sights,seen)=self.sights(view,&lenses);
       let r=&mut self.steady;
       let prep=super::timestamp();
       if let Some(film)=&self.film{film.pose(&mut r.cast,ticks,camera.alpha)?;}
       r.cast.realtime=!offline;
       r.cast.wind=weather.x;
-      let sight=Sight::from(&view);
+      let sight=Sight::new(&sights[..seen]);
       r.cast.prepare(t,&game.run.state,sight,camera.seconds,camera.alpha.clamp(0.0,1.),reset&&!offline,&camera.selected,camera.audit);
       let poses=super::timestamp();
       let layered=if offline&&!camera.film_actors.is_empty(){
@@ -690,7 +713,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
-      self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal);
+      self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+      if lenses.len()>1&&let Some(display)=&display{
+          let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather};
+          commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
+      }
       if !offline&&let (Some(layer),Some(destination))=(&mut self.overlay,&display){
          journal.add(Pass::Overlay);
          // UI and pointer projection use the stable camera after temporal resolve.
@@ -729,11 +756,16 @@ impl Renderer{
             if ids{v.draw(pass,false,true);}
         }
   }
-  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal){
+  /// `k` is the view being drawn. Only the first view records the passes every
+  /// view shares (sun cascades, local shadows, probes) and carries pass timers.
+  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize){
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
-    let timer=self.clock.as_ref().filter(|_|self.frame.settings[2]==0);
+    let timer=self.clock.as_ref().filter(|_|k==0&&self.frame.settings[2]==0);
+    // One view a frame reports cluster demand, in turn, so the three-deep
+    // readback ring serves every view's streaming requests.
+    let observe=self.ports.len()<2||self.frames as usize%self.ports.len()==k;
     let render=|i|timer.map(|clock|clock.render(i));
     let compute=|i|timer.map(|clock|clock.compute(i));
     if p.signals.deformation{self.extensions.before_geometry(e,v,geo.visuals.as_ref(),journal);}
@@ -747,13 +779,13 @@ impl Renderer{
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("cull and refine"),timestamp_writes:compute(0)});
         p.select.encode(&mut pass,&v.select,geo.ranges.len() as u32);
         for (cut,source) in geo.cuts(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,false);
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,false,k);
         }
     }
-    if !depth_cut{for (cut,_) in geo.cuts(){cut.schedule(e)}}
+    if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
     // ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
-    if !(self.film.is_some()&&matches!(self.frame.settings[2],4|12)){
+    if k==0&&!(self.film.is_some()&&matches!(self.frame.settings[2],4|12)){
     for level in 0..2{
         journal.add(Pass::Shadow(level));
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade"),timestamp_writes:render(1+level as u32),color_attachments:&[],
@@ -794,10 +826,10 @@ impl Renderer{
         dispatch(e,"coarse depth pyramid",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("current conservative depth"),timestamp_writes:compute(5)});
         for (cut,source) in geo.cuts(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true);
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true,k);
         }
         drop(pass);
-        for (cut,_) in geo.cuts(){cut.schedule(e)}
+        if observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
     let ids=matches!(self.frame.settings[2],4|12);
@@ -842,7 +874,7 @@ impl Renderer{
     if !depth_cut{journal.add(Pass::Pyramid);dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
         if r.fx.simulation.count>0{journal.add(Pass::Particles)}
-        r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some());
+        r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
         if self.film.is_none(){
             dispatch(e,"half-res contact",&p.contact_half,&v.contact_pass,v.contact.width.div_ceil(8),v.contact.height.div_ceil(8),None);
         }
@@ -895,8 +927,8 @@ impl Renderer{
             dispatch(e,"exposure adaptation",&p.hist_adapt,&v.adapt,1,1,None);
         }
         journal.add(Pass::Present);
-        quad(e,"color grade and transfer",&p.present,&v.out[src_idx],display,render(9));
-    }else if let Some(display)=display{journal.add(Pass::Debug);quad(e,"diagnostic output",&p.present,&v.debug,display,None);}
+        self.present(e,"color grade and transfer",&p.present,&v.out[src_idx],display,k,render(9));
+    }else if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.debug,display,k,None);}
   }
 }
 fn halton(n:u32)->Vec2{

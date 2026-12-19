@@ -51,3 +51,96 @@ Limits of this version:
 - Rumble is available from the world `step` result, in plain and SDK games. Behavior callbacks have no `c.rumble` call. That would change `crates/world/src/sdk/api.psy`, which is compiled into every SDK game and is part of its simulation id.
 - Trigger motors are not addressed.
 - No physical controller was attached while this was built. The tests drive the real browser polling path with synthetic `Gamepad` objects and a recording actuator.
+
+## Several views of one frame
+
+`Renderer.draw` accepts a `views` list in its options. Each entry is a camera with its own area of the display. Every view shows the same committed tick at the same `alpha`, so the views cannot disagree about the game.
+
+```js
+renderer.draw(game, JSON.stringify({scale: 1, alpha, seconds, views: [
+  {eye: [-4, 3, 8], target: [-4, 0.5, 0], fov: 50, rect: [0, 0, 0.5, 1]},
+  {eye: [4, 3, 8], target: [4, 0.5, 0], fov: 50, rect: [0.5, 0, 0.5, 1]},
+]}))
+```
+
+| Field | Meaning |
+|---|---|
+| `eye`, `target`, `fov`, `roll` | The camera, as for a single view. `fov` is vertical, in degrees. |
+| `rect` | Left, top, width and height as fractions of the display. Defaults to the whole display. |
+| `orientation` | Optional unit quaternion `[x, y, z, w]`. It replaces the direction to `target` and `roll`. `target` still sets the focus distance and the lighting anchor. |
+| `tangents` | Optional frustum edges at unit distance: left, right, bottom, top. They replace `fov` and the aspect ratio and may be off axis. |
+| `cut` | Restart this view's temporal history, as after a teleport. |
+
+The list holds at most four views. Each must cover at least 8 by 8 display pixels. A view's internal size is its share of the resolve size, times `scale`. An invalid list rejects the draw call and nothing is drawn.
+
+Work is split like this:
+
+| Done once for the frame | Done for each view |
+|---|---|
+| Scene extraction: crowd poses, prop instances, streamed clusters and models. A part that any view sees is kept and refined for the view that sees it largest. | Targets at the view's own size, cluster culling and the depth pyramid |
+| Sun cascades, local shadow maps, the probe update and the particle simulation step | Temporal history, motion vectors and reprojection |
+| Sky and weather state | Eye adaptation, froxel fog history, weather sprites around the eye |
+| | Bloom, depth of field, motion blur, grading and output into the view's rectangle |
+
+The sun cascades and the probe volume are placed once for all views. With one view they follow its target, as before. With several, they are centred between the targets and the near cascade grows until it reaches every target, up to the far cascade's 148 metres. Two views far apart therefore get coarser sun shadows than one view alone.
+
+Interface nodes anchored in the world follow a single camera, so they are hidden while views are set. Screen-space interface is drawn once over the whole display.
+
+Without `views`, `draw` takes the original single-view path. A frame with views cannot be combined with a film (offline) scene, and a render extension package draws only one view.
+
+`renderer.viewLayout()` returns each view's display rectangle, internal size and history length. `renderer.viewPixels(k, resolved)` reads back view `k` as scene-linear RGB floats. `renderer.report()` lists each additional view's memory as `view1`, `view2` and `view3` under `allocations`.
+
+### Cost
+
+Measured by `tests/views.mjs` on `bench-courtyard` and the battle demo at 1280 by 720 on this Mac (Apple GPU, Chromium WebGPU), with bloom, depth of field, motion blur and eye adaptation on. The figures are frame throughput, not paced frame time.
+
+| Scene | Without `views` | One view in `views` | Two half views | Four quarter views |
+|---|---|---|---|---|
+| `bench-courtyard` | 6.6 ms | 6.8 ms | 6.7 ms | 9.2 ms |
+| Battle demo (`demo`), crowd of soldiers | 9.1 ms | 9.0 ms | 10.9 ms | 19.7 ms |
+
+Views share the extraction, shadows and probes, so two half-size views cost about as much as one full view in the courtyard. Each view culls and draws the geometry it sees, so a scene with large animated crowds pays more per view.
+
+Each additional view at a quarter of the display adds about 24 MB of targets and history.
+
+Single-view output is unchanged. `tests/view-baseline.mjs` replays the same ticks, clocks and cameras on the build before this work and on this build, for 21 shots across the battle demo and both bench scenes. Every final canvas, resolved HDR image and opaque HDR image is bit for bit identical.
+
+| Scene | Shots | GPU p50, before | GPU p50, after | CPU p50, before | CPU p50, after |
+|---|---|---|---|---|---|
+| Battle demo | 7 | 7.04 ms | 7.01 ms | 0.99 ms | 0.99 ms |
+| `bench-courtyard` | 7 | 5.05 ms | 5.04 ms | 0.16 ms | 0.14 ms |
+| `bench-canopy` | 7 | 4.51 ms | 4.59 ms | 0.20 ms | 0.20 ms |
+
+The figures are means over the shots of each shot's median, from four interleaved rounds per build. GPU pass timestamps are quantized at about 0.066 ms on this machine. The `bench-canopy` row is the one difference. In four separate runs this build measured 1.3 to 2.4 percent slower there, about 0.06 ms, all of it in the sky and forward pass. In one run with three builds interleaved, the build before this work and the structural commit that shares scene extraction between views both measured 4.30 ms and this build 4.37 ms. An identical copy of the earlier build measured 0.4 percent apart from it in another run. The images are bit for bit identical and no single-view pass records different work, so the cause was not found. It is within one or two timestamp ticks.
+
+## Tests
+
+Run these from the repository root. `./scripts/with-env` finds the local Node, Playwright and Chromium.
+
+```bash
+./scripts/with-env cargo test --locked -p world --lib arcade::haptics
+./scripts/with-env cargo test --locked -p player --lib lens
+./scripts/with-env node --test tests/pads.test.mjs
+```
+
+The browser tests need the player built into `target/client` and three web exports under `target/`: the Four Banners battle demo as `demo`, and exports of `tests/fixtures/bench-courtyard.psy` and `tests/fixtures/bench-canopy.psy` as `bench-courtyard` and `bench-canopy`.
+
+```bash
+./scripts/with-env scripts/wasm.sh web
+./scripts/with-env node tests/views.mjs
+./scripts/with-env node tests/views.mjs --content=demo --apart=50 --out=target/views-demo
+```
+
+`tests/view-baseline.mjs` compares single-view images and timing with an earlier build. Build that build's player into `target/client-baseline` first, then save its images and compare.
+
+```bash
+./scripts/with-env node tests/view-baseline.mjs --clients=client-baseline --rounds=1 --save=target/view-baseline/base
+./scripts/with-env node tests/view-baseline.mjs --clients=client-baseline,client --rounds=4 --against=target/view-baseline/base
+```
+
+`tests/couch.mjs` drives two virtual controllers through a sealed export of `tests/fixtures/couch.psy`. Write the export with `scripts/author.py` and pass its folder as `REPORT`.
+
+```bash
+./scripts/with-env python3 -B scripts/author.py tests/fixtures/couch.psy --engine target/release/engine --out target/couch
+REPORT=target/couch ./scripts/with-env node tests/couch.mjs
+```

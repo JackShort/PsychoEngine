@@ -1,0 +1,203 @@
+//! Several views of one committed frame.
+//!
+//! The first view keeps its state on the `Renderer` itself, so a frame with no
+//! `views` option takes exactly the single-view path. Every further view owns
+//! what is tied to a camera and a pixel grid: its targets, temporal history,
+//! eye adaptation and froxel history. The scene extraction, sun cascades,
+//! local shadow maps and probe update are done once and shared.
+//!
+//! There is one view uniform. A later view therefore writes its own values and
+//! records into its own command buffer, submitted after the view before it.
+use super::*;
+use crate::lens::{Lens,MAX_VIEWS,place};
+
+/// Everything a view after the first owns.
+pub(super) struct Sub{
+    targets:Targets,frame:Frame,generation:u32,
+    exposure:Buffer,medium:medium::Grid,inject:[BindGroup;2],integrate:[BindGroup;2],
+    /// Identifies the steady bindings these groups were built against.
+    stamp:BindGroup,
+}
+impl Sub{
+    /// Images, fog history and adaptation state this view adds.
+    pub(super) fn bytes(&self)->usize{
+        let t=&self.targets;
+        t.allocations().into_iter().chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+self.medium.bytes+self.exposure.size()as usize
+    }
+}
+pub(super) fn exposure_buffer(d:&Device)->Buffer{
+    let mut init=[0u32;68];
+    init[64]=1.0f32.to_bits();init[65]=1.0f32.to_bits();init[66]=0.18f32.to_bits();
+    upload(d,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&init)
+}
+/// What the first view computed for the whole frame and later views reuse.
+pub(super) struct Shared{
+    pub base:Frame,pub cut:bool,pub effects:bool,pub cluster_depth:bool,pub history:usize,
+    pub weather:Vec4,
+}
+impl Renderer{
+    fn sub(&mut self,project:&world::Project,dim:[u32;4])->Sub{
+        let d=&self.device;
+        let mut exposure=exposure_buffer(d);
+        let mut medium=medium::Grid::new(d,project,self.compact);
+        // Build this view's groups against its own adaptation and fog history.
+        std::mem::swap(&mut self.steady.exposure,&mut exposure);
+        std::mem::swap(&mut self.steady.medium,&mut medium);
+        let (p,r)=(&self.program,&self.steady);
+        let targets=Targets::new(d,p,r,dim);
+        let inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,&p.shadow_filter,&p.sampler);
+        let integrate=r.medium.bind_integrate(d,&p.medium_integrate,&r.uniform);
+        std::mem::swap(&mut self.steady.exposure,&mut exposure);
+        std::mem::swap(&mut self.steady.medium,&mut medium);
+        Sub{targets,frame:Frame::default(),generation:0,exposure,medium,inject,integrate,stamp:self.bind.gi[0].clone()}
+    }
+    /// Size every view's targets for this layout. No lenses restores the
+    /// single full view.
+    pub(super) fn arrange(&mut self,project:&world::Project,lenses:&[Lens],scale:f32)->Result<(),String>{
+        if lenses.len()>MAX_VIEWS{return Err(format!("at most {MAX_VIEWS} views"))}
+        if !lenses.is_empty()&&self.film.is_some(){return Err("views require a live presentation".into())}
+        if lenses.len()>1&&self.extensions.hosted(){return Err("render extension packages draw a single view".into())}
+        for lens in lenses{lens.check()?}
+        let display=[self.config.width,self.config.height];
+        let resolve=resolve_dims(display,self.resolve);
+        let full=[[0.,0.,1.,1.]];
+        let rects=if lenses.is_empty(){&full[..]}else{&[]};
+        let rects=rects.iter().copied().chain(lenses.iter().map(|l|l.rect)).collect::<Vec<_>>();
+        let ports=rects.iter().map(|r|place(*r,display)).collect::<Vec<_>>();
+        if ports.iter().any(|p|p[2]<8||p[3]<8){return Err("a view covers at least 8 by 8 display pixels".into())}
+        let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale)}).collect::<Vec<_>>();
+        if sizes[0]!=self.targets.dimensions(){
+            self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0]);
+            self.extensions.targets_changed();
+            self.generation=0;
+        }
+        self.subs.truncate(sizes.len()-1);
+        for (k,&size) in sizes.iter().enumerate().skip(1){
+            let stale=self.subs.get(k-1).is_none_or(|s|s.targets.dimensions()!=size||s.stamp!=self.bind.gi[0]);
+            if stale{
+                let sub=self.sub(project,size);
+                if k-1<self.subs.len(){self.subs[k-1]=sub}else{self.subs.push(sub)}
+            }
+        }
+        self.ports=if lenses.is_empty(){vec![]}else{ports};
+        Ok(())
+    }
+    /// Every camera of the frame, for the one scene extraction they share.
+    /// Later views are placed without their subpixel jitter, which the
+    /// visibility margins cover.
+    pub(super) fn sights(&self,first:View,lenses:&[Lens])->([View;MAX_VIEWS],usize){
+        let mut all=[first;MAX_VIEWS];
+        let mut n=1;
+        for (lens,sub) in lenses.iter().skip(1).zip(&self.subs){
+            let size=sub.targets.dimensions();
+            let optic=lens.optic(size[0]as f32,size[1]as f32);
+            all[n]=View{eye:Vec3::from_array(lens.eye),clip:optic.proj*optic.view,px:optic.px,compact:self.compact};
+            n+=1;
+        }
+        (all,n)
+    }
+    /// Draw the full-screen output triangle into this view's part of the display.
+    pub(super) fn present(&self,e:&mut w::CommandEncoder,name:&str,p:&RenderPipeline,bindings:&BindGroup,display:&w::TextureView,k:usize,
+                          timestamp_writes:Option<w::RenderPassTimestampWrites<'_>>){
+        let Some(&[x,y,width,height])=self.ports.get(k)else{return quad(e,name,p,bindings,display,timestamp_writes)};
+        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(name),timestamp_writes,color_attachments:&[attach(display,k>0)],..Default::default()});
+        pass.set_viewport(x as f32,y as f32,width as f32,height as f32,0.,1.);
+        pass.set_scissor_rect(x,y,width,height);
+        pass.set_pipeline(p);pass.set_bind_group(0,bindings,&[]);pass.draw(0..3,0..1)
+    }
+    /// Record every view after the first. Returns the encoder that holds the
+    /// last view, for the interface and the timer to finish.
+    pub(super) fn follow(&mut self,game:&Game,camera:&Camera,lenses:&[Lens],shared:Shared,display:&w::TextureView,
+                         mut commands:w::CommandEncoder)->JsResult<w::CommandEncoder>{
+        let mut subs=std::mem::take(&mut self.subs);
+        let t=game.project.game.terrain();
+        let env=&game.project.game.environment;
+        let alpha=camera.alpha.clamp(0.,1.);
+        let mut outcome=Ok(());
+        for (n,(sub,lens)) in subs.iter_mut().zip(&lenses[1..]).enumerate(){
+            // The uniform and the cull counters are single buffers. Flush the
+            // view that used them before writing this view's values.
+            self.queue.submit([commands.finish()]);
+            commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame view")});
+            let size=sub.targets.dimensions();let (width,height)=(size[0]as f32,size[1]as f32);
+            let last=sub.frame;
+            let eye=Vec3::from_array(lens.eye);let focus=Vec3::from_array(lens.target);
+            let delta=last.eye.truncate().distance(eye);
+            let reset=shared.cut||lens.cut||sub.generation==0||delta>8.;
+            if reset{sub.generation=0}
+            let optic=lens.optic(width,height);
+            let jitter=if camera.jitter&&camera.debug==0{halton(sub.generation%8+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
+            let clip=tr(jitter.x,jitter.y,0.)*optic.proj*optic.view;
+            let mut f=shared.base;
+            f.optics=match self.optics.map(|o|o.compile(lens.vertical().clamp(5.,155.),size[3]as f32)){
+                Some(Ok(v))=>v,
+                Some(Err(e))=>{outcome=Err(err(e));break}
+                None=>Vec4::ZERO,
+            };
+            f.prev_eye=if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)};
+            f.clip=clip;f.previous=if reset{clip}else{last.clip};f.inv_clip=clip.inverse();
+            f.eye=eye.extend(camera.seconds);
+            f.view=focus.extend(if reset{camera.seconds}else{last.eye.w});
+            f.screen=vec4(width,height,size[2]as f32,size[3]as f32);
+            f.lens=vec4(optic.px,jitter.x,jitter.y,camera.scale);
+            f.settings[1]=reset as u32;
+            f.aux=vec4(camera.focus,(delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z);
+            f.air_counts[2]=0;f.air_counts[3]=0;
+            sub.medium.setup(&mut f);
+            let r=&mut self.steady;
+            // Weather sprites wrap around each eye and sort toward it.
+            let view=View{eye,clip,px:optic.px,compact:self.compact};
+            r.fx.prepare(t,&self.queue,&game.run,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects);
+            r.fx.simulation.prepare(&self.queue,&game.run.state,camera.seconds,alpha,shared.effects,r.fx.count);
+            r.world.rewind(&self.queue);
+            self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
+            if t.hydrology.is_some(){
+                let coefficients=world::water::pack(t,env.water_y,game.run.state.host().map(|g|&g.physics),camera.seconds,lens.eye);
+                self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
+            }
+            let mut journal=Journal::default();
+            self.enter(sub,&mut f);
+            self.record(&mut commands,shared.history,Some(display),shared.cluster_depth,&mut journal,n+1);
+            self.enter(sub,&mut f);
+            sub.frame=f;sub.generation+=1;
+        }
+        self.subs=subs;
+        outcome.map(|()|commands)
+    }
+    /// Exchange the active view state with a later view's. Calling it twice restores the first view.
+    fn enter(&mut self,sub:&mut Sub,frame:&mut Frame){
+        std::mem::swap(&mut self.targets,&mut sub.targets);
+        std::mem::swap(&mut self.frame,frame);
+        std::mem::swap(&mut self.bind.medium,&mut sub.inject);
+        std::mem::swap(&mut self.bind.medium_integrate,&mut sub.integrate);
+        std::mem::swap(&mut self.steady.medium,&mut sub.medium);
+        std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
+    }
+    fn view_targets(&self,k:usize)->JsResult<&Targets>{
+        if k==0{Ok(&self.targets)}else{self.subs.get(k-1).map(|s|&s.targets).ok_or_else(||err("no such view"))}
+    }
+}
+#[wasm_bindgen]
+impl Renderer{
+    /// Display rectangles and internal sizes of the views drawn last.
+    #[wasm_bindgen(js_name=viewLayout)]
+    pub fn view_layout(&self)->String{
+        let full=[0,0,self.config.width,self.config.height];
+        let views=(0..=self.subs.len()).map(|k|json!({
+            "port":self.ports.get(k).unwrap_or(&full),
+            "internal":self.view_targets(k).map(|t|t.dimensions()).unwrap_or_default(),
+            "generation":if k==0{self.generation}else{self.subs[k-1].generation},
+        })).collect::<Vec<_>>();
+        json!({"views":views,"split":!self.ports.is_empty(),"display":[self.config.width,self.config.height]}).to_string()
+    }
+    /// The opaque scene-linear image of one view, or with `resolved` its
+    /// temporally filtered image, as RGB floats at that view's own size.
+    #[wasm_bindgen(js_name=viewPixels)]
+    pub async fn view_pixels(&self,view:u32,resolved:bool)->JsResult<Vec<f32>>{
+        let targets=self.view_targets(view as usize)?;
+        if self.frames==0||self.film.is_some(){return Err(err("expected a presented game frame"))}
+        let image=if resolved{&targets.history[((self.frames-1)%2)as usize]}else{&targets.color};
+        let data=self.hdr_region(image,0,0,image.width,image.height).await?;
+        Ok(rgb16(&data,image.width,image.height))
+    }
+}
