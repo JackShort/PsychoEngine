@@ -33,6 +33,12 @@ pub struct Goal {
     /// A larger value takes a smaller share of each mutual correction.
     #[serde(default = "priority", skip_serializing_if = "standard")]
     pub priority: f32,
+    /// The level `to` is in, when it may not be the loaded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    /// Where to leave the loaded level, in place of the edge of its bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Point>,
 }
 impl Goal {
     fn validate(&self) -> Result<()> {
@@ -41,6 +47,8 @@ impl Goal {
             || !(0.02..=18.).contains(&self.speed)
             || !(0.002..=1.).contains(&self.acceptance)
             || !(0.01..=100.).contains(&self.priority)
+            || self.level.as_deref().is_some_and(|id| !valid_id(id))
+            || self.exit.is_some_and(|p| !finite(p))
         {
             return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m and priority 0.01–100".into());
         }
@@ -84,6 +92,9 @@ struct Track {
     /// Ticks into the current course or fall.
     #[serde(default, skip_serializing_if = "rest")]
     hop: u16,
+    /// Set while the follower holds at the end of the loaded level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<cross::Handoff>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Agent {
@@ -114,6 +125,9 @@ impl Agent {
         r["target"] = json!(self.goal.to);
         r["profile"] = json!(self.goal.profile);
         r["speed"] = json!(self.goal.speed);
+        if let Some(level) = &self.goal.level {
+            r["level"] = json!(level)
+        }
         if !self.steer.is_idle() {
             let s = &self.steer;
             r["avoidance"] = json!({"neighbors":s.neighbors,"nearest":s.nearest,
@@ -124,6 +138,7 @@ impl Agent {
     fn fail(&mut self, block: Block) {
         self.track.blocked = Some(block);
         self.track.status = "blocked".into();
+        self.track.handoff = None;
         self.track.next = None;
         self.track.link = None;
         self.track.phase = Phase::Ground;
@@ -134,6 +149,7 @@ impl Agent {
     }
     fn invalidate(&mut self, block: Block) {
         self.track.invalidated = Some(block);
+        self.track.handoff = None;
         self.track.invalidations += 1;
         self.track.stuck = 0;
         self.track.index = 0;
@@ -167,7 +183,13 @@ impl Agent {
             route.mesh_revision = revision.into();
         }
     }
-    fn update_route(&mut self, v: &View<'_>, at: Point, budget: usize) -> Result<()> {
+    fn update_route(
+        &mut self,
+        v: &View<'_>,
+        at: Point,
+        budget: usize,
+        leave: Option<&cross::Leave>,
+    ) -> Result<()> {
         let changed = self.track.navigation_revision != v.revision;
         self.track.navigation_revision.clone_from(&v.revision);
         self.track.expansions = 0;
@@ -231,7 +253,11 @@ impl Agent {
         }
         if self.search.is_none() {
             self.track.plans += 1;
-            match Search::new(v, at, self.goal.to)? {
+            let begun = match leave {
+                Some(leave) => leave.search(v, at)?,
+                None => Search::new(v, at, self.goal.to)?,
+            };
+            match begun {
                 Ok(s) => self.search = Some(s),
                 Err(reason) => {
                     self.fail(reason);
@@ -241,7 +267,8 @@ impl Agent {
         }
         let search = self.search.as_mut().unwrap();
         let prior = search.expansions;
-        let result = search.advance(v, &self.goal.profile, self.goal.to, budget, MAX_SEARCH)?;
+        let to = leave.and_then(|l| l.exit).unwrap_or(self.goal.to);
+        let result = search.advance(v, &self.goal.profile, to, budget, MAX_SEARCH)?;
         let spent = search.expansions - prior;
         self.track.expansions = spent;
         self.track.total_expansions += spent;
@@ -279,7 +306,12 @@ impl Agent {
                 .iter()
                 .any(|e| e.link.is_none() && e.to == path.cells[from])
     }
-    fn direct(&mut self, v: &View<'_>, at: Point) -> Result<CharacterMove> {
+    fn direct(
+        &mut self,
+        v: &View<'_>,
+        at: Point,
+        leave: Option<&cross::Leave>,
+    ) -> Result<CharacterMove> {
         let profile = v.profile();
         let stationary = || profile.controller([0.; 3]);
         if self.steer.loose > 0
@@ -308,8 +340,10 @@ impl Agent {
                 dist(at, p) <= tolerance && (at[1] - p[1]).abs() <= height_tol
             }
         };
-        let mut target = self.goal.to;
+        // A route that leaves the level ends at its exit, not at the goal.
+        let mut target = path.to;
         self.track.status = "moving".into();
+        self.track.handoff = None;
         self.track.link = None;
         self.steer.free = true;
         // After a sidestep the walker is beside its corridor. Standing in a
@@ -474,8 +508,15 @@ impl Agent {
         let last = self.track.index >= path.cells.len();
         if last && reached(target, self.goal.acceptance) && (volume || pose.grounded) {
             self.track.next = None;
-            self.track.status = "arrived".into();
             self.steer.free = false;
+            let Some(leave) = leave else {
+                self.track.status = "arrived".into();
+                return Ok(stationary());
+            };
+            // The rest of the way is in a level that is not loaded. Hold
+            // here until the game script has made the swap.
+            self.track.handoff = leave.handoff(v.layer, path.to);
+            self.track.status = "handoff".into();
             return Ok(stationary());
         }
         self.track.next = Some(target);
@@ -488,8 +529,18 @@ impl Agent {
         let d = delta.clamp_length_max(speed);
         Ok(profile.controller([d.x, 0., d.y]))
     }
-    fn step(&mut self, v: &View<'_>, goal: &Goal, budget: usize) -> Result<CharacterMove> {
-        if self.goal.profile != goal.profile || self.goal.to != goal.to {
+    fn step(
+        &mut self,
+        v: &View<'_>,
+        goal: &Goal,
+        leave: Option<&cross::Leave>,
+        budget: usize,
+    ) -> Result<CharacterMove> {
+        if self.goal.profile != goal.profile
+            || self.goal.to != goal.to
+            || self.goal.level != goal.level
+            || self.goal.exit != goal.exit
+        {
             // A new destination in mid-air still has to come down first.
             let airborne = matches!(self.track.phase, Phase::Hop | Phase::Fall);
             *self = Self::new(goal);
@@ -516,8 +567,8 @@ impl Agent {
                 return Ok(hop::fall(v.profile(), self.track.hop as u32));
             }
         }
-        self.update_route(v, at, budget)?;
-        self.direct(v, at)
+        self.update_route(v, at, budget, leave)?;
+        self.direct(v, at, leave)
     }
 }
 
@@ -597,6 +648,7 @@ impl Agents {
         physics: &Physics,
         tick: u32,
         query: &Value,
+        frame: &Frame<'_>,
     ) -> Result<Value> {
         self.begin(tick);
         self.sync(mesh, t, physics)?;
@@ -615,7 +667,7 @@ impl Agents {
             Some("route") => {
                 let request: Request = serde_json::from_value(value).map_err(|e| e.to_string())?;
                 let max = mesh.config.expansions_per_tick.saturating_sub(self.spent);
-                let result = mesh.route(t, physics, &request, max)?;
+                let result = mesh.route_in(t, physics, &request, max, frame)?;
                 self.spent += result["expansions"].as_u64().unwrap_or(0) as usize;
                 if result.to_string().len() > 32768 {
                     return Err(
@@ -721,6 +773,18 @@ impl Agents {
         tick: u32,
         goals: &BTreeMap<String, Goal>,
     ) -> Result<BTreeMap<String, CharacterMove>> {
+        self.travel(mesh, t, physics, tick, goals, &Frame::default())
+    }
+    /// One tick of every follower, in a level that sits among others.
+    pub fn travel(
+        &mut self,
+        mesh: &Mesh,
+        t: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        goals: &BTreeMap<String, Goal>,
+        frame: &Frame<'_>,
+    ) -> Result<BTreeMap<String, CharacterMove>> {
         self.begin(tick);
         self.sync(mesh, t, physics)?;
         let live = self.current(mesh);
@@ -746,7 +810,7 @@ impl Agents {
                     // Two followers stopped by each other would wait for
                     // ever. Only a block by the world makes one an obstacle.
                     self.followers.get(*id).is_none_or(|a| match a.track.status.as_str() {
-                        "arrived" => false,
+                        "arrived" | "handoff" => false,
                         "blocked" => a
                             .track
                             .blocked
@@ -790,7 +854,8 @@ impl Agents {
                 .entry(id.clone())
                 .or_insert_with(|| Agent::new(goal));
             let budget = mesh.config.expansions_per_tick.saturating_sub(self.spent);
-            let intent = state.step(&view, goal, budget)?;
+            let leave = frame.leave(goal.level.as_deref(), goal.exit, goal.to)?;
+            let intent = state.step(&view, goal, leave.as_ref(), budget)?;
             self.spent += state.track.expansions;
             result.insert(id.clone(), intent);
         }

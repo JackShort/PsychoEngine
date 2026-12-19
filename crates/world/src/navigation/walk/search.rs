@@ -18,6 +18,11 @@ pub struct Request {
     pub to: Point,
     #[serde(default)]
     pub budget: Option<usize>,
+    /// The level the destination is in, when it is not the loaded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Point>,
 }
 impl Request {
     pub(super) fn start(&self, p: &Profile, physics: &Physics) -> Result<Point> {
@@ -153,6 +158,9 @@ pub(super) struct Search {
     labels: BTreeMap<Cell, Label>,
     pub expansions: usize,
     pub blockers: Vec<Block>,
+    /// Set while the route leaves the loaded level for another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leave: Option<cross::Leaving>,
 }
 pub(super) enum Outcome {
     Pending,
@@ -163,17 +171,47 @@ pub(super) enum Outcome {
 impl Search {
     // Floor Euclidean lengths to account for the rounding of individual
     // edges to millimetres, including the smallest allowed cell spacing.
-    fn rank(v: &View<'_>, cost: u32, n: Cell, end: Cell) -> Rank {
-        let h = graph::mm(v.at(n), v.at(end)) * 99 / 100;
+    fn rank(v: &View<'_>, cost: u32, n: Cell, aim: Point) -> Rank {
+        let h = graph::mm(v.at(n), aim) * 99 / 100;
         (cost.saturating_add(h), h, n)
     }
+    /// What the estimate measures to: the end cell, or a point off the mesh.
+    fn aim(&self, v: &View<'_>) -> Point {
+        self.leave.as_ref().map_or_else(|| v.at(self.end), |l| l.toward)
+    }
     pub fn new(v: &View<'_>, from: Point, to: Point) -> Result<std::result::Result<Self, Block>> {
+        Self::begin(v, from, Some(to), None)
+    }
+    /// A route to the best cell on an open side of the navigation bounds.
+    pub fn leave(
+        v: &View<'_>,
+        from: Point,
+        toward: Point,
+        open: [bool; 4],
+        half: Option<f32>,
+    ) -> Result<std::result::Result<Self, Block>> {
+        if open == [false; 4] {
+            return Ok(Err(Block::new("noExit", None, None)));
+        }
+        let leave = cross::Leaving { toward, open, half, best: None };
+        Self::begin(v, from, None, Some(leave))
+    }
+    fn begin(
+        v: &View<'_>,
+        from: Point,
+        to: Option<Point>,
+        leave: Option<cross::Leaving>,
+    ) -> Result<std::result::Result<Self, Block>> {
         let Some(mut start) = v.layer.pick(from) else {
             return Ok(Err(Block::new("startOffMesh", None, None)));
         };
         let mut stood = None;
-        let Some(end) = v.layer.pick(to) else {
-            return Ok(Err(Block::new("targetOffMesh", None, None)));
+        let end = match to {
+            Some(to) => match v.layer.pick(to) {
+                Some(end) => Some(end),
+                None => return Ok(Err(Block::new("targetOffMesh", None, None))),
+            },
+            None => None,
         };
         if let Some(mut hit) = v.blocked(from, v.at(start), None)?
             && v.wedged(from, v.at(start))?
@@ -197,10 +235,13 @@ impl Search {
             stood = Some(start);
             start = next;
         }
-        if let Some(mut hit) = v.blocked(v.at(end), to, None)? {
+        if let (Some(end), Some(to)) = (end, to)
+            && let Some(mut hit) = v.blocked(v.at(end), to, None)?
+        {
             hit.reason = "targetBlocked".into();
             return Ok(Err(hit));
         }
+        let aim = leave.as_ref().map_or_else(|| v.at(end.unwrap_or(start)), |l| l.toward);
         let initial = Label {
             cost: 0,
             parent: start,
@@ -210,12 +251,14 @@ impl Search {
         Ok(Ok(Self {
             start,
             stood,
-            end,
+            // A route that leaves has no end until an exit is chosen.
+            end: end.unwrap_or(start),
             started_on: v.revision.clone(),
             expansions: 0,
             blockers: vec![],
             labels: BTreeMap::from([(start, initial)]),
-            open: BTreeSet::from([Self::rank(v, 0, start, end)]),
+            open: BTreeSet::from([Self::rank(v, 0, start, aim)]),
+            leave,
         }))
     }
     fn trace(&self, v: &View<'_>, profile: &str, to: Point) -> Result<Outcome> {
@@ -266,7 +309,15 @@ impl Search {
         budget: usize,
         capacity: usize,
     ) -> Result<Outcome> {
+        let aim = self.aim(v);
         for _ in 0..budget {
+            // No cell still open can be a cheaper exit than the best one.
+            if let Some((total, cell)) = self.leave.as_ref().and_then(|l| l.best)
+                && self.open.first().is_none_or(|r| r.0 >= total)
+            {
+                self.end = cell;
+                return self.trace(v, profile, v.at(cell));
+            }
             let Some((_, _, n)) = self.open.pop_first() else {
                 break;
             };
@@ -279,7 +330,11 @@ impl Search {
             current.closed = true;
             self.expansions += 1;
             let cost = current.cost;
-            if n == self.end {
+            if let Some(leave) = &mut self.leave {
+                if leave.offer(v.layer, n, cost) {
+                    continue;
+                }
+            } else if n == self.end {
                 return self.trace(v, profile, to);
             }
             for edge in &v.layer.spans[n as usize].edges {
@@ -297,8 +352,7 @@ impl Search {
                     continue;
                 }
                 if let Some(old) = prior {
-                    self.open
-                        .remove(&Self::rank(v, old.cost, edge.to, self.end));
+                    self.open.remove(&Self::rank(v, old.cost, edge.to, aim));
                 } else if self.labels.len() >= capacity {
                     return Ok(Outcome::Failed(Block::new("frontierLimit", None, None)));
                 }
@@ -311,8 +365,14 @@ impl Search {
                         closed: false,
                     },
                 );
-                self.open.insert(Self::rank(v, next, edge.to, self.end));
+                self.open.insert(Self::rank(v, next, edge.to, aim));
             }
+        }
+        if self.open.is_empty()
+            && let Some((_, cell)) = self.leave.as_ref().and_then(|l| l.best)
+        {
+            self.end = cell;
+            return self.trace(v, profile, v.at(cell));
         }
         if self.open.is_empty() {
             // A dynamic gate may have opened behind the frontier while the
@@ -324,10 +384,12 @@ impl Search {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| Block::new("disconnected", None, None));
-            let reason = if self.started_on == v.revision {
-                "disconnected"
-            } else {
+            let reason = if self.started_on != v.revision {
                 "changedDuringSearch"
+            } else if self.leave.is_some() {
+                "noExit"
+            } else {
+                "disconnected"
             };
             block.reason = reason.into();
             Ok(Outcome::Failed(block))
@@ -348,6 +410,18 @@ impl Mesh {
     /// Bounded read-only plan. The gameplay navigate intent retains a
     /// frontier across ticks. A read-only plan reports exhaustion directly.
     pub fn route(&self, t: &Terrain, p: &Physics, r: &Request, available: usize) -> Result<Value> {
+        self.route_in(t, p, r, available, &Frame::default())
+    }
+    /// The same plan for a level that sits among others. A destination in
+    /// another level gives the part of the route inside this one.
+    pub fn route_in(
+        &self,
+        t: &Terrain,
+        p: &Physics,
+        r: &Request,
+        available: usize,
+        frame: &Frame<'_>,
+    ) -> Result<Value> {
         if r.budget.is_some_and(|n| !(1..=MAX_EXPANSIONS).contains(&n)) {
             return Err("navigation budget 1–65536 expansions".into());
         }
@@ -359,10 +433,16 @@ impl Mesh {
         let mut expansions = 0;
         let mut visited = 0;
         let mut blockers = vec![];
-        let result = match Search::new(&v, start, r.to)? {
+        let leave = frame.leave(r.level.as_deref(), r.exit, r.to)?;
+        let begun = match &leave {
+            Some(leave) => leave.search(&v, start)?,
+            None => Search::new(&v, start, r.to)?,
+        };
+        let to = r.exit.filter(|_| leave.is_some()).unwrap_or(r.to);
+        let result = match begun {
             Err(reason) => Outcome::Failed(reason),
             Ok(mut search) => {
-                let out = search.advance(&v, &r.profile, r.to, budget, MAX_EXPANSIONS)?;
+                let out = search.advance(&v, &r.profile, to, budget, MAX_EXPANSIONS)?;
                 expansions = search.expansions;
                 visited = search.len();
                 blockers = search.blockers;
@@ -376,11 +456,22 @@ impl Mesh {
             Outcome::Failed(hit) => {
                 json!({"status":"blocked","reachable":false,"reason":hit.reason,"blocked":hit})
             }
-            Outcome::Ready(ticket, cost) => ticket.inspect(&v, cost),
+            Outcome::Ready(ticket, cost) => {
+                let mut out = ticket.inspect(&v, cost);
+                if let Some(leave) = &leave {
+                    // The rest of the way is in a level that is not loaded.
+                    out["partial"] = json!(true);
+                    out["handoff"] = json!(leave.handoff(v.layer, ticket.to));
+                }
+                out
+            }
         };
         let info = json!({"from":start,"to":r.to,"budget":budget,"expansions":expansions,"visited":visited,
             "blockers":blockers,"meshRevision":self.revision,"navigationRevision":v.revision,
             "profile":r.profile,"actor":r.actor,"units":"m","controllerVerified":false});
+        if let Some(level) = &r.level {
+            value["level"] = json!(level)
+        }
         value
             .as_object_mut()
             .unwrap()

@@ -14,6 +14,7 @@ use std::{
 
 mod avoid;
 mod bake;
+mod cross;
 mod drive;
 mod graph;
 mod hop;
@@ -33,6 +34,7 @@ pub use proof::{Action, Proof};
 #[cfg(test)]
 mod tests;
 pub use avoid::Avoidance;
+pub use cross::Frame;
 pub use hop::Traversal;
 pub use volume::{Medium, Volume};
 pub use bake::Mesh;
@@ -397,7 +399,7 @@ impl crate::Arcade {
         self.navigation
             .as_mut()
             .ok_or("navigation state unavailable")?
-            .query(mesh, &stage.terrain, &self.physics, tick, query)
+            .query(mesh, &stage.terrain, &self.physics, tick, query, &Frame::of(stage))
     }
     pub(crate) fn navigate(
         &mut self,
@@ -414,7 +416,7 @@ impl crate::Arcade {
         self.navigation
             .as_mut()
             .ok_or("navigation state unavailable")?
-            .moves(mesh, &stage.terrain, &self.physics, tick, goals)
+            .travel(mesh, &stage.terrain, &self.physics, tick, goals, &Frame::of(stage))
     }
     /// The level's walk mesh with any runtime rebake applied.
     pub fn walk_mesh<'a>(&'a self, stage: &'a crate::Stage) -> Option<&'a Mesh> {
