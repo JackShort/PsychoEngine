@@ -229,7 +229,10 @@ impl Run{
      inputs:self.inputs.values().flatten().cloned().collect(),ticks:self.state.tick,digest:self.state.digest(),integrity:String::new()};
    r.integrity=fingerprint(&r);r
  }
- pub fn restore(&mut self,r:&Recording)->Result<()>{
+ pub fn restore(&mut self,r:&Recording)->Result<()>{self.restore_observed(r,&mut |_|Ok(()))}
+ /// Restore while a read-only observer sees every committed tick from 0 to the recorded
+ /// tick, in order. It runs before the recording is verified. Trust it only on Ok.
+ pub fn restore_observed(&mut self,r:&Recording,see:&mut dyn FnMut(&Run)->Result<()>)->Result<()>{
     if r.inputs.len()>if self.state.play.is_some(){MAX_TICKS as usize+1024}else{10000}||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
     let mut fresh=self.fork_empty()?;
     fresh.instrument(self.temp.profile.metrics.enabled);
@@ -238,7 +241,9 @@ impl Run{
     }
     fresh.reset(r.seed,r.seat)?;
     for cmd in &r.inputs{fresh.enqueue(cmd.clone())?;}
-    fresh.advance(r.ticks)?;
+    see(&fresh)?;
+    let end=r.ticks.min(fresh.state.limit);
+    while fresh.state.tick<end&&fresh.state.result.is_none(){fresh.step()?;see(&fresh)?;}
     fresh.state.invariant()?;
     if fresh.recording()!=*r{return Err("recording_mismatch".into())}
     *self=fresh; Ok(())

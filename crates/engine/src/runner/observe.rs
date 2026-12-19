@@ -203,7 +203,52 @@ impl<'a> Sampler<'a>{
     }
     pub fn rows(self)->Vec<Value>{self.rows}
 }
-pub(super) fn measure(mut live:Live,id:&str,a:&Value)->Result<Value>{
+/// run.measure. Probes are read during the replay that verifies the stored
+/// recording, so a measurement costs one pass over the ledger. Ticks cannot be
+/// replayed in parallel: each one starts from the state the previous one left.
+pub(super) fn measure(db:&Db,s:&Session,id:&str,a:&Value)->Result<Value>{
+    let (rev,old)=saved(db,s,id)?;
+    let tick=old.recording.ticks;
+    let from=a.int("from",0)?;
+    let to=a.int("to",tick)?;
+    let every=a.int("every",1)?;
+    ensure!(from<=to&&to<=old.horizon.max(tick)&&every>0,"expected a recorded interval and a positive cadence");
+    let probes=probes(&a["probes"])?;
+    let count=(to-from)/every+1;
+    let raw=a.flag("raw");
+    ensure!(count as usize*probes.len()<=300000,"narrow the interval or reduce the cadence");
+    let offset=a.int("start",0)?;
+    let limit=a.int("limit",120)?;
+    ensure!((1..=1000).contains(&limit)&&offset<=count,"limit 1..1000, start must fit in the sampled window");
+    let mut sampler=Sampler::new(&probes,from,every,raw.then_some((offset,limit)));
+    // A reload changes the simulation id. Report the one of the last sampled tick.
+    let mut simulation=String::new();
+    let mut see=|r:&Run|->std::result::Result<(),String>{
+        if r.state.tick>to||!sampler.due(r.state.tick){return Ok(())}
+        sampler.see(r).map_err(|e|format!("{e:#}"))?;
+        if simulation!=r.simulation{simulation=r.simulation.clone()}
+        Ok(())
+    };
+    let mut run=restore(&stored(db),&rev,old.build.as_deref(),old.base_build.as_deref(),&old.recording,false,old.edits,&mut see)?;
+    // A run that was sought back keeps its recorded future. Measure it by stepping on.
+    while run.state.tick<to{
+        let before=run.state.tick;
+        ensure!(run.advance(1).map_err(anyhow::Error::msg)?>before,"run stopped before measurement finished");
+        see(&run).map_err(anyhow::Error::msg)?;
+    }
+    ensure!(sampler.count()==count,"run stopped before measurement finished");
+    let summary=json!(sampler.summary());
+    let last=sampler.last();
+    let rows=sampler.rows();
+    let next=offset+rows.len()as u32;
+    Ok(json!({"run":id,"build":old.build,"revision":rev,"simulation":simulation,"tick":tick,
+        "digest":old.recording.digest,"source":"fixed-step reconstruction","from":from,"to":to,"every":every,"lastSample":last,
+        "experiment":old.origin.is_some(),"summary":summary,"rows":rows,"next":(raw&&next<count).then_some(next)}))
+}
+/// The earlier two-pass measurement: rebuild the run, seek back, replay again.
+/// Kept as the reference the one-pass reader is tested against.
+#[cfg(test)]
+pub(super) fn measure_two_pass(mut live:Live,id:&str,a:&Value)->Result<Value>{
     let r=&mut live.run;
     let tick=r.state.tick;
     let digest=r.state.digest();

@@ -59,7 +59,7 @@ impl Lab {
         lab.put(
             "scene.patch",
             json!({"base":opened["revision"],"ops":[
-                {"op":"game.set","field":"play","value":{"state":{"open":false},"controls":{"move":true}}},
+                {"op":"game.set","field":"play","value":{"sdk":{"version":1},"state":{"open":false},"controls":{"move":true}}},
                 {"op":"game.set","field":"rules","value":"walk"},
                 {"op":"script.set","id":"walk","source":LOGIC},
                 {"op":"terrain.configure","value":{"form":"void","water":"dry"}},
@@ -502,5 +502,129 @@ fn a_stopped_sweep_joins_its_workers_and_a_moved_base_is_refused() -> Result<()>
     lab.put("run.step", json!({"run":base,"expectedTick":3,"ticks":1}))?;
     let moved = sweep::background(&db, &s, &args, &mut |_, _| Ok(()));
     assert!(format!("{:#}", moved.err().unwrap()).contains("base run changed since scheduling"));
+    Ok(())
+}
+/// A run that changed its script at tick 30 and went on to tick 60.
+fn reloaded(lab: &Lab) -> Result<String> {
+    let base = lab.base(30)?;
+    let head = lab.call("session.attach", json!({}))?;
+    let next = lab.put("scene.patch", json!({"base":head["revision"],"ops":[{"op":"script.set","id":"walk","source":LOGIC.replace("*6*f.dt", "*3*f.dt")}]}))?;
+    let swapped = lab.put("run.reload", json!({"run":base,"expectedTick":30,"revision":next["revision"]}))?;
+    assert_eq!(swapped["epochs"].as_array().unwrap().len(), 1);
+    lab.put("run.step", json!({"run":base,"expectedTick":30,"ticks":30}))?;
+    Ok(base)
+}
+#[test]
+fn variants_fork_on_either_side_of_a_code_reload() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = reloaded(&lab)?;
+    let specs = json!([
+        {"name":"tip","inputs":[{"id":"release","action":"input","input":{}}]},
+        {"name":"after","tick":45,"interventions":[{"changes":{"gravity":[0,18,0]}}]},
+        {"name":"at","tick":30},
+        {"name":"before","tick":20,"interventions":[{"tick":25,"changes":{"gravity":[0,-20,0]}}]}
+    ]);
+    let request = |workers: u32| json!({"run":base,"ticks":20,"probes":probes(),"variants":specs,"workers":workers,"persist":true});
+    let one = lab.put("run.sweep", request(1))?;
+    let many = lab.put("run.sweep", request(4))?;
+    assert_eq!(simulation(&one), simulation(&many));
+    let old_revision = lab.call("run.recording", json!({"run":base}))?["recording"]["epochs"][0]["from"].clone();
+    for (spec, row) in specs.as_array().unwrap().iter().zip(many["variants"].as_array().unwrap()) {
+        let name = spec["name"].as_str().unwrap();
+        assert_eq!(row["status"], "completed", "{row}");
+        let (state, measured) = reference(&lab, &base, spec, 60, 20)?;
+        assert_eq!(row["digest"], state["digest"], "{name}");
+        assert_eq!(row["summary"], measured["summary"], "{name}");
+        let mut ours = stored_ledger(&lab, row.text("run")?)?;
+        let mut theirs = stored_ledger(&lab, state.text("run")?)?;
+        ours.as_object_mut().unwrap().remove("version");
+        theirs.as_object_mut().unwrap().remove("version");
+        assert_eq!(ours, theirs, "{name}");
+        let kept = lab.call("run.inspect", json!({"run":row["run"]}))?;
+        assert_eq!(kept["revision"], state["revision"], "{name}");
+        // A fork before the reload runs the old script only.
+        assert_eq!(kept["revision"] == old_revision, name == "before", "{name}");
+        lab.put("run.stop", json!({"run":state["run"],"expectedTick":state["tick"]}))?;
+    }
+    let error = format!("{:#}", lab.put("run.sweep", json!({"run":base,"probes":probes(),"variants":[{"seed":4,"tick":0}]})).unwrap_err());
+    assert!(error.contains("without module changes"), "{error}");
+    Ok(())
+}
+/// run.measure reads its samples during the verifying replay. It must report
+/// exactly what the earlier rebuild, seek and second replay reported.
+#[test]
+fn one_pass_measurement_equals_the_two_pass_reference() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    let s = db.session("ada", &lab.session)?;
+    let mut checked = 0;
+    let mut same = |run: &str, extra: Value| -> Result<()> {
+        let mut a = json!({"run":run,"probes":probes()});
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let old = recover(&db, &s, run, false).and_then(|live| observe::measure_two_pass(live, run, &a));
+        let new = lab.call("run.measure", a.clone());
+        match (old, new) {
+            (Ok(old), Ok(new)) => assert_eq!(old, new, "{a}"),
+            (Err(old), Err(new)) => assert_eq!(format!("{old:#}"), format!("{new:#}"), "{a}"),
+            (old, new) => panic!("{a}: {old:?} vs {new:?}"),
+        }
+        checked += 1;
+        Ok(())
+    };
+    let windows = |tick: u32, horizon: u32| {
+        vec![
+            json!({}),
+            json!({"raw":true}),
+            json!({"raw":true,"start":3,"limit":5}),
+            json!({"every":7}),
+            json!({"from":tick/2}),
+            json!({"from":tick/3,"to":tick/2,"every":3,"raw":true,"limit":1000}),
+            json!({"from":tick,"to":tick}),
+            json!({"from":0,"to":horizon,"every":11,"raw":true}),
+            json!({"from":horizon.saturating_sub(5),"to":horizon}),
+            json!({"from":horizon+1,"to":horizon+2}),
+            json!({"from":4,"to":3}),
+            json!({"every":0}),
+            json!({"raw":true,"limit":0}),
+            json!({"probes":[]}),
+            json!({"probes":[{"field":"/state"},{"field":"/state/open","reduce":"length"}]}),
+        ]
+    };
+    // A plain run past two checkpoint intervals.
+    let plain = lab.base(250)?;
+    for w in windows(250, 250) {
+        same(&plain, w)?;
+    }
+    // Sought back: the recorded future stays measurable.
+    lab.put("run.seek", json!({"run":plain,"expectedTick":250,"tick":130}))?;
+    for w in windows(130, 250) {
+        same(&plain, w)?;
+    }
+    // An experiment with edits at its fork tick, at tick 0 and later.
+    let lab_run = lab.put("run.fork", json!({"run":plain,"expectedTick":130,"tick":0,"experiment":true}))?.text("run")?.to_string();
+    lab.put("run.intervene", json!({"run":lab_run,"expectedTick":0,"changes":{"gravity":[0,3,0]}}))?;
+    lab.put("run.step", json!({"run":lab_run,"expectedTick":0,"ticks":40}))?;
+    lab.put("run.intervene", json!({"run":lab_run,"expectedTick":40,"changes":{"freeze":{"actors":["two"]},"state":{"open":false}}}))?;
+    lab.put("run.step", json!({"run":lab_run,"expectedTick":40,"ticks":90}))?;
+    for w in windows(130, 130) {
+        same(&lab_run, w)?;
+    }
+    // Paused by a script failure at its last valid tick.
+    lab.put("run.intervene", json!({"run":lab_run,"expectedTick":130,"changes":{"state":{"open":true,"fail":140}}}))?;
+    let stopped = lab.put("run.step", json!({"run":lab_run,"expectedTick":130,"ticks":30}))?;
+    assert_eq!(stopped["tick"], 139);
+    assert!(stopped["failure"]["message"].as_str().unwrap().contains("fixture stop"));
+    for w in windows(139, 139) {
+        same(&lab_run, w)?;
+    }
+    // Across a code reload, measured to either side of it.
+    let swapped = reloaded(&lab)?;
+    for w in windows(60, 60) {
+        same(&swapped, w)?;
+    }
+    let before = lab.call("run.measure", json!({"run":swapped,"to":29,"probes":probes()}))?;
+    let after = lab.call("run.measure", json!({"run":swapped,"to":30,"probes":probes()}))?;
+    assert_ne!(before["simulation"], after["simulation"]);
+    assert_eq!(checked, 75);
     Ok(())
 }

@@ -84,9 +84,11 @@ fn stored(db:&Db)->impl Fn(&str,Option<&str>,u32,u8)->Result<Run>+'_{
         project::run(&p,&code,seed,seat)
     }
 }
+/// Sees each committed tick of a verifying replay, from 0 to the recorded tick.
+type Observer<'a>=dyn FnMut(&Run)->std::result::Result<(),String>+'a;
 // A live reload can move the active revision off the build without changing
 // the program needed to reproduce every tick preceding that code epoch.
-fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>)->Result<Run>{
+fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>,see:&mut Observer)->Result<Run>{
     ensure!(r.epochs.len()<=32,"too many code epochs");
     let load=|rev:&str,build:Option<&str>|->Result<Run>{programs(rev,build,r.seed,r.seat)};
     let mut run=load(r.epochs.first().map_or(revision,|e|&e.from),base.or(pin.filter(|_|r.epochs.is_empty())))?;
@@ -100,7 +102,7 @@ fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&
     }
     run.trust_edits(edits).map_err(anyhow::Error::msg)?;
     if profile{run.capture_profiles(timestamp)}
-    run.restore(r).map_err(anyhow::Error::msg)?;
+    run.restore_observed(r,see).map_err(anyhow::Error::msg)?;
     Ok(run)
 }
 fn resume(db:&Db,s:&Session,id:&str)->Result<Live>{recover(db,s,id,false)}
@@ -114,7 +116,7 @@ fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
 }
 fn from_saved(programs:&Loader,rev:String,old:Saved,profile:bool)->Result<Live>{
     let r=&old.recording;
-    let mut run=restore(programs,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits)?;
+    let mut run=restore(programs,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits,&mut |_|Ok(()))?;
     // Profile the committed prefix exactly once. Replaying a saved future and
     // then seeking back would double-count invocations and attribute future marks.
     if !profile&&old.horizon>run.state.tick{
@@ -134,7 +136,7 @@ fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
         build
     };
     let run=if let Some(r)=recording{
-        restore(&stored(db),&rev,build,base,&r,false,vec![])?
+        restore(&stored(db),&rev,build,base,&r,false,vec![],&mut |_|Ok(()))?
     }else{
         let (p,code)=source(db,&rev,build)?;
         project::run(&p,&code,a.int("seed",p.game.seed)?,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
@@ -308,6 +310,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     if op=="state.diff"{return compare(resume(db,s,a.text("left")?)?.run,resume(db,s,a.text("right")?)?.run)}
     if matches!(op,"run.wait"|"run.cancel"|"run.subscribe"|"run.snapshot"|"run.forget"|"run.snapshots"){return journal::dispatch(db,s,op,a)}
     if op=="run.sweep"{return sweep::dispatch(db,s,a)}
+    if op=="run.measure"{return observe::measure(db,s,a.text("run")?,a)}
     let id=a.text("run")?;
     if op=="run.recording"{
         let (rev,r)=saved(db,s,id)?;
@@ -315,7 +318,6 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         return Ok(json!({"recording":r.recording,"patches":r.patches,"revision":rev,"build":r.build,"baseBuild":r.base_build}))
     }
     let live=recover(db,s,id,matches!(op,"play.bindings"|"run.profile"))?;let run=&live.run;
-    if op=="run.measure"{return observe::measure(live,id,a)}
     if op=="run.interventions"{
         let mut v=page(run.interventions().iter().map(|e|json!(e)).collect(),&format!("{id}:{}",live.version),a)?;
         v["tick"]=json!(run.state.tick);v["experiment"]=json!(live.origin.is_some());return Ok(v)
