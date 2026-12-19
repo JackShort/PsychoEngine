@@ -575,3 +575,29 @@ fn skinned_proxy_coverage_tracks_detail_without_losing_coarse_culling_bounds() {
     assert_eq!(volume.bones[0].1.lo, previous.lo);
     assert_eq!(volume.bones[0].1.hi, vec3(16., 1., 0.));
 }
+
+#[test]
+fn static_opaque_parts_are_traced_and_flag_their_proxies() {
+    let p = project(json!([
+        {"id":"still","name":"Still","components":{"Visual":{"kind":"model","asset":"shape","color":"#ff0000"}}},
+        {"id":"driven","name":"Driven","components":{"Driver":{},"Visual":{"kind":"model","asset":"shape"}}},
+        {"id":"glass","name":"Glass","components":{"Visual":{"kind":"model","asset":"shape","opacity":0.5}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "shape");
+    m.visuals.slots = vec![0, 0, 0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let library = plan.trace(&m.visuals, &g, crate::traced::VISUAL_ROWS);
+    // One instance of one model: the driven and the half-opaque parts keep
+    // their box proxies alone.
+    assert_eq!((library.instances.len(), library.models.len()), (1, 1));
+    let flags: Vec<_> = plan.roots.iter().map(|r| r.parts[0].traced.clone()).collect();
+    assert_eq!(flags, [vec![true], vec![false], vec![false]]);
+    assert_eq!(plan.trace(&m.visuals, &g, 0).instances.len(), 0);
+    let _ = plan.trace(&m.visuals, &g, crate::traced::VISUAL_ROWS);
+    plan.extract(&m.visuals, &camera(), 0., true, true, 128, None, |_| None);
+    let still = plan.roots.iter().find(|r| r.id == "still").unwrap().tag as f32;
+    let glows: Vec<_> = plan.proxies.iter().map(|b| (b.min[3] == still, b.max[3] < 0.)).collect();
+    assert!(!glows.is_empty() && glows.iter().all(|&(mine, flagged)| mine == flagged));
+}

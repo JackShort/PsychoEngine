@@ -80,9 +80,6 @@ impl Library {
         self.instances.push(Instance { model, world, tint, emission, tag });
         true
     }
-    pub fn triangles(&self) -> usize {
-        self.models.iter().map(|m| m.triangles).sum()
-    }
 }
 
 /// Rows ready for the occluder buffer, with the instance tree first.
@@ -97,11 +94,6 @@ pub struct Mesh {
     pub refused: usize,
     pub millis: f64,
     pub covered: BTreeSet<u32>,
-}
-impl Mesh {
-    pub fn bytes(&self) -> usize {
-        self.rows.len() * trace::ROW_BYTES
-    }
 }
 /// Lay out `parts` from absolute row `base`: the instance tree, then
 /// every model tree with its escapes rebased.
@@ -283,7 +275,7 @@ mod tests {
         let side = trace::trace(&rows, first, end, vec3(0., 0.5, 0.), Vec3::X, 1e-3, 50.).unwrap();
         assert!(side.tag == 2002 && side.emission == 2. && (side.albedo.x - 0.4).abs() < 2e-3);
         assert!(trace::trace(&rows, first, end, vec3(0., 0.5, 0.), Vec3::Y, 1e-3, 50.).is_none());
-        assert!(mesh.rows.len() * trace::ROW_BYTES == mesh.bytes());
+        assert_eq!(summary(&mesh, mesh.rows.len(), mesh.rows.len(), false, None)["bytes"], mesh.rows.len() * 48);
     }
 
     #[test]
