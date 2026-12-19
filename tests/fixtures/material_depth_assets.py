@@ -1,6 +1,6 @@
 """Write the small original assets that the shading and lighting-depth
 fixtures import: a relief tile (also streamed as virtual tiles and with a
-second layer), a brushed metal sphere and an eye for
+second layer), a brushed metal sphere, an eye and a skin sample for
 tests/fixtures/shading.assets, and a decal surface with its glow for
 tests/fixtures/lighting-depth.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
@@ -190,6 +190,22 @@ def blend_tile():
     return g.glb(quad(1.6), material)
 
 
+def skin_tile():
+    """Skin carrying its own scattering and cavity maps: the left half
+    scatters least and keeps its whole highlight, the right half scatters
+    the family's full distance and keeps a quarter of it."""
+    g = Gltf()
+    c = g.image(png(4, 4, lambda x, y: (200, 150, 130, 255)))
+    rough = g.image(png(4, 4, lambda x, y: (255, 115, 0, 255)))
+    reach = g.image(png(64, 64, lambda x, y: (0 if x < 32 else 255,) * 3 + (255,)))
+    cavity = g.image(png(64, 64, lambda x, y: (255 if x < 32 else 64,) * 3 + (255,)))
+    skin = dict(family="skin", weight=1, roughness=0.45, ior=1.4)
+    material = dict(name="skin-sample", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicRoughnessTexture=dict(index=rough), metallicFactor=0, roughnessFactor=1),
+                    extras=dict(psychoengine=dict(version=1, shading=skin, scattering=dict(index=reach), cavity=dict(index=cavity))))
+    return g.glb(quad(0.5), material)
+
+
 def brushed():
     g = Gltf()
     material = dict(name="brushed", pbrMetallicRoughness=dict(baseColorFactor=[0.92, 0.92, 0.95, 1],
@@ -272,6 +288,7 @@ def main():
         "relief-tile-virtual.glb": (relief_tile_virtual(), dict(visual=True, textureEdge=1024, virtual=True)),
         "blend-tile.glb": (blend_tile(), dict(visual=True)),
         "brushed.glb": (brushed(), dict(visual=True)),
+        "skin-tile.glb": (skin_tile(), dict(visual=True)),
         "eye.glb": (eye(), dict(visual=True, materials=dict(eye=dict(shading=eye_shading)))),
     }
     entries = []

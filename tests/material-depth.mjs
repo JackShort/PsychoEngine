@@ -113,12 +113,12 @@ function pixel(shot,box,camera,point){
   const x=Math.floor((fx-box[0])/(box[2]-box[0])*shot.w),y=Math.floor((fy-box[1])/(box[3]-box[1])*shot.h)
   return x>=0&&y>=0&&x<shot.w&&y<shot.h?y*shot.w+x:-1
 }
-// Pixels of a flat 1.6 m tile centred at `centre` whose texture's u runs
-// from u0 to u1, across most of v.
-function band(shot,box,camera,centre,u0,u1){
+// Pixels of a flat tile `size` metres wide centred at `centre` whose
+// texture's u runs from u0 to u1, across most of v.
+function band(shot,box,camera,centre,u0,u1,size=1.6){
   const out=new Set()
   for(let i=0;i<=40;i++)for(let j=0;j<=40;j++){
-    const k=pixel(shot,box,camera,[centre[0]-.8+1.6*(u0+(u1-u0)*i/40),centre[1],centre[2]-.7+1.4*j/40])
+    const k=pixel(shot,box,camera,[centre[0]+size*(u0-.5+(u1-u0)*i/40),centre[1],centre[2]+size*(.4375*j/20-.4375)])
     if(k>=0)out.add(k)
   }
   return i=>out.has(i)
@@ -201,6 +201,23 @@ export async function material(root,content,compact){
         report:{on:color.report.on.layerBlend,off:color.report.off.layerBlend},
       }
     }
+    // Skin's own maps: the left half scatters a seventh as far as the right
+    // and keeps four times its highlight.
+    {
+      const view={eye:[92,.8,.45],target:[92,.3,0],fov:30,sun:[0,.74,-.67]}
+      const box=[.25,.2,.75,.8]
+      const both=v=>({on:{...view,...v},off:{...view,...v,shading:{skinMaps:false}}})
+      const reach=await grab(page,{},both({debug:19}),box)
+      const spec=await grab(page,{},both({debug:3}),box)
+      const [left,right]=[[.06,.4],[.6,.94]].map(([a,b])=>band(reach,box,view,[92,.3,0],a,b,.5))
+      const blue=(px,i)=>px[3*i+2]
+      const ratio=(shot,name,f)=>mean(shot,name,f,left)/mean(shot,name,f,right)
+      out.skin={
+        reach:{on:ratio(reach,'on',blue),off:ratio(reach,'off',blue),right:mean(reach,'on',blue,right)},
+        highlight:{on:ratio(spec,'on',luma),off:ratio(spec,'off',luma),left:mean(spec,'on',luma,left)},
+        report:{on:reach.report.on.skinMaps,off:reach.report.off.skinMaps},
+      }
+    }
     // Anisotropy: brushed metal under the sun, under a lamp with the sun
     // out, and reflecting its surroundings with the sun behind it.
     const sphere=(x,extra)=>({eye:[x,1,2.6],target:[x,1,0],fov:35,debug:3,...extra})
@@ -267,9 +284,9 @@ export async function material(root,content,compact){
   },{root,client:content,content,width:960,height:540,compact})
   return out
 }
-function verify({virtual,relief,layer,anisotropy,eye},compact){
+function verify({virtual,relief,layer,skin,anisotropy,eye},compact){
   const ratio=(a,b)=>a/b
-  console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},layer:{...layer,report:undefined},
+  console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},layer:{...layer,report:undefined},skin:{...skin,report:undefined},
     anisotropy:{...anisotropy,report:undefined},eye:{...eye,report:undefined,traced:{...eye.traced,report:undefined}}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
   check(virtual.moved>(compact?.03:.07),'Parallax must move a streamed material\'s texture')
   check.equal(virtual.method,compact?'offset':'occlusion')
@@ -295,6 +312,10 @@ function verify({virtual,relief,layer,anisotropy,eye},compact){
   check(layer.right.on>.9&&layer.right.off<.02,'Where its mask is full the second layer must cover the bricks')
   check(layer.mortar>layer.brick+.3,'The second layer must reach into the mortar before the brick tops')
   check(layer.roughness.on<.4&&layer.roughness.off>.7,'The second layer must bring its own roughness')
+  check.equal(skin.report.on.enabled,true)
+  check.equal(skin.report.off.enabled,false)
+  check(skin.reach.right>.05&&Math.abs(skin.reach.on-1/7)<.04&&Math.abs(skin.reach.off-1)<.05,'Skin must scatter as far as its scattering map says')
+  check(skin.highlight.left>.01&&Math.abs(skin.highlight.on-4)<.6&&Math.abs(skin.highlight.off-1)<.1,'Skin must keep as much highlight as its cavity map says')
   check.deepEqual(anisotropy.report.on.lights,['sun','local','environment'])
   check.equal(anisotropy.report.off.enabled,false)
   for(const light of ['sun','lamp']){
