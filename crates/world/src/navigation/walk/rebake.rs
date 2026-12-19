@@ -38,10 +38,10 @@ pub(super) struct Patch {
     worked: u32,
     /// Baked bodies away from their baked pose. None is a disabled body.
     fixed: BTreeMap<String, Option<Pose>>,
-    /// Emptied columns that still wait for their floors.
-    dirty: BTreeSet<usize>,
+    /// Emptied columns that still wait for their floors, by profile order.
+    dirty: BTreeSet<(u8, usize)>,
     /// Columns whose spans offer their generated links again.
-    sources: BTreeSet<usize>,
+    sources: BTreeSet<(u8, usize)>,
     relink: bool,
     layers: BTreeMap<String, Strip>,
     jobs: u32,
@@ -212,7 +212,8 @@ impl Layer {
     ) -> Result<()> {
         let mut floors = vec![];
         c.column(&self.profile, &self.grid, column, &mut Stats::default(), &mut floors)?;
-        if floors.len() > 8 {
+        let walk = self.profile.medium.is_walk();
+        if walk && floors.len() > 8 {
             return Err("more than eight walkable floors in a navigation column".into());
         }
         let mut fresh = vec![];
@@ -230,6 +231,12 @@ impl Layer {
             self.columns[column].push(id);
             fresh.push(id);
             touched.insert(id);
+        }
+        if !walk {
+            for &m in &fresh {
+                self.lattice(c, m, touched)?;
+            }
+            return Ok(());
         }
         let links = &config.links;
         // The bake tests a passage from the lower column of the pair.
@@ -474,29 +481,16 @@ impl Agents {
         let authored = base.config.links.len();
         let stats = layers.values().map(|l| l.stats.clone()).collect::<Vec<_>>();
         let mut touched = layers.keys().map(|k| (k.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>();
-        let mut cleared = BTreeSet::new();
+        let mut cleared = layers.keys().map(|k| (k.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>();
         if !moved.is_empty() {
-            let grid = layers.values().next().ok_or("navigation has no profile")?.grid;
-            let reach = layers.values().map(|l| l.profile.radius + l.profile.padding).fold(0., f32::max)
-                + Vec2::from(grid.spacing).length()
-                + 0.01;
+            let mut rects = vec![];
             for (id, old, new) in moved {
                 let shape = &physics.body(id).ok_or_else(|| format!("missing baked body {id}"))?.shape;
                 let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
                 for pose in [old, new].into_iter().flatten() {
                     footprint(shape, pose, &mut rect)
                 }
-                let [l, n, _, _] = grid.bounds;
-                let index = |v: f32, origin: f32, pitch: f32, count: usize| {
-                    (((v - origin) / pitch).floor() as i64).clamp(0, count as i64 - 1) as usize
-                };
-                if rect[0] - reach <= grid.bounds[2] && rect[2] + reach >= l && rect[1] - reach <= grid.bounds[3] && rect[3] + reach >= n {
-                    let x = [index(rect[0] - reach, l, grid.spacing[0], grid.width), index(rect[2] + reach, l, grid.spacing[0], grid.width)];
-                    let z = [index(rect[1] - reach, n, grid.spacing[1], grid.height), index(rect[3] + reach, n, grid.spacing[1], grid.height)];
-                    for row in z[0]..=z[1] {
-                        cleared.extend((x[0]..=x[1]).map(|col| row * grid.width + col));
-                    }
-                }
+                rects.push(rect);
                 match new {
                     Some(pose) => fixed.insert(id.to_string(), pose),
                     None => fixed.remove(id),
@@ -510,26 +504,45 @@ impl Agents {
             if !patch.busy() {
                 patch.jobs += 1;
             }
-            for (name, layer) in layers.iter_mut() {
-                layer.clear(&cleared, authored, touched.get_mut(name).unwrap());
-                if layer.profile.traversal.generates() {
+            for (ordinal, (name, layer)) in layers.iter_mut().enumerate() {
+                let grid = layer.grid;
+                let [l, n, r, b] = grid.bounds;
+                // Far enough that every passage the body can touch has an
+                // end in a cleared column.
+                let reach = layer.profile.radius + layer.profile.padding + Vec2::from(grid.spacing).length() + 0.01;
+                let set = cleared.get_mut(name).unwrap();
+                let index = |v: f32, origin: f32, pitch: f32, count: usize| {
+                    (((v - origin) / pitch).floor() as i64).clamp(0, count as i64 - 1) as usize
+                };
+                for rect in &rects {
+                    if rect[0] - reach > r || rect[2] + reach < l || rect[1] - reach > b || rect[3] + reach < n {
+                        continue;
+                    }
+                    let x = [rect[0] - reach, rect[2] + reach].map(|v| index(v, l, grid.spacing[0], grid.width));
+                    let z = [rect[1] - reach, rect[3] + reach].map(|v| index(v, n, grid.spacing[1], grid.height));
+                    for row in z[0]..=z[1] {
+                        set.extend((x[0]..=x[1]).map(|col| row * grid.width + col));
+                    }
+                }
+                layer.clear(set, authored, touched.get_mut(name).unwrap());
+                let ordinal = ordinal as u8;
+                patch.dirty.extend(set.iter().map(|&c| (ordinal, c)));
+                if layer.profile.medium.is_walk() && layer.profile.traversal.generates() {
                     // A generated link runs straight along one grid axis.
-                    for &c in &cleared {
-                        patch.sources.insert(c);
+                    for &c in set.iter() {
+                        patch.sources.insert((ordinal, c));
                         for (axis, (dx, dz)) in [(1, 0), (0, 1)].into_iter().enumerate() {
-                            let far = layer.scan(axis).1;
-                            for k in 1..=far {
-                                patch.sources.extend(layer.grid.offset(c, dx * k, dz * k));
-                                patch.sources.extend(layer.grid.offset(c, -dx * k, -dz * k));
+                            for k in 1..=layer.scan(axis).1 {
+                                for side in [layer.grid.offset(c, dx * k, dz * k), layer.grid.offset(c, -dx * k, -dz * k)] {
+                                    patch.sources.extend(side.map(|c| (ordinal, c)));
+                                }
                             }
                         }
                     }
                 }
             }
-            patch.dirty.extend(cleared.iter().copied());
             patch.relink = true;
         }
-        let mut rebuilt = BTreeSet::new();
         if patch.busy() && patch.worked != self.tick {
             patch.worked = self.tick;
             let index = physics.query_index_where(|id, _, _| fixed.contains_key(id));
@@ -550,35 +563,35 @@ impl Agents {
             let mut room = MAX_CELLS.saturating_sub(layers.values().map(|l| l.spans.len()).sum());
             let mut left = budget;
             while left > 0
-                && let Some(column) = patch.dirty.pop_first()
+                && let Some((ordinal, column)) = patch.dirty.pop_first()
             {
                 left -= 1;
                 patch.columns += 1;
-                rebuilt.insert(column);
-                for (name, layer) in layers.iter_mut() {
-                    let c = context(layer);
-                    layer.rebuild(&c, &base.config, column, &mut room, touched.get_mut(name).unwrap())?;
-                }
+                let (name, layer) = layers.iter_mut().nth(ordinal as usize).ok_or("navigation patch names a missing profile")?;
+                cleared.get_mut(name).unwrap().insert(column);
+                let c = context(layer);
+                layer.rebuild(&c, &base.config, column, &mut room, touched.get_mut(name).unwrap())?;
             }
             while left > 0
                 && patch.dirty.is_empty()
-                && let Some(column) = patch.sources.pop_first()
+                && let Some((ordinal, column)) = patch.sources.pop_first()
             {
                 left -= 1;
-                for (name, layer) in layers.iter_mut() {
-                    let c = context(layer);
-                    layer.reoffer(&c, &base.config, column, touched.get_mut(name).unwrap())?;
-                }
+                let (name, layer) = layers.iter_mut().nth(ordinal as usize).ok_or("navigation patch names a missing profile")?;
+                let c = context(layer);
+                layer.reoffer(&c, &base.config, column, touched.get_mut(name).unwrap())?;
             }
             if patch.dirty.is_empty() && patch.sources.is_empty() && patch.relink {
                 patch.relink = false;
                 for (name, layer) in layers.iter_mut() {
+                    if !layer.profile.medium.is_walk() {
+                        continue;
+                    }
                     let c = context(layer);
                     layer.relink(&c, &base.config, touched.get_mut(name).unwrap())?;
                 }
             }
         }
-        cleared.extend(rebuilt);
         let changed = touched.values().any(|set| !set.is_empty());
         if changed {
             patch.epoch += 1;
@@ -589,7 +602,7 @@ impl Agents {
             let set = &touched[name];
             if !set.is_empty() || patch.layers.contains_key(name) {
                 layer.index();
-                layer.strip(patch.layers.entry(name.clone()).or_default(), authored, set, &cleared);
+                layer.strip(patch.layers.entry(name.clone()).or_default(), authored, set, &cleared[name]);
                 if patch.busy() {
                     layer.unmerge()
                 } else {

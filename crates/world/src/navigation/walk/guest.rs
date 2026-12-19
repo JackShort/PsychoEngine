@@ -118,6 +118,9 @@ impl Page<'_, '_> {
         if p.wade_depth.is_some() {
             flags |= w::NAV_WADE
         }
+        if !p.medium.is_walk() {
+            flags |= w::NAV_VOLUME
+        }
 
         Ok(w::NavProfile {
             version: w::NAV_VERSION,

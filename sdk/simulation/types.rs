@@ -189,6 +189,8 @@ pub const NAV_BIDIRECTIONAL:u32=128;
 pub const NAV_RIDE:u32=256;
 pub const NAV_DOCKED_FROM:u32=512;
 pub const NAV_DOCKED_TO:u32=1024;
+// A profile that flies or swims. Its cells are open poses, not floors.
+pub const NAV_VOLUME:u32=2048;
 pub const NAV_PASSAGE:u32=1;
 pub const NAV_DOOR:u32=2;
 pub const NAV_PLATFORM:u32=3;

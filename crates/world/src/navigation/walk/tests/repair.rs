@@ -4,7 +4,7 @@ use super::travel::{goals, journey, ring, walker};
 use super::*;
 
 /// Everything a bake decides, with span IDs replaced by column and rank.
-fn shape(m: &Mesh) -> Vec<String> {
+pub(super) fn shape(m: &Mesh) -> Vec<String> {
     let mut rows = vec![];
     for (name, l) in &m.layers {
         let key = |k: Cell| {
@@ -42,7 +42,7 @@ fn shape(m: &Mesh) -> Vec<String> {
     rows
 }
 #[track_caller]
-fn same(a: Vec<String>, b: Vec<String>) {
+pub(super) fn same(a: Vec<String>, b: Vec<String>) {
     let (x, y): (BTreeSet<_>, BTreeSet<_>) = (a.iter().collect(), b.iter().collect());
     let only = |p: &BTreeSet<&String>, q: &BTreeSet<&String>| {
         p.difference(q).take(6).map(|s| s.chars().take(700).collect::<String>()).collect::<Vec<_>>()
@@ -51,7 +51,7 @@ fn same(a: Vec<String>, b: Vec<String>) {
 }
 /// Step an idle follower set until the repair is finished. Every tick the
 /// cache must equal the patch applied to the bake, as a restore would do.
-fn settle(m: &Mesh, t: &Terrain, p: &Physics, agents: &mut Agents, tick: &mut u32) -> u32 {
+pub(super) fn settle(m: &Mesh, t: &Terrain, p: &Physics, agents: &mut Agents, tick: &mut u32) -> u32 {
     let mut most = 0;
     for _ in 0..4000 {
         *tick += 1;
@@ -67,7 +67,7 @@ fn settle(m: &Mesh, t: &Terrain, p: &Physics, agents: &mut Agents, tick: &mut u3
     }
     panic!("rebake did not finish: {}", agents.summary());
 }
-fn teleport(p: &mut Physics, id: &str, at: Point, turn: f32) {
+pub(super) fn teleport(p: &mut Physics, id: &str, at: Point, turn: f32) {
     let q = glam::Quat::from_rotation_y(turn).to_array();
     p.apply(id, BodyAction::Teleport { translation: at, rotation: q }).unwrap();
 }

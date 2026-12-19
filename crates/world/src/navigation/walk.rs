@@ -27,12 +27,14 @@ mod rebake;
 #[cfg(any(test, feature = "compiler"))]
 mod regions;
 mod search;
+mod volume;
 #[cfg(any(test, feature = "compiler"))]
 pub use proof::{Action, Proof};
 #[cfg(test)]
 mod tests;
 pub use avoid::Avoidance;
 pub use hop::Traversal;
+pub use volume::{Medium, Volume};
 pub use bake::Mesh;
 pub use drive::{Agents, Goal};
 pub use search::{Check, Request, Ticket};
@@ -125,6 +127,11 @@ pub struct Profile {
     /// Jumps, drops and climbs this agent can make, and which are generated.
     #[serde(skip_serializing_if = "Traversal::is_default")]
     pub traversal: Traversal,
+    /// Walk on floors, or move through a volume of air or water.
+    #[serde(skip_serializing_if = "Medium::is_walk")]
+    pub medium: Medium,
+    #[serde(skip_serializing_if = "Volume::is_default")]
+    pub volume: Volume,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -140,6 +147,8 @@ impl Default for Profile {
             layer: 1,
             mask: u32::MAX,
             traversal: Traversal::default(),
+            medium: Medium::Walk,
+            volume: Volume::default(),
         }
     }
 }
@@ -157,6 +166,9 @@ impl Profile {
             || self.wade_depth.is_some_and(|n| !(0.0..=100.).contains(&n))
         {
             return Err("expected radius 0.025–5 m, height ≥ diameter through 12 m, stepHeight 0–2 m, maxSlopeDegrees 0–80, padding 0–0.5 m, supportRadius 0 through radius, wadeDepth 0–100 m and a nonzero layer".into());
+        }
+        if !self.medium.is_walk() {
+            self.volume.validate()?;
         }
         self.traversal.validate()
     }
@@ -187,7 +199,12 @@ impl Profile {
     /// tested against the step limit at every portal, not treated as a wall.
     fn shape(&self) -> (Shape, f32) {
         let radius = self.radius + self.padding;
-        let step = self.step_height.min((self.height - 2. * radius).max(0.));
+        // A body in a volume has no feet to lift over a step.
+        let step = if self.medium.is_walk() {
+            self.step_height.min((self.height - 2. * radius).max(0.))
+        } else {
+            0.
+        };
         let half_height = ((self.height + self.padding - step) * 0.5 - radius).max(0.);
         (
             Shape::Capsule {
@@ -298,8 +315,15 @@ impl Config {
         }
         self.avoidance.validate()?;
         let grid = bake::Grid::new(self);
-        if grid.width > 1024 || grid.height > 1024 || grid.count() * self.profiles.len() > MAX_CELLS
-        {
+        let cells = self
+            .profiles
+            .values()
+            .map(|p| {
+                let grid = bake::Grid::of(self, p);
+                grid.count() * if p.medium.is_walk() { 1 } else { p.volume.levels() }
+            })
+            .sum::<usize>();
+        if grid.width > 1024 || grid.height > 1024 || cells > MAX_CELLS {
             return Err(
                 "navigation exceeds 65536 grid cells across profiles or 1024 along an axis".into(),
             );

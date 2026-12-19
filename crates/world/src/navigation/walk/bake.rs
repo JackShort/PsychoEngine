@@ -11,9 +11,16 @@ pub(super) struct Grid {
 }
 impl Grid {
     pub fn new(c: &Config) -> Self {
+        Self::sized(c, c.cell)
+    }
+    /// A volume profile keeps its own, usually coarser, lattice.
+    pub fn of(c: &Config, p: &Profile) -> Self {
+        Self::sized(c, if p.medium.is_walk() { c.cell } else { p.volume.cell })
+    }
+    fn sized(c: &Config, cell: f32) -> Self {
         let [x, z, r, b] = c.bounds;
-        let width = ((r - x) / c.cell).ceil() as usize;
-        let height = ((b - z) / c.cell).ceil() as usize;
+        let width = (((r - x) / cell).ceil() as usize).max(1);
+        let height = (((b - z) / cell).ceil() as usize).max(1);
         Self {
             width,
             height,
@@ -51,14 +58,14 @@ impl Grid {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Stats {
-    samples: usize,
+    pub samples: usize,
     slope: usize,
     submerged: usize,
-    boundary: usize,
+    pub boundary: usize,
     ledge: usize,
-    blocked: usize,
+    pub blocked: usize,
     headroom: usize,
-    void: usize,
+    pub void: usize,
     pub accepted: usize,
     pub connections: usize,
     pub portals: usize,
@@ -121,12 +128,18 @@ impl Layer {
             .map(|p| p.0)
     }
     pub fn height_tolerance(&self) -> f32 {
+        if !self.profile.medium.is_walk() {
+            return self.profile.reach();
+        }
         let normal = self.profile.floor_normal();
         let grade = (1. - normal * normal).max(0.).sqrt() / normal;
         (0.5 * Vec2::from(self.grid.spacing).length() * grade + 0.06)
             .max(self.profile.step_height + 0.06)
     }
     pub fn links_in_scope(&self, link: &Link) -> std::result::Result<[Cell; 2], String> {
+        if !self.profile.medium.is_walk() {
+            return Err("walkOnly".into());
+        }
         if link.width < 2. * (self.profile.radius + self.profile.padding) {
             return Err("insufficientWidth".into());
         }
@@ -247,10 +260,10 @@ impl Mesh {
                 })
             });
         let water = crate::water::Field::new(terrain, water_y, None);
-        let grid = Grid::new(config);
         let mut layers = BTreeMap::new();
         let mut count = 0;
         for (name, profile) in &config.profiles {
+            let grid = Grid::of(config, profile);
             let mut layer = Layer {
                 grid,
                 profile: profile.clone(),
@@ -274,8 +287,17 @@ impl Mesh {
             };
             context.floors(&mut layer, MAX_CELLS - count)?;
             count += layer.spans.len();
-            layer.connect(&context, config)?;
-            layer.merge();
+            if profile.medium.is_walk() {
+                layer.connect(&context, config)?;
+                layer.merge();
+            } else {
+                let mut seen = BTreeSet::new();
+                for cell in 0..layer.spans.len() as Cell {
+                    layer.lattice(&context, cell, &mut seen)?;
+                }
+                layer.links = config.links.iter().map(|_| Err("walkOnly".into())).collect();
+                layer.index();
+            }
             layers.insert(name.clone(), layer);
         }
         Ok(Self {
@@ -424,7 +446,7 @@ impl Context<'_> {
                 if layer.spans.len() >= limit {
                     return Err("navigation exceeds 65536 walkable floor spans".into());
                 }
-                if layer.columns[column].len() >= 8 {
+                if p.medium.is_walk() && layer.columns[column].len() >= 8 {
                     return Err("more than eight walkable floors in a navigation column".into());
                 }
                 let slot = layer.spans.len() as u32;
@@ -452,6 +474,9 @@ impl Context<'_> {
         stats: &mut Stats,
         floors: &mut Vec<(Point, Point, String)>,
     ) -> Result<()> {
+        if !p.medium.is_walk() {
+            return self.stack(p, grid, column, stats, floors);
+        }
         let t = self.terrain;
         let r = p.radius + p.padding;
         let floor_y = p.floor_normal();

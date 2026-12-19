@@ -291,6 +291,9 @@ impl Layer {
         })
     }
     pub fn merge(&mut self) {
+        if !self.profile.medium.is_walk() {
+            return;
+        }
         let [dx, dz] = self.grid.spacing;
         // Column by column, highest floor first: the order the bake numbers
         // its spans in, and one that a repaired mesh still has.

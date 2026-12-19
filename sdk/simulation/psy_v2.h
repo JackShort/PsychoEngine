@@ -111,6 +111,7 @@ static inline uint32_t psy_key(const char *utf8) {
 #define PSY_NAV_RIDE 256u
 #define PSY_NAV_DOCKED_FROM 512u
 #define PSY_NAV_DOCKED_TO 1024u
+#define PSY_NAV_VOLUME 2048u
 #define PSY_NAV_PASSAGE 1u
 #define PSY_NAV_DOOR 2u
 #define PSY_NAV_PLATFORM 3u

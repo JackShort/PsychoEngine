@@ -171,7 +171,12 @@ impl Agent {
         let changed = self.track.navigation_revision != v.revision;
         self.track.navigation_revision.clone_from(&v.revision);
         self.track.expansions = 0;
-        let shift = dist(at, self.last);
+        // A body in a volume also makes progress straight up or down.
+        let shift = if v.profile().medium.is_walk() {
+            dist(at, self.last)
+        } else {
+            (Vec3::from(at) - Vec3::from(self.last)).length()
+        };
         let jump = shift > self.goal.speed / crate::HZ as f32 * 1.4 + 0.2;
         if self.track.phase == Phase::Ground {
             if self.route.is_some() && jump {
@@ -293,6 +298,16 @@ impl Agent {
         let pose = v.physics.pose(v.actor.as_deref().unwrap()).unwrap();
         let threshold = (self.goal.speed / crate::HZ as f32 * 0.26).clamp(0.002, 0.035);
         let height_tol = v.layer.height_tolerance();
+        let volume = !profile.medium.is_walk();
+        // On a floor a point is reached in plan, within a height band. In a
+        // volume it is reached in space.
+        let reached = |p: Point, tolerance: f32| {
+            if volume {
+                (Vec3::from(at) - Vec3::from(p)).length() <= tolerance
+            } else {
+                dist(at, p) <= tolerance && (at[1] - p[1]).abs() <= height_tol
+            }
+        };
         let mut target = self.goal.to;
         self.track.status = "moving".into();
         self.track.link = None;
@@ -440,7 +455,7 @@ impl Agent {
                     self.track.status = "departing".into();
                 }
             }
-            if dist(at, next) <= threshold && (at[1] - next[1]).abs() <= height_tol {
+            if reached(next, threshold) {
                 if self.track.phase == Phase::Depart {
                     // The deck can keep moving and blockers can move ahead
                     // during a ride. Recheck the land-side suffix on exit.
@@ -457,19 +472,19 @@ impl Agent {
             break;
         }
         let last = self.track.index >= path.cells.len();
-        if last
-            && dist(at, target) <= self.goal.acceptance
-            && (at[1] - target[1]).abs() <= height_tol
-            && pose.grounded
-        {
+        if last && reached(target, self.goal.acceptance) && (volume || pose.grounded) {
             self.track.next = None;
             self.track.status = "arrived".into();
             self.steer.free = false;
             return Ok(stationary());
         }
         self.track.next = Some(target);
-        let delta = horizontal(target) - horizontal(at);
         let speed = self.goal.speed / crate::HZ as f32;
+        if volume {
+            let d = (Vec3::from(target) - Vec3::from(at)).clamp_length_max(speed);
+            return Ok(hop::controller(profile, d.to_array()));
+        }
+        let delta = horizontal(target) - horizontal(at);
         let d = delta.clamp_length_max(speed);
         Ok(profile.controller([d.x, 0., d.y]))
     }
