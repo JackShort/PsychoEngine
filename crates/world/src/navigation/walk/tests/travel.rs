@@ -229,6 +229,31 @@ fn a_walker_steers_around_a_body_it_does_not_control() {
     assert_eq!(m.revision, Mesh::bake(&open(), &t, -2., &p).unwrap().revision);
 }
 
+#[test]
+fn a_gap_between_resting_bodies_opens_only_where_cell_centres_fit() {
+    // Two bodies at rest stand 1.56 m apart in an opening, as arrived
+    // followers on a ring do. The 0.96 m between them fits the 0.6 m body,
+    // but a cell centre must stay radius plus padding clear of both.
+    let t = flat();
+    let mut p = Physics::default();
+    wall(&mut p, "north", BodyKind::Static, [0., 1., -2.75], [0.1, 1., 1.25]);
+    wall(&mut p, "south", BodyKind::Static, [0., 1., 2.75], [0.1, 1., 1.25]);
+    walker(&mut p, "hero", -4.25, 0.);
+    walker(&mut p, "a", 0., -0.78);
+    walker(&mut p, "b", 0., 0.78);
+    let ask = |cell: f32| {
+        let mut c = open();
+        c.cell = cell;
+        let m = Mesh::bake(&c, &t, -2., &p).unwrap();
+        m.route(&t, &p, &parse(json!({"actor":"hero","to":[4.25,0,0]})), MAX_EXPANSIONS).unwrap()
+    };
+    let coarse = ask(0.5);
+    assert_eq!(coarse["reachable"], false, "{coarse}");
+    assert!(matches!(coarse["blocked"]["body"].as_str(), Some("a" | "b")), "{coarse}");
+    let fine = ask(0.25);
+    assert_eq!(fine["reachable"], true, "{fine}");
+}
+
 /// Run with `cargo test --release -p world --features compiler --lib measure_ -- --ignored --nocapture`.
 #[test]
 #[ignore = "wall-clock measurement"]
