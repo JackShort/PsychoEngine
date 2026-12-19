@@ -216,9 +216,10 @@ impl Stages {
                 list.extend([
                     tex(1, &s.shadow[0].view),
                     tex(2, &s.shadow[1].view),
+                    tex(37, &s.distant.image.view),
                     sample(3, &p.shadow_filter),
                     buf(28, &t.lights),
-                    buf(29, &t.tiles),
+                    buf(29, &t.cluster_words),
                     buf(6, &t.buffers[last]),
                     tex(8, &s.noise),
                     tex(11, &s.materials.maps[1]),

@@ -26,7 +26,8 @@ use morph::{MorphRows, Shapes};
 #[cfg(any(test, target_arch = "wasm32"))]
 #[path = "diagnostics/visual.rs"]
 mod diagnostics;
-#[cfg(any(test, target_arch = "wasm32"))]
+// Read by the frame diagnostics, which exist only in the WebAssembly player.
+#[cfg(target_arch = "wasm32")]
 pub(crate) use diagnostics::{MeasuredBatch, PosedJoint, VertexPayload};
 
 #[repr(C)]
@@ -439,6 +440,10 @@ struct Stats {
     triangles: usize,
     shadow: usize,
     transparent: usize,
+    /// Visible glass pieces in the transparent batch.
+    refractive: usize,
+    /// Those with a rough layer, which read blurred levels of the scene.
+    frosted: usize,
     families: [usize;7],
     skinned: usize,
     logical_joints: usize,
@@ -466,6 +471,13 @@ struct Planner {
     keys: Vec<Key>,
     opaque: Batch,
     shadow: Batch,
+    /// Casters of the two distant sun cascades: parts within `reach`
+    /// metres of `focus`. A zero reach leaves the layer empty.
+    distant: [Batch; 2],
+    focus: Vec3,
+    reach: [f32; 2],
+    /// The near and far pair also takes casters this close to the focus.
+    pair: f32,
     transparent: Batch,
     instances: Vec<Object>,
     joints: Vec<Joint>,
@@ -578,6 +590,10 @@ impl Planner {
             keys: std::mem::take(&mut stream.keys),
             opaque: Batch::default(),
             shadow: Batch::default(),
+            distant: Default::default(),
+            focus: Vec3::ZERO,
+            reach: [0.; 2],
+            pair: 0.,
             transparent: Batch::default(),
             instances: vec![],
             joints: vec![],
@@ -767,7 +783,9 @@ impl Planner {
                 let visible = sight.visible(center, r + travel + 0.05);
                 let last_high=part.high;
                 let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
-                let shadow = part.casts && sight.distance(center) <= 140. + r + travel;
+                let away = center.distance(self.focus);
+                let shadow = part.casts && (sight.distance(center) <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
+                let distant = self.reach.map(|reach| part.casts && reach > 0. && away <= reach + r + travel);
                 if let Some(detail) = &model.detail {
                     let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
                     let force=binding.is_some_and(|s|s.force_fine());
@@ -891,7 +909,7 @@ impl Planner {
                             push(b, volume.coverage,Some(volume.rest))
                         }
                     }
-                    if !visible && !shadow {
+                    if !visible && !shadow && distant == [false; 2] {
                         self.stats.culled += 1;
                         continue;
                     }
@@ -919,6 +937,13 @@ impl Planner {
                     let meta=self.streams.write(&mut self.morphs,binding,
                         if part.high{gpu.detail_base}else{model.vertex_base},
                         part.high,morph,reset||last_high!=part.high);
+                    let thickness = if transmission > 0. {
+                        let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
+                        let world = size * vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
+                        0.25 * world.min_element().clamp(0., 1.)
+                    } else {
+                        0.
+                    };
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),
@@ -928,7 +953,10 @@ impl Planner {
                             response.roughness,
                             response.metallic,
                             repeat,
-                            if response.blend { 1. } else { 0. },
+                            // Glass adds its thinnest extent in metres, for
+                            // refraction: a quarter per metre keeps the
+                            // blend flag readable on either side of one half.
+                            if response.blend { 1. } else { 0. } + thickness,
                         ),
                         meta: [
                             root.tag,
@@ -954,6 +982,8 @@ impl Planner {
                         if response.blend || opacity < 0.9999 || transmission > 0. {
                             self.transparent.pending.push(item);
                             self.stats.transparent += 1;
+                            self.stats.refractive += usize::from(shading.family as usize == 2);
+                            self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
                             self.jobs.submit(job,self.instances.len(),matrix);
                             self.instances.push(object);
@@ -1002,6 +1032,11 @@ impl Planner {
                             object,
                         });
                         self.stats.shadow += 1;
+                    }
+                    for layer in 0..2 {
+                        if distant[layer] {
+                            self.distant[layer].pending.push(Pending { start, count, distance, object });
+                        }
                     }
                 }
                 part.drawn = visible;
@@ -1056,6 +1091,9 @@ impl Planner {
         self.opaque.compile(&mut self.instances, false);
         self.transparent.compile(&mut self.instances, true);
         self.shadow.compile(&mut self.instances, false);
+        for layer in &mut self.distant {
+            layer.compile(&mut self.instances, false);
+        }
     }
 }
 pub struct Visuals {
@@ -1130,7 +1168,9 @@ impl Visuals {
             d,
             "visual instances",
             B::VERTEX | B::COPY_DST,
-            pieces * 2 * std::mem::size_of::<Object>(),
+            // A piece can be drawn once to the view and once to each of the
+            // sun's caster lists: the near pair and two distant cascades.
+            pieces * 4 * std::mem::size_of::<Object>(),
         );
         let joints = empty(
             d,
@@ -1326,8 +1366,34 @@ impl Visuals {
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
     }
-    pub fn has_transparent(&self) -> bool {
-        !self.planner.transparent.draws.is_empty()
+    /// Whether the last update put glass in view, which is when the
+    /// transparent pass needs a copy of the opaque scene to refract.
+    pub fn refractive(&self) -> bool {
+        self.planner.stats.refractive > 0
+    }
+    /// Whether any of that glass is rough.
+    pub fn frosted(&self) -> bool {
+        self.planner.stats.frosted > 0
+    }
+    /// Where the distant sun cascades are centred and how far from there
+    /// each one collects casters. Applies from the next `update`.
+    pub fn shadow_range(&mut self, focus: Vec3, pair: f32, reach: [f32; 2]) {
+        self.planner.focus = focus;
+        self.planner.pair = pair;
+        self.planner.reach = reach;
+    }
+    /// Casters of one distant sun cascade.
+    pub fn draw_distant(&self, p: &mut wgpu::RenderPass<'_>, layer: usize) {
+        let batch = &self.planner.distant[layer];
+        if batch.draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in &batch.draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
     }
     pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
         if !shadow&&!transparent&&let Some(c)=&self.cuts{

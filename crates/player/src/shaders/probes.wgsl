@@ -119,7 +119,7 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     let p=o+d*h.d;
     let ndl=sat(dot(f.sun.xyz,h.n));
     var sun=vec3f(0.);
-    if ndl>0.{sun=sunlight()*ndl*umbra(p,h.n,false)*cloud_shadow(p);}
+    if ndl>0.{sun=sunlight()*ndl*umbra(p,h.n,false,vec2f(0.))*cloud_shadow(p);}
     var incident=(sun+lamps(p,h.n))*.31831;
     if f.settings.w!=1u&&f.counts.w>0u{
         incident+=min(vec3f(3.1),bounce(p,h.n))*.78;

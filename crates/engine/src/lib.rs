@@ -36,6 +36,7 @@ pub mod image;
 pub mod fab;
 pub mod assets;
 pub mod surfaces;
+pub mod ktx;
 pub mod actors;
 pub mod fbx;
 pub mod prototype;

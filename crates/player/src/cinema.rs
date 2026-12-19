@@ -47,8 +47,8 @@ impl Film {
 impl Renderer {
     #[wasm_bindgen(js_name = filmPartialLights)]
     pub fn film_partial_lights(&self) -> String {
-        let partial = self.steady.transport.coverage.partial();
-        if partial == 0 { return String::new(); }
+        let partial = &self.steady.transport.clusters.partial;
+        if partial.is_empty() { return String::new(); }
         let ids = self.steady.lamps.film_slots(partial).collect::<Vec<_>>();
         serde_json::to_string(&ids).unwrap()
     }

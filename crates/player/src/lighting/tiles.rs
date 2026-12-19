@@ -39,12 +39,15 @@ impl Coverage {
             }
         }
     }
+    #[cfg(test)]
     pub fn partial(&self) -> u64 {
         self.accepted & self.rejected
     }
+    #[cfg(test)]
     pub fn omitted(&self) -> u64 {
         self.rejected & !self.accepted
     }
+    #[cfg(test)]
     pub fn indices(mask: u64) -> Vec<u32> {
         (0..64).filter(|&k| mask & (1u64 << k) != 0).collect()
     }

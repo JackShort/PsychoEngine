@@ -109,12 +109,13 @@ The player has three quality tiers. Standard and Compact are the two profiles th
 |---|---|---|---|
 | Material arrays | 512 px | 256 px | 256 px |
 | Optional 1K and 2K detail, photographed sky | Yes | No | No |
-| Sun cascades, two maps | 2048² | 1024² | 768² |
+| Sun cascades, two maps and the distant ones | 2048² | 1024² | 768² |
 | Volumetric fog grid | 120 × 68 × 48 | 72 × 40 × 32 | 48 × 28 × 24 |
 | Internal resolution | Host scale | Host scale | Host scale, at most 0.8 and 960 × 540 pixels |
 | Bokeh depth of field, motion blur | Yes | Yes | No. Targets shrink to one texel |
 | Bloom, auto exposure, grade | Yes | Yes | Yes |
 | SSR, cloud, fog and GI step counts | Standard | Compact | Compact |
+| [Lighting depth](lighting-depth.md) profile | Standard | Compact | Compact |
 | Host frame rate target | 60 Hz | 30 Hz | 30 Hz |
 
 Mobile sets the same shader flag as Compact, so it adds no shader variant and compiles nothing extra. When a tier has no lens effects, the frame renders as it would for a game without a camera lens: the depth of field and motion blur passes never run, and the shader's inexpensive focus blur remains.

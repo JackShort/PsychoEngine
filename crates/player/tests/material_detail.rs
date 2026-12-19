@@ -46,7 +46,9 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
             assert_eq!(sampled.contains(&36), enabled && layer, "{}", entry.name);
             assert!(sampled.len() <= 16, "{} reached {:?}", entry.name, sampled);
             if entry.name == "surface" {
-                assert_eq!(sampled.len(), if enabled { 10 } else { 8 });
+                // Includes the distant sun cascade array at binding 37.
+                assert!(sampled.contains(&37));
+                assert_eq!(sampled.len(), if enabled { 11 } else { 9 });
             }
         }
     }

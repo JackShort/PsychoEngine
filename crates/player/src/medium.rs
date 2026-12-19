@@ -63,7 +63,7 @@ impl Grid {
                     tex(25, &shadow[1].view),
                     buf(13, &t.acceleration),
                     buf(28, &t.lights),
-                    buf(29, &t.tiles),
+                    buf(29, &t.cluster_words),
                     tex(30, &self.scatter[i]),
                     tex(32, &self.scatter[1 - i]),
                     tex(33, &local.image.view),
