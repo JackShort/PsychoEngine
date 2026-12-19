@@ -619,6 +619,12 @@ impl Runtime {
             scene.atmosphere(q,field,scripted,incident);
         }
     }
+    /// Whether an installed pass reads local lights, and so the plugin
+    /// copy of the local shadow atlas.
+    pub(super) fn reads_local_lights(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.lighting.is_some())
+            && self.packages.iter().flat_map(|item| &item.passes).any(|pass| pass.spec.lighting.is_some_and(|l| l.local))
+    }
     pub(super) fn lighting_changed(&mut self) {
         if let Some(host)=&mut self.host {
             host.reload |= host.lighting.is_some();

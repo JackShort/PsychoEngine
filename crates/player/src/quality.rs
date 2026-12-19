@@ -13,6 +13,13 @@ pub const DECALS: u32 = 32;
 /// Diffuse light on skin spreads under the surface in a screen pass.
 pub const SUBSURFACE: u32 = 64;
 pub const STRANDS: u32 = 128;
+/// Mapped local lights with a source size widen their edges with distance
+/// from the caster.
+pub const LOCAL_SOFT: u32 = 256;
+/// Rectangle and tube lights shade as areas instead of points.
+pub const AREA_LIGHTS: u32 = 512;
+/// Mapped local lights read the shadow atlas instead of proxies.
+pub const LOCAL_MAPS: u32 = 1024;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -27,6 +34,9 @@ pub struct Overrides {
     pub decals: Option<bool>,
     pub subsurface: Option<bool>,
     pub strands: Option<bool>,
+    pub local_soft_shadows: Option<bool>,
+    pub area_lights: Option<bool>,
+    pub local_shadow_maps: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +52,8 @@ pub struct Quality {
     pub refraction: [f32; 4],
     /// Film frames trace occlusion at full resolution inside the composite.
     pub offline: bool,
+    /// Compact shadow maps take one hardware comparison per lookup.
+    pub compact: bool,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -74,6 +86,16 @@ impl Quality {
         if request.subsurface.unwrap_or(true) && !compact {
             features |= SUBSURFACE;
         }
+        // Like the sun, the compact profiles keep a fixed comparison.
+        if request.local_soft_shadows.unwrap_or(true) && !compact {
+            features |= LOCAL_SOFT;
+        }
+        if request.area_lights.unwrap_or(true) {
+            features |= AREA_LIGHTS;
+        }
+        if request.local_shadow_maps.unwrap_or(true) {
+            features |= LOCAL_MAPS;
+        }
         // One tap bends the image. More taps blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
             0.
@@ -98,12 +120,18 @@ impl Quality {
             features,
             refraction: [taps, 0.005, 0.03, 0.75],
             offline,
+            compact,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
     }
     pub fn has(&self, feature: u32) -> bool {
         self.features & feature != 0
+    }
+    /// Blocker and comparison taps of the soft local filter, the sun's counts.
+    pub fn local_taps(&self) -> [u32; 2] {
+        let [search, filter] = self.cascades.taps;
+        [search.max(8), filter.max(12)]
     }
     /// Depth taps traced per half-resolution texel.
     pub fn occlusion_taps(&self) -> u32 {
@@ -126,7 +154,13 @@ impl Quality {
                 "appliesTo":"hair imported with groom, once it is wide enough on screen"},
             "subsurface":{"enabled":self.has(SUBSURFACE),"method":"normalized diffusion","taps":art::visual::skin::TAPS,
             "shapeMm":art::visual::skin::SHAPE.map(|d|d*1e3),"startsAtPx":crate::skin::NEAR[0],"fullAtPx":crate::skin::NEAR[1],
-            "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"}})
+            "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"},
+            "localSoftShadows":{"enabled":self.has(LOCAL_SOFT),"method":"blocker search and variable disk",
+                "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},
+                "maxSearchTexels":16,"appliesTo":"mapped local lights with a source"},
+            "areaLights":{"enabled":self.has(AREA_LIGHTS),"diffuse":"exact polygon and line irradiance clipped to the surface's horizon",
+                "specular":"representative point with energy normalization","appliesTo":"rect and tube sources; points at their centre when off"},
+            "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"}})
     }
 }
 
@@ -148,7 +182,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -177,5 +211,14 @@ mod tests {
         let cards: Overrides = serde_json::from_value(json!({"strands":false})).unwrap();
         let q = Quality::new(false, false, &cards, 720.);
         assert!(!q.has(STRANDS) && q.has(SUBSURFACE) && q.report()["strands"]["enabled"] == false);
+        // Local soft shadows follow the sun: standard and film only.
+        assert!(standard.has(LOCAL_SOFT) && film.has(LOCAL_SOFT) && !compact.has(LOCAL_SOFT));
+        assert_eq!((standard.local_taps(), film.local_taps()), ([8, 12], [16, 24]));
+        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false})).unwrap();
+        let q = Quality::new(false, false, &off, 720.);
+        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && q.has(SOFT_SHADOWS));
+        assert_eq!(q.report()["localSoftShadows"]["comparisonTaps"], 4);
+        assert_eq!(compact.report()["localSoftShadows"]["comparisonTaps"], 1);
+        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS));
     }
 }

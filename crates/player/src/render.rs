@@ -183,11 +183,11 @@ impl SteadyBindings{
     let gi=std::array::from_fn(|i|group(d,&p.update,&[
         buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)
     ]));
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
@@ -247,7 +247,7 @@ impl Targets{
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
         tex(8,&r.shadow[0].view),tex(25,&r.shadow[1].view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
         buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)
     ]))
  }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
@@ -540,7 +540,7 @@ impl Renderer{
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,compact),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,tier),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,tier.lens_effects());
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -853,9 +853,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
-      let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
+      // Rigged actors draw over cached static depth. Wind moves terrain cards.
+      let actors=r.cast.proxies.iter().map(|b|{let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
+          crate::shadows::Caster{center:(lo+hi)*0.5,radius:(hi-lo).length()*0.5,stamp:0}}).collect::<Vec<_>>();
+      let wind=r.world.shadow_count>0&&f.weather.x!=0.;
       let skip_maps=offline&&matches!(f.settings[2],4|12);
-      r.local.prepare(&self.queue,&mut f,lights,shadow_keys,deforming,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps);
+      r.local.prepare(&self.device,&self.queue,&mut f,lights,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights());
       r.distant.prepare(&self.queue,&mut f,quality.cascades,center,sun_position,self.frames,reset||offline,skip_maps);
       if offline && !camera.film_lights.is_empty()
         && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
@@ -1031,7 +1034,7 @@ impl Renderer{
         journal.add(Pass::DistantShadows);
         r.distant.record(e,geo,p,&b.distant,&r.cast,timer);
     }
-    if !r.local.plan.updates.is_empty(){
+    if r.local.busy(){
         journal.add(Pass::LocalShadows);
         r.local.record(e,geo,p,&b.local,&r.cast,timer);
     }

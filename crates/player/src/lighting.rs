@@ -32,7 +32,7 @@ pub struct Frame {
     pub storm:Vec4,pub air_counts:[u32;4],pub air:[AirCell;world::climate::MAX_VOLUMES],pub material_ids:[[u32;4];4],
     pub ground_layers:[[u32;4];2],pub ground_rates:[[f32;4];2],pub ground_albedo:[Vec4;5],pub sky_diffuse:[Vec4;9],
     pub reflection_counts:[u32;4],pub reflections:[ReflectionBox;world::reflections::MAX_PROBES],
-    pub shadow_slots:[[[u32;4];32];clusters::MAX_LAMPS/128],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
+    pub shadow_slots:[[[u32;4];32];clusters::MAX_LAMPS/128],pub shadow_clip:[Mat4;crate::shadows::LEGACY],pub shadow_pitch:Vec4,
     pub display:[Vec4;5],pub optics:Vec4,
     pub solar:Vec4,pub lunar:Vec4,pub direct:Vec4,pub aerial:Vec4,
     pub domain:Vec4,pub exposure_ctrl:Vec4,pub prev_eye:Vec4,pub motion_ctrl:Vec4,

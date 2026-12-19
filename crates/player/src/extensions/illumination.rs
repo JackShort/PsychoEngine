@@ -65,7 +65,7 @@ impl Scene {
         q.write_buffer(air, 0, bytemuck::bytes_of(&data));
     }
     pub(super) fn upload(&mut self, q: &Queue, f: &Frame, r: &Persistent) {
-        self.mapped = r.local.plan.entries.iter().any(|v| v.valid);
+        self.mapped = r.local.plan.legacy.iter().any(Option::is_some);
         // Extensions read the first 64 lamps through the fixed grid.
         let lamps = f.counts[2].min(crate::lighting::clusters::TILE_LAMPS as u32);
         self.counts = [f.counts[1], lamps, f.settings[0], 0];
@@ -109,7 +109,7 @@ impl Scene {
             Input::Sources => buf(index, &r.transport.lights),
             Input::Tiles => buf(index, &r.transport.tiles),
             Input::Occluders => buf(index, &r.transport.acceleration),
-            Input::Atlas => tex(index, &r.local.image.view),
+            Input::Atlas => tex(index, &r.local.legacy.view),
         }
     }
 }

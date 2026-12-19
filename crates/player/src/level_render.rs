@@ -63,7 +63,7 @@ impl Renderer {
         let world = Resources::new(d, q, project, manifest, base, self.compact, &[])?;
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {
-            local:local_shadow::Atlas::new(d,project,self.compact),
+            local:local_shadow::Atlas::new(d,project,self.tier),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
             lamps:crate::lamps::Lamps::new(project),
