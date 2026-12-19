@@ -110,7 +110,8 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | --- | --- |
 | Keyboard | Physical key positions use the browser's code names (`KeyW`, `Space`, `ArrowLeft`), so bindings and saved remaps mean the same thing in both players. Text fields take typed text and input-method composition. |
 | Mouse | Clicks, drags and the wheel go to the interface first. Otherwise the buttons listed in the game's `controls` act. With `cursor: "captured"` the pointer is held and relative motion drives look. Escape releases it and pauses. |
-| Controller | The first connected controller is read in the browser's standard layout, so button and axis numbers in `controls` are unchanged. A button already held when a controller appears is ignored until released. Losing the active controller pauses play. |
+| Controller | Every connected controller is read in the browser's standard layout, so button and axis numbers in `controls` are unchanged. They behave as in the page's portable shell, described in [multi-view](multi-view.md): with one player they all drive the game, and a game that declares `players` gives each controller its own seat. A button already held when a controller appears is ignored until released. Unplugging a controller releases only what it held. Rumble plays through the system's force feedback on Windows and Linux. On macOS no controller reports a rumble motor, so cues count as unsupported in `inspect`. |
+| Clipboard | On macOS, copy and cut in a text field put the text on the system clipboard, and Command+V pastes. Elsewhere copy does nothing and paste finds nothing. |
 | Touch | Touch points arrive as pointer events. |
 | Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. |
 
@@ -204,6 +205,8 @@ The same thing by hand, for an exported game:
 
 **The test.** `tests/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured. Last, it plays a positional continuous voice under `graphMix.spatial` and checks its pitch in the captured mix.
 
+`tests/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
+
 ```sh
 ./scripts/with-env python3 -B tests/desktop_player.py --client target/client
 ./scripts/with-env python3 -B tests/desktop_player.py --client target/client --browser
@@ -223,6 +226,7 @@ The same thing by hand, for an exported game:
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |
 | `{"wheel": 120, "x": 10, "y": 20}`, `{"motion": [dx, dy]}` | Wheel and relative mouse motion. |
 | `{"pad": {"buttons": [1, 0], "axes": [0, 0, 0, 0]}}` | Controller state in the standard layout. `null` disconnects it. |
+| `{"pads": [{"index": 1, "id": "B", "rumble": true, "buttons": [1], "axes": [0, 0, 0, 0]}]}` | Every connected controller. A controller missing from the list is unplugged. `rumble` gives it a motor, so rumble cues count as played. |
 | `{"focus": false}`, `{"visible": false}` | Window focus and visibility. |
 | `{"import": "file.json"}` | Hand the shell a recording file, as a drop would. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
