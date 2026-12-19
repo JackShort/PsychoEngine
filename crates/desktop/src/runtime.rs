@@ -159,7 +159,11 @@ enum Loaded {
     Page(u32),
     Material { slot: u32, edge: u32, extra: bool },
     Background,
+    /// A virtual page's masked tiles, prepared in the renderer's block format.
+    Virtual { slot: u32, name: String, mask: u32, format: u32 },
 }
+/// Virtual page jobs at once, apart from the mesh and material stream.
+const VIRTUAL_JOBS: usize = 2;
 struct Item {
     /// A page id, or `-1 - slot` for a material layer.
     id: i64,
@@ -217,6 +221,11 @@ pub struct Runtime {
     failed: HashSet<i64>,
     complete: VecDeque<Item>,
     requests: Vec<MaterialRequest>,
+    /// Virtual pages in flight or prepared, failed pages, prepared tiles.
+    virtual_pending: HashSet<String>,
+    virtual_failed: HashSet<String>,
+    virtual_ready: VecDeque<(u32, String, Vec<u8>)>,
+    virtual_active: usize,
     background: bool,
     active: usize,
     tx: Sender<(u64, Loaded, Res<Vec<u8>>)>,
@@ -334,6 +343,10 @@ impl Runtime {
             failed: HashSet::new(),
             complete: VecDeque::new(),
             requests: vec![],
+            virtual_pending: HashSet::new(),
+            virtual_failed: HashSet::new(),
+            virtual_ready: VecDeque::new(),
+            virtual_active: 0,
             background: false,
             active: 0,
             tx,
@@ -407,6 +420,9 @@ impl Runtime {
         // state belongs to the previous material set and is never inherited.
         self.complete.clear();
         self.background = false;
+        self.virtual_pending.clear();
+        self.virtual_failed.clear();
+        self.virtual_ready.clear();
         self.generation += 1;
         self.generation
     }
@@ -662,7 +678,10 @@ impl Runtime {
         self.requests.remove(best)
     }
     fn load(&mut self, name: String, kind: Loaded) {
-        self.active += 1;
+        match kind {
+            Loaded::Virtual { .. } => self.virtual_active += 1,
+            _ => self.active += 1,
+        }
         let tx = self.tx.clone();
         let generation = self.generation;
         let job = self.bundle.job(&name);
@@ -674,6 +693,7 @@ impl Runtime {
                     Loaded::Material { .. } => player::prepare_tile(&bytes),
                     Loaded::Background => player::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
+                    Loaded::Virtual { mask, format, .. } => player::prepare_virtual_page(&bytes, mask, format),
                 }
             });
             let _ = tx.send((generation, kind, result));
@@ -681,11 +701,20 @@ impl Runtime {
     }
     fn collect(&mut self) {
         while let Ok((generation, kind, result)) = self.rx.try_recv() {
-            self.active = self.active.saturating_sub(1);
+            match kind {
+                Loaded::Virtual { .. } => self.virtual_active = self.virtual_active.saturating_sub(1),
+                _ => self.active = self.active.saturating_sub(1),
+            }
             if generation != self.generation {
                 continue;
             }
             match (kind, result) {
+                (Loaded::Virtual { slot, name, .. }, Ok(packet)) => self.virtual_ready.push_back((slot, name, packet)),
+                (Loaded::Virtual { name, .. }, Err(e)) => {
+                    self.virtual_pending.remove(&name);
+                    self.virtual_failed.insert(name);
+                    self.notice("Virtual material tiles unavailable. Keeping the resident maps.", e);
+                }
                 (Loaded::Page(id), Ok(bytes)) => self.complete.push_back(Item {
                     id: id as i64,
                     edge: 0,
@@ -778,6 +807,10 @@ impl Runtime {
             let name = format!("{}background.sky", self.level_prefix);
             self.load(name, Loaded::Background);
         }
+        // Virtual tiles follow the base maps, which stand in for them meanwhile.
+        if !self.requests.iter().any(|r| !r.extra) {
+            self.stream_virtual();
+        }
         if self.active >= 2 {
             return;
         }
@@ -805,6 +838,38 @@ impl Runtime {
             let name = format!("{}scenery/{name}.mesh", self.level_prefix);
             self.held.insert(id);
             self.load(name, Loaded::Page(id));
+        }
+    }
+    /// Hand one prepared virtual page to the renderer and start the pages
+    /// its tile feedback wants most, at most `VIRTUAL_JOBS` at once. Local
+    /// files need no compressed page cache.
+    fn stream_virtual(&mut self) {
+        let Some(View::Spatial(r)) = &mut self.view else {
+            return;
+        };
+        if let Some((slot, name, packet)) = self.virtual_ready.pop_front() {
+            self.virtual_pending.remove(&name);
+            if let Err(e) = r.virtual_tiles(slot, &packet) {
+                self.notice("Virtual material tiles unavailable. Keeping the resident maps.", e);
+                return;
+            }
+        }
+        let Some(View::Spatial(r)) = &self.view else {
+            return;
+        };
+        let (wanted, format) = (r.virtual_requests(), r.virtual_format());
+        for page in wanted.chunks_exact(5) {
+            if self.virtual_active >= VIRTUAL_JOBS {
+                break;
+            }
+            let &[slot, level, x, y, mask] = page else { continue };
+            let file = format!("materials/{slot}-v{level}-{x}-{y}.mat");
+            if self.virtual_pending.contains(&file) || self.virtual_failed.contains(&file) {
+                continue;
+            }
+            self.virtual_pending.insert(file.clone());
+            let name = format!("{}{file}", self.level_prefix);
+            self.load(name, Loaded::Virtual { slot, name: file, mask, format });
         }
     }
     fn state(&mut self, all: bool, listener: Option<Value>) {
