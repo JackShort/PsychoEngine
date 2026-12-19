@@ -31,6 +31,7 @@ mod levels;
 mod gpu;mod lighting;
 mod debug_draw;
 mod lamps;
+mod quality;mod cascades;mod decals;
 mod shadows;
 mod rig;
 use wasm_bindgen::prelude::*;

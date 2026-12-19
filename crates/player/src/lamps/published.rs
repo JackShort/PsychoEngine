@@ -90,7 +90,7 @@ impl Published {
         self.available = if overridden {
             0
         } else {
-            MAX_LIGHTS.min(64usize.saturating_sub(lights.len()))
+            MAX_LIGHTS.min(crate::lighting::clusters::MAX_LAMPS.saturating_sub(lights.len()))
         };
         self.rows
             .sort_unstable_by_key(|row| (Reverse(row.point.priority), row.owner, row.point.id));
@@ -122,7 +122,7 @@ impl Published {
             value["lumens"] = json!(r.lumens);
         }
     }
-    pub(super) fn report(&self, omitted: u64, partial: u64) -> Value {
+    pub(super) fn report(&self, omitted: &[u32], partial: &[u32]) -> Value {
         if self.owners.is_empty() {
             return Value::Null;
         }
@@ -140,8 +140,8 @@ impl Published {
                 None if self.overridden=>"override",
                 None if r.dark()=>"unlit",
                 None=>"capacity",
-                Some(s) if omitted & (1u64<<s)!=0=>"tileLimit",
-                Some(s) if partial & (1u64<<s)!=0=>{visible+=1;"partial"},
+                Some(s) if omitted.contains(&(s as u32))=>"tileLimit",
+                Some(s) if partial.contains(&(s as u32))=>{visible+=1;"partial"},
                 Some(_)=>{visible+=1;"admitted"}
             };
             json!({"plugin":self.owners[r.owner].id,"lightId":r.point.id,"priority":r.point.priority,
@@ -189,7 +189,7 @@ impl Lamps {
             .fill(run, alpha, self.overridden, &mut self.current)?;
         Ok(&self.current)
     }
-    pub(crate) fn published_report(&self, omitted: u64, partial: u64) -> Value {
+    pub(crate) fn published_report(&self, omitted: &[u32], partial: &[u32]) -> Value {
         self.published.report(omitted, partial)
     }
 }
@@ -239,16 +239,16 @@ mod tests {
             row(1, 4, 2, 0.5),
             row(0, 3, 1, 1.),
         ];
-        let mut lights = vec![Radiance::default(); 61];
+        let mut lights = vec![Radiance::default(); 253];
         pub_lights.resolve(false, &mut lights);
-        assert_eq!(lights.len(), 64);
-        assert_eq!(lights[60], Radiance::default());
-        assert_eq!(lights[61].pos_radius, [1., 0., 0., 5.]);
-        assert_eq!(lights[61].color_watts, [0.8, 0.5, 0.25, 1000. * 0.0159]);
-        assert_eq!(lights[61].cone, [0., 0.25, 0., 0.]);
-        assert_eq!(lights[62].pos_radius, [3., 0., 0., 5.]);
-        assert_eq!(lights[63].pos_radius, [0., 0., 0., 5.]);
-        let data = pub_lights.report(1u64 << 63, 1u64 << 61);
+        assert_eq!(lights.len(), 256);
+        assert_eq!(lights[252], Radiance::default());
+        assert_eq!(lights[253].pos_radius, [1., 0., 0., 5.]);
+        assert_eq!(lights[253].color_watts, [0.8, 0.5, 0.25, 1000. * 0.0159]);
+        assert_eq!(lights[253].cone, [0., 0.25, 0., 0.]);
+        assert_eq!(lights[254].pos_radius, [3., 0., 0., 5.]);
+        assert_eq!(lights[255].pos_radius, [0., 0., 0., 5.]);
+        let data = pub_lights.report(&[255], &[253]);
         let rows = data["rows"].as_array().unwrap();
         assert_eq!(data["admitted"], 3);
         assert_eq!(data["tiled"], 2);
@@ -263,7 +263,7 @@ mod tests {
             .collect();
         assert_eq!(ids, [3, 4, 3, 7, 2]);
         let mut first = json!({});
-        pub_lights.annotate(61, &mut first);
+        pub_lights.annotate(253, &mut first);
         assert_eq!(first["plugin"], "bronze");
         assert_eq!(first["publishedTick"], 7);
     }
@@ -280,7 +280,7 @@ mod tests {
                 }
             }
             streams.resolve(overridden, &mut lights);
-            let s = streams.report(0, 0);
+            let s = streams.report(&[], &[]);
             assert_eq!(lights.len(), if overridden { 0 } else { 16 });
             assert_eq!(
                 s["rows"][0]["status"],
@@ -315,8 +315,8 @@ mod tests {
             .unwrap();
         lamps.published.rows.push(row(0, 1, 4, 1.));
         lamps.published.resolve(false, &mut lamps.current);
-        assert_eq!(lamps.film_slots(1).collect::<Vec<_>>(), ["fill"]);
-        assert_eq!(lamps.film_slots(2).count(), 0);
+        assert_eq!(lamps.film_slots(&[0]).collect::<Vec<_>>(), ["fill"]);
+        assert_eq!(lamps.film_slots(&[1]).count(), 0);
         let r = lamps.report();
         assert_eq!(r[0]["filmLight"], "fill");
         assert_eq!(r[1]["lightId"], 1);

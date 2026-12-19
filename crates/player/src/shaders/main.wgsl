@@ -445,11 +445,9 @@ struct Reflections { diffuse:vec3f, glossy:vec3f }
 fn local_brdf(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32)->Reflections{
    var reflected:Reflections;
    if f.counts.z==0u{return reflected;}
-   let tile=light_tile(p);
-   for(var i=0u;i<8u;i++){
-      let key=tile_index(tile,i);
-      if key==0u{break;}
-      let sample=local_light(key-1u,p,n,gn);
+   let list=lamp_list(p);
+   for(var i=0u;i<list.count;i++){
+      let sample=local_light(lamp_at(list,i),p,n,gn);
       if sample.cosine<=0.{continue;}
       reflected.diffuse+=sample.radiance*sample.cosine;
       reflected.glossy+=sample.radiance*specular(n,v,sample.wi,f0,rough);
@@ -546,6 +544,41 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
         total+=w;
     }
     return result*((1.-smoothstep(.32,.68,r))/max(1.,total));
+}
+// Projected decals. Rows and their grid follow the light clusters in the
+// same buffer. See decals.rs for the layout.
+fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
+fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
+struct Paint{base:vec3f,rough:f32,cover:f32}
+fn decals(p:vec3f,n:vec3f,base:vec3f,rough:f32)->Paint{
+    var out=Paint(base,rough,0.);
+    var level=0u;
+    for(;level+1u<f.decal.x;level++){
+        let g=f.decal_grid[level];
+        if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
+    }
+    let g=f.decal_grid[level];
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
+    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
+    let first=f.decal.y+(cell>>8u);
+    // Scene order: a later decal paints over an earlier one.
+    for(var k=0u;k<(cell&255u);k++){
+        let row=f.decal.z+clusters[first+k]*20u;
+        let along=decal_row(row+4u);
+        let q=vec3f(dot(decal_row(row),vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(decal_row(row+8u),vec4f(p,1.)));
+        if any(abs(q)>vec3f(1.)){continue;}
+        let tint=decal_row(row+12u);
+        let form=decal_row(row+16u);
+        let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),form.x>.5);
+        // Fade toward the ends of the projection and on a surface that
+        // runs along it, where the footprint would smear.
+        let a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
+            *smoothstep(.15,.45,abs(dot(n,normalize(along.xyz))));
+        out.base=mix(out.base,tint.rgb,a);
+        if form.z>=0.{out.rough=mix(out.rough,form.z,a);}
+        out.cover=max(out.cover,a);
+    }
+    return out;
 }
 // The mesh format is a pipeline constant. Scenery and cast use packed
 // classes 0..63, while visual() supplies a 64-based material index.
@@ -851,6 +884,15 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        metal*=1.-layer.weight;
        rough=max(rough,.51*layer.weight);
    }
+   // Decals paint the surface before any light reaches it. Baked indirect
+   // light holds the unpainted colour, so it takes the same change. A lamp
+   // mesh keeps its own glow.
+   var repaint=vec3f(1.);
+   if allow_light&&kind!=15u&&layer.family!=2u&&f.decal.w!=0u{
+       let paint=decals(v.p,gn,base,rough);
+       repaint=paint.base/max(base,vec3f(.02));
+       base=paint.base;rough=paint.rough;metal*=1.-paint.cover;
+   }
    base*=1.-.19*wetness;
    rough=mix(rough,max(.118,rough*.384),wetness);
    // Tokuyoshi-Kaplanyan geometric specular anti-aliasing: widen effective
@@ -868,7 +910,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
    if lightmapped{
-       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*repaint;
    }
    // Gather first so sun, shadow and local light results need not stay
    // live across the eight probe taps.
@@ -901,7 +943,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let ndl=dot(n,f.sun.xyz);
    let sun=scene_sun(v.p);
    let shadow_n=select(n,n*clamp(ndl*5.,-1.,1.),canopy);
-   let shade=select(1.,umbra(v.p,shadow_n,true),allow_light);
+   let shade=select(1.,umbra(v.p,shadow_n,true,v.pos.xy),allow_light);
    let trans=select(0.,.29,organic||cloth||kind==11u);
    // Reflection and transmission integrate opposite hemispheres. Approximate
    // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
@@ -940,7 +982,11 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
    let brdf=local.glossy+specular(n,V,f.sun.xyz,f0,spec_rough)*sun*shade;
-   var spec=(brdf+split*env_ref*ao)*select(1.,.244+wetness*.648,kind==1u||organic);
+   let spec_scale=select(1.,.244+wetness*.648,kind==1u||organic);
+   // Reflected sky and probe light, kept apart from lamp and sun highlights
+   // so the composition pass can occlude ambient light alone.
+   var ambient_spec=split*env_ref*ao*spec_scale;
+   var spec=brdf*spec_scale+ambient_spec;
    // Thin layers are evaluated in the lighting pass. Their contributions
    // stay separate in the direct, indirect and specular diagnostics.
    if model_slot&&layer.family==1u {
@@ -958,6 +1004,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        direct*=beneath;
        gi*=beneath;
        spec=spec*beneath+layer.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
+       ambient_spec=ambient_spec*beneath+layer.weight*sky_coat*coat_weight*ao;
    }else if model_slot&&layer.family==2u{
        // The transparent pipeline uses straight alpha. Preserve the
        // reflected lobe as the destination shows through at grazing angles.
@@ -965,6 +1012,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        direct*=1.-.86*layer.weight;
        gi*=1.-.76*layer.weight;
        spec/=max(.035,pane);
+       ambient_spec/=max(.035,pane);
    }else if model_slot&&layer.family==3u{
        // Channel-dependent wrap approximates shallow subsurface scattering.
        let width=vec3f(.48,.23,.16)*(.65+layer.rough);
@@ -972,6 +1020,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        let rim=vec3f(.34,.073,.028)*sat(-ndl)*pow(sat(dot(-f.sun.xyz,V)),4.);
        direct+=diffuse*sun*shade*.31831*layer.weight*(wrap-vec3f(sat(ndl))+rim);
        spec*=1.-.19*layer.weight;
+       ambient_spec*=1.-.19*layer.weight;
    }
    if model_slot&&layer.family==4u {
        // The V axis follows fibers. A broad, pigment-tinted secondary
@@ -986,11 +1035,13 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        let wide=exp2(-sq(facing+.18)*mix(41.,5.,layer.rough));
        let strand_light=sun*shade*(.28+.72*sat(ndl))+.37*local.diffuse;
        spec=spec*(1.-.48*layer.weight)+layer.weight*strand_light*(sharp*layer.reflectance+wide*sqrt(max(vec3f(0.),base))*.071);
+       ambient_spec*=1.-.48*layer.weight;
        direct+=layer.weight*base*sun*shade*.079*sat(-ndl);
    }else if layer.family==5u{
        // Grazing-angle fabric sheen and a soft diffuse terminator.
        let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
        spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
+       ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
        direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
    }
    var glow=vec3f(0.);
@@ -1015,7 +1066,12 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
       c+=v.data.w*(.1+.9*rim)*vec3f(.088,.043,.014);
    }
    if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
-   c=atmosphere(v.p,c,-V,dist);
+   // Same blend as atmosphere(). The transmittance also scales the share
+   // of the final pixel that screen-space ambient occlusion may darken.
+   let through=aerial_transmittance(f.eye.xyz,v.p,dist);
+   c=mix(horizon(-V),c,through);
+   var ambient_share=1.;
+   if f.settings.z==0u{ambient_share=sat(through*luma(gi+ambient_spec)/max(1e-6,luma(c)));}
    switch f.settings.z{
       case 1u:{c=direct;}
       case 2u:{c=gi;}
@@ -1038,7 +1094,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&luma(glow)>.25));
    var o:Pixel;
    let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.);
-   o.color=vec4f(min(c,vec3f(ceiling)),1.);
+   o.color=vec4f(min(c,vec3f(ceiling)),ambient_share);
    // Screen reflections are sharp. Rough models use the prefiltered sky.
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
@@ -1049,14 +1105,91 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
 }
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false);}
 @fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true);}
-@group(0) @binding(37) var opaque_depth:texture_depth_2d;
-@group(0) @binding(38) var opaque_color:texture_2d<f32>;
-@group(0) @binding(39) var opaque_sampler:sampler;
-
-fn glass_z_at(uv:vec2f)->f32{
-    let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
-    return textureLoad(opaque_depth,p,0);
+// The opaque scene behind the transparent pass. Only the transparent
+// pipeline has this group. A frame without refraction binds a single
+// depth texel here and never reads it.
+@group(1) @binding(0) var scene_color:texture_2d<f32>;
+@group(1) @binding(1) var scene_depth:texture_depth_2d;
+@group(1) @binding(2) var scene_filter:sampler;
+fn scene_z(uv:vec2f)->f32{
+    let size=vec2f(textureDimensions(scene_depth));
+    return textureLoad(scene_depth,vec2i(clamp(uv*size,vec2f(0.),size-1.)),0);
 }
+// Where the view ray bent into glass and followed for `thickness` metres
+// meets the frame. A ray that leaves the frame has nothing to show, so it
+// returns to the straight view before it gets there.
+fn bent_uv(v:Varying,inside:vec3f,eye:vec3f,thickness:f32,here:vec2f)->vec2f{
+   let uv=uv_for(f.clip*vec4f(v.p+(inside+eye)*thickness,1.));
+   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+   return mix(here,uv,smoothstep(0.,.03,border));
+}
+// What refraction adds to a glass pixel beyond straight alpha blending:
+// the opaque scene along the bent ray, less what the glass absorbs on the
+// way, minus the same scene straight behind. As a difference it leaves
+// blended surfaces farther back in place.
+// `extent` is the thinnest size of the piece in metres. Behind a flat
+// face it is a sheet that deep, which shifts the image sideways. Behind a
+// curved face it is the width of a solid, crossed fully at its middle and
+// not at all at its rim.
+fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
+   let size=vec2f(textureDimensions(scene_color));
+   let at=vec2i(v.pos.xy);
+   let straight=textureLoad(scene_color,at,0).rgb;
+   let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
+   let n=normalize(v.n+vec3f(1e-15));
+   let root=sqrt(layer.reflectance);
+   let ior=(1.+root)/max(.01,1.-root);
+   let inside=refract(-eye,n,1./ior);
+   let sheet=extent/max(.2,-dot(inside,n));
+   let crossing=mix(sheet,extent*dot(n,eye),curved);
+   let thickness=clamp(crossing,f.refraction.y,f.refraction.w)*layer.weight;
+   let here=v.pos.xy/size;
+   let uv=bent_uv(v,inside,eye,thickness,here);
+   // Coloured glass absorbs what crosses it. Its colour is what passes
+   // a flat piece head on. A slanted path through a flat piece is longer
+   // and absorbs more; the rim of a curved piece is thinner and absorbs less.
+   let path=select(1.,crossing/max(extent,.0001),extent>.0001);
+   let kept=pow(clamp(tint,vec3f(.05),vec3f(.995)),vec3f(mix(.18,.43,layer.weight)*min(path,3.)));
+   // Rough glass spreads the ray, and the spread covers more of the frame
+   // the farther the scene lies behind the surface.
+   let behind=point(here,textureLoad(scene_depth,at,0));
+   let gap=distance(behind,v.p);
+   let spread=.35*sq(layer.rough)*gap/max(.001,distance(f.eye.xyz,v.p)+gap)*f.lens.x;
+   let radius=min(spread,f.refraction.z*size.y);
+   let taps=select(1u,u32(f.refraction.x),radius>.75);
+   // Each tap reads the level whose texels match its share of the disk.
+   // A single tap covers the disk alone.
+   let level=clamp(log2(max(radius,1.))-select(1.,0.,taps==1u),0.,f32(textureNumLevels(scene_color)-1u));
+   if taps==1u{
+       // A single tap parts colours slightly: red bends least and blue
+       // most. Where a channel lands on a surface in front of the glass,
+       // that channel keeps the straight view.
+       let split=.024*layer.weight*(1.-layer.rough);
+       let red=bent_uv(v,refract(-eye,n,1./max(1.01,ior-split)),eye,thickness,here);
+       let blue=bent_uv(v,refract(-eye,n,1./max(1.01,ior+split)),eye,thickness,here);
+       let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))<vec3f(v.pos.z);
+       let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,level).r,
+           textureSampleLevel(scene_color,scene_filter,uv,level).g,
+           textureSampleLevel(scene_color,scene_filter,blue,level).b);
+       return select(found,straight,near)*kept-straight;
+   }
+   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+   let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
+   var sum=vec3f(0.);
+   for(var k=0u;k<taps;k++){
+       let a=f32(k)*2.39996323+spin;
+       let o=sqrt((f32(k)+.5)/f32(taps))*vec2f(cos(a),sin(a))*radius/size;
+       let tap=clamp(uv+o,vec2f(0.),vec2f(1.));
+       // A surface in front of the glass is not behind it. Keep the
+       // straight view where the bent ray would pull one in.
+       let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
+       sum+=select(found,straight,scene_z(tap)<v.pos.z);
+   }
+   return sum/f32(taps)*kept-straight;
+}
+// The opaque scene reflected in smooth glass: a march along the
+// reflected ray through the scene depth, refined by bisection at the
+// first crossing. Alpha is the confidence of the hit.
 fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
     let film=f.aux.x<0.;
     let steps=select(select(12,6,f.settings.x!=0u),24,film);
@@ -1069,7 +1202,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
         let u=f.clip*vec4f(pos,1.);
         let v=uv_for(u);
         if u.w<=.12||any(abs(v-.5)>vec2f(.498)){break;}
-        let z=glass_z_at(v);
+        let z=scene_z(v);
         if z<sky_z{
             var gap=(u.z/u.w-z)*u.w*u.w/.07;
             if film_depth_override(){
@@ -1085,13 +1218,13 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
                     let mu=f.clip*vec4f(origin+dir*mid,1.);
                     if mu.w<=.12{lo=mid;continue;}
                     let mv=uv_for(mu);
-                    let mz=glass_z_at(mv);
+                    let mz=scene_z(mv);
                     var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
                     if film_depth_override(){mg=mu.w-film_axial(mz);}
                     if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
                 }
                 let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.55,thick,best_gap));
-                return vec4f(textureSampleLevel(opaque_color,opaque_sampler,hit_uv,0.).rgb,fade*.92);
+                return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*.92);
             }
         }
         prev_off=offset;
@@ -1099,98 +1232,57 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
     }
     return vec4f(0.);
 }
-fn sample_behind(uv:vec2f,fallback_uv:vec2f,surface_dist:f32)->vec3f{
-    let clamped=clamp(uv,vec2f(.002),vec2f(.998));
-    let cz=glass_z_at(clamped);
-    let cp=point(clamped,cz);
-    let ok=cz>=select(.99999,1.,film_depth_override())||distance(cp,f.eye.xyz)>surface_dist-.018;
-    return textureSampleLevel(opaque_color,opaque_sampler,select(fallback_uv,clamped,ok),0.).rgb;
-}
-@fragment fn transparent(@builtin(front_facing) front:bool,v:Varying)->Pixel{
+@fragment fn transparent(v:Varying)->Pixel{
    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+   // Whether the interpolated surface curves, for refraction through
+   // glass. Vertex normals are too coarse to size a solid from, so the
+   // curvature in 1/m only tells a flat face from a round one.
+   let facing=normalize(v.n+vec3f(1e-15));
+   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+   let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    let coverage=model_alpha(v.props.z,v.uv,span)*v.vertex_mask;
-   let layer=coating(v.props.w);
-   if layer.family==2u&&!front{discard;}
    var out=shade_surface(v,true);
+   let layer=coating(v.props.w);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   var pane=1.;
+   if layer.family==2u{
+       let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
+       pane=pane_alpha(layer,abs(dot(facing,eye)));
+       alpha*=pane;
+   }
    if coverage<v.dye.w||alpha<.005{discard;}
-   if layer.family==2u&&f.settings.z==0u{
-       let eye_vec=f.eye.xyz-v.p;
-       let dist=max(.001,length(eye_vec));
-       let V=eye_vec/dist;
-       var n=normalize(v.n+vec3f(1e-15));
-       if dot(n,V)<0.{n=-n;}
-       let nv=sat(dot(n,V));
-       let ior=1.+1.5*f32(v.props.w>>25u)/127.;
-       let pane=pane_alpha(layer,nv);
-       let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
-       let screen_uv=clamp(v.pos.xy/f.screen.xy,vec2f(.001),vec2f(.999));
-       let bg_z=glass_z_at(screen_uv);
-       let bg_p=point(screen_uv,bg_z);
-       let bg_dist=select(dist+2.5,max(dist+.02,length(bg_p-f.eye.xyz)),bg_z<select(.99999,1.,film_depth_override()));
-       let thickness=clamp(bg_dist-dist,.02,6.);
-       // Snell's Law ray-bent refraction with subtle chromatic dispersion.
-       let eta=1./max(1.01,ior);
-       let t_g=refract(-V,n,eta);
-       let ray_t=select(-V,normalize(t_g),dot(t_g,t_g)>1e-6);
-       let bend_len=min(thickness,.26+.54*layer.weight);
-       let uv_g=uv_for(f.clip*vec4f(v.p+ray_t*bend_len,1.));
-       let disp=.011*layer.weight*(1.-layer.rough);
-       let t_r=refract(-V,n,1./max(1.01,ior-disp*2.2));
-       let t_b=refract(-V,n,1./max(1.01,ior+disp*2.2));
-       let uv_r=uv_for(f.clip*vec4f(v.p+select(ray_t,normalize(t_r),dot(t_r,t_r)>1e-6)*bend_len,1.));
-       let uv_b=uv_for(f.clip*vec4f(v.p+select(ray_t,normalize(t_b),dot(t_b,t_b)>1e-6)*bend_len,1.));
-       var behind=vec3f(
-           sample_behind(uv_r,screen_uv,dist).r,
-           sample_behind(uv_g,screen_uv,dist).g,
-           sample_behind(uv_b,screen_uv,dist).b,
-       );
-       // Frosted glass micro-roughness gather (8-tap IGN-rotated disk).
-       if layer.rough>.04{
-           let blur_px=layer.rough*clamp(thickness*4.5,2.6,15.)/f.screen.xy;
-           let spin=fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715))))*6.2831853;
-           var acc=behind;
-           for(var k=0;k<8;k++){
-               let ang=spin+f32(k)*.7853982;
-               let r=select(.58,1.,(k&1)==0);
-               acc+=sample_behind(uv_g+vec2f(cos(ang),sin(ang))*blur_px*r,screen_uv,dist);
-           }
-           behind=acc*(1./9.);
-       }
-       // Beer-Lambert volumetric absorption through bounded optical thickness
-       // (lengthens realistically at grazing edges without crushing clear centers).
-       let slot=v.props.z-64u;
-       var tint_rgb=v.albedo.rgb;
-       if v.props.z>=64u&&v.props.z<192u&&loaded(slot){
-           tint_rgb*=baked(slot,v.uv,span).base;
-       }
-       let path_len=min(thickness,.55)/max(.38,nv);
-       let sigma_a=-log(clamp(tint_rgb,vec3f(.05),vec3f(.995)))*mix(.32,.78,layer.weight);
-       let absorption=exp(-sigma_a*min(path_len,1.35));
-       let transmitted=behind*absorption*(1.-fresnel)*(1.-.10*layer.rough);
-       // Un-divide shade_surface's straight-alpha pane compensation and mix glass SSR.
-       var surface_light=out.color.rgb*max(.035,pane);
+   // Only the face toward the eye bends the view. The far side of a solid
+   // would add the same difference a second time. Debug views show the
+   // surface alone.
+   let toward=f.eye.xyz-v.p;
+   if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)>0.{
+       // Smooth glass reflects the opaque scene where a march along the
+       // reflected ray finds it, in place of part of its lit surface.
+       // shade_surface divided the reflection by the pane's share, so the
+       // hit is divided the same way.
+       let dist=length(toward);
+       let V=toward/max(dist,.001);
+       let nv=sat(dot(facing,V));
        if layer.rough<.35&&dist<64.{
-           let refl=reflect(-V,n);
-           let fwd_ok=smoothstep(-.15,.35,dot(refl,normalize(v.p-f.eye.xyz)));
-           if fwd_ok>.01{
-               let hit=glass_ssr(v.p+n*.035,refl,v.pos.xy);
+           let mirrored=reflect(-V,facing);
+           let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
+           if ahead>.01{
+               let hit=glass_ssr(v.p+facing*.035,mirrored,v.pos.xy);
                if hit.a>0.{
-                   let ssr_w=hit.a*fwd_ok*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist));
-                   surface_light=mix(surface_light,hit.rgb*fresnel,ssr_w*.85);
+                   let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
+                   let share=hit.a*ahead*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist))*.85;
+                   out.color=vec4f(mix(out.color.rgb,hit.rgb*fresnel/max(.035,pane),share),out.color.a);
                }
            }
        }
-       let glass_rgb=mix(out.color.rgb,transmitted+surface_light,layer.weight);
-       out.color=vec4f(min(glass_rgb,vec3f(select(36.,65504.,f.aux.x<0.))),mix(alpha*pane,alpha,layer.weight));
-       out.motion=vec4f(out.motion.xy,.93,out.color.a);
-       return out;
+       // The blend multiplies by alpha and adds the destination's share,
+       // so divide the transmitted difference by alpha first.
+       var tint=v.albedo.rgb;
+       if v.props.z>=64u&&v.props.z<192u&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
+       let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
+       let bent=refraction(v,layer,extent,curved,tint)*(1.-alpha)/max(alpha,.02);
+       out.color=vec4f(clamp(out.color.rgb+bent,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
-   if layer.family==2u{
-       let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
-       alpha*=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),eye)));
-   }
-   if alpha<.005{discard;}
    out.color.a=alpha;
    out.motion=vec4f(out.motion.xy,.93,alpha);
    return out;

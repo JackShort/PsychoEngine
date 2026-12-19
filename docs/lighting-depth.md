@@ -1,0 +1,185 @@
+# Lighting depth
+
+The player renderer adds depth cues on top of [forward lighting](forward-lighting.md): ambient occlusion traced from the depth buffer, light clusters, sun shadow cascades, refraction through glass and projected decals. Each one follows the graphics profile, can be switched off for a single draw and reports its settings and GPU timing.
+
+## Switch a feature off for one draw
+
+A draw request accepts an optional `shading` object. An omitted member keeps the profile default. A member can only remove work: a feature that the profile lacks cannot be forced on, and an unknown member rejects the request.
+
+```js
+r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false}}))
+```
+
+`renderer.report().shading` holds the settings that the last draw resolved, one object per feature. Where the device supports timestamp queries, each object carries a `timing` member measured on a completed earlier frame, with that frame's number. A missing measurement has an explanation instead.
+
+| Member | Feature | Timed passes |
+| --- | --- | --- |
+| `ambientOcclusion` | Horizon ambient occlusion | `traceMs` (shared with the sun contact shadow), `filterMs` |
+| `lightClusters` | Light clusters; `false` selects the earlier fixed grid | `forwardMs`, `indirectMs`, `composeMs` of the whole passes that evaluate lamps |
+| `shadowCascades` | Distant sun cascades; `false` keeps the near and far pair | `sunShadows.timing.distant`, one depth pass per cascade drawn |
+| `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
+| `refraction` | Bent and blurred view through glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
+| `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
+
+The sun settings report under `shading.sunShadows`. Clusters, soft shadows and decals share the timing of the passes that evaluate them. When glass is in view, transparent surfaces draw in a pass of their own, so `forwardMs` then leaves out the lamps, shadows and decals of blended surfaces, which count in `transparentMs`.
+
+## Ambient occlusion
+
+Ambient occlusion replaces the earlier depth comparison in three fixed directions, which darkened the whole pixel, direct light included, by up to 13.8 percent per direction. The new pass integrates the visible part of the hemisphere above each opaque surface from the depth buffer and applies the result to ambient light only.
+
+The trace runs at half resolution in the `contactTrace` compute stage. For each texel it takes a few screen directions, rotated per pixel, and walks outward on both sides. The steps widen with distance and end at the screen footprint of a 1.1 m radius, or at the largest reach in the table below where that is shorter, so a surface close to the camera traces less than 1.1 m. Each side keeps the highest horizon it finds. A sample loses influence as it nears 1.1 m in world space, so a distant wall does not darken an open floor. The visible arc between the two horizons is weighted by the cosine to the surface normal, which comes from depth differences. A flat open surface returns exactly one.
+
+The `contactFilter` stage then averages a 5 × 5 neighbourhood. It compares each neighbour with the depth plane of the centre texel, so a wall seen at a grazing angle filters as one surface while a silhouette stops the kernel. The composite upsamples the result with depth weights.
+
+The forward pass stores, in the alpha of the opaque color target, the share of each pixel's light that came from indirect diffuse and ambient specular terms after aerial perspective. The composite scales the occlusion by that share. A crease in direct sun or lamp light therefore keeps its direct light, and emissive surfaces are unaffected. A blended surface, glass included, scales the stored share by the light it lets through, so occlusion darkens the opaque surface seen through it and not the blended surface's own light. Particles and water receive no occlusion.
+
+| | Compact | Standard | Film |
+| --- | --- | --- | --- |
+| Directions × steps per side | 2 × 3 | 3 × 4 | 6 × 6 |
+| Depth samples per texel | 12 | 24 | 72 |
+| Largest screen reach | 12% of height | 18% of height | 20% of height |
+| Resolution | half | half | full, inline |
+
+Occlusion fades out between 80 and 112 m from the camera and where the radius covers fewer than two pixels. Live frames change the direction pattern with the temporal jitter so that the temporal resolve integrates more directions. With `jitter: false` the pattern is fixed and the result is deterministic. Film frames have no temporal history, so they trace more directions at full resolution inside the composite.
+
+The pass also carries the existing short sun contact shadow in the same texture, so `traceMs` with occlusion off is the cost of that shadow alone. On an integrated Radeon 890M at 1280 × 720 the standard profile traced occlusion in about 0.45 ms and filtered it in about 0.07 ms. The compact profile traced it in about 0.29 ms at the same size.
+
+### Limits
+
+Occlusion sees only what the depth buffer holds. Geometry behind the camera, outside the frame or hidden behind a nearer surface casts none, so occlusion can change at screen edges and as an occluder leaves the view. Thin objects occlude like thick ones. Skinned and animated meshes take part through depth like any other opaque surface. Normals come from depth, so a normal map does not change the occlusion. Behind a blended surface the share shrinks by the surface's opacity rather than by its brightness, so a bright reflection on glass over an occluded crease still loses a little light.
+
+## Light clusters
+
+A scene may hold 256 local lights, up from 64. Lights are found through three nested grids of vertical columns around the camera focus. Each grid has 16 × 16 cells and is four times wider than the one before.
+
+| Level | Cell | Extent | Profiles |
+| --- | --- | --- | --- |
+| 0 | 8 m | 128 m | compact, standard, film |
+| 1 | 32 m | 512 m | compact, standard, film |
+| 2 | 128 m | 2,048 m | standard, film |
+
+A shaded point reads the finest level that contains it, then loops over that cell's list. Surface shading, indirect probe updates, local reflections and lamp scattering in air all use the same lists, so a lamp is not required to be on screen. Each level's origin snaps to its own cell size. The lists change only when the focus crosses a cell boundary or a light changes.
+
+A cell keeps the first 32 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells, so a light beyond every level reaches the points beside it.
+
+`renderer.report().lighting.lightClusters` gives levels, cell sizes, the number of list entries, the largest cell and `overflow`, the count of cell insertions refused by the limit. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The cluster lists take 99 KiB of GPU memory and the light buffer 16 KiB.
+
+Clusters add no pass. Their cost is the extra lamps that each pixel evaluates inside the forward, indirect and composite passes. To measure it, draw the same frame with `shading: {lightClusters: false}`, which restores the earlier grid: one level, eight lights per cell and the first 64 lights. Compare `forwardMs` in `shading.lightClusters.timing`, or the forward pass in the public trace.
+
+On an integrated Radeon 890M at 1280 × 720 in the standard profile, the level lookup itself added no measurable forward time where both paths held the same single lamp (2.38 ms either way). Twelve lamps over one spot took 3.41 ms against 2.97 ms for the eight that the fixed grid kept. On a street lit by light 113 the forward pass took 1.70 ms, against 1.52 ms for the fixed grid, which left that street dark.
+
+### Limits
+
+Cells are columns, so lamps on different floors of one building share a cell and its limit. Mesh emitters name their lamp in eight bits: a light that drives an emissive mesh must be among the first 255. [GPU extensions](extension-gpu.md#read-scene-lighting) keep the fixed 64-light tile grid. Film shots and diagnostic camera light overrides sent through the engine remain limited to 64 lights, and each staged level to 64.
+
+## Sun shadow cascades
+
+The sun had two shadow maps: a near one sized to the view and a far one 148 m wide, so nothing farther than 74 m from the camera focus received a sun shadow. Two wider cascades now follow them, as layers of one depth array at the same resolution.
+
+| Cascade | Width | Texel, standard | Texel, compact | Drawn |
+| --- | --- | --- | --- | --- |
+| Near | 18 to 56 m, from the view | 0.9 to 2.7 cm | 1.8 to 5.5 cm | every frame |
+| Far | 148 m | 7 cm | 14 cm | every frame |
+| Distant 1 | 384 m | 19 cm | 38 cm | every second frame; every third in the compact profile |
+| Distant 2 | 1,024 m | 50 cm | none | every fourth frame |
+
+Standard maps are 2,048 texels square and compact maps 1,024. The compact profile stops at the 384 m cascade. Film frames draw every cascade on every frame.
+
+A shaded point uses the finest cascade that contains it and blends into the next one across the outer 12 percent of each cascade, so the change in texel size does not show as a line. With distant cascades on, a cascade contains the sphere of half its width around its centre rather than its whole square. A low sun stretches the square's footprint far along the ground, past the casters that the cascade drew. The last cascade fades to open sun across its border, so shadows reach 512 m from the focus in the standard profile and 192 m in the compact one. With `shadowCascades: false` the pair keeps its squares and ends at the far cascade's edge, as before. Indirect probe updates read the same cascades with a single comparison.
+
+A distant cascade keeps the light view it was last drawn with until its next turn, and each one snaps to its own texel grid, so a skipped frame shades with a consistent map. A camera cut or a reset draws all of them at once. A caster that moves inside a distant cascade can lag its shadow by up to three frames there.
+
+Casters were collected within about 140 m of the eye. Each distant cascade now collects its own list: every caster within the cascade's half diagonal of the focus, which leaves a margin past the sphere for a tall caster outside it. With distant cascades on, the near and far pair also takes casters by distance from the focus, so a camera far from its focus leaves no unshadowed ring around it.
+
+The two layers take 32 MiB in the standard profile and 8 MiB in the compact one. On an integrated Radeon 890M the courtyard scene drew one distant layer in 0.15 ms. At the standard refresh rates that averages to about 0.11 ms per frame. Reading four cascades instead of two took the forward pass from 3.00 ms to 3.06 ms at 1280 × 720.
+
+## Soft sun shadows
+
+The fixed comparison filter gave every shadow edge the same width, about one map texel. The standard and film profiles now search the map around each shaded point for blockers. The mean blocker distance sets the radius of the comparison disk: 3.5 cm per metre between caster and receiver, at least about one texel and at most 45 cm. A shadow is therefore sharp where a post meets the ground and soft at the far end.
+
+| | Compact | Standard | Film |
+| --- | --- | --- | --- |
+| Filter | single comparison | blocker search and variable disk | blocker search and variable disk |
+| Blocker taps | 0 | 8 | 16 |
+| Comparison taps | 1 | 12 | 24 |
+
+Each tap follows the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The tap pattern rotates per pixel. Live frames also turn it with the temporal jitter so that the temporal resolve averages more taps. With `jitter: false` it is fixed. A search that finds no blocker, or only blockers, skips the comparison taps. The search reaches 0.5 m, or 24 texels where that is less, so a cascade with coarse texels cannot produce a penumbra wider than its search.
+
+Soft filtering has no pass of its own. It runs inside the forward pass for every sunlit opaque or transparent pixel. On an integrated Radeon 890M at 1280 × 720 it raised the courtyard forward pass from 3.06 ms to 3.83 ms.
+
+### Limits
+
+The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [GPU extensions](extension-gpu.md#read-scene-lighting) read the near and far pair with the fixed comparison. Rigged actors of the earlier cast system keep their own caster range around the eye. Local light shadows are unchanged.
+
+## Refraction
+
+Glass showed the scene straight behind it, whatever its shape or index of refraction. A surface of the `glass` [family](materials.md#setting-a-layer) now bends the view by its `ior` and blurs it by its layer roughness.
+
+When glass is in view, the forward pass ends after the sky. The renderer copies the opaque color target into `refractionScene` and draws every transparent surface in a second pass, the `refraction` stage, which reads that copy and the scene depth. A frame without visible glass keeps the single pass and makes no copy.
+
+For each glass pixel that faces the eye, the shader refracts the view ray into the surface and follows it for the thickness of the piece. The point it reaches, projected back to the frame, is where it reads the scene. The thickness is the thinnest extent of the piece's bounds, at most 0.75 m:
+
+* Behind a flat face the piece is a sheet that deep. A window seen head on is unchanged and shifts the view by a few millimetres at a slant.
+* Behind a curved face the piece is a solid that wide, crossed fully at its middle and not at all at its rim, so a ball or a bottle acts as a lens.
+
+Vertex normals are stored in eight bits, which is too coarse to size a solid from. Their change across a pixel only tells a flat face from a round one.
+
+The output is the scene along the bent ray minus the scene straight behind, added to the usual blend. Blended surfaces farther back therefore stay visible through the glass, unbent. A tap that lands on a surface in front of the glass is replaced by the straight view, so a post in front of a glass ball does not appear inside it. Near the frame border the bent ray returns to the straight one.
+
+Layer roughness spreads the ray by 0.35 × roughness² radians. The blur grows with the distance from the glass to the scene behind it, up to 3 percent of the frame height. When any visible glass is rough, the copy gets four half-size levels from a tent filter, and each tap reads the level that matches its share of the blur disk.
+
+| | Compact | Standard | Film |
+| --- | --- | --- | --- |
+| Scene taps per glass pixel | 1 | 6 where blurred, else 1 | 16 where blurred, else 1 |
+
+The copy and its levels take 9.4 MiB at 1280 × 720. Neither the copy nor the level passes carry a timestamp, so compare whole GPU frame times for the full cost. On an integrated Radeon 890M at 1280 × 720 in the standard profile, a view with three glass pieces took 6.1 ms per frame against 5.7 to 5.8 ms with `refraction: false`. The forward and transparent passes together took 3.24 ms against 3.13 to 3.20 ms for the single pass. With glass across most of the frame the two passes took 5.5 to 5.9 ms against 5.3 to 5.6 ms. A view without glass costs nothing.
+
+### Limits
+
+Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it. Glass does not tint or absorb the light that crosses it.
+
+## Decals
+
+A `Decal` component turns its entity into a box that paints the surfaces inside it. Its colour replaces the base colour of lit opaque and blended surfaces before any light reaches them, so a decal is lit, shadowed and occluded like the surface it covers.
+
+```js
+entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3,roughness:.2}})
+```
+
+| Field | Range | Default | Meaning |
+| --- | --- | --- | --- |
+| `size` | 0.01 to 64 m per axis | required | Width, depth along the projection, and length of the box, before the transform's scale |
+| `color` | sRGB hex triplet | required | Base colour painted inside the footprint |
+| `opacity` | 0 to 1 | 1 | Share of the surface colour that the decal replaces |
+| `shape` | `box` or `disc` | `box` | `disc` fills the ellipse inside the footprint and leaves its corners |
+| `edge` | 0 to 1 | 0.1 | Fraction of the footprint, from the rim inward, over which the decal fades |
+| `roughness` | 0 to 1 | surface's own | Replaces the roughness under the decal by the same coverage |
+
+The box projects along the entity's local Y axis, which the transform's rotation turns: a decal on a wall needs a rotation that points Y into the wall. The decal also fades over the outer tenth of its depth at each end of that axis, and on surfaces that run along the axis, where a footprint would smear into a streak. A surface takes the full decal where its normal is within 63° of the axis and none past 81°. A covered surface loses its metalness by the same share. Baked lightmap light on a covered model takes the same change of colour. Normals, glass and the glowing meshes of lamps are unchanged, and decals do not reach the sky, water or particles.
+
+Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.
+
+A scene may hold 256 decals. Validation reports `decal.bounds` for a field out of range and `decal.capacity` past the limit. Decals are found the way [light clusters](#light-clusters) find lamps: two nested 16 × 16 grids of 8 m and 32 m columns around the camera focus, over each decal's bounding sphere. A cell keeps the first 16 decals that reach it in scene order, or 8 in the compact profile. The wider level saturates to its edge cells, so a decal more than 256 m from the focus is still found beside it. The grid and decal rows follow the light clusters in the same storage buffer, take 55 KiB of GPU memory and are written again only when a decal moves or fades, the grid moves a cell, or a draw switches decals on or off.
+
+`renderer.report().shading.decals` gives the count of decals in the scene, how many are `active` this frame, `cellLimit`, `cellSizesM`, the `largestCell` and `overflow`, the count of cell insertions refused by the limit.
+
+Decals add no pass. Each shaded pixel looks up its cell and tests every decal listed there, so the cost is inside the forward pass and grows with the decals that share a cell. To measure it, draw the same frame with `shading: {decals: false}` and compare `forwardMs` in `shading.decals.timing`. On an integrated Radeon 890M at 1280 × 720, the fixture's decal view, with at most three decals in a cell, took 0.08 to 0.11 ms longer in a forward pass of 1.8 to 2.1 ms, in either profile. A floor under sixteen overlapping decals, so that every pixel tests a full cell, took 0.6 to 0.9 ms longer in the standard profile on a 2.6 ms forward pass, and 0.3 ms longer in the compact profile on 2.1 ms, where a cell keeps eight. The figures are medians of paired differences between alternating blocks of frames, since this GPU lowers its clock under CPU load and then every figure grows about 2.5 times.
+
+### Limits
+
+A decal paints a flat colour: it has no texture, normal map or emission. It covers whatever faces along its axis inside its box, so a deep box over a table paints both the top and the floor beneath it. Keep the depth small. Cells are columns, so stacked decals on different floors share a cell and its limit. Light probes do not see decals: a red decal does not tint the light that bounces off its surface.
+
+## Verification
+
+```sh
+cargo test --locked -p player quality
+cargo test --locked -p player clusters
+cargo test --locked -p player cascades
+cargo test --locked -p player decals
+cargo test --locked -p player --test material_detail
+cargo test --locked -p player --test wgsl
+python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lighting-depth
+node tests/lighting-depth.mjs target/lighting-depth
+```
+
+The Rust checks cover profile settings, per-draw overrides, decal packing, cell lists and scene validation, and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. A crease seen through a half-opaque glass pane must lose less than 70 percent of what the same bare crease loses. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed both 12 cm and 2.5 times the base at the tip. For refraction, bright bars stand behind a glass ball, a flat pane and a rough pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent. Pixels outside glass must not change by more than 0.5 percent, and a bright post in front of the ball must not appear in the glass beside it. For decals the fixture reads base colour and roughness through the diagnostic views, so light does not enter the result. A box decal must replace the floor colour inside its footprint, and a disc must fade over its soft edge and leave the corners of its footprint. A half-opaque decal must mix with the floor and with the top of a crate inside its box, and none may paint a wall or crate side that runs along its axis. A decal turned toward the wall must paint the wall and end at its box. Surfaces outside every decal must not change by more than 0.5 percent, and a decal with a roughness must change the roughness under it and nothing else. It writes `lighting-depth.json` to the output directory and screenshots of each feature to its `lighting-depth-standard` and `lighting-depth-compact` folders. Use a fresh output directory on each run.

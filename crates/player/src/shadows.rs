@@ -3,6 +3,7 @@
 use art::{scene::Radiance, *};
 use serde_json::{Value, json};
 use world::illumination::Shadow;
+use crate::lighting::clusters::MAX_LAMPS;
 
 pub const CAPACITY: usize = 12;
 pub const UPDATES: usize = 3;
@@ -37,7 +38,7 @@ pub struct Plan {
     pub resolution: u32,
     pub entries: Vec<Entry>,
     pub updates: Vec<Entry>,
-    pub slots: [[u32; 4]; 64],
+    pub slots: [[u32; 4]; MAX_LAMPS],
     pub matrices: [Mat4; CAPACITY],
     pub requested: usize,
     pub hits: usize,
@@ -93,7 +94,7 @@ impl Plan {
             updates: vec![],
             previous: vec![],
             pool: vec![],
-            slots: [[0; 4]; 64],
+            slots: [[0; 4]; MAX_LAMPS],
             matrices: [Mat4::IDENTITY; CAPACITY],
             requested: 0,
             hits: 0,
@@ -128,7 +129,7 @@ impl Plan {
         }
         std::mem::swap(&mut self.entries, &mut self.previous);
         self.entries.clear();
-        for (k, ((_, mode), light)) in self.ids.iter().zip(lamps).take(64).enumerate() {
+        for (k, ((_, mode), light)) in self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate() {
             if *mode == Shadow::None {
                 self.slots[k][2] = 2;
                 continue;

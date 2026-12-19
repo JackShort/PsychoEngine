@@ -329,7 +329,7 @@ impl LiveInspector {
             sample(9, &p.tile),
             tex(10, &s.materials.maps[0]),
             buf(12, &s.materials.settings),
-            buf(37, &self.filter_buf),
+            buf(38, &self.filter_buf),
         ];
         if let Some((slot, buf_ref)) = extra {
             list.push(buf(slot, buf_ref));
@@ -346,7 +346,8 @@ impl LiveInspector {
                     tex(2, &s.shadow[1].view),
                     sample(3, &p.shadow_filter),
                     buf(28, &t.lights),
-                    buf(29, &t.tiles),
+                    buf(29, &t.cluster_words),
+                    tex(37, &s.distant.image.view),
                     buf(6, &t.buffers[last]),
                     tex(8, &s.noise),
                     tex(11, &s.materials.maps[1]),

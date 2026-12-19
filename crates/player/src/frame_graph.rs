@@ -9,14 +9,17 @@ pub(super) enum Pass {
     #[default]
     Visibility,
     Shadow(usize),
+    DistantShadows,
     LocalShadows,
     Bounce,
     Depth,
     Refine,
     Forward,
+    Refraction,
     Volume,
     Pyramid,
     Particles,
+    Occlusion,
     Compose,
     GeometryInputs,
     Deformation,
@@ -28,12 +31,22 @@ pub(super) enum Pass {
     Overlay,
     Debug,
 }
-#[derive(Default)]
 pub(super) struct Journal {
-    order: [Pass; 32],
+    order: [Pass; 48],
     used: usize,
 }
+impl Default for Journal {
+    fn default() -> Self {
+        Self {
+            order: [Pass::default(); 48],
+            used: 0,
+        }
+    }
+}
 impl Journal {
+    pub fn has_refraction(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::Refraction))
+    }
     pub fn add(&mut self, pass: Pass) {
         self.order[self.used] = pass;
         self.used += 1;
@@ -146,6 +159,10 @@ impl Renderer {
         let shadows = ["shadowNear", "shadowFar"];
         let mapped = self.steady.local.plan.entries.iter().any(|v| v.valid);
         let mut illumination = shadows.to_vec();
+        if self.frame.cascade[0] > 2 {
+            out.image("shadowDistant", &self.steady.distant.image, true);
+            illumination.push("shadowDistant");
+        }
         if mapped {
             out.image("localShadows", &self.steady.local.image, true);
             illumination.push("localShadows");
@@ -161,11 +178,15 @@ impl Renderer {
             ("opaque", &t.color),
             ("motion", &t.motion),
             ("depth", &t.depth),
+            ("contactTrace", &t.contact_trace),
             ("contact", &t.contact),
             ("scene", &t.water),
             ("bloom", &t.bloom),
         ] {
             out.image(id, img, false)
+        }
+        if self.journal.has_refraction() {
+            out.image("refractionScene", &t.scene, false);
         }
         out.image("pyramid", &t.hiz, true);
         for map in t.signals.iter() {
@@ -214,6 +235,13 @@ impl Renderer {
                     "render",
                     &[],
                     &[shadows[layer]],
+                    &["instances", "poses"],
+                ),
+                Pass::DistantShadows => out.stage(
+                    "shadowDistant",
+                    "render",
+                    &[],
+                    &["shadowDistant"],
                     &["instances", "poses"],
                 ),
                 Pass::LocalShadows => out.stage(
@@ -283,6 +311,14 @@ impl Renderer {
                         &["draw lists", "materials", "lights", "probes current"],
                     )
                 }
+                // The copy of the opaque scene is part of this stage.
+                Pass::Refraction => out.stage(
+                    "refraction",
+                    "render",
+                    &["opaque", "depth", "refractionScene"],
+                    &["refractionScene", "opaque", "motion"],
+                    &["draw lists", "materials", "lights", "probes current"],
+                ),
                 Pass::Volume => out.stage(
                     "volumeLighting",
                     "compute",
@@ -300,6 +336,16 @@ impl Renderer {
                     &[],
                     &["particle states", "collision proxies"],
                 ),
+                Pass::Occlusion => {
+                    out.stage(
+                        "contactTrace",
+                        "compute",
+                        &["depth", "shadowNear"],
+                        &["contactTrace"],
+                        &[],
+                    );
+                    out.stage("contactFilter", "compute", &["contactTrace"], &["contact"], &[])
+                }
                 Pass::Compose => out.stage(
                     "atmosphere",
                     "render",

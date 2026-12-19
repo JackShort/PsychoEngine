@@ -260,7 +260,10 @@ impl Renderer {
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {
                 local: local_shadow::Atlas::new(d, &game.project, self.compact),
+                // A new world has new casters, so its distant cascades start empty.
+                distant: distant_shadow::Distant::new(d, self.steady.distant.image.width),
                 lamps: crate::lamps::Lamps::new(&game.project),
+                decals: crate::decals::Decals::new(&game.project, self.compact),
                 medium: medium::Grid::new(d, &game.project, self.tier.froxels()),
                 dome,
                 fx,

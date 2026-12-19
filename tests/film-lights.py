@@ -36,9 +36,9 @@ return {step}"""),
     place("west",[-80,1.55,4],Visual=box([1.95,1.95,.6]))
     place("east",[80,1.55,4],Visual=box([1.95,1.95,.6]))
     place("practical",[2.34,2.02,5.2],Light=dict(color="#ffa971",lumens=330,radius=5,shadow="map"))
-    # One tile with exactly eight practical lamps, far from the subject.
-    for i in range(8):
-        place(f"source{i}",[36,1.1+.1*i,4],Light=dict(color="#ffdba3",lumens=12,radius=1))
+    # One light cluster cell filled to its limit of 32 lamps, far from the subject.
+    for i in range(32):
+        place(f"source{i}",[36,1.1+.025*i,4],Light=dict(color="#ffdba3",lumens=3,radius=1))
     revision=c("scene.patch",base=opened["revision"],ops=ops,requestKey=key())["revision"]
     job=await_build(c,c("build.create",revision=revision,requestKey=key()),600)
     assert job["state"]=="succeeded",job
@@ -325,7 +325,8 @@ def compare(c,old,new,project,settings,game):
         record["exposure"]=same_exposure(c,old,new,i,b)
         if not game and i<4:
             [practical]=[v for v in last["sources"] if v["id"]=="practical"]
-            assert len(last["sources"])==11
+            # The practical, the 32 lamps of the full cell and two fixtures.
+            assert len(last["sources"])==35
             record["practical"]=practical["intensity"]
             maps=last["shadows"]
             expected=6 if practical["intensity"]>0 else 0
@@ -355,7 +356,7 @@ def overlap(c,project,stage):
     def lights(i):
         return json.loads((home/f"frames/{i:06}.json").read_text())["reports"]["beauty"]["lighting"]
     partial,ok=lights(0),lights(1)
-    assert partial["lightOverflow"]==1 and partial["partialLightSlots"]==[9],partial
+    assert partial["lightOverflow"]==1 and partial["partialLightSlots"]==[33],partial
     assert not partial["omittedLightSlots"]
     assert partial["partialFixtureWarnings"]==[dict(firstSample=0,shot="test0",light="key",count=2)]
     assert ok["lightOverflow"]==0 and not ok.get("partialFixtureWarnings")
