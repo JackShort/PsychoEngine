@@ -1,6 +1,8 @@
 """Desktop player checks: export.native, digest parity with the headless runner, and a windowed run.
 It also exports examples/lantern-road with `pe export --target native`, plays its routes in the
-exported player and plays it in a window with sound, and checks game and default icons.
+exported player and plays it in a window with sound, and checks game and default icons. With a
+window it also plays streamed ADPCM music, and, under graphMix.spatial, positional clips placed
+through the stream with live occlusion.
 
 Needs a player built by scripts/native.sh. DESKTOP_PLAYER names another one.
 DESKTOP_WINDOW=0 skips the part that opens a window. With --browser the
@@ -43,6 +45,33 @@ SPATIAL_SCRIPT = """return {step(f){
     if(f.tick===2) f.sound("hum", {instance:"h", at:[0,2,0]})
     return {state:{}}
 }}"""
+# Live occlusion, as tests/spatial-live.py checks it in the browser: one clip
+# inside a shell of six static slabs, one mirrored across the view in the
+# open, one to the listener's right, a game event that play.audio.events maps
+# to a clip in the shell, then a sustained voice in the shell.
+SHELL = [("x", [1.5, 0, 0], [0.1, 1.6, 1.6]), ("y", [0, 1.5, 0], [1.6, 0.1, 1.6]), ("z", [0, 0, 1.5], [1.6, 1.6, 0.1])]
+OCCLUDED = {
+    "reverb": 0,
+    "graphs": {
+        "hiss": {"duration": 0.3, "gain": 0.15, "fade": 0.005, "nodes": [{"id": "n", "type": "noise", "seed": 3}]},
+        "hum": {"continuous": True, "gain": 0.3, "nodes": [{"id": "n", "type": "oscillator", "hz": 330}]},
+    },
+    "graphMix": {"spatial": {
+        "distance": {"model": "linear", "min": 1, "max": 10000, "rolloff": 0}, "air": 0,
+        "occlusion": {"default": {"transmission": 0.2, "lowpass": 1000}}}},
+}
+TICKS = {"boxed": 30, "open": 80, "side": 130, "knock": 180, "hum": 230, "stop": 280, "end": 295}
+OCCLUDED_SCRIPT = """
+function step(f) {
+  if (f.tick === %(boxed)d) f.sound("hiss", {id:"boxed", at:BOXED})
+  if (f.tick === %(open)d) f.sound("hiss", {id:"open", at:OPEN})
+  if (f.tick === %(side)d) f.sound("hiss", {id:"side", at:SIDE})
+  if (f.tick === %(knock)d) f.event("knock")
+  if (f.tick === %(hum)d) f.sound("hum", {instance:"h", at:BOXED})
+  if (f.tick === %(stop)d) f.stopSound("h")
+}
+return {step}
+""" % TICKS
 BROWSER_ONLY = (".mjs", ".js", ".wasm", ".css", ".svg", ".html", ".woff2")
 
 
@@ -356,6 +385,115 @@ def spatial(p, rev):
     return dict(build=build, peak=peak, hz=rising, late=stream["late"])
 
 
+def play_native(p, rev, name, steps):
+    """Build and export a revision, then play it in a window with the mix dumped."""
+    job = p.call("build.create", revision=rev, requestKey=name+"-build")
+    build = p.wait_job(job["id"])["build"]
+    out = p.call("export.native", build=build, path="dist/desktop-"+name, requestKey="native-"+name)
+    work = p.temp/name
+    work.mkdir()
+    (work/"script.json").write_text(json.dumps([
+        {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"key": "Enter", "down": True}, {"key": "Enter", "down": False},
+        {"wait": {"phase": "playing"}}, *steps, {"exit": True}]))
+    proc = subprocess.run([out["executable"], "--size", "640x360", "--data", str(work/"data"), "--audio-dump", str(work/"mix.wav"),
+                           "--script", str(work/"script.json")], capture_output=True, text=True, timeout=300, cwd=work)
+    assert not proc.returncode, proc.stderr[-4000:]
+    with wave.open(str(work/"mix.wav")) as f:
+        assert f.getframerate() == 48000 and f.getnchannels() == 2
+        samples = struct.unpack("<%dh" % (f.getnframes()*2), f.readframes(f.getnframes()))
+    return build, work, samples
+
+
+def streamed(p):
+    """Music imported with settings.stream stays block ADPCM and plays at its pitch, looping."""
+    rev = p.call("session.attach")["revision"]
+    # Two seconds of 220 Hz at 22,050 Hz. At pitch 1.5 the bed plays 330 Hz.
+    raw = struct.pack("<44100h", *(round(8192*math.sin(i*math.tau*220/22050)) for i in range(44100)))
+    with wave.open(str(p.root/"assets"/"song.wav"), "wb") as f:
+        f.setparams((1, 2, 22050, 0, "NONE", ""))
+        f.writeframes(raw)
+    rev = p.call("asset.import", base=rev, path="assets/song.wav", id="song", settings={"stream": True},
+                 author="local test", distribute=True, license="original generated tone", requestKey="song")["revision"]
+    ops = [dict(op="game.set", field="play.audio", value={"music": {"file": "song", "pitch": 1.5}}),
+           dict(op="script.set", id="game", source="return {step(f){ return {state:{}} }}")]
+    rev = p.mcp("scene.patch", base=rev, ops=ops, requestKey="streamed")["revision"]
+    build, work, samples = play_native(p, rev, "streamed", [{"wait": {"tick": 240}}, {"inspect": "streamed.json"}])
+    audio = json.loads((work/"streamed.json").read_text())["audio"]
+    assert not audio["errors"], audio["errors"]
+    assert [(s["id"], s["channels"], s["frames"], s["rate"]) for s in audio["streams"]] == [("song", 1, 44100, 22050)], audio["streams"]
+    assert audio["streams"][0]["windowBytes"] == 44100*4 and "song" not in audio["files"], audio
+    assert [v["name"] for v in audio["active"]] == ["song"], audio["active"]
+    # The last second is past the loop point.
+    left = samples[-2*48000::2]
+    rising = sum(1 for a, b in zip(left, left[1:]) if a < 0 <= b)
+    peak = max(map(abs, left))
+    assert 325 <= rising <= 335 and peak > 2000, "the streamed bed plays at %d Hz, peak %d" % (rising, peak)
+    return dict(build=build, hz=rising, peak=peak, stream=audio["streams"][0])
+
+
+def occluded(p):
+    """Positional clips go through the spatial stream, and a probe beside the game measures them."""
+    rev = p.call("session.attach")["revision"]
+    base = [
+        {"op": "game.set", "field": "play", "value": {"state": {}, "sdk": {"version": 1},
+                                                      "controls": {"move": False, "actions": []}, "audio": OCCLUDED}},
+        {"op": "game.set", "field": "environment.vegetation", "value": 0},
+        {"op": "terrain.configure", "value": {"form": "flat", "water": "dry"}},
+    ]
+    rev = p.call("scene.patch", base=rev, ops=base, requestKey="occluded-stage")["revision"]
+    run = p.call("run.start", revision=rev, seat=0, requestKey="occluded-look")["run"]
+    p.call("run.step", run=run, expectedTick=0, ticks=TICKS["end"], requestKey="occluded-advance")
+    camera = p.call("play.inspect", run=run)["camera"]
+    eye, target = camera["eye"], camera["target"]
+    fx, fz = target[0]-eye[0], target[2]-eye[2]
+    n = math.hypot(fx, fz)
+    forward, right = [fx/n, 0, fz/n], [-fz/n, 0, fx/n]
+    place = lambda ahead, across: [round(eye[i]+ahead*forward[i]+across*right[i], 4) for i in range(3)]
+    a = math.radians(25)
+    spots = {"BOXED": place(9*math.cos(a), 9*math.sin(a)), "OPEN": place(9*math.cos(a), -9*math.sin(a)), "SIDE": place(0, 7)}
+    source = "".join("const %s=%s\n" % (k, json.dumps(v)) for k, v in spots.items())+OCCLUDED_SCRIPT
+    ops = [{"op": "script.set", "id": "game", "source": source},
+           {"op": "game.set", "field": "play.audio", "value": {**OCCLUDED, "events": {"game.knock": {"cue": "hiss", "at": spots["BOXED"]}}}}]
+    for name, offset, half in SHELL:
+        for sign in (-1, 1):
+            at = [spots["BOXED"][i]+sign*offset[i] for i in range(3)]
+            ops.append({"op": "create", "id": "slab-"+name+("a" if sign < 0 else "b"), "at": at, "components": {
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": half}}}})
+    rev = p.call("scene.patch", base=rev, ops=ops, requestKey="occluded-game")["revision"]
+    build, work, samples = play_native(p, rev, "occluded", [
+        {"wait": {"tick": TICKS["stop"]-2}}, {"inspect": "hum.json"},
+        {"wait": {"tick": TICKS["end"]+20}}, {"inspect": "end.json"}])
+    hum, end = (json.loads((work/n).read_text())["audio"] for n in ("hum.json", "end.json"))
+    assert not end["errors"], end["errors"]
+    stream = end["graphs"]["continuous"]
+    assert stream["ready"] and stream["state"]["starts"] == 5 and stream["state"]["dropped"] == 0, stream
+    # Every positional clip played in the stream, none through the mixer's own panner.
+    rows = [r for r in end["history"] if r.get("placed")]
+    assert [r["instance"] for r in rows] == ["v0", "v1", "v2", "v3"], end["history"]
+    assert all(r["cue"] == "hiss" and not r["continuous"] and abs(r["duration"]-0.3) < 1e-6 for r in rows), rows
+    assert not end["graphs"]["history"] and not end["graphs"]["active"], end["graphs"]
+    # The sustained voice in the shell was measured too, live.
+    voice = next(v for v in hum["graphs"]["continuous"]["state"]["active"] if v["instance"] == "h")
+    assert voice["obstruction"][0] <= 0.2+1e-4, voice
+    # Each clip, whole, from the dumped mix.
+    def clip(row):
+        start = round(row["time"]*48000)
+        frames = samples[2*start:2*(start+round((row["duration"]+0.05)*48000))]
+        left, right = frames[0::2], frames[1::2]
+        mono = [l+r for l, r in zip(left, right)]
+        energy = lambda d: sum(x*x for x in d) or 1
+        rough = sum((b-a)**2 for a, b in zip(mono, mono[1:]))/energy(mono)
+        return dict(left=energy(left), right=energy(right), both=energy(mono), rough=rough)
+    clips = dict(zip(["boxed", "open", "side", "knock"], map(clip, rows)))
+    for name in ("boxed", "knock"):
+        assert clips["open"]["both"] > 10*clips[name]["both"], clips
+        assert clips[name]["rough"] < 0.5*clips["open"]["rough"], clips
+    assert clips["side"]["right"] > 1.5*clips["side"]["left"], clips["side"]
+    assert clips["boxed"]["right"] > clips["boxed"]["left"] and clips["open"]["left"] > clips["open"]["right"], clips
+    return dict(build=build, eye=eye, clips={k: round(v["both"]/clips["open"]["both"], 4) for k, v in clips.items()},
+                hum=voice["obstruction"], starts=stream["state"]["starts"], late=stream["late"])
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     with fixture("desktop-player") as (p, browser):
@@ -373,6 +511,8 @@ if __name__ == "__main__":
         report["example"] = example(p, os.environ.get("DESKTOP_WINDOW", "1") != "0")
         if os.environ.get("DESKTOP_WINDOW", "1") != "0":
             report["spatial"] = spatial(p, rev)
+            report["streamed"] = streamed(p)
+            report["occluded"] = occluded(p)
         if "DESKTOP_PROOF" in os.environ:
             Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n")
         print(json.dumps(report))
