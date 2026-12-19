@@ -35,6 +35,10 @@ const MAX_JOURNAL: usize = 250_000;
 /// has to fit a 4 MiB receipt.
 const MAX_REPORT: usize = 16 * 1024;
 const MAX_REPORTS: usize = 3 * 1024 * 1024;
+/// A stored run ledger, the limit every run.* mutation applies.
+const MAX_LEDGER: usize = 4 * 1024 * 1024;
+/// Active runs in one session, the limit run.start and run.fork apply.
+const MAX_RUNS: usize = 32;
 /// Estimated bytes of live runs across all workers.
 const MEMORY: usize = 2 << 30;
 /// Retained state copies in one run: its checkpoint cache, current and initial state.
@@ -77,6 +81,7 @@ struct Plan {
     report: usize,
     variants: Vec<Variant>,
     workers: Option<usize>,
+    persist: bool,
     work: u64,
 }
 /// What the calling thread learned about the stored run.
@@ -86,6 +91,8 @@ struct Base {
     limit: u32,
     epochs: bool,
     edits: Vec<u32>,
+    /// Active runs in the session, counted before any work.
+    runs: usize,
 }
 impl Plan {
     fn parse(a: &Value, base: &Base) -> Result<Self> {
@@ -97,6 +104,12 @@ impl Plan {
         ensure!((1..=MAX_VARIANTS).contains(&specs.len()), "sweep 1–{MAX_VARIANTS} variants per request");
         let workers = a.get("workers").map(|_| a.int("workers", 1)).transpose()?.map(|n| n as usize);
         ensure!(workers.is_none_or(|n| (1..=MAX_WORKERS).contains(&n)), "workers must be 1–{MAX_WORKERS}");
+        let persist = a.flag("persist");
+        ensure!(
+            !persist || base.runs + specs.len() <= MAX_RUNS,
+            "persist keeps every variant as a run and a session holds {MAX_RUNS}. Stop old runs or sweep at most {} variants",
+            MAX_RUNS.saturating_sub(base.runs)
+        );
         let mut names = BTreeSet::new();
         let mut variants = Vec::with_capacity(specs.len());
         let mut work = 0;
@@ -148,7 +161,7 @@ impl Plan {
         }
         ensure!(work <= MAX_WORK, "sweep exceeds {MAX_WORK} simulated ticks");
         let report = MAX_REPORT.min(MAX_REPORTS / variants.len());
-        Ok(Self { probes, every, report, variants, workers, work })
+        Ok(Self { probes, every, report, variants, workers, persist, work })
     }
 }
 
@@ -191,8 +204,14 @@ impl Programs {
     }
 }
 
+/// A variant kept as an experimental run: the ledger run.fork would store.
+struct Ledger {
+    revision: String,
+    data: Vec<u8>,
+}
 struct Outcome {
     report: Value,
+    ledger: Option<Ledger>,
 }
 struct Shared<'a> {
     plan: &'a Plan,
@@ -211,7 +230,7 @@ impl Shared<'_> {
     fn failed(&self, i: usize, error: &str) -> Outcome {
         let v = &self.plan.variants[i];
         let report = json!({"index":i,"name":v.name,"status":"failed","forkTick":v.tick,"error":error});
-        Outcome { report }
+        Outcome { report, ledger: None }
     }
 }
 fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
@@ -317,6 +336,7 @@ fn variant(shared: &Shared, base: &Live, i: usize) -> Result<Option<Outcome>> {
             run.state.tick
         );
     }
+    run.state.invariant().map_err(anyhow::Error::msg)?;
     let tick = run.state.tick;
     let applied: Vec<_> = run.interventions()[first..].iter().map(|e| json!({"tick":e.tick,"before":e.before,"after":e.after})).collect();
     let mut report = json!({"index":i,"name":v.name,"status":status,"seed":run.initial.seed,"forkTick":v.tick,
@@ -331,7 +351,14 @@ fn variant(shared: &Shared, base: &Live, i: usize) -> Result<Option<Outcome>> {
         "variant report exceeds {} bytes. Use fewer probes, a narrower field or a reduction",
         plan.report
     );
-    Ok(Some(Outcome { report }))
+    let ledger = if plan.persist {
+        let data = serde_json::to_vec(&live.saved())?;
+        ensure!(data.len() < MAX_LEDGER, "run ledger too large");
+        Some(Ledger { revision: live.revision, data })
+    } else {
+        None
+    };
+    Ok(Some(Outcome { report, ledger }))
 }
 /// Fan the variants out and gather reports in request order. The result
 /// channel holds at most one finished variant per worker.
@@ -375,10 +402,26 @@ fn execute(shared: &Shared, workers: usize, progress: &mut dyn FnMut(usize, usiz
 /// A finished sweep, not yet visible to the session.
 struct Output {
     report: Value,
+    parent: String,
+    /// Ledgers by variant index, present when the request asked to persist.
+    ledgers: Option<Vec<(usize, Ledger)>>,
 }
 impl Output {
-    /// Record the result inside the caller's transaction.
-    fn publish(self, _sql: &rusqlite::Connection, _s: &Session) -> Result<Value> {
+    /// Record the result inside the caller's transaction. Persisted variants
+    /// become experimental runs of the session, all of them or none.
+    fn publish(mut self, sql: &rusqlite::Connection, s: &Session) -> Result<Value> {
+        let Some(ledgers) = self.ledgers else { return Ok(self.report) };
+        let count: i64 = sql.query_row("select count(*) from runs where session=? and stopped is null", [&s.id], |r| r.get(0))?;
+        ensure!(count as usize + ledgers.len() <= MAX_RUNS, "stop an old run before persisting {} more", ledgers.len());
+        let mut ids = Vec::with_capacity(ledgers.len());
+        for (i, ledger) in ledgers {
+            let id = store::token(sql, "run")?;
+            sql.execute("insert into runs(id,session,revision,data) values(?,?,?,?)", params![id, s.id, ledger.revision, ledger.data])?;
+            self.report["variants"][i]["run"] = json!(id);
+            ids.push(id);
+        }
+        store::event(sql, OP, &s.actor, &json!({"run":self.parent,"runs":ids,"experiment":true}))?;
+        self.report["persisted"] = json!(ids);
         Ok(self.report)
     }
 }
@@ -405,6 +448,7 @@ impl Prepared {
             limit: run.state.limit,
             epochs: !run.epochs().is_empty(),
             edits: run.interventions().iter().map(|e| e.tick).collect(),
+            runs: db.sql.query_row("select count(*) from runs where session=? and stopped is null", [&s.id], |r| r.get::<_, i64>(0))? as usize,
         };
         let plan = Plan::parse(a, &base)?;
         // A worker holds its base run and one variant at a time.
@@ -431,15 +475,16 @@ impl Prepared {
             stop: AtomicBool::new(false),
         };
         let start = Instant::now();
-        let outcomes = execute(&shared, workers, progress)?;
+        let mut outcomes = execute(&shared, workers, progress)?;
         let wall = start.elapsed().as_secs_f64() * 1000.;
+        let ledgers = self.plan.persist.then(|| outcomes.iter_mut().enumerate().filter_map(|(i, o)| Some((i, o.ledger.take()?))).collect());
         let rows: Vec<&Value> = outcomes.iter().map(|o| &o.report).collect();
         let failed = rows.iter().filter(|r| r["status"] == "failed").count();
         // Only `execution` may differ between two runs of the same request.
         let report = json!({"mode":"inline","run":self.parent,"base":self.base,"probes":self.plan.probes.len(),"every":self.plan.every,
             "count":rows.len(),"failed":failed,"work":self.plan.work,"variants":rows,
             "execution":{"workers":workers,"wallMs":wall,"workerBytes":self.bytes}});
-        Ok(Output { report })
+        Ok(Output { report, parent: self.parent, ledgers })
     }
 }
 pub(super) fn dispatch(db: &Db, s: &Session, a: &Value) -> Result<Value> {

@@ -305,3 +305,97 @@ fn a_large_report_fails_only_its_variant() -> Result<()> {
     assert!(report["variants"][1]["error"].as_str().unwrap().contains("report exceeds"));
     Ok(())
 }
+fn stored_ledger(lab: &Lab, run: &str) -> Result<Value> {
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    let bytes: Vec<u8> = db.sql.query_row("select data from runs where id=?", [run], |r| r.get(0))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn active_runs(lab: &Lab) -> Result<i64> {
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    Ok(db.sql.query_row("select count(*) from runs where stopped is null", [], |r| r.get(0))?)
+}
+#[test]
+fn persisted_variants_are_the_experimental_runs_the_single_run_commands_store() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = lab.base(12)?;
+    let request = json!({"run":base,"ticks":40,"probes":probes(),"variants":variants(),"workers":4,"persist":true,"requestKey":"keep"});
+    let before = active_runs(&lab)?;
+    let report = lab.call("run.sweep", request.clone())?;
+    let rows = report["variants"].as_array().unwrap();
+    let kept: Vec<&Value> = rows.iter().filter_map(|r| r.get("run")).collect();
+    assert_eq!(json!(kept), report["persisted"]);
+    assert_eq!(kept.len(), 9);
+    assert_eq!(active_runs(&lab)?, before + 9);
+    // A retry returns the same runs and stores nothing new.
+    assert_eq!(report, lab.call("run.sweep", request)?);
+    assert_eq!(active_runs(&lab)?, before + 9);
+    // Persisting does not change what a variant reports.
+    let plain = sweep(&lab, &base, 1, variants())?;
+    let mut stripped = comparable(&report);
+    stripped.as_object_mut().unwrap().remove("persisted");
+    for row in stripped["variants"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("run");
+    }
+    assert_eq!(stripped, comparable(&plain));
+    let specs = variants();
+    for (spec, row) in specs.as_array().unwrap().iter().zip(rows) {
+        let name = spec["name"].as_str().unwrap();
+        let Some(run) = row["run"].as_str() else {
+            assert_eq!(row["status"], "failed", "{name}");
+            continue;
+        };
+        let state = lab.call("run.inspect", json!({"run":run}))?;
+        assert_eq!(state["digest"], row["digest"], "{name}");
+        assert_eq!(state["tick"], row["tick"], "{name}");
+        assert_eq!(state["experiment"], true);
+        assert_eq!(state["origin"], base);
+        assert_eq!(state["version"], 0);
+        assert_eq!(state["interventions"], row["interventions"].as_array().unwrap().len());
+        let measured = lab.call("run.measure", json!({"run":run,"from":row["from"],"probes":probes()}))?;
+        assert_eq!(measured["summary"], row["summary"], "{name}");
+        let refused = lab.call("run.recording", json!({"run":run})).unwrap_err();
+        assert_eq!(crate::error::message("run.recording", &refused)["code"], "experimental_run");
+        if name == "crash" {
+            assert!(state["error"].as_str().unwrap().contains("fixture stop"));
+            continue;
+        }
+        // The ledger equals the one built step by step, apart from its edit counter
+        // and, for a seed variant, the run it was forked from.
+        let (twin, _) = reference(&lab, &base, spec, 12, 40)?;
+        let mut ours = stored_ledger(&lab, run)?;
+        let mut theirs = stored_ledger(&lab, twin.text("run")?)?;
+        for ledger in [&mut ours, &mut theirs] {
+            ledger.as_object_mut().unwrap().remove("version");
+            if spec.get("seed").is_some() {
+                ledger.as_object_mut().unwrap().remove("origin");
+            }
+        }
+        assert_eq!(ours, theirs, "{name}");
+        // Both continue identically.
+        let tick = row["tick"].as_u64().unwrap();
+        let ahead = lab.put("run.step", json!({"run":run,"expectedTick":tick,"ticks":25}))?;
+        let other = lab.put("run.step", json!({"run":twin["run"],"expectedTick":tick,"ticks":25}))?;
+        assert_eq!(ahead["digest"], other["digest"], "{name}");
+        lab.put("run.stop", json!({"run":twin["run"],"expectedTick":tick+25}))?;
+    }
+    Ok(())
+}
+#[test]
+fn persisted_variants_respect_the_session_run_limit() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = lab.base(3)?;
+    let many = |n: usize| json!({"run":base,"ticks":2,"probes":probes(),"persist":true,"variants":(0..n).map(|i|json!({"seed":i})).collect::<Vec<_>>()});
+    let error = format!("{:#}", lab.put("run.sweep", many(32)).unwrap_err());
+    assert!(error.contains("sweep at most 31 variants"), "{error}");
+    let report = lab.put("run.sweep", many(31))?;
+    assert_eq!(report["persisted"].as_array().unwrap().len(), 31);
+    assert_eq!(active_runs(&lab)?, 32);
+    let error = format!("{:#}", lab.put("run.sweep", many(1)).unwrap_err());
+    assert!(error.contains("sweep at most 0 variants"), "{error}");
+    // Without persist the limit does not apply.
+    let mut free = many(40);
+    free.as_object_mut().unwrap().remove("persist");
+    assert_eq!(lab.put("run.sweep", free)?["count"], 40);
+    assert_eq!(active_runs(&lab)?, 32);
+    Ok(())
+}
