@@ -35,6 +35,8 @@ pub struct Quality {
     /// Scene taps per glass pixel, smallest thickness in metres, largest
     /// blur radius as a fraction of the frame height, largest thickness.
     pub refraction: [f32; 4],
+    /// Film frames trace occlusion at full resolution inside the composite.
+    pub offline: bool,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -83,6 +85,7 @@ impl Quality {
             cascades,
             features,
             refraction: [taps, 0.005, 0.03, 0.75],
+            offline,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
@@ -103,7 +106,7 @@ impl Quality {
             "radiusM":self.occlusion[0],"strength":self.occlusion[1],"slices":self.occlusion[2],
             "stepsPerSide":self.occlusion[3],"depthTaps":self.occlusion_taps(),
             "fadeM":[self.occlusion_range[0],self.occlusion_range[1]],"maxFootprintPx":self.occlusion_range[2],
-            "resolution":"half","appliesTo":"ambient share of each opaque pixel"},
+            "resolution":if self.offline{"full"}else{"half"},"appliesTo":"ambient share of each opaque pixel"},
             "refraction":{"enabled":self.has(REFRACTION),"sceneTaps":self.refraction[0],
             "minThicknessM":self.refraction[1],"maxThicknessM":self.refraction[3],
             "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"}})
@@ -130,6 +133,7 @@ mod tests {
         let q = Quality::new(false, false, &off, 720.);
         assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
+        assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
         let fixed: Overrides = serde_json::from_value(json!({"lightClusters":false})).unwrap();
         let q = Quality::new(false, false, &fixed, 720.);

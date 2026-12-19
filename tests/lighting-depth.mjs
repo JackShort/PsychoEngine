@@ -149,7 +149,7 @@ for(const compact of [false,true]){
     check.equal(fin.report.soft.sunShadows.softShadows,!compact)
     check.equal(fin.report.hard.sunShadows.filterTaps,0)
     check(reach.mid.on<.6,'A tower 150 m from the focus must cast a shadow')
-    check(reach.mid.pair>.9,'The near and far pair cannot reach 150 m')
+    check(reach.mid.pair>.9&&reach.far.pair>.9,'The near and far pair cannot reach either tower')
     if(compact)check(reach.far.on>.9,'The compact profile has no cascade at 330 m')
     else check(reach.far.on<.6,'A tower 360 m from the focus must cast a shadow')
     check(edges.hard.tip<.1&&edges.hard.base<.1,'The fixed comparison must keep a narrow edge')

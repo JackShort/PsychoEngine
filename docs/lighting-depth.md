@@ -1,6 +1,6 @@
 # Lighting depth
 
-The player renderer adds depth cues on top of [forward lighting](forward-lighting.md): ambient occlusion traced from the depth buffer, light clusters, sun shadow cascades, refraction through glass and projected decals. Each one follows the graphics profile, can be switched off for a single draw and reports its own GPU time.
+The player renderer adds depth cues on top of [forward lighting](forward-lighting.md): ambient occlusion traced from the depth buffer, light clusters, sun shadow cascades, refraction through glass and projected decals. Each one follows the graphics profile, can be switched off for a single draw and reports its settings and GPU timing.
 
 ## Switch a feature off for one draw
 
@@ -21,13 +21,13 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `refraction` | Bent and blurred view through glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
 | `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
 
-The sun settings report under `shading.sunShadows`.
+The sun settings report under `shading.sunShadows`. Clusters, soft shadows and decals share the timing of the passes that evaluate them. When glass is in view, transparent surfaces draw in a pass of their own, so `forwardMs` then leaves out the lamps, shadows and decals of blended surfaces, which count in `transparentMs`.
 
 ## Ambient occlusion
 
-Ambient occlusion replaces the earlier three-direction depth comparison, which darkened the whole pixel by at most 14 percent. The new pass integrates the visible part of the hemisphere above each opaque surface from the depth buffer and applies the result to ambient light only.
+Ambient occlusion replaces the earlier depth comparison in three fixed directions, which darkened the whole pixel, direct light included, by up to 13.8 percent per direction. The new pass integrates the visible part of the hemisphere above each opaque surface from the depth buffer and applies the result to ambient light only.
 
-The trace runs at half resolution in the `contactTrace` compute stage. For each texel it takes a few screen directions, rotated per pixel, and walks outward on both sides in world-space steps up to 1.1 m. Each side keeps the highest horizon it finds. A sample loses influence as it nears the radius, so a distant wall does not darken an open floor. The visible arc between the two horizons is weighted by the cosine to the surface normal, which comes from depth differences. A flat open surface returns exactly one.
+The trace runs at half resolution in the `contactTrace` compute stage. For each texel it takes a few screen directions, rotated per pixel, and walks outward on both sides. The steps widen with distance and end at the screen footprint of a 1.1 m radius, or at the largest reach in the table below where that is shorter, so a surface close to the camera traces less than 1.1 m. Each side keeps the highest horizon it finds. A sample loses influence as it nears 1.1 m in world space, so a distant wall does not darken an open floor. The visible arc between the two horizons is weighted by the cosine to the surface normal, which comes from depth differences. A flat open surface returns exactly one.
 
 The `contactFilter` stage then averages a 5 × 5 neighbourhood. It compares each neighbour with the depth plane of the centre texel, so a wall seen at a grazing angle filters as one surface while a silhouette stops the kernel. The composite upsamples the result with depth weights.
 
@@ -54,15 +54,15 @@ A scene may hold 256 local lights, up from 64. Lights are found through three ne
 
 | Level | Cell | Extent | Profiles |
 | --- | --- | --- | --- |
-| 0 | 8 m | 128 m | compact, standard |
-| 1 | 32 m | 512 m | compact, standard |
-| 2 | 128 m | 2,048 m | standard |
+| 0 | 8 m | 128 m | compact, standard, film |
+| 1 | 32 m | 512 m | compact, standard, film |
+| 2 | 128 m | 2,048 m | standard, film |
 
 A shaded point reads the finest level that contains it, then loops over that cell's list. Surface shading, indirect probe updates, local reflections and lamp scattering in air all use the same lists, so a lamp is not required to be on screen. Each level's origin snaps to its own cell size. The lists change only when the focus crosses a cell boundary or a light changes.
 
-A cell keeps the first 32 lights that overlap it in the standard profile and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells, so a light beyond every level reaches the points beside it.
+A cell keeps the first 32 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells, so a light beyond every level reaches the points beside it.
 
-`renderer.report().lighting.lightClusters` gives levels, cell sizes, the number of list entries, the largest cell and `overflow`, the count of cell insertions refused by the limit. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The cluster lists take 101 KiB of GPU memory and the light buffer 16 KiB.
+`renderer.report().lighting.lightClusters` gives levels, cell sizes, the number of list entries, the largest cell and `overflow`, the count of cell insertions refused by the limit. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The cluster lists take 99 KiB of GPU memory and the light buffer 16 KiB.
 
 Clusters add no pass. Their cost is the extra lamps that each pixel evaluates inside the forward, indirect and composite passes. To measure it, draw the same frame with `shading: {lightClusters: false}`, which restores the earlier grid: one level, eight lights per cell and the first 64 lights. Compare `forwardMs` in `shading.lightClusters.timing`, or the forward pass in the public trace.
 
@@ -95,13 +95,13 @@ The two layers take 32 MiB in the standard profile and 8 MiB in the compact one.
 
 ## Soft sun shadows
 
-The fixed comparison filter gave every shadow edge the same width, about one map texel. The standard and film profiles now search the map around each shaded point for blockers. The mean blocker distance sets the width of the comparison disk, at 3.5 cm of penumbra per metre between caster and receiver and at most 45 cm. A shadow is therefore sharp where a post meets the ground and soft at the far end.
+The fixed comparison filter gave every shadow edge the same width, about one map texel. The standard and film profiles now search the map around each shaded point for blockers. The mean blocker distance sets the radius of the comparison disk: 3.5 cm per metre between caster and receiver, at least about one texel and at most 45 cm. A shadow is therefore sharp where a post meets the ground and soft at the far end.
 
 | | Compact | Standard | Film |
 | --- | --- | --- | --- |
-| Filter | fixed comparison | blocker search and variable disk | blocker search and variable disk |
+| Filter | single comparison | blocker search and variable disk | blocker search and variable disk |
 | Blocker taps | 0 | 8 | 16 |
-| Comparison taps | 4 | 12 | 24 |
+| Comparison taps | 1 | 12 | 24 |
 
 Each tap follows the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The tap pattern rotates per pixel. Live frames also turn it with the temporal jitter so that the temporal resolve averages more taps. With `jitter: false` it is fixed. A search that finds no blocker, or only blockers, skips the comparison taps. The search reaches 0.5 m, or 24 texels where that is less, so a cascade with coarse texels cannot produce a penumbra wider than its search.
 
@@ -182,4 +182,4 @@ python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lightin
 node tests/lighting-depth.mjs target/lighting-depth
 ```
 
-The Rust checks cover profile settings, per-draw overrides, decal packing, cell lists and scene validation, and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. A crease seen through a half-opaque glass pane must lose less than 70 percent of what the same bare crease loses. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed 12 cm at the tip. For refraction, bright bars stand behind a glass ball, a flat pane and a rough pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent. Pixels outside glass must not change at all, and a bright post in front of the ball must not appear in the glass beside it. For decals the fixture reads base colour and roughness through the diagnostic views, so light does not enter the result. A box decal must replace the floor colour inside its footprint, and a disc must fade over its soft edge and leave the corners of its footprint. A half-opaque decal must mix with the floor and with the top of a crate inside its box, and none may paint a wall or crate side that runs along its axis. A decal turned toward the wall must paint the wall and end at its box. Surfaces outside every decal must not change, and a decal with a roughness must change the roughness under it and nothing else. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.
+The Rust checks cover profile settings, per-draw overrides, decal packing, cell lists and scene validation, and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. A crease seen through a half-opaque glass pane must lose less than 70 percent of what the same bare crease loses. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed both 12 cm and 2.5 times the base at the tip. For refraction, bright bars stand behind a glass ball, a flat pane and a rough pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent. Pixels outside glass must not change by more than 0.5 percent, and a bright post in front of the ball must not appear in the glass beside it. For decals the fixture reads base colour and roughness through the diagnostic views, so light does not enter the result. A box decal must replace the floor colour inside its footprint, and a disc must fade over its soft edge and leave the corners of its footprint. A half-opaque decal must mix with the floor and with the top of a crate inside its box, and none may paint a wall or crate side that runs along its axis. A decal turned toward the wall must paint the wall and end at its box. Surfaces outside every decal must not change by more than 0.5 percent, and a decal with a roughness must change the roughness under it and nothing else. It writes `lighting-depth.json` to the output directory and screenshots of each feature to its `lighting-depth-standard` and `lighting-depth-compact` folders. Use a fresh output directory on each run.
