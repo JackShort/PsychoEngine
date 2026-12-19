@@ -6,6 +6,7 @@ use glam::{DQuat as Q, DVec3 as V, dvec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod broad;
 mod checkpoint;
 mod cells;
 mod controller;
@@ -13,6 +14,9 @@ mod convex;
 pub use convex::{CompoundProperties, ConvexProperties, MassFrame, PartProperties};
 mod geometry;
 mod inertia_frame;
+mod joints;
+pub use joints::JointReading;
+pub mod ragdoll;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
@@ -22,6 +26,7 @@ mod planar;
 pub use planar::Plane;
 mod query;
 mod solver;
+pub use solver::{set_threads, threads};
 mod wheel;
 pub use controller::{CharacterMove, Movement};
 pub use query::{Hit, PhysicsQuery, QueryFilter, QueryIndex};
@@ -29,8 +34,9 @@ pub(crate) use query::{FrameQueries,ScanStats};
 pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 
 pub const GROUND_ID: &str = "@terrain";
-pub const MAX_BODIES: usize = 4096;
-pub const MAX_CONTACTS: usize = 8192;
+pub const MAX_BODIES: usize = 8192;
+pub const MAX_CONTACTS: usize = 16384;
+pub const MAX_JOINTS: usize = 4096;
 const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
@@ -136,6 +142,10 @@ pub struct Body {
     pub sensor: bool,
     pub layer: u32,
     pub mask: u32,
+    /// Bodies sharing a nonzero group never collide with each other,
+    /// whatever their layers. A ragdoll's parts share one.
+    #[serde(skip_serializing_if = "is_zero_group")]
+    pub group: u32,
     pub terrain: bool,
     pub mass: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,6 +177,7 @@ impl Default for Body {
             sensor: false,
             layer: 1,
             mask: u32::MAX,
+            group: 0,
             terrain: true,
             mass: 1.,
             inertia: None,
@@ -226,6 +237,36 @@ impl Body {
     }
 }
 
+/// A spring and damper on one joint coordinate, integrated implicitly so
+/// any stiffness is stable at the fixed step. Lengths use N/m and N·s/m.
+/// Angles use N·m/rad and N·m·s/rad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Spring {
+    pub stiffness: f32,
+    pub damping: f32,
+    /// The relaxed hinge angle in radians or slider travel in metres.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rest: f32,
+    /// The largest force in N or torque in N·m. Zero leaves it unbounded.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_force: f32,
+}
+
+impl Spring {
+    fn validate(&self, rest: f32) -> Result<()> {
+        if !(0.0..=MAX_FORCE).contains(&self.stiffness)
+            || !(0.0..=MAX_FORCE).contains(&self.damping)
+            || self.stiffness + self.damping <= 0.
+            || !(0.0..=MAX_FORCE).contains(&self.max_force)
+            || !(self.rest.abs() <= rest)
+        {
+            return Err("Expected spring stiffness and damping 0–100000000 with one of them positive, maxForce 0–100000000 and rest inside the joint's range".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -238,10 +279,16 @@ pub enum JointKind {
     Ball,
     Distance {
         distance: f32,
+        /// Replace the rigid rod with a spring relaxed at `distance`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
     },
     Rope {
         length: f32,
     },
+    /// The angle is the rotation of A relative to B about the axis. It is
+    /// zero where B, turned by the shortest arc taking axisB onto axisA,
+    /// has the orientation of A.
     Hinge {
         axis_a: [f32; 3],
         axis_b: [f32; 3],
@@ -249,16 +296,57 @@ pub enum JointKind {
         motor_speed: f32,
         #[serde(default)]
         max_torque: f32,
+        /// Lower and upper angle in radians.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
     },
     Fixed {
         #[serde(default = "identity")]
         rotation: [f32; 4],
+    },
+    /// A slides along an axis fixed in B and keeps the rest `rotation`,
+    /// which gives B in A's local frame. Travel is the offset of A's anchor
+    /// from B's anchor along the axis.
+    Slider {
+        axis_b: [f32; 3],
+        #[serde(default = "identity", skip_serializing_if = "is_identity")]
+        rotation: [f32; 4],
+        /// Lower and upper travel in metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        motor_speed: f32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        max_force: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
+    },
+    /// A ball joint whose axes may lean apart by at most `swing` radians,
+    /// with the remaining rotation about them limited by `twist`. Twist is
+    /// measured like a hinge angle after removing the swing.
+    ConeTwist {
+        axis_a: [f32; 3],
+        axis_b: [f32; 3],
+        swing: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twist: Option<[f32; 2]>,
+        /// An angular spring toward `target`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spring: Option<Spring>,
+        /// B in A's local frame. Defaults to aligned axes with zero twist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<[f32; 4]>,
     },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Joint {
+    /// An optional stable name. Gameplay reads and retunes a named joint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub a: String,
     pub b: String,
     #[serde(default)]
@@ -274,37 +362,85 @@ pub struct Joint {
 impl Joint {
     pub fn validate(&self) -> Result<()> {
         if self.a == self.b
+            || self.id.as_deref().is_some_and(|id| !valid_id(id))
             || !valid_id(&self.a)
             || !valid_id(&self.b)
             || !bounded(self.anchor_a, 1000.)
             || !bounded(self.anchor_b, 1000.)
         {
             return Err(
-                "Joint requires different body IDs and local anchors within ±1000 m".into(),
+                "Joint requires different body IDs, a valid optional id and local anchors within ±1000 m".into(),
             );
         }
-        match self.kind {
-            JointKind::Ball => Ok(()),
-            JointKind::Distance { distance } | JointKind::Rope { length: distance }
-                if (0.0..=10000.).contains(&distance) =>
-            {
-                Ok(())
+        let axis = |v: [f32; 3]| bounded(v, 1.) && (vec(v).length_squared() - 1.).abs() < 0.001;
+        let range = |r: Option<[f32; 2]>, most: f32| {
+            r.is_none_or(|[low, high]| low <= high && low >= -most && high <= most)
+        };
+        // An angular range may sit anywhere within two turns, so limits can
+        // be written relative to any rest pose. It spans at most one turn.
+        let arc = |r: Option<[f32; 2]>| {
+            range(r, 2. * TURN) && r.is_none_or(|[low, high]| high - low <= 2. * TURN)
+        };
+        let soft = |s: Option<Spring>, rest: f32| s.map_or(Ok(()), |s| s.validate(rest));
+        const TURN: f32 = std::f32::consts::PI;
+        let valid = match self.kind {
+            JointKind::Ball => true,
+            JointKind::Distance { distance, spring } => {
+                soft(spring, 0.)?;
+                (0.0..=10000.).contains(&distance)
             }
+            JointKind::Rope { length } => (0.0..=10000.).contains(&length),
             JointKind::Hinge {
                 axis_a,
                 axis_b,
                 motor_speed,
                 max_torque,
-            } if [axis_a, axis_b]
-                .iter()
-                .all(|v| bounded(*v, 1.) && (vec(*v).length_squared() - 1.).abs() < 0.001)
-                && motor_speed.abs() <= MAX_SPIN
-                && (0.0..=MAX_FORCE).contains(&max_torque) =>
-            {
-                Ok(())
+                limits,
+                spring,
+            } => {
+                soft(spring, TURN)?;
+                axis(axis_a)
+                    && axis(axis_b)
+                    && motor_speed.abs() <= MAX_SPIN
+                    && (0.0..=MAX_FORCE).contains(&max_torque)
+                    && arc(limits)
             }
-            JointKind::Fixed { rotation } if valid_rotation(rotation) => Ok(()),
-            _ => Err("Invalid joint length, axis, motor or rest rotation".into()),
+            JointKind::Fixed { rotation } => valid_rotation(rotation),
+            JointKind::Slider {
+                axis_b,
+                rotation,
+                limits,
+                motor_speed,
+                max_force,
+                spring,
+            } => {
+                soft(spring, 10000.)?;
+                axis(axis_b)
+                    && valid_rotation(rotation)
+                    && range(limits, 10000.)
+                    && motor_speed.abs() <= MAX_SPEED
+                    && (0.0..=MAX_FORCE).contains(&max_force)
+            }
+            JointKind::ConeTwist {
+                axis_a,
+                axis_b,
+                swing,
+                twist,
+                spring,
+                target,
+            } => {
+                soft(spring, 0.)?;
+                axis(axis_a)
+                    && axis(axis_b)
+                    && (0.01..=TURN).contains(&swing)
+                    && arc(twist)
+                    && target.is_none_or(valid_rotation)
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("Invalid joint length, axis, limits, motor or rest rotation. Angle limits use radians within ±2π with lower ≤ upper spanning at most one turn, and a cone needs swing 0.01–π".into())
         }
     }
 }
@@ -356,12 +492,18 @@ impl PhysicsConfig {
             || self.terrain_layer == 0
             || !(0.0..=8.).contains(&self.terrain_friction)
             || !(0.0..=1.).contains(&self.terrain_restitution)
-            || self.joints.len() > 1024
+            || self.joints.len() > MAX_JOINTS
         {
-            return Err("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most 1024 joints".into());
+            return Err(format!("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most {MAX_JOINTS} joints"));
         }
+        let mut names = std::collections::BTreeSet::new();
         for joint in &self.joints {
             joint.validate()?;
+            if let Some(id) = &joint.id
+                && !names.insert(id.as_str())
+            {
+                return Err(format!("Duplicate joint id {id}"));
+            }
             if let Some(plane) = self.plane {
                 plane.joint(joint)?;
             }
@@ -472,6 +614,11 @@ struct Snapshot {
     #[serde(default, rename = "cellOwners", skip_serializing_if = "BTreeMap::is_empty")]
     cell_owners: BTreeMap<String,String>,
     events: Vec<ContactEvent>,
+    /// The last solve's impulse on each joint as a world linear and angular
+    /// vector, in joint order. It seeds the next tick's first solve, so a
+    /// restored checkpoint continues exactly like the uninterrupted run.
+    #[serde(default, rename = "jointImpulses", skip_serializing_if = "Vec::is_empty")]
+    joint_impulses: Vec<[f32; 6]>,
     // Only a paused experiment can consume a callback batch without
     // replacing it with another solver step. Omit this in ordinary saves.
     #[serde(default, rename = "callbacksConsumed", skip_serializing_if = "std::ops::Not::not")]
@@ -667,6 +814,15 @@ fn zero(x: f32) -> f32 {
 }
 fn identity() -> [f32; 4] {
     IDENTITY
+}
+fn is_identity(q: &[f32; 4]) -> bool {
+    *q == IDENTITY
+}
+fn is_zero_group(x: &u32) -> bool {
+    *x == 0
+}
+fn is_zero(x: &f32) -> bool {
+    *x == 0.
 }
 fn vec(a: [f32; 3]) -> V {
     V::from_array(a.map(f64::from))

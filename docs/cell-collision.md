@@ -33,7 +33,7 @@ With `cells.terrain`, put the pivot inside its owner's cell. The active and dest
 | `maxTriangles` | 32,768 | 1–131,072 borrowed mesh triangles per active cell. |
 | `maxVertices` | 65,536 | 3–262,144 borrowed mesh vertices including unused positions per active cell. |
 
-Selection is deterministic. A budget overflow rejects the catalog before activation and identifies the level and offending ID. The local bodies and additional solids together must fit the physics limit of 4,096. Visual limits have no effect on these checks. Choose enough margin for the actor's radius, maximum travel between requesting and committing the transition, and any desired look-ahead distance. Check the result on both sides. The engine does not trigger a level change on its own.
+Selection is deterministic. A budget overflow rejects the catalog before activation and identifies the level and offending ID. The local bodies and additional solids together must fit the physics limit of 8,192. Visual limits have no effect on these checks. Choose enough margin for the actor's radius, maximum travel between requesting and committing the transition, and any desired look-ahead distance. Check the result on both sides. The engine does not trigger a level change on its own.
 
 ## Hand off a moving body
 
