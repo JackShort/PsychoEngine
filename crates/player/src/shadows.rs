@@ -660,7 +660,18 @@ impl Plan {
                     (e.drawn, e.shown) = (None, None);
                     break;
                 }
-                let Some(parked) = old.pop() else { break };
+                let Some(parked) = old.pop() else {
+                    // Its own tile may stand where the larger one goes, as
+                    // when a lone face wishes for the whole atlas.
+                    let small = e.tile.take().unwrap();
+                    self.tiles.give(small);
+                    let tile = self.tiles.take(e.want as usize);
+                    if tile.is_some() {
+                        (e.drawn, e.shown) = (None, None);
+                    }
+                    e.tile = tile.or_else(|| self.tiles.take(small.level as usize));
+                    break;
+                };
                 if let Some(t) = parked.tile {
                     self.tiles.give(t);
                     self.evicted += 1;
@@ -1120,10 +1131,18 @@ mod tests {
         l.pos_radius[3] = 8.;
         l.direction = [0., 0., -1., 0.7];
         l.cone[0] = 0.92;
-        let eye = vec3(0., 1., 2.);
-        let near = Camera { eye, forward: Vec3::NEG_Z, clip: Mat4::perspective_rh(1.4, 1., 0.1, 300.) * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y), focal: 400. };
+        let at = |z: f32| {
+            let eye = vec3(0., 1., z);
+            Camera { eye, forward: Vec3::NEG_Z, clip: Mat4::perspective_rh(1.4, 1., 0.1, 300.) * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y), focal: 400. }
+        };
+        // Seen from afar it takes a small tile, which then stands where
+        // the whole-atlas tile goes once the camera comes close.
         for _ in 0..3 {
-            look(&mut p, &[l], &[], &[], &near);
+            look(&mut p, &[l], &[], &[], &at(60.));
+        }
+        assert!(p.entries[0].tile.unwrap().size <= 128);
+        for _ in 0..3 {
+            look(&mut p, &[l], &[], &[], &at(2.));
         }
         let tile = p.entries[0].tile.unwrap();
         assert_eq!((p.requested, p.edge, p.wanted, tile.size, p.resizes), (1, 1024, 1024, 1024, 0));
