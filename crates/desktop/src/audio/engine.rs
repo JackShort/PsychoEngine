@@ -3,6 +3,7 @@
 //! the limiter. It runs on the device callback at the device's own rate.
 //! Nothing here feeds the simulation.
 use super::dsp::{Biquad, Convolver, Limiter, Param, normalization, pan};
+use super::streamed::Playhead;
 use player::SoundBank;
 use std::{collections::VecDeque, f32::consts::TAU, sync::Arc};
 
@@ -73,6 +74,13 @@ pub enum Generator {
         /// Source frames per second of output, before the device rate.
         pitch: f64,
         looping: bool,
+    },
+    /// A streamed bed: block ADPCM decoded as it plays. It always loops.
+    Stream {
+        playhead: Playhead,
+        /// Position in source frames.
+        position: f64,
+        pitch: f64,
     },
     Tone {
         wave: Wave,
@@ -414,6 +422,18 @@ impl Engine {
                         };
                         *position += *pitch * clip.rate / rate;
                         if clip.channels == 1 { (sample(0), sample(0)) } else { (sample(0), sample(1)) }
+                    }
+                    Generator::Stream { playhead, position, pitch } => {
+                        let (frames, source_rate) = (playhead.stream.frames, playhead.stream.rate);
+                        if *position >= frames as f64 {
+                            *position %= frames as f64;
+                        }
+                        let j = position.floor() as usize;
+                        let t = (*position - j as f64) as f32;
+                        let a = playhead.at(j);
+                        let b = playhead.at(if j + 1 < frames { j + 1 } else { 0 });
+                        *position += *pitch * source_rate / rate;
+                        (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
                     }
                     Generator::Tone { wave, phase } => {
                         let v = wave.at(*phase);
