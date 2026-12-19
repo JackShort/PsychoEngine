@@ -1,0 +1,228 @@
+# Run a game as a desktop program
+
+A native export is a folder with one executable and the game's cooked files. It opens its own window, draws through Metal, Vulkan or Direct3D 12, reads the keyboard, mouse and a controller, plays sound through the system's output device and keeps saves in the user's data folder. No browser, server or network is involved.
+
+The simulation is the same Rust code the browser player and the headless runner use, on the same sealed build. A recorded route produces the same digest in all three. [Checking parity](#checking-parity) shows how to prove that for your own game.
+
+## Build and export
+
+Build the desktop player once for the platform you are on. The first build compiles the windowing, sound and controller libraries and takes a few minutes.
+
+```sh
+./scripts/with-env ./scripts/native.sh
+```
+
+This writes `target/native/psychoengine-player` and `NATIVE-THIRD-PARTY-NOTICES.txt` beside it. `scripts/build.sh` does not call it, so the web toolchain is unaffected.
+
+For a project on disk, export in one step:
+
+```sh
+./pe export ./game --target native --output dist/native
+./game/dist/native/<project-id>
+```
+
+In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The exported folder. |
+| `executable` | The program to run, named after the project ID. |
+| `target` | Operating system and architecture of the packed player, such as `macos-aarch64`. |
+| `manifestSha256` | SHA-256 of `content/manifest.json`. |
+| `playerSha256` | SHA-256 of the executable. |
+
+The export is for the platform that built the player. To export for another platform, build the player there and point the engine at it with `ENGINE_NATIVE_PLAYER=/path/to/psychoengine-player`. Its notice file must sit beside it.
+
+## What the folder holds
+
+```text
+dist/native/
+  lantern-road                  the player, renamed
+  THIRD-PARTY-NOTICES.txt       notices for the player's libraries
+  content/
+    manifest.json               kind local-native, build ID, sizes and SHA-256 of every file
+    world.json  orders.psbc     the simulation
+    interface.pui               the engine interface, when the game has one
+    scenery/  audio/  ...       the cooked files of the web build, byte for byte
+```
+
+`content/` is the web build without its page: no HTML, scripts, Wasm, styles or page fonts. Each file keeps the digest it has in the web manifest, and `source` in the native manifest is the SHA-256 of the web export's top-level manifest. The player checks size and digest of every file it reads and refuses a file that is not listed. Files stored only as Brotli stay compressed on disk.
+
+Keep the whole folder together when you distribute it, including the notices. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
+
+The player looks for `content/` beside itself, then in `../Resources/content` so it also works inside a macOS application bundle. It can open another export directly, including a web export, which is useful while developing:
+
+```sh
+target/native/psychoengine-player ./game/dist/web
+```
+
+## Which games run
+
+A web export picks one of four page shells. Two of them are drawn by the engine and two are built from page elements.
+
+| Game | Native player |
+| --- | --- |
+| Has an engine interface (`interface.pui` in the build, the [portable UI](portable-ui.md)) | Full port of the platform shell. |
+| Single-character journey without an engine interface, such as `examples/lantern-road` | Reduced shell. See below. |
+| Scripted game without an engine interface (the arcade page) | Refused. Its HUD and menus exist only as page elements. Give the game an engine interface. |
+| Battle game with armies (the RTS page) | Refused, for the same reason. |
+
+`export.native` and `pe export --target native` refuse the last two before writing anything, and the player refuses them at start with the same explanation.
+
+### Engine interface games
+
+Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming behave as on the page, because the interface is the same Rust code and the same pack. The shell maps devices as follows.
+
+| Device | Behaviour |
+| --- | --- |
+| Keyboard | Physical key positions use the browser's code names (`KeyW`, `Space`, `ArrowLeft`), so bindings and saved remaps mean the same thing in both players. Text fields take typed text and input-method composition. |
+| Mouse | Clicks, drags and the wheel go to the interface first. Otherwise the buttons listed in the game's `controls` act. With `cursor: "captured"` the pointer is held and relative motion drives look. Escape releases it and pauses. |
+| Controller | The first connected controller is read in the browser's standard layout, so button and axis numbers in `controls` are unchanged. A button already held when a controller appears is ignored until released. Losing the active controller pauses play. |
+| Touch | Touch points arrive as pointer events. |
+| Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. |
+
+### Journey games
+
+Without an engine interface there is no menu or HUD to draw, so the journey shell is small. The window title carries the menu line, the current goal and dialogue text.
+
+| Key | Action |
+| --- | --- |
+| Enter or Space | Start. Space dashes during play. |
+| W A S D or arrows | Walk, relative to the camera. |
+| Z and X, or drag | Turn the camera. The wheel zooms. |
+| E | Use or talk. |
+| 1 to 8 | Choose a dialogue option. |
+| Escape | Pause, or cancel a dialogue. |
+| F5 and F9 | Save and resume. |
+
+Not ported from the journey page: click to walk, the camera moving out from behind scenery, the goal marker and the page's own interface sounds. Give the game an engine interface to get the full shell.
+
+## Sound
+
+The player mixes at the output device's rate in Rust and hands the device interleaved samples. It follows the page's mixer: five buses (music, ambient, effects, dialogue, interface), music ducking under dialogue, room sends, zone reverb from the build's impulse response, a master gain and a limiter. Cue files are the build's PCM WAV files. Sound graphs and continuous streams come from the same `SoundBank` the page uses, rendered at 48 kHz and resampled when the device runs at another rate. The mix itself, spatialization and what the simulation asks to hear are unchanged.
+
+Differences from the page:
+
+- The limiter is a compressor of the same threshold and ratio, not the browser's own node, so peaks above the threshold are shaped slightly differently.
+- Generated music and ambience presets are a port of the page's synthesis and are close, not sample-identical.
+- There are no per-bus spectrum meters. `inspect` reports the mix peak, the loudest scheduled voice and the device callback count instead.
+- Sound never feeds back into the simulation, on either player.
+
+`--audio null` runs without a device. `--audio-dump FILE` writes the whole mix as a 48 kHz stereo WAV when the player exits, which is how the tests check that a game makes sound.
+
+## Saves and preferences
+
+Saves, settings, key remaps and exported recordings live outside the game folder.
+
+| System | Folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/games.psychoengine.<project-id>` |
+| Windows | `%APPDATA%\games.psychoengine.<project-id>` |
+| Linux | `$XDG_DATA_HOME/games.psychoengine.<project-id>`, or `~/.local/share/...` |
+
+`--data DIR` or `PSYCHOENGINE_PLAYER_DATA` chooses another folder. Saves are written in generations as on the page and are bound to the game and simulation fingerprint, so a save from another build of the simulation is not offered. Saves are not shared with the browser player, whose storage belongs to the browser.
+
+An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing.
+
+## Command line
+
+```text
+psychoengine-player [content] [options]
+
+  content              A native export's content folder, or a web export.
+                       Defaults to the content beside the executable.
+  --data DIR           Keep saves and preferences in DIR.
+  --profile NAME       compact or standard.
+  --size WxH           Window size in logical pixels. Default 1280x720.
+  --audio MODE         device (default) or null.
+  --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
+  --script FILE        Play scripted input, captures and inspections, then exit.
+  --route FILE         No window. Play a recorded route and write --report.
+  --report FILE        Where --route writes its JSON report.
+  --version            Print the engine version.
+```
+
+The exit status is zero after a normal close and non-zero with a message on standard error otherwise.
+
+## Checking parity
+
+Three checks share the replay and digest machinery the engine already has.
+
+**A route, without a window.** `route.play` takes `runner: "desktop"` beside `native` and `browser`. It runs the route in the engine, then starts the player on the sealed build with `--route`, and compares status, receipts and the recording, which carries the final digest. The report has one `native.*` check per field, as for the browser runner. The player also restores the recording and seeks to three earlier ticks and back, and fails if any digest differs.
+
+```sh
+./pe route.play --session ID --build BUILD --route walk --runner desktop --request-key walk-desktop
+```
+
+The same thing by hand, for an exported game:
+
+```sh
+./pe dev.route ./game --route walk
+./game/dist/native/<project-id> --route ./game/routes/walk.json --report report.json
+```
+
+`report.json` holds `digest`, `tick`, `status`, `receipts`, `recording`, `checkpoints`, `restored` and `verdict`.
+
+**A played session.** In a scripted window run, a `record` step writes the inputs so far with the digest they led to. Feeding that recording back as an inline route, with `expect.digest` set to the window's digest, shows that a headless run given only the window's inputs reaches the same state.
+
+**The test.** `tests/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless.
+
+```sh
+./scripts/with-env python3 -B tests/desktop_player.py --client target/client
+./scripts/with-env python3 -B tests/desktop_player.py --client target/client --browser
+```
+
+`--browser` adds the Chromium runner to the route comparison. `DESKTOP_WINDOW=0` skips the part that opens a window, for a machine without a display. `DESKTOP_PLAYER` names another player binary and `DESKTOP_PROOF` a file for the JSON report.
+
+### Scripted runs
+
+`--script FILE` takes a JSON array of steps and exits after the last one. While a script runs, the player ignores the real keyboard, mouse, focus and visibility, and keeps its window above others without taking focus, so a run is the same on a machine that is in use. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
+
+| Step | Effect |
+| --- | --- |
+| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. |
+| `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers. |
+| `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
+| `{"press": "save"}` | Click the middle of an interface node, by ID. |
+| `{"wheel": 120, "x": 10, "y": 20}`, `{"motion": [dx, dy]}` | Wheel and relative mouse motion. |
+| `{"pad": {"buttons": [1, 0], "axes": [0, 0, 0, 0]}}` | Controller state in the standard layout. `null` disconnects it. |
+| `{"focus": false}`, `{"visible": false}` | Window focus and visibility. |
+| `{"import": "file.json"}` | Hand the shell a recording file, as a drop would. |
+| `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
+| `{"record": "played.json"}` | Write `{tick, digest, recording}`. |
+| `{"capture": "frame.png"}` | Write the next presented frame. |
+| `{"exit": true}` | Close. |
+
+File names are relative to the script's folder.
+
+## How it is built
+
+The renderer stays in `crates/player`, which now compiles for desktop targets as well as Wasm. The native graphics backends are target-specific dependencies there, so the Wasm dependency tree, and the web player's behaviour, are unchanged. A new binary crate, `crates/desktop`, holds everything a desktop host needs that a page gets from the browser: the window and event loop (`winit`), the output device (`cpal`), controllers (`gilrs`), the file loader, storage and the shells. Keeping those in their own crate means they never enter the Wasm build, the notice for a web export does not grow, and the renderer has one implementation instead of a fork.
+
+The page shell's responsibilities, and what replaces each one:
+
+| Page | Desktop |
+| --- | --- |
+| Fetch the manifest and files, check digests, decompress | `bundle.rs` reads the folder, checks size and SHA-256, decodes Brotli-only files. |
+| Worker that owns the game and renderer, messages to and from the page | `runtime.rs` runs game and renderer on the main thread and returns values and queued events. Requests the page posts between frames are queued and run between frames. |
+| Canvas, device-pixel sizing, resolution scaling, context loss | Window surface at physical size, the same resolution governor, renderer recovery with a recovery save. |
+| `requestAnimationFrame`, frame pacing, fixed 60 Hz steps from a time carry | Redraw requests with the same cadence and step logic in `pacing.rs`. Wall-clock time only decides how many fixed steps to run. |
+| Keyboard, pointer, wheel, pointer lock, gamepad polling, touch | Window events and raw mouse motion mapped to browser key codes and the standard controller layout in `input.rs` and `main.rs`. |
+| Shell state machine, menus, settings, rebinding, notices | `platform.rs` for engine interface games, `journey.rs` for journey games. |
+| Web Audio graph, worklet for continuous sound | `audio/`: a software mixer shared with the device callback. |
+| `localStorage` and save generations | Files under the data folder, in `storage.rs`. |
+| Download and file picker for recordings | A file in `recordings/`, and drag and drop. |
+| Level streaming and background decoding | `levels.rs` with a loader thread. |
+| Visibility and focus | Window focus and occlusion events. |
+
+Not replaced, because nothing on a desktop needs them or they belong to a page: the embedding API, sequences driven by a host page, the clipboard, the accessibility mirror of the interface, the service-less page font loading and the touch button overlay.
+
+## Limits and what was checked
+
+- Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
+- Windows: the player type-checks for `x86_64-pc-windows-gnu` from a Mac. It has not been linked or run. The Zig link wrapper that [cross-builds the CLI](cross-build.md) does not accept the export list of the `player` library's DLL form, nor the import libraries of the `windows` and `winapi` crates, so a link needs a Windows toolchain.
+- Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs the ALSA and udev development packages.
+- An export is for one platform. There is no cross-platform `export.native` and no code signing, installer or application bundle. The player does work from `Contents/MacOS` with content in `Contents/Resources/content` if you assemble a bundle yourself.
+- One window, one controller, no fullscreen switch in the shell. Use the system's own fullscreen control.
+- Network play and [native extensions](native-extensions.md) are not part of this target.
+- The player is about 20 MB before the game's files.
