@@ -1289,7 +1289,9 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool)->Pixel{
        env_ref=mix(bounce,distant,sky_visibility);
        split=environment_brdf(nv,spec_rough,f0);
    }
-   let local_env=local_environment(v.p,reflected,spec_rough);
+   // A traced hit replaces the box-projected probes. A miss keeps them.
+   let traced_env=traced_environment(v.p,gn,reflected,spec_rough,v.pos.xy);
+   let local_env=traced_env+local_environment(v.p,reflected,spec_rough)*(1.-traced_env.a);
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
    var sunlit_gloss=specular(n,V,f.sun.xyz,f0,spec_rough);
@@ -1308,7 +1310,8 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool)->Pixel{
        let beneath=1.-layer.weight*coat_f;
        var sky_coat=far_env;
        if f.sky.x>.5{sky_coat=environment_lobe(reflected,coat_r);}
-       let coat_env=local_environment(v.p,reflected,coat_r);
+       let coat_traced=traced_environment(v.p,gn,reflected,coat_r,v.pos.xy);
+       let coat_env=coat_traced+local_environment(v.p,reflected,coat_r)*(1.-coat_traced.a);
        sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
        var coat_weight=vec3f(coat_f*(1.-coat_r*.72));
        if f.sky.w>.5{coat_weight=environment_brdf(nv,coat_r,vec3f(layer.reflectance));}
