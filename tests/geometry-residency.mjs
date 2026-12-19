@@ -188,7 +188,7 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     if(!r.geometryBudget||!before||!before.residentPages)return {skipped:'no clustered model pages'}
     const leaves=t.rows.find(v=>v.name==='leaves')
     const mark=t.rows.length
-    const limit=r.geometryBudget(Math.floor(before.residentBytes*0.6))
+    let limit=r.geometryBudget(Math.floor(before.residentBytes*0.6))
     r.released()
     const trace=[]
     const watch=async(name,camera,count)=>{
@@ -200,8 +200,12 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
       }
       return state()
     }
-    // Every page the full cut draws from or opens stays, whatever the ceiling.
-    const held=await watch('evict-held',t.full,12)
+    // Pages the full cut never opens leave first. The ceiling then drops
+    // below what the full cut itself holds. Every page that cut draws from
+    // or opens stays, whatever the ceiling.
+    await watch('evict-held',t.full,12)
+    limit=r.geometryBudget(Math.floor(state().residentBytes*0.6))
+    const held=await watch('evict-held',t.full,8)
     const away=await watch('evict-away',t.far,24)
     const released=[...r.released()]
     // Return with the ceiling still low. The cut asks again for what it
