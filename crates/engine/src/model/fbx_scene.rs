@@ -67,7 +67,7 @@ fn nodes(
     }
     Ok(())
 }
-fn push_keys(
+pub(super) fn push_keys(
     source: &mut Source,
     clip: &mut Clip,
     node: usize,
@@ -203,7 +203,7 @@ fn token(s: &str) -> String {
 }
 /// If a DCC exporter stripped texture links, match named texture sets. Avoid
 /// guessing between two equally plausible maps from different materials.
-fn fallback<'a>(
+pub(super) fn fallback<'a>(
     files: &'a Files,
     name: &str,
     suffixes: &[&str],
@@ -218,7 +218,7 @@ fn fallback<'a>(
         };
         if !matches!(
             ext.to_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "webp" | "tga"
+            "jpg" | "jpeg" | "png" | "webp" | "tga" | "ktx2"
         ) {
             continue;
         }
@@ -248,7 +248,7 @@ fn fallback<'a>(
 /// TransparentColor and roughness to ShininessExponent. The channel alone
 /// cannot distinguish transparency from opacity (or gloss from roughness).
 /// Require the *linked* image to identify the intended convention.
-fn role(path: &str, names: &[&str]) -> bool {
+pub(super) fn role(path: &str, names: &[&str]) -> bool {
     let name = path
         .rsplit(['/', '\\'])
         .next()

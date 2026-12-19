@@ -186,6 +186,15 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         d["isMature"]=json!(false);d["licenses"][0]["group"]=json!("legacy");assert!(approved(&d).is_err());
         assert_eq!(encode("field & hill"),"field%20%26%20hill");
     }
+    /// The gltf crate panics validating these, so they are refused first.
+    #[test]fn inspecting_a_member_the_gltf_reader_would_panic_on_is_refused(){
+        let mesh=br#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":4}}]}]}"#;
+        let clip=br#"{"asset":{"version":"2.0"},"nodes":[{}],"animations":[{"samplers":[],"channels":[{"sampler":0,"target":{"node":0,"path":"twist"}}]}]}"#;
+        for (bytes,expected) in [(&mesh[..],"names POSITION accessor 4"),(&clip[..],"targets the unknown path twist")]{
+            let found=format!("{:#}",attributes("scene.gltf",bytes,&mut vec![]).err().unwrap());
+            assert!(found.contains(expected),"{found}");
+        }
+    }
 }
 pub fn policy(root:&Path,actor:&str)->Value {
     json!({"api":DOCS,"agreement":EULA,"accepted":authorized(root,actor).is_ok(),"prompt":ACCEPT,
@@ -296,6 +305,7 @@ fn attributes(name:&str,bytes:&[u8],rows:&mut Vec<Value>)->Result<()>{
     let ext=name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str(){
         "glb"|"gltf"=>{
+            crate::model::pipeline::check_gltf(bytes)?;
             let g=gltf::Gltf::from_slice(bytes)?;
             let scene=g.default_scene().or_else(||g.scenes().next());
             let index=scene.as_ref().map(|s|s.index());

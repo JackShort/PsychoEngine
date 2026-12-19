@@ -41,6 +41,14 @@ mod shapes;
 mod lightmaps;
 #[path = "detail_tests.rs"]
 mod texture_detail;
+#[path = "obj_tests.rs"]
+mod obj;
+#[path = "gltf_expand_tests.rs"]
+mod compressed;
+#[path = "ktx_tests.rs"]
+mod ktx2;
+#[path = "usd_tests.rs"]
+mod usd;
 
 #[derive(Default)]
 struct Document {
@@ -311,6 +319,15 @@ fn archive_paths_are_local_and_clip_selection_is_checked() {
         )
         .is_err()
     );
+}
+
+/// The inline mesh reader parses a plain GLB itself, so it checks first too.
+#[test]
+fn inline_mesh_reader_refuses_documents_the_validating_reader_would_panic_on() {
+    let (mut doc, data) = animated_panel(false);
+    doc.as_object_mut().unwrap().remove("accessors");
+    let found = format!("{:#}", crate::model::parse(&glb((doc, data)), &json!({})).err().unwrap());
+    assert!(found.contains("names POSITION accessor 0, which is missing"), "{found}");
 }
 
 #[test]

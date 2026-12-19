@@ -1,0 +1,234 @@
+// A streamed bed must reproduce the cooked recording sample for sample while
+// decoding only a short window. Runs offline with a scripted device clock.
+import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
+import {Mixer,streamInfo,streamFrames,decodePcm} from '../web/audio.mjs'
+
+const STEPS=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
+  157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,
+  1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,
+  13899,15289,16818,18500,20350,22385,24623,27086,29794,32767]
+const MOVES=[-1,-1,-1,-1,2,4,6,8]
+// The cooker's layout and arithmetic, written out again as the reference.
+// `pcm` is one Int16Array per channel. Returns the file and what it decodes to.
+function cook(rate,pcm){
+  const n=pcm.length,frames=pcm[0].length,blocks=Math.ceil(frames/2041)
+  const file=Buffer.alloc(60+blocks*1024*n)
+  file.write('RIFF');file.writeUInt32LE(file.length-8,4);file.write('WAVEfmt ',8)
+  file.writeUInt32LE(20,16);file.writeUInt16LE(0x11,20);file.writeUInt16LE(n,22);file.writeUInt32LE(rate,24)
+  file.writeUInt32LE(Math.floor(rate*1024*n/2041),28);file.writeUInt16LE(1024*n,32);file.writeUInt16LE(4,34)
+  file.writeUInt16LE(2,36);file.writeUInt16LE(2041,38);file.write('fact',40);file.writeUInt32LE(4,44)
+  file.writeUInt32LE(frames,48);file.write('data',52);file.writeUInt32LE(blocks*1024*n,56)
+  const decoded=pcm.map(()=>new Float32Array(frames))
+  const index=pcm.map(()=>0)
+  for(let b=0;b<blocks;b++){
+    for(let c=0;c<n;c++){
+      const at=i=>pcm[c][Math.min(frames-1,b*2041+i)]
+      const keep=(i,v)=>{if(b*2041+i<frames)decoded[c][b*2041+i]=v/32768}
+      const base=60+b*1024*n
+      let p=at(0)
+      file.writeInt16LE(p,base+4*c);file[base+4*c+2]=index[c]
+      keep(0,p)
+      for(let i=1;i<2041;i++){
+        const step=STEPS[index[c]],diff=at(i)-p
+        let rest=Math.abs(diff),code=diff<0?8:0,delta=step>>3
+        for(const [bit,size] of [[4,step],[2,step>>1],[1,step>>2]])if(rest>=size){code|=bit;rest-=size;delta+=size}
+        p=code&8?Math.max(-32768,p-delta):Math.min(32767,p+delta)
+        index[c]=Math.max(0,Math.min(88,index[c]+MOVES[code&7]))
+        keep(i,p)
+        const group=(i-1)>>3,half=(i-1)&7
+        file[base+4*n+(group*n+c)*4+(half>>1)]|=code<<(half&1?4:0)
+      }
+    }
+  }
+  return {bytes:file.buffer.slice(file.byteOffset,file.byteOffset+file.length),decoded}
+}
+const song=(rate,frames,channels)=>Array.from({length:channels},(_,c)=>Int16Array.from({length:frames},(_,i)=>
+  Math.round(9000*Math.sin(i/rate*220*(1+c/2)*2*Math.PI)+4000*Math.sin(i/rate*3.1*(c+1))+((i*7919+c*131)%257-128))))
+
+// The same eight codes the engine's own test steps through.
+{
+  const file=Buffer.from(cook(8000,[new Int16Array(2041)]).bytes)
+  file.writeInt16LE(-3,60);file[62]=5
+  file.set([7|15<<4,0|8<<4,4|3<<4,12|1<<4],64)
+  const out=streamFrames(streamInfo(file.buffer),0,9)[0]
+  assert.deepEqual(Array.from(out,v=>v*32768),[-3,19,-27,-21,-27,23,69,13,35])
+}
+
+for(const [rate,channels,frames] of [[48000,2,150000],[44100,1,2041],[22050,2,4083],[8000,1,1],[96000,2,70]]){
+  const {bytes,decoded}=cook(rate,song(rate,frames,channels))
+  const info=streamInfo(bytes)
+  assert.deepEqual([info.channels,info.rate,info.frames],[channels,rate,frames])
+  assert.equal(info.window,Math.min(frames,rate*3)*channels*4)
+  assert.deepEqual(streamFrames(info,0,frames),decoded)
+  // Any window, including one that runs over the end several times.
+  for(const [start,count] of [[0,1],[2040,3],[frames-1,2],[frames+5,7],[Math.floor(frames/3),frames*2+9]]){
+    const out=streamFrames(info,start,count)
+    for(let c=0;c<channels;c++)for(let i=0;i<count;i++)assert.equal(out[c][i],decoded[c][(start+i)%frames])
+  }
+  assert.throws(()=>decodePcm(bytes),/PCM16/)
+}
+
+// A PCM file is not a stream, and a damaged stream is refused before use.
+{
+  const {bytes}=cook(16000,song(16000,5000,2))
+  const pcm=Buffer.alloc(48);pcm.write('RIFF');pcm.writeUInt32LE(40,4);pcm.write('WAVEfmt ',8);pcm.writeUInt16LE(1,20)
+  assert.equal(streamInfo(pcm.buffer.slice(pcm.byteOffset,pcm.byteOffset+48)),null)
+  assert.equal(streamInfo(new ArrayBuffer(12)),null)
+  const edit=(at,value)=>{const copy=new Uint8Array(bytes.slice(0));copy[at]=value;return copy.buffer}
+  for(const bad of [bytes.slice(0,60),bytes.slice(0,-1),edit(22,3),edit(25,0),edit(32,1),edit(34,8),edit(38,0),
+    edit(40,0),edit(44,8),edit(50,1),edit(52,0),edit(57,0),edit(4,0),new ArrayBuffer(24*1024*1024+1).slice(0)])
+    if(bad.byteLength>24*1024*1024){
+      const big=new Uint8Array(bad);big.set(new Uint8Array(bytes.slice(0,60)))
+      assert.throws(()=>streamInfo(big.buffer),/Invalid stream size/)
+    }else assert.throws(()=>streamInfo(bad),/stream|Stream/)
+  // Whatever the blocks hold, decoding stays inside the file and finite.
+  let seed=0x2545f491
+  const next=()=>(seed=(Math.imul(seed,1664525)+1013904223)>>>0)
+  for(let round=0;round<300;round++){
+    const copy=new Uint8Array(bytes.slice(0))
+    for(let i=0;i<8;i++)copy[60+next()%(copy.length-60)]=next()&255
+    const out=streamFrames(streamInfo(copy.buffer),next()%5000,6000)
+    for(const channel of out)for(const v of channel)assert.ok(v>=-1&&v<1)
+  }
+}
+
+// The mixer: fetch the sealed file once, keep it encoded and schedule pieces.
+globalThis.AudioBuffer=class {
+  constructor(config){
+    Object.assign(this,config)
+    this.channels=Array.from({length:this.numberOfChannels},()=>new Float32Array(this.length))
+    this.duration=this.length/this.sampleRate
+  }
+  getChannelData(c){return this.channels[c]}
+}
+const param=()=>({value:0,setValueAtTime(){},setTargetAtTime(){},cancelScheduledValues(){},
+  linearRampToValueAtTime(){},exponentialRampToValueAtTime(){}})
+function device(sampleRate,seconds){
+  const started=[]
+  const node=kind=>new Proxy({kind,connect(to){return to},disconnect(){},getFloatTimeDomainData(){},
+    start(time,offset){this.time=time;this.offset=offset;started.push(this)},
+    stop(time){this.stopped=time}},{
+    get(target,key){
+      if(!(key in target)&&typeof key==='string'&&key!=='then'&&key!=='onended'&&key!=='buffer')target[key]=param()
+      return target[key]
+    }})
+  const ctx=new Proxy({currentTime:0,sampleRate,destination:{},state:'running',
+    ...(seconds?{length:seconds*sampleRate,startRendering(){}}:{}),
+    createBuffer:(numberOfChannels,length,rate)=>new AudioBuffer({numberOfChannels,length,sampleRate:rate})},{
+    get(target,key){
+      if(key in target)return target[key]
+      return typeof key==='string'&&key.startsWith('create')?()=>node(key.slice(6)):undefined
+    }})
+  return {ctx,started}
+}
+async function play({rate,channels,frames,tick=0,pitch,ambient=false,output=rate,offline}){
+  const {bytes,decoded}=cook(rate,song(rate,frames,channels))
+  const sha256=createHash('sha256').update(Buffer.from(bytes)).digest('hex')
+  const manifest={build:'test',schema:1,files:{'audio/theme.wav':{bytes:bytes.byteLength,sha256}}}
+  let fetched=0
+  globalThis.fetch=async url=>{
+    const name=String(url).split('/').pop()
+    if(name==='manifest.json')return {ok:true,json:async()=>manifest}
+    fetched++
+    return {ok:name==='theme.wav',arrayBuffer:async()=>bytes.slice(0)}
+  }
+  const bed={file:'theme',gain:1,...(pitch?{pitch}:{})}
+  const mixer=new Mixer(ambient?{ambient:[bed]}:{music:bed},{volume:1,sound:true},'test')
+  await mixer.preload()
+  assert.deepEqual(mixer.errors,[])
+  assert.equal(fetched,1)
+  const {ctx,started}=device(output,offline)
+  mixer.install(ctx)
+  mixer.scene('playing',tick)
+  return {mixer,ctx,started,decoded,bytes}
+}
+const pieces=started=>started.filter(n=>n.kind==='BufferSource'&&n.buffer instanceof AudioBuffer&&n.loop!==true)
+
+{
+  // Twelve seconds of device time over a five second stereo loop.
+  const rate=48000,frames=5*rate+777
+  const {mixer,ctx,started,decoded,bytes}=await play({rate,channels:2,frames})
+  const report=mixer.inspect()
+  assert.deepEqual(report.files,[])
+  assert.equal(report.decodedBytes,0)
+  assert.deepEqual(report.streams,[{id:'theme',channels:2,frames,rate,encodedBytes:bytes.byteLength,windowBytes:rate*3*2*4}])
+  const voice=[...mixer.active].find(v=>v.pump)
+  assert.ok(voice&&voice.bus==='music')
+  clearTimeout(voice.timer)
+  const lead=()=>Math.max(...pieces(started).map(n=>n.time+n.buffer.duration))
+  // Only a short lead is decoded, however long the recording is.
+  assert.ok(lead()-ctx.currentTime>=1.5&&lead()-ctx.currentTime<2.2)
+  const held=()=>pieces(started).filter(n=>n.time+n.buffer.duration>ctx.currentTime).reduce((s,n)=>s+n.buffer.length*2*4,0)
+  for(let t=0;t<12;t+=.4){
+    ctx.currentTime=t
+    voice.pump();clearTimeout(voice.timer)
+    assert.ok(lead()-t>=1.5&&lead()-t<2.2,'lead '+(lead()-t))
+    assert.ok(held()<=rate*3*2*4,'window '+held())
+  }
+  // Sum every scheduled piece on the device timeline: the overlaps restore
+  // the recording exactly, across the loop point too.
+  const first=pieces(started)[0].time,total=Math.floor(11*rate)
+  const sum=[new Float64Array(total),new Float64Array(total)]
+  for(const n of pieces(started)){
+    assert.equal(n.buffer.sampleRate,rate)
+    assert.equal(n.playbackRate.value,1)
+    const at=Math.round((n.time-first)*rate)
+    assert.ok(Math.abs((n.time-first)*rate-at)<1e-3)
+    for(let c=0;c<2;c++){
+      const data=n.buffer.getChannelData(c)
+      for(let i=0;i<data.length&&at+i<total;i++)sum[c][at+i]+=data[i]
+    }
+  }
+  for(let c=0;c<2;c++)for(let i=64;i<total;i++)
+    assert.ok(Math.abs(sum[c][i]-decoded[c][i%frames])<1e-6,`channel ${c} frame ${i}`)
+  // Stopping ends every scheduled piece and the pump schedules no more.
+  const count=started.length
+  mixer.stop()
+  for(const n of pieces(started).filter(n=>n.time+n.buffer.duration>ctx.currentTime))assert.ok(n.stopped>=ctx.currentTime)
+  voice.pump()
+  assert.equal(started.length,count)
+}
+{
+  // A late join starts at the game clock, at the bed's pitch, as a whole file would.
+  const rate=22050,frames=rate*9,tick=600,pitch=1.5
+  const {mixer,started,decoded,ctx}=await play({rate,channels:1,frames,tick,pitch,ambient:true,output:48000})
+  const voice=[...mixer.active].find(v=>v.pump)
+  assert.equal(voice.bus,'ambient')
+  clearTimeout(voice.timer)
+  const [a,b]=pieces(started)
+  const begin=Math.floor(tick/60*pitch*rate)%frames
+  assert.equal(a.playbackRate.value,pitch)
+  assert.equal(a.buffer.sampleRate,rate)
+  assert.equal(a.buffer.getChannelData(0)[100],decoded[0][(begin+100)%frames])
+  assert.ok(Math.abs(b.time-a.time-(a.buffer.length-64)/rate/pitch)<1e-9)
+  // A stalled page: the next piece is scheduled ahead of the device clock again.
+  ctx.currentTime=40
+  voice.pump();clearTimeout(voice.timer)
+  assert.ok(pieces(started).at(-1).time>40)
+  mixer.stop()
+}
+{
+  // A film mix renders offline, so the whole length is scheduled before it starts.
+  const rate=44100,frames=rate*4
+  const {mixer,started}=await play({rate,channels:2,frames,offline:20,output:48000})
+  const voice=[...mixer.active].find(v=>v.pump)
+  assert.equal(voice.timer,undefined)
+  const all=pieces(started)
+  assert.ok(all.at(-1).time+all.at(-1).buffer.duration>=20&&all.at(-1).time<20)
+  for(let i=1;i<all.length;i++)assert.ok(Math.abs(all[i].time-all[i-1].time-(all[i].buffer.length-64)/rate)<1e-9)
+  mixer.stop()
+}
+{
+  // A stream is a bed. As a one-shot cue the file is refused, as the cooker reports.
+  const {bytes}=cook(16000,song(16000,4000,1))
+  const sha256=createHash('sha256').update(Buffer.from(bytes)).digest('hex')
+  globalThis.fetch=async url=>String(url).endsWith('manifest.json')
+    ?{ok:true,json:async()=>({build:'test',schema:1,files:{'audio/sting.wav':{bytes:bytes.byteLength,sha256}}})}
+    :{ok:true,arrayBuffer:async()=>bytes.slice(0)}
+  const mixer=new Mixer({cues:{sting:{file:'sting'}}},{volume:1,sound:true},'test')
+  await mixer.preload()
+  assert.equal(mixer.streams.size,0)
+  assert.match(mixer.errors[0],/sting · Expected a single PCM16 format/)
+}
+console.log('Streamed beds decode in windows and match the cooked recording')

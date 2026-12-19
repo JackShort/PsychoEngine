@@ -113,11 +113,11 @@ export function spatial(at,camera,range=20){
 }
 
 const sourceId=id=>typeof id==='string'&&/^[A-Za-z0-9][\w.-]{0,95}$/.test(id)
-export async function sealedSample(manifest,id,remaining){
+export async function sealedSample(manifest,id,remaining,limit=Math.min(remaining,8388608)){
   if(!sourceId(id))throw Error('Invalid audio asset identity')
   const name='audio/'+id+'.wav'
   const entry=manifest.files?.[name]
-  if(!entry||!(entry.bytes>0&&entry.bytes<=Math.min(remaining,8388608)))throw Error('Missing or oversized audio')
+  if(!entry||!(entry.bytes>0&&entry.bytes<=limit))throw Error('Missing or oversized audio')
   const res=await fetch(new URL(name,import.meta.url),{mode:'same-origin',redirect:'error'})
   if(!res.ok)throw Error('Audio unavailable')
   const bytes=await res.arrayBuffer()
@@ -165,6 +165,64 @@ export function decodePcm(bytes,remaining=24*1024*1024){
   return data
 }
 
+// A music-length recording is cooked as IMA ADPCM in 2041-frame blocks that
+// each restart their own predictor. The file stays encoded in memory and
+// only the blocks about to play are decoded, at the original sample rate.
+const STREAM_FILE=24*1024*1024,STREAM_TOTAL=48*1024*1024,BLOCK=2041
+const STEPS=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
+  157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,
+  1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,
+  13899,15289,16818,18500,20350,22385,24623,27086,29794,32767]
+const MOVES=[-1,-1,-1,-1,2,4,6,8]
+// Null for PCM. Only the exact layout the cooker writes is a stream.
+export function streamInfo(bytes){
+  const d=new DataView(bytes),u16=i=>d.getUint16(i,true),u32=i=>d.getUint32(i,true)
+  if(d.byteLength<24||d.getUint32(0)!==0x52494646||d.getUint32(8)!==0x57415645||
+     d.getUint32(12)!==0x666d7420||u16(20)!==0x11)return null
+  if(d.byteLength<=60||d.byteLength>STREAM_FILE)throw Error('Invalid stream size')
+  const channels=u16(22),rate=u32(24),frames=u32(48),size=u32(56)
+  if(u32(16)!==20||channels<1||channels>2||rate<8000||rate>96000||u16(32)!==1024*channels||u16(34)!==4||
+     u16(36)!==2||u16(38)!==BLOCK||d.getUint32(40)!==0x66616374||u32(44)!==4||d.getUint32(52)!==0x64617461)
+    throw Error('Unsupported stream layout')
+  if(frames<1||size!==Math.ceil(frames/BLOCK)*1024*channels||d.byteLength!==60+size||u32(4)+8!==d.byteLength)
+    throw Error('Stream length mismatch')
+  return {data:new Uint8Array(bytes),channels,rate,frames,window:Math.min(frames,rate*3)*channels*4}
+}
+// `count` frames from frame `start` as one Float32Array per channel. The
+// position wraps, so a loop needs no seam handling by the caller.
+export function streamFrames(s,start,count){
+  const n=s.channels,d=s.data,out=Array.from({length:n},()=>new Float32Array(count))
+  const block=Array.from({length:n},()=>new Float32Array(BLOCK))
+  for(let done=0,at=start%s.frames;done<count;){
+    const index=Math.floor(at/BLOCK),base=60+index*1024*n
+    for(let c=0;c<n;c++){
+      const o=block[c],head=base+4*c
+      let p=(d[head]|d[head+1]<<8)<<16>>16,step=Math.min(88,d[head+2]),k=0
+      o[k++]=p/32768
+      for(let i=base+4*n+4*c;k<BLOCK;i+=4*n){
+        for(let j=0;j<4;j++){
+          for(let code=d[i+j],half=0;half<2;half++,code>>=4){
+            const size=STEPS[step]
+            let delta=size>>3
+            if(code&4)delta+=size
+            if(code&2)delta+=size>>1
+            if(code&1)delta+=size>>2
+            p=code&8?Math.max(-32768,p-delta):Math.min(32767,p+delta)
+            step=Math.max(0,Math.min(88,step+MOVES[code&7]))
+            o[k++]=p/32768
+          }
+        }
+      }
+    }
+    // The last block is padded. Frames past the recording are not played.
+    const from=at-index*BLOCK,take=Math.min(count-done,Math.min(BLOCK,s.frames-index*BLOCK)-from)
+    for(let c=0;c<n;c++)out[c].set(block[c].subarray(from,from+take),done)
+    done+=take
+    at=(at+take)%s.frames
+  }
+  return out
+}
+
 export function audioConfig(base,overlay){
   if(!overlay)return base
   if(!base?.soundEvents&&!base?.voiceLimits&&(!base?.graphs||!Object.keys(base.graphs).length)){
@@ -182,6 +240,7 @@ export class Mixer {
     this.build=build
     this.caption=caption
     this.files=new Map()
+    this.streams=new Map()
     this.errors=[]
     this.active=new Set()
     this.instances=new Map()
@@ -216,16 +275,26 @@ export class Mixer {
     const refs=[this.music,...this.ambient,...Object.values(this.config.cues||{}).map(options)]
     const ids=[...new Set(refs.map(v=>v.file).filter(sourceId))].slice(0,32)
     if(!ids.length)return
-    let remaining=24*1024*1024
+    let remaining=24*1024*1024,streamed=STREAM_TOTAL
     const res=await fetch(new URL('manifest.json',import.meta.url),{mode:'same-origin',redirect:'error'})
     const manifest=await res.json()
     if(!res.ok||manifest.build!==this.build||manifest.schema!==1)throw Error('Audio manifest mismatch')
     for(const id of ids){
       try{
-        const buffer=decodePcm(await sealedSample(manifest,id,remaining),remaining)
-        this.files.set(id,buffer)
-        remaining-=buffer.length*buffer.numberOfChannels*4
-        if(this.running&&(this.music.file===id||this.ambient.some(a=>a.file===id)))this.startLoops()
+        const bed=this.music.file===id||this.ambient.some(a=>a.file===id)
+        const bytes=await sealedSample(manifest,id,remaining,bed?Math.min(streamed,STREAM_FILE):undefined)
+        const stream=bed?streamInfo(bytes):null
+        if(stream){
+          if(stream.window>remaining)throw Error('Stream exceeds the decode budget')
+          this.streams.set(id,stream)
+          remaining-=stream.window
+          streamed-=bytes.byteLength
+        }else{
+          const buffer=decodePcm(bytes,remaining)
+          this.files.set(id,buffer)
+          remaining-=buffer.length*buffer.numberOfChannels*4
+        }
+        if(this.running&&bed)this.startLoops()
       }catch(e){this.error(id+' · '+e.message)}
     }
   }
@@ -415,6 +484,47 @@ export class Mixer {
     src.buffer=buffer;src.loop=!!v.loop;src.playbackRate.value=pitch
     src.connect(v.out);this.source(v,src)
     src.start(time,v.loop?(this.tick/60*pitch)%buffer.duration:0)
+  }
+  // A streamed bed decodes about half a second at a time and keeps a short
+  // lead scheduled. Neighbouring pieces share 64 frames under complementary
+  // ramps, so a device that resamples hears no edge between them.
+  stream(v,s,time,pitch=1){
+    const c=this.ctx,size=Math.max(1,Math.round(s.rate/2/BLOCK))*BLOCK,lap=64
+    // A silent holder keeps the voice alive when a stalled page lets every
+    // scheduled piece finish. It ends with the voice.
+    const hold=c.createConstantSource()
+    hold.offset.value=0
+    hold.connect(v.out);this.source(v,hold)
+    hold.start(time)
+    let frame=Math.floor(this.tick/60*pitch*s.rate)%s.frames,next=time
+    // An offline render has no later moment to decode in, so it takes the
+    // whole length it will render at once.
+    const offline=typeof c.startRendering==='function',lead=offline?c.length/c.sampleRate:1.5
+    v.pump=()=>{
+      if(v.ending||!this.active.has(v)||this.ctx!==c)return
+      if(next<c.currentTime)next=c.currentTime+.02
+      while(next-c.currentTime<lead){
+        const data=streamFrames(s,frame,size+lap)
+        const buffer=new AudioBuffer({numberOfChannels:s.channels,length:size+lap,sampleRate:s.rate})
+        for(let ch=0;ch<s.channels;ch++){
+          const out=data[ch]
+          for(let i=0;i<lap;i++){
+            const w=(i+.5)/lap
+            out[i]*=w
+            out[size+i]*=1-w
+          }
+          buffer.getChannelData(ch).set(out)
+        }
+        const src=c.createBufferSource()
+        src.buffer=buffer;src.playbackRate.value=pitch
+        src.connect(v.out);this.source(v,src)
+        src.start(next)
+        next+=size/s.rate/pitch
+        frame=(frame+size)%s.frames
+      }
+      if(!offline)v.timer=setTimeout(v.pump,250)
+    }
+    v.pump()
   }
   // A named voice follows the last authoritative game snapshot. Rewinding,
   // muting, changing devices and correction do not issue gameplay events.
@@ -649,18 +759,19 @@ export class Mixer {
     this.tension=-1
     for(const a of [...this.ambient,this.music]){
       const music=a===this.music
-      const buffer=this.files.get(a.file)
+      const buffer=this.files.get(a.file),stream=this.streams.get(a.file)
       const texture=!music&&Object.hasOwn(textures,a.preset)&&textures[a.preset]
-      if(!buffer&&!texture)continue
+      if(!buffer&&!stream&&!texture)continue
       const level=clamp(a.gain??1,0,2)
       const v=this.voice(a.file||a.preset,music?'music':'ambient',level,{priority:5,loop:true})
       if(!v)continue
       if(buffer)this.file(v,buffer,t,clamp(a.pitch??1,.4,2))
+      else if(stream)this.stream(v,stream,t,clamp(a.pitch??1,.4,2))
       else this.texture(v,texture,t)
       this.beds.push({v,level,rise:clamp(a.rise??(a.preset==='crowd'?1.6:.38),-1,3)})
     }
     const music=this.music
-    this.score=!this.files.has(music.file)&&Object.hasOwn(scores,music.preset)?music.preset:null
+    this.score=!this.files.has(music.file)&&!this.streams.has(music.file)&&Object.hasOwn(scores,music.preset)?music.preset:null
     if(this.score){
       this.step=30/clamp(music.bpm??scores[this.score].bpm,35,190)
       const seconds=this.tick/60
@@ -712,7 +823,9 @@ export class Mixer {
       decodePolicy:'source',decodedRates:rates,decodedRate:rates.length===1?rates[0]:null,
       outputRate:this.ctx?.sampleRate,history:this.history,errors:this.errors,
       decodedFiles:[...this.files].map(([id,b])=>({id,channels:b.numberOfChannels,
-        frames:b.length,rate:b.sampleRate,bytes:b.numberOfChannels*b.length*4}))}
+        frames:b.length,rate:b.sampleRate,bytes:b.numberOfChannels*b.length*4})),
+      streams:[...this.streams].map(([id,s])=>({id,channels:s.channels,frames:s.frames,rate:s.rate,
+        encodedBytes:s.data.length,windowBytes:s.window}))}
   }
 }
 

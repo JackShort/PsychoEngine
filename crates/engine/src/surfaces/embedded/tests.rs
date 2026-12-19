@@ -198,3 +198,43 @@ fn new_and_reused_local_and_fab_bindings_agree() {
     assert!(binding("extra", json!({"slot":128})).is_err());
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+/// A GLB holding only its JSON chunk.
+fn document_only(document: Value) -> Vec<u8> {
+    let mut text = serde_json::to_vec(&document).unwrap();
+    while text.len() % 4 > 0 {
+        text.push(b' ')
+    }
+    let mut glb = b"glTF".to_vec();
+    for v in [2, 20 + text.len() as u32, text.len() as u32] {
+        glb.extend(v.to_le_bytes());
+    }
+    glb.extend(b"JSON");
+    glb.extend(text);
+    glb
+}
+
+#[test]
+fn documents_the_gltf_reader_would_panic_on_are_refused() {
+    let project = project::template("blank").unwrap();
+    let asset = json!({"version":"2.0"});
+    for (document, expected) in [
+        (
+            json!({"asset":asset,"materials":[{}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}),
+            "names POSITION accessor 0, which is missing",
+        ),
+        (
+            json!({"asset":asset,"materials":[{}],"animations":[{"samplers":[],
+                   "channels":[{"sampler":0,"target":{"node":7,"path":"rotation"}}]}]}),
+            "targets node 7, which is missing",
+        ),
+    ] {
+        let source = document_only(document);
+        let found = format!("{:#}", actors::embedded(&source).err().unwrap());
+        assert!(found.contains(expected), "{found}");
+        let options = json!({"material":0});
+        let result = surfaces::import_local(&project, "plate", "glb", &source, &options);
+        let found = format!("{:#}", result.err().unwrap());
+        assert!(found.contains(expected), "{found}");
+    }
+}
