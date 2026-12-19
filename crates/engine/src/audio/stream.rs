@@ -304,6 +304,207 @@ impl symphonia::core::io::MediaSource for Counted {
     }
 }
 
+/// symphonia-format-riff 0.5.5 builds a time base from each `fmt ` chunk's
+/// sample rate and panics on 0, which aborts a release build. symphonia's
+/// probe starts that reader at the first `RIFF` it meets, anywhere in the
+/// first megabyte or after an ID3 tag, whatever the file is called. So every
+/// `RIFF....WAVE` in a source is collected and walked first, chunk by chunk
+/// the way that reader would walk it.
+#[derive(Default)]
+pub(crate) struct Waves {
+    found: Vec<u64>,
+    tail: Vec<u8>,
+    read: u64,
+}
+
+const MAX_WAVES: usize = 16;
+const MAX_CHUNKS: usize = 4096;
+const OVERFLOW: &str = "the WAV chunk sizes add up to more than 4 GiB";
+
+impl Waves {
+    /// Takes the next piece of the source. Only the last 11 bytes of the
+    /// previous piece are kept, for a header across the seam.
+    pub(crate) fn feed(&mut self, piece: &[u8]) -> Result<()> {
+        let mut seam = std::mem::take(&mut self.tail);
+        let start = self.read - seam.len() as u64;
+        seam.extend_from_slice(&piece[..piece.len().min(11)]);
+        for (i, w) in seam.windows(12).enumerate() {
+            self.note(start + i as u64, w)?;
+        }
+        for (i, w) in piece.windows(12).enumerate() {
+            self.note(self.read + i as u64, w)?;
+        }
+        self.read += piece.len() as u64;
+        self.tail = match piece.len() {
+            n @ 11.. => piece[n - 11..].to_vec(),
+            _ => seam[seam.len().saturating_sub(11)..].to_vec(),
+        };
+        Ok(())
+    }
+
+    fn note(&mut self, at: u64, window: &[u8]) -> Result<()> {
+        if window[..4] == *b"RIFF" && window[8..] == *b"WAVE" {
+            self.found.push(at);
+            ensure!(
+                self.found.len() <= MAX_WAVES,
+                "the file holds more than {MAX_WAVES} RIFF WAVE headers"
+            );
+        }
+        Ok(())
+    }
+
+    /// Walks every header found, and leaves the reader at its start.
+    pub(crate) fn check(&self, reader: &mut (impl Read + Seek)) -> Result<()> {
+        let end = reader.seek(SeekFrom::End(0))?;
+        let mut budget = MAX_CHUNKS;
+        for &at in &self.found {
+            wave(reader, at, end, &mut budget)?;
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(())
+    }
+}
+
+/// The whole of an in-memory source.
+pub(crate) fn check_waves(bytes: &[u8]) -> Result<()> {
+    let mut waves = Waves::default();
+    waves.feed(bytes)?;
+    waves.check(&mut std::io::Cursor::new(bytes))
+}
+
+fn get<const N: usize>(reader: &mut (impl Read + Seek), at: u64) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    (reader.seek(SeekFrom::Start(at)).is_ok() && reader.read_exact(&mut bytes).is_ok())
+        .then_some(bytes)
+}
+
+fn half(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// symphonia's `ChunksReader`: `used` is its 32-bit count of what it has
+/// consumed, which sets its padding, while `at` is where it really is. Its
+/// format and list parsers can move `at` by more or less than a chunk states.
+struct Chunks {
+    total: u32,
+    used: u64,
+}
+
+impl Chunks {
+    /// The next chunk's tag and size, or None where that reader stops or
+    /// fails. A count past 32 bits panics in a debug build of that reader and
+    /// wraps around in a release build, so it is refused.
+    fn next(
+        &mut self,
+        reader: &mut (impl Read + Seek),
+        at: &mut u64,
+        budget: &mut usize,
+    ) -> Result<Option<([u8; 4], u32)>> {
+        ensure!(
+            *budget > 0,
+            "the WAV header has more than {MAX_CHUNKS} chunks before its samples"
+        );
+        *budget -= 1;
+        if self.used & 1 == 1 {
+            if get::<1>(reader, *at).is_none() {
+                return Ok(None);
+            }
+            ensure!(self.used < u64::from(u32::MAX), OVERFLOW);
+            (*at, self.used) = (*at + 1, self.used + 1);
+        }
+        ensure!(self.used + 8 <= u64::from(u32::MAX), OVERFLOW);
+        if self.used + 8 > u64::from(self.total) {
+            return Ok(None);
+        }
+        let Some(head) = get::<8>(reader, *at) else {
+            return Ok(None);
+        };
+        let size = word(&head, 4);
+        (*at, self.used) = (*at + 8, self.used + 8);
+        if u64::from(self.total) - self.used < u64::from(size)
+            && !(self.total == size && size == u32::MAX)
+        {
+            return Ok(None);
+        }
+        self.used = (self.used + u64::from(size)).min(u64::from(u32::MAX));
+        Ok(Some(([head[0], head[1], head[2], head[3]], size)))
+    }
+}
+
+/// One RIFF WAVE header, read as `WavReader::try_new` reads it, up to its
+/// data chunk or the first thing that reader rejects. Refusing more than it
+/// would is harmless where it would fail anyway.
+fn wave(reader: &mut (impl Read + Seek), start: u64, end: u64, budget: &mut usize) -> Result<()> {
+    let Some(head) = get::<4>(reader, start + 4) else {
+        return Ok(());
+    };
+    let mut riff = Chunks {
+        total: word(&head, 0),
+        used: 0,
+    };
+    let mut at = start + 12;
+    while let Some((tag, size)) = riff.next(reader, &mut at, budget)? {
+        let (body, size) = (at, u64::from(size));
+        at += match &tag {
+            b"data" => return Ok(()),
+            b"fmt " => {
+                let Some(fields) = get::<16>(reader, body).filter(|_| size >= 16) else {
+                    return Ok(());
+                };
+                ensure!(
+                    word(&fields, 4) != 0,
+                    "the WAV header states a sample rate of 0"
+                );
+                // How much each format's parser reads, whatever the chunk
+                // states. ADPCM, which no enabled codec decodes, has block
+                // arithmetic that overflows in a debug build of that reader.
+                match half(&fields, 0) {
+                    1 | 3 if matches!(size, 16 | 18 | 40) => size,
+                    0xFFFE if size >= 40 => 40,
+                    6 | 7 if size == 18 => {
+                        18 + u64::from(get::<2>(reader, body + 16).map_or(0, |b| half(&b, 0)))
+                    }
+                    2 | 0x11 => bail!(
+                        "ADPCM WAV sources are not supported. Use PCM or floating point samples"
+                    ),
+                    _ => return Ok(()),
+                }
+            }
+            b"fact" if size == 4 => 4,
+            b"fact" => return Ok(()),
+            b"LIST" if size < 4 => return Ok(()),
+            b"LIST" => {
+                let length = size - 4;
+                let mut inner = body + 4;
+                if get::<4>(reader, body) == Some(*b"INFO") {
+                    // Every entry is read into memory whole, at its stated size.
+                    let mut list = Chunks {
+                        total: length as u32,
+                        used: 0,
+                    };
+                    while let Some((_, size)) = list.next(reader, &mut inner, budget)? {
+                        ensure!(
+                            inner + u64::from(size) <= end,
+                            "a WAV INFO entry runs past the end of the file"
+                        );
+                        inner += u64::from(size);
+                    }
+                    inner += length.saturating_sub(list.used);
+                } else {
+                    inner += length;
+                }
+                inner + (length & 1) - body
+            }
+            _ => size,
+        };
+    }
+    Ok(())
+}
+
 /// Returns the cooked file, its report and the digest of the source file.
 /// The source is hashed and decoded from disk in bounded pieces.
 pub(crate) fn import(path: &Path, extension: &str, settings: &Value) -> Result<(Vec<u8>, Value, String)> {
@@ -330,6 +531,7 @@ pub(crate) fn import(path: &Path, extension: &str, settings: &Value) -> Result<(
     let mut hasher = blake3::Hasher::new();
     let mut piece = vec![0u8; 1 << 16];
     let mut length = 0u64;
+    let mut waves = Waves::default();
     loop {
         let n = file.read(&mut piece)?;
         if n == 0 {
@@ -338,9 +540,10 @@ pub(crate) fn import(path: &Path, extension: &str, settings: &Value) -> Result<(
         length += n as u64;
         ensure!(length <= MAX_SOURCE, "streamed source grew past 1 GiB");
         hasher.update(&piece[..n]);
+        waves.feed(&piece[..n])?;
     }
     drop(piece);
-    file.seek(SeekFrom::Start(0))?;
+    waves.check(&mut file)?;
 
     let mut hint = Hint::new();
     hint.with_extension(extension);

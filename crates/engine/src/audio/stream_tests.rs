@@ -229,6 +229,63 @@ fn asset_import_stores_a_stream_and_the_budget_counts_its_window() {
     assert!(message(assets::bytes(&folder.0, &other)).contains("streamed audio metadata differs"));
 }
 
+/// symphonia's WAV reader panics on a sample rate of 0, and its probe starts
+/// that reader at any `RIFF` near the start, so every header is walked first
+/// as that reader walks it. Each hidden format chunk below sits where the
+/// reader looks next and a plain walk by stated sizes would not.
+#[test]
+fn wave_headers_the_reader_would_panic_on_are_refused() {
+    let folder = Folder::new("waves");
+    let chunk = |tag: &[u8], size: u32, body: &[u8]| [tag, &size.to_le_bytes(), body].concat();
+    let riff = |total: u32, body: &[u8]| [&b"RIFF"[..], &total.to_le_bytes(), b"WAVE", body].concat();
+    let wave = |parts: &[&[u8]]| riff(parts.concat().len() as u32 + 4, &parts.concat());
+    let pcm = |rate: u32| [&[1u8, 0, 1, 0][..], &rate.to_le_bytes(), &(rate * 2).to_le_bytes(), &[2, 0, 16, 0]].concat();
+    let zero = chunk(b"fmt ", 16, &pcm(0));
+    let data = chunk(b"data", 4, &[0; 4]);
+    let guid = [1u8, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+    let extensible = [&[0xfe, 0xff, 1, 0][..], &8000u32.to_le_bytes(), &16000u32.to_le_bytes(), &[2, 0, 16, 0, 22, 0, 16, 0, 4, 0, 0, 0], &guid].concat();
+    let alaw = [&[6u8, 0, 1, 0][..], &8000u32.to_le_bytes(), &8000u32.to_le_bytes(), &[1, 0, 8, 0, 24, 0]].concat();
+    let adpcm = [&[0x11u8, 0, 1, 0][..], &8000u32.to_le_bytes(), &[0; 4], &[0, 1, 4, 0, 2, 0, 0xf9, 1]].concat();
+    let cases: [(&str, Vec<u8>, &str); 13] = [
+        ("zero.wav", wave(&[&zero, &data]), "sample rate of 0"),
+        // Read by content whatever the name, after any bytes the probe skips,
+        // and across the pieces the source is hashed in.
+        ("zero.flac", wave(&[&zero, &data]), "sample rate of 0"),
+        ("junk.mp3", [vec![0; 100], wave(&[&zero, &data])].concat(), "sample rate of 0"),
+        ("seam.mp3", [vec![0; 65530], wave(&[&zero, &data])].concat(), "sample rate of 0"),
+        ("padded.wav", wave(&[&chunk(b"junk", 3, b"abc\0"), &zero, &data]), "sample rate of 0"),
+        // An odd list is padded twice, and an odd INFO entry once more.
+        ("list.wav", wave(&[&chunk(b"LIST", 5, b"adtl\0\0x"), &zero, &data]), "sample rate of 0"),
+        ("info.wav", wave(&[&chunk(b"LIST", 15, &[&b"INFO"[..], &chunk(b"INAM", 3, b"abc\0yy")].concat()), &zero, &data]), "sample rate of 0"),
+        // The extensible parser reads 40 bytes, the A-law one 18 and its extra.
+        ("extensible.wav", riff(100, &[&chunk(b"fmt ", 64, &[&extensible[..], &zero].concat())[..], &data].concat()), "sample rate of 0"),
+        ("alaw.wav", wave(&[&chunk(b"fmt ", 18, &alaw), &chunk(b"junk", 40, &[&[0; 16][..], &zero].concat()), &data]), "sample rate of 0"),
+        // A count past 32 bits wraps around to read on in a release build.
+        ("wrap.wav", riff(u32::MAX, &[&chunk(b"fmt ", u32::MAX - 9, &extensible)[..], &zero, &data].concat()), "more than 4 GiB"),
+        // Each INFO entry is read into memory at its stated size.
+        ("entry.wav", riff(1 << 31, &chunk(b"LIST", 12 + (1 << 30), &[&b"INFO"[..], &chunk(b"INAM", 1 << 30, b"")].concat())), "past the end"),
+        ("adpcm.wav", wave(&[&chunk(b"fmt ", 20, &adpcm), &data]), "ADPCM"),
+        ("many.mp3", riff(4, b"").repeat(17), "more than 16 RIFF WAVE headers"),
+    ];
+    for (name, bytes, expected) in &cases {
+        let path = folder.write(name, bytes);
+        let text = message(import(&path, name.rsplit('.').next().unwrap(), &json!({})));
+        assert!(text.contains(expected), "{name}: {text}");
+        let text = message(crate::media::audio(bytes.clone(), name, &json!({})));
+        assert!(text.contains(expected), "media {name}: {text}");
+    }
+    let chunks = wave(&[&chunk(b"junk", 0, b"").repeat(4097), &zero, &data]);
+    assert!(message(import(&folder.write("chunks.wav", &chunks), "wav", &json!({}))).contains("more than 4096 chunks"));
+    // A sound header with a list passes, wherever it starts.
+    let good = wav(16000, 1, 16, 1600, music(16000));
+    let list = chunk(b"LIST", 16, &[&b"INFO"[..], &chunk(b"INAM", 4, b"abcd")].concat());
+    let mut listed = [&good[..12], &list, &good[12..]].concat();
+    listed[4..8].copy_from_slice(&(good.len() as u32 - 8 + list.len() as u32).to_le_bytes());
+    for (name, bytes) in [("good.wav", &good), ("listed.wav", &listed), ("late.wav", &[vec![0; 100], good.clone()].concat())] {
+        assert!(import(&folder.write(name, bytes), "wav", &json!({})).is_ok(), "{name}");
+    }
+}
+
 #[test]
 fn malformed_sources_settings_and_cooked_files_are_rejected() {
     let folder = Folder::new("bad");

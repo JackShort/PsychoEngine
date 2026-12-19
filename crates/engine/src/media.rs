@@ -204,7 +204,7 @@ impl Dome{
     }
 }
 
-fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
+pub(crate) fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
     use symphonia::core::{io::MediaSourceStream,probe::Hint,audio::SampleBuffer,errors::Error};
     let start=s.get("start").and_then(Value::as_f64).unwrap_or(0.);
     let seconds=s.get("seconds").and_then(Value::as_f64).unwrap_or(10.);
@@ -212,6 +212,7 @@ fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
     let fade=s.get("fade").and_then(Value::as_f64).unwrap_or(0.006);
     ensure!((0.0..=300.).contains(&start)&&(0.01..=90.).contains(&seconds)&&(0.0..=8.).contains(&gain)&&(0.0..=3.).contains(&fade),"invalid audio edit");
     let mut hint=Hint::new();hint.with_extension(&ext(name));
+    crate::audio::stream::check_waves(&raw)?;
     let stream=MediaSourceStream::new(Box::new(Cursor::new(raw)),Default::default());
     let mut format=symphonia::default::get_probe().format(&hint,stream,&Default::default(),&Default::default())?.format;
     let track=format.default_track().context("no audio track")?;
