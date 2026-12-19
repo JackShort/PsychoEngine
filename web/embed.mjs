@@ -1,7 +1,7 @@
 // Optional host for the shipped local player. No globals or work on import.
-const profiles = ['compact', 'standard']
+const profiles = ['compact', 'standard', 'mobile']
 function profile(value) {
-  if (!profiles.includes(value)) throw new TypeError('Expected compact or standard quality')
+  if (!profiles.includes(value)) throw new TypeError('Expected compact, standard or mobile quality')
   return value
 }
 
@@ -145,7 +145,7 @@ export function mount(container, options = {}) {
     } else manual = null
     const w = manual?.width ?? Math.max(1, container.clientWidth)
     const h = manual?.height ?? Math.max(1, container.clientHeight)
-    const ratio = Math.min(devicePixelRatio, (quality === 'compact' ? 1366 : 2048) / w, 1280 / h)
+    const ratio = Math.min(devicePixelRatio, (quality === 'standard' ? 2048 : 1366) / w, 1280 / h)
     size = {width: Math.max(1, Math.round(w * ratio)), height: Math.max(1, Math.round(h * ratio))}
     cut = true
     schedule()

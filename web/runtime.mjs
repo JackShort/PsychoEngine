@@ -4,6 +4,8 @@ let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
+// Optional host overrides forwarded to Renderer.connect, such as {textures:'astc'}.
+let rendererOptions
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
@@ -229,7 +231,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight)
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions())
   if (generation !== loadGeneration) { next.free(); return }
   // Debug draw is off unless this export's manifest opted in.
   if(manifest.debugDraw===true)next.set_debug_draw?.(true)
@@ -248,15 +250,15 @@ async function connect() {
   mustRefresh = true
 }
 function queueMaterials(resident){
-  const edge=quality==='compact'?256:512
+  const edge=reduced()?256:512
   const layers=scenery.materials||[]
   materialRequests=[]
-  backgroundRequest=!!(skyMap?.length && quality!=='compact' && scenery.backgroundWidth)
+  backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
   for(const layer of layers){
     if(!(resident?.[layer.slot]>=edge))
       materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags})
   }
-  if(quality!=='compact')for(const layer of layers){
+  if(!reduced())for(const layer of layers){
     if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
       materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags})
   }
@@ -288,6 +290,16 @@ function nextMaterial(){
   }
   return materialRequests.splice(best,1)[0]
 }
+// Mobile is Compact's content (256 px materials, no extra detail or photographed
+// sky) with smaller renderer targets. Standard and Compact pass no tier, so
+// their Renderer.connect call is the same as before the Mobile tier existed.
+// Declared here, inside the part of this file that
+// tests/material-queue.test.mjs runs on its own.
+function reduced(){return quality==='compact'||quality==='mobile'}
+function connectOptions(){
+  const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions
+  return options&&JSON.stringify(options)
+}
 async function start(data) {
   if (!self.navigator.gpu) throw Error('WebGPU is unavailable in this browser.')
   if (!self.isSecureContext) throw Error('Open the game over HTTPS or localhost.')
@@ -298,6 +310,7 @@ async function start(data) {
   resolveWidth = data.resolveWidth
   resolveHeight = data.resolveHeight
   quality = data.quality
+  rendererOptions = data.renderer
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
   // Verify its bytes against this build just like every other asset.

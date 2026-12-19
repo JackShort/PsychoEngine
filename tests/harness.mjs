@@ -110,7 +110,7 @@ export function observe(page){
   return errors
 }
 export async function initFixture(page,config){
-  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo'})=>{
+  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
@@ -131,7 +131,8 @@ export async function initFixture(page,config){
     const t1=performance.now()
     const actors=JSON.parse(meta).actors||[]
     const [human,horse]=await Promise.all(['human','horse'].map(kind=>actors.includes(kind)?fetchItem('actors/'+kind+'.act'):new Uint8Array()))
-    const r=await Renderer.connect(surface,g,meta,base,human,horse,compact,width,height,scale,fixedProducts)
+    // `options` is the optional trailing JSON of Renderer.connect, such as {textures:'astc'}.
+    const r=await Renderer.connect(surface,g,meta,base,human,horse,compact,width,height,scale,fixedProducts,undefined,undefined,options&&JSON.stringify(options))
     if(JSON.parse(world).game.environment.sky?.asset)r.sky(await fetchItem('world.sky'))
     const loadBackground=async data=>{
       const bytes=prepare_background(data)
@@ -166,7 +167,7 @@ export async function initFixture(page,config){
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },config)
 }
-export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client'}={}){
+export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options}={}){
  const server=await serve(root,{fixture:true})
  const browser=await openGPU()
  try{
@@ -174,7 +175,7 @@ export async function fixture(callback,{width=1200,height=760,compact=false,scal
    const errors=observe(page)
    await page.goto(server.url)
    console.log('browser',browser.version(),{width,height,compact,scale})
-   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content})
+   const info=await initFixture(page,{compact,width,height,scale,fixedProducts,client,content,options})
    console.log('renderer',info)
    await callback(page,errors)
    if(errors.length)throw Error(errors.join('\n').slice(0,2048))

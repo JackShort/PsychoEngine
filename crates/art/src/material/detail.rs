@@ -11,6 +11,7 @@ pub fn paired_bytes(edge: u32) -> usize {
         .sum()
 }
 
+/// Also the size under ASTC 4x4 and ETC2 RGBA8, which share BC7's 16-byte block.
 pub fn paired_bc7_bytes(edge: u32) -> usize {
     (0..=edge.ilog2())
         .map(|m| 2 * super::bc7::encoded_bytes((edge >> m).max(1), (edge >> m).max(1)))

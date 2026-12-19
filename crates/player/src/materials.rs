@@ -1,5 +1,5 @@
 //! Two WebGPU arrays, with independently resident mip levels per surface.
-use art::material::{self,Layer,MAX_LAYERS};
+use art::material::{self,Layer,MAX_LAYERS,block::Format};
 use wgpu as w;
 mod retain;
 mod detail;
@@ -13,10 +13,24 @@ pub struct Materials{
     pub bytes:usize,
     pub inherited:Vec<[u32;3]>,
     textures:[w::Texture;2],
-    bc7:bool,
+    format:Format,
     dim:u32,
     count:u32,
     names:std::collections::BTreeMap<String,(u32,[f32;3])>
+}
+/// Block format for this device. Only the feature the device was created
+/// with counts, so a forced or absent format never reaches an upload.
+fn device_format(device:&w::Device)->Format{
+    let has=|f|device.features().contains(f);
+    Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2))
+}
+fn texture_format(format:Format)->w::TextureFormat{
+    match format{
+        Format::Rgba8=>w::TextureFormat::Rgba8Unorm,
+        Format::Bc7=>w::TextureFormat::Bc7RgbaUnorm,
+        Format::Astc4x4=>w::TextureFormat::Astc{block:w::AstcBlock::B4x4,channel:w::AstcChannel::Unorm},
+        Format::Etc2Rgba8=>w::TextureFormat::Etc2Rgba8Unorm,
+    }
 }
 pub(super) fn write_mip(
     q:&w::Queue,
@@ -27,10 +41,9 @@ pub(super) fn write_mip(
     width:u32,
     height:u32,
     rgba:&[u8],
-    bc7:bool,
+    format:Format,
 ){
-    if bc7{
-        let encoded=material::bc7::encode_rgba(rgba,width,height);
+    if let Some(encoded)=format.encode(rgba,width,height){
         let bx=width.div_ceil(4);
         let by=height.div_ceil(4);
         q.write_texture(
@@ -54,23 +67,22 @@ impl Materials{
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);
         if count>MAX_LAYERS as u32{return Err("material layer capacity exceeded".into())}
         let dim:u32=if layers.is_empty(){1}else if compact{256}else{512};
-        let bc7=dim>=4&&device.features().contains(w::Features::TEXTURE_COMPRESSION_BC);
-        let format=if bc7{w::TextureFormat::Bc7RgbaUnorm}else{w::TextureFormat::Rgba8Unorm};
+        let format=if dim>=4{device_format(device)}else{Format::Rgba8};
         let levels=dim.ilog2()+1;
         let textures=std::array::from_fn(|i|device.create_texture(&w::TextureDescriptor{
             label:Some(if i==0{"surface RGB + opacity"}else{"normal roughness metal"}),
             size:w::Extent3d{width:dim,height:dim,depth_or_array_layers:count},mip_level_count:levels,sample_count:1,
-            dimension:w::TextureDimension::D2,format,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST|w::TextureUsages::COPY_SRC,
+            dimension:w::TextureDimension::D2,format:texture_format(format),usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST|w::TextureUsages::COPY_SRC,
             view_formats:&[],texture_binding_view_dimension:None}));
         let maps=std::array::from_fn(|i|textures[i].create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),..Default::default()}));
         let parameters=[[0f32;4];MAX_LAYERS];
         let settings=crate::gpu::upload(device,"surface residency",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,&parameters);
         let bytes=(0..levels).map(|m|{
             let s=(dim>>m).max(1);
-            if bc7{2*material::bc7::encoded_bytes(s,s)*count as usize}else{8*(s as usize).pow(2)*count as usize}
+            2*format.bytes(s,s)*count as usize
         }).sum::<usize>()+std::mem::size_of_val(&parameters);
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
-        Ok(Self{maps,settings,parameters,textures,bc7,dim,count,bytes,names,detail,inherited:Vec::new()})
+        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,inherited:Vec::new()})
     }
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..128 are the one-based slot numbers.
@@ -108,12 +120,12 @@ impl Materials{
             if slot>=self.count||edge>self.dim{return Err("tile exceeds material allocation".into())}
             if self.parameters[slot as usize][0]>=edge as f32{return Ok(())}
             let first=self.dim.ilog2()-edge.ilog2();
-            let bc7=self.bc7;
+            let format=self.format;
             for texture in &self.textures{
                 for level in first..=self.dim.ilog2(){
                     let n=self.dim>>level;
                     let (src,next)=data.split_at((n*n*4)as usize);
-                    write_mip(q,texture,level,0,slot,n,n,src,bc7);
+                    write_mip(q,texture,level,0,slot,n,n,src,format);
                     data=next;
                 }
             }
@@ -121,7 +133,7 @@ impl Materials{
             q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));
             return Ok(())
         }
-        let bc7=self.bc7;
+        let format=self.format;
         for layer in material::parse(stream)?{
             if layer.slot>=self.count||layer.edge>self.dim{return Err("material does not fit this profile".into())}
             if self.parameters[layer.slot as usize][0]>=layer.edge as f32{continue}
@@ -132,7 +144,7 @@ impl Materials{
             tile.levels(|n,color,response|{
                 let level=self.dim.ilog2()-n.ilog2();
                 for (tex,data) in self.textures.iter().zip([color,response]){
-                    write_mip(q,tex,level,0,slot,n,n,data,bc7);
+                    write_mip(q,tex,level,0,slot,n,n,data,format);
                 }
             });
         }
