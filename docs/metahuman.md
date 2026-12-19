@@ -12,7 +12,8 @@ Epic offers several ways to get a MetaHuman out of Unreal Engine. They carry dif
 |---|---|---|
 | Content Browser FBX export of the skeletal meshes | One FBX per mesh: skeleton, skin weights, levels of detail, blend shapes if requested, material names | **Supported.** This is the route described below. |
 | glTF Exporter plugin | One GLB per mesh, one level of detail, no blend shape animation. Skin, eye and hair shading become generic materials | Recognised. Skeleton and materials map. Face expressions are limited to a generated jaw clip unless the file has standard shape names. |
-| MetaHuman Creator **DCC Export** | `.dna` files for head and body, textures and a manifest. No FBX. Hair and clothing are not included | Not read. The import stops with a message that points to the FBX route. |
+| MetaHuman Creator **Geometry Export** | Skeletal Mesh assets inside the Unreal Engine project: head, body, or one combined full-body mesh | Export those meshes as FBX through the Content Browser route. A combined full-body FBX goes through the same path, but only separate body and face files are tested. |
+| MetaHuman Creator **DCC Export** | `.dna` files for head and body, PNG textures and JSON files in a ZIP. No FBX. Hair and clothing are not included | Not read. The import stops with a message that points to the FBX route. |
 | Expression Editor in Maya | FBX and DNA, Z up | An FBX from this route goes through the same path as a Content Browser export. |
 
 Sources: [MetaHuman Creator export tool](https://dev.epicgames.com/documentation/metahuman/metahuman-creator-export-tool-in-unreal-engine), [assembly pipelines](https://dev.epicgames.com/documentation/metahuman/assembly), [level of detail specifications](https://dev.epicgames.com/documentation/metahuman/platform-support-and-lod-specifications-for-metahumans), [materials and textures](https://dev.epicgames.com/documentation/metahuman/metahuman-materials-and-textures), [FBX export options](https://dev.epicgames.com/documentation/unreal-engine/API/Editor/UnrealEd/UFbxExportOption) and [how the glTF Exporter handles Unreal Engine content](https://dev.epicgames.com/documentation/unreal-engine/how-the-gltf-exporter-handles-unreal-engine-content). Pages were read on 18 December 2026 for Unreal Engine 5.9.
@@ -151,8 +152,10 @@ The ordinary import settings still apply. `triangles`, `coarseTriangles`, `clips
 This is a reading of Epic's public terms on 18 December 2026. It is not legal advice.
 
 - The [MetaHuman licence page](https://www.metahuman.com/license) says MetaHumans can be used with any engine or creative software, that the licence is included in the Unreal Engine licence from version 5.6, and that runtime use in other engines pays no royalty.
-- The [Unreal Engine EULA](https://www.unrealengine.com/eula/unrealengine), last updated 10 December 2026, governs. That update no longer mentions MetaHumans by name, and a sentence from the previous version saying asset files remain Non-Engine Products when used in other engines is gone. The [change log](https://www.unrealengine.com/eula-change-log/unreal) shows a MetaHuman AI restriction added in June 2025 and removed in October 2026. The MetaHuman page still describes the older terms in places.
-- Check the current terms before shipping a MetaHuman in a PsychoEngine game, and keep the export's author and licence in the `asset.import` fields.
+- The [Unreal Engine EULA](https://www.unrealengine.com/eula/unrealengine), last updated 10 December 2026 (update 23), governs. It no longer mentions MetaHumans by name. The previous version (update 22) said asset files such as character models remain Non-Engine Products, free of royalty, even in products that use other engines. Update 23 drops that sentence and renames Non-Engine Products to Linear Products, meaning products that contain no Licensed Technology, such as rendered video.
+- Update 23 defines Epic Code as Unreal Engine code "and related content that Epic provides with Unreal Engine". It does not say whether a MetaHuman character counts as such content. If it does, a game that ships one is a Product under the EULA. The MetaHuman page's statement that runtime use in other engines pays no royalty rests on the older Non-Engine Products wording.
+- The [change log](https://www.unrealengine.com/eula-change-log/unreal) shows a restriction on using MetaHuman characters and animation curves to build databases or to train or test AI. Update 21 added it on 3 June 2025 and update 22 removed it on 30 October 2026. The MetaHuman page's FAQ still states that restriction.
+- Check the current terms before shipping a MetaHuman in a PsychoEngine game, and keep the export's author and licence in the `asset.import` fields. If the royalty position matters, ask Epic or a lawyer.
 
 The engine does not acquire MetaHumans, so there is no acceptance step like [Fab](fab.md)'s. A MetaHuman is a local asset. The person importing it supplies `author`, `license` and `distribute`, and the report repeats the licence links.
 
@@ -177,3 +180,5 @@ A real export is needed to confirm:
 - the pose clip workflow, and the frame order of Epic's ARKit mapping asset;
 - a reported case where an export put the teeth material on the face section;
 - the channel layout of the packed SRMF map.
+- that a single combined full-body FBX from Geometry Export imports like separate body and face files;
+- whether the PNG texture names in a DCC Export ZIP match the importer's name tokens, so they can be reused with the FBX route.
