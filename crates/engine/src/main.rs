@@ -190,7 +190,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let key=if matches!(op.as_str(),"export"|"export.web"|"verify")&&key=="profile"{
                 "deliveryProfile".to_owned()
             }else{key};
-            let is_bool=(op=="export"&&key=="compressedOnly")||(op=="verify"&&key=="hosted")||registry::get(op).is_ok_and(|c|c.input()["properties"][&key]["type"]=="boolean");
+            let is_bool=(op=="export"&&matches!(key.as_str(),"compressedOnly"|"app"))||(op=="verify"&&key=="hosted")||registry::get(op).is_ok_and(|c|c.input()["properties"][&key]["type"]=="boolean");
             let text=if let Some(v)=fixed{v.to_string()}
                 else if op=="verify"&&key=="hosted"&&args.peek().is_none_or(|n|!matches!(n.as_str(),"true"|"false")){"true".into()}
                 else if is_bool&&args.peek().is_none_or(|n|n.starts_with("--")){"true".into()}
@@ -285,10 +285,15 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                 ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
                 let web=pack::export_for_with_options(&p,&root,&staged,pack::ExportOptions::default())?;
                 fs::create_dir_all(&folder)?;
-                let made=pack::export_native(&staged,&folder,&player);
+                let options=pack::NativeOptions{
+                    icon:data.opt("icon").map(|icon|fs::read(project::local(&root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
+                    app:data["app"]==true||data["app"]=="true",
+                };
+                let made=pack::export_native(&staged,&folder,&player,&options);
                 fs::remove_dir_all(&staged)?;
                 let mut out=made.inspect_err(|_|{let _=fs::remove_dir_all(&folder);})?;
                 out["executable"]=json!(folder.join(out.text("executable")?));
+                if let Some(app)=out.opt("app").map(|a|folder.join(a)){out["app"]=json!(app)}
                 out["build"]=web["build"].clone();
                 out
             }else{

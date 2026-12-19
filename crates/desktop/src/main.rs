@@ -2,6 +2,7 @@
 //! around the same sealed build, simulation and renderer the browser runs.
 mod audio;
 mod bundle;
+mod icon;
 mod input;
 mod journey;
 mod levels;
@@ -232,6 +233,8 @@ impl Script {
 }
 
 struct Live {
+    /// Where the icon came from: `game` or `default`.
+    icon: &'static str,
     window: Arc<Window>,
     shell: Shell,
     pads: Option<gilrs::Gilrs>,
@@ -302,10 +305,13 @@ impl Host {
             // a scripted run stays above the desktop without taking focus.
             attributes = attributes.with_window_level(winit::window::WindowLevel::AlwaysOnTop).with_active(false);
         }
+        let icon = icon::choose(&bundle);
+        attributes = icon.attributes(attributes);
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        icon.show();
         let options = Options { data: self.cli.data.clone(), audio: self.cli.audio.clone(), profile: self.cli.profile.clone() };
         let shell = Shell::open(bundle, window.clone(), options)?;
-        Ok(Live { window, shell, pads: gilrs::Gilrs::new().ok(), mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
+        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -400,7 +406,9 @@ impl Host {
                 p.import(&path);
             }
             if let Some(path) = file(&step["inspect"]) {
-                let report = serde_json::to_vec_pretty(&live.shell.inspect()).map_err(|e| e.to_string())?;
+                let mut state = live.shell.inspect();
+                state["icon"] = json!(live.icon);
+                let report = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
                 std::fs::write(&path, report).map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if let Some(path) = file(&step["record"]) {
