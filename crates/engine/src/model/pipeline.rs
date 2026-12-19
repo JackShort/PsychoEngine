@@ -33,6 +33,8 @@ pub(crate) mod variants;
 mod lightmap;
 #[path = "gltf_scene.rs"]
 mod gltf_scene;
+#[path = "metahuman/mod.rs"]
+mod metahuman;
 pub use bundle::{describe, for_project, from_fab, import_local};
 type Files = BTreeMap<String, Vec<u8>>;
 
@@ -670,6 +672,9 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     } else {
         Files::from([(file.to_string(), bytes.to_vec())])
     };
+    if let Some(package) = metahuman::convert(&files, bytes, file, settings)? {
+        return Ok(package);
+    }
     let supported = |s: &str| {
         [".glb", ".gltf", ".fbx"]
             .iter()
