@@ -60,12 +60,11 @@ pub fn proxies(content: &Content) -> (Vec<f32>, Vec<String>) {
             let r = rot * Quat::from_array(v.rotation).normalize();
             let half = Vec3::from_array(v.size) * scale * 0.5;
             let row = [kind(&v.kind), centre.x, centre.y, centre.z, half.x.abs(), half.y.abs(), half.z.abs(), r.x, r.y, r.z, r.w, (rgb(&v.color) & 0xff_ffff) as f32];
-            out.extend(row.map(round));
-            ids.push(if content.actors.contains(&e.id) || tree[0].components.driver.is_some() || tree[0].components.body.as_ref().is_some_and(|b| b.kind != crate::BodyKind::Static) {
-                tree[0].id.clone()
-            } else {
-                String::new()
-            });
+            // Colour is an exact 24-bit integer. Rounding it would lose bits.
+            out.extend(row.iter().enumerate().map(|(i, &v)| if i == 11 { v } else { round(v) }));
+            // Only trees that can move follow live poses. Static bodies draw
+            // where they were authored, and serve as far stand-ins.
+            ids.push(if super::world::mobile(&tree[0].components) { tree[0].id.clone() } else { String::new() });
         }
     }
     (out, ids)
@@ -124,7 +123,19 @@ pub fn package(w: &World, c: Cell) -> Result<Value> {
             heights.push(w.lattice(i64::from(c[0]) * n - n / 2 + i, i64::from(c[2]) * n - n / 2 + j, c[1]));
         }
     }
+    let roots = ids
+        .iter()
+        .filter(|id| !id.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|id| {
+            let t = &content.root(id).unwrap().components.transform;
+            let q = Quat::from_array(t.rotation).normalize();
+            let y = t.translation[1] + content.ground.height(t.translation[0], t.translation[2]);
+            (id.clone(), [t.translation[0], y, t.translation[2], q.x, q.y, q.z, q.w].map(round))
+        })
+        .collect::<Map<_, _>>();
     let tile = w.tile(c)?.map(|t| json!({"digest":t.digest,"spans":t.spans(),"seams":t.seams()}));
     Ok(json!({"cell":c,"name":content.name,"size":w.size(),"segments":n,"heights":heights,
-        "proxies":proxies,"actors":ids,"entities":content.entities.len(),"navigation":tile}))
+        "proxies":proxies,"actors":ids,"roots":roots,"entities":content.entities.len(),"navigation":tile}))
 }

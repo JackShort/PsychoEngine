@@ -21,6 +21,8 @@ use frame_graph::{Journal,Pass};
 mod level_render;
 #[path="replacement.rs"]
 mod replacement;
+#[path="far_field.rs"]
+mod far_field;
 use serde_json::{json,Value};
 
 #[derive(Deserialize)]
@@ -301,6 +303,7 @@ pub struct Renderer{
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,live:Option<diagnostics::LiveInspector>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   cells:far_field::Field,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -413,7 +416,7 @@ impl Renderer{
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),cells:Default::default()})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -687,6 +690,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
+      self.prepare_cells(game,camera.alpha.clamp(0.,1.));
       self.grade=grade;self.optics=lens;
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
@@ -820,6 +824,7 @@ impl Renderer{
             pass.set_pipeline(&program.solid);pass.set_bind_group(0,&bind.solid[i],&[]);
             v.draw(&mut pass,false,false);
         }
+        self.cells.draw(&mut pass);
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
         }
     }

@@ -7,7 +7,7 @@ let g, renderer, output, wasm, source, manifest, scenery, base, width, height, r
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
-let levelCatalog=null,levelTerrain=null,levels=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
+let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
 let armController=null, armFoundation=null, armActive=false
@@ -187,7 +187,8 @@ function nextGeneration(){
 function selectLevel(game){
   const header=JSON.parse(game.levelHeader())
   source.scene={...source.scene,scene:header.scene,entities:header.ids.map(id=>levelCatalog.get(id))}
-  const terrain=source.game.play.levels.scenes[header.scene].terrain??levelTerrain
+  // A streamed world's shell has no ground. The cell renderer draws it.
+  const terrain=levels?.index.stream?{...levelTerrain,form:'void'}:source.game.play.levels.scenes[header.scene]?.terrain??levelTerrain
   source.game={...source.game,scene:header.scene,terrain,environment:header.environment}
 }
 function publishLevel(bundle,game){
@@ -300,7 +301,7 @@ async function start(data) {
   // Verify its bytes against this build just like every other asset.
   const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
-  const [res, bindings, {LevelStream}] = await Promise.all([
+  const [res, bindings, {LevelStream,CellFeed}] = await Promise.all([
     fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs')
   ])
   const {initSync,Game}=bindings
@@ -347,10 +348,12 @@ async function start(data) {
     if(!levelIndex)throw Error('Missing level index')
     levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{asset,send,publish:publishLevel,now})
     const catalog=source.game.play.levels,entries=Object.keys(catalog.scenes)
+    const streamed=!!levels.index.stream
     if(levels.index.initial!==JSON.parse(g.levelStatus()).id ||
        (levels.index.cancelInput??null)!==(catalog.cancelInput??null) ||
-       entries.length!==Object.keys(levels.index.scenes).length ||
-       entries.some(id=>!Object.hasOwn(levels.index.scenes,id)))throw Error('Level index mismatch')
+       !streamed&&(entries.length!==Object.keys(levels.index.scenes).length ||
+       entries.some(id=>!Object.hasOwn(levels.index.scenes,id))))throw Error('Level index mismatch')
+    if(streamed)cellFeed=new CellFeed(manifest.files,asset)
     levelCatalog=new Map(source.scene.entities.map(e=>[e.id,e]))
     levelTerrain=source.game.terrain
     selectLevel(g)
@@ -532,6 +535,10 @@ async function render(data) {
   const cameraArm=resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
+  if(cellFeed){
+    cellFeed.tick(renderer,g)
+    if(cellFeed.frame%240===1)send('level',{phase:'cells',...cellFeed.report()})
+  }
   if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
   const submitted=now()
   // The complete coarse scene is already present. Wait for the opening
