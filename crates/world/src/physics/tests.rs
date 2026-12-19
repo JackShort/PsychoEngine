@@ -1348,6 +1348,24 @@ fn published_query_and_configuration_examples_deserialize() {
     assert!(matches!(action, BodyAction::Wheel(_)));
 }
 
+#[test]
+fn published_joint_and_ragdoll_examples_deserialize() {
+    let config: PhysicsConfig = serde_json::from_value(guide_json(5)).unwrap();
+    config.validate().unwrap();
+    let kinds = config.joints.iter().map(|j| &j.kind).collect::<Vec<_>>();
+    assert!(matches!(kinds[0], JointKind::Hinge { limits: Some(_), spring: Some(_), .. }));
+    assert!(matches!(kinds[1], JointKind::Slider { limits: Some(_), .. }));
+    assert!(matches!(kinds[2], JointKind::ConeTwist { twist: Some(_), .. }));
+    assert!(matches!(kinds[3], JointKind::Distance { spring: Some(_), .. }));
+    let item = guide_json(6);
+    let bones: Vec<ragdoll::Bone> = serde_json::from_value(item["bones"].clone()).unwrap();
+    let options: ragdoll::Options = serde_json::from_value(item["options"].clone()).unwrap();
+    let doll = ragdoll::Ragdoll::assemble(&bones, &options).unwrap();
+    assert_eq!(doll.parts.len(), 6);
+    assert_eq!(doll.joints.len(), 5);
+    assert_eq!(doll.joints[0].id.as_deref().map(|id| id.starts_with("hero.")), Some(true));
+}
+
 fn scripted_run(script: &str) -> crate::Run {
     use serde_json::json;
     let ops = guide_json(0);
