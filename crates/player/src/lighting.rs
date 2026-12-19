@@ -38,7 +38,7 @@ pub struct Frame {
     pub domain:Vec4,pub exposure_ctrl:Vec4,
     pub shading:[u32;4],pub occlusion:Vec4,pub occlusion_range:Vec4,
     pub cluster:[u32;4],pub cluster_grid:[[f32;4];clusters::LEVELS],
-    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::DISTANT],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,
+    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::DISTANT],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,pub refraction:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){

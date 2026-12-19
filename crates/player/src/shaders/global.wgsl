@@ -77,6 +77,7 @@ struct Frame {
     cascade_depth:vec4f, // metres spanned by clip depth of every cascade
     soft:vec4f,          // penumbra radius per metre to the blocker, largest radius m, search radius m, reserved
     cascade_mid:vec4f,   // clip depth of every cascade's centre
+    refraction:vec4f,    // scene taps per glass pixel, smallest thickness m, largest blur in frame heights, largest thickness m
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

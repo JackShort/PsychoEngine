@@ -148,6 +148,36 @@ for(const compact of [false,true]){
       check(edges.soft.base<.1,'A shadow must stay sharp beside its caster')
       check(edges.soft.tip>.12&&edges.soft.tip>2.5*edges.soft.base,'A shadow must widen away from its caster')
     }
+
+    // Refraction. Lines of points cross each glass piece at the height of
+    // its centre, on the plane of the glass.
+    const glassView={eye:[1.5,1,86],target:[1.5,1,80],fov:40}
+    const line=(x0,y)=>Array.from({length:81},(_,k)=>project(glassView,[x0+.01*k,y,80],aspect))
+    // Beside the post, on the side away from the ball's axis, the bent ray
+    // lands on the post's pixels. The post is several times brighter than
+    // a bar, so a refracted copy of it would stand out there.
+    const beside=[]
+    for(const y of [.65,.75,.85])for(let d=.02;d<.15;d+=.01)beside.push(project(glassView,[-.27-d,y,81.2],aspect))
+    const glass=await compare(page,glassView,{on:{},off:{shading:{refraction:false}}},{},40,
+      {ball:line(-.9,1.2),pane:line(1.1,1),rough:line(3.1,1),open:line(1.1,1.75),beside})
+    await page.screenshot({path:join(output,'refraction.png')})
+    const change=k=>{const {on,off}=glass.tracks[k];return on.reduce((a,v,i)=>a+Math.abs(v-off[i]),0)/off.reduce((a,v)=>a+v,0)}
+    const contrast=v=>(Math.max(...v)-Math.min(...v))/(Math.max(...v)+Math.min(...v))
+    const refraction={ball:change('ball'),pane:change('pane'),open:change('open'),
+      beside:Math.max(...glass.tracks.beside.on)/Math.max(...glass.tracks.open.on),
+      roughContrast:{on:contrast(glass.tracks.rough.on),off:contrast(glass.tracks.rough.off)},settings:glass.report.on.refraction}
+    row.refraction=refraction
+    console.log(profile,'refraction',refraction)
+    check.equal(glass.report.on.refraction.enabled,true)
+    check.equal(glass.report.on.refraction.drawn,true)
+    check.equal(glass.report.off.refraction.drawn,false)
+    check.equal(glass.report.on.refraction.sceneTaps,compact?1:6)
+    check(refraction.ball>.2,'A glass ball must bend the bars behind it')
+    check(refraction.pane<.03,'A thin flat pane seen head on must leave the bars in place')
+    check(refraction.open<.005,'Refraction must not change pixels outside glass')
+    check(refraction.beside<1.3,'A surface in front of glass must not be refracted into it')
+    check(refraction.roughContrast.off>.5,'The bars must show through the rough pane without refraction')
+    check(refraction.roughContrast.on<.6*refraction.roughContrast.off,'Rough glass must blur the bars behind it')
     check.deepEqual(errors,[])
   },{root:game.export,client:content,content,width:960,height:540,compact})
 }

@@ -14,7 +14,7 @@ const TIMELINE_QUERIES: u32 = 34;
 const LOCAL_QUERIES: u32 = TIMELINE_QUERIES + 2 + 2 * crate::shadows::UPDATES as u32;
 // Lighting passes added after the public trace rows keep their own pairs:
 // the occlusion trace and its filter. Read them with `lighting`.
-pub(crate) const LIGHTING_PAIRS: usize = 4;
+pub(crate) const LIGHTING_PAIRS: usize = 5;
 const QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
 pub(crate) struct Timer {

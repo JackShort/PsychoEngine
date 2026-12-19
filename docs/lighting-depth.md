@@ -18,6 +18,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `lightClusters` | Light clusters; `false` selects the earlier fixed grid | `forwardMs`, `indirectMs`, `composeMs` of the whole passes that evaluate lamps |
 | `shadowCascades` | Distant sun cascades; `false` keeps the near and far pair | `sunShadows.timing.distant`, one depth pass per cascade drawn |
 | `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
+| `refraction` | Bent and blurred view through glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
 
 The sun settings report under `shading.sunShadows`.
 
@@ -109,6 +110,33 @@ Soft filtering has no pass of its own. It runs inside the forward pass for every
 
 The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [GPU extensions](extension-gpu.md#read-scene-lighting) read the near and far pair with the fixed comparison. Rigged actors of the earlier cast system keep their own caster range around the eye. Local light shadows are unchanged.
 
+## Refraction
+
+Glass showed the scene straight behind it, whatever its shape or index of refraction. A surface of the `glass` [family](materials.md#setting-a-layer) now bends the view by its `ior` and blurs it by its layer roughness.
+
+When glass is in view, the forward pass ends after the sky. The renderer copies the opaque color target into `refractionScene` and draws every transparent surface in a second pass, the `refraction` stage, which reads that copy and the scene depth. A frame without visible glass keeps the single pass and makes no copy.
+
+For each glass pixel that faces the eye, the shader refracts the view ray into the surface and follows it for the thickness of the piece. The point it reaches, projected back to the frame, is where it reads the scene. The thickness is the thinnest extent of the piece's bounds, at most 0.75 m:
+
+* Behind a flat face the piece is a sheet that deep. A window seen head on is unchanged and shifts the view by a few millimetres at a slant.
+* Behind a curved face the piece is a solid that wide, crossed fully at its middle and not at all at its rim, so a ball or a bottle acts as a lens.
+
+Vertex normals are stored in eight bits, which is too coarse to size a solid from. Their change across a pixel only tells a flat face from a round one.
+
+The output is the scene along the bent ray minus the scene straight behind, added to the usual blend. Blended surfaces farther back therefore stay visible through the glass, unbent. A tap that lands on a surface in front of the glass is replaced by the straight view, so a post in front of a glass ball does not appear inside it. Near the frame border the bent ray returns to the straight one.
+
+Layer roughness spreads the ray by 0.35 × roughness² radians. The blur grows with the distance from the glass to the scene behind it, up to 3 percent of the frame height. When any visible glass is rough, the copy gets four half-size levels from a tent filter, and each tap reads the level that matches its share of the blur disk.
+
+| | Compact | Standard | Film |
+| --- | --- | --- | --- |
+| Scene taps per glass pixel | 1 | 6 where blurred, else 1 | 16 where blurred, else 1 |
+
+The copy and its levels take 9.4 MiB at 1280 × 720. Neither the copy nor the level passes carry a timestamp, so compare whole GPU frame times for the full cost. On an integrated Radeon 890M at 1280 × 720 in the standard profile, a view with three glass pieces took 6.1 ms per frame against 5.7 to 5.8 ms with `refraction: false`. The forward and transparent passes together took 3.24 ms against 3.13 to 3.20 ms for the single pass. With glass across most of the frame the two passes took 5.5 to 5.9 ms against 5.3 to 5.6 ms. A view without glass costs nothing.
+
+### Limits
+
+Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it. Glass does not tint or absorb the light that crosses it.
+
 ## Verification
 
 ```sh
@@ -121,4 +149,4 @@ python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lightin
 node tests/lighting-depth.mjs target/lighting-depth
 ```
 
-The Rust checks cover profile settings, per-draw overrides and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed 12 cm at the tip. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.
+The Rust checks cover profile settings, per-draw overrides and shader validation. The browser fixture draws each feature against a control with that feature switched off, in both profiles, and compares resolved linear light. For occlusion it requires a darker wall crease and box base, an unchanged open floor and wall, and less darkening at a box base that a lamp lights directly. For clusters it looks at light 113 on a 950 m street, 1 km from the origin, which the fixed grid cannot hold, and at twelve lamps over one spot, of which the fixed grid keeps eight. For sun shadows each draw sets a sun, since the fixture has none. Two towers stand 150 m and 360 m from the focus: both must cast a shadow with distant cascades, neither without them, and only the nearer one in the compact profile. The edge of a fin's shadow is measured in metres at its base and near its tip. It must stay under 10 cm everywhere with the fixed comparison, and with soft shadows stay under 10 cm at the base and exceed 12 cm at the tip. For refraction, bright bars stand behind a glass ball, a flat pane and a rough pane. The ball must change the bars behind it and the pane must not. The rough pane must cut their contrast by at least 40 percent. Pixels outside glass must not change at all, and a bright post in front of the ball must not appear in the glass beside it. It writes `lighting-depth.json` and one screenshot per feature under the output directory. Use a fresh output directory on each run.

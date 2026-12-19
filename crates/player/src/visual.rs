@@ -439,6 +439,10 @@ struct Stats {
     triangles: usize,
     shadow: usize,
     transparent: usize,
+    /// Visible glass pieces in the transparent batch.
+    refractive: usize,
+    /// Those with a rough layer, which read blurred levels of the scene.
+    frosted: usize,
     families: [usize;7],
     skinned: usize,
     logical_joints: usize,
@@ -927,6 +931,13 @@ impl Planner {
                     let meta=self.streams.write(&mut self.morphs,binding,
                         if part.high{gpu.detail_base}else{model.vertex_base},
                         part.high,morph,reset||last_high!=part.high);
+                    let thickness = if transmission > 0. {
+                        let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
+                        let world = size * vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
+                        0.25 * world.min_element().clamp(0., 1.)
+                    } else {
+                        0.
+                    };
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),
@@ -936,7 +947,10 @@ impl Planner {
                             response.roughness,
                             response.metallic,
                             repeat,
-                            if response.blend { 1. } else { 0. },
+                            // Glass adds its thinnest extent in metres, for
+                            // refraction: a quarter per metre keeps the
+                            // blend flag readable on either side of one half.
+                            if response.blend { 1. } else { 0. } + thickness,
                         ),
                         meta: [
                             root.tag,
@@ -962,6 +976,8 @@ impl Planner {
                         if response.blend || opacity < 0.9999 || transmission > 0. {
                             self.transparent.pending.push(item);
                             self.stats.transparent += 1;
+                            self.stats.refractive += usize::from(shading.family as usize == 2);
+                            self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
                             self.jobs.submit(job,self.instances.len(),matrix);
                             self.instances.push(object);
@@ -1343,6 +1359,15 @@ impl Visuals {
     pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
+    }
+    /// Whether the last update put glass in view, which is when the
+    /// transparent pass needs a copy of the opaque scene to refract.
+    pub fn refractive(&self) -> bool {
+        self.planner.stats.refractive > 0
+    }
+    /// Whether any of that glass is rough.
+    pub fn frosted(&self) -> bool {
+        self.planner.stats.frosted > 0
     }
     /// Where the distant sun cascades are centred and how far from there
     /// each one collects casters. Applies from the next `update`.

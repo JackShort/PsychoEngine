@@ -1061,17 +1061,91 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
 }
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false);}
 @fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true);}
+// The opaque scene behind the transparent pass. Only the transparent
+// pipeline has this group. A frame without refraction binds a single
+// depth texel here and never reads it.
+@group(1) @binding(0) var scene_color:texture_2d<f32>;
+@group(1) @binding(1) var scene_depth:texture_depth_2d;
+@group(1) @binding(2) var scene_filter:sampler;
+// What refraction adds to a glass pixel beyond straight alpha blending:
+// the opaque scene along the bent ray minus the same scene straight behind.
+// As a difference it leaves blended surfaces farther back in place.
+// `extent` is the thinnest size of the piece in metres. Behind a flat
+// face it is a sheet that deep, which shifts the image sideways. Behind a
+// curved face it is the width of a solid, crossed fully at its middle and
+// not at all at its rim.
+fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32)->vec3f{
+   let size=vec2f(textureDimensions(scene_color));
+   let at=vec2i(v.pos.xy);
+   let straight=textureLoad(scene_color,at,0).rgb;
+   let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
+   let n=normalize(v.n+vec3f(1e-15));
+   let root=sqrt(layer.reflectance);
+   let ior=(1.+root)/max(.01,1.-root);
+   let inside=refract(-eye,n,1./ior);
+   let sheet=extent/max(.2,-dot(inside,n));
+   let thickness=clamp(mix(sheet,extent*dot(n,eye),curved),f.refraction.y,f.refraction.w)*layer.weight;
+   let q=f.clip*vec4f(v.p+(inside+eye)*thickness,1.);
+   let here=v.pos.xy/size;
+   var uv=q.xy/max(q.w,.000001)*vec2f(.5,-.5)+.5;
+   // A ray that leaves the frame has nothing to show. Return to the
+   // straight view before it gets there.
+   let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+   uv=mix(here,uv,smoothstep(0.,.03,border));
+   // Rough glass spreads the ray, and the spread covers more of the frame
+   // the farther the scene lies behind the surface.
+   let behind=point(here,textureLoad(scene_depth,at,0));
+   let gap=distance(behind,v.p);
+   let spread=.35*sq(layer.rough)*gap/max(.001,distance(f.eye.xyz,v.p)+gap)*f.lens.x;
+   let radius=min(spread,f.refraction.z*size.y);
+   let taps=select(1u,u32(f.refraction.x),radius>.75);
+   // Each tap reads the level whose texels match its share of the disk.
+   // A single tap covers the disk alone.
+   let level=clamp(log2(max(radius,1.))-select(1.,0.,taps==1u),0.,f32(textureNumLevels(scene_color)-1u));
+   let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+   let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
+   var sum=vec3f(0.);
+   for(var k=0u;k<taps;k++){
+       var o=vec2f(0.);
+       if taps>1u{
+           let a=f32(k)*2.39996323+spin;
+           o=sqrt((f32(k)+.5)/f32(taps))*vec2f(cos(a),sin(a))*radius/size;
+       }
+       let tap=clamp(uv+o,vec2f(0.),vec2f(1.));
+       // A surface in front of the glass is not behind it. Keep the
+       // straight view where the bent ray would pull one in.
+       let depth=textureLoad(scene_depth,min(vec2i(tap*size),vec2i(size)-1),0);
+       let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
+       sum+=select(found,straight,depth<v.pos.z);
+   }
+   return sum/f32(taps)-straight;
+}
 @fragment fn transparent(v:Varying)->Pixel{
    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+   // Whether the interpolated surface curves, for refraction through
+   // glass. Vertex normals are too coarse to size a solid from, so the
+   // curvature in 1/m only tells a flat face from a round one.
+   let facing=normalize(v.n+vec3f(1e-15));
+   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+   let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    let coverage=model_alpha(v.props.z,v.uv,span)*v.vertex_mask;
    var out=shade_surface(v,true);
    let layer=coating(v.props.w);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));
-       alpha*=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),eye)));
+       alpha*=pane_alpha(layer,abs(dot(facing,eye)));
    }
    if coverage<v.dye.w||alpha<.005{discard;}
+   // Only the face toward the eye bends the view. The far side of a solid
+   // would add the same difference a second time.
+   if layer.family==2u&&f.refraction.x>0.&&dot(facing,f.eye.xyz-v.p)>0.{
+       // The blend multiplies by alpha and adds the destination's share,
+       // so divide the transmitted difference by alpha first.
+       let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
+       let bent=refraction(v,layer,extent,curved)*(1.-alpha)/max(alpha,.02);
+       out.color=vec4f(clamp(out.color.rgb+bent,vec3f(-65504.),vec3f(65504.)),out.color.a);
+   }
    out.color.a=alpha;
    out.motion=vec4f(out.motion.xy,.93,alpha);
    return out;

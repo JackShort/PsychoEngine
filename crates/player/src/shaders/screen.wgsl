@@ -348,7 +348,9 @@ fn shafts(uv:vec2f)->vec3f{
    let d=max(.001,length(direction));
    let ray=direction/d;
    let opaque=textureLoad(image,ipx,0);
-   var c=opaque.rgb;
+   // Refraction blends a difference of two scene samples over whatever
+   // lies behind the glass, which can dip below zero behind stacked panes.
+   var c=max(opaque.rgb,vec3f(0.));
    if f.settings.z!=0u{return vec4f(c,d);}
    var air_limit=d;
    let first=film_near_along(ray);
@@ -428,6 +430,16 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
 // Fragment TAA resolve preserves hardware framebuffer compression (DCC/TBDR)
 // on history targets, reuses the center Catmull-Rom tap for depth rejection
 // (5 history fetches instead of 6), and skips redundant velocity fetches.
+// One level of the refraction scene from the level above it. Four
+// bilinear taps weigh a 4 x 4 block as a tent, which keeps a bright edge
+// from stepping as rough glass moves across it.
+@fragment fn scene_mip(v:Quad)->@location(0) vec4f{
+    let o=1./vec2f(textureDimensions(image));
+    return .25*(textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,-1.),0.)
+        +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(1.,-1.),0.)
+        +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,1.),0.)
+        +textureSampleLevel(image,interpolate_color,v.uv+o,0.));
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;

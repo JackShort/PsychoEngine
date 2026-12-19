@@ -15,6 +15,7 @@ pub(super) enum Pass {
     Depth,
     Refine,
     Forward,
+    Refraction,
     Volume,
     Pyramid,
     Particles,
@@ -43,6 +44,9 @@ impl Default for Journal {
     }
 }
 impl Journal {
+    pub fn has_refraction(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::Refraction))
+    }
     pub fn add(&mut self, pass: Pass) {
         self.order[self.used] = pass;
         self.used += 1;
@@ -181,6 +185,9 @@ impl Renderer {
         ] {
             out.image(id, img, false)
         }
+        if self.journal.has_refraction() {
+            out.image("refractionScene", &t.scene, false);
+        }
         out.image("pyramid", &t.hiz, true);
         for map in t.signals.iter() {
             out.image(map.name, map, false);
@@ -304,6 +311,14 @@ impl Renderer {
                         &["draw lists", "materials", "lights", "probes current"],
                     )
                 }
+                // The copy of the opaque scene is part of this stage.
+                Pass::Refraction => out.stage(
+                    "refraction",
+                    "render",
+                    &["opaque", "depth", "refractionScene"],
+                    &["refractionScene", "opaque", "motion"],
+                    &["draw lists", "materials", "lights", "probes current"],
+                ),
                 Pass::Volume => out.stage(
                     "volumeLighting",
                     "compute",

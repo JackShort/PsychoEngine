@@ -8,6 +8,7 @@ pub const AMBIENT_OCCLUSION: u32 = 1;
 pub const LIGHT_CLUSTERS: u32 = 2;
 pub const SOFT_SHADOWS: u32 = 4;
 pub const SHADOW_CASCADES: u32 = 8;
+pub const REFRACTION: u32 = 16;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -18,6 +19,7 @@ pub struct Overrides {
     pub light_clusters: Option<bool>,
     pub soft_shadows: Option<bool>,
     pub shadow_cascades: Option<bool>,
+    pub refraction: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +30,9 @@ pub struct Quality {
     /// Fade start and end in metres, largest footprint in internal pixels.
     pub occlusion_range: [f32; 4],
     pub cascades: crate::cascades::Plan,
+    /// Scene taps per glass pixel, smallest thickness in metres, largest
+    /// blur radius as a fraction of the frame height, largest thickness.
+    pub refraction: [f32; 4],
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -47,6 +52,19 @@ impl Quality {
         if request.shadow_cascades.unwrap_or(true) {
             features |= SHADOW_CASCADES;
         }
+        if request.refraction.unwrap_or(true) {
+            features |= REFRACTION;
+        }
+        // One tap bends the image. More taps blur it behind rough glass.
+        let taps = if features & REFRACTION == 0 {
+            0.
+        } else if offline {
+            16.
+        } else if compact {
+            1.
+        } else {
+            6.
+        };
         let (slices, steps, reach) = if offline {
             (6., 6., 0.2)
         } else if compact {
@@ -59,6 +77,7 @@ impl Quality {
         Self {
             cascades,
             features,
+            refraction: [taps, 0.005, 0.03, 0.75],
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
@@ -79,7 +98,10 @@ impl Quality {
             "radiusM":self.occlusion[0],"strength":self.occlusion[1],"slices":self.occlusion[2],
             "stepsPerSide":self.occlusion[3],"depthTaps":self.occlusion_taps(),
             "fadeM":[self.occlusion_range[0],self.occlusion_range[1]],"maxFootprintPx":self.occlusion_range[2],
-            "resolution":"half","appliesTo":"ambient share of each opaque pixel"}})
+            "resolution":"half","appliesTo":"ambient share of each opaque pixel"},
+            "refraction":{"enabled":self.has(REFRACTION),"sceneTaps":self.refraction[0],
+            "minThicknessM":self.refraction[1],"maxThicknessM":self.refraction[3],
+            "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"}})
     }
 }
 
@@ -101,7 +123,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
         let fixed: Overrides = serde_json::from_value(json!({"lightClusters":false})).unwrap();
@@ -112,5 +134,9 @@ mod tests {
         let q = Quality::new(false, false, &hard, 720.);
         assert_eq!((q.cascades.count(), q.cascades.taps), (2, [0, 0]));
         assert_eq!(standard.cascades.count(), 4);
+        assert_eq!((compact.refraction[0], standard.refraction[0], film.refraction[0]), (1., 6., 16.));
+        let straight: Overrides = serde_json::from_value(json!({"refraction":false})).unwrap();
+        let q = Quality::new(false, false, &straight, 720.);
+        assert!(!q.has(REFRACTION) && q.refraction[0] == 0. && q.report()["refraction"]["enabled"] == false);
     }
 }

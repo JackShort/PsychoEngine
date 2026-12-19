@@ -92,7 +92,7 @@ struct Programs{
     graph:graphics::Modules,
     medium:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,present:RenderPipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -113,7 +113,7 @@ impl Programs{
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
-       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),
+       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
     }
  }
@@ -193,6 +193,11 @@ fn compose_group(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,
 struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
+    /// Copy of the opaque scene that glass refracts, and the transparent
+    /// pipeline's second group: with that copy and scene depth, or without.
+    scene:Image,refract:Option<[BindGroup;2]>,
+    /// For each blurred level of `scene`: its view and the group that reads the level above.
+    scene_levels:Vec<(w::TextureView,BindGroup)>,
     color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,water:Image,history:[Image;2],
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
@@ -205,6 +210,25 @@ impl Targets{
     let color=Image::new(d,"opaque",w,h,HDR);
     let motion=Image::new(d,"motion",w,h,HDR);
     let depth=Image::new(d,"depth",w,h,DEPTH);
+    // A scene without models has no glass and keeps a single texel.
+    let (scene_w,scene_h,levels)=if p.visuals.is_some(){(w,h,5.min(w.min(h).ilog2()+1))}else{(1,1,1)};
+    let texture=d.create_texture(&w::TextureDescriptor{label:Some("refraction scene"),size:w::Extent3d{width:scene_w,height:scene_h,depth_or_array_layers:1},
+        dimension:w::TextureDimension::D2,format:HDR,mip_level_count:levels,sample_count:1,
+        usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_DST,view_formats:&[],texture_binding_view_dimension:None});
+    let level=|k:u32|texture.create_view(&w::TextureViewDescriptor{base_mip_level:k,mip_level_count:Some(1),..Default::default()});
+    let scene_levels=(1..levels).map(|k|(level(k),group(d,&p.scene_mip,&[tex(1,&level(k-1)),sample(4,&p.sampler)]))).collect();
+    // Rough glass reads between levels.
+    let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
+    let scene=Image{name:"refraction scene",width:scene_w,height:scene_h,bytes:(scene_w*scene_h*8)as usize*4/3,view:texture.create_view(&Default::default()),texture};
+    let refract=p.visuals.as_ref().map(|programs|{
+        // The depth target cannot be bound while a pass writes it, so a
+        // frame without refraction binds a texel of its own instead.
+        let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
+        let layout=programs.blend.get_bind_group_layout(1);
+        let make=|z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some("refraction scene"),layout:&layout,
+            entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
+        [make(&depth),make(&blank)]
+    });
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
@@ -242,7 +266,7 @@ impl Targets{
     let out=std::array::from_fn(|i|output(&history[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,filter,hist,adapt,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -557,7 +581,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
-          shading:[quality.features,0,0,0],occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
+          shading:[quality.features,0,0,0],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -692,6 +716,12 @@ impl Renderer{
           _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
       report["lightClusters"]=clusters;
+      report["refraction"]["sceneBytes"]=json!(self.targets.scene.bytes);
+      report["refraction"]["drawn"]=json!(self.journal.has_refraction());
+      report["refraction"]["timing"]=match pass(4){
+          Some((frame,ms))=>json!({"frame":frame,"transparentMs":ms,"source":"timestamp-query","includes":"every transparent surface of the frame; the scene copy before it is not timed"}),
+          None=>json!({"unavailable":"No completed timestamp batch drew glass."}),
+      };
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
       report
   }
@@ -806,9 +836,32 @@ impl Renderer{
             v.draw(&mut pass,false,false);
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
-        if let Some(((v,program),bind))=models{
+        if let (Some(((m,program),bind)),Some(scene))=(models,v.refract.as_ref()){
+            // Glass in view ends the pass here: the transparent surfaces
+            // then draw over a copy of the opaque scene and read its depth.
+            let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
+            let mut colors=v.forward_attachments(true);
+            if refract{
+                drop(pass);
+                e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
+                    w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
+                journal.add(Pass::Refraction);
+                // Rough glass reads a blurred scene. Each level is a small pass.
+                if m.frosted(){
+                    for (view,source) in &v.scene_levels{
+                        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
+                        pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+                    }
+                }
+                for a in colors.iter_mut().flatten(){a.ops.load=w::LoadOp::Load}
+                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the refracted scene"),
+                    timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
+                    color_attachments:&colors[..p.signals.formats().len()],
+                    depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
+            }
             pass.set_pipeline(&program.blend);pass.set_bind_group(0,&bind.blend[i],&[]);
-            v.draw(&mut pass,false,true);
+            pass.set_bind_group(1,&scene[1-refract as usize],&[]);
+            m.draw(&mut pass,false,true);
         }
         }
     }
