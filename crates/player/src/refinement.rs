@@ -519,7 +519,8 @@ impl Cuts{
             "peakError":s.peak,"peakMissingError":s.peak_miss,"substitutions":s.misses,"invalidRanges":s.cumulative,
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
             "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
-            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|e.apex).count(),"errorScale":self.scale})
+            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|e.apex).count(),"errorScale":self.scale,
+            "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count()})
     }
 }
 

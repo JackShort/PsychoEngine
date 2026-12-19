@@ -184,6 +184,15 @@ impl Renderer {
                 let support=packed>>8;
                 let item=&cut.elements[command as usize];
                 let active=matches!(v[2],1..=3);
+                // A placement drawing its apex or shed to its floor draws
+                // only that range, from its first node's workgroup.
+                let grant=data.grants.get(command as usize*crate::refinement::GRANT/4..).unwrap_or(&[]);
+                let mode=grant.get(3).copied().unwrap_or(0);
+                let floor=(mode&(APEX|SHED)!=0).then(||if mode&APEX!=0{"apex"}else{"roots"});
+                let drawn=match floor{
+                    Some(_)=>if i as u32==item.nodes[0]{grant.get(1).copied().unwrap_or(0)}else{0},
+                    None=>if active {indices+if v[2]==2{support}else{0}} else {0},
+                };
                 let tally=counts.entry(page).or_default();
                 tally[0]+=1;
                 tally[1]+=active as u32;
@@ -195,7 +204,7 @@ impl Renderer {
                     "level":level,"command":command,"tag":item.tag,"slot":item.slot,"piece":item.piece,
                     "instance":item.instance,"page":page,"firstIndex":first,"indices":indices,
                     "supportFirst":(support>0).then_some(extra),"supportIndices":support,
-                    "drawnIndices":if active {indices+if v[2]==2{support}else{0}} else {0},
+                    "drawnIndices":drawn,"floor":floor,
                     "detail":(detail!=0).then_some(detail),"resident":cut.committed[page as usize][1]!=0,
                     "selected":active,"destination":active.then_some(v[3]),"projectedError":f32::from_bits(v[1]),
                     "error":node.lower[3],"bounds":[&node.lower[..3],&node.upper[..3]],
