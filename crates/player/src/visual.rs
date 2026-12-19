@@ -1170,7 +1170,8 @@ impl Planner {
                 .map(|(i, p)| {
                     let lo = Vec3::from_slice(&p.min);
                     let hi = Vec3::from_slice(&p.max);
-                    let power = 1. + p.max[3].min(100.);
+                    // Covered proxies keep their glow as -1 - glow.
+                    let power = 1. + p.max[3].max(-1. - p.max[3]).min(100.);
                     (
                         i,
                         power * (hi - lo).length_squared()

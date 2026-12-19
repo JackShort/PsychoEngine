@@ -471,6 +471,24 @@ impl Transport{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn covered_proxies_stay_occluders_and_keep_their_glow(){
+    // Traced probe rays skip a leaf whose glow is negative and decode the
+    // glow as max(w,-1-w). Lamp visibility reads the bounds alone.
+    let lit=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::splat(0.5),7,2.5);
+    let dark=BoxProxy::bounds(Vec3::splat(2.),Vec3::splat(3.),Vec3::splat(0.5),7,0.);
+    let open=BoxProxy::bounds(Vec3::splat(4.),Vec3::splat(5.),Vec3::splat(0.5),9,1.5);
+    let covered=[7u32].into_iter().collect();
+    let mut flagged=cover(&[lit,dark,open],&covered);
+    let mut out=vec![];
+    flatten(&mut out,&mut flagged,0);
+    let leaves:Vec<_>=out.iter().filter(|n|n.max[3]!=0.).collect();
+    assert_eq!(leaves.len(),3);
+    let glow=|w:f32|w.max(-1.-w);
+    let find=|x:f32|leaves.iter().find(|n|n.min[0]==x).unwrap().albedo[3];
+    assert!(find(0.)<0.&&find(2.)<0.&&find(4.)>=0.);
+    assert_eq!([glow(find(0.)),glow(find(2.)),glow(find(4.))],[2.5,0.,1.5]);
+    assert!(leaves.iter().all(|n|n.max[3]==1.&&n.max[0]==n.min[0]+1.));
+ }
  #[test]fn probe_inspection_preserves_all_coefficients_and_meta(){
     fn f32_to_f16(v:f32)->u16{
         let b=v.to_bits();

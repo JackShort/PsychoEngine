@@ -3,8 +3,9 @@
 @group(0) @binding(9) var<storage,read> floor_samples:array<f32>;
 @group(0) @binding(10) var<storage,read> dirty:array<u32>;
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
-// `inside` marks a ray that met the back of a closed traced surface.
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool}
+// `inside` marks a ray that met the back of a closed traced surface and
+// `mesh` any traced triangle hit.
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
 fn floor_at(p:vec2f)->f32{
     let uv=clamp(p-f.domain.zw+64.,vec2f(0.),vec2f(127.9999));
     let u=vec2u(floor(uv));let w=fract(uv);
@@ -23,7 +24,7 @@ fn ground_reflectance(xz:vec2f)->vec3f{
     return c*(1.-.27*f.storm.z);
 }
 fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
-    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false);
+    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
     // Traced models replace the boxes that stand for them, which keep
     // a negative emission. Lamp visibility still reads every box.
     let traced=mesh_enabled(MESH_PROBES);
@@ -73,7 +74,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
     }
     if traced{
         let m=mesh_trace(o,d,.009,h.d,f.mesh.w);
-        if m.t<h.d{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front);}
+        if m.t<h.d{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true);}
     }
     return h;
 }
@@ -81,11 +82,18 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
     var q=p;
     q.y=max(p.y,floor_at(p.xz)+.191);
     var i=0u;var valid=1.;
+    let traced=mesh_enabled(MESH_PROBES);
     loop{
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       // A covered box stands for a traced mesh, which may be hollow. Leave
+       // the probe unless a ray from it leaves the mesh through a back face.
+       if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
+          let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w);
+          if m.t>=1e4||m.front{i++;continue;}
+       }
        if a.hi.w>=.999{
           if a.hi.w>=2.{
               let row=nodes[f.counts.y+u32(a.hi.w)-2u];
@@ -132,7 +140,11 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if ndl>0.{sun=sunlight()*ndl*umbra(p,h.n,false,vec2f(0.))*cloud_shadow(p);}
     var incident=(sun+lamps(p,h.n))*.31831;
     if f.settings.w!=1u&&f.counts.w>0u{
-        incident+=min(vec3f(3.1),bounce(p,h.n))*.78;
+        // A mesh hit can lie a wall's width from probes on the far side, so
+        // it reads the visibility-weighted field rather than the nearest probe.
+        var field=vec3f(0.);
+        if h.mesh{field=indirect(p+h.n*.05,h.n);}else{field=bounce(p,h.n);}
+        incident+=min(vec3f(3.1),field)*.78;
     }
     return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);
 }
