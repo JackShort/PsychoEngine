@@ -374,6 +374,56 @@ render=async function(data){
       return origMessage(e)
     }
   }
+  globalThis.__resolveEntities=ids=>{
+    const task=work.then(async()=>{
+      const list=Array.isArray(ids)?ids.slice(0,64):[]
+      const entities=source?.scene?.entities||[]
+      const labelByEntity=new Map()
+      if(scenery?.labels&&typeof scenery.labels==='object'){
+        for(const [k,v] of Object.entries(scenery.labels)){
+          const tagNum=Number(k)
+          if(Number.isInteger(tagNum)&&typeof v==='string'&&!labelByEntity.has(v))labelByEntity.set(v,tagNum)
+        }
+      }
+      const surfaces={terrain:1000,water:1001,cover:1002,foliage:1003}
+      let ledger=null
+      try{ledger=g?JSON.parse(g.ledger()):null}catch{}
+      const items=[],missing=[]
+      for(const rawId of list){
+        const eid=String(rawId||'')
+        const idx=entities.findIndex(e=>e.id===eid)
+        const ent=idx>=0?entities[idx]:null
+        const tag=labelByEntity.get(eid)??(idx>=0?2000+idx:surfaces[eid]??null)
+        if(!ent&&tag==null){missing.push(eid);continue}
+        const livePose=ledger?.play?.physics?.bodies?.[eid]?.pose?.translation??ledger?.play?.poses?.[eid]?.translation
+        const worldPos=Array.isArray(livePose)&&livePose.length===3?[...livePose]
+          :Array.isArray(ent?.components?.Transform?.translation)?[...ent.components.Transform.translation]:null
+        let materialSlot=null,material=null
+        const matRef=ent?.components?.Material?.asset??ent?.components?.Visual?.material??null
+        if(matRef&&Array.isArray(scenery?.materials)){
+          const m=scenery.materials.find(x=>x.id===matRef)
+          if(m){materialSlot=m.slot;material=m.id}
+        }
+        items.push({
+          hit:true,
+          entity:ent?.id??eid,
+          tag,
+          kind:ent?'entity':'surface',
+          materialSlot,
+          material,
+          materialClass:materialSlot!=null?64+materialSlot:null,
+          worldPos,
+          axialDepth:null,
+          deviceDepth:null,
+          pixel:null,
+          components:ent?.components,
+        })
+      }
+      return {items,missing}
+    })
+    work=task.catch(()=>{})
+    return task
+  }
   globalThis.__livePick=(u,v)=>{
     const task=work.then(async()=>{
       if(!renderer||suspended||typeof renderer.livePick!=='function')return {hit:false,reason:'livePick unavailable'}
