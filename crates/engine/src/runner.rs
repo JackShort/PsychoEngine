@@ -8,6 +8,9 @@ use world::{Run,Recording,Project,Command,PLAYER_NONE,Pos};
 mod observe;
 mod journal;
 mod profile;
+mod sweep;
+#[cfg(test)]
+mod sweep_tests;
 #[derive(Serialize,Deserialize)]
 struct Saved{
     #[serde(default)] origin:Option<String>,
@@ -32,6 +35,16 @@ impl Live{
         v["pending"]=json!(self.run.inputs.range(self.run.state.tick+1..).map(|(_,v)|v.len()).sum::<usize>());
         v
     }
+    /// The bookkeeping of run.fork, shared with batch forks.
+    fn branch(&self,parent:&str,t:u32,experiment:bool)->Result<Live>{
+        let run=self.run.branch(t).map_err(anyhow::Error::msg)?;
+        let (revision,build)=match self.run.epochs().iter().find(|e|e.tick>t){
+            Some(e)=>(e.from.clone(),None),None=>(self.revision.clone(),self.build.clone())
+        };
+        let mut patches=self.patches.clone();
+        patches.retain(|x|x["tick"].as_u64().unwrap_or_default()<=t as u64);
+        Ok(Live{origin:if experiment{Some(parent.to_string())}else{self.origin.clone()},build,base_build:self.base_build.clone(),stream:0,revision,run,version:0,patches})
+    }
 }
 pub fn resolve(db:&Db,s:&Session,a:&Value)->Result<String>{
     if let Some(build)=a.opt("build"){
@@ -39,9 +52,12 @@ pub fn resolve(db:&Db,s:&Session,a:&Value)->Result<String>{
         Ok(rev)
     }else{Ok(a.opt("revision").unwrap_or(&s.head).to_string())}
 }
-fn saved(db:&Db,s:&Session,id:&str)->Result<(String,Saved)>{
+fn ledger(db:&Db,s:&Session,id:&str)->Result<(String,Vec<u8>)>{
     let row:Option<(String,Vec<u8>)>=db.sql.query_row("select revision,data from runs where id=? and session=? and stopped is null",params![id,s.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let (rev,bytes)=row.context("run is unknown, stopped or belongs to a different session")?;
+    row.context("run is unknown, stopped or belongs to a different session")
+}
+fn saved(db:&Db,s:&Session,id:&str)->Result<(String,Saved)>{
+    let (rev,bytes)=ledger(db,s,id)?;
     Ok((rev,serde_json::from_slice(&bytes)?))
 }
 fn timestamp()->f64{
@@ -58,14 +74,20 @@ fn source(db:&Db,revision:&str,build:Option<&str>)->Result<(Project,Vec<u8>)>{
         Ok((p,code))
     }
 }
+/// Starts the program of a revision or sealed build at tick 0. The journal
+/// serves the calling thread. Sweep workers read a table captured from it.
+type Loader<'a>=dyn Fn(&str,Option<&str>,u32,u8)->Result<Run>+'a;
+fn stored(db:&Db)->impl Fn(&str,Option<&str>,u32,u8)->Result<Run>+'_{
+    move|rev,build,seed,seat|{
+        let (p,code)=source(db,rev,build)?;
+        project::run(&p,&code,seed,seat)
+    }
+}
 // A live reload can move the active revision off the build without changing
 // the program needed to reproduce every tick preceding that code epoch.
-fn restore(db:&Db,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>)->Result<Run>{
+fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>)->Result<Run>{
     ensure!(r.epochs.len()<=32,"too many code epochs");
-    let load=|rev:&str,build:Option<&str>|->Result<Run>{
-        let (p,code)=source(db,rev,build)?;
-        project::run(&p,&code,r.seed,r.seat)
-    };
+    let load=|rev:&str,build:Option<&str>|->Result<Run>{programs(rev,build,r.seed,r.seat)};
     let mut run=load(r.epochs.first().map_or(revision,|e|&e.from),base.or(pin.filter(|_|r.epochs.is_empty())))?;
     if let Some(last)=r.epochs.last(){
         let active=load(revision,pin)?;
@@ -87,11 +109,11 @@ pub(crate) fn read_only_take(db:&Db,s:&Session,id:&str)->Result<(String,Run)>{
 }
 fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
     let (rev,old)=saved(db,s,id)?;
-    from_saved(db,rev,old,profile)
+    from_saved(&stored(db),rev,old,profile)
 }
-fn from_saved(db:&Db,rev:String,old:Saved,profile:bool)->Result<Live>{
+fn from_saved(programs:&Loader,rev:String,old:Saved,profile:bool)->Result<Live>{
     let r=&old.recording;
-    let mut run=restore(db,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits)?;
+    let mut run=restore(programs,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits)?;
     // Profile the committed prefix exactly once. Replaying a saved future and
     // then seeking back would double-count invocations and attribute future marks.
     if !profile&&old.horizon>run.state.tick{
@@ -111,7 +133,7 @@ fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
         build
     };
     let run=if let Some(r)=recording{
-        restore(db,&rev,build,base,&r,false,vec![])?
+        restore(&stored(db),&rev,build,base,&r,false,vec![])?
     }else{
         let (p,code)=source(db,&rev,build)?;
         project::run(&p,&code,a.int("seed",p.game.seed)?,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
@@ -168,13 +190,7 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         },
         "run.until"=>{extra=observe::until(&mut live.run,a)?;},
         "run.fork"=>{
-            let t=a.int("tick",0)?;
-            let timeline=live.run.epochs();
-            live.run=live.run.branch(t).map_err(anyhow::Error::msg)?;
-            if let Some(e)=timeline.iter().find(|e|e.tick>t){live.revision=e.from.clone();live.build=None;}
-            live.patches.retain(|x|x["tick"].as_u64().unwrap_or_default()<=t as u64);
-            live.version=0;live.stream=0;
-            if a.flag("experiment"){live.origin=Some(parent.unwrap().to_string());}
+            live=live.branch(parent.unwrap(),a.int("tick",0)?,a.flag("experiment"))?;
         }
         "run.reload"=>{
             let rev=a.text("revision")?;
@@ -290,6 +306,7 @@ fn explain(run:&Run,a:&Value)->Result<Value>{
 pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     if op=="state.diff"{return compare(resume(db,s,a.text("left")?)?.run,resume(db,s,a.text("right")?)?.run)}
     if matches!(op,"run.wait"|"run.cancel"|"run.subscribe"|"run.snapshot"|"run.forget"|"run.snapshots"){return journal::dispatch(db,s,op,a)}
+    if op=="run.sweep"{return sweep::dispatch(db,s,a)}
     let id=a.text("run")?;
     if op=="run.recording"{
         let (rev,r)=saved(db,s,id)?;
