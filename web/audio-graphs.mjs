@@ -115,6 +115,10 @@ export class Occlusion{
   constructor(SoundProbe,config){
     this.probe=SoundProbe?.open(config)??null
     this.voices=0
+    // Game events that play.audio.events maps to a cue, spaced as the mixer
+    // spaces them, so a mapping with `at` is measured too.
+    try{this.mapped=JSON.parse(config).events||{}}catch{this.mapped={}}
+    this.lastCue=new Map()
   }
   // Name each positional sound in this batch of game events (`event.voice`,
   // which the mixer gives the stream as its instance), then measure the
@@ -124,9 +128,19 @@ export class Occlusion{
     if(!this.probe||eye?.length!==3||!eye.every(Number.isFinite))return
     const sounds=[]
     for(const e of events){
-      if(e.kind!=='audio')continue
+      const mapping=e.kind!=='audio'&&Object.hasOwn(this.mapped,e.kind)?this.mapped[e.kind]:null
+      if(e.kind!=='audio'&&!mapping)continue
       let packet
-      try{packet=typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{continue}
+      if(mapping){
+        if(typeof mapping!=='object')continue
+        if(Number.isFinite(mapping.minTicks)){
+          const last=this.lastCue.get(e.kind)
+          if(e.tick>=last&&e.tick-last<mapping.minTicks)continue
+          this.lastCue.set(e.kind,e.tick)
+        }
+        const {minTicks,...rest}=mapping
+        packet=rest
+      }else try{packet=typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{continue}
       if(!packet||typeof packet!=='object'||packet.cursor)continue
       if(packet.cue&&packet.at)e.voice='v'+(this.voices++)
       sounds.push({tick:e.tick,voice:e.voice,packet})

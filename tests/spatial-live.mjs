@@ -71,8 +71,8 @@ try{
           m.acoustics(measured)
           for(const r of measured||[])rows.push({tick:hud.tick,...r})
           for(const e of events){
-            if(e.kind!=='audio')continue
-            const id=JSON.parse(e.detail).id
+            // The knock is a game event that play.audio.events maps to a clip.
+            const id=e.kind==='game.knock'?'knock':e.kind==='audio'?JSON.parse(e.detail).id:null
             if(!id)continue
             const row=m.history.at(-1)
             if(!row.placed||row.instance!==e.voice)throw Error('clip left the stream: '+JSON.stringify(row))
@@ -143,20 +143,23 @@ try{
     assert.equal(run.probe,null)
     assert.equal(status.deviceRate,rate)
     // Every positional clip played in the stream, none in the page's own voices.
-    assert.equal(run.placed,3)
+    assert.equal(run.placed,4)
     assert.equal(run.graphVoices,0)
     assert.equal(run.legacy,0)
-    assert.equal(status.state.starts,4)
+    assert.equal(status.state.starts,5)
     assert.equal(status.state.dropped,0)
     assert.equal(status.state.active.length,0)
     // The probe found the shell around one source and nothing before the others.
     const of=id=>rows.filter(r=>r.voice===names[id])
-    assert(of('boxed').length>=3&&of('boxed').every(r=>r.obstruction[0]<=.2+1e-6&&r.obstruction[1]<=1000),JSON.stringify(of('boxed')))
+    for(const id of ['boxed','knock'])assert(of(id).length>=3&&of(id).every(r=>r.obstruction[0]<=.2+1e-6&&r.obstruction[1]<=1000),JSON.stringify(of(id)))
     for(const id of ['open','side'])assert(of(id).length>=3&&of(id).every(r=>r.obstruction[0]===1),id)
     assert.equal(of('boxed')[0].tick,args.ticks.boxed)
+    assert.equal(of('knock')[0].tick,args.ticks.knock)
     // Behind the collider the same clip is quieter and duller.
-    assert(clips.open.both>10*clips.boxed.both,JSON.stringify(clips))
-    assert(clips.boxed.rough<.5*clips.open.rough,JSON.stringify(clips))
+    for(const id of ['boxed','knock']){
+      assert(clips.open.both>10*clips[id].both,JSON.stringify(clips))
+      assert(clips[id].rough<.5*clips.open.rough,JSON.stringify(clips))
+    }
     // Each ear follows the side the source is on.
     assert(clips.side.right>1.5*clips.side.left,JSON.stringify(clips.side))
     assert(clips.boxed.right>clips.boxed.left&&clips.open.left>clips.open.right,JSON.stringify(clips))
@@ -211,8 +214,8 @@ try{
     assert.deepEqual(problems,[])
     assert.deepEqual(seen.errors,[])
     assert(seen.tick>=args.ticks.end,JSON.stringify(seen))
-    assert.equal(seen.starts,4)
-    assert.equal(seen.placed.size,3)
+    assert.equal(seen.starts,5)
+    assert.equal(seen.placed.size,4)
     // Only a row measured in the worker can have closed this voice.
     assert(seen.hum&&seen.hum.obstruction[0]<.25,JSON.stringify(seen.hum))
     proof.player={tick:seen.tick,starts:seen.starts,placed:[...seen.placed],hum:seen.hum}

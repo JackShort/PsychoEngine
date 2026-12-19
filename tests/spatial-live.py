@@ -16,13 +16,15 @@ AUDIO = {
         "occlusion": {"default": {"transmission": 0.2, "lowpass": 1000}}}},
 }
 # One clip behind the shell, one mirrored across the view in the open, one to
-# the listener's right, then a sustained voice behind the shell.
-TICKS = {"boxed": 30, "open": 80, "side": 130, "hum": 180, "stop": 230, "end": 245}
+# the listener's right, a game event that play.audio.events maps to a clip
+# behind the shell, then a sustained voice behind the shell.
+TICKS = {"boxed": 30, "open": 80, "side": 130, "knock": 180, "hum": 230, "stop": 280, "end": 295}
 SCRIPT = """
 function step(f) {
   if (f.tick === %(boxed)d) f.sound("hiss", {id:"boxed", at:BOXED})
   if (f.tick === %(open)d) f.sound("hiss", {id:"open", at:OPEN})
   if (f.tick === %(side)d) f.sound("hiss", {id:"side", at:SIDE})
+  if (f.tick === %(knock)d) f.event("knock")
   if (f.tick === %(hum)d) f.sound("hum", {instance:"h", at:BOXED})
   if (f.tick === %(stop)d) f.stopSound("h")
 }
@@ -52,7 +54,8 @@ def check(project, browser):
     a = math.radians(25)
     spots = {"BOXED": place(9*math.cos(a), 9*math.sin(a)), "OPEN": place(9*math.cos(a), -9*math.sin(a)), "SIDE": place(0, 7)}
     source = "".join("const %s=%s\n" % (k, json.dumps(v)) for k, v in spots.items())+SCRIPT
-    ops = [{"op": "script.set", "id": "game", "source": source}]
+    ops = [{"op": "script.set", "id": "game", "source": source},
+           {"op": "game.set", "field": "play.audio", "value": {**AUDIO, "events": {"game.knock": {"cue": "hiss", "at": spots["BOXED"]}}}}]
     for name, offset, half in SHELL:
         for sign in (-1, 1):
             at = [spots["BOXED"][i]+sign*offset[i] for i in range(3)]
@@ -70,6 +73,8 @@ def check(project, browser):
     voices = {v["id"]: v["spatial"] for v in take["report"]["voices"] if v.get("spatial") and v.get("id")}
     assert 0.04-1e-4 <= voices["boxed"]["transmission"] <= 0.2+1e-4, voices
     assert voices["open"]["transmission"] == voices["side"]["transmission"] == 1, voices
+    knock = [v for k, v in voices.items() if k not in ("boxed", "open", "side")]
+    assert len(knock) == 1 and 0.04-1e-4 <= knock[0]["transmission"] <= 0.2+1e-4, voices
     report = {"eye": eye, "spots": spots, "take": {k: v["transmission"] for k, v in voices.items()}}
 
     if project.client:

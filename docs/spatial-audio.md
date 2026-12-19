@@ -199,7 +199,7 @@ A probe runs beside the simulation, in the player's worker. After each simulatio
 
 The probe reads the game and never writes to it. It is not part of the authoritative state, so state digests, recordings and replays are the same with it on or off. The live rows themselves are not recorded. `audio.render` measures a recorded run again from its replay, on every tick boundary, which the live probe only approximates when the simulation catches up several ticks in one step.
 
-Only sounds the game starts with `sound(...)` are measured. A cue mapped from a game event in `audio.events` plays unobstructed. If the probe cannot start, sound plays without occlusion. Network sessions place sounds in 3D but do not run the probe.
+Sounds the game starts with `sound(...)` are measured, and so is a cue that `audio.events` maps from a game event when the mapping gives it an `at`, with the mapping's `minTicks` spacing applied as the mixer applies it. If the probe cannot start, sound plays without occlusion.
 
 `streamInspect().active[]` shows each 3D voice's `obstruction` as it is heard now, zone walls included, and `once: true` for a one-shot.
 
@@ -219,6 +219,7 @@ Film does not measure occlusion. Its events come from the film clock, not from o
 | --- | --- |
 | `audio.render`, `SoundBank.mix` and `world::audio::render` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
 | Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same Rust code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
+| Graph sounds in a network session | None yet. The network page gives its mixer no player module, so the audio worklet does not start: positional clips use the stereo panner and continuous graphs are silent, as in the last row. No occlusion. |
 | Graph sounds in film | The same renderer, offline. No occlusion. |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
@@ -229,8 +230,8 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 
 - `cargo test --locked -p world --features compiler --lib audio::acoustics` runs the model tests, the determinism checks and the measured scene. Add `-- --nocapture` for the tables.
 - `node tests/spatial-audio-wasm.mjs target/client` mixes `tests/spatial-audio.json` in the built Wasm player. A native unit test mixes the same file. Both must reach the digests stored in it: a two-second mix with Doppler, both panning modes, portals, zone reverb and obstruction rows, its effects stem, and a continuous stream rendered in packets as the audio worklet does.
-- `python3 -B tests/spatial-audio.py --engine target/release/engine` authors a project with a boxed-in source, records a run and checks that `audio.render` measures the colliders during the replay.
-- `python3 -B tests/spatial-live.py --engine target/release/engine --trace target/release/examples/trace --client target/client --browser` exports a game with a boxed-in source, steps it in a muted browser as the player's worker does and plays it through the real worklet at 48 kHz and 44.1 kHz. The clip behind the colliders must arrive quieter and duller than its mirror image in the open, a source to the right must be louder in the right ear, and the film mix must equal the Rust mixer. It then opens the exported player itself and checks that a voice behind the colliders is heard obstructed. On the reference machine the boxed clip arrived 27 dB down and the right-hand source 15 dB louder in the right ear.
+- `python3 -B tests/spatial-audio.py --engine target/release/engine` authors a project with a boxed-in source, records a run and checks that `audio.render` measures the colliders during the replay, including a continuous sound that `moveSound` carries behind them.
+- `python3 -B tests/spatial-live.py --engine target/release/engine --trace target/release/examples/trace --client target/client --browser` exports a game with a boxed-in source, steps it in a muted browser as the player's worker does and plays it through the real worklet at 48 kHz and 44.1 kHz. The clip behind the colliders must arrive quieter and duller than its mirror image in the open, a source to the right must be louder in the right ear, and the film mix must equal the Rust mixer. A cue mapped from a game event behind the colliders must be measured like a scripted one. Last, it opens the exported player itself and checks that a voice behind the colliders is heard obstructed. On the reference machine the boxed clip arrived 27 dB down and the right-hand source 15 dB louder in the right ear.
 - `node tests/worklet-clock.mjs target/client` drives the worklet through device dropouts, with five outputs and with the ten of a spatial bank.
 
 ## Limits
@@ -239,6 +240,7 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
 - Legs of a bent path between two openings are not measured.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
-- Live occlusion and film are limited as described under [Live play in the browser](#live-play-in-the-browser): film is unobstructed, and only sounds started by the game script are measured live.
+- Film is unobstructed, as described under [Film](#film). Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
+- A network session does not render in 3D, as the table under [Where it applies](#where-it-applies) says.
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.
 - A continuous sound that started before `fromTick` is replayed to the start of the take without its zone reverb, so a tail from before the cut is missing.
