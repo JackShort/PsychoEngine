@@ -203,6 +203,8 @@ pub struct Platform {
     view: View,
     ops: Vec<Op>,
     last_pointer: Option<[f64; 2]>,
+    /// The last press: time, position, button and how many in a row.
+    press: (f64, [f64; 2], i64, u8),
     import: Option<bool>,
     frame_metrics: Value,
 }
@@ -361,6 +363,7 @@ impl Platform {
             view,
             ops: vec![],
             last_pointer: None,
+            press: (-1e9, [0.; 2], -1, 0),
             import: None,
             frame_metrics: Value::Null,
             game,
@@ -714,6 +717,10 @@ impl Platform {
                     self.ops.push(Op::Order(id, order));
                 }
             }
+            // Copy and cut raised by the interface. The desktop player has no
+            // clipboard access yet, so these do nothing, as in a page without
+            // clipboard permission.
+            "clipboard" => {}
             other => self.note(format!("Unknown platform command {other}")),
         }
     }
@@ -846,20 +853,30 @@ impl Platform {
         }
         let editing = truthy(&self.feedback["editing"]);
         let listening = self.binding_state.get("listening").filter(|v| truthy(v)).cloned();
-        if editing && !self.last_editor.is_empty() && listening.is_none() && !mods.alt {
-            let select = (mods.meta || mods.control) && code == "KeyA";
-            let movement = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Backspace", "Delete"].contains(&code);
-            if select || movement {
-                let key = match code {
-                    "ArrowLeft" if mods.meta => "Home",
-                    "ArrowRight" if mods.meta => "End",
-                    other => other,
+        if editing && !self.last_editor.is_empty() && listening.is_none() {
+            let chord = mods.meta || mods.control;
+            let select = chord && !mods.alt && code == "KeyA";
+            let movement = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete"].contains(&code);
+            // Control+Enter submits a multi-line field. Plain Enter breaks the line.
+            let submit = chord && code == "Enter";
+            if select || movement || submit {
+                // Rust reads `control` as "by word", or "whole document" with
+                // Home and End. Option is the word key on a Mac, and Command with
+                // an arrow goes to the end of the line or of the text.
+                let (key, control) = match code {
+                    "ArrowLeft" if mods.meta => ("Home", false),
+                    "ArrowRight" if mods.meta => ("End", false),
+                    "ArrowUp" if mods.meta => ("Home", true),
+                    "ArrowDown" if mods.meta => ("End", true),
+                    other => (other, mods.control || mods.alt || mods.meta),
                 };
-                self.route(json!({"type":"key","key":key,"node":self.last_editor,"shift":mods.shift,"control":mods.control||mods.meta}));
+                self.route(json!({"type":"key","key":key,"node":self.last_editor,"shift":mods.shift,"control":control}));
                 return;
             }
         }
-        if mods.meta || mods.control || mods.alt {
+        // Alt with Up or Down opens and closes a focused select.
+        let popup = mods.alt && !mods.meta && !mods.control && !editing && matches!(code, "ArrowDown" | "ArrowUp");
+        if (mods.meta || mods.control || mods.alt) && !popup {
             return;
         }
         if code == "Escape" && self.cursor.locked {
@@ -897,7 +914,18 @@ impl Platform {
         let mapped = self.axes.iter().find(|b| b.keys.iter().any(|k| k == code)).cloned();
         match mapped {
             Some(mapped) if self.phase == "playing" && !truthy(&self.feedback["modal"]) && !editing => self.press(&format!("key{code}"), &mapped, true),
-            _ => self.route(json!({"type":"key","key":code,"shift":mods.shift})),
+            _ => {
+                // The typed character lets a select or list find an entry by
+                // name on any keyboard layout.
+                let mut key = json!({"type":"key","key":code,"shift":mods.shift});
+                if mods.alt {
+                    key["alt"] = json!(true);
+                }
+                if let Some(text) = typed.filter(|t| !editing && t.chars().count() == 1 && *t != " " && !t.chars().any(char::is_control)) {
+                    key["text"] = json!(text);
+                }
+                self.route(key)
+            }
         }
     }
     /// Input method composition: `composition` while it changes and
@@ -951,7 +979,16 @@ impl Platform {
         if kind == "pointercancel" {
             self.reset_input();
         }
-        self.route(json!({"type":kind,"x":x,"y":y,"button":button,"device":device,"id":id,"shift":mods.shift,"control":mods.control||mods.meta}));
+        let mut event = json!({"type":kind,"x":x,"y":y,"button":button,"device":device,"id":id,"shift":mods.shift,"control":mods.control||mods.meta});
+        if kind == "pointerdown" {
+            // Second and third presses in place select a word and a line.
+            let (t, [px, py], last, count) = self.press;
+            let now = self.now();
+            let again = now - t < 450. && last == button && (x - px).hypot(y - py) < 6.;
+            self.press = (now, [x, y], button, if again { count % 3 + 1 } else { 1 });
+            event["clicks"] = json!(self.press.3);
+        }
+        self.route(event);
     }
     pub fn wheel(&mut self, x: f64, y: f64, delta: f64) {
         self.route(json!({"type":"wheel","x":x,"y":y,"delta":delta}));

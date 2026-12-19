@@ -224,6 +224,10 @@ impl PadAdapter {
             let key = match i {
                 0 => Some("Accept"),
                 1 => Some("Back"),
+                // X lifts and drops a draggable item. The shoulders change tabs.
+                2 => Some("Grab"),
+                4 => Some("TabPrevious"),
+                5 => Some("TabNext"),
                 9 => Some(if menu { "Accept" } else { "Back" }),
                 12 => Some("DPadUp"),
                 13 => Some("DPadDown"),
