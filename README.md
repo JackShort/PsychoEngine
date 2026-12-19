@@ -81,6 +81,9 @@ Set up Psycho Engine, an agent-first Rust and WebGPU engine for games, simulatio
    Merge private branches (`branch.merge`) and write to disk (`workspace.sync`)
    before exporting, or build and export a session directly (`build.create`,
    `job.wait`, `export.web`). Close only your own session with `session.close`.
+   The server also offers MCP resources (`psychoengine://…` for guides, the
+   project summary, scripts, artifacts and runs) and prompts, under the same
+   grants as the tools. See [MCP resources and prompts](docs/mcp-resources.md).
 4. Check it: run `pe doctor`, `pe version`, and `pe browser status`
    (WebGPU previews and film provision a private browser runtime on demand, or
    explicitly via `pe browser install`).
