@@ -14,7 +14,7 @@ use bundle::{Bundle, Res};
 use input::Pad;
 use journey::Journey;
 use platform::{Mods, Options, Platform};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -106,6 +106,13 @@ impl Shell {
             window.set_title(&shell.title());
             Ok(Self::Platform(Box::new(shell)))
         } else {
+            // The arcade and battle pages draw their interface in the DOM.
+            // Without it such a game could be seen but not played.
+            let game = runtime::parse(&bundle.text("world.json")?)["game"].take();
+            let armies = game["armies"].as_array().is_some_and(|a| !a.is_empty());
+            if !game["play"].is_null() || armies {
+                return Err("This game needs an engine interface to run in the desktop player. Its page shell exists only in the browser.".into());
+            }
             Ok(Self::Journey(Box::new(Journey::open(bundle, window, options, progress)?)))
         }
     }
@@ -324,7 +331,15 @@ impl Host {
         while let Some(step) = script.steps.get(script.next).cloned() {
             let wait = &step["wait"];
             let (phase, tick) = live.shell.state();
+            let phase = phase.to_string();
+            // An interface node by ID, where it is drawn in logical pixels.
+            let node = |live: &mut Live, id: &str| {
+                let nodes = live.shell.inspect()["ui"]["semantics"].take();
+                let b = &nodes.as_array()?.iter().find(|n| n["id"] == id && n["disabled"] != true)?["bounds"];
+                Some((b["x"].as_f64()? + b["width"].as_f64()? / 2., b["y"].as_f64()? + b["height"].as_f64()? / 2.))
+            };
             let ready = wait["frames"].as_u64().is_none_or(|n| script.frames >= n)
+                && wait["node"].as_str().is_none_or(|id| node(live, id).is_some())
                 && wait["ms"].as_f64().is_none_or(|ms| script.since.elapsed().as_secs_f64() * 1000. >= ms)
                 && wait["phase"].as_str().is_none_or(|p| p == phase)
                 && wait["tick"].as_u64().is_none_or(|t| tick as u64 >= t);
@@ -354,6 +369,12 @@ impl Host {
                     live.shell.pointer(kind, x, y, 0, "mouse", 1, mods);
                 }
             }
+            if let Some(id) = step["press"].as_str() {
+                let (x, y) = node(live, id).ok_or_else(|| format!("no interface node {id}"))?;
+                for kind in ["pointermove", "pointerdown", "pointerup"] {
+                    live.shell.pointer(kind, x, y, 0, "mouse", 1, mods);
+                }
+            }
             if let Some(delta) = step["wheel"].as_f64() {
                 live.shell.wheel(step["x"].as_f64().unwrap_or(0.), step["y"].as_f64().unwrap_or(0.), delta);
             }
@@ -377,6 +398,14 @@ impl Host {
             if let Some(path) = file(&step["inspect"]) {
                 let report = serde_json::to_vec_pretty(&live.shell.inspect()).map_err(|e| e.to_string())?;
                 std::fs::write(&path, report).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            if let Some(path) = file(&step["record"]) {
+                // The inputs so far and the digest they led to, taken between
+                // the same two ticks. A headless run of the recording must
+                // arrive at this digest.
+                let game = &live.shell.runtime().game;
+                let report = json!({"tick":game.tick(),"digest":game.digest(),"recording":runtime::parse(&game.save())});
+                std::fs::write(&path, report.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if let Some(path) = file(&step["capture"]) {
                 live.shell.runtime().view.as_mut().ok_or("no renderer")?.request_capture();

@@ -395,7 +395,7 @@ impl Platform {
         sample(&mut self.errors, reason.into(), 24);
     }
     fn in_game(&self) -> bool {
-        self.ready && self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]) && !truthy(&self.feedback["editing"]) && !truthy(&self.binding_state["listening"])
+        self.ready && self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]) && !truthy(&self.feedback["editing"]) && !self.binding_state.get("listening").is_some_and(truthy)
     }
     fn cursor_sync(&mut self) {
         let active = self.in_game();
@@ -1175,7 +1175,7 @@ impl Platform {
             pulse: sent.pulse.clone(),
             selected: self.selection.clone(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
-            reduced_motion: truthy(&self.settings["reducedMotion"]),
+            reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
         };
         let size = Size { ..self.view.size };
         let out = match self.runtime.frame(size, args) {
