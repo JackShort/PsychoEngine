@@ -604,6 +604,61 @@ pub fn release_files(dir:&Path)->Result<Vec<Value>>{
     files.push(manifest["entry"].clone());
     Ok(files)
 }
+/// The prebuilt desktop player this installation packs into native exports.
+/// `scripts/native.sh` builds it for the host platform.
+pub fn native_player()->Result<PathBuf>{
+    if let Some(path)=std::env::var_os("ENGINE_NATIVE_PLAYER"){return Ok(PathBuf::from(path))}
+    let path=root().join("target/native").join(if cfg!(windows){"psychoengine-player.exe"}else{"psychoengine-player"});
+    ensure!(path.is_file(),"missing native player, run scripts/native.sh");
+    Ok(path)
+}
+pub const NATIVE_NOTICES:&str="NATIVE-THIRD-PARTY-NOTICES.txt";
+/// Page shell files. A native export leaves them out.
+fn browser_only(name:&str)->bool{
+    matches!(name.rsplit('.').next().unwrap_or(""),"mjs"|"js"|"wasm"|"css"|"svg"|"html"|"woff2")
+}
+/// Copy a sealed build's game files beside the desktop player and list them
+/// in a manifest of their own. Each file keeps the digest of the web build.
+pub fn export_native(dir:&Path,dest:&Path,player:&Path)->Result<Value>{
+    let top:Value=super::project::json_file(local(dir,"manifest.json")?)?;
+    let app=format!("app-{}",top["build"].as_str().context("missing ID")?);
+    let sealed:Value=super::project::json_file(local(dir,&format!("{app}/manifest.json"))?)?;
+    if sealed["files"].get("interface.pui").is_none(){
+        let world:Value=super::project::json_file(local(dir,&format!("{app}/world.json"))?)?;
+        ensure!(world["game"]["play"].is_null()&&world["game"]["armies"].as_array().is_none_or(|a|a.is_empty()),
+            "a native export needs a game with an engine interface, or a single-character journey. The arcade and battle page shells exist only in the browser");
+    }
+    let executable=format!("{}{}",crate::error::id(sealed["project"].as_str().context("missing project ID")?)?,std::env::consts::EXE_SUFFIX);
+    let content=dest.join("content");
+    fs::create_dir_all(&content)?;
+    let mut files=serde_json::Map::new();
+    for (name,item) in sealed["files"].as_object().context("missing files")?{
+        if browser_only(name){continue}
+        let only=item["brotli"]["only"]==1;
+        let file=if only{format!("{name}.br")}else{name.clone()};
+        let data=fs::read(local(dir,&format!("{app}/{file}"))?).with_context(||format!("missing sealed file {file}"))?;
+        let expected=if only{&item["brotli"]["sha256"]}else{&item["sha256"]};
+        ensure!(*expected==sha(&data),"sealed {name} differs from the build");
+        let to=local(&content,&file)?;
+        fs::create_dir_all(to.parent().context("missing parent")?)?;
+        fs::write(to,data)?;
+        let mut entry=json!({"path":name,"sha256":item["sha256"],"bytes":item["bytes"],"type":item["type"]});
+        if only{entry["brotli"]=item["brotli"].clone()}
+        files.insert(name.clone(),entry);
+    }
+    ensure!(files.contains_key("world.json")&&files.contains_key("orders.psbc"),"the build has no simulation");
+    let mut manifest=json!({"kind":"local-native","schema":1,"source":sha(&fs::read(local(dir,"manifest.json")?)?),"files":files});
+    for key in ["build","project","version","renderer","presentation","counts","gameplay","scene"]{manifest[key]=sealed[key].clone()}
+    let text=serde_json::to_vec_pretty(&manifest)?;
+    fs::write(content.join("manifest.json"),&text)?;
+    fs::copy(player,dest.join(&executable)).with_context(||format!("cannot copy the native player from {}",player.display()))?;
+    let notices=player.with_file_name(NATIVE_NOTICES);
+    ensure!(notices.is_file(),"missing {NATIVE_NOTICES} beside the native player, run scripts/native.sh");
+    fs::copy(notices,dest.join("THIRD-PARTY-NOTICES.txt"))?;
+    Ok(json!({"manifestSha256":sha(&text),"files":manifest["files"].as_object().map_or(0,|f|f.len()),
+        "executable":executable,"playerSha256":sha(&fs::read(player)?),
+        "target":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH)}))
+}
 fn encoding(header:&str,has_br:bool)->&'static str{
    let quality=|key:&str|header.split(',').find_map(|entry|{
       let mut parts=entry.split(';');

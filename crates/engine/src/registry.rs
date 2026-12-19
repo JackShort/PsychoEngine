@@ -191,9 +191,10 @@ commands!{
  "job.status" "read" "read" "job" => "id state" "Inspect a job lease, completion or interruption.";
  "job.cancel" "execute" "cancel" "job requestKey" => "id state" "Withdraw the job's lease before its output is promoted.";
  "export.web" "execute" "export" "path revision? build? deliveryProfile? compressedOnly?:boolean maxFileBytes?:integer requestKey" => "build path" "Write a verified static game folder beneath dist. Use deliveryProfile portable (default), static-10mib or static-25mib. Tighten limits with maxFileBytes or prefer standalone Brotli assets with compressedOnly. No service is required to play.";
+ "export.native" "execute" "export" "path revision? build? requestKey" => "build path executable" "Write a desktop player and the same verified game files beneath dist. Run scripts/native.sh once to build the player for this platform. The game needs an engine interface, or to be a single-character journey.";
  "publish.plan" "read" "read" "build" => "build files:array" "List the files, MIME types and rollback entry. Never uploads or publishes.";
  "route.list" "read" "read" "revision?" => "routes:array" "List named recordings, seeds and assertions.";
- "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust or browser Wasm.";
+ "route.play" "execute" "test" "revision? build? route:any runner? seed?:integer ticks?:integer requestKey" => "verdict evidence status:object" "Run a named test route or inline input recording with assertions in native Rust, browser Wasm or the desktop player.";
  "run.start" "execute" "run" "revision? build? baseBuild? seat?:integer seed?:integer recording?:object requestKey" => "run tick:integer digest" "Start a pinned simulation, optionally from a verified save.";
  "run.input" "execute" "run" "run expectedTick:integer command:object requestKey" => "run scheduled:integer" "Record a player action. Scripted worlds use action input with a map of normalized axes and buttons. Ground points use centimetres.";
  "run.step" "execute" "run" "run expectedTick:integer ticks?:integer requestKey" => "run tick:integer digest" "Advance exactly up to N fixed ticks, stopping at victory or a script failure.";
@@ -359,7 +360,7 @@ fn schema(fields:&str,extra:bool)->Value{
             "stage"=>Some("Save a validated overlay without committing"),
             "dryRun"=>Some("Preview without making any change"),
             "expectedTick"=>Some("Last observed committed tick"),
-            "runner"=>Some("native or browser"),
+            "runner"=>Some("native, browser or desktop"),
             "path"=>Some("Local path under the permitted root"),
             _=>None
         }{d["description"]=json!(desc)}
