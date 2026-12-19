@@ -23,7 +23,7 @@ const stage = {
 | `fabric` | Pigment-tinted grazing sheen and a softer diffuse edge |
 | `foliage` | Two-sided light transmission and damped metallic response |
 
-Each piece uses one family. Weight and layer roughness range from 0 to 1. Defaults are 1 and 0.18. The index of refraction `ior` ranges from 1 to 2.5, default 1.5. The shader uses this value for dielectric reflectance and, on glass, to [bend the view](lighting-depth.md#refraction) of the opaque scene behind it. Layer roughness blurs that view. Glass has no thick volume absorption. Skin and hair use local approximations. Retain PBR maps for variation within a surface. All families share one shader.
+Each piece uses one family. Weight and layer roughness range from 0 to 1. Defaults are 1 and 0.18. The index of refraction `ior` ranges from 1 to 2.5, default 1.5. The shader uses this value for dielectric reflectance and, on glass, to [bend the view](lighting-depth.md#refraction) of the opaque scene behind it. Layer roughness blurs that view, and the glass colour tints it more along longer paths through the piece. Smooth glass also reflects the opaque scene around it. Skin and hair use local approximations. Retain PBR maps for variation within a surface. All families share one shader.
 glTF scalar `KHR_materials_clearcoat`, `KHR_materials_transmission` and `KHR_materials_ior` are read on import. Transmission takes precedence when both optical layers are active. The report warns about separate coat or transmission maps the importer cannot represent. Override or clear the layer using `settings.materials.<name>.shading` with the desired values or `null`.
 
 ## Tiling and cutouts

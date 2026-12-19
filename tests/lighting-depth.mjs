@@ -168,13 +168,14 @@ for(const compact of [false,true]){
     const beside=[]
     for(const y of [.65,.75,.85])for(let d=.02;d<.15;d+=.01)beside.push(project(glassView,[-.27-d,y,81.2],aspect))
     const glass=await compare(page,glassView,{on:{},off:{shading:{refraction:false}}},{},40,
-      {ball:line(-.9,1.2),pane:line(1.1,1),rough:line(3.1,1),open:line(1.1,1.75),beside})
+      {ball:line(-.9,1.2),pane:line(1.1,1),rough:line(3.1,1),red:Array.from({length:41},(_,k)=>project(glassView,[2.3+.01*k,1,80],aspect)),open:line(1.1,1.75),beside})
     await page.screenshot({path:join(output,'refraction.png')})
     const change=k=>{const {on,off}=glass.tracks[k];return on.reduce((a,v,i)=>a+Math.abs(v-off[i]),0)/off.reduce((a,v)=>a+v,0)}
     const contrast=v=>(Math.max(...v)-Math.min(...v))/(Math.max(...v)+Math.min(...v))
     const refraction={ball:change('ball'),pane:change('pane'),open:change('open'),
       beside:Math.max(...glass.tracks.beside.on)/Math.max(...glass.tracks.open.on),
-      roughContrast:{on:contrast(glass.tracks.rough.on),off:contrast(glass.tracks.rough.off)},settings:glass.report.on.refraction}
+      roughContrast:{on:contrast(glass.tracks.rough.on),off:contrast(glass.tracks.rough.off)},
+      red:glass.tracks.red.on.reduce((a,v)=>a+v,0)/glass.tracks.red.off.reduce((a,v)=>a+v,0),settings:glass.report.on.refraction}
     row.refraction=refraction
     console.log(profile,'refraction',refraction)
     check.equal(glass.report.on.refraction.enabled,true)
@@ -187,6 +188,7 @@ for(const compact of [false,true]){
     check(refraction.beside<1.3,'A surface in front of glass must not be refracted into it')
     check(refraction.roughContrast.off>.5,'The bars must show through the rough pane without refraction')
     check(refraction.roughContrast.on<.6*refraction.roughContrast.off,'Rough glass must blur the bars behind it')
+    check(refraction.red<.75,'Red glass must absorb the green and blue of the bars behind it')
 
     // Decals. Each point is a 3 x 3 pixel mean of linear base colour, read
     // through the base colour view so that light does not enter the result.
