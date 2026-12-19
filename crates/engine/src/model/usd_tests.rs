@@ -955,7 +955,11 @@ fn damaged_layers_never_panic() {
                     damaged[b..b + count].copy_from_slice(&piece);
                 }
             }
-            let _ = convert(name, &damaged, &json!({"allNodes":true}));
+            // The reader runs on its own thread, so a panic there arrives as
+            // this error rather than failing the test. A release build aborts.
+            if let Err(error) = convert(name, &damaged, &json!({"allNodes":true})) {
+                assert!(!format!("{error:#}").contains("stopped unexpectedly"), "{name}: {error:#}");
+            }
         }
     }
 }
