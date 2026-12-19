@@ -37,12 +37,13 @@ struct Camera{
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
+    live_view:Option<diagnostics::LiveView>,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
       grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false}}
+      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,live_view:None}}
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
@@ -299,7 +300,7 @@ pub struct Renderer{
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
-   survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   survey:Option<survey::Survey>,live:Option<diagnostics::LiveInspector>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -412,7 +413,7 @@ impl Renderer{
       let targets=Targets::new(&device,&program,&steady,dim);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -454,7 +455,7 @@ impl Renderer{
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       }
-      self.extensions.material_change();self.steady.local.plan.clear();
+      self.extensions.material_change();self.steady.local.plan.clear();self.invalidate_live_inspector();
    }
    pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();Ok(())}
    pub fn resize(&mut self,w:u32,h:u32,scale:f32,resolve_w:Option<u32>,resolve_h:Option<u32>){
@@ -469,6 +470,7 @@ impl Renderer{
        if value==self.targets.dimensions(){return}
        self.targets=Targets::new(&self.device,&self.program,&self.steady,value);
        self.extensions.targets_changed();
+       self.live=None;
        self.generation=0;
    }
    pub fn instrument(&mut self,enabled:bool){if let Some(c)=&mut self.clock{c.instrument(enabled)}}
@@ -690,6 +692,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
       self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal);
+      if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
+         self.encode_live_view(game, &mut commands, destination, lv)?;
+      }
       if !offline&&let (Some(layer),Some(destination))=(&mut self.overlay,&display){
          journal.add(Pass::Overlay);
          // UI and pointer projection use the stable camera after temporal resolve.

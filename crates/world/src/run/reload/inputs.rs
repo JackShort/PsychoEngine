@@ -293,6 +293,8 @@ impl Run {
             before: self.state.digest(),
             after: state.digest(),
             input: Some(receipt),
+            kind: None,
+            pose_mode: None,
         };
         Ok(PendingInput {
             tr: Transition {

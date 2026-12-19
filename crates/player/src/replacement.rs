@@ -113,9 +113,234 @@ impl Renderer {
         self.light_frame = 0;
         self.box_signature = "changed models".into();
         let world = &self.steady.world;
-        Ok(json!({"tick":expected_tick,"modelGeneration":world.model_generation,"oldBytes":before,"newBytes":after,
+        let reply = json!({"tick":expected_tick,"modelGeneration":world.model_generation,"oldBytes":before,"newBytes":after,
             "models":world.manifest.visuals.models.len(),"slots":world.manifest.visuals.slots.len(),
             "materials":world.manifest.materials.len(),"invalidated":["visuals","materials","motionVectors",
-                "shadows","depthHistory","temporalAA","indirectLighting"]}).to_string())
+                "shadows","depthHistory","temporalAA","indirectLighting"]}).to_string();
+        self.invalidate_live_inspector();
+        Ok(reply)
+    }
+
+    #[wasm_bindgen(js_name=replaceMaterials)]
+    pub async fn replace_materials(
+        &mut self,
+        game: &Game,
+        expected_tick: u32,
+        manifest_text: String,
+        coarse: Vec<u8>,
+    ) -> JsResult<String> {
+        if self.film.is_some() {
+            return Err(err("A film capture is in progress"));
+        }
+        if game.tick() != expected_tick {
+            return Err(err("Material replacement tick mismatch"));
+        }
+        if let Some(reason) = self.fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        let manifest: Manifest = world::parse_json(&manifest_text).map_err(err)?;
+        let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
+        let staged = (|| -> Result<(Materials, SteadyBindings), String> {
+            check_manifest(&manifest)?;
+            self.extensions.check_layers(&manifest)?;
+            if !coarse.is_empty() {
+                material::check_initial(&manifest.materials, &coarse)?;
+            }
+            let mut materials = Materials::new(&self.device, &manifest.materials, self.compact)?;
+            if !coarse.is_empty() {
+                materials.install(&self.queue, &coarse)?;
+            }
+            materials.inherit(
+                &self.device,
+                &self.queue,
+                &self.steady.materials,
+                &self.steady.world.manifest.materials,
+                &manifest.materials,
+            );
+            let bindings = SteadyBindings::for_visuals(
+                &self.device,
+                &self.program,
+                &self.steady,
+                &materials,
+                self.steady.world.visuals.as_ref(),
+            );
+            Ok((materials, bindings))
+        })();
+        let validation_error = validation.pop().await;
+        let memory_error = memory.pop().await;
+        if let Some(error) = validation_error.or(memory_error) {
+            return Err(err(error));
+        }
+        let (materials, bindings) = staged.map_err(err)?;
+        if game.tick() != expected_tick {
+            return Err(err("Game moved beyond the requested material replacement boundary"));
+        }
+        let old_bytes = self.steady.materials.bytes;
+        let new_bytes = materials.bytes;
+        self.steady.materials = materials;
+        self.steady.world.manifest.materials = manifest.materials;
+        self.steady.world.model_generation = self.steady.world.model_generation.saturating_add(1);
+        let generation = self.steady.world.model_generation;
+        let mat_count = self.steady.world.manifest.materials.len();
+        self.extensions.material_change();
+        self.steady.local.plan.clear();
+        self.bind = bindings;
+        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        self.generation = 0;
+        self.light_frame = 0;
+        self.box_signature = "changed materials".into();
+        self.invalidate_live_inspector();
+        Ok(json!({
+            "tick": expected_tick,
+            "modelGeneration": generation,
+            "oldBytes": old_bytes,
+            "newBytes": new_bytes,
+            "materials": mat_count,
+            "invalidated": ["materials", "shadows", "temporalAA", "indirectLighting"]
+        })
+        .to_string())
+    }
+
+    #[wasm_bindgen(js_name=replaceScene)]
+    pub async fn replace_scene(
+        &mut self,
+        game: &Game,
+        expected_tick: u32,
+        manifest_text: String,
+        base: Vec<u8>,
+        coarse: Vec<u8>,
+        sky: Vec<u8>,
+    ) -> JsResult<String> {
+        if self.film.is_some() {
+            return Err(err("A film capture is in progress"));
+        }
+        if game.tick() != expected_tick {
+            return Err(err("Scene replacement tick mismatch"));
+        }
+        if let Some(reason) = self.fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        let manifest: Manifest = world::parse_json(&manifest_text).map_err(err)?;
+        let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
+        let next_gen = self.steady.world.model_generation.saturating_add(1);
+        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, BindGroup, extensions::Runtime), String> {
+            check_manifest(&manifest)?;
+            let d = &self.device;
+            let q = &self.queue;
+            let p = &self.program;
+            let t = &self.targets;
+            let mut dome = crate::dome::Dome::new(d, &game.project.game, self.compact);
+            if !sky.is_empty() {
+                dome.install(q, &sky)?;
+            }
+            let mut materials = Materials::new(d, &manifest.materials, self.compact)?;
+            if !coarse.is_empty() {
+                material::check_initial(&manifest.materials, &coarse)?;
+                materials.install(q, &coarse)?;
+            }
+            materials.inherit(
+                d,
+                q,
+                &self.steady.materials,
+                &self.steady.world.manifest.materials,
+                &manifest.materials,
+            );
+            let transport = Transport::new(
+                d,
+                &manifest,
+                self.compact,
+                game.project.game.terrain(),
+                &game.project.game.environment,
+            );
+            let cast = Cast::new(&game.project);
+            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.compact, &[])?;
+            world.model_generation = next_gen;
+            let fx = crate::effects::Effects::new(d, &game.project, self.compact);
+            let steady = Persistent {
+                local: local_shadow::Atlas::new(d, &game.project, self.compact),
+                lamps: crate::lamps::Lamps::new(&game.project),
+                medium: medium::Grid::new(d, &game.project, self.compact),
+                dome,
+                fx,
+                transport,
+                materials,
+                cast,
+                world,
+                shadow: self.steady.shadow.clone(),
+                uniform: self.steady.uniform.clone(),
+                hydrology: self.steady.hydrology.clone(),
+                exposure: self.steady.exposure.clone(),
+                noise: self.steady.noise.clone(),
+            };
+            let bind = SteadyBindings::new(d, p, &steady);
+            let u = &steady.uniform;
+            let s = &steady.world;
+            let select = p.select.bind(d, u, s, &t.hiz.view);
+            let dust = group(
+                d,
+                &p.dust,
+                &[
+                    buf(0, u),
+                    buf(1, &steady.fx.buffer),
+                    tex(2, &t.depth.view),
+                    tex(3, &steady.noise),
+                    sample(4, &p.tile),
+                    tex(22, &steady.dome.view),
+                    sample(23, &p.tile),
+                ],
+            );
+            let extensions = extensions::Runtime::new(d, q, &game.project, t, p, &steady)?;
+            Ok((steady, bind, select, dust, extensions))
+        })();
+        let validation_error = validation.pop().await;
+        let memory_error = memory.pop().await;
+        if let Some(error) = validation_error.or(memory_error) {
+            return Err(err(error));
+        }
+        let (steady, bind, select, dust, extensions) = staged.map_err(err)?;
+        if game.tick() != expected_tick {
+            return Err(err("Game moved beyond the requested scene replacement boundary"));
+        }
+        if let Some(reason) = self.fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        let need_visuals = self.program.visuals.is_none() && steady.world.visuals.is_some();
+        let need_detail = !self.compact
+            && !self.program.detail
+            && steady.world.manifest.materials.iter().any(|m| m.detail_edge.is_some());
+        self.steady = steady;
+        if need_visuals || need_detail {
+            let p = &mut self.program;
+            p.surface = SurfacePrograms::new(
+                &self.device,
+                p.visuals.is_some() || need_visuals,
+                p.graph.spec.as_ref(),
+                p.signals,
+                p.forward,
+                p.detail || need_detail,
+            );
+            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+        } else {
+            self.bind = bind;
+        }
+        self.targets.select = select;
+        self.targets.dust = dust;
+        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        self.extensions = extensions;
+        self.generation = 0;
+        self.light_frame = 0;
+        self.box_signature = "changed scene".into();
+        self.invalidate_live_inspector();
+        Ok(json!({
+            "tick": expected_tick,
+            "modelGeneration": self.steady.world.model_generation,
+            "entities": game.project.scene.entities.len(),
+            "materials": self.steady.world.manifest.materials.len(),
+            "lights": self.steady.world.manifest.lights.len(),
+            "invalidated": ["scene", "materials", "lights", "shadows", "depthHistory", "temporalAA", "indirectLighting"]
+        })
+        .to_string())
     }
 }

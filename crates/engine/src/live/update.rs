@@ -12,9 +12,21 @@ pub(super) enum PlannedStep {
         id: String,
         review: InputReview,
     },
+    SceneSwap {
+        changed_entities: Vec<String>,
+        environment_changed: bool,
+        pose_mode: String,
+    },
+    MaterialSwap {
+        changed: Vec<Value>,
+    },
     ModelSwap {
         changed: Vec<Value>,
         keep_collider: bool,
+    },
+    ProgramSwap {
+        from_sha: String,
+        to_sha: String,
     },
     UiSwap {
         digest: String,
@@ -30,7 +42,10 @@ impl PlannedStep {
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::PluginSwap { .. } => "pluginSwap",
+            Self::SceneSwap { .. } => "sceneSwap",
+            Self::MaterialSwap { .. } => "materialSwap",
             Self::ModelSwap { .. } => "modelSwap",
+            Self::ProgramSwap { .. } => "programSwap",
             Self::UiSwap { .. } => "uiSwap",
             Self::ParamSwap { .. } => "paramSwap",
         }
@@ -44,6 +59,20 @@ impl PlannedStep {
                 "from": review.change.expected,
                 "to": review.target,
             }),
+            Self::SceneSwap {
+                changed_entities,
+                environment_changed,
+                pose_mode,
+            } => json!({
+                "kind": "sceneSwap",
+                "changedEntities": changed_entities,
+                "environmentChanged": environment_changed,
+                "poseMode": pose_mode,
+            }),
+            Self::MaterialSwap { changed } => json!({
+                "kind": "materialSwap",
+                "changed": changed,
+            }),
             Self::ModelSwap {
                 changed,
                 keep_collider,
@@ -51,6 +80,11 @@ impl PlannedStep {
                 "kind": "modelSwap",
                 "changed": changed,
                 "keepCollider": keep_collider,
+            }),
+            Self::ProgramSwap { from_sha, to_sha } => json!({
+                "kind": "programSwap",
+                "from": from_sha,
+                "to": to_sha,
             }),
             Self::UiSwap { digest, path } => json!({
                 "kind": "uiSwap",
@@ -128,6 +162,37 @@ fn host_mut(p: &mut world::Project) -> Option<&mut world::Play> {
     p.game.play.as_mut().or(p.game.passive.as_mut())
 }
 
+fn changed_entity_ids(old: &world::Project, next: &world::Project) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for e in old.scene.entities.iter().chain(&next.scene.entities) {
+        if old.by_id(&e.id) != next.by_id(&e.id) {
+            ids.insert(e.id.clone());
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn scene_swap_compatible(old: &Snapshot, next: &Snapshot) -> std::result::Result<(), String> {
+    if old.manifest["renderer"] != next.manifest["renderer"] {
+        return Err("Renderer mode changed (spatial vs planar); restart required".into());
+    }
+    if old.project.game.id != next.project.game.id
+        || old.project.game.scene != next.project.game.scene
+        || old.project.game.play.is_some() != next.project.game.play.is_some()
+        || old.project.game.armies.len() != next.project.game.armies.len()
+    {
+        return Err("Game identity, scene ID or simulation mode changed; restart required".into());
+    }
+    if old.project.game.gpu != next.project.game.gpu {
+        return Err("Custom GPU pipeline graph changed; restart required".into());
+    }
+    if old.project.game.package_lock != next.project.game.package_lock {
+        return Err("Installed plugin package lock changed; restart required".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn plan_between(
     root: &std::path::Path,
     from_build: &str,
@@ -138,6 +203,31 @@ pub(super) fn plan_between(
     params_arg: Option<&Value>,
     preview_params: bool,
 ) -> Result<UpdatePlan> {
+    plan_between_with_pose(
+        root,
+        from_build,
+        build,
+        old,
+        next,
+        keep_collider,
+        params_arg,
+        preview_params,
+        "preserve",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_between_with_pose(
+    root: &std::path::Path,
+    from_build: &str,
+    build: &str,
+    old: &Snapshot,
+    next: &Snapshot,
+    keep_collider: bool,
+    params_arg: Option<&Value>,
+    preview_params: bool,
+    pose_mode: &str,
+) -> Result<UpdatePlan> {
     let started = Instant::now();
     let (reused_files, reused_bytes, rebuilt_files, rebuilt_bytes) =
         manifest_diff(&old.manifest, &next.manifest);
@@ -146,8 +236,16 @@ pub(super) fn plan_between(
     let mut steps = Vec::new();
     let mut restart_required = false;
 
-    // 1. Runtime/program seal must match for any in-place live update.
-    for filename in ["player_bg.wasm", "player.js", "runtime.mjs", "orders.psbc"] {
+    if let Err(why) = world::PoseMode::parse(pose_mode) {
+        issues.push(json!({
+            "domain": "scene",
+            "code": "invalid_pose_mode",
+            "message": why,
+        }));
+    }
+
+    // 1. Player Wasm/JS engine runtime seal must match for any in-place live update.
+    for filename in ["player_bg.wasm", "player.js", "runtime.mjs"] {
         let a = old.manifest["files"][filename]["sha256"].as_str();
         let b = next.manifest["files"][filename]["sha256"].as_str();
         if a.is_none() || a != b {
@@ -156,8 +254,44 @@ pub(super) fn plan_between(
                 "domain": "program",
                 "code": "program_changed",
                 "id": filename,
-                "message": format!("Runtime or gameplay program changed ({filename}); restart required"),
+                "message": format!("Player runtime changed ({filename}); restart required"),
             }));
+        }
+    }
+
+    // 1b. Gameplay bytecode (`orders.psbc`) changes can hot-swap via ProgramSwap!
+    let old_code_sha = old.manifest["files"]["orders.psbc"]["sha256"].as_str();
+    let next_code_sha = next.manifest["files"]["orders.psbc"]["sha256"].as_str();
+    let mut program_step = None;
+    if old_code_sha != next_code_sha {
+        match (old_code_sha, next_code_sha) {
+            (Some(from_sha), Some(to_sha)) => {
+                if old.project.game.id != next.project.game.id
+                    || old.project.game.play.is_some() != next.project.game.play.is_some()
+                {
+                    restart_required = true;
+                    issues.push(json!({
+                        "domain": "program",
+                        "code": "program_changed",
+                        "id": "orders.psbc",
+                        "message": "Gameplay mode changed alongside orders.psbc; restart required",
+                    }));
+                } else {
+                    program_step = Some(PlannedStep::ProgramSwap {
+                        from_sha: from_sha.to_string(),
+                        to_sha: to_sha.to_string(),
+                    });
+                }
+            }
+            _ => {
+                restart_required = true;
+                issues.push(json!({
+                    "domain": "program",
+                    "code": "program_changed",
+                    "id": "orders.psbc",
+                    "message": "Missing orders.psbc seal; restart required",
+                }));
+            }
         }
     }
 
@@ -221,10 +355,11 @@ pub(super) fn plan_between(
         }
     }
 
-    // 3. Decompose model/surface changes (normalizing out UI and already-planned plugin inputs).
+    // 3. Decompose scene / material / model changes (normalizing out UI, scripts, and planned plugin inputs).
     let mut old_models = old.project.clone();
     let mut next_models = next.project.clone();
     next_models.ui = old_models.ui.clone();
+    next_models.scripts = old_models.scripts.clone();
     if let (Some(oh), Some(nh)) = (host_mut(&mut old_models), host_mut(&mut next_models)) {
         nh.plugin_inputs = oh.plugin_inputs.clone();
     }
@@ -233,22 +368,53 @@ pub(super) fn plan_between(
     if let Some(w) = model_report["warnings"].as_array() {
         warnings.extend(w.iter().cloned());
     }
-    if !model_report.flag("compatible") {
-        restart_required = true;
-        if let Some(list) = model_report["issues"].as_array() {
-            for item in list {
-                let mut row = item.clone();
-                row["domain"] = json!("models");
-                issues.push(row);
+    if model_report.flag("compatible") {
+        if let Some(changed) = model_report["changed"].as_array()
+            && !changed.is_empty()
+        {
+            let surfaces_only = changed.iter().all(|row| {
+                row.opt("id")
+                    .and_then(|id| next.project.assets.get(id).or_else(|| old.project.assets.get(id)))
+                    .is_some_and(|a| a.format == "surface")
+            });
+            let same_foundation = old.manifest["files"]["scenery/foundation.mesh"]["sha256"]
+                == next.manifest["files"]["scenery/foundation.mesh"]["sha256"];
+            if surfaces_only && same_foundation {
+                steps.push(PlannedStep::MaterialSwap {
+                    changed: changed.clone(),
+                });
+            } else {
+                steps.push(PlannedStep::ModelSwap {
+                    changed: changed.clone(),
+                    keep_collider,
+                });
             }
         }
-    } else if let Some(changed) = model_report["changed"].as_array()
-        && !changed.is_empty()
-    {
-        steps.push(PlannedStep::ModelSwap {
-            changed: changed.clone(),
-            keep_collider,
-        });
+    } else if old_models != next_models {
+        match scene_swap_compatible(old, next) {
+            Ok(()) => {
+                let changed_entities = changed_entity_ids(&old.project, &next.project);
+                let environment_changed =
+                    old.project.game.environment != next.project.game.environment;
+                steps.push(PlannedStep::SceneSwap {
+                    changed_entities,
+                    environment_changed,
+                    pose_mode: pose_mode.to_string(),
+                });
+            }
+            Err(why) => {
+                restart_required = true;
+                issues.push(json!({
+                    "domain": "scene",
+                    "code": "incompatible_scene_swap",
+                    "message": why,
+                }));
+            }
+        }
+    }
+
+    if let Some(step) = program_step {
+        steps.push(step);
     }
 
     // 4. Decompose portable UI changes.
@@ -487,12 +653,41 @@ fn plugin_payload(
     }))
 }
 
+fn program_payload(
+    from: &Snapshot,
+    from_build: &str,
+    to: &Snapshot,
+    to_build: &str,
+    expected: Option<u32>,
+) -> Result<Value> {
+    let world_path = project::local(&to.path, &format!("app-{to_build}/world.json"))?;
+    let world_sha = to.manifest["files"]["world.json"]["sha256"]
+        .as_str()
+        .context("missing world seal")?;
+    let code_path = project::local(&to.path, &format!("app-{to_build}/orders.psbc"))?;
+    let code_sha = to.manifest["files"]["orders.psbc"]["sha256"]
+        .as_str()
+        .context("missing orders.psbc seal")?;
+    Ok(json!({
+        "fromBuild": from_build,
+        "programBuild": to_build,
+        "fromRevision": from.revision,
+        "programRevision": to.revision,
+        "expectedTick": expected,
+        "world": world_path,
+        "worldSha256": world_sha,
+        "code": code_path,
+        "codeSha256": code_sha,
+    }))
+}
+
 pub(super) fn preflight(db: &Db, a: &Value) -> Result<Value> {
     let from = a.text("fromBuild")?;
     let build = a.text("build")?;
     let old = Snapshot::read(db, from, false)?;
     let next = Snapshot::read(db, build, true)?;
-    let plan = plan_between(
+    let pose_mode = a.opt("poseMode").unwrap_or("preserve");
+    let plan = plan_between_with_pose(
         &db.root,
         from,
         build,
@@ -501,6 +696,7 @@ pub(super) fn preflight(db: &Db, a: &Value) -> Result<Value> {
         a.flag("keepCollider"),
         a.get("params"),
         a.flag("preview"),
+        pose_mode,
     )?;
     Ok(plan.to_json())
 }
@@ -526,12 +722,13 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let next = Snapshot::read(db, build, true)?;
     let keep = a.flag("keepCollider");
     let preview = a.flag("preview");
+    let pose_mode = a.opt("poseMode").unwrap_or("preserve");
     let expected = a
         .get("expectedTick")
         .map(|_| a.int("expectedTick", 0))
         .transpose()?;
     let started = Instant::now();
-    let plan = plan_between(
+    let plan = plan_between_with_pose(
         &db.root,
         from,
         build,
@@ -540,6 +737,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         keep,
         a.get("params"),
         preview,
+        pose_mode,
     )?;
     if !plan.compatible {
         return fault(
@@ -569,6 +767,31 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         plugin_payload(id, &old, from, &next, build, expected, review)?;
                     intervene(db, s, "pluginSwap", &step_a, &payload)
                 }
+                PlannedStep::SceneSwap { pose_mode, .. } => {
+                    let payload = json!({
+                        "fromBuild": from,
+                        "sceneBuild": build,
+                        "fromRevision": old.revision,
+                        "sceneRevision": next.revision,
+                        "expectedTick": expected,
+                        "poseMode": pose_mode,
+                        "root": next.path,
+                        "manifestSha256": next.seal,
+                    });
+                    intervene(db, s, "sceneSwap", &step_a, &payload)
+                }
+                PlannedStep::MaterialSwap { .. } => {
+                    let payload = json!({
+                        "fromBuild": from,
+                        "materialBuild": build,
+                        "fromRevision": old.revision,
+                        "materialRevision": next.revision,
+                        "expectedTick": expected,
+                        "root": next.path,
+                        "manifestSha256": next.seal,
+                    });
+                    intervene(db, s, "materialSwap", &step_a, &payload)
+                }
                 PlannedStep::ModelSwap { keep_collider, .. } => {
                     let payload = json!({
                         "fromBuild": from,
@@ -580,6 +803,10 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": next.seal,
                     });
                     intervene(db, s, "modelSwap", &step_a, &payload)
+                }
+                PlannedStep::ProgramSwap { .. } => {
+                    let payload = program_payload(&old, from, &next, build, expected)?;
+                    intervene(db, s, "programSwap", &step_a, &payload)
                 }
                 PlannedStep::UiSwap { .. } => {
                     let payload = ui_payload(&next, build)?;
@@ -624,6 +851,31 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         plugin_payload(id, &next, build, &old, from, None, &rev_review)?;
                     intervene(db, s, "pluginSwap", &rb_a, &payload)
                 }
+                PlannedStep::SceneSwap { .. } => {
+                    let payload = json!({
+                        "fromBuild": build,
+                        "sceneBuild": from,
+                        "fromRevision": next.revision,
+                        "sceneRevision": old.revision,
+                        "expectedTick": Value::Null,
+                        "poseMode": "preserve",
+                        "root": old.path,
+                        "manifestSha256": old.seal,
+                    });
+                    intervene(db, s, "sceneSwap", &rb_a, &payload)
+                }
+                PlannedStep::MaterialSwap { .. } => {
+                    let payload = json!({
+                        "fromBuild": build,
+                        "materialBuild": from,
+                        "fromRevision": next.revision,
+                        "materialRevision": old.revision,
+                        "expectedTick": Value::Null,
+                        "root": old.path,
+                        "manifestSha256": old.seal,
+                    });
+                    intervene(db, s, "materialSwap", &rb_a, &payload)
+                }
                 PlannedStep::ModelSwap { keep_collider, .. } => {
                     let payload = json!({
                         "fromBuild": build,
@@ -635,6 +887,10 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": old.seal,
                     });
                     intervene(db, s, "modelSwap", &rb_a, &payload)
+                }
+                PlannedStep::ProgramSwap { .. } => {
+                    let payload = program_payload(&next, build, &old, from, None)?;
+                    intervene(db, s, "programSwap", &rb_a, &payload)
                 }
                 PlannedStep::UiSwap { .. } => {
                     let payload = ui_payload(&old, from)?;
@@ -869,5 +1125,42 @@ mod tests {
             *live_state.borrow(),
             vec!["model:v1", "ui:v1", "param:v1"]
         );
+    }
+
+    #[test]
+    fn preflight_plans_scene_swap_and_program_swap_without_restart() {
+        let p1 = project::template("blank").unwrap();
+        let mut p2 = p1.clone();
+        p2.scene.entities.push(serde_json::from_value(json!({
+            "id": "cube_blue",
+            "name": "Blue Cube",
+            "components": {
+                "Transform": {"translation": [1, 0, 0]},
+                "Prop": {"kind": "box", "tint": "#2266ff", "size": [1, 1, 1]}
+            }
+        })).unwrap());
+        let mut s1 = snapshot_for(p1, "b1", "r1", "ui-1", "prog-1");
+        let mut s2 = snapshot_for(p2, "b2", "r2", "ui-1", "prog-1");
+        s1.manifest["renderer"] = json!("spatial");
+        s2.manifest["renderer"] = json!("spatial");
+        // Only orders.psbc changed (same player_bg.wasm / player.js / runtime.mjs).
+        s2.manifest["files"]["orders.psbc"]["sha256"] = json!("code-2");
+
+        let plan = plan_between_with_pose(
+            std::path::Path::new("."),
+            "b1",
+            "b2",
+            &s1,
+            &s2,
+            false,
+            None,
+            false,
+            "bakeSettled",
+        )
+        .unwrap();
+        assert!(plan.compatible, "issues: {:?}", plan.issues);
+        assert!(!plan.restart_required);
+        let kinds: Vec<_> = plan.steps.iter().map(PlannedStep::kind).collect();
+        assert_eq!(kinds, vec!["sceneSwap", "programSwap"]);
     }
 }

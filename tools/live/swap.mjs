@@ -6,25 +6,21 @@ import path from 'node:path'
 import {createHash,randomBytes} from 'node:crypto'
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
-const accepted=/^(scenery\.json|scenery\/[A-Za-z0-9_-]+\.mesh|materials\/(coarse|\d+-(256|512|1024|2048))\.mat)$/
+const accepted=/^(world\.json|world\.sky|scenery\.json|scenery\/[A-Za-z0-9_-]+\.mesh|materials\/(coarse|\d+-(256|512|1024|2048))\.mat)$/
 const currentRoutes=new WeakMap()
 
-export async function swapModels(page,worker,origin,plan){
-  const {root,modelBuild,fromBuild,modelRevision,manifestSha256,expectedTick}=plan
+async function mountBuildRoute(page,origin,root,targetBuild,manifestSha256){
   const bytes=await fs.readFile(path.join(root,'manifest.json'))
   if(sha(bytes)!==manifestSha256)throw Error('Replacement build seal changed')
   const manifest=JSON.parse(bytes)
-  if(manifest.build!==modelBuild||manifest.schema!==1)throw Error('Wrong replacement build')
+  if(manifest.build!==targetBuild||manifest.schema!==1)throw Error('Wrong replacement build')
   const files={}
   for(const [name,item] of Object.entries(manifest.files)){
     if(!accepted.test(name))continue
-    if(item.path!=='app-'+modelBuild+'/'+name||!/^[0-9a-f]{64}$/.test(item.sha256))throw Error('Malformed replacement manifest')
+    if(item.path!=='app-'+targetBuild+'/'+name||!/^[0-9a-f]{64}$/.test(item.sha256))throw Error('Malformed replacement manifest')
     files[name]={bytes:item.bytes,sha256:item.sha256}
   }
-  if(!files['scenery.json']||!files['scenery/foundation.mesh'])throw Error('Missing model metadata')
-  // This private route belongs to one browser context. Every deferred page
-  // is checked against the same sealed manifest as the foundation.
-  const prefix=new URL('.models-'+randomBytes(16).toString('hex')+'/',origin).href
+  const prefix=new URL('.live-'+randomBytes(16).toString('hex')+'/',origin).href
   const matcher=prefix+'**'
   const handler=async r=>{
     const url=r.request().url()
@@ -32,13 +28,20 @@ export async function swapModels(page,worker,origin,plan){
     if(r.request().method()!=='GET'||!Object.hasOwn(files,key))return r.abort()
     try{
       const data=await fs.readFile(path.join(root,manifest.files[key].path))
-      if(data.byteLength!==files[key].bytes||sha(data)!==files[key].sha256)throw Error('Changed model data')
+      if(data.byteLength!==files[key].bytes||sha(data)!==files[key].sha256)throw Error('Changed replacement data')
       return await r.fulfill({body:data,contentType:'application/octet-stream',headers:{
         'cache-control':'no-store','cross-origin-resource-policy':'same-origin','cross-origin-embedder-policy':'require-corp'}})
     }catch{await r.abort().catch(()=>{})}
   }
   await page.route(matcher,handler)
   const remove=()=>page.unroute(matcher,handler).catch(()=>{})
+  return {files,prefix,remove}
+}
+
+export async function swapModels(page,worker,origin,plan){
+  const {root,modelBuild,fromBuild,modelRevision,manifestSha256,expectedTick}=plan
+  const {files,prefix,remove}=await mountBuildRoute(page,origin,root,modelBuild,manifestSha256)
+  if(!files['scenery.json']||!files['scenery/foundation.mesh']){await remove();throw Error('Missing model metadata')}
   let result
   try{
     result=await worker.evaluate(descriptor=>globalThis.__replaceModels(descriptor),{
@@ -51,13 +54,58 @@ export async function swapModels(page,worker,origin,plan){
   return result
 }
 
+export async function swapScene(page,worker,origin,plan){
+  const {root,sceneBuild,fromBuild,fromRevision,sceneRevision,manifestSha256,expectedTick,poseMode}=plan
+  const {files,prefix,remove}=await mountBuildRoute(page,origin,root,sceneBuild,manifestSha256)
+  if(!files['world.json']||!files['scenery.json']||!files['scenery/foundation.mesh']){await remove();throw Error('Missing scene build data')}
+  let result
+  try{
+    result=await worker.evaluate(descriptor=>globalThis.__replaceScene(descriptor),{
+      sceneBuild,fromBuild,fromRevision,sceneRevision,expectedTick,poseMode:poseMode||'preserve',files,prefix
+    })
+  }catch(e){await remove();throw e}
+  const release=currentRoutes.get(page)
+  currentRoutes.set(page,remove)
+  await release?.()
+  await page.evaluate(meta=>globalThis.__liveEdit?.setMeta?.(meta),{build:sceneBuild,revision:sceneRevision}).catch(()=>{})
+  return result
+}
+
+export async function swapMaterials(page,worker,origin,plan){
+  const {root,materialBuild,fromBuild,fromRevision,materialRevision,manifestSha256,expectedTick}=plan
+  const {files,prefix,remove}=await mountBuildRoute(page,origin,root,materialBuild,manifestSha256)
+  if(!files['scenery.json']){await remove();throw Error('Missing material metadata')}
+  let result
+  try{
+    result=await worker.evaluate(descriptor=>globalThis.__replaceMaterials(descriptor),{
+      materialBuild,fromBuild,fromRevision,materialRevision,expectedTick,files,prefix
+    })
+  }catch(e){await remove();throw e}
+  const release=currentRoutes.get(page)
+  currentRoutes.set(page,remove)
+  await release?.()
+  return result
+}
+
+export async function swapProgram(worker,plan){
+  const {fromBuild,programBuild,fromRevision,programRevision,expectedTick,world,worldSha256,code,codeSha256}=plan
+  const [worldBytes,codeBytes]=await Promise.all([fs.readFile(world),fs.readFile(code)])
+  if(sha(worldBytes)!==worldSha256)throw Error('Program swap world seal changed')
+  if(sha(codeBytes)!==codeSha256)throw Error('Program swap bytecode seal changed')
+  return worker.evaluate(p=>globalThis.__replaceProgram(p),{
+    fromBuild,programBuild,fromRevision,programRevision,expectedTick,
+    worldText:worldBytes.toString('utf8'),
+    codeBase64:codeBytes.toString('base64')
+  })
+}
+
 // The development host appends this function to the sealed worker module
 // in memory. Its free variables refer to that module's local bindings.
 export function installModelHooks(){
   let active=null
   const generations=new Map()
   const original=asset
-  const current=()=>active?.modelBuild??manifest.build
+  const current=()=>active?.modelBuild??active?.sceneBuild??active?.materialBuild??manifest.build
   const read=async (descriptor,name)=>{
     const file=descriptor.files[name]
     const url=new URL(name,descriptor.prefix)
@@ -127,6 +175,122 @@ export function installModelHooks(){
       if(candidate.keepCollider)rollback.keepCollider=true
       return {...answer,modelBuild:candidate.modelBuild,modelRevision:candidate.modelRevision,
         previousModelBuild:candidate.fromBuild,rollback}
+    }
+    const task=work.then(replace)
+    work=task.catch(()=>{})
+    return task
+  }
+  globalThis.__replaceScene=async function(candidate){
+    if(candidate.expectedTick!=null&&candidate.expectedTick!==g.tick())throw Error('Scene replacement tick mismatch. Current tick is '+g.tick())
+    const [worldBytes,metaBytes,foundation,maps,skyBytes]=await Promise.all([
+      read(candidate,'world.json'),
+      read(candidate,'scenery.json'),
+      read(candidate,'scenery/foundation.mesh'),
+      candidate.files['materials/coarse.mat']?read(candidate,'materials/coarse.mat'):null,
+      candidate.files['world.sky']?read(candidate,'world.sky'):null,
+    ])
+    const worldText=text(worldBytes)
+    const description=text(metaBytes)
+    const nextScenery=JSON.parse(description)
+    const replace=async()=>{
+      if(suspended||!renderer)throw Error('Renderer is not ready')
+      if(typeof g.swapScene!=='function'||typeof renderer.replaceScene!=='function')
+        throw Error('Rebuild the game with a player that supports live scene replacement')
+      const tick=g.tick()
+      if(candidate.expectedTick!=null&&candidate.expectedTick!==tick)throw Error('Scene replacement tick mismatch. Current tick is '+tick)
+      const prevWorld=JSON.stringify(source)
+      const gameAnswer=JSON.parse(g.swapScene(worldText,candidate.fromRevision||'',candidate.sceneRevision||'',candidate.poseMode||'preserve'))
+      let gpuAnswer
+      try{
+        gpuAnswer=JSON.parse(await renderer.replaceScene(g,tick,description,foundation,maps??new Uint8Array(),skyBytes??new Uint8Array()))
+      }catch(gpuErr){
+        try{g.swapScene(prevWorld,candidate.sceneRevision||'',candidate.fromRevision||'','preserve')}catch{}
+        throw gpuErr
+      }
+      ++loadGeneration
+      active={...candidate,modelBuild:candidate.sceneBuild,modelRevision:candidate.sceneRevision}
+      generations.set(gpuAnswer.modelGeneration,{modelBuild:candidate.sceneBuild,modelRevision:candidate.sceneRevision})
+      if(generations.size>32)generations.delete(generations.keys().next().value)
+      source=JSON.parse(worldText)
+      scenery=nextScenery
+      base=foundation
+      coarseMaterials=maps
+      if(skyBytes)skyMap=skyBytes
+      complete.length=0
+      held.clear()
+      held.add(0)
+      failed.clear()
+      if(typeof queueMaterials==='function')queueMaterials(renderer.residentMaterials?.())
+      mustRefresh=true
+      return {
+        ...gpuAnswer,
+        epoch:gameAnswer.epoch,
+        poseMode:gameAnswer.poseMode,
+        bakedOps:gameAnswer.bakedOps,
+        sceneBuild:candidate.sceneBuild,
+        sceneRevision:candidate.sceneRevision,
+        previousBuild:candidate.fromBuild,
+        rollback:{fromBuild:candidate.sceneBuild,build:candidate.fromBuild}
+      }
+    }
+    const task=work.then(replace)
+    work=task.catch(()=>{})
+    return task
+  }
+  globalThis.__replaceMaterials=async function(candidate){
+    if(candidate.expectedTick!=null&&candidate.expectedTick!==g.tick())throw Error('Material replacement tick mismatch. Current tick is '+g.tick())
+    const [metaBytes,maps]=await Promise.all([
+      read(candidate,'scenery.json'),
+      candidate.files['materials/coarse.mat']?read(candidate,'materials/coarse.mat'):null,
+    ])
+    const description=text(metaBytes)
+    const nextScenery=JSON.parse(description)
+    const replace=async()=>{
+      if(suspended||!renderer)throw Error('Renderer is not ready')
+      if(typeof renderer.replaceMaterials!=='function')
+        throw Error('Rebuild the game with a player that supports live material replacement')
+      const tick=g.tick()
+      if(candidate.expectedTick!=null&&candidate.expectedTick!==tick)throw Error('Material replacement tick mismatch. Current tick is '+tick)
+      const answer=JSON.parse(await renderer.replaceMaterials(g,tick,description,maps??new Uint8Array()))
+      ++loadGeneration
+      active={...candidate,modelBuild:candidate.materialBuild,modelRevision:candidate.materialRevision}
+      generations.set(answer.modelGeneration,{modelBuild:candidate.materialBuild,modelRevision:candidate.materialRevision})
+      if(generations.size>32)generations.delete(generations.keys().next().value)
+      scenery={...scenery,materials:nextScenery.materials}
+      coarseMaterials=maps
+      complete.length=0
+      if(typeof queueMaterials==='function')queueMaterials(renderer.residentMaterials?.())
+      mustRefresh=true
+      return {
+        ...answer,
+        materialBuild:candidate.materialBuild,
+        materialRevision:candidate.materialRevision,
+        previousBuild:candidate.fromBuild,
+        rollback:{fromBuild:candidate.materialBuild,build:candidate.fromBuild}
+      }
+    }
+    const task=work.then(replace)
+    work=task.catch(()=>{})
+    return task
+  }
+  globalThis.__replaceProgram=async function(candidate){
+    const replace=async()=>{
+      if(suspended||!renderer)throw Error('Renderer is not ready')
+      if(typeof g.reloadProgram!=='function')
+        throw Error('Rebuild the game with a player that supports live program reload')
+      const tick=g.tick()
+      if(candidate.expectedTick!=null&&candidate.expectedTick!==tick)throw Error('Program replacement tick mismatch. Current tick is '+tick)
+      const bytes=Uint8Array.from(atob(candidate.codeBase64),c=>c.charCodeAt(0))
+      const answer=JSON.parse(g.reloadProgram(candidate.worldText,bytes,candidate.fromRevision||'',candidate.programRevision||''))
+      source=JSON.parse(candidate.worldText)
+      mustRefresh=true
+      return {
+        ...answer,
+        programBuild:candidate.programBuild,
+        programRevision:candidate.programRevision,
+        previousBuild:candidate.fromBuild,
+        rollback:{fromBuild:candidate.programBuild,build:candidate.fromBuild}
+      }
     }
     const task=work.then(replace)
     work=task.catch(()=>{})

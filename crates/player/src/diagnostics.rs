@@ -2,6 +2,8 @@
 use super::*;
 #[path = "diagnostics/continuity.rs"]
 mod continuity;
+#[path = "diagnostics/live.rs"]
+mod live;
 #[path = "diagnostics/overlay.rs"]
 mod overlay;
 #[path = "diagnostics/pose.rs"]
@@ -10,6 +12,8 @@ mod pose;
 mod raster;
 #[path = "diagnostics/spatial.rs"]
 mod spatial;
+
+pub(crate) use live::{LiveInspector, LiveView};
 
 const CHANNELS: &[(&str, u32)] = &[
     ("color", 0),

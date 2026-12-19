@@ -374,7 +374,7 @@ async fn actor_bounds(
     Ok(())
 }
 
-fn add_actor_joints(cast: &Cast, o: &Options, rows: &mut Vec<PosedJoint>, total: &mut usize) {
+pub(super) fn add_actor_joints(cast: &Cast, o: &Options, rows: &mut Vec<PosedJoint>, total: &mut usize) {
     // Compact cast rigs use a canonical order for retained motion channels.
     // Their matrices transform bind-space points. Procedural joints instead
     // transform geometry modeled relative to each pivot.
@@ -447,7 +447,7 @@ fn add_actor_joints(cast: &Cast, o: &Options, rows: &mut Vec<PosedJoint>, total:
     }
 }
 
-fn joint_rows(rows: &[PosedJoint], f: &Frame, sketch: &mut Sketch) -> Vec<Value> {
+pub(super) fn joint_rows(rows: &[PosedJoint], f: &Frame, sketch: &mut Sketch) -> Vec<Value> {
     let all = rows
         .iter()
         .map(|j| ((j.tag, j.part, j.node), j.world.w_axis.truncate()))

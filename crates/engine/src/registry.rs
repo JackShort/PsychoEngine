@@ -60,9 +60,11 @@ commands!{
  "ui.transform" "read" "read" "revision? jsx?" => "revision transformed types" "Inspect the actual JSX lowering, with embedded source positions and type declarations. Pass JSX or use the selected project revision.";
  "ui.test" "execute" "read" "revision? run? alpha?:number source?:object model?:object viewport?:object inputs?:array snapshot?:object projection?:array timeMs?:number start?:integer limit?:integer hidden?:boolean item?:object" => "revision ui:object timeline:array commands:array snapshot:object semantics:array" "Replay portable UI input. Supply run for committed gameplay, alpha for interpolation and item:{list,key} for virtual rows. Inspect measured boxes, roles, key, pointer, drag, reveal, scroll, text and gamepad routes.";
  "ui.reload" "execute" "live" "attachment build requestKey" => "instance build revision audit:integer" "Replace the interface from a sealed build on a control attachment. State, focus, scroll and selections survive compatible changes.";
- "runtime.preflight" "read" "live" "fromBuild build keepCollider?:boolean params?:object preview?:boolean" => "compatible:boolean restartRequired:boolean steps:array reused:object rebuilt:object issues:array" "Plan a unified multi-resource live edit across plugins, models, UI and runtime params, reporting what can be swapped live, what is reused or rebuilt, and any restart boundary.";
- "runtime.apply" "execute" "live" "attachment fromBuild build expectedTick?:integer keepCollider?:boolean params?:object preview?:boolean requestKey" => "instance compatible:boolean applied:array rollback:object reused:object rebuilt:object audit:integer" "Apply a preflighted multi-resource live edit across plugins, models, UI and runtime params atomically on a control attachment, rolling back earlier swaps in reverse order on failure.";
- "runtime.open" "execute" "live" "build width?:integer height?:integer profile? visible?:boolean controls?:boolean idleMs?:integer requestKey" => "instance build revision controls:boolean status:object" "Run a sealed game once in a local development browser. Optional profile standard or compact sets the starting renderer independently of viewport size. Set controls explicitly to allow gated input. No inspection code enters the build.";
+ "runtime.preflight" "read" "live" "fromBuild build keepCollider?:boolean poseMode? params?:object preview?:boolean" => "compatible:boolean restartRequired:boolean steps:array reused:object rebuilt:object issues:array" "Plan a unified multi-resource live edit across scenes, materials, models, gameplay programs, plugins, UI and runtime params, reporting what can be swapped live, what is reused or rebuilt, and any restart boundary.";
+ "runtime.apply" "execute" "live" "attachment fromBuild build expectedTick?:integer keepCollider?:boolean poseMode? params?:object preview?:boolean requestKey" => "instance compatible:boolean applied:array rollback:object reused:object rebuilt:object audit:integer" "Apply a preflighted multi-resource live edit across scenes, materials, models, gameplay programs, plugins, UI and runtime params atomically on a control attachment, rolling back earlier swaps in reverse order on failure.";
+ "runtime.open" "execute" "live" "build width?:integer height?:integer profile? visible?:boolean controls?:boolean editable?:boolean idleMs?:integer requestKey" => "instance build revision controls:boolean editable:boolean status:object" "Run a sealed game once in a local development browser. Optional profile standard or compact sets the starting renderer independently of viewport size. Set controls explicitly to allow gated input and editable to unlock F1 live-edit, free-fly camera, 60 fps buffer inspector and GPU multi-select. No inspection code enters the build.";
+ "runtime.selection" "read" "live" "attachment capture?:boolean annotate?:boolean requestKey?" => "instance build revision tick:integer frame:integer paused:boolean viewMode overlays:array xray:boolean isolate:boolean camera:object selection:array hover?:object artifact?:object previews?:array thumbnails?:array" "Read the active live-edit selection (entity IDs, material slots, world hit points), free-fly camera, view mode, overlays, tick and revision. Optionally capture an annotated evidence frame.";
+ "runtime.edit" "execute" "live" "attachment paused?:boolean viewMode? overlays?:array xray?:boolean isolate?:boolean camera?:object clearSelection?:boolean frameSelection?:boolean pick?:object requestKey?" => "instance build revision paused:boolean tick:integer viewMode overlays:array xray:boolean isolate:boolean camera:object selection:array" "Control live-edit pause, free-fly camera, diagnostic buffer viewMode, overlays, xray, isolate and GPU picking on an editable control attachment.";
  "runtime.list" "read" "read" "" => "instances:array" "Discover continuing development games owned by this actor in this project. Reattach by instance ID.";
  "runtime.attach" "read" "live" "instance access? requestKey" => "attachment instance access build status:object" "Attach without interrupting the game. Access defaults to read. Control also requires an execute grant and host opt-in.";
  "runtime.query" "read" "read" "attachment parts?:array hdrPoints?:array gpuRanges?:array measureDraw?:object extensionQueries?:array entity? component? start?:integer limit?:integer eventOffset?:integer" => "instance build stamp:object presentation:object coverage?:object" "Inspect a live WebGPU frame with its simulation ticks. Parts include entities, groups, physics, gameplay, events, camera, input, ui, audio, lights, renderer, passes and memory. Supply up to 128 normalized [u,v] hdrPoints to sample resolved scene-linear light from the same frame. gpuRanges requests up to eight {plugin,resource,x,y,width,height} regions from declared plugin storage. Use x and width in bytes for buffers, y=0 height=1. measureDraw {plugin,pass} counts post-depth fragments and overlap on the next presentation.";
@@ -624,7 +626,7 @@ fn positional(op: &str, value: &str) -> Result<Value> {
         "session.open" => "project",
         "project.create" | "serve" | "verify" | "export.web" => "path",
         "route.play" => "route",
-        "cook" | "export" | "dev.route" => "project",
+        "cook" | "export" | "dev.route" | "play" => "project",
         "job.wait" | "job.status" | "job.cancel" => "job",
         "fab.inspect" => "uid",
         "fab.contents" => "digest",
@@ -663,10 +665,11 @@ fn typed(op: &str, key: &str, text: &str) -> Result<Value> {
     {
         return Ok(json!(text.split(',').collect::<Vec<_>>()));
     }
-    if matches!(key, "port" | "maxFileBytes")
+    if matches!(key, "port" | "maxFileBytes" | "width" | "height")
         || matches!(kind, Some("array" | "integer" | "object" | "number" | "boolean"))
         || (op == "export" && key == "compressedOnly")
         || (op == "verify" && key == "hosted")
+        || (op == "play" && matches!(key, "edit" | "headless"))
     {
         return serde_json::from_str(text).with_context(|| format!("expected JSON for --{key}"));
     }
@@ -714,6 +717,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
             };
             let is_bool = (op == "export" && key == "compressedOnly")
                 || (op == "verify" && key == "hosted")
+                || (op == "play" && matches!(key.as_str(), "edit" | "headless"))
                 || get(op).is_ok_and(|c| c.input()["properties"][&key]["type"] == "boolean");
             let text = if let Some(v) = fixed {
                 v.to_string()

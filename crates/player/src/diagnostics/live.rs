@@ -1,0 +1,1125 @@
+//! Persistent GPU-resident live buffer inspector, spatial overlay renderer and
+//! 1-pixel GPU picker. Lazily allocated only when dev-mode `liveView` is active,
+//! so standalone exports and normal gameplay pay zero memory or runtime cost.
+use super::*;
+use bytemuck::{Pod, Zeroable};
+use wgpu::{BufferUsages as Usage, TextureFormat as Format};
+
+const MAX_SELECTED: usize = 64;
+
+/// All 20 supported live buffer/view modes.
+/// Returns `(present_mode, shaded_channel_opt, needs_wire, needs_cost)`.
+fn mode_spec(mode: &str) -> Result<(u32, Option<u32>, bool, bool), &'static str> {
+    match mode {
+        "" | "presented" => Ok((0, None, false, false)),
+        "color" => Ok((1, Some(0), false, false)),
+        "albedo" => Ok((2, Some(7), false, false)),
+        "normals" => Ok((3, Some(14), false, false)),
+        "material" => Ok((4, Some(15), false, false)),
+        "direct" => Ok((5, Some(1), false, false)),
+        "indirect" => Ok((6, Some(2), false, false)),
+        "bounce" => Ok((7, Some(8), false, false)),
+        "specular" => Ok((8, Some(3), false, false)),
+        "shadow" => Ok((9, Some(6), false, false)),
+        "fog" => Ok((10, Some(13), false, false)),
+        "emission" => Ok((11, Some(10), false, false)),
+        "localRadiance" => Ok((12, Some(17), false, false)),
+        "airVisibility" => Ok((13, Some(18), false, false)),
+        "depth" => Ok((14, None, false, false)),
+        "velocity" => Ok((15, Some(16), false, false)),
+        "ids" => Ok((16, None, false, false)),
+        "materialIds" => Ok((17, None, false, false)),
+        "wireframe" => Ok((18, Some(0), true, false)),
+        "cost" => Ok((19, None, false, true)),
+        _ => Err("unknown live view mode"),
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(crate) struct LiveView {
+    pub active: bool,
+    pub mode: String,
+    pub overlays: Vec<String>,
+    pub xray: bool,
+    pub isolate: bool,
+    pub selected_tags: Vec<u32>,
+    pub highlight_selected: bool,
+}
+
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
+struct LiveFilterUniform {
+    params: [u32; 4], // x=isolate, y=tagCount, z=xray, w=0
+    tags: [[u32; 4]; 16],
+}
+
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
+struct LivePresentUniform {
+    info: [u32; 4],   // x=mode, y=width, z=height, w=flags
+    params: [f32; 4], // x=exposure, y=tagCount, z=0, w=0
+    tags: [[u32; 4]; 16],
+}
+
+fn pack_tags(tags: &[u32]) -> (u32, [[u32; 4]; 16]) {
+    let mut out = [[0u32; 4]; 16];
+    let n = tags.len().min(MAX_SELECTED);
+    for (i, &tag) in tags.iter().take(n).enumerate() {
+        out[i / 4][i % 4] = tag;
+    }
+    (n as u32, out)
+}
+
+const EXPAND_INDIRECT_WGSL: &str = r#"
+@group(0) @binding(0) var<storage,read> cmd:array<u32>;
+@group(0) @binding(1) var<storage,read> triangles:array<u32>;
+@group(0) @binding(2) var<storage,read_write> edges:array<u32>;
+@group(0) @binding(3) var<storage,read_write> out_cmd:array<u32>;
+@compute @workgroup_size(64)
+fn expand_indirect(@builtin(global_invocation_id) gid:vec3u){
+    let count=cmd[0];
+    if gid.x==0u{
+        let cap=arrayLength(&edges)/2u;
+        let clamped=min(count,cap);
+        out_cmd[0]=clamped*2u;
+        out_cmd[1]=1u;
+        out_cmd[2]=0u;
+        out_cmd[3]=0u;
+        out_cmd[4]=0u;
+    }
+    let i=3u*gid.x;
+    let j=2u*i;
+    if i+2u>=count||j+5u>=arrayLength(&edges)||i+2u>=arrayLength(&triangles){return;}
+    let a=triangles[i];let b=triangles[i+1u];let c=triangles[i+2u];
+    edges[j]=a;edges[j+1u]=b;
+    edges[j+2u]=b;edges[j+3u]=c;
+    edges[j+4u]=c;edges[j+5u]=a;
+}
+"#;
+
+struct LiveStagePipelines {
+    scenery: RenderPipeline,
+    actors: RenderPipeline,
+    models: Option<RenderPipeline>,
+}
+
+impl LiveStagePipelines {
+    fn new(
+        d: &Device,
+        module: &w::ShaderModule,
+        fragment: &str,
+        format: Format,
+        depth: bool,
+        has_models: bool,
+    ) -> Self {
+        let build = |vs| raster(d, module, vs, Some(fragment), &[format], depth);
+        Self {
+            scenery: build("scenery"),
+            actors: build("character"),
+            models: has_models.then(|| build("visual")),
+        }
+    }
+}
+
+struct WireCache {
+    model_generation: u32,
+    source_indices: usize,
+    model_indices: u32,
+    sorted_capacity: u64,
+    sorted_edges: Option<Buffer>,
+    sorted_cmd: Buffer,
+    actors_edges: Option<Buffer>,
+    instances_edges: Option<Buffer>,
+    models_edges: Option<Buffer>,
+}
+
+struct StrokeCache {
+    key: String,
+    buffer: Option<Buffer>,
+    count: u32,
+}
+
+pub(crate) struct LiveInspector {
+    width: u32,
+    height: u32,
+    surface_format: Format,
+    detail: bool,
+    has_models: bool,
+    diag_module: w::ShaderModule,
+    present_module: w::ShaderModule,
+    filter_buf: Buffer,
+    present_buf: Buffer,
+    frame_buf: Buffer,
+    depth: Image,
+    sight: Image,
+    shaded: Image,
+    wire: Image,
+    cost_dummy: Buffer,
+    cost_buf: Option<Buffer>,
+    sight_pipes: LiveStagePipelines,
+    shade_pipes: Option<LiveStagePipelines>,
+    wire_pipes: Option<LiveStagePipelines>,
+    cost_pipes: Option<LiveStagePipelines>,
+    present_pipe: Option<RenderPipeline>,
+    outline_pipe: RenderPipeline,
+    stroke_pipe: Option<RenderPipeline>,
+    edge_expand_static: Option<ComputePipeline>,
+    edge_expand_indirect: Option<ComputePipeline>,
+    wire_cache: Option<WireCache>,
+    stroke_cache: Option<StrokeCache>,
+    last_mode: String,
+    last_shaded: bool,
+    last_frame: u32,
+}
+
+fn alpha_pipeline(
+    d: &Device,
+    module: &w::ShaderModule,
+    vs: &str,
+    fs: &str,
+    format: Format,
+) -> RenderPipeline {
+    d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: None,
+        vertex: w::VertexState {
+            module,
+            entry_point: Some(vs),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format,
+                blend: Some(w::BlendState::ALPHA_BLENDING),
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+impl LiveInspector {
+    fn new(r: &Renderer, width: u32, height: u32) -> Self {
+        let d = &r.device;
+        let has_models = r.program.visuals.is_some();
+        let mut forward =
+            super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail);
+        if r.program.signals.deformation {
+            forward = world::extension_gpu::deformation::link(forward);
+        }
+        let diag_module = shader(
+            d,
+            "live diagnostic raster",
+            &[
+                forward.as_str(),
+                include_str!("../shaders/diagnostic_live.wgsl"),
+            ]
+            .join("\n"),
+            true,
+        );
+        let present_module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("live diagnostic present"),
+            source: w::ShaderSource::Wgsl(
+                include_str!("../shaders/diagnostic_live_present.wgsl").into(),
+            ),
+        });
+
+        let fmt = r.config.format;
+        let depth = Image::new(d, "live sight depth", width, height, DEPTH);
+        let sight = Image::new(d, "live sight", width, height, Format::Rgba32Uint);
+        let shaded = Image::new(d, "live shaded", width, height, HDR);
+        let wire = Image::new(d, "live wire", width, height, Format::Rgba8Unorm);
+
+        let filter_buf = empty(
+            d,
+            "live filter uniform",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<LiveFilterUniform>(),
+        );
+        let present_buf = empty(
+            d,
+            "live present uniform",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<LivePresentUniform>(),
+        );
+        let frame_buf = empty(
+            d,
+            "live frame uniform",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<Frame>(),
+        );
+        let cost_dummy = empty(d, "live cost dummy", Usage::STORAGE | Usage::COPY_DST, 16);
+
+        // Compile only the lightweight sight + selection outline pipelines upfront;
+        // heavy diagnostic channels (PBR shaded, wire, cost, overlays) compile lazily on first use.
+        let sight_pipes = LiveStagePipelines::new(
+            d,
+            &diag_module,
+            "live_sight",
+            Format::Rgba32Uint,
+            true,
+            has_models,
+        );
+        let outline_pipe = alpha_pipeline(d, &present_module, "fullscreen", "live_outline", fmt);
+
+        Self {
+            width,
+            height,
+            surface_format: fmt,
+            detail: r.program.detail,
+            has_models,
+            diag_module,
+            present_module,
+            filter_buf,
+            present_buf,
+            frame_buf,
+            depth,
+            sight,
+            shaded,
+            wire,
+            cost_dummy,
+            cost_buf: None,
+            sight_pipes,
+            shade_pipes: None,
+            wire_pipes: None,
+            cost_pipes: None,
+            present_pipe: None,
+            outline_pipe,
+            stroke_pipe: None,
+            edge_expand_static: None,
+            edge_expand_indirect: None,
+            wire_cache: None,
+            stroke_cache: None,
+            last_mode: "presented".into(),
+            last_shaded: false,
+            last_frame: 0,
+        }
+    }
+
+    pub(crate) fn invalidate_geometry(&mut self) {
+        self.wire_cache = None;
+        self.stroke_cache = None;
+    }
+
+    fn bind_stage(
+        &self,
+        r: &Renderer,
+        pipeline: &RenderPipeline,
+        kind: u8, // 0=sight, 1=shade, 2=wire, 3=cost
+        extra: Option<(u32, &Buffer)>,
+        cost_buf: Option<&Buffer>,
+    ) -> BindGroup {
+        let s = &r.steady;
+        let p = &r.program;
+        let mut list = vec![
+            buf(0, &self.frame_buf),
+            sample(9, &p.tile),
+            tex(10, &s.materials.maps[0]),
+            buf(12, &s.materials.settings),
+            buf(37, &self.filter_buf),
+        ];
+        if let Some((slot, buf_ref)) = extra {
+            list.push(buf(slot, buf_ref));
+            if slot == 14 {
+                list.push(buf(26, &s.world.visuals.as_ref().unwrap().deltas));
+            }
+        }
+        match kind {
+            1 => {
+                let t = &s.transport;
+                let last = ((r.frames) % 2) as usize;
+                list.extend([
+                    tex(1, &s.shadow[0].view),
+                    tex(2, &s.shadow[1].view),
+                    sample(3, &p.shadow_filter),
+                    buf(28, &t.lights),
+                    buf(29, &t.tiles),
+                    buf(6, &t.buffers[last]),
+                    tex(8, &s.noise),
+                    tex(11, &s.materials.maps[1]),
+                    buf(13, &t.acceleration),
+                    tex(22, &s.dome.view),
+                    tex(32, &t.reflection_map.view),
+                    tex(33, &s.local.image.view),
+                    sample(34, &p.shadow_filter),
+                    sample(23, &p.tile),
+                ]);
+            }
+            2 | 3 => {
+                list.push(tex(24, &self.depth.view));
+                if let Some(storage) = cost_buf {
+                    list.push(buf(25, storage));
+                }
+            }
+            _ => {}
+        }
+        super::super::material_group(&r.device, p, &s.materials, pipeline, &list)
+    }
+
+    fn draw_geometry(
+        &self,
+        e: &mut w::CommandEncoder,
+        r: &Renderer,
+        pipes: &LiveStagePipelines,
+        kind: u8,
+        output: &Image,
+        with_depth: bool,
+        cost_buf: Option<&Buffer>,
+    ) {
+        let geo = &r.steady.world;
+        let has_actors = r.steady.cast.ranges.iter().any(|rg| !rg.is_empty());
+        let fixed_bg = self.bind_stage(r, &pipes.scenery, kind, None, cost_buf);
+        let actors_bg = has_actors.then(|| {
+            self.bind_stage(r, &pipes.actors, kind, Some((7, &geo.poses)), cost_buf)
+        });
+        let models_bg = pipes.models.as_ref().zip(geo.visuals.as_ref()).map(|(p, v)| {
+            self.bind_stage(r, p, kind, Some((14, &v.joints)), cost_buf)
+        });
+
+        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("live inspector geometry"),
+            color_attachments: &[raster::clear(&output.view)],
+            depth_stencil_attachment: with_depth.then(|| z_attach(&self.depth.view)).flatten(),
+            ..Default::default()
+        });
+        if let Some(bg) = &actors_bg {
+            pass.set_pipeline(&pipes.actors);
+            pass.set_bind_group(0, bg, &[]);
+            geo.draw_actors(&mut pass, &r.steady.cast);
+        }
+        pass.set_pipeline(&pipes.scenery);
+        pass.set_bind_group(0, &fixed_bg, &[]);
+        pass.set_vertex_buffer(0, geo.fixed.slice(..));
+        pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
+        pass.set_index_buffer(geo.sorted.slice(..), w::IndexFormat::Uint32);
+        pass.draw_indexed_indirect(&geo.commands, 0);
+        geo.instances.draw(&mut pass, &geo.source, false);
+        if let Some(((prog, bg), v)) = pipes
+            .models
+            .as_ref()
+            .zip(models_bg.as_ref())
+            .zip(geo.visuals.as_ref())
+        {
+            pass.set_pipeline(prog);
+            pass.set_bind_group(0, bg, &[]);
+            v.draw(&mut pass, false, false);
+            v.draw(&mut pass, false, true);
+        }
+    }
+
+    fn ensure_wire_cache(&mut self, e: &mut w::CommandEncoder, r: &Renderer) {
+        let d = &r.device;
+        if self.edge_expand_static.is_none() {
+            let m = d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("live wire static expand"),
+                source: w::ShaderSource::Wgsl(
+                    include_str!("../shaders/diagnostic_edges.wgsl").into(),
+                ),
+            });
+            self.edge_expand_static = Some(cs(d, &m, "expand"));
+        }
+        if self.edge_expand_indirect.is_none() {
+            let m = d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("live wire indirect expand"),
+                source: w::ShaderSource::Wgsl(EXPAND_INDIRECT_WGSL.into()),
+            });
+            self.edge_expand_indirect = Some(cs(d, &m, "expand_indirect"));
+        }
+        let expand_static_pipe = self.edge_expand_static.as_ref().unwrap();
+        let expand_indirect_pipe = self.edge_expand_indirect.as_ref().unwrap();
+        let geo = &r.steady.world;
+        let model_indices = geo.visuals.as_ref().map_or(0, |v| v.index_count());
+        let sorted_cap = geo.sorted.size();
+        let valid = self.wire_cache.as_ref().is_some_and(|c| {
+            c.model_generation == geo.model_generation
+                && c.source_indices == geo.index_count
+                && c.model_indices == model_indices
+                && c.sorted_capacity == sorted_cap
+        });
+        if !valid {
+            let limit = u64::from(d.limits().max_storage_buffer_binding_size);
+            let expand_static = |e: &mut w::CommandEncoder, src: &Buffer, count: u32| -> Option<Buffer> {
+                if count < 3 || count % 3 != 0 {
+                    return None;
+                }
+                let size = u64::from(count) * 8;
+                if size > limit || src.size() > limit || size / 2 > src.size() {
+                    return None;
+                }
+                let out = empty(d, "live wire edges", Usage::STORAGE | Usage::INDEX, size as usize);
+                let bg = group(d, expand_static_pipe, &[buf(0, src), buf(1, &out)]);
+                dispatch(
+                    e,
+                    "live expand static wire",
+                    expand_static_pipe,
+                    &bg,
+                    (count / 3).div_ceil(64),
+                    1,
+                    None,
+                );
+                Some(out)
+            };
+            let rig_count = geo.parts.iter().map(|rg| rg.end).max().unwrap_or(0);
+            let actors_edges = expand_static(e, &geo.rig_indices, rig_count);
+            let instances_edges = expand_static(e, &geo.source, geo.index_count as u32);
+            let models_edges = geo
+                .visuals
+                .as_ref()
+                .and_then(|v| expand_static(e, &v.indices, v.index_count()));
+            let sorted_edges = if sorted_cap >= 12 && sorted_cap * 2 <= limit && sorted_cap <= limit
+            {
+                Some(empty(
+                    d,
+                    "live sorted wire edges",
+                    Usage::STORAGE | Usage::INDEX,
+                    (sorted_cap * 2) as usize,
+                ))
+            } else {
+                None
+            };
+            let sorted_cmd = empty(
+                d,
+                "live sorted wire cmd",
+                Usage::STORAGE | Usage::INDIRECT | Usage::COPY_DST,
+                20,
+            );
+            self.wire_cache = Some(WireCache {
+                model_generation: geo.model_generation,
+                source_indices: geo.index_count,
+                model_indices,
+                sorted_capacity: sorted_cap,
+                sorted_edges,
+                sorted_cmd,
+                actors_edges,
+                instances_edges,
+                models_edges,
+            });
+        }
+        // Expand dynamic culled terrain/static indices each frame on GPU (zero readback).
+        if let Some(cache) = &self.wire_cache
+            && let Some(edges) = &cache.sorted_edges
+        {
+            let max_tris = (geo.index_count / 3).max(1) as u32;
+            let bg = group(
+                &r.device,
+                expand_indirect_pipe,
+                &[
+                    buf(0, &geo.commands),
+                    buf(1, &geo.sorted),
+                    buf(2, edges),
+                    buf(3, &cache.sorted_cmd),
+                ],
+            );
+            dispatch(
+                e,
+                "live expand sorted wire",
+                expand_indirect_pipe,
+                &bg,
+                max_tris.div_ceil(64),
+                1,
+                None,
+            );
+        }
+    }
+
+    fn draw_wireframe(&self, e: &mut w::CommandEncoder, r: &Renderer, wire_pipes: &LiveStagePipelines) {
+        let Some(cache) = &self.wire_cache else { return };
+        let geo = &r.steady.world;
+        let has_actors = r.steady.cast.ranges.iter().any(|rg| !rg.is_empty());
+        let fixed_bg = self.bind_stage(r, &wire_pipes.scenery, 2, None, None);
+        let actors_bg = has_actors.then(|| {
+            self.bind_stage(r, &wire_pipes.actors, 2, Some((7, &geo.poses)), None)
+        });
+        let models_bg = wire_pipes
+            .models
+            .as_ref()
+            .zip(geo.visuals.as_ref())
+            .map(|(p, v)| self.bind_stage(r, p, 2, Some((14, &v.joints)), None));
+
+        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("live inspector wireframe"),
+            color_attachments: &[raster::clear(&self.wire.view)],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        if let (Some(bg), Some(edges)) = (&actors_bg, &cache.actors_edges) {
+            pass.set_pipeline(&wire_pipes.actors);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, geo.rig_vertices.slice(..));
+            pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
+            for (k, instances) in r.steady.cast.ranges.iter().enumerate() {
+                let span = &geo.parts[k];
+                if !instances.is_empty() && !span.is_empty() {
+                    pass.draw_indexed(span.start * 2..span.end * 2, 0, instances.clone());
+                }
+            }
+        }
+        pass.set_pipeline(&wire_pipes.scenery);
+        pass.set_bind_group(0, &fixed_bg, &[]);
+        pass.set_vertex_buffer(0, geo.fixed.slice(..));
+        pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
+        if let Some(edges) = &cache.sorted_edges {
+            pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
+            pass.draw_indexed_indirect(&cache.sorted_cmd, 0);
+        }
+        if let Some(edges) = &cache.instances_edges {
+            pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
+            for (span, copies) in geo.instances.submitted() {
+                if !span.is_empty() && !copies.is_empty() {
+                    pass.draw_indexed(span.start * 2..span.end * 2, 0, copies);
+                }
+            }
+        }
+        if let Some((((prog, bg), v), edges)) = wire_pipes
+            .models
+            .as_ref()
+            .zip(models_bg.as_ref())
+            .zip(geo.visuals.as_ref())
+            .zip(cache.models_edges.as_ref())
+        {
+            pass.set_pipeline(prog);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, v.vertices.slice(..));
+            pass.set_vertex_buffer(1, v.instances.slice(..));
+            pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
+            for (span, copies) in v.submitted() {
+                if !span.is_empty() && !copies.is_empty() {
+                    pass.draw_indexed(span.start * 2..span.end * 2, 0, copies);
+                }
+            }
+        }
+    }
+
+    fn build_bounds_strokes(r: &Renderer, game: &Game, selected: &[u32], sketch: &mut overlay::Sketch) {
+        if !sketch.needs("bounds") {
+            return;
+        }
+        let is_sel = |tag: u32| selected.contains(&tag);
+        let draw_proxy = |sketch: &mut overlay::Sketch, p: &BoxProxy, default_color: u32| {
+            let tag = (-p.min[3]).max(0.0) as u32;
+            let lo = vec3(p.min[0], p.min[1], p.min[2]);
+            let hi = vec3(p.max[0], p.max[1], p.max[2]);
+            if !lo.is_finite() || !hi.is_finite() || (hi - lo).length_squared() < 1e-6 {
+                return;
+            }
+            let color = if tag != 0 && is_sel(tag) { 0xffd84d } else { default_color };
+            sketch.cube("bounds", Mat4::IDENTITY, lo, hi, color);
+        };
+        for p in &r.steady.world.manifest.proxies {
+            draw_proxy(sketch, p, 0x52e5ff);
+        }
+        if let Some(vis) = &r.steady.world.visuals {
+            for p in vis.proxies() {
+                draw_proxy(sketch, p, 0x7df78a);
+            }
+        }
+        for p in &r.steady.cast.proxies {
+            draw_proxy(sketch, p, 0xffaa55);
+        }
+        // Fallback: authored entities with Prop/Visual/Light.
+        for (i, entity) in game.project.scene.entities.iter().enumerate() {
+            let tag = 2000 + i as u32;
+            let tr = &entity.components.transform;
+            let has_geom = entity.components.prop.is_some()
+                || entity.components.visual.is_some()
+                || entity.components.light.is_some();
+            if !has_geom {
+                continue;
+            }
+            let prop_size = entity
+                .components
+                .prop
+                .as_ref()
+                .map(|p| Vec3::from_array(p.size))
+                .unwrap_or(Vec3::ONE);
+            let center = Vec3::from_array(tr.translation);
+            let scale = (Vec3::from_array(tr.scale).abs() * prop_size.abs()).max(Vec3::splat(0.15));
+            let half = scale * 0.5;
+            let rot = Quat::from_array(tr.rotation).normalize();
+            let model = Mat4::from_rotation_translation(rot, center);
+            let color = if is_sel(tag) { 0xffd84d } else { 0x45c8ff };
+            sketch.cube("bounds", model, -half, half, color);
+        }
+    }
+
+    fn ensure_strokes(&mut self, r: &Renderer, game: &Game, view: &LiveView) {
+        if view.overlays.is_empty() {
+            self.stroke_cache = None;
+            return;
+        }
+        let key = format!(
+            "{}:{}:{:?}:{:?}",
+            game.tick(),
+            r.steady.world.model_generation,
+            view.overlays,
+            view.selected_tags
+        );
+        if self.stroke_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let opts = Options {
+            overlays: view.overlays.clone(),
+            low: 1,
+            high: 0x00ff_ffff,
+            xray: view.xray,
+            ..Default::default()
+        };
+        let Ok(mut sketch) = overlay::Sketch::new(&opts) else {
+            self.stroke_cache = None;
+            return;
+        };
+        Self::build_bounds_strokes(r, game, &view.selected_tags, &mut sketch);
+        let _ = spatial::physics(game, &mut sketch);
+        let _ = spatial::navigation(game, &r.frame, &opts, &mut sketch);
+        if sketch.needs("skeleton") || sketch.needs("joints") {
+            let g = &r.steady.world;
+            let (mut joints, mut total) = if let Some(v) = &g.visuals {
+                v.posed_joints(&g.manifest.visuals, 1, 0x00ff_ffff, 4096)
+                    .unwrap_or_default()
+            } else {
+                (vec![], 0)
+            };
+            pose::add_actor_joints(&r.steady.cast, &opts, &mut joints, &mut total);
+            let _ = pose::joint_rows(&joints, &r.frame, &mut sketch);
+        }
+        let uploaded = sketch.upload_all(&r.device);
+        let (buffer, count) = match uploaded {
+            Some((b, n)) => (Some(b), n),
+            None => (None, 0),
+        };
+        self.stroke_cache = Some(StrokeCache { key, buffer, count });
+    }
+}
+
+impl Renderer {
+    pub(crate) fn invalidate_live_inspector(&mut self) {
+        if let Some(live) = &mut self.live {
+            live.invalidate_geometry();
+        }
+    }
+
+    pub(crate) fn encode_live_view(
+        &mut self,
+        game: &Game,
+        e: &mut w::CommandEncoder,
+        display: &w::TextureView,
+        view: &LiveView,
+    ) -> JsResult<()> {
+        if !view.active {
+            return Ok(());
+        }
+        let (present_mode, shaded_channel, needs_wire, needs_cost) =
+            mode_spec(&view.mode).map_err(err)?;
+        let [w, h, _, _] = self.targets.dimensions();
+        let rebuild = self.live.as_ref().is_none_or(|l| {
+            l.width != w
+                || l.height != h
+                || l.surface_format != self.config.format
+                || l.detail != self.program.detail
+                || l.has_models != self.program.visuals.is_some()
+        });
+        if rebuild {
+            self.live = Some(LiveInspector::new(self, w, h));
+        }
+
+        // Take ownership temporarily so we can pass `&*self` into helper methods cleanly.
+        let mut live = self.live.take().unwrap();
+        let (tag_count, packed_tags) = pack_tags(&view.selected_tags);
+        let isolate = view.isolate && tag_count > 0;
+        let filter = LiveFilterUniform {
+            params: [isolate as u32, tag_count, view.xray as u32, 0],
+            tags: packed_tags,
+        };
+        self.queue
+            .write_buffer(&live.filter_buf, 0, bytemuck::bytes_of(&filter));
+
+        let effective_channel = if present_mode == 0 && isolate {
+            Some(0u32)
+        } else {
+            shaded_channel
+        };
+
+        let mut f = self.frame;
+        f.mask = [0, 0, 0, view.xray as u32];
+        f.settings[2] = effective_channel.unwrap_or(0);
+        self.queue
+            .write_buffer(&live.frame_buf, 0, bytemuck::bytes_of(&f));
+
+        // 1. Always render sight + depth (fast GPU-only pass for instant 1-pixel hover/pick & outlines).
+        live.draw_geometry(e, self, &live.sight_pipes, 0, &live.sight, true, None);
+
+        // 2. Render shaded diagnostic channel when needed (including presented+isolate).
+        if effective_channel.is_some() {
+            if live.shade_pipes.is_none() {
+                live.shade_pipes = Some(LiveStagePipelines::new(
+                    &self.device,
+                    &live.diag_module,
+                    "live_shaded",
+                    HDR,
+                    true,
+                    live.has_models,
+                ));
+            }
+            live.draw_geometry(
+                e,
+                self,
+                live.shade_pipes.as_ref().unwrap(),
+                1,
+                &live.shaded,
+                true,
+                None,
+            );
+        }
+
+        // 3. Wireframe expansion + rasterization (zero CPU readback).
+        if needs_wire {
+            if live.wire_pipes.is_none() {
+                live.wire_pipes = Some(LiveStagePipelines::new(
+                    &self.device,
+                    &live.diag_module,
+                    "diagnostic_wire",
+                    Format::Rgba8Unorm,
+                    false,
+                    live.has_models,
+                ));
+            }
+            live.ensure_wire_cache(e, self);
+            live.draw_wireframe(e, self, live.wire_pipes.as_ref().unwrap());
+        }
+
+        // 4. Fragment cost counters.
+        if needs_cost {
+            if live.cost_pipes.is_none() {
+                live.cost_pipes = Some(LiveStagePipelines::new(
+                    &self.device,
+                    &live.diag_module,
+                    "live_cost",
+                    Format::Rgba8Unorm,
+                    false,
+                    live.has_models,
+                ));
+            }
+            let size = (w as usize) * (h as usize) * 16;
+            let limit = self.device.limits().max_storage_buffer_binding_size as usize;
+            if size <= limit {
+                if live.cost_buf.as_ref().is_none_or(|b| b.size() as usize != size) {
+                    live.cost_buf = Some(empty(
+                        &self.device,
+                        "live cost counters",
+                        Usage::STORAGE | Usage::COPY_DST,
+                        size,
+                    ));
+                }
+                if let Some(cb) = &live.cost_buf {
+                    e.clear_buffer(cb, 0, None);
+                    live.draw_geometry(
+                        e,
+                        self,
+                        live.cost_pipes.as_ref().unwrap(),
+                        3,
+                        &live.wire,
+                        false,
+                        Some(cb),
+                    );
+                }
+            }
+        }
+
+        // 5. Present diagnostic channel or selection outline onto display.
+        let is_srgb = matches!(
+            self.config.format,
+            Format::Bgra8UnormSrgb | Format::Rgba8UnormSrgb
+        );
+        let flags = (is_srgb as u32)
+            | ((isolate as u32) << 1)
+            | ((view.highlight_selected as u32) << 2)
+            | ((live.cost_buf.is_some() as u32) << 3);
+        let exposure = (self.frame.grade.y * self.grade.stops.exp2()).clamp(0.05, 64.0);
+        let present_u = LivePresentUniform {
+            info: [present_mode, w, h, flags],
+            params: [exposure, tag_count as f32, 0.0, 0.0],
+            tags: packed_tags,
+        };
+        self.queue
+            .write_buffer(&live.present_buf, 0, bytemuck::bytes_of(&present_u));
+
+        let need_full_present = present_mode != 0 || isolate;
+        if need_full_present {
+            if live.present_pipe.is_none() {
+                live.present_pipe = Some(screen(
+                    &self.device,
+                    &live.present_module,
+                    "live_present",
+                    live.surface_format,
+                ));
+            }
+            let present_pipe = live.present_pipe.as_ref().unwrap();
+            let cost_ref = live.cost_buf.as_ref().unwrap_or(&live.cost_dummy);
+            let bg = group(
+                &self.device,
+                present_pipe,
+                &[
+                    buf(0, &live.present_buf),
+                    tex(1, &live.sight.view),
+                    tex(2, &live.shaded.view),
+                    tex(3, &live.wire.view),
+                    buf(4, cost_ref),
+                ],
+            );
+            quad(e, "live diagnostic present", present_pipe, &bg, display, None);
+        } else if view.highlight_selected && tag_count > 0 {
+            let bg = group(
+                &self.device,
+                &live.outline_pipe,
+                &[buf(0, &live.present_buf), tex(1, &live.sight.view)],
+            );
+            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("live selection outline"),
+                color_attachments: &[attach(display, true)],
+                ..Default::default()
+            });
+            pass.set_pipeline(&live.outline_pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 6. Spatial overlays (bounds, colliders, navigation, skeleton, joints) with xray.
+        live.ensure_strokes(self, game, view);
+        if live
+            .stroke_cache
+            .as_ref()
+            .is_some_and(|c| c.count > 0 && c.buffer.is_some())
+        {
+            if live.stroke_pipe.is_none() {
+                let stroke_module = shader(
+                    &self.device,
+                    "live diagnostic strokes",
+                    include_str!("../shaders/diagnostic_overlay.wgsl"),
+                    false,
+                );
+                live.stroke_pipe = Some(alpha_pipeline(
+                    &self.device,
+                    &stroke_module,
+                    "diagnostic_stroke",
+                    "paint",
+                    live.surface_format,
+                ));
+            }
+            let stroke_pipe = live.stroke_pipe.as_ref().unwrap();
+            let cache = live.stroke_cache.as_ref().unwrap();
+            let buf_ref = cache.buffer.as_ref().unwrap();
+            let bg = group(
+                &self.device,
+                stroke_pipe,
+                &[
+                    buf(0, &live.frame_buf),
+                    buf(1, buf_ref),
+                    tex(2, &live.depth.view),
+                ],
+            );
+            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("live spatial overlays"),
+                color_attachments: &[attach(display, true)],
+                ..Default::default()
+            });
+            pass.set_pipeline(stroke_pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..6, 0..cache.count);
+        }
+
+        live.last_mode = if view.mode.is_empty() {
+            "presented".into()
+        } else {
+            view.mode.clone()
+        };
+        live.last_shaded = effective_channel.is_some();
+        live.last_frame = self.frames.wrapping_add(1);
+        self.live = Some(live);
+        Ok(())
+    }
+}
+
+fn resolve_tag_entity(r: &Renderer, game: &Game, tag: u32) -> (Option<String>, &'static str) {
+    if tag == 0 {
+        return (None, "none");
+    }
+    if let Some(id) = r.steady.world.manifest.labels.get(&tag) {
+        return (Some(id.clone()), "entity");
+    }
+    if tag >= 2000 {
+        let idx = (tag - 2000) as usize;
+        if let Some(entity) = game.project.scene.entities.get(idx) {
+            return (Some(entity.id.clone()), "entity");
+        }
+    }
+    if let Some(id) = r
+        .steady
+        .cast
+        .marks
+        .iter()
+        .find(|row| row["tag"] == tag)
+        .and_then(|row| row["entity"].as_str())
+    {
+        return (Some(id.to_string()), "actor");
+    }
+    match tag {
+        1000 => (Some("terrain".into()), "terrain"),
+        1001 => (Some("water".into()), "water"),
+        1002 => (Some("cover".into()), "cover"),
+        1003 => (Some("foliage".into()), "foliage"),
+        _ => (None, "unknown"),
+    }
+}
+
+#[wasm_bindgen]
+impl Renderer {
+    /// Read a single 1x1 pixel from the GPU live sight & active buffer textures
+    /// (256-byte row copy) to resolve exact entity ID, material slot, world XYZ,
+    /// axial/device depth, and active buffer value without colliders.
+    #[wasm_bindgen(js_name=livePick)]
+    pub async fn live_pick(&self, game: &Game, u: f32, v: f32) -> JsResult<String> {
+        let Some(live) = &self.live else {
+            return Ok(json!({"hit":false,"reason":"live inspector is not active"}).to_string());
+        };
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return Ok(json!({"hit":false,"reason":"coordinates out of bounds"}).to_string());
+        }
+        let ix = ((u * live.width as f32).floor() as i32).clamp(0, live.width as i32 - 1) as u32;
+        let iy = ((v * live.height as f32).floor() as i32).clamp(0, live.height as i32 - 1) as u32;
+        let pitch = w::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let sight_stage = self.staging(pitch as usize);
+        let val_stage = self.staging(pitch as usize);
+        let val_src = if live.last_shaded {
+            &live.shaded
+        } else {
+            &self.targets.color
+        };
+
+        let mut e = self.device.create_command_encoder(&Default::default());
+        e.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo {
+                texture: &live.sight.texture,
+                mip_level: 0,
+                origin: w::Origin3d { x: ix, y: iy, z: 0 },
+                aspect: w::TextureAspect::All,
+            },
+            w::TexelCopyBufferInfo {
+                buffer: &sight_stage,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            w::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        e.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo {
+                texture: &val_src.texture,
+                mip_level: 0,
+                origin: w::Origin3d { x: ix, y: iy, z: 0 },
+                aspect: w::TextureAspect::All,
+            },
+            w::TexelCopyBufferInfo {
+                buffer: &val_stage,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            w::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([e.finish()]);
+        let sight_bytes = mapped(&sight_stage).await?;
+        let val_bytes = mapped(&val_stage).await?;
+
+        let u32_at = |buf: &[u8], i: usize| {
+            u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap())
+        };
+        let tag = u32_at(&sight_bytes, 0);
+        let kind_plus_one = u32_at(&sight_bytes, 1);
+        let axial = f32::from_bits(u32_at(&sight_bytes, 2));
+        let device_depth = f32::from_bits(u32_at(&sight_bytes, 3));
+
+        let mut buf_val = [0.0f32; 4];
+        for i in 0..4 {
+            buf_val[i] = half::f16::from_le_bytes([val_bytes[i * 2], val_bytes[i * 2 + 1]]).to_f32();
+        }
+        if kind_plus_one == 0 {
+            return Ok(json!({
+                "hit": false,
+                "pixel": [ix, iy],
+                "mode": live.last_mode,
+                "frame": live.last_frame,
+                "bufferValue": buf_val
+            })
+            .to_string());
+        }
+
+        let ndc_x = ((ix as f32 + 0.5) / live.width as f32) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((iy as f32 + 0.5) / live.height as f32) * 2.0;
+        let clip_p = self.frame.inv_clip * Vec4::new(ndc_x, ndc_y, device_depth, 1.0);
+        let world_pos = if clip_p.w.abs() > 1e-6 {
+            (clip_p.truncate() / clip_p.w).to_array()
+        } else {
+            [0.0; 3]
+        };
+
+        let mat_class = kind_plus_one - 1;
+        let material_slot: Option<u32> = if mat_class >= 64 {
+            Some(mat_class - 64)
+        } else {
+            None
+        };
+        let material_id = material_slot.and_then(|slot| {
+            self.steady
+                .world
+                .manifest
+                .materials
+                .iter()
+                .find(|m| m.slot == slot)
+                .map(|m| m.id.clone())
+        });
+        let (entity, kind) = resolve_tag_entity(self, game, tag);
+
+        Ok(json!({
+            "hit": true,
+            "tag": tag,
+            "entity": entity,
+            "kind": kind,
+            "materialClass": mat_class,
+            "materialSlot": material_slot,
+            "material": material_id,
+            "worldPos": world_pos,
+            "axialDepth": axial,
+            "deviceDepth": device_depth,
+            "bufferValue": buf_val,
+            "mode": live.last_mode,
+            "pixel": [ix, iy],
+            "frame": live.last_frame
+        })
+        .to_string())
+    }
+}

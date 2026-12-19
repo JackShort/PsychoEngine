@@ -33,6 +33,7 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe verify [folder]                 Verify a web player or collection
   pe verify --hosted [folder] [--profile PROFILE] [--max-file-bytes N]
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
+  pe play [project] [--edit]          Launch a live WebGPU game (--edit enables F1 live-edit studio)
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe registry add --official --online --key official-1
   pe registry add ID --source DIR --key register-1
@@ -158,6 +159,57 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let answer=if let Some(s)=data.opt("answer"){s.to_string()}else{let mut line=String::new();io::stdin().read_line(&mut line)?;line};
             ensure!(matches!(answer.trim().to_lowercase().as_str(),"yes"|"i agree")||answer.trim()==engine::fab::ACCEPT,"acceptance was not recorded");
             Ok(Some(engine::fab::consent(&db.root,&s.actor,engine::fab::ACCEPT)?))
+        }
+        "play"=>{
+            ensure!(client.socket.is_none(),"use runtime.open over a daemon socket");
+            ensure!(client.service.allowed.iter().any(|g|g=="execute"),"playing a project needs execute");
+            let root=Path::new(data.opt("project").unwrap_or(".")).canonicalize()?;
+            ensure!(client.service.scope.as_ref().is_none_or(|r|root.starts_with(r)),"project outside service root");
+            ensure!(root.join("game.json").is_file(),"choose a project directory containing game.json");
+            let editable=data.flag("edit");
+            let visible=!data.flag("headless");
+            let key_base=format!("play-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
+            let sess=client.call("session.open",json!({"project":root,"branch":"main","requestKey":format!("{key_base}-sess")}))?;
+            let sid=sess.text("session")?.to_string();
+            let rev=sess.text("revision")?.to_string();
+            let build_job=client.call("build.create",json!({"session":sid,"revision":rev,"requestKey":format!("{key_base}-build")}))?;
+            let build_id=if let Some(b)=build_job.opt("build"){
+                b.to_string()
+            }else{
+                let job=build_job.text("id")?.to_string();
+                let waited=client.call("job.wait",json!({"session":sid,"job":job,"timeoutMs":120000}))?;
+                waited["result"].text("build")?.to_string()
+            };
+            let mut open_args=json!({
+                "session":sid,
+                "build":build_id,
+                "visible":visible,
+                "controls":true,
+                "editable":editable,
+                "requestKey":format!("{key_base}-open")
+            });
+            if let Some(w)=data.get("width"){open_args["width"]=w.clone();}
+            if let Some(h)=data.get("height"){open_args["height"]=h.clone();}
+            if let Some(p)=data.get("profile"){open_args["profile"]=p.clone();}
+            let opened=client.call("runtime.open",open_args)?;
+            let instance=opened.text("instance")?.to_string();
+            let attached=client.call("runtime.attach",json!({
+                "session":sid,
+                "instance":instance,
+                "access":"control",
+                "requestKey":format!("{key_base}-attach")
+            }))?;
+            Ok(Some(json!({
+                "project":root,
+                "session":sid,
+                "revision":rev,
+                "build":build_id,
+                "instance":instance,
+                "attachment":attached["attachment"],
+                "visible":visible,
+                "editable":editable,
+                "status":attached["status"]
+            })))
         }
         "cook"|"export"|"dev.route"=>{
             ensure!(client.socket.is_none()&&data.get("session").is_none(),"use build.create, export.web or route.play for a session");

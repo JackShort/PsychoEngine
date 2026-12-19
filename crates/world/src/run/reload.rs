@@ -4,6 +4,24 @@ use super::*;
 use std::sync::Arc;
 mod inputs;
 pub use inputs::{InputChange, InputReceipt, InputReview, PendingInput};
+#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="camelCase")]
+pub enum PoseMode{
+    #[default]
+    Preserve,
+    Authored,
+    BakeSettled,
+}
+impl PoseMode{
+    pub fn parse(s:&str)->Result<Self>{
+        match s{
+            ""|"preserve"=>Ok(Self::Preserve),
+            "authored"=>Ok(Self::Authored),
+            "bakeSettled"|"bake_settled"=>Ok(Self::BakeSettled),
+            _=>Err(format!("unknown poseMode {s:?}, expected preserve, authored or bakeSettled")),
+        }
+    }
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Epoch{
@@ -11,6 +29,10 @@ pub struct Epoch{
     pub before:String,pub after:String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub input:Option<InputReceipt>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub kind:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub pose_mode:Option<PoseMode>,
 }
 #[derive(Clone)]
 pub(super) struct Edition{
@@ -81,7 +103,7 @@ impl Run{
         let next=next.edition();
         let (state,rules)=self.try_edition(&next)?;
         let epoch=Epoch{tick:self.state.tick,from:from.into(),to:to.into(),source:self.simulation.clone(),
-            target:next.simulation.clone(),before:self.state.digest(),after:state.digest(),input:None};
+            target:next.simulation.clone(),before:self.state.digest(),after:state.digest(),input:None,kind:None,pose_mode:None};
         self.transitions.truncate(self.applied);
         let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
         self.accept(&tr,state,rules);self.sync_level()?;
@@ -107,9 +129,213 @@ impl Run{
         self.transitions.push(Transition{epoch,previous,next});
         Ok(())
     }
+    fn try_program_edition(&self,e:&Edition)->Result<(State,Rules)>{
+        if inputs::changed(&self.template,&e.template){
+            return Err("restart_required: a compiled plugin input changed. Review and name that input explicitly".into())
+        }
+        if topology(&self.template)!=topology(&e.template){
+            return Err("restart_required: changed physical or binding topology".into())
+        }
+        if self.state.play.as_ref().and_then(|p|p.sdk.as_ref()).is_some(){
+            return self.try_edition(e);
+        }
+        let mut rules=Rules::new(e.code.as_slice())?;
+        rules.preflight()?;
+        let state=self.state.clone();
+        state.invariant()?;
+        Ok((state,rules))
+    }
+
+    fn apply_scene_edition(&self,next_project:&Project,pose_mode:PoseMode)->Result<(Project,Navigation,State,State,Vec<Value>)>{
+        next_project.validate()?;
+        if self.template.game.id!=next_project.game.id
+            || self.template.game.scene!=next_project.game.scene
+            || self.template.game.play.is_some()!=next_project.game.play.is_some()
+            || self.template.game.armies.len()!=next_project.game.armies.len()
+        {
+            return Err("restart_required: game identity, scene ID or mode changed".into());
+        }
+        let baked_ops=self.settled_pose_ops();
+        let mut effective=next_project.clone();
+        if pose_mode==PoseMode::BakeSettled{
+            if let Some(host)=self.state.host(){
+                for entity in &mut effective.scene.entities{
+                    if let Some(body)=host.physics.pose(&entity.id){
+                        entity.components.transform.translation=body.translation;
+                        entity.components.transform.rotation=body.rotation;
+                    }else if let Some(pose)=host.poses.get(&entity.id){
+                        entity.components.transform.translation=pose.translation;
+                        entity.components.transform.rotation=pose.rotation;
+                        entity.components.transform.scale=pose.scale;
+                    }
+                }
+            }
+        }
+        let (fresh_initial,next_nav)=crate::levels::start(&effective,self.initial.seed,self.initial.player)?;
+        let mut candidate=self.state.clone();
+        if let (Some(cur_play),Some(fresh_play))=(candidate.play.as_mut(),fresh_initial.play.as_ref()){
+            if effective.game.environment!=self.template.game.environment{
+                cur_play.weather=fresh_play.weather.clone();
+            }
+            let mut next_physics=fresh_play.physics.clone();
+            if pose_mode!=PoseMode::Authored{
+                for (id,old_pose) in cur_play.physics.poses(){
+                    if let Some(body)=next_physics.body(id)
+                        && body.kind!=crate::BodyKind::Static
+                    {
+                        let _=next_physics.inherit_motion(id,old_pose,old_pose.translation,old_pose.rotation,false);
+                    }
+                }
+            }
+            cur_play.physics=next_physics;
+            let mut next_poses=BTreeMap::new();
+            let mut next_prev=BTreeMap::new();
+            for (id,fresh_pose) in &fresh_play.poses{
+                let old_authored=self.template.by_id(id);
+                let new_authored=effective.by_id(id);
+                let is_dynamic=cur_play.physics.body(id).is_some_and(|b|b.kind!=crate::BodyKind::Static);
+                let authored_transform_changed=old_authored.map(|e|&e.components.transform)!=new_authored.map(|e|&e.components.transform);
+                let pose=match (pose_mode,cur_play.poses.get(id)){
+                    (PoseMode::Authored,_)|(_,None)=>fresh_pose.clone(),
+                    (PoseMode::Preserve|PoseMode::BakeSettled,Some(cur))=>{
+                        let mut merged=cur.clone();
+                        if !is_dynamic && authored_transform_changed{
+                            merged.translation=fresh_pose.translation;
+                            merged.rotation=fresh_pose.rotation;
+                            merged.scale=fresh_pose.scale;
+                        }
+                        if old_authored.map(|e|&e.components.light)!=new_authored.map(|e|&e.components.light){
+                            merged.light=fresh_pose.light.clone();
+                        }
+                        if old_authored.map(|e|&e.components.emitter)!=new_authored.map(|e|&e.components.emitter){
+                            merged.emitter=fresh_pose.emitter.clone();
+                        }
+                        if old_authored.map(|e|&e.components.prop)!=new_authored.map(|e|&e.components.prop)
+                            || old_authored.map(|e|&e.components.visual)!=new_authored.map(|e|&e.components.visual)
+                        {
+                            merged.tint=fresh_pose.tint;
+                        }
+                        merged
+                    }
+                };
+                let prev=if pose_mode==PoseMode::Authored || (!is_dynamic && authored_transform_changed){
+                    pose.clone()
+                }else{
+                    cur_play.previous.get(id).cloned().unwrap_or_else(||pose.clone())
+                };
+                next_poses.insert(id.clone(),pose);
+                next_prev.insert(id.clone(),prev);
+            }
+            cur_play.poses=next_poses;
+            cur_play.previous=next_prev;
+            if let (Some(cur_sdk),Some(fresh_sdk))=(cur_play.sdk.as_mut(),fresh_play.sdk.as_ref()){
+                cur_sdk.members.retain(|id,_|fresh_sdk.members.contains_key(id));
+                for (id,member) in &fresh_sdk.members{
+                    cur_sdk.members.entry(id.clone()).or_insert_with(||member.clone());
+                }
+                for (id,&generation) in &fresh_sdk.generations{
+                    cur_sdk.generations.entry(id.clone()).or_insert(generation);
+                }
+            }
+        }
+        candidate.invariant()?;
+        Ok((effective,next_nav,fresh_initial,candidate,baked_ops))
+    }
+
+    /// Collect `scene.patch` Transform ops representing entities whose settled mid-run
+    /// poses currently differ from the authored scene template.
+    pub fn settled_pose_ops(&self)->Vec<Value>{
+        let mut ops=Vec::new();
+        let Some(host)=self.state.host() else{return ops};
+        let eps=1e-4f32;
+        let diff3=|a:[f32;3],b:[f32;3]|(0..3).any(|i|(a[i]-b[i]).abs()>eps);
+        let diff4=|a:[f32;4],b:[f32;4]|(0..4).any(|i|(a[i]-b[i]).abs()>eps);
+        for entity in &self.template.scene.entities{
+            let authored=&entity.components.transform;
+            let (tr,rot,sc)=if let Some(body)=host.physics.pose(&entity.id){
+                (body.translation,body.rotation,authored.scale)
+            }else if let Some(pose)=host.poses.get(&entity.id){
+                (pose.translation,pose.rotation,pose.scale)
+            }else{
+                continue;
+            };
+            if diff3(tr,authored.translation)||diff4(rot,authored.rotation)||diff3(sc,authored.scale){
+                ops.push(json!({
+                    "op":"component.set",
+                    "entity":entity.id,
+                    "component":"Transform",
+                    "value":{"translation":tr,"rotation":rot,"scale":sc}
+                }));
+            }
+        }
+        ops
+    }
+
+    /// Atomically hot-swap gameplay bytecode (`orders.psbc`) at the current committed tick
+    /// for both SDK and standard scripted `game.play` scenes. Leaves `self` untouched on error.
+    pub fn reload_program(&mut self,next_project:&Project,next_code:&[u8],from:&str,to:&str)->Result<Epoch>{
+        if self.transitions.len()>=32{return Err("at most 32 live epochs per run".into())}
+        next_project.validate()?;
+        let next_sim=fingerprint(&(next_project.simulation_id(),digest(next_code),"world-6"));
+        let next_nav=self.nav.clone();
+        let next=Edition{
+            template:Arc::new(next_project.clone()),
+            nav:next_nav,
+            code:Arc::new(next_code.to_vec()),
+            simulation:next_sim,
+        };
+        let (state,rules)=self.try_program_edition(&next)?;
+        let epoch=Epoch{
+            tick:self.state.tick,from:from.into(),to:to.into(),
+            source:self.simulation.clone(),target:next.simulation.clone(),
+            before:self.state.digest(),after:state.digest(),
+            input:None,kind:Some("program".into()),pose_mode:None,
+        };
+        self.transitions.truncate(self.applied);
+        let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
+        self.accept(&tr,state,rules);
+        self.sync_level()?;
+        self.transitions.push(tr);
+        self.cache.retain(|s|s.state.tick<epoch.tick);
+        self.horizon=self.state.tick;
+        Ok(epoch)
+    }
+
+    /// Atomically hot-swap authored scene entities, props, lights, materials and environment
+    /// at the current committed tick while respecting `pose_mode`. Leaves `self` untouched on error.
+    pub fn swap_scene(&mut self,next_project:&Project,from:&str,to:&str,pose_mode:PoseMode)->Result<(Epoch,Vec<Value>)>{
+        if self.transitions.len()>=32{return Err("at most 32 live epochs per run".into())}
+        let (effective,next_nav,fresh_initial,candidate,baked_ops)=self.apply_scene_edition(next_project,pose_mode)?;
+        let next_sim=fingerprint(&(effective.simulation_id(),digest(&self.code),"world-6"));
+        let rules=Rules::new(&self.code)?;
+        let next=Edition{
+            template:Arc::new(effective),
+            nav:next_nav,
+            code:Arc::new(self.code.clone()),
+            simulation:next_sim,
+        };
+        let epoch=Epoch{
+            tick:self.state.tick,from:from.into(),to:to.into(),
+            source:self.simulation.clone(),target:next.simulation.clone(),
+            before:self.state.digest(),after:candidate.digest(),
+            input:None,kind:Some("scene".into()),pose_mode:Some(pose_mode),
+        };
+        self.transitions.truncate(self.applied);
+        let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
+        self.accept(&tr,candidate,rules);
+        self.initial=fresh_initial;
+        self.sync_level()?;
+        self.transitions.push(tr);
+        self.cache.retain(|s|s.state.tick<epoch.tick);
+        self.horizon=self.state.tick;
+        Ok((epoch,baked_ops))
+    }
+
     fn accept(&mut self,t:&Transition,state:State,rules:Rules){
         self.use_edition(&t.next,rules);
-        let kind=if t.epoch.input.is_some(){"plugin.inputChanged"}else{"module.reloaded"};
+        let kind=if t.epoch.input.is_some(){"plugin.inputChanged"}
+            else if t.epoch.kind.as_deref()==Some("scene"){"scene.swapped"}
+            else{"module.reloaded"};
         self.events.push(Event::new(state.tick,kind,None,None,None,&json!(t.epoch).to_string()));
         self.state=state;self.applied+=1;self.paused_error=None;
     }
@@ -118,6 +344,12 @@ impl Run{
             if self.state.digest()!=t.epoch.before||self.simulation!=t.epoch.source{return Err("pre-migration state mismatch".into())}
             let (state,rules)=if let Some(receipt)=&t.epoch.input{
                 self.replay_input(&t.next,receipt)?
+            }else if t.epoch.kind.as_deref()==Some("scene"){
+                let mode=t.epoch.pose_mode.unwrap_or(PoseMode::Preserve);
+                let (_,_,_,candidate,_)=self.apply_scene_edition(&t.next.template,mode)?;
+                (candidate,Rules::new(t.next.code.as_slice())?)
+            }else if t.epoch.kind.as_deref()==Some("program"){
+                self.try_program_edition(&t.next)?
             }else{self.try_edition(&t.next)?};
             if state.digest()!=t.epoch.after{return Err("post-migration state mismatch".into())}
             self.accept(&t,state,rules);self.sync_level()?;
@@ -127,5 +359,86 @@ impl Run{
     pub fn epochs(&self)->Vec<Epoch>{self.transitions.iter().map(|t|t.epoch.clone()).collect()}
     pub fn revision_at<'a>(&'a self,fallback:&'a str)->&'a str{
         match self.transitions.first(){None=>fallback,Some(first)if self.applied==0=>&first.epoch.from,Some(_)=>&self.transitions[self.applied-1].epoch.to}
+    }
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod live_swap_tests {
+    use super::*;
+
+    fn test_project(script: &str) -> Project {
+        let mut p = crate::fixtures::example();
+        p.game.armies.clear();
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.game.terrain = Some(crate::Terrain::default());
+        p.game.play = Some(crate::Play::default());
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": [
+                {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+                {"id":"crate","name":"Crate","components":{"Transform":{"translation":[0,2,0]},"Prop":{"kind":"box","tint":"#aa3333","size":[1,1,1]},"Driver":{}}},
+                {"id":"pillar","name":"Pillar","components":{"Transform":{"translation":[3,0,0]},"Prop":{"kind":"box","tint":"#cccccc","size":[1,2,1]}}}
+            ]
+        })).unwrap();
+        p.scripts.insert(p.game.rules.clone(), script.into());
+        p
+    }
+
+    #[test]
+    fn scene_swap_pose_modes_and_program_reload_preserve_invariants() {
+        let s1 = "return { step(f) { return { state: { v: 1, t: f.tick }, actors: { crate: { translation: [f.tick * 0.25, 2, 0] } } } } }";
+        let p1 = test_project(s1);
+        let c1 = crate::cook_rules(s1).unwrap();
+        let mut run = Run::new(&p1, &c1, p1.game.seed, 0).unwrap();
+        run.advance(4).unwrap();
+        assert_eq!(run.state.tick, 4);
+        let mid_x = run.state.play.as_ref().unwrap().poses["crate"].translation[0];
+        assert!((mid_x - 1.0).abs() < 1e-4, "expected crate moved to x=1.0, got {mid_x}");
+
+        // 1. SceneSwap with PoseMode::Preserve updates prop color while keeping mid-run pose of crate.
+        let mut p2 = p1.clone();
+        p2.scene.entities[1].components.prop.as_mut().unwrap().tint = "#2266ff".into();
+        p2.scene.entities[2].components.prop.as_mut().unwrap().tint = "#2266ff".into();
+        let (ep1, baked) = run.swap_scene(&p2, "r1", "r2", PoseMode::Preserve).unwrap();
+        assert_eq!(ep1.tick, 4);
+        assert_eq!(ep1.kind.as_deref(), Some("scene"));
+        assert!(!baked.is_empty(), "settled pose ops should report moved crate");
+        assert!((run.state.play.as_ref().unwrap().poses["crate"].translation[0] - 1.0).abs() < 1e-4);
+        assert_eq!(run.template().by_id("crate").unwrap().components.prop.as_ref().unwrap().tint, "#2266ff");
+
+        // 2. SceneSwap with PoseMode::BakeSettled bakes the settled x=1.0 into the authored template.
+        let (ep2, _) = run.swap_scene(&p2, "r2", "r3", PoseMode::BakeSettled).unwrap();
+        assert_eq!(ep2.tick, 4);
+        assert!((run.template().by_id("crate").unwrap().components.transform.translation[0] - 1.0).abs() < 1e-4);
+
+        // 3. SceneSwap with PoseMode::Authored snaps crate back to authored x=0.0.
+        let mut p3 = p2.clone();
+        p3.scene.entities[1].components.transform.translation = [0.0, 2.0, 0.0];
+        let (ep3, _) = run.swap_scene(&p3, "r3", "r4", PoseMode::Authored).unwrap();
+        assert_eq!(ep3.tick, 4);
+        assert!((run.state.play.as_ref().unwrap().poses["crate"].translation[0] - 0.0).abs() < 1e-4);
+
+        // 4. ProgramSwap hot-reloads gameplay script at tick 4; tick 5 runs new logic.
+        let s2 = "return { step(f) { return { state: { v: 99, t: f.tick }, actors: { crate: { translation: [5, 2, 0] } } } } }";
+        let mut p4 = p3.clone();
+        p4.scripts.insert(p4.game.rules.clone(), s2.into());
+        let c2 = crate::cook_rules(s2).unwrap();
+        let ep4 = run.reload_program(&p4, &c2, "r4", "r5").unwrap();
+        assert_eq!(ep4.tick, 4);
+        assert_eq!(ep4.kind.as_deref(), Some("program"));
+
+        // Invalid bytecode fails without corrupting the run.
+        let digest_before = run.state.digest();
+        assert!(run.reload_program(&p4, b"not valid psbc", "r5", "r6").is_err());
+        assert_eq!(run.state.digest(), digest_before);
+        assert_eq!(run.revision_at("r0"), "r5");
+
+        // Advancing from T=4 -> T=5 runs the newly reloaded script!
+        run.advance(1).unwrap();
+        assert_eq!(run.state.tick, 5);
+        assert_eq!(run.state.play.as_ref().unwrap().state["v"], json!(99));
+        assert!((run.state.play.as_ref().unwrap().poses["crate"].translation[0] - 5.0).abs() < 1e-4);
     }
 }

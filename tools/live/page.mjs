@@ -39,13 +39,15 @@ export function instrument() {
     postMessage(packet,...args){
       if(packet?.op==='frame'){
         motion=null
-        return super.postMessage({...packet,observedInput:seq},...args)
+        const liveEdit=globalThis.__liveEdit?.framePayload?.()
+        return super.postMessage({...packet,observedInput:seq,...(liveEdit?{liveEdit}:{})},...args)
       }
       return super.postMessage(packet,...args)
     }
     constructor(...args){
       super(...args)
       if(!String(args[0]).includes('runtime.mjs'))return
+      globalThis.__liveEdit?.attachWorker?.(this)
       this.addEventListener('message',e=>{
         const data=e.data
         if(data?.type==='statistics'){

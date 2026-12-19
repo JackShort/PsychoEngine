@@ -9,7 +9,7 @@ use world::Project;
 
 #[path="pack_reuse.rs"]
 mod reuse;
-pub(crate) use reuse::Previous;
+pub(crate) use reuse::{Previous, ReuseMode};
 #[path="pack_wire.rs"]
 mod wire;
 pub use wire::{WIRE_FORMAT,warm_player};

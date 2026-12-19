@@ -4,7 +4,7 @@ mod hud;
 #[path="run/levels.rs"]mod level_runtime;
 mod experiment;
 pub use experiment::{Locks,Intervention};
-pub use reload::{Epoch,InputChange,InputReceipt,InputReview,PendingInput};
+pub use reload::{Epoch,InputChange,InputReceipt,InputReview,PendingInput,PoseMode};
 use serde::{Serialize,Deserialize};
 use std::collections::{BTreeMap,VecDeque};
 use serde_json::{json,Value};
@@ -260,6 +260,7 @@ impl Run{
     fresh.advance(tick)?;
     Ok(fresh)
  }
+ pub fn template(&self)->&Project{&self.template}
  pub fn inspect(&self)->Value{
    let mut summary=self.state.summary();
    if let Some(level)=self.level_view(){summary["play"]["level"]=level}

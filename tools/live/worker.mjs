@@ -127,6 +127,7 @@ import * as observedPlayerTypes from './player.js'
     return task
   }
   const renderFrame=render
+  let liveFrozen=null
   const submit=globalThis.postMessage.bind(globalThis)
   const pending=new Set(),watch=new Set()
   const names=['visibility','shadowNear','shadowFar','indirect','forward','depthHistory','atmosphere','temporal','bloom','transfer']
@@ -333,10 +334,59 @@ render=async function(data){
       Object.assign(data.interface.viewport,panel.viewport)
       if(panel.events.length)data.interface.events.push(...panel.events.splice(0,16))
   }
+  const le=data?.liveEdit
+  let next=data
+  if(le?.paused){
+      if(!liveFrozen){
+        const tick=g.tick()
+        liveFrozen={tick,seconds:tick/60,alpha:1}
+      }
+      next={...data,speed:0,input:undefined,pulse:undefined,stopAtTick:g.tick(),
+        camera:le.camera??data.camera,menu:false}
+  }else if(liveFrozen){
+      liveFrozen=null
+      mustRefresh=true
+  }
   frameStart=time()
   requestTick=g.tick()
-  request=data;try{return await renderFrame(data)}finally{request=null}
+  request=next;try{return await renderFrame(next)}finally{request=null}
 }
+  if(typeof self!=='undefined'&&typeof self.onmessage==='function'){
+    const origMessage=self.onmessage
+    self.onmessage=e=>{
+      if(e.data?.op==='livePick'){
+        const {id,u,v,kind,shift}=e.data
+        const task=work.then(async()=>{
+          if(!renderer||suspended||typeof renderer.livePick!=='function'){
+            submit({type:'livePickResult',id,kind,shift,result:{hit:false,reason:'livePick unavailable'}})
+            return
+          }
+          const raw=JSON.parse(await renderer.livePick(g,u,v))
+          if(raw.entity&&source?.scene?.entities){
+            const ent=source.scene.entities.find(x=>x.id===raw.entity)
+            if(ent)raw.components=ent.components
+          }
+          submit({type:'livePickResult',id,kind,shift,result:raw})
+        })
+        work=task.catch(()=>{})
+        return
+      }
+      return origMessage(e)
+    }
+  }
+  globalThis.__livePick=(u,v)=>{
+    const task=work.then(async()=>{
+      if(!renderer||suspended||typeof renderer.livePick!=='function')return {hit:false,reason:'livePick unavailable'}
+      const raw=JSON.parse(await renderer.livePick(g,u,v))
+      if(raw.entity&&source?.scene?.entities){
+        const ent=source.scene.entities.find(x=>x.id===raw.entity)
+        if(ent)raw.components=ent.components
+      }
+      return raw
+    })
+    work=task.catch(()=>{})
+    return task
+  }
   for(const type of renderTypes){
   const original=type.prototype.draw
   type.prototype.draw=function(game,text){
@@ -360,6 +410,15 @@ render=async function(data){
         text=JSON.stringify({...camera,measureDraw:choice})
       }catch(e){declined=String(e)}
       break
+    }
+    if(request?.liveEdit?.liveView?.active){
+      const cam=JSON.parse(text)
+      cam.liveView=request.liveEdit.liveView
+      if(liveFrozen){
+        cam.seconds=liveFrozen.seconds
+        cam.alpha=liveFrozen.alpha
+      }
+      text=JSON.stringify(cam)
     }
     const ok=original.call(this,game,text)
     if(!ok||!request)return ok

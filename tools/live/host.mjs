@@ -5,14 +5,19 @@ import {installCoverageProbe} from './coverage.mjs'
 import {feel} from './feel.mjs'
 import {profileWindow} from './window.mjs'
 import {instrument} from './page.mjs'
-import {installModelHooks,swapModels} from './swap.mjs'
+import {installLiveEdit} from './edit.mjs'
+import {installStudio} from './studio.mjs'
+import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import net from 'node:net'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createHash} from 'node:crypto'
+const execFileAsync=promisify(execFile)
 
 const config=JSON.parse(process.argv[2]?await fs.readFile(process.argv[2],'utf8'):
   await (async()=>{let s='';for await(const chunk of process.stdin)s+=chunk;return s})())
@@ -36,6 +41,10 @@ if(config.profile)await page.addInitScript(profile=>{
   localStorage.setItem('banner-preferences',JSON.stringify({profile}))
 },config.profile)
 await page.addInitScript(instrument)
+if(config.editable){
+  await page.addInitScript(installLiveEdit,{build,revision:config.revision||null})
+  await page.addInitScript(installStudio)
+}
 await page.addInitScript(installUI)
 const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installCoverageProbe.toString()+')()\n;('+installModelHooks.toString()+')()\n'
 for(const name of ['main.mjs','runtime.mjs']){
@@ -56,7 +65,8 @@ try{
 }
 const worker=page.workers().find(w=>w.url().endsWith('/runtime.mjs'))
 if(!worker)throw Error('Rendering worker not found')
-const status=()=>page.evaluate(()=>globalThis.__surfaceSession.status())
+worker.on('console',m=>{if(['warning','error'].includes(m.type())&&errors.length<20)errors.push('worker: '+m.text().slice(0,640))})
+const status=()=>page.evaluate(()=>({...globalThis.__surfaceSession.status(),failure:globalThis.__observePage?.()?.failure||null}))
 const bounds=(v,lo,hi,base)=>Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):base
 const watching=new Map()
 let closed=false,heartbeat=Date.now()
@@ -258,20 +268,240 @@ async function swapPlugin(a){
 }
 const receipts=new Map()
 let controls=Promise.resolve()
+let liveBuild=build,liveRevision=config.revision||null,studioSeq=0
+const undoStack=[],redoStack=[]
+async function runPe(op,args){
+  if(!config.engineBin||!config.session)throw Error('Live studio broker unavailable')
+  const argv=['--actor',config.actor||'local','--session',config.session,op,JSON.stringify(args)]
+  const {stdout}=await execFileAsync(config.engineBin,argv,{maxBuffer:8*1024*1024})
+  const parsed=JSON.parse(stdout)
+  if(parsed?.ok===false||parsed?.error)throw Error(parsed.message||parsed.error?.message||JSON.stringify(parsed))
+  return parsed
+}
+async function readBuildManifest(root){
+  const bytes=await fs.readFile(path.join(root,'manifest.json'))
+  return {sha256:createHash('sha256').update(bytes).digest('hex'),json:JSON.parse(bytes)}
+}
+async function buildAndSwapRevision(nextRev,poseMode='preserve'){
+  const key='studio-'+Date.now()+'-'+(++studioSeq)
+  const job=await runPe('build.create',{revision:nextRev,requestKey:key+'-b'})
+  const waited=await runPe('job.wait',{job:job.id,timeoutMs:120000})
+  if(waited.state!=='succeeded')throw Error(waited.result?.error?.message||'Dev build failed')
+  const nextBuild=waited.result.build
+  const prevRoot=path.join(config.projectRoot,'.engine','builds',liveBuild)
+  const buildRoot=path.join(config.projectRoot,'.engine','builds',nextBuild)
+  const [prevM,nextM]=await Promise.all([readBuildManifest(prevRoot),readBuildManifest(buildRoot)])
+  const pf=prevM.json.files||{},nf=nextM.json.files||{}
+  const sceneChanged=nf['world.json']?.sha256!==pf['world.json']?.sha256
+    ||nf['scenery.json']?.sha256!==pf['scenery.json']?.sha256
+    ||nf['scenery/foundation.mesh']?.sha256!==pf['scenery/foundation.mesh']?.sha256
+  if(sceneChanged){
+    await swapScene(page,worker,server.url,{
+      root:buildRoot,
+      fromBuild:liveBuild,
+      sceneBuild:nextBuild,
+      fromRevision:liveRevision||'',
+      sceneRevision:nextRev,
+      manifestSha256:nextM.sha256,
+      poseMode,
+    })
+  }
+  const nextCode=nf['orders.psbc']
+  if(nextCode&&nextCode.sha256!==pf['orders.psbc']?.sha256&&nf['world.json']){
+    await swapProgram(worker,{
+      fromBuild:liveBuild,
+      programBuild:nextBuild,
+      fromRevision:liveRevision||'',
+      programRevision:nextRev,
+      world:path.join(buildRoot,nf['world.json'].path),
+      worldSha256:nf['world.json'].sha256,
+      code:path.join(buildRoot,nextCode.path),
+      codeSha256:nextCode.sha256,
+    })
+  }
+  liveBuild=nextBuild
+  liveRevision=nextRev
+  return {ok:true,revision:nextRev,build:nextBuild}
+}
+if(config.editable&&config.controls){
+  await page.exposeFunction('__peStudioAction',async req=>{
+    try{
+      if(req?.op==='describeParams'){
+        return await worker.evaluate(()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}'))
+      }
+      if(req?.op==='paramPreview'){
+        return await worker.evaluate(plan=>globalThis.__applyParams(plan),{values:req.values||{},preview:true})
+      }
+      if(!config.engineBin||!config.session||!config.projectRoot){
+        return {error:'No engine session attached for commits'}
+      }
+      if(req?.op==='patch'){
+        const head=(await runPe('session.attach',{})).revision
+        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],requestKey:'studio-patch-'+Date.now()+'-'+(++studioSeq)})
+        const applied=await buildAndSwapRevision(patched.revision,req.poseMode||'preserve')
+        undoStack.push({fromRev:head,toRev:patched.revision})
+        redoStack.length=0
+        return applied
+      }
+      if(req?.op==='bakePose'){
+        const ops=await worker.evaluate(()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]'))
+        if(!ops.length)return {ok:true,count:0}
+        const head=(await runPe('session.attach',{})).revision
+        const patched=await runPe('scene.patch',{base:head,ops,requestKey:'studio-bake-'+Date.now()+'-'+(++studioSeq)})
+        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled')
+        undoStack.push({fromRev:head,toRev:patched.revision})
+        redoStack.length=0
+        return {...applied,count:ops.length}
+      }
+      if(req?.op==='undo'){
+        const head=(await runPe('session.attach',{})).revision
+        const entry=undoStack.pop()
+        const target=entry?.toRev||head
+        const reverted=await runPe('revision.revert',{base:head,revision:target,requestKey:'studio-undo-'+Date.now()+'-'+(++studioSeq)})
+        const applied=await buildAndSwapRevision(reverted.revision,'preserve')
+        redoStack.push({revertRev:reverted.revision})
+        return applied
+      }
+      if(req?.op==='redo'){
+        const entry=redoStack.pop()
+        if(!entry)return {error:'Nothing to redo'}
+        const head=(await runPe('session.attach',{})).revision
+        const reapplied=await runPe('revision.revert',{base:head,revision:entry.revertRev,requestKey:'studio-redo-'+Date.now()+'-'+(++studioSeq)})
+        const applied=await buildAndSwapRevision(reapplied.revision,'preserve')
+        undoStack.push({fromRev:head,toRev:reapplied.revision})
+        return applied
+      }
+      return {error:'Unknown studio action'}
+    }catch(e){
+      return {error:String(e?.message||e)}
+    }
+  })
+}
 async function dispatch({op,args:a={},token}){
   if(token!==config.token)throw Error('Connection refused')
   heartbeat=Date.now()
   switch(op){
-    case 'pluginSwap':case 'modelSwap':{
+    case 'pluginSwap':case 'modelSwap':case 'sceneSwap':case 'materialSwap':case 'programSwap':{
       if(!config.controls||!a.requestKey)throw Error('A control attachment is required')
       if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
-      const task=controls.then(()=>op==='pluginSwap'?swapPlugin(a):swapModels(page,worker,server.url,a))
+      const runSwap=async()=>{
+        let res
+        if(op==='pluginSwap')res=await swapPlugin(a)
+        else if(op==='modelSwap')res=await swapModels(page,worker,server.url,a)
+        else if(op==='sceneSwap')res=await swapScene(page,worker,server.url,a)
+        else if(op==='materialSwap')res=await swapMaterials(page,worker,server.url,a)
+        else res=await swapProgram(worker,a)
+        if(res?.sceneBuild){liveBuild=res.sceneBuild;liveRevision=res.sceneRevision||liveRevision}
+        else if(res?.modelBuild){liveBuild=res.modelBuild;liveRevision=res.modelRevision||liveRevision}
+        else if(res?.materialBuild){liveBuild=res.materialBuild;liveRevision=res.materialRevision||liveRevision}
+        else if(res?.programBuild){liveBuild=res.programBuild;liveRevision=res.programRevision||liveRevision}
+        return res
+      }
+      const task=controls.then(runSwap)
       controls=task.catch(()=>{})
       receipts.set(a.requestKey,task)
       if(receipts.size>512)receipts.delete(receipts.keys().next().value)
       return task
     }
-    case 'status':return {...await status(),errors}
+    case 'selection':{
+      const edit=await page.evaluate(()=>globalThis.__liveEdit?.state()??null)
+      const st=await status()
+      const base={
+        editable:!!config.editable,
+        liveBuild,
+        liveRevision,
+        paused:!!edit?.paused,
+        tick:edit?.tick??st.tick??0,
+        frame:edit?.frame??st.frame??0,
+        gpuFrame:edit?.gpuFrame??0,
+        viewMode:edit?.viewMode??'presented',
+        overlays:edit?.overlays??[],
+        xray:!!edit?.xray,
+        isolate:!!edit?.isolate,
+        camera:edit?.camera??null,
+        selection:edit?.selection??[],
+        hover:edit?.hover??null,
+      }
+      if(!base.camera){
+        const q=await inspect({parts:['camera']},false)
+        base.camera={eye:q.camera?.eye,target:q.camera?.target,fov:q.camera?.fov??50}
+        base.tick=q.stamp?.tick??base.tick
+        base.frame=q.stamp?.frame??base.frame
+        base.gpuFrame=q.stamp?.gpuFrame??base.gpuFrame
+      }
+      if(a.capture){
+        const shot=await inspect({parts:['camera']},true)
+        let png=shot.png
+        if(a.annotate&&base.selection.length){
+          png=await page.evaluate(async({b64,selection,matrix,width,height})=>{
+            const bytes=Uint8Array.from(atob(b64),c=>c.charCodeAt(0))
+            const bmp=await createImageBitmap(new Blob([bytes],{type:'image/png'}))
+            const c=new OffscreenCanvas(bmp.width,bmp.height)
+            const ctx=c.getContext('2d')
+            ctx.drawImage(bmp,0,0)
+            ctx.font='600 13px ui-monospace, SFMono-Regular, Menlo, monospace'
+            for(const [idx,item] of selection.entries()){
+              let px=null,py=null
+              if(Array.isArray(item.worldPos)&&Array.isArray(matrix)&&matrix.length===16){
+                const [x,y,z]=item.worldPos
+                const m=matrix
+                const cx=m[0]*x+m[4]*y+m[8]*z+m[12]
+                const cy=m[1]*x+m[5]*y+m[9]*z+m[13]
+                const cw=m[3]*x+m[7]*y+m[11]*z+m[15]
+                if(cw>1e-5){px=(cx/cw*0.5+0.5)*c.width;py=(0.5-cy/cw*0.5)*c.height}
+              }
+              if(px==null&&Array.isArray(item.pixel)){
+                px=item.pixel[0]*(c.width/(width||c.width))
+                py=item.pixel[1]*(c.height/(height||c.height))
+              }
+              if(px==null)continue
+              ctx.strokeStyle='#38e8ff'
+              ctx.lineWidth=2
+              ctx.beginPath()
+              ctx.arc(px,py,11,0,Math.PI*2)
+              ctx.stroke()
+              const label=(idx+1)+': '+(item.entity||('#'+item.tag))+(item.material?' ['+item.material+']':'')
+              const tw=ctx.measureText(label).width+10
+              const lx=Math.min(c.width-tw-4,Math.max(4,px+14))
+              const ly=Math.min(c.height-22,Math.max(4,py-12))
+              ctx.fillStyle='rgba(10,16,26,0.86)'
+              ctx.fillRect(lx,ly,tw,20)
+              ctx.strokeRect(lx,ly,tw,20)
+              ctx.fillStyle='#e6fbff'
+              ctx.fillText(label,lx+5,ly+14)
+            }
+            const out=await c.convertToBlob({type:'image/png'})
+            const ab=new Uint8Array(await out.arrayBuffer())
+            let s=''
+            for(let i=0;i<ab.length;i+=8192)s+=String.fromCharCode(...ab.subarray(i,i+8192))
+            return btoa(s)
+          },{b64:shot.png,selection:base.selection,matrix:shot.camera?.viewProjection||edit?.matrix,width:shot.width,height:shot.height})
+        }
+        base.png=png
+        base.width=shot.width
+        base.height=shot.height
+        base.annotated=Boolean(a.annotate&&base.selection.length)
+      }
+      return base
+    }
+    case 'edit':{
+      if(!config.controls||!config.editable)throw Error('Live editing requires editable and controls at launch')
+      return page.evaluate(async cmd=>{
+        const e=globalThis.__liveEdit
+        if(!e)throw Error('Live edit controller unavailable')
+        if(cmd.paused!==undefined)e.toggle(cmd.paused)
+        if(cmd.viewMode!==undefined)e.setMode(cmd.viewMode)
+        if(Array.isArray(cmd.overlays))e.setOverlays(cmd.overlays)
+        if(cmd.xray!==undefined)e.setXray(cmd.xray)
+        if(cmd.isolate!==undefined)e.setIsolate(cmd.isolate)
+        if(cmd.camera)e.setCamera(cmd.camera)
+        if(cmd.clearSelection)e.clearSelection()
+        if(cmd.pick)await e.pick(cmd.pick.u,cmd.pick.v,{select:!!cmd.pick.select,shift:!!cmd.pick.shift})
+        if(cmd.frameSelection)e.frameSelection()
+        return e.state()
+      },a)
+    }
+    case 'status':return {...await status(),editable:!!config.editable,errors}
     case 'query':case 'capture':return inspect(a,op==='capture')
     case 'captureClip':return captureClip(a)
     case 'audio':case 'audioCapture':case 'audition':return gameAudio(op,a)

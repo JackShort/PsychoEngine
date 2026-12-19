@@ -84,7 +84,7 @@ impl Host {
         stream.write_all(&msg)?;
         stream.write_all(b"\n")?;
         let mut bytes = vec![];
-        let cap = if op == "capture" {
+        let cap = if matches!(op, "capture" | "selection") {
             32 * 1024 * 1024
         } else {
             6 * 1024 * 1024
@@ -121,7 +121,7 @@ impl Host {
         Ok(data)
     }
 }
-fn launch(db: &Db, h: &Host, a: &Value, mut command: Command) -> Result<Value> {
+fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Result<Value> {
     let root = jobs::locate(db, &h.build)?;
     let dir = h.socket.parent().context("Missing local runtime folder")?;
     #[cfg(unix)]
@@ -131,7 +131,16 @@ fn launch(db: &Db, h: &Host, a: &Value, mut command: Command) -> Result<Value> {
     }
     #[cfg(not(unix))]
     fs::create_dir(dir)?;
-    let config = json!({"root":root,"build":h.build,"instance":h.instance,"controls":h.controls,
+    let editable = a.flag("editable");
+    let engine_bin = (editable && h.controls)
+        .then(|| std::env::current_exe().ok())
+        .flatten();
+    let config = json!({"root":root,"build":h.build,"instance":h.instance,"revision":h.revision,"controls":h.controls,
+        "editable":editable,
+        "projectRoot": if editable && h.controls { json!(db.root) } else { Value::Null },
+        "session": if editable && h.controls { json!(h.owner) } else { Value::Null },
+        "actor": if editable && h.controls { json!(s.actor) } else { Value::Null },
+        "engineBin": engine_bin,
         "socket":h.socket,"token":h.channel,"width":a.int("width",1280)?.clamp(320,2560),
         "height":a.int("height",720)?.clamp(240,1600),"visible":a.flag("visible"),"profile":a.opt("profile"),
         "idleMs":a.int("idleMs",1800000)?.clamp(60000,86400000)});
@@ -202,11 +211,11 @@ fn open(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             ],
         )?;
         created = true;
-        Ok(json!({"instance":name,"build":build,"revision":rev,"controls":a.flag("controls")}))
+        Ok(json!({"instance":name,"build":build,"revision":rev,"controls":a.flag("controls"),"editable":a.flag("editable")}))
     })?;
     let h = Host::get(db, s, out.text("instance")?)?;
     let status = if created {
-        let res = launch(db, &h, a, command);
+        let res = launch(db, s, &h, a, command);
         let state = if res.is_ok() { "running" } else { "failed" };
         db.sql.execute(
             "update development_games set state=? where id=?",
@@ -825,6 +834,63 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
     let (h, access) = associated(db, s, key)?;
     match op {
         "audio" | "audioCapture" | "audition" => audio::dispatch(db,s,&h,&access,name,op,a),
+        "selection" => {
+            let mut result = h.request("selection", a)?;
+            if let Some(lb) = result.opt("liveBuild").map(str::to_owned) {
+                result["build"] = json!(lb);
+            }
+            if let Some(lr) = result.opt("liveRevision").map(str::to_owned) {
+                result["revision"] = json!(lr);
+            }
+            if let Ok(project) = store::read(&db.sql, &s.head)
+                && let Some(rows) = result.get_mut("selection").and_then(Value::as_array_mut)
+            {
+                for row in rows {
+                    if let Some(eid) = row.opt("entity").map(str::to_owned)
+                        && let Some(ent) = project.by_id(&eid)
+                    {
+                        row["components"] = serde_json::to_value(&ent.components)?;
+                    }
+                }
+            }
+            result["headRevision"] = json!(s.head);
+            if a.flag("capture")
+                && let Some(b64) = result.as_object_mut().and_then(|o| o.remove("png"))
+                && let Some(text) = b64.as_str()
+            {
+                let bytes = STANDARD.decode(text)?;
+                ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "invalid selection capture");
+                let meta = json!({
+                    "source": "WebGPU live selection",
+                    "instance": h.instance,
+                    "build": h.build,
+                    "revision": s.head,
+                    "tick": result["tick"],
+                    "frame": result["frame"],
+                    "viewMode": result["viewMode"],
+                    "overlays": result["overlays"],
+                    "annotated": result["annotated"],
+                    "width": result["width"],
+                    "height": result["height"],
+                });
+                let (artifact, path) = retain_preview_file(db, &h.revision, "image/png", &bytes, meta)?;
+                let thumb = make_thumbnail(db, &h.revision, &bytes, artifact.text("id")?)?;
+                result["artifact"] = artifact;
+                result["previews"] = json!([path]);
+                result["thumbnails"] = json!([thumb["id"]]);
+            }
+            Ok(result)
+        }
+        "edit" => {
+            if access != "control" || !h.controls {
+                return fault(
+                    "runtime_read_only",
+                    "Live editing requires an opted-in control attachment",
+                    json!({}),
+                );
+            }
+            h.request("edit", a)
+        }
         "query" | "ui" | "poll" | "feel" | "window" => inspect(db, &h, op, a),
         "capture" | "trace" => {
             let result = inspect(db, &h, op, a)?;
@@ -942,7 +1008,7 @@ pub(crate) fn intervene(
     ensure!(
         matches!(
             op,
-            "modelSwap" | "uiSwap" | "pluginSwap" | "paramSwap" | "gpuSwap" | "resourceSwap" | "environmentSwap"
+            "modelSwap" | "sceneSwap" | "materialSwap" | "programSwap" | "uiSwap" | "pluginSwap" | "paramSwap" | "gpuSwap" | "resourceSwap" | "environmentSwap"
         ),
         "unsupported runtime replacement"
     );

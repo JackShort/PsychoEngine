@@ -30,3 +30,33 @@ pub fn image_formation() -> String {
     ]
     .join("\n")
 }
+
+#[cfg(test)]
+mod live_shader_tests {
+    use super::*;
+
+    fn validate_wgsl(name: &str, wgsl: &str) {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .unwrap_or_else(|e| panic!("{name} WGSL parse error:\n{}", e.emit_to_string(wgsl)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} WGSL validation error:\n{}", e.emit_to_string(wgsl)));
+    }
+
+    #[test]
+    fn live_diagnostic_shaders_parse_and_validate() {
+        let present = include_str!("shaders/diagnostic_live_present.wgsl");
+        validate_wgsl("diagnostic_live_present.wgsl", present);
+        let forward = [
+            include_str!("shaders/main.wgsl"),
+            include_str!("shaders/diagnostic_live.wgsl"),
+        ]
+        .join("\n");
+        let linked = link(&forward, true);
+        validate_wgsl("diagnostic_live.wgsl", &linked);
+    }
+}

@@ -77,6 +77,18 @@ impl Sketch {
         }
         result
     }
+    pub fn upload_all(&self, d: &Device) -> Option<(Buffer, u32)> {
+        let mut all = Vec::new();
+        for rows in self.layers.values() {
+            all.extend_from_slice(rows);
+        }
+        if all.is_empty() {
+            return None;
+        }
+        let count = all.len().min(MAX_LINES * 4) as u32;
+        let buffer = upload(d, "live diagnostic strokes", w::BufferUsages::STORAGE, &all[..count as usize]);
+        Some((buffer, count))
+    }
     pub async fn render(
         &self,
         r: &Renderer,

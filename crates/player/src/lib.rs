@@ -235,6 +235,28 @@ impl Game{
     pub fn timings(&mut self)->Vec<f32>{std::mem::take(&mut self.metrics)}
     pub fn tick(&self)->u32{self.run.state.tick}
     pub fn edition(&self)->String{self.run.revision_at(&self.base_revision).to_owned()}
+    #[wasm_bindgen(js_name=settledPoseOps)]
+    pub fn settled_pose_ops(&self)->String{
+        serde_json::to_string(&self.run.settled_pose_ops()).unwrap_or_else(|_|"[]".into())
+    }
+    #[wasm_bindgen(js_name=swapScene)]
+    pub fn swap_scene(&mut self,project_json:&str,from_rev:&str,to_rev:&str,pose_mode:&str)->JsResult<String>{
+        let next_project:Project=world::parse_json(project_json).map_err(err)?;
+        let mode=world::PoseMode::parse(pose_mode).map_err(err)?;
+        let (epoch,baked_ops)=self.run.swap_scene(&next_project,from_rev,to_rev,mode).map_err(err)?;
+        self.project=self.run.template().clone();
+        self.renderer_epoch=scene_epoch();
+        self.sync_level()?;
+        Ok(json!({"tick":self.tick(),"epoch":epoch,"poseMode":mode,"bakedOps":baked_ops}).to_string())
+    }
+    #[wasm_bindgen(js_name=reloadProgram)]
+    pub fn reload_program(&mut self,project_json:&str,code:&[u8],from_rev:&str,to_rev:&str)->JsResult<String>{
+        let next_project:Project=world::parse_json(project_json).map_err(err)?;
+        let epoch=self.run.reload_program(&next_project,code,from_rev,to_rev).map_err(err)?;
+        self.project=self.run.template().clone();
+        self.sync_level()?;
+        Ok(json!({"tick":self.tick(),"epoch":epoch}).to_string())
+    }
     pub fn horizon(&self)->u32{self.run.horizon}
     pub fn ended(&self)->bool{self.run.state.result.is_some()}
     pub fn seat(&self)->u8{self.run.state.player}

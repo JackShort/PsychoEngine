@@ -128,7 +128,7 @@ fn previous_build(db:&Db)->Option<pack::Previous>{
     let (root,bytes)=manifest(db,&id).ok()?;
     let manifest:Value=serde_json::from_slice(&bytes).ok()?;
     if manifest["build"]!=id||manifest["wire"]!=pack::WIRE_FORMAT{return None}
-    Some(pack::Previous{root,manifest})
+    Some(pack::Previous{root,manifest,mode:pack::ReuseMode::DevImmutable})
 }
 fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
     let (rev,args,operation):(String,String,String)=db.sql.query_row("select revision,args,operation from jobs where id=? and session=? and state='running' and lease=?",

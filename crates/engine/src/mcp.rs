@@ -304,6 +304,8 @@ impl Bridge {
                     | "render_sweep"
                     | "runtime.capture"
                     | "runtime_capture"
+                    | "runtime.selection"
+                    | "runtime_selection"
                     | "script.run"
                     | "script_run"
                     | "job.wait"
