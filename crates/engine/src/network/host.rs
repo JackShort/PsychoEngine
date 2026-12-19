@@ -68,6 +68,16 @@ pub trait HostTransport {
     fn push(&mut self, _invitation: &str, _reply: HostReply) -> bool {
         false
     }
+    /// Push a tick delta that the client can afford to miss: it names the
+    /// interval it covers, and a client that sees a gap asks again on the
+    /// reliable channel. A transport without datagrams sends it reliably.
+    fn push_unreliable(&mut self, invitation: &str, reply: HostReply) -> bool {
+        self.push(invitation, reply)
+    }
+    /// Where browsers open a datagram session, if this transport has one.
+    fn datagram_address(&self) -> Option<Value> {
+        None
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +117,9 @@ pub(super) struct Startup {
     public_url: Option<String>,
     #[serde(default)]
     allow_origins: Vec<String>,
+    /// Diagnostic loss in percent when the listener has a datagram port.
+    #[serde(default)]
+    datagram: Option<u32>,
     #[serde(default)]
     relay: Option<String>,
     #[serde(default)]
@@ -134,6 +147,7 @@ struct Endpoint {
     allow_origins: Vec<String>,
     relay: Option<String>,
     relay_token: Option<String>,
+    datagram: Option<u32>,
 }
 impl Endpoint {
     fn read(a: &Value, default: &str) -> Result<Self> {
@@ -165,9 +179,24 @@ impl Endpoint {
                 allow_origins.push(origin.to_owned());
             }
         }
+        // Datagrams ride next to the direct WebSocket listener. A relay
+        // forwards WebSocket frames only.
+        let datagram = if a.flag("datagram") {
+            ensure!(transport == "ws", "datagram needs the ws transport");
+            let loss = a.int("datagramLoss", 0)?;
+            ensure!(loss <= 90, "datagramLoss is 0 to 90 percent");
+            Some(loss)
+        } else {
+            ensure!(
+                a.get("datagramLoss").is_none(),
+                "datagramLoss needs datagram:true"
+            );
+            None
+        };
         Ok(Self {
             transport,
             ttl,
+            datagram,
             bind: a.opt("bind").map(str::to_owned),
             public_url: a.opt("publicUrl").map(str::to_owned),
             allow_origins,
@@ -307,6 +336,7 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         allow_origins: endpoint.allow_origins,
         relay: endpoint.relay,
         relay_token: endpoint.relay_token,
+        datagram: endpoint.datagram,
         lobby: lobby_cfg,
         seats,
         standby_key,
@@ -351,6 +381,7 @@ pub(super) fn standby_settings(db: &Db, s: &Session, a: &Value) -> Result<Startu
         allow_origins: endpoint.allow_origins,
         relay: endpoint.relay,
         relay_token: endpoint.relay_token,
+        datagram: endpoint.datagram,
         lobby: lobby::LobbyConfig::default(),
         seats: Vec::new(),
         // A standby that takes over can be followed in turn.
@@ -581,6 +612,17 @@ fn peer_message<T: HostTransport>(
     }
 }
 
+/// The part of a clock a client must not miss: which interval it is and
+/// whether it runs. The tick it has reached is in every delta anyway.
+fn clock_phase(clock: &Value) -> [&Value; 4] {
+    [
+        &clock["id"],
+        &clock["state"],
+        &clock["targetTick"],
+        &clock["reason"],
+    ]
+}
+
 fn push_updates<T: HostTransport>(
     db: &Db,
     network: &Network,
@@ -616,7 +658,17 @@ fn push_updates<T: HostTransport>(
         };
         delta["clock"] = clock.clone();
         delta["network"] = json!(network.id);
-        if adapter.push(&seat.key, HostReply::json(200, delta)) {
+        // A delta that also reports a clock starting, stopping or ending
+        // goes reliably: it may be the last one for a while, and nothing
+        // later would reveal its loss.
+        let reply = HostReply::json(200, delta);
+        let turned = seat.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
+        let sent = if turned {
+            adapter.push(&seat.key, reply)
+        } else {
+            adapter.push_unreliable(&seat.key, reply)
+        };
+        if sent {
             seat.synced_tick = Some(confirmed);
             seat.synced_clock = Some(clock.clone());
         }
@@ -645,7 +697,14 @@ fn push_updates<T: HostTransport>(
         delta["clock"] = clock.clone();
         delta["network"] = json!(network.id);
         delta["name"] = json!(spec.name);
-        if adapter.push(&spec.key, HostReply::json(200, delta)) {
+        let reply = HostReply::json(200, delta);
+        let turned = spec.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
+        let sent = if turned {
+            adapter.push(&spec.key, reply)
+        } else {
+            adapter.push_unreliable(&spec.key, reply)
+        };
+        if sent {
             spec.synced_tick = Some(server_tick);
             spec.synced_clock = Some(clock.clone());
             spec.last_actors = actors;
@@ -1015,6 +1074,9 @@ pub(super) fn drive<T: HostTransport>(
     if let Some(room) = adapter.room_id() {
         result["room"] = json!(room);
     }
+    if let Some(datagram) = adapter.datagram_address() {
+        result["datagram"] = datagram;
+    }
     if lobby.config.enabled {
         result["lobby"] = json!(true);
         result["maxSpectators"] = json!(lobby.config.max_spectators);
@@ -1175,13 +1237,14 @@ pub fn serve() -> Result<()> {
             drive(init, http, ready)
         }
         "ws" => {
-            let ws = ws::WsHost::new(
+            let ws = ws::WsHost::open(
                 &init.path,
                 init.bind.as_deref(),
                 init.public_url.as_deref(),
                 init.allow_origins.clone(),
                 lobby_enabled,
                 spectators_enabled,
+                init.datagram.map(|loss| ws::Datagrams { loss }),
             )?;
             launch(init, ws, ready)
         }

@@ -6,6 +6,9 @@
 //   2) host migration: the host process is killed and a standby engine
 //      process in a second copy of the project continues the room
 //   3) closing a room ends its standby instead of triggering a takeover
+//   4) the datagram transport: two players in headless Chromium play over
+//      WebTransport, once on a clean path and once with 30% of all datagrams
+//      dropped. This part needs Playwright and a Chromium (see README).
 import assert from 'node:assert/strict'
 import {spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -359,6 +362,101 @@ async function closingEndsTheStandby(ctx, standby) {
   probe.close()
 }
 
+async function datagrams(ctx, browser, loss) {
+  const seats = [{axes: ['moveX']}, {axes: ['moveY']}]
+  const room = ctx.write('network.open', {build: ctx.build, seed: 9, snapshotTicks: 1, maxPrediction: 12, seats})
+  const rel = `dist/depth-${randomUUID().slice(0, 8)}`
+  ctx.write('network.export', {network: room.network, path: rel})
+  for (const [seat, client] of ['alice', 'bob'].entries())
+    ctx.write('network.join', {network: room.network, client, seat, handshake: room.handshake})
+  ctx.write('network.listen', {network: room.network, clients: ['alice', 'bob'], transport: 'relay',
+    relay: 'ws://127.0.0.1:9/', datagram: true}, /datagram needs the ws transport/)
+  const host = ctx.write('network.listen', {
+    network: room.network, clients: ['alice', 'bob'], transport: 'ws', bind: '127.0.0.1:0',
+    package: rel, datagram: true, ...(loss ? {datagramLoss: loss} : {}), ttlSeconds: 120,
+  })
+  assert.match(host.datagram.url, /^https:\/\/127\.0\.0\.1:\d+\/.+\/wt$/)
+  assert.equal(host.datagram.certificateHashes.length, 1)
+
+  const page = await browser.newPage()
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    // Any same-origin document will do: the page only imports the client.
+    await page.goto(host.url + 'transport.json')
+    const opened = await page.evaluate(async ({invitations, handshake}) => {
+      const info = await (await fetch('./transport.json')).json()
+      const {NetworkPeer} = await import('./network.mjs')
+      const connect = key => NetworkPeer.connect(key, handshake,
+        {transport: 'ws', wsUrl: './ws', datagram: info.datagram, remoteAssets: true})
+      const [alice, bob] = await Promise.all([connect(invitations.alice), connect(invitations.bob)])
+      globalThis.peers = {alice, bob}
+      const end = performance.now() + 10000
+      while (performance.now() < end && !(alice.traffic.datagram && bob.traffic.datagram))
+        await new Promise(resolve => setTimeout(resolve, 25))
+      return {offered: info.datagram, alice: alice.traffic, bob: bob.traffic}
+    }, {invitations: host.invitations, handshake: host.handshake})
+    assert.deepEqual(opened.offered, host.datagram)
+    assert.ok(opened.alice.datagram && opened.bob.datagram,
+      `both players hold a datagram session: ${JSON.stringify(opened.alice)}`)
+
+    ctx.write('network.play', {network: room.network, listener: host.listener, ticks: 480})
+    const played = await page.evaluate(async () => {
+      const {alice, bob} = globalThis.peers
+      const end = performance.now() + 30000
+      let sent = 0
+      while ((alice.tick < 480 || bob.tick < 480 || sent < 40) && performance.now() < end) {
+        if (sent < 40) {
+          await Promise.all([alice.send({moveX: (sent % 5) / 10}), bob.send({moveY: -(sent % 3) / 10})])
+          sent++
+        }
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      const [a, b] = [await alice.sync(), await bob.sync()]
+      return {sent, a, b}
+    })
+    const {sent, a, b} = played
+    assert.equal(sent, 40)
+    assert.deepEqual([a.tick, b.tick], [480, 480])
+    assert.equal(a.digest, b.digest)
+    // Every input was applied exactly once, whichever path carried it and
+    // however many copies arrived.
+    assert.deepEqual([a.ack, b.ack, a.pending, b.pending], [40, 40, 0, 0])
+    for (const traffic of [a.traffic, b.traffic]) {
+      assert.ok(traffic.datagramsSent >= 40, JSON.stringify(traffic))
+      assert.ok(traffic.datagramPushes > 0, JSON.stringify(traffic))
+    }
+    const fallbacks = a.traffic.datagramFallbacks + b.traffic.datagramFallbacks
+    if (loss) assert.ok(fallbacks > 0, 'lost input datagrams were sent again on the socket')
+    else assert.ok(fallbacks < 40, `a clean path answers most input by datagram (${fallbacks} of 80 fell back)`)
+    assert.deepEqual(errors, [])
+
+    // The journal replays to the same world: this command reloads the room
+    // from it and checks the digest. Its sums hold every input once.
+    const server = ctx.read('network.inspect', {network: room.network, fields: ['/play/state/ticks']})
+    assert.equal(server.tick, 480)
+    assert.equal(server.fields['/play/state/ticks'].value, 480)
+    assert.equal(ctx.read('network.compare', {network: room.network}).converged, true)
+    console.log(`   ${loss}% loss: tick 480, one digest, ${a.traffic.datagramPushes + b.traffic.datagramPushes} pushes by datagram, ` +
+      `${fallbacks} of 80 inputs repeated on the socket, ${a.corrections + b.corrections} corrections`)
+  } finally {
+    await page.close().catch(() => {})
+    ctx.write('network.close', {network: room.network})
+  }
+}
+
+async function datagramTransport(ctx) {
+  console.log('4) Datagram transport over WebTransport in Chromium...')
+  const {openGPU} = await import('./harness.mjs')
+  const browser = await openGPU()
+  try {
+    await datagrams(ctx, browser, 0)
+    await datagrams(ctx, browser, 30)
+  } finally {
+    await browser.close().catch(() => {})
+  }
+}
+
 try {
   const ctx = createArena()
   // A second machine holds the same project and so the same sealed build.
@@ -369,6 +467,7 @@ try {
   if (wanted('seats')) await sixteenSeats(ctx)
   if (wanted('migration')) await hostMigration(ctx, standby)
   if (wanted('close')) await closingEndsTheStandby(ctx, standby)
+  if (wanted('datagram')) await datagramTransport(ctx)
   console.log('ALL ROOM DEPTH TESTS PASSED.')
 } finally {
   for (const close of closers) {

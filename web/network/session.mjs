@@ -51,7 +51,7 @@ async function copyShareLink(btn){
 function connectOptions(endpointOverride=''){
   const ep=(endpointOverride||activeEndpoint||el('endpoint')?.value||el('lobbyEndpoint')?.value||'').trim()
   if(ep)return {transport:'ws',wsUrl:ep}
-  if(transportInfo?.transport==='ws')return {transport:'ws',wsUrl:transportInfo.wsPath||'./ws'}
+  if(transportInfo?.transport==='ws')return {transport:'ws',wsUrl:transportInfo.wsPath||'./ws',datagram:transportInfo.datagram}
   return {}
 }
 function setJoinMode(mode){

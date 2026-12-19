@@ -1,6 +1,6 @@
 # Room depth
 
-This page extends [multiplayer](network.md). It covers what bounds the size of a room and how a room survives the loss of its host.
+This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, and the datagram path next to the WebSocket.
 
 ## Rooms of up to 16 seats
 
@@ -110,6 +110,76 @@ The handshake still reports `engine-local-v1`. The additions are optional fields
 
 The journal format did not change. A promoted standby stores the same document the host held, and either engine can load it.
 
+## Datagram transport
+
+A `ws` listener can open a UDP port next to its TCP port. Browsers then send input and receive tick deltas as unreliable datagrams, and keep the WebSocket for everything that must arrive.
+
+```js
+const host = await call("network.listen", {
+  network, clients: ["alice", "bob"], transport: "ws", bind: "0.0.0.0:7777",
+  datagram: true, requestKey: ctx.task + "/listen"
+})
+// host.datagram: { url: "https://192.168.1.20:7777/<room>/wt",
+//                  certificateHashes: ["<base64 SHA-256>"], maxFrameBytes: 8800 }
+```
+
+The UDP port takes the number of the TCP port when it is free. The exported page reads the same object from `transport.json` and needs no other setting. `NetworkPeer.connect` and `LobbyClient.open` take it as `options.datagram`.
+
+### Why WebTransport and not WebRTC data channels
+
+The browser client always dials an address the host or the relay published, and the host is a process that can listen. That is the shape of WebTransport: one HTTP/3 session from a browser to a URL. WebRTC data channels are built for two peers that cannot listen. They need an offer and an answer carried over some other channel, ICE candidates, and in practice STUN or TURN servers, and the server side is three protocols (ICE, DTLS, SCTP) where WebTransport is QUIC with the TLS library the engine already links. A browser also accepts a WebTransport certificate by its hash, so a host on a LAN address or on localhost needs no certificate from an authority.
+
+WebTransport has costs. The page must be a secure context, so localhost or HTTPS. A browser without `WebTransport` keeps the WebSocket for everything, with no error. QUIC and HTTP/3 come from the `wtransport` crate, which brings `quinn` and a `tokio` runtime. That runtime is one thread that accepts sessions and reads datagrams. The room loop is unchanged.
+
+### What travels where
+
+| Frame | Path | Why it may be lost, repeated or reordered |
+|---|---|---|
+| `input` and its receipt | Datagram first. The same request goes out on the WebSocket when no receipt arrives within three round trips (80 to 400 ms). | An input names its sequence number. The host stores one receipt per sequence number and answers any repeat with it. |
+| Tick delta while a clock runs | Datagram, when the seat has a session and the frame is at most 8,800 bytes. | A delta names the ticks it covers. The browser applies commits only in tick order and checks every digest. One that sees a gap asks for the missing ticks with `sync` on the WebSocket. |
+| A delta that reports a clock starting, pausing or ending | WebSocket | It may be the last frame for a while, and nothing later would reveal its loss. |
+| Handshake, baselines, roster, lobby, reconnect, host migration, media | WebSocket | These must arrive once and in order. |
+
+A frame is the same JSON text the WebSocket carries. It is split over at most eight datagrams of 1,100 payload bytes, each with seven bytes of header: `0xD1`, a 32-bit frame number, this datagram's index and the count. The receiver puts a frame together from datagrams in any order and delivers it once.
+
+### Why the simulation and the journal stay exact
+
+The journal records what the room loop accepted, in the order it accepted it. A datagram is one more way for a request to reach that loop:
+
+- A lost input never arrived, so it is not in the journal. The browser sends it again on the WebSocket with the same sequence number.
+- A repeated input finds its receipt and is journaled once. Both end-to-end runs below finish with every sequence number acknowledged exactly once.
+- Inputs cannot overtake each other. A browser has one input in flight per seat, and the room accepts sequence numbers only in order.
+- A replica never skips a tick. It applies a delta only when the delta starts at or before its confirmed tick, and it checks the digest of every commit. Late and repeated deltas are ignored.
+
+With two paths a snapshot can arrive after a receipt the host wrote later. The browser therefore moves its input counters only forward, except when a seat is renewed or a new authority takes over.
+
+### Bounds
+
+- 32 datagram sessions per listener and 64 QUIC connections including handshakes in progress. A connection over the limit is refused before its handshake.
+- A handshake has 10 s. A session with no traffic for 10 s is closed, and the listener sends a keep-alive every 3 s.
+- A session delivers at most 240 frames a second to the room. A receiver holds at most 16 unfinished frames of at most 8,800 bytes.
+- Only the room's own `/<room>/wt` path is accepted, from the origins the WebSocket accepts.
+- A session can be bound only to an invitation the room has already accepted on a WebSocket connection, so the room decides who is a player. The only request a session may carry is `input`.
+
+The browser pings the datagram path once a second. After 3.5 s without any datagram it tells the host on the WebSocket to stop sending deltas into that path, and it tries the path again 15 s later.
+
+### Diagnosing loss
+
+`datagramLoss` takes 0 to 90 and drops that share of all datagrams in both directions, in a fixed pattern. Use it to see a game under loss on one machine. `peer.traffic` reports `datagram` (a session is bound), `datagramsSent`, `datagramsReceived`, `datagramPushes`, `datagramFallbacks` and `datagramRttMs`.
+
+### Limits
+
+- The relay forwards WebSocket frames only. `datagram: true` needs `transport: "ws"`.
+- The datagram port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
+- A standby can open its own datagram port with `datagram: true`, but the roster carries only its WebSocket address. After a host migration play continues on the WebSocket.
+- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour.
+
+### Compatibility
+
+The handshake still reports `engine-local-v1`. A listener without `datagram: true` opens no UDP port and behaves as before. `transport.json` and the result of `network.listen` gain an optional `datagram` object that older pages ignore. The WebSocket gains one optional client frame, `{"type":"datagrams","on":false,"invitation"}`. Peer messages are unchanged.
+
+The engine gains two direct dependencies, `wtransport` 0.7.2 and `tokio`, and `Cargo.lock` gains 55 packages.
+
 ## Tests
 
 ```sh
@@ -117,13 +187,17 @@ The journal format did not change. A promoted standby stores the same document t
 ./scripts/with-env cargo test --locked -p engine --lib network::services
 ./scripts/with-env cargo test --locked -p engine --lib network::journal
 ./scripts/with-env cargo test --locked -p engine --lib network::standby
+./scripts/with-env cargo test --locked -p engine --lib network::datagram
+./scripts/with-env cargo test --locked -p engine --lib network::ws
 ```
 
-The end-to-end check starts real engine processes: a 16-seat room over WebSocket, a host that is killed while two players are in a match, and a room that is closed while a standby follows it. The players are the exported browser client loaded in Node, so it needs the release engine and the web player but no browser.
+`network::ws` opens real WebTransport sessions against the listener from a Rust client.
+
+The end-to-end check starts real engine processes: a 16-seat room over WebSocket, a host that is killed while two players are in a match, a room that is closed while a standby follows it, and two players in headless Chromium on the datagram path, once clean and once with 30% of all datagrams dropped. In the first three parts the players are the exported browser client loaded in Node. The last part needs Playwright and a Chromium, like the other browser checks.
 
 ```sh
 ./scripts/build.sh
-node tests/network-depth.mjs
+./scripts/with-env node tests/network-depth.mjs
 ```
 
-Pass `seats`, `migration` or `close` to run one part.
+Pass `seats`, `migration`, `close` or `datagram` to run one part. The first three need no browser: `node tests/network-depth.mjs seats migration close`.

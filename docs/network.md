@@ -58,7 +58,7 @@ Import `inspect` from `./network-session.mjs` for a read-only browser report. It
 
 ## Larger rooms, host migration, datagrams and dedicated servers
 
-[Room depth](network-rooms.md) covers rooms of up to 16 seats and what bounds them, and host migration: a standby engine started with `network.standby` follows the room and continues it when the host leaves.
+[Room depth](network-rooms.md) covers rooms of up to 16 seats and what bounds them, host migration, where a standby engine started with `network.standby` follows the room and continues it when the host leaves, and the datagram transport, where `datagram: true` on a `ws` listener adds a WebTransport port for input and tick deltas.
 
 ## Optional host services
 

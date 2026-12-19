@@ -46,6 +46,8 @@ pub(super) enum WsTicket {
         tx: SyncSender<WsOut>,
         conn_id: u64,
         invitation: String,
+        /// The request came in a datagram, and so does its reply.
+        datagram: bool,
     },
     WsBinary {
         id: u32,
@@ -90,6 +92,11 @@ impl Subscribers {
             .get(invitation)
             .is_some_and(|v| !v.is_empty())
     }
+    fn holds(&self, invitation: &str, conn_id: u64) -> bool {
+        self.by_invitation
+            .get(invitation)
+            .is_some_and(|v| v.iter().any(|(id, _)| *id == conn_id))
+    }
     fn push(&mut self, invitation: &str, frame: String) -> bool {
         let Some(list) = self.by_invitation.get_mut(invitation) else {
             return false;
@@ -119,6 +126,12 @@ struct Shared {
     active_ws: AtomicUsize,
     next_conn: AtomicU64,
     subscribers: Mutex<Subscribers>,
+    /// Datagram sessions by invitation. A session is listed only while the
+    /// same invitation holds a WebSocket subscription.
+    datagrams: Mutex<Subscribers>,
+    /// This listener's own page origin and its datagram origin, if any.
+    own_origin: String,
+    datagram_origin: Option<String>,
 }
 
 pub(super) fn is_loopback_origin(origin: &str) -> bool {
@@ -180,18 +193,14 @@ impl Shared {
     }
     fn allowed_origin(&self, req: &HttpRequest) -> Option<String> {
         let origin = req.header("origin")?;
-        if let Some(host) = req.header("host")
-            && (origin == format!("http://{host}") || origin == format!("https://{host}"))
-        {
-            return Some(origin.to_owned());
-        }
-        if Self::is_loopback_origin(origin) {
-            return Some(origin.to_owned());
-        }
-        if self.allow_origins.iter().any(|o| o == origin) {
-            return Some(origin.to_owned());
-        }
-        None
+        self.origin_allowed(origin, req.header("host"))
+            .then(|| origin.to_owned())
+    }
+    fn origin_allowed(&self, origin: &str, host: Option<&str>) -> bool {
+        host.is_some_and(|host| {
+            origin == format!("http://{host}") || origin == format!("https://{host}")
+        }) || Self::is_loopback_origin(origin)
+            || self.allow_origins.iter().any(|o| o == origin)
     }
 }
 
@@ -235,15 +244,27 @@ fn normalize_public_url(raw: &str) -> Result<(String, String, String)> {
     Ok((trimmed.to_owned(), format!("{ws_scheme}{rest}"), host))
 }
 
+const CONTENT_POLICY: &str = "default-src 'self'; connect-src 'self' ws: wss:; script-src 'self' 'wasm-unsafe-eval'; img-src data:; frame-ancestors 'none'";
+
+/// The page policy, plus the one HTTPS origin a WebTransport session to this
+/// listener's datagram port needs.
+fn content_policy(datagram_origin: Option<&str>) -> String {
+    match datagram_origin {
+        Some(origin) => CONTENT_POLICY.replace("ws: wss:;", &format!("ws: wss: {origin};")),
+        None => CONTENT_POLICY.to_owned(),
+    }
+}
+
 fn security_headers<'a>(cors_origin: Option<&'a str>) -> Vec<(&'static str, &'a str)> {
+    policy_headers(CONTENT_POLICY, cors_origin)
+}
+
+fn policy_headers<'a>(policy: &'a str, cors_origin: Option<&'a str>) -> Vec<(&'static str, &'a str)> {
     let mut headers = vec![
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
-        (
-            "Content-Security-Policy",
-            "default-src 'self'; connect-src 'self' ws: wss:; script-src 'self' 'wasm-unsafe-eval'; img-src data:; frame-ancestors 'none'",
-        ),
+        ("Content-Security-Policy", policy),
     ];
     if let Some(origin) = cors_origin {
         headers.push(("Access-Control-Allow-Origin", origin));
@@ -342,6 +363,7 @@ fn handle_ws_client(
                                 tx: out_tx.clone(),
                                 conn_id,
                                 invitation: invitation.clone(),
+                                datagram: false,
                             };
                             if incoming
                                 .try_send((ticket, HostRequest::Message { invitation, body }))
@@ -350,6 +372,15 @@ fn handle_ws_client(
                                 let _ = out_tx.try_send(WsOut::Text(
                                     json!({"type":"res","id":id,"status":503,"body":{"message":"The game host is busy."}}).to_string(),
                                 ));
+                            }
+                        }
+                        // The browser found its datagram path dead. Stop
+                        // sending this seat's tick deltas into it. Only the
+                        // connection that holds the seat may say so.
+                        "datagrams" if val.get("on") == Some(&json!(false)) => {
+                            let invitation = val.get("invitation").and_then(Value::as_str).unwrap_or("");
+                            if shared.subscribers.lock().unwrap().holds(invitation, conn_id) {
+                                shared.datagrams.lock().unwrap().by_invitation.remove(invitation);
                             }
                         }
                         "media" => {
@@ -451,7 +482,8 @@ fn handle_connection(
     }
 
     let mut s = reader.into_inner();
-    let headers = security_headers(cors.as_deref());
+    let policy = content_policy(shared.datagram_origin.as_deref());
+    let headers = policy_headers(&policy, cors.as_deref());
 
     // Transport discovery endpoint (does not mutate sealed manifest.json).
     if req.method == "GET" && rel == "transport.json" {
@@ -493,14 +525,136 @@ fn handle_connection(
     }
 }
 
+/// One datagram session, seen by the room as one more connection. Its
+/// writer thread turns queued frames into datagrams.
+struct DatagramPeer {
+    conn_id: u64,
+    out_tx: SyncSender<WsOut>,
+    shared: Arc<Shared>,
+    incoming: SyncSender<Pending>,
+}
+impl DatagramPeer {
+    fn say(&self, frame: Value) {
+        let _ = self.out_tx.try_send(WsOut::Text(frame.to_string()));
+    }
+}
+impl datagram::Session for DatagramPeer {
+    fn frame(&mut self, bytes: Vec<u8>) {
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return;
+        };
+        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+            // Bind this session to an invitation. Only an invitation the
+            // room already accepted on the reliable channel can be bound,
+            // so the room, not this listener, decides who is a player.
+            "hello" => {
+                let invitation = val.get("invitation").and_then(Value::as_str).unwrap_or("");
+                let ok = !invitation.is_empty()
+                    && self.shared.subscribers.lock().unwrap().has(invitation);
+                if ok {
+                    self.shared.datagrams.lock().unwrap().register(
+                        invitation,
+                        self.conn_id,
+                        self.out_tx.clone(),
+                    );
+                }
+                self.say(json!({"type":"hello","ok":ok}));
+            }
+            "ping" => self.say(json!({"type":"pong","t":val.get("t").cloned().unwrap_or(Value::Null)})),
+            "req" => {
+                let Some(id) = val.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+                else {
+                    return;
+                };
+                // Only input is safe to repeat or lose. The room answers a
+                // repeated sequence number with the receipt it stored.
+                if val.pointer("/message/op").and_then(Value::as_str) != Some("input") {
+                    self.say(json!({"type":"res","id":id,"status":400,
+                        "body":{"message":"Send this on the reliable channel."}}));
+                    return;
+                }
+                let invitation = val.get("invitation").and_then(Value::as_str).unwrap_or("").to_owned();
+                let body = val["message"].to_string().into_bytes();
+                let ticket = WsTicket::WsJson {
+                    id,
+                    tx: self.out_tx.clone(),
+                    conn_id: self.conn_id,
+                    invitation: invitation.clone(),
+                    datagram: true,
+                };
+                // A busy room drops the datagram. The client sends the same
+                // input again on the reliable channel.
+                let _ = self
+                    .incoming
+                    .try_send((ticket, HostRequest::Message { invitation, body }));
+            }
+            _ => {}
+        }
+    }
+    fn close(&mut self) {
+        self.shared.datagrams.lock().unwrap().remove_conn(self.conn_id);
+        let _ = self.out_tx.try_send(WsOut::Close(1000));
+    }
+}
+
+struct DatagramRoom {
+    shared: Arc<Shared>,
+    incoming: SyncSender<Pending>,
+}
+impl datagram::Room for DatagramRoom {
+    fn admits(&self, path: &str, origin: Option<&str>, authority: &str) -> bool {
+        let shared = &self.shared;
+        path == format!("{}wt", shared.prefix)
+            && origin.is_none_or(|origin| {
+                origin == shared.own_origin || shared.origin_allowed(origin, Some(authority))
+            })
+    }
+    fn open(&self, out: datagram::Outbound) -> Option<Box<dyn datagram::Session>> {
+        let conn_id = self.shared.next_conn.fetch_add(1, Ordering::Relaxed);
+        let (out_tx, out_rx) = mpsc::sync_channel::<WsOut>(OUTBOUND_CAPACITY);
+        std::thread::Builder::new()
+            .name("datagram-out".into())
+            .spawn(move || {
+                while let Ok(msg) = out_rx.recv() {
+                    match msg {
+                        // A frame too large for this path is dropped here.
+                        // Its sender chose this path knowing the limit.
+                        WsOut::Text(text) => {
+                            out.send(text.as_bytes());
+                        }
+                        WsOut::Close(_) => break,
+                        WsOut::Binary(_) | WsOut::Pong(_) => {}
+                    }
+                }
+                out.close();
+            })
+            .ok()?;
+        Some(Box::new(DatagramPeer {
+            conn_id,
+            out_tx,
+            shared: Arc::clone(&self.shared),
+            incoming: self.incoming.clone(),
+        }))
+    }
+}
+
+/// Options for the datagram port of a WebSocket host.
+#[derive(Clone, Copy)]
+pub(super) struct Datagrams {
+    /// Diagnostic loss in percent, applied to both directions.
+    pub loss: u32,
+}
+
 pub(super) struct WsHost {
     url: String,
     ws_url: String,
     shared: Arc<Shared>,
     incoming: Receiver<Pending>,
+    datagram: Option<(datagram::Listener, Value)>,
 }
 
 impl WsHost {
+    #[cfg(test)]
     pub fn new(
         path: &str,
         bind: Option<&str>,
@@ -508,6 +662,18 @@ impl WsHost {
         allow_origins: Vec<String>,
         lobby: bool,
         spectators: bool,
+    ) -> Result<Self> {
+        Self::open(path, bind, public_url, allow_origins, lobby, spectators, None)
+    }
+    /// A WebSocket host, with a WebTransport datagram port when asked.
+    pub fn open(
+        path: &str,
+        bind: Option<&str>,
+        public_url: Option<&str>,
+        allow_origins: Vec<String>,
+        lobby: bool,
+        spectators: bool,
+        datagrams: Option<Datagrams>,
     ) -> Result<Self> {
         let raw_bind = bind.unwrap_or("127.0.0.1:0");
         let bind_addr: SocketAddr = raw_bind
@@ -518,31 +684,62 @@ impl WsHost {
         let actual = listener.local_addr()?;
         let prefix = format!("/{path}/");
 
+        let adv_ip = if actual.ip().is_unspecified() {
+            detect_lan_ip().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        } else {
+            actual.ip()
+        };
         let (base_http, base_ws, public_host) = if let Some(pub_raw) = public_url {
             let (h, w, host) = normalize_public_url(pub_raw)?;
             (h, w, Some(host))
         } else {
-            let adv_ip = if actual.ip().is_unspecified() {
-                detect_lan_ip().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-            } else {
-                actual.ip()
-            };
             let host_port = format_host_port(adv_ip, actual.port());
             (format!("http://{host_port}"), format!("ws://{host_port}"), None)
         };
         let url = format!("{base_http}{prefix}");
         let ws_url = format!("{base_ws}{prefix}ws");
-        let transport_json: Arc<[u8]> = json!({
+        let own_origin = base_http
+            .splitn(4, '/')
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("/");
+        // The datagram port is reached directly, never through a proxy, so
+        // its address is the public host name with this machine's UDP port.
+        let prepared = if datagrams.is_some() {
+            let name = public_host
+                .as_deref()
+                .map(|host| host.rsplit_once(':').map_or(host, |(name, _)| name).to_owned())
+                .unwrap_or_else(|| match adv_ip {
+                    IpAddr::V4(ip) => ip.to_string(),
+                    IpAddr::V6(ip) => format!("[{ip}]"),
+                });
+            let mut names = vec!["localhost".to_owned(), "127.0.0.1".into(), "::1".into()];
+            let bare = name.trim_matches(|c| c == '[' || c == ']').to_owned();
+            if !names.contains(&bare) {
+                names.push(bare);
+            }
+            let prepared = datagram::prepare(actual, &names)?;
+            let origin = format!("https://{name}:{}", prepared.port);
+            Some((prepared, origin))
+        } else {
+            None
+        };
+        let datagram_info = prepared.as_ref().map(|(prepared, origin)| {
+            json!({"url":format!("{origin}{prefix}wt"),"certificateHashes":[prepared.certificate],
+                "maxFrameBytes":datagram::MAX_FRAME})
+        });
+        let mut transport = json!({
             "transport": "ws",
             "wsPath": "./ws",
             "wsUrl": ws_url,
             "push": true,
             "lobby": lobby,
             "spectators": spectators
-        })
-        .to_string()
-        .into_bytes()
-        .into();
+        });
+        if let Some(info) = &datagram_info {
+            transport["datagram"] = info.clone();
+        }
+        let transport_json: Arc<[u8]> = transport.to_string().into_bytes().into();
 
         let shared = Arc::new(Shared {
             prefix,
@@ -553,9 +750,22 @@ impl WsHost {
             active_ws: AtomicUsize::new(0),
             next_conn: AtomicU64::new(1),
             subscribers: Mutex::new(Subscribers::default()),
+            datagrams: Mutex::new(Subscribers::default()),
+            own_origin,
+            datagram_origin: prepared.as_ref().map(|(_, origin)| origin.clone()),
         });
 
         let (tx, incoming) = mpsc::sync_channel::<Pending>(32);
+        let datagram = match (prepared, datagram_info, datagrams) {
+            (Some((prepared, _)), Some(info), Some(options)) => {
+                let room = DatagramRoom {
+                    shared: Arc::clone(&shared),
+                    incoming: tx.clone(),
+                };
+                Some((prepared.start(options.loss, Arc::new(room))?, info))
+            }
+            _ => None,
+        };
         let accept_shared = Arc::clone(&shared);
         std::thread::spawn(move || {
             let live = Arc::new(AtomicUsize::new(0));
@@ -577,6 +787,7 @@ impl WsHost {
             ws_url,
             shared,
             incoming,
+            datagram,
         })
     }
 }
@@ -609,8 +820,10 @@ impl HostTransport for WsHost {
                 tx,
                 conn_id,
                 invitation,
+                datagram,
             } => {
-                if reply.status == 200 {
+                // A datagram session subscribes only through its hello.
+                if reply.status == 200 && !datagram {
                     let parsed = serde_json::from_slice::<Value>(&reply.body).ok();
                     if parsed.as_ref().is_some_and(|v| v.get("left") == Some(&json!(true))) {
                         self.shared.subscribers.lock().unwrap().remove_conn(conn_id);
@@ -658,6 +871,25 @@ impl HostTransport for WsHost {
             .lock()
             .unwrap()
             .rekey(old_invitation, new_invitation);
+        self.shared
+            .datagrams
+            .lock()
+            .unwrap()
+            .rekey(old_invitation, new_invitation);
+    }
+    fn datagram_address(&self) -> Option<Value> {
+        self.datagram.as_ref().map(|(_, info)| info.clone())
+    }
+    fn push_unreliable(&mut self, invitation: &str, reply: HostReply) -> bool {
+        // 24 bytes of envelope. A frame over the limit goes reliably.
+        if self.datagram.is_some() && reply.body.len() + 24 <= datagram::MAX_FRAME {
+            let body_str = std::str::from_utf8(&reply.body).unwrap_or("{}");
+            let frame = format!("{{\"type\":\"push\",\"body\":{body_str}}}");
+            if self.shared.datagrams.lock().unwrap().push(invitation, frame) {
+                return true;
+            }
+        }
+        self.push(invitation, reply)
     }
     fn push(&mut self, invitation: &str, reply: HostReply) -> bool {
         let body_str = std::str::from_utf8(&reply.body).unwrap_or("{}");
@@ -846,5 +1078,217 @@ mod tests {
         host.respond(ticket, HostReply::json(200, json!({"left":true})));
         let _ = parser.read_next(&mut sock).unwrap().unwrap();
         assert!(!host.has_subscriber("spec_11111111111111111111111111111111"));
+    }
+
+    /// A WebTransport client for the tests, driven from this thread.
+    struct Datagram {
+        runtime: tokio::runtime::Runtime,
+        link: wtransport::Connection,
+        _endpoint: wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+        inbox: datagram::Reassembly,
+        next: u32,
+    }
+    impl Datagram {
+        fn connect(info: &Value, path: Option<&str>, origin: Option<&str>) -> Result<Self> {
+            use base64::Engine as _;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            let hash: [u8; 32] = base64::engine::general_purpose::STANDARD
+                .decode(info["certificateHashes"][0].as_str().unwrap())?
+                .try_into()
+                .unwrap();
+            let mut url = info["url"].as_str().unwrap().to_owned();
+            if let Some(path) = path {
+                url = format!("{}{path}", url.trim_end_matches("wt"));
+            }
+            let (endpoint, link) = runtime.block_on(async {
+                let config = wtransport::ClientConfig::builder()
+                    .with_bind_default()
+                    .with_server_certificate_hashes([wtransport::tls::Sha256Digest::new(hash)])
+                    .build();
+                let endpoint = wtransport::Endpoint::client(config)?;
+                let mut options = wtransport::endpoint::ConnectOptions::builder(&url);
+                if let Some(origin) = origin {
+                    options = options.add_header("origin", origin);
+                }
+                let link = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(options.build()))
+                    .await??;
+                anyhow::Ok((endpoint, link))
+            })?;
+            Ok(Self {
+                runtime,
+                link,
+                _endpoint: endpoint,
+                inbox: datagram::Reassembly::default(),
+                next: 1,
+            })
+        }
+        fn send(&mut self, frame: Value) {
+            self.next += 1;
+            let parts = datagram::split(self.next, frame.to_string().as_bytes(), 1000).unwrap();
+            for part in parts {
+                self.link.send_datagram(part).unwrap();
+            }
+            // The connection runs only while this thread drives the runtime.
+            self.runtime.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        }
+        fn receive(&mut self, wait: Duration) -> Option<Value> {
+            let Self {
+                runtime, link, inbox, ..
+            } = self;
+            runtime.block_on(async {
+                tokio::time::timeout(wait, async {
+                    loop {
+                        let datagram = link.receive_datagram().await.ok()?;
+                        if let Some(frame) = inbox.accept(&datagram.payload()) {
+                            return serde_json::from_slice(&frame).ok();
+                        }
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        }
+    }
+
+    #[test]
+    fn datagram_sessions_carry_input_and_tick_pushes_next_to_the_websocket() {
+        let mut host = WsHost::open(
+            "room7",
+            Some("127.0.0.1:0"),
+            None,
+            vec!["https://play.example".into()],
+            false,
+            false,
+            Some(Datagrams { loss: 0 }),
+        )
+        .unwrap();
+        let info = host.datagram_address().unwrap();
+        let url = info["url"].as_str().unwrap();
+        assert!(url.starts_with("https://127.0.0.1:") && url.ends_with("/room7/wt"), "{url}");
+        assert_eq!(info["maxFrameBytes"], datagram::MAX_FRAME);
+        // The page learns the datagram address and may connect to it.
+        let transport: Value = serde_json::from_slice(&host.shared.transport_json).unwrap();
+        assert_eq!(transport["datagram"], info);
+        let origin = url.trim_end_matches("/room7/wt");
+        assert!(content_policy(host.shared.datagram_origin.as_deref()).contains(&format!("ws: wss: {origin};")));
+
+        // Only this room's path and an allowed page may open a session.
+        assert!(Datagram::connect(&info, Some("other"), None).is_err());
+        assert!(Datagram::connect(&info, None, Some("https://evil.example")).is_err());
+        let mut link = Datagram::connect(&info, None, Some("https://play.example")).unwrap();
+
+        // A session cannot bind an invitation the room has not accepted on
+        // the reliable channel.
+        let seat = "peer_0123456789abcdef0123456789abcdef";
+        link.send(json!({"type":"hello","invitation":seat}));
+        assert_eq!(link.receive(Duration::from_secs(2)).unwrap(), json!({"type":"hello","ok":false}));
+        let (mut ws, leftover) =
+            connect_ws(&host.ws_address().unwrap(), &[], Duration::from_secs(3)).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut parser = FrameParser::new(1 << 20, false);
+        parser.push(&leftover);
+        let request = json!({"type":"req","id":1,"invitation":seat,"message":{"op":"sync"}});
+        write_frame(&mut ws, Opcode::Text, request.to_string().as_bytes(), true).unwrap();
+        let (ticket, _) = host.receive(Duration::from_secs(2)).unwrap().unwrap();
+        host.respond(ticket, HostReply::json(200, json!({"ok":true})));
+        assert_eq!(parser.read_next(&mut ws).unwrap().unwrap().opcode, Opcode::Text);
+        link.send(json!({"type":"hello","invitation":seat}));
+        assert_eq!(link.receive(Duration::from_secs(2)).unwrap(), json!({"type":"hello","ok":true}));
+        link.send(json!({"type":"ping","t":7}));
+        assert_eq!(link.receive(Duration::from_secs(2)).unwrap(), json!({"type":"pong","t":7}));
+
+        // Input reaches the room like a WebSocket request. Anything else is
+        // turned away before the room sees it.
+        link.send(json!({"type":"req","id":5,"invitation":seat,"message":{"op":"disconnect"}}));
+        let refused = link.receive(Duration::from_secs(2)).unwrap();
+        assert_eq!((refused["id"].as_u64(), refused["status"].as_u64()), (Some(5), Some(400)));
+        assert!(host.receive(Duration::from_millis(50)).unwrap().is_none());
+        link.send(json!({"type":"req","id":6,"invitation":seat,
+            "message":{"op":"input","sequence":1,"input":{"moveX":1}}}));
+        let (ticket, request) = host.receive(Duration::from_secs(2)).unwrap().unwrap();
+        let HostRequest::Message { invitation, body } = request else {
+            panic!("expected a message")
+        };
+        assert_eq!(invitation, seat);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["sequence"], 1);
+        host.respond(ticket, HostReply::json(200, json!({"sequence":1,"requestedTick":4})));
+        let receipt = link.receive(Duration::from_secs(2)).unwrap();
+        assert_eq!(receipt, json!({"type":"res","id":6,"status":200,"body":{"sequence":1,"requestedTick":4}}));
+
+        // A tick delta travels as datagrams, split when it is large. The
+        // WebSocket stays silent.
+        assert!(host.push_unreliable(seat, HostReply::json(200, json!({"from":3,"to":6}))));
+        assert_eq!(link.receive(Duration::from_secs(2)).unwrap(), json!({"type":"push","body":{"from":3,"to":6}}));
+        let large = json!({"from":6,"to":9,"pad":"x".repeat(3000)});
+        assert!(host.push_unreliable(seat, HostReply::json(200, large.clone())));
+        assert_eq!(link.receive(Duration::from_secs(2)).unwrap()["body"], large);
+        ws.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        assert!(parser.read_next(&mut ws).is_err(), "nothing was pushed on the WebSocket");
+
+        // The reliable push, and a delta too large for datagrams, use the
+        // WebSocket. So does every push once the session has gone.
+        ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let text = |parser: &mut FrameParser, ws: &mut rfc6455::ClientStream| -> Value {
+            serde_json::from_slice(&parser.read_next(ws).unwrap().unwrap().payload).unwrap()
+        };
+        assert!(host.push(seat, HostReply::json(200, json!({"kind":"roster"}))));
+        assert_eq!(text(&mut parser, &mut ws)["body"]["kind"], "roster");
+        let huge = json!({"from":9,"to":12,"pad":"y".repeat(datagram::MAX_FRAME)});
+        assert!(host.push_unreliable(seat, HostReply::json(200, huge)));
+        assert_eq!(text(&mut parser, &mut ws)["body"]["to"], 12);
+        assert!(link.receive(Duration::from_millis(150)).is_none());
+
+        // A browser whose datagram path died says so on the WebSocket, and
+        // the next delta takes the WebSocket. Another connection cannot
+        // switch this seat's datagrams off.
+        let off = json!({"type":"datagrams","on":false,"invitation":seat});
+        let (mut other, _) =
+            connect_ws(&host.ws_address().unwrap(), &[], Duration::from_secs(3)).unwrap();
+        write_frame(&mut other, Opcode::Text, off.to_string().as_bytes(), true).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(host.shared.datagrams.lock().unwrap().has(seat));
+        write_frame(&mut ws, Opcode::Text, off.to_string().as_bytes(), true).unwrap();
+        let gone = std::time::Instant::now() + Duration::from_secs(3);
+        while host.shared.datagrams.lock().unwrap().has(seat) {
+            assert!(std::time::Instant::now() < gone, "the seat kept its datagram session");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(host.push_unreliable(seat, HostReply::json(200, json!({"from":12,"to":15}))));
+        assert_eq!(text(&mut parser, &mut ws)["body"]["to"], 15);
+
+        // A session that closes leaves the table by itself.
+        link.send(json!({"type":"hello","invitation":seat}));
+        assert_eq!(link.receive(Duration::from_secs(2)).unwrap(), json!({"type":"hello","ok":true}));
+        link.link.close(wtransport::VarInt::from_u32(0), b"bye");
+        link.runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+        let gone = std::time::Instant::now() + Duration::from_secs(3);
+        while host.shared.datagrams.lock().unwrap().has(seat) {
+            assert!(std::time::Instant::now() < gone, "the closed session stayed subscribed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn diagnostic_datagram_loss_drops_frames_in_both_directions() {
+        let mut host = WsHost::open(
+            "lossy",
+            Some("127.0.0.1:0"),
+            None,
+            vec![],
+            false,
+            false,
+            Some(Datagrams { loss: 50 }),
+        )
+        .unwrap();
+        let mut link = Datagram::connect(&host.datagram_address().unwrap(), None, None).unwrap();
+        let mut answered = 0;
+        for t in 0..40 {
+            link.send(json!({"type":"ping","t":t}));
+            answered += link.receive(Duration::from_millis(60)).is_some() as u32;
+        }
+        // Half are dropped on the way in and half of the rest on the way out.
+        assert!((2..=25).contains(&answered), "{answered} of 40 pings answered");
+        assert!(host.receive(Duration::from_millis(10)).unwrap().is_none());
     }
 }

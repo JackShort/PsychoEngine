@@ -592,6 +592,9 @@ pub(super) fn run<T: HostTransport>(
     if let Some(room) = adapter.room_id() {
         status["room"] = json!(room);
     }
+    if let Some(datagram) = adapter.datagram_address() {
+        status["datagram"] = datagram;
+    }
     ready(&db, &s, status)?;
 
     let takeover = Duration::from_secs(follow.takeover as u64);

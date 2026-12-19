@@ -30,6 +30,7 @@ mod relay_client;
 mod rfc6455;
 mod room;
 pub mod services;
+mod datagram;
 mod standby;
 mod tcp;
 #[cfg(test)]

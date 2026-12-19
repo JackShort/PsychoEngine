@@ -81,6 +81,73 @@ function successorOf(value){
   if(!value||typeof value.wsUrl!=='string'||value.wsUrl.length>512)return null
   try{return {url:typeof value.url==='string'?value.url:'',wsUrl:wsHref(value.wsUrl)}}catch{return null}
 }
+// Datagrams. A frame is the same JSON text the WebSocket carries, split over
+// at most eight datagrams: a magic byte, a frame number, this datagram's
+// index and the count, then a slice of the frame. Nothing is sent again.
+const DATAGRAM_MAGIC=0xD1
+const DATAGRAM_HEADER=7
+const DATAGRAM_CHUNK=1000
+const DATAGRAM_FRAGMENTS=8
+function splitFrame(id,bytes,chunk=DATAGRAM_CHUNK){
+  if(!bytes.length||bytes.length>chunk*DATAGRAM_FRAGMENTS)return null
+  const count=Math.ceil(bytes.length/chunk)
+  const parts=[]
+  for(let index=0;index<count;index++){
+    const body=bytes.subarray(index*chunk,(index+1)*chunk)
+    const part=new Uint8Array(DATAGRAM_HEADER+body.length)
+    part[0]=DATAGRAM_MAGIC
+    new DataView(part.buffer).setUint32(1,id,false)
+    part[5]=index
+    part[6]=count
+    part.set(body,DATAGRAM_HEADER)
+    parts.push(part)
+  }
+  return parts
+}
+// Puts frames back together from datagrams that arrive in any order, more
+// than once or not at all. It holds at most 16 unfinished frames.
+class Reassembly{
+  #partial=new Map()
+  #done=[]
+  accept(datagram){
+    if(datagram.length<=DATAGRAM_HEADER||datagram[0]!==DATAGRAM_MAGIC)return null
+    const id=new DataView(datagram.buffer,datagram.byteOffset,datagram.byteLength).getUint32(1,false)
+    const index=datagram[5],count=datagram[6]
+    if(!count||count>DATAGRAM_FRAGMENTS||index>=count||this.#done.includes(id))return null
+    const body=datagram.subarray(DATAGRAM_HEADER)
+    if(count===1)return this.#finish(id,[body])
+    let entry=this.#partial.get(id)
+    if(!entry){
+      if(this.#partial.size===16)this.#partial.delete(this.#partial.keys().next().value)
+      entry={parts:new Array(count).fill(null),missing:count}
+      this.#partial.set(id,entry)
+    }
+    if(entry.parts.length!==count||entry.parts[index])return null
+    entry.parts[index]=body.slice()
+    if(--entry.missing)return null
+    this.#partial.delete(id)
+    return this.#finish(id,entry.parts)
+  }
+  #finish(id,parts){
+    if(this.#done.push(id)>64)this.#done.shift()
+    const whole=new Uint8Array(parts.reduce((n,p)=>n+p.length,0))
+    let at=0
+    for(const part of parts){whole.set(part,at);at+=part.length}
+    return whole
+  }
+}
+function datagramOf(value){
+  if(!value||typeof value.url!=='string'||!value.url.startsWith('https://')||value.url.length>512)return null
+  if(!Array.isArray(value.certificateHashes)||!value.certificateHashes.length||value.certificateHashes.length>4)return null
+  try{
+    const hashes=value.certificateHashes.map(text=>{
+      const bytes=Uint8Array.from(atob(text),c=>c.charCodeAt(0))
+      if(bytes.length!==32)throw Error('hash')
+      return {algorithm:'sha-256',value:bytes}
+    })
+    return {url:new URL(value.url).href,hashes}
+  }catch{return null}
+}
 const MIGRATION_TIMEOUT_MS=150000
 // Try the standby and the host in turn until one answers as the authority.
 // A standby that has not taken over replies 503, which is retryable. With
@@ -114,16 +181,117 @@ export class WebSocketTransport{
   #pings=new Map()
   #closed=false
   #epoch=0
+  // The datagram session next to this socket, when the host offers one.
+  #datagram=null
+  #wt=null
+  #wtWriter=null
+  #wtReady=false
+  #wtStarting=false
+  #wtNext=1
+  #wtHeard=0
+  #wtTimer=null
+  #wtRetryAt=0
+  #wtHello=null
   onpush=null
   onroster=null
   // Called when an open connection is lost, not when this side closes it.
   ondown=null
-  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,rosterPushes:0,mediaBytes:0,rttMs:null,redirects:0}
+  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,rosterPushes:0,mediaBytes:0,rttMs:null,redirects:0,
+    datagram:false,datagramsSent:0,datagramsReceived:0,datagramPushes:0,datagramFallbacks:0,datagramRttMs:null}
   constructor(key=null,options={}){
     if(key!==null&&key!=='')this.authorize(key)
     this.#url=wsHref(options.url||defaultWsUrl())
+    if(typeof WebTransport==='function')this.#datagram=datagramOf(options.datagram)
   }
   get url(){return this.#url}
+  // Open the datagram session and bind it to this invitation. The host
+  // binds only an invitation it has already accepted on the socket, so
+  // this runs after the first reply. Any failure leaves the socket in use.
+  async #startDatagrams(){
+    if(this.#closed||!this.#datagram||!this.#key||this.#wtStarting||this.#wt||performance.now()<this.#wtRetryAt)return
+    this.#wtStarting=true
+    const epoch=this.#epoch
+    let wt
+    try{
+      wt=new WebTransport(this.#datagram.url,{serverCertificateHashes:this.#datagram.hashes})
+      await Promise.race([wt.ready,new Promise((_,fail)=>setTimeout(()=>fail(Error('timeout')),5000))])
+      if(this.#closed||epoch!==this.#epoch)throw Error('moved')
+      this.#wt=wt
+      this.#wtWriter=wt.datagrams.writable.getWriter()
+      this.#readDatagrams(wt)
+      wt.closed.then(()=>this.#dropDatagrams(wt,false),()=>this.#dropDatagrams(wt,false))
+      let bound=false
+      for(let attempt=0;attempt<6&&!bound&&this.#wt===wt;attempt++){
+        const answer=new Promise(resolve=>{this.#wtHello=resolve;setTimeout(()=>resolve(null),300)})
+        this.#sendDatagram(JSON.stringify({type:'hello',invitation:this.#key}))
+        bound=(await answer)===true
+        if(!bound)await new Promise(resolve=>setTimeout(resolve,150))
+      }
+      if(!bound||this.#wt!==wt)throw Error('refused')
+      this.#wtReady=true
+      this.#wtHeard=performance.now()
+      this.counters.datagram=true
+      // A path that goes dead gives no error. Ping it, and leave it when
+      // nothing has come back for a few seconds.
+      this.#wtTimer=setInterval(()=>{
+        if(performance.now()-this.#wtHeard>3500){this.#dropDatagrams(wt,true);return}
+        this.#sendDatagram(JSON.stringify({type:'ping',t:Math.round(performance.now()*10)/10}))
+      },1000)
+    }catch{
+      this.#dropDatagrams(wt,false)
+    }finally{
+      this.#wtStarting=false
+    }
+  }
+  async #readDatagrams(wt){
+    const inbox=new Reassembly()
+    const decoder=new TextDecoder()
+    try{
+      const reader=wt.datagrams.readable.getReader()
+      for(;;){
+        const {value,done}=await reader.read()
+        if(done||this.#wt!==wt)break
+        const frame=inbox.accept(value)
+        if(!frame)continue
+        this.#wtHeard=performance.now()
+        this.counters.datagramsReceived++
+        const text=decoder.decode(frame)
+        let head
+        try{head=JSON.parse(text)}catch{continue}
+        if(head.type==='hello'){this.#wtHello?.(head.ok===true);continue}
+        if(head.type==='pong'){
+          if(typeof head.t==='number')this.counters.datagramRttMs=Math.max(0,Math.round((performance.now()-head.t)*10)/10)
+          continue
+        }
+        if(head.type==='push')this.counters.datagramPushes++
+        if(head.type==='push'||head.type==='res')this.#onMessage(text)
+      }
+    }catch{}
+  }
+  #sendDatagram(text){
+    const parts=this.#wtWriter&&splitFrame(this.#wtNext++>>>0,new TextEncoder().encode(text))
+    if(!parts)return false
+    for(const part of parts)this.#wtWriter.write(part).catch(()=>{})
+    this.counters.datagramsSent++
+    return true
+  }
+  // Leave the datagram path. With `tell` the host hears it on the socket
+  // and stops sending tick deltas into a path that no longer delivers.
+  #dropDatagrams(wt,tell){
+    if(wt&&this.#wt&&this.#wt!==wt)return
+    const had=this.#wt
+    clearInterval(this.#wtTimer)
+    this.#wtTimer=null
+    this.#wtReady=false
+    this.#wt=null
+    this.#wtWriter=null
+    this.counters.datagram=false
+    this.#wtRetryAt=performance.now()+15000
+    if(tell&&this.#socket?.readyState===WebSocket.OPEN){
+      try{this.#socket.send(JSON.stringify({type:'datagrams',on:false,invitation:this.#key}))}catch{}
+    }
+    try{(had||wt)?.close()}catch{}
+  }
   // Point this transport at another host. The invitation stays the same.
   // Requests in flight fail as retryable and the next request reconnects.
   redirect(url){
@@ -131,6 +299,9 @@ export class WebSocketTransport{
     this.#url=wsHref(url)
     this.#epoch++
     this.counters.redirects++
+    // The datagram address belonged to the host this transport is leaving.
+    this.#datagram=null
+    this.#dropDatagrams(null,false)
     const old=this.#socket
     this.#socket=null
     this.#opening=null
@@ -139,12 +310,16 @@ export class WebSocketTransport{
   }
   authorize(key){
     if(typeof key!=='string'||!INVITATION_PATTERN.test(key))throw Error('Enter the private invitation from your host.')
+    const changed=this.#key&&this.#key!==key
     this.#key=key
+    // A renewed seat has a new invitation. Bind the session to it.
+    if(changed&&this.#wtReady)this.#sendDatagram(JSON.stringify({type:'hello',invitation:key}))
   }
   #failPending(reason,retryable=true){
     const err=Object.assign(Error(reason),{retryable})
     for(const entry of this.#pending.values()){
       clearTimeout(entry.timer)
+      clearTimeout(entry.fallback)
       entry.reject(err)
     }
     this.#pending.clear()
@@ -265,7 +440,9 @@ export class WebSocketTransport{
       if(!pending)return
       this.#pending.delete(frame.id)
       clearTimeout(pending.timer)
+      clearTimeout(pending.fallback)
       if(frame.status>=200&&frame.status<300){
+        if(this.#key&&this.#datagram&&!this.#wt)this.#startDatagrams()
         pending.resolve(frame.body)
       }else if(frame.status===503){
         pending.reject(Object.assign(Error('Host reply queue busy'),{retryable:true}))
@@ -288,12 +465,27 @@ export class WebSocketTransport{
         this.#pending.delete(id)
         reject(Object.assign(Error('Host response timed out'),{retryable:true}))
       },10000)
-      this.#pending.set(id,{resolve,reject,timer})
-      try{ws.send(wire)}catch(cause){
-        clearTimeout(timer)
-        this.#pending.delete(id)
-        reject(Object.assign(Error('Host connection interrupted',{cause}),{retryable:true}))
+      const entry={resolve,reject,timer}
+      this.#pending.set(id,entry)
+      const reliable=()=>{
+        try{ws.send(wire)}catch(cause){
+          clearTimeout(timer)
+          this.#pending.delete(id)
+          reject(Object.assign(Error('Host connection interrupted',{cause}),{retryable:true}))
+        }
       }
+      // Input goes out as a datagram first. It names its sequence number,
+      // so the host answers a second copy with the receipt of the first.
+      // With no receipt in a few round trips the same request goes out on
+      // the socket, and whichever reply comes first settles it.
+      if(this.#wtReady&&message?.op==='input'&&this.#sendDatagram(wire)){
+        const rtt=this.counters.datagramRttMs??this.counters.rttMs??40
+        entry.fallback=setTimeout(()=>{
+          if(!this.#pending.has(id))return
+          this.counters.datagramFallbacks++
+          reliable()
+        },Math.min(400,Math.max(80,rtt*3)))
+      }else reliable()
     })
   }
   async #fetchBinary(path){
@@ -341,6 +533,8 @@ export class WebSocketTransport{
     this.onpush=null
     this.onroster=null
     this.ondown=null
+    this.#datagram=null
+    this.#dropDatagrams(null,false)
     this.#failPending('WebSocket transport closed',false)
     if(this.#socket){
       try{this.#socket.close(1000)}catch{}
@@ -358,7 +552,7 @@ export class LobbyClient{
     const clean=typeof code==='string'?code.trim():''
     if(!clean)throw Error('Enter the room join code from your host.')
     const link=options?.transport==='ws'||options?.wsUrl
-      ?new WebSocketTransport(null,{url:options.wsUrl})
+      ?new WebSocketTransport(null,{url:options.wsUrl,datagram:options.datagram})
       :new ReliableTransport(null)
     const lobby=new LobbyClient()
     lobby.#transport=link
@@ -516,6 +710,7 @@ export class NetworkPeer{
   #wanted=new WeakMap()
   #recovered=new Map()
   #migrating=false
+  #rebase=false
   // The room's standby host, if it has one, and how often this peer moved.
   successor=null
   migrations=0
@@ -524,7 +719,7 @@ export class NetworkPeer{
   migrationTimeout=MIGRATION_TIMEOUT_MS
   static async connect(invitation,handshake,options={}){
     const link=typeof invitation==='string'
-      ?(options?.transport==='ws'||options?.wsUrl?new WebSocketTransport(invitation,{url:options.wsUrl}):new ReliableTransport(invitation))
+      ?(options?.transport==='ws'||options?.wsUrl?new WebSocketTransport(invitation,{url:options.wsUrl,datagram:options.datagram}):new ReliableTransport(invitation))
       :invitation
     // Resolve the lightweight handshake before loading the player binary.
     const peer=new NetworkPeer()
@@ -729,7 +924,7 @@ export class NetworkPeer{
     const lost=this.#pending.filter(p=>p.sequence!=null&&p.sequence>=packet.next)
     this.#lastRequested=0
     this.#recovered.clear()
-    this.#apply(packet)
+    this.#adopt(packet)
     let resent=0,dropped=0
     for(const proposal of lost){
       proposal.sequence=this.sequence
@@ -905,8 +1100,13 @@ export class NetworkPeer{
       }
     }
     if(this.digest!==snapshot.digest||this.tick!==snapshot.to)throw Error('Invalid simulation baseline')
-    this.ack=snapshot.ack
-    this.sequence=snapshot.next
+    // With a datagram path next to the socket, a snapshot can arrive after
+    // a receipt the host wrote later. Its commits are still facts, but its
+    // input counters are older, and taking them would reuse a sequence
+    // number. They only move forward, except where a caller starts a new
+    // count: a renewed seat or a new authority.
+    this.ack=this.#rebase?snapshot.ack:Math.max(this.ack??0,snapshot.ack)
+    this.sequence=this.#rebase?snapshot.next:Math.max(this.sequence??0,snapshot.next)
     this.#lastRequested=Math.max(this.#lastRequested,snapshot.lastRequested||0)
     this.serverTick=snapshot.serverTick
     this.status=snapshot.status
@@ -926,6 +1126,11 @@ export class NetworkPeer{
       if(mismatch!==undefined)this.corrections.push({firstTick:mismatch,restoreTick:this.tick,from:head,ack:this.ack})
       this.predict(head)
     }
+  }
+  // Apply a snapshot whose input counters replace this peer's own.
+  #adopt(snapshot){
+    this.#rebase=true
+    try{this.#apply(snapshot)}finally{this.#rebase=false}
   }
   // Keep the last verified game and its event cursor while the seat is
   // reserved. A new generation receives fresh credentials on return.
@@ -960,7 +1165,7 @@ export class NetworkPeer{
       if(this.#closed)throw Error('Network peer closed')
       this.#lastRequested=0
       this.#disconnected=false
-      try{this.#apply(packet)}catch(error){this.#disconnected=true;throw error}
+      try{this.#adopt(packet)}catch(error){this.#disconnected=true;throw error}
       this.#previous=this.#actors
       this.#resumeAttempt=null
       return {client:this.client,seat:this.seat,generation:this.generation,tick:this.tick,ack:this.ack}
@@ -1022,7 +1227,7 @@ export class NetworkPeer{
       this.sequence=packet.next
       this.ack=packet.ack
       this.#lastRequested=0
-      this.#apply(packet)
+      this.#adopt(packet)
       if(res.roster&&!packet.roster)this.#updateRoster(res.roster)
       return {client:this.client,name:this.name,seat:this.seat,generation:this.generation,slot:this.slot,roster:this.roster}
     })
