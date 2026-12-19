@@ -49,7 +49,8 @@ fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
 // views, which shadows.rs fills each frame. The plugin ABI reads its own
 // fixed layers through oe_lamp_visibility instead.
 struct LampView { clip:mat4x4f, rect:vec4f, lens:vec4f } // atlas UV origin and size; tile texels, near, far, tan(half angle)
-struct LampBook { faces:array<vec4u,192>, views:array<LampView,512> } // 16-bit view + 1 per lamp face
+// faces: a 16-bit view + 1 per lamp face. lobes: area.wgsl's highlight table.
+struct LampBook { faces:array<vec4u,192>, views:array<LampView,512>, lobes:array<vec4u,576> }
 @group(0) @binding(44) var<uniform> lamp_book:LampBook;
 const LOCAL_SOFT_BIT:u32=256u;
 const LOCAL_MAPS_BIT:u32=1024u;

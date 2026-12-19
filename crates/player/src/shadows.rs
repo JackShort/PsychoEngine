@@ -143,13 +143,30 @@ pub struct View {
     pub lens: Vec4,
 }
 /// The shader's directory of views. Matches `LampBook` in sources.wgsl.
+/// The area highlight table rides at its end, written once: it adds no
+/// binding to the passes that read local lights.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Book {
     pub faces: [[u32; 4]; FACE_ROWS],
     pub views: [View; VIEWS],
+    pub lobes: [[u32; 4]; LOBE_CELLS],
 }
 pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
+mod lobe {
+    include!("area_lobe_table.rs");
+}
+pub const LOBE_CELLS: usize = lobe::SIZE * lobe::SIZE;
+/// The area highlight table as area.wgsl unpacks it: half floats, in pairs
+/// m00 m20, m02 m22, reflectance and its Schlick part, and the clamped
+/// reflectance.
+pub fn lobe_cells() -> [[u32; 4]; LOBE_CELLS] {
+    let pair = |a: f32, b: f32| half::f16::from_f32(a).to_bits() as u32 | (half::f16::from_f32(b).to_bits() as u32) << 16;
+    std::array::from_fn(|i| {
+        let c = lobe::CELLS[i];
+        [pair(c[0], c[1]), pair(c[2], c[3]), pair(c[4], c[5]), pair(c[6], 0.)]
+    })
+}
 /// Bytes of the book that a frame with `views` views must upload.
 pub fn book_bytes(views: usize) -> usize {
     FACE_ROWS * 16 + views * std::mem::size_of::<View>()
@@ -327,7 +344,11 @@ impl Plan {
             slots_used: 0,
             cache: false,
             modes: [0; MAX_LAMPS],
-            book: bytemuck::zeroed_box(),
+            book: {
+                let mut book: Box<Book> = bytemuck::zeroed_box();
+                book.lobes = lobe_cells();
+                book
+            },
             views: 0,
             requested: 0,
             hits: 0,
@@ -1099,5 +1120,177 @@ mod tests {
         assert_eq!(p.legacy, layers);
         let (lamp, face) = layers[0].unwrap();
         assert_eq!(p.legacy_slots[lamp][face as usize], 1);
+    }
+}
+
+/// The area highlight table against quadrature of the lobe it was fitted
+/// to, through the same lookup, clipping and edge sums as area.wgsl.
+#[cfg(test)]
+mod lobe_tests {
+    use super::*;
+    use glam::{DMat3, DVec3};
+    const PI: f64 = std::f64::consts::PI;
+    fn sat(x: f64) -> f64 {
+        x.clamp(0., 1.)
+    }
+    /// `specular()` of main.wgsl.
+    fn lobe(n: DVec3, v: DVec3, l: DVec3, rough: f64, f0: f64) -> f64 {
+        let h = (v + l) / (v + l).length_squared().max(1e-6).sqrt();
+        let (nh, nv, nl) = (sat(n.dot(h)), sat(n.dot(v)), sat(n.dot(l)));
+        let a = (rough * rough).max(0.034);
+        let distribution = a * a / (PI * (nh * nh * (a * a - 1.) + 1.).powi(2)).max(1e-4);
+        let k = (rough + 1.).powi(2) * 0.125;
+        let geom = 0.25 / ((nv * (1. - k) + k) * (nl * (1. - k) + k)).max(0.001);
+        let fresnel = f0 + (1. - f0) * (1. - sat(v.dot(h))).powi(5);
+        (fresnel * distribution * geom * nl).min(4.)
+    }
+    fn unpack(x: u32) -> [f64; 2] {
+        [half::f16::from_bits(x as u16).to_f64(), half::f16::from_bits((x >> 16) as u16).to_f64()]
+    }
+    /// The inverse matrix, reflectance, its Schlick part and the clamped
+    /// reflectance, as area_lobe reads them.
+    fn table(rough: f64, nv: f64) -> (DMat3, f64, f64, f64) {
+        let cells = lobe_cells();
+        let size = lobe::SIZE;
+        let at = [sat(rough) * (size - 1) as f64, (1. - sat(nv)).sqrt() * (size - 1) as f64];
+        let i = [(at[0] as usize).min(size - 2), (at[1] as usize).min(size - 2)];
+        let t = [at[0] - i[0] as f64, at[1] - i[1] as f64];
+        let (mut m, mut e) = ([0.; 4], [0.; 3]);
+        for k in 0..4 {
+            let o = [k & 1, k >> 1];
+            let w = (if o[0] == 1 { t[0] } else { 1. - t[0] }) * (if o[1] == 1 { t[1] } else { 1. - t[1] });
+            let c = cells[(i[1] + o[1]) * size + i[0] + o[0]];
+            let (a, b) = (unpack(c[0]), unpack(c[1]));
+            for (j, v) in [a[0], a[1], b[0], b[1]].into_iter().enumerate() {
+                m[j] += w * v;
+            }
+            let (r, k) = (unpack(c[2]), unpack(c[3]));
+            e = [e[0] + w * r[0], e[1] + w * r[1], e[2] + w * k[0]];
+        }
+        (DMat3::from_cols(DVec3::new(m[0], 0., m[1]), DVec3::Y, DVec3::new(m[2], 0., m[3])), e[0], e[1], e[2])
+    }
+    fn poly(corners: [DVec3; 4], n: DVec3) -> DVec3 {
+        let mut w = vec![];
+        for i in 0..4 {
+            let (e, g) = (corners[i], corners[(i + 1) % 4]);
+            let (de, dg) = (e.dot(n), g.dot(n));
+            if de >= 0. {
+                w.push(e);
+            }
+            if (de >= 0.) != (dg >= 0.) {
+                w.push(e + (g - e) * (de / (de - dg)));
+            }
+        }
+        let edge = |a: DVec3, b: DVec3| {
+            let c = a.cross(b);
+            let s = c.length();
+            if s > 1e-12 { c * (s.atan2(a.dot(b)) / s) } else { DVec3::ZERO }
+        };
+        (0..w.len()).map(|i| edge(w[i], w[(i + 1) % w.len()])).sum::<DVec3>() * 0.5
+    }
+    /// The lobe over a panel from the table, as area_gloss finds it before
+    /// it divides by the diffuse light.
+    fn transformed(corners: [DVec3; 4], n: DVec3, v: DVec3, rough: f64, f0: f64) -> f64 {
+        let mut t1 = v - n * n.dot(v);
+        if t1.length_squared() < 1e-8 {
+            t1 = n.cross(if n.x.abs() > 0.9 { DVec3::Z } else { DVec3::X });
+        }
+        let t1 = t1.normalize();
+        let t2 = n.cross(t1);
+        let (inv, reflectance, schlick, clamped) = table(rough, n.dot(v));
+        let local = corners.map(|c| inv * DVec3::new(c.dot(t1), c.dot(t2), c.dot(n)));
+        let vector = poly(local, DVec3::Z);
+        let share = vector.z.abs() / PI;
+        let toward = (inv.inverse() * vector * vector.z.signum()).normalize();
+        let view = DVec3::new(v.dot(t1), 0., v.dot(n));
+        let weight = (1. - sat(view.dot((view + toward).normalize()))).powi(5);
+        let weight = weight + (schlick / reflectance - weight) * sat(share);
+        ((f0 + (1. - f0) * weight) * reflectance).min(clamped) * share
+    }
+    /// The lobe over a panel facing the receiver, sampled on a grid.
+    fn quadrature(centre: DVec3, x: DVec3, y: DVec3, n: DVec3, v: DVec3, rough: f64, f0: f64) -> f64 {
+        let (steps, normal) = (600, x.cross(y).normalize());
+        let mut sum = 0.;
+        for j in 0..steps {
+            for i in 0..steps {
+                let q = centre + x * (2. * (i as f64 + 0.5) / steps as f64 - 1.) + y * (2. * (j as f64 + 0.5) / steps as f64 - 1.);
+                let (d2, l) = (q.length_squared(), q.normalize());
+                sum += lobe(n, v, l, rough, f0) * l.dot(normal).abs() / d2;
+            }
+        }
+        sum * 4. * x.length() * y.length() / (steps * steps) as f64
+    }
+    #[test]
+    fn rectangle_highlights_match_quadrature_of_the_lobe() {
+        let n = DVec3::Z;
+        let mut worst: f64 = 0.;
+        for (rough, f0) in [0.3, 0.5, 0.8].into_iter().flat_map(|r| [(r, 1.), (r, 0.04)]) {
+            for degrees in [0., 35., 60.] {
+                let theta = f64::to_radians(degrees);
+                let v = DVec3::new(theta.sin(), 0., theta.cos());
+                let r = DVec3::new(-v.x, 0., v.z);
+                // Panels 2 m away about the mirror direction and beside it,
+                // facing the receiver.
+                for (offset, half) in [(0., [0.4, 0.2]), (0.35, [0.3, 0.6]), (-0.5, [0.8, 0.8])] {
+                    let centre = (r + DVec3::new(0., offset, 0.)).normalize() * 2.;
+                    let x = centre.cross(DVec3::Y).normalize() * half[0];
+                    let y = centre.cross(x).normalize() * half[1];
+                    let corners = [centre + x + y, centre - x + y, centre - x - y, centre + x - y];
+                    let fitted = transformed(corners, n, v, rough, f0);
+                    let exact = quadrature(centre, x, y, n, v, rough, f0);
+                    let error = (fitted / exact - 1.).abs();
+                    worst = worst.max(error);
+                    // A transformed cosine follows GGX's shape to within
+                    // about a tenth: 6 to 13 percent low at roughness 0.3.
+                    // A transformed cosine follows the lobe's shape to within
+                    // about a tenth, 15 percent at 60 degrees on a rough
+                    // surface. A metal's peak at roughness 0.3 is clamped
+                    // flat, which the cosine does not follow: within a quarter.
+                    let limit = if f0 == 1. && rough < 0.4 { 0.25 } else { 0.16 };
+                    assert!(error < limit, "roughness {rough}, f0 {f0} at {degrees} degrees, offset {offset}: {fitted} against {exact}");
+                }
+            }
+        }
+        eprintln!("largest error {worst:.3}");
+    }
+    #[test]
+    fn a_source_wider_than_the_lobe_returns_its_reflectance() {
+        // A panel that fills the upper hemisphere's useful part, against
+        // quadrature over the hemisphere: there the Schlick part of the
+        // table, the lobe's mean, sets the Fresnel factor.
+        let n = DVec3::Z;
+        let corners = [DVec3::new(40., 40., 1.), DVec3::new(-40., 40., 1.), DVec3::new(-40., -40., 1.), DVec3::new(40., -40., 1.)];
+        for (rough, f0) in [(0.3, 0.04), (0.6, 0.04), (1., 0.04), (0.6, 1.)] {
+            for degrees in [0., 45., 70.] {
+                let theta = f64::to_radians(degrees);
+                let v = DVec3::new(theta.sin(), 0., theta.cos());
+                let steps = 1200;
+                let mut exact = 0.;
+                for j in 0..steps {
+                    for i in 0..steps {
+                        let polar = (j as f64 + 0.5) / steps as f64 * PI / 2.;
+                        let azimuth = (i as f64 + 0.5) / steps as f64 * 2. * PI;
+                        let l = DVec3::new(polar.sin() * azimuth.cos(), polar.sin() * azimuth.sin(), polar.cos());
+                        if 40. * l.z >= l.x.abs().max(l.y.abs()) {
+                            exact += lobe(n, v, l, rough, f0) * polar.sin();
+                        }
+                    }
+                }
+                exact *= PI * PI / (steps * steps) as f64;
+                let fitted = transformed(corners, n, v, rough, f0);
+                assert!((fitted / exact - 1.).abs() < 0.1, "roughness {rough}, f0 {f0} at {degrees}: {fitted} against {exact}");
+            }
+        }
+    }
+    #[test]
+    fn the_table_is_whole() {
+        for c in lobe::CELLS {
+            assert!(c.iter().all(|v| v.is_finite()));
+            // Reflectance near or below one, of which the Schlick part is a
+            // share, and the clamp only takes away.
+            assert!(c[4] > 0. && c[4] < 1.3 && c[5] >= 0. && c[5] <= c[4] && c[6] <= c[4] * 1.001, "{c:?}");
+        }
+        assert_eq!(BOOK_BYTES % 16, 0);
+        assert!(BOOK_BYTES <= 65536, "the book must fit one uniform binding");
     }
 }

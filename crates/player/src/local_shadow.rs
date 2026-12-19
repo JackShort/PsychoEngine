@@ -214,7 +214,9 @@ impl Atlas {
         let uniforms = (0..plan.slots())
             .map(|_| empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
             .collect();
-        let book = empty(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, BOOK_BYTES);
+        // Whole, once, for the area highlight table at its end. Frames
+        // upload only the views they use.
+        let book = upload(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::slice::from_ref(&*plan.book));
         let legacy_sources = empty(d, "local shadow plugin sources", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16 * crate::shadows::LEGACY);
         let blits = Blits::new(d);
         let legacy_group = (!plan.legacy.is_empty()).then(|| group(d, &blits.export, &[tex(1, &image.view), buf(2, &legacy_sources)]));

@@ -391,11 +391,11 @@ for(const compact of [false,true]){
     check(rough.area.aspect>1.5*rough.point.aspect,'A rectangle must stretch the highlight on a rough floor')
     check(rough.area.widthPx>smooth.area.widthPx,'A rough floor must widen the highlight')
     check(tube.area.aspect>1.5*tube.point.aspect,'A tube must stretch its highlight')
-    // The lobe of the smooth floor is clamped at its peak, so only the rough
-    // floors have a reference total.
-    for(const [name,v] of Object.entries({rect_rough:rough,tube_rough:tube})){
+    // Highlights integrate the engine's lobe over the source, so each total
+    // follows quadrature of that lobe, the smooth floor's capped peak too.
+    for(const [name,v] of Object.entries({rect_smooth:smooth,rect_rough:rough,tube_rough:tube})){
       const ratio=v.area.total/v.point.total
-      check(Math.abs(ratio/v.expectedTotal-1)<.25,`${name}: highlight energy ${ratio} against ${v.expectedTotal}`)
+      check(Math.abs(ratio/v.expectedTotal-1)<.1,`${name}: highlight energy ${ratio} against ${v.expectedTotal}`)
     }
     if(clock)for(const t of [manyTime,softTime,areaTime])for(const v of Object.values(t))check(v.forwardMs>0,'No forward pass timing')
     check.deepEqual(errors,[])
