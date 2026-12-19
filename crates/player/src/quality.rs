@@ -26,6 +26,7 @@ pub const DECAL_MAPS: u32 = 1 << 19;
 /// The eye family refracts through its cornea onto a deeper iris.
 pub const EYES: u32 = 1 << 20;
 /// Material features the forward program reads from `shading.x`.
+#[cfg(test)]
 pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES;
 /// Parallax search steps, fewest (seen head on) and most (at a grazing
 /// angle), then steps towards the sun for self-shadowing. Match main.wgsl.

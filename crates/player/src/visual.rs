@@ -429,7 +429,6 @@ pub enum Program {
     /// Skin and hair.
     Living = 2,
 }
-pub const PROGRAMS: [Program; 3] = [Program::Plain, Program::Deep, Program::Living];
 impl Program {
     /// The program for a family and whether its colour map has a relief map.
     pub fn of(family: usize, relief: bool) -> Self {
