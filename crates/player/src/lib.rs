@@ -42,7 +42,7 @@ pub(crate) fn timestamp()->f64{
     static ORIGIN:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()*1000.
 }
-mod gpu;mod lighting;
+mod gpu;mod lighting;mod traced;
 mod debug_draw;
 mod lamps;
 mod quality;mod cascades;mod decals;

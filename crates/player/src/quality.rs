@@ -13,6 +13,9 @@ pub const DECALS: u32 = 32;
 /// Diffuse light on skin spreads under the surface in a screen pass.
 pub const SUBSURFACE: u32 = 64;
 pub const STRANDS: u32 = 128;
+/// Probe and reflection rays trace static triangles instead of boxes. A
+/// high bit leaves room for other features. See docs/mesh-tracing.md.
+pub const MESH_TRACING: u32 = 1 << 12;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -27,6 +30,7 @@ pub struct Overrides {
     pub decals: Option<bool>,
     pub subsurface: Option<bool>,
     pub strands: Option<bool>,
+    pub mesh_tracing: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +46,11 @@ pub struct Quality {
     pub refraction: [f32; 4],
     /// Film frames trace occlusion at full resolution inside the composite.
     pub offline: bool,
+    /// Traced reflections: reach in metres, roughness where they start to
+    /// fade and where they end, nodes a reflection ray may visit.
+    pub mesh: [f32; 4],
+    /// Nodes a probe ray may visit in the traced geometry.
+    pub mesh_visits: u32,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -74,6 +83,17 @@ impl Quality {
         if request.subsurface.unwrap_or(true) && !compact {
             features |= SUBSURFACE;
         }
+        // The compact profile keeps box proxies and holds no traced rows.
+        if request.mesh_tracing.unwrap_or(true) && !compact {
+            features |= MESH_TRACING;
+        }
+        let (mesh, mesh_visits) = if features & MESH_TRACING == 0 {
+            ([0.; 4], 0)
+        } else if offline {
+            ([96., 0.22, 0.45, 4096.], 8192)
+        } else {
+            ([48., 0.2, 0.42, 1024.], 4096)
+        };
         // One tap bends the image. More taps blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
             0.
@@ -98,6 +118,8 @@ impl Quality {
             features,
             refraction: [taps, 0.005, 0.03, 0.75],
             offline,
+            mesh,
+            mesh_visits,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
@@ -126,7 +148,10 @@ impl Quality {
                 "appliesTo":"hair imported with groom, once it is wide enough on screen"},
             "subsurface":{"enabled":self.has(SUBSURFACE),"method":"normalized diffusion","taps":art::visual::skin::TAPS,
             "shapeMm":art::visual::skin::SHAPE.map(|d|d*1e3),"startsAtPx":crate::skin::NEAR[0],"fullAtPx":crate::skin::NEAR[1],
-            "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"}})
+            "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"},
+            "meshTracing":{"requested":self.has(MESH_TRACING),"probeVisits":self.mesh_visits,"reflectionReachM":self.mesh[0],
+            "reflectionRoughness":[self.mesh[1],self.mesh[2]],"reflectionVisits":self.mesh[3],
+            "appliesTo":"irradiance probe rays and glossy reflections of static opaque models and scenery; box proxies elsewhere"}})
     }
 }
 
@@ -148,7 +173,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -177,5 +202,17 @@ mod tests {
         let cards: Overrides = serde_json::from_value(json!({"strands":false})).unwrap();
         let q = Quality::new(false, false, &cards, 720.);
         assert!(!q.has(STRANDS) && q.has(SUBSURFACE) && q.report()["strands"]["enabled"] == false);
+        // Traced geometry: on in the standard profile and film, absent from
+        // compact, and a draw may switch it off but not on.
+        assert!(standard.has(MESH_TRACING) && film.has(MESH_TRACING) && !compact.has(MESH_TRACING));
+        assert_eq!((compact.mesh_visits, standard.mesh_visits, film.mesh_visits), (0, 4096, 8192));
+        assert!(film.mesh[0] > standard.mesh[0] && standard.mesh[1] < standard.mesh[2]);
+        let boxes: Overrides = serde_json::from_value(json!({"meshTracing":false})).unwrap();
+        let q = Quality::new(false, false, &boxes, 720.);
+        assert!(!q.has(MESH_TRACING) && q.has(DECALS) && q.mesh == [0.; 4] && q.mesh_visits == 0);
+        assert_eq!(q.report()["meshTracing"]["requested"], false);
+        let forced: Overrides = serde_json::from_value(json!({"meshTracing":true})).unwrap();
+        assert!(!Quality::new(true, false, &forced, 480.).has(MESH_TRACING));
+        assert_eq!(MESH_TRACING & (AMBIENT_OCCLUSION | LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS), 0);
     }
 }

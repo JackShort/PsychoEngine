@@ -15,6 +15,8 @@ fn fragment_overrides_preserve_resource_layouts() {
         "\n",
         world::extension_gpu::illumination::NATIVE_SUN,
         "\n",
+        include_str!("../src/shaders/trace.wgsl"),
+        "\n",
         include_str!("../src/shaders/main.wgsl"),
     ].concat();
     let module = naga::front::wgsl::parse_str(&source).unwrap();

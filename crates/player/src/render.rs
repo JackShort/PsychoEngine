@@ -519,7 +519,6 @@ impl Renderer{
       let shadow_size=tier.sun_shadow();
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=[Image::new(&device,"near sun",shadow_size,shadow_size,DEPTH),Image::new(&device,"far sun",shadow_size,shadow_size,DEPTH)];
-      let transport=Transport::new(&device,&manifest,compact,game.project.game.terrain(),&game.project.game.environment);
       let noise=grain_map(&device,&queue);
       let mut cast=Cast::new(&game.project);
       let actors=[("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
@@ -535,6 +534,7 @@ impl Renderer{
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
       let materials=super::materials::Materials::new(&device,&manifest.materials,compact).map_err(err)?;
       let world=Resources::new(&device,&queue,&game.project,manifest,&base,compact,&actors).map_err(err)?;
+      let transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
       for actor in actors{cast.install(actor.body).map_err(err)?;}
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
@@ -851,7 +851,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           dynamic.as_slice()
       }else{r.cast.proxies.as_slice()};
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
-      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes));
+      f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
+      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
       let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
@@ -960,6 +961,16 @@ impl Renderer{
       hair["parts"]=json!(parts);
       hair["triangles"]=json!(triangles);
       hair["widestPx"]=json!(widest);
+      // Probe rays trace in the indirect pass and reflections in the forward pass.
+      let traced=&self.steady.transport.traced;
+      let mesh=&mut report["meshTracing"];
+      mesh["enabled"]=json!(self.quality.has(quality::MESH_TRACING)&&traced.tree>0);
+      mesh["scene"]=crate::traced::summary(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref());
+      mesh["timing"]=match (recent(3),recent(4)){
+          (Some((frame,indirect)),forward)=>json!({"frame":frame,"indirectMs":indirect,"forwardMs":forward.map(|v|v.1),"source":"timestamp-query",
+              "includes":"indirectMs: every probe and local reflection update; forwardMs: all shading in the forward pass, traced reflections included"}),
+          _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
+      };
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
       report
   }

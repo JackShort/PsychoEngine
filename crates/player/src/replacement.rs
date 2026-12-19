@@ -58,6 +58,7 @@ impl Renderer {
             &game.project,
             next,
             geometry.visuals,
+            if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
         )?;
         let mut materials = Materials::new(&self.device, &next.materials, self.compact)?;
         materials.install(&self.queue, coarse)?;
@@ -115,6 +116,8 @@ impl Renderer {
         world.bytes = world.bytes - world.visuals.as_ref().map_or(0, |v| v.bytes)
             + visuals.as_ref().map_or(0, |v| v.bytes);
         world.visuals = visuals;
+        let traced = world.trace(crate::lighting::TRACE_BASE);
+        self.steady.transport.install_traced(&self.queue, traced);
         world.manifest.pages = manifest.pages;
         world.manifest.materials = manifest.materials;
         world.manifest.visuals = manifest.visuals;
@@ -266,15 +269,16 @@ impl Renderer {
                 &self.steady.world.manifest.materials,
                 &manifest.materials,
             );
+            let cast = Cast::new(&game.project);
+            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.compact, &[])?;
             let transport = Transport::new(
                 d,
-                &manifest,
+                &world.manifest,
                 self.compact,
                 game.project.game.terrain(),
                 &game.project.game.environment,
+                world.trace(crate::lighting::TRACE_BASE),
             );
-            let cast = Cast::new(&game.project);
-            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.compact, &[])?;
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {

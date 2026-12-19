@@ -3,7 +3,8 @@
 @group(0) @binding(9) var<storage,read> floor_samples:array<f32>;
 @group(0) @binding(10) var<storage,read> dirty:array<u32>;
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32}
+// `inside` marks a ray that met the back of a closed traced surface.
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool}
 fn floor_at(p:vec2f)->f32{
     let uv=clamp(p-f.domain.zw+64.,vec2f(0.),vec2f(127.9999));
     let u=vec2u(floor(uv));let w=fract(uv);
@@ -22,7 +23,10 @@ fn ground_reflectance(xz:vec2f)->vec3f{
     return c*(1.-.27*f.storm.z);
 }
 fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
-    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.);
+    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false);
+    // Traced models replace the boxes that stand for them, which keep
+    // a negative emission. Lamp visibility still reads every box.
+    let traced=mesh_enabled(MESH_PROBES);
     if f.trail.w<.5&&d.y<-.003{
         let t=(floor_at(o.xz)-o.y)/d.y;
         let t2=(floor_at(o.xz+d.xz*min(range,t))-o.y)/d.y;
@@ -46,6 +50,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         if entry>h.d||exit<max(.009,entry){i=u32(node.lo.w);continue;}
         if node.hi.w>0.{
+           if traced&&node.reflectance.w<0.{i++;continue;}
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
            if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
@@ -62,9 +67,13 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
                h.d=max(.001,entry);
            }
            h.albedo=node.reflectance.xyz;
-           h.emission=node.reflectance.w;
+           h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
         }
         i++;
+    }
+    if traced{
+        let m=mesh_trace(o,d,.009,h.d,f.mesh.w);
+        if m.t<h.d{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front);}
     }
     return h;
 }
@@ -116,6 +125,7 @@ fn bounce(p:vec3f,n:vec3f)->vec3f{
 }
 fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if h.d>=max_dist{return sky_light(d);}
+    if h.inside{return vec3f(0.);}
     let p=o+d*h.d;
     let ndl=sat(dot(f.sun.xyz,h.n));
     var sun=vec3f(0.);
@@ -189,6 +199,7 @@ fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
     var color=vec3f(0.);var xx=color;var yy=color;var zz=color;
     var a=vec3f(.00001);var b=a;
     var mu=vec3f(0.);var mv=mu;var su=mu;var sv=mu;
+    var enclosed=0u;
     for(var j=0u;j<total;j++){
        let y=1.-2.*((f32(j)+vertical)/f32(total));
        let t=2.39996323*f32(j)+azimuth;
@@ -196,9 +207,13 @@ fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
        let ray=vec3f(cos(t)*radius,y,sin(t)*radius);
        let hit=cast_ray(pos,ray,limit);
        let c=ray_color(pos,ray,hit,limit);
+       // A ray inside a traced solid sees no light, and its short depth
+       // keeps the probe from lighting points past that surface.
+       let depth=select(hit.d,hit.d*.2,hit.inside);
+       enclosed+=select(0u,1u,hit.inside);
        let k=ray*ray;let coeff=k*k*k;
        let u=select(vec3f(0.),coeff,ray>vec3f(0.));let v=coeff-u;
-       mu+=hit.d*u;mv+=hit.d*v;su+=sq(hit.d)*u;sv+=sq(hit.d)*v;a+=u;b+=v;
+       mu+=depth*u;mv+=depth*v;su+=sq(depth)*u;sv+=sq(depth)*v;a+=u;b+=v;
        color+=c;xx+=c*ray.x;yy+=c*ray.y;zz+=c*ray.z;
     }
     let inv=1./f32(total);
@@ -210,7 +225,9 @@ fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
     let plus_n=mu/a;let minus_n=mv/b;
     let plus2_n=su/a;let minus2_n=sv/b;
     var probe:Probe;
-    probe.pos=probe_pack_pos(start.xyz,start.w,total,0u);
+    // A probe whose rays mostly start inside a closed surface is buried.
+    let buried=f32(enclosed)>.25*f32(total);
+    probe.pos=probe_pack_pos(start.xyz,select(start.w,0.,buried),total,0u);
     probe.sh0=vec4u(
         ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
         ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),
