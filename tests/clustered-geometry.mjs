@@ -182,6 +182,39 @@ await fixture(async page=>{
       {fine:k.fine.pixels,coarse:k.coarse.pixels})
     check('skinned.authoritative',k.fine.digest===k.coarse.digest&&k.fine.proxies===k.coarse.proxies,{fine:k.fine.digest,coarse:k.coarse.digest})
     report.skinned=skinned
+    // A cutout keeps its covered area at every level: the alpha-tested
+    // pixels of the finest cut, the default cut and the coarsest level
+    // agree, near and far. Every level samples the same texture level.
+    const cutout=await page.evaluate(async()=>{
+      const tag=Number(Object.entries(meta.labels).find(([key,value])=>value==='lattice'||key==='lattice')?.[0])
+      if(!tag)throw Error('the relief scene needs its lattice')
+      const views={near:{eye:[14,1.3,3.4],target:[14,1.3,0],fov:45},far:{eye:[14,1.3,11],target:[14,1.3,0],fov:45}}
+      const rows={}
+      for(const [name,view] of Object.entries(views)){
+        rows[name]={}
+        for(const [level,clusterError] of [['finest',0],['default',undefined],['coarsest',1e6]]){
+          await draw({...view,debug:0,jitter:false,audit:true,seconds:1.5,clusterError})
+          const o=await r.diagnosticFrame(g,JSON.stringify({passes:['ids','depth']}))
+          const ids=new Uint32Array(o.sight.buffer,o.sight.byteOffset,o.sight.byteLength/4)
+          let pixels=0
+          for(let i=0;i<ids.length;i+=4)pixels+=Number(ids[i]===tag)
+          const s=JSON.parse(await r.clusterSnapshot(0,8192))
+          const all=s.clusters.filter(c=>c.tag===tag),mine=all.filter(c=>c.selected)
+          rows[name][level]={pixels,valid:s.valid,errors:s.errors,selected:mine.length,indices:all.reduce((n,c)=>n+c.drawnIndices,0),
+            levels:[...new Set(mine.map(c=>c.level))].sort(),floor:all.find(c=>c.floor)?.floor??null,digest:g.digest(),proxies:s.proxies.digest}
+        }
+      }
+      return rows
+    })
+    const lat=cutout,spread=v=>Math.abs(v.coarsest.pixels-v.finest.pixels)/Math.max(1,v.finest.pixels)
+    const all=Object.values(lat).flatMap(v=>Object.values(v))
+    check('cutout.cut',all.every(v=>v.valid)&&lat.near.finest.indices>lat.near.coarsest.indices&&lat.near.finest.levels.at(-1)>0,
+      Object.fromEntries(Object.entries(lat).map(([k,v])=>[k,Object.fromEntries(Object.entries(v).map(([l,x])=>[l,[x.indices/3,x.levels,x.floor]]))])))
+    check('cutout.coverage',lat.near.finest.pixels>2000&&spread(lat.near)<=.03&&spread(lat.far)<=.03&&
+      Math.abs(lat.near.default.pixels-lat.near.finest.pixels)<=.03*lat.near.finest.pixels,
+      Object.fromEntries(Object.entries(lat).map(([k,v])=>[k,Object.fromEntries(Object.entries(v).map(([l,x])=>[l,x.pixels]))])))
+    check('cutout.authoritative',all.every(v=>v.digest===all[0].digest&&v.proxies===all[0].proxies),all[0].digest)
+    report.cutout=cutout
   }
   const steady=record('coarse')
   // The coarsest cut is the roots, or the apex below them where a group

@@ -181,6 +181,40 @@ mod cooker{
     assert!(validate_models(&broken,&base).is_err());
  }
 
+ #[test]
+ fn cutout_levels_keep_their_surface_and_texture_area(){
+    // A deeper ripple than the plain grid, so flattening would lose area.
+    let mut source=grid();
+    for v in &mut source.stream.vertices{
+        v.pos[2]=(v.pos[0]*9.).sin()*(v.pos[1]*7.).cos()*0.05;
+    }
+    let mesh=&source.stream;
+    let area=|ids:&[u32]|ids.chunks_exact(3).fold([0f64;2],|s,t|{
+        let v=[t[0],t[1],t[2]].map(|i|&mesh.vertices[i as usize]);
+        let [a,b,c]=v.map(|v|Vec3::from(v.pos).as_dvec3());
+        let [p,q,r]=v.map(|v|glam::dvec2(v.uv[0] as f64,v.uv[1] as f64));
+        [s[0]+0.5*(b-a).cross(c-a).length(),s[1]+0.5*(q-p).perp_dot(r-p).abs()]
+    });
+    let within=|a:[f64;2],b:[f64;2]|(a[0]-b[0]).abs()<=0.015*b[0]&&(a[1]-b[1]).abs()<=0.005*b[1];
+    let settings=Settings{leaf_triangles:96,cutout:true,..Default::default()};
+    let tree=builder::build(&mesh.vertices,&mesh.indices,200,settings,0,0).unwrap();
+    let g=&tree.group;
+    let roots=tree.indices[..g.roots as usize].concat();
+    // Still a hierarchy, and every level keeps what its children cover.
+    assert!(roots.len()*2<mesh.indices.len());
+    for (i,node) in g.nodes.iter().enumerate(){
+        if node.children[1]==0{continue}
+        let children=node.child_range().flat_map(|j|tree.indices[j].iter().copied()).collect::<Vec<_>>();
+        assert!(within(area(&tree.indices[i]),area(&children)),"node {i}");
+    }
+    if let Some((apex,_))=&tree.apex{assert!(within(area(apex),area(&roots)));}
+    // Each step's bound holds against the source too, within one per level.
+    let depth=g.nodes.iter().map(|n|n.children[1]).filter(|&n|n>0).count().min(8) as f64;
+    let [whole,texture]=area(&mesh.indices);
+    let [kept,mapped]=area(&roots);
+    assert!((kept-whole).abs()<=0.015*depth*whole&&(mapped-texture).abs()<=0.005*depth*texture);
+ }
+
  fn boundary(mesh:&Stream, indices:&[u32])->BTreeMap<([u32;3],[u32;3]),i32>{
     let mut edges=BTreeMap::new();
     for face in indices.chunks_exact(3){

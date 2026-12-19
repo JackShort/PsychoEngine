@@ -15,6 +15,24 @@ pub(super) trait Vertex: Point + bytemuck::Pod {
         [(0, 0); 4]
     }
 }
+/// World and texture area of triangles, three source indices each.
+fn area<V: Vertex>(vertices: &[V], ids: impl Iterator<Item = u32>) -> [f64; 2] {
+    let mut sum = [0f64; 2];
+    let ids = ids.collect::<Vec<_>>();
+    for t in ids.chunks_exact(3) {
+        let v = [t[0], t[1], t[2]].map(|i| &vertices[i as usize]);
+        let [a, b, c] = v.map(|v| v.position().as_dvec3());
+        sum[0] += 0.5 * (b - a).cross(c - a).length();
+        let [p, q, r] = v.map(|v| { let x = v.attributes(); glam::dvec2(x[3] as f64, x[4] as f64) });
+        sum[1] += 0.5 * (q - p).perp_dot(r - p).abs();
+    }
+    sum
+}
+/// Whether a simplified cutout keeps its covered area: the surface within
+/// 1.5% of its area, the texture area within 0.5%.
+fn covers(before: [f64; 2], after: [f64; 2]) -> bool {
+    (after[0] - before[0]).abs() <= 0.015 * before[0] && (after[1] - before[1]).abs() <= 0.005 * before[1].max(1e-12)
+}
 /// The joint with the largest weight, lowest joint on a tie.
 fn dominant<V: Vertex>(v: &V) -> Option<u16> {
     v.influences().into_iter().filter(|i| i.1 > 0).max_by_key(|&(j, w)| (w, std::cmp::Reverse(j))).map(|i| i.0)
@@ -71,6 +89,8 @@ struct Builder<'a, V> {
     vertices: &'a [V],
     /// Some vertex carries skin weights: lock dominant joint changes.
     skinned: bool,
+    /// An alpha-tested surface: keep its covered area at every level.
+    cutout: bool,
     // Scratch map remaps sparse source indices locally for each simplifier
     // invocation. Never allocate the complete asset's vertex set per patch.
     remap: Vec<u32>,
@@ -205,19 +225,35 @@ impl<V: Vertex> Builder<'_, V> {
         }
         let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&points), 12, 0).ok()?;
         let mut error = 0.;
-        let target = (self.target * 3).min((local.len() / 6) * 3);
-        let reduced = meshopt::simplify_with_attributes_and_locks(
-            &local,
-            &adapter,
-            &attrs,
-            &[0.012, 0.012, 0.012, 0.037, 0.037],
-            20,
-            &locks,
-            target,
-            self.limit,
-            S::LockBorder | S::Regularize | S::ErrorAbsolute,
-            Some(&mut error),
-        );
+        let mut target = (self.target * 3).min((local.len() / 6) * 3);
+        let source = self.cutout.then(|| self.area(&original, &local));
+        let reduced = loop {
+            let reduced = meshopt::simplify_with_attributes_and_locks(
+                &local,
+                &adapter,
+                &attrs,
+                &[0.012, 0.012, 0.012, 0.037, 0.037],
+                20,
+                &locks,
+                target,
+                self.limit,
+                S::LockBorder | S::Regularize | S::ErrorAbsolute,
+                Some(&mut error),
+            );
+            // An alpha test passes on a fixed share of texture area, so a
+            // cutout keeps its covered area while the surface keeps its
+            // area and the texture area it spans, without folds. Back off
+            // toward the input until it does, or keep the input.
+            let Some(before) = source else { break reduced };
+            if covers(before, self.area(&original, &reduced)) {
+                break reduced;
+            }
+            let next = ((target + local.len()) / 6) * 3;
+            if next >= local.len() || next <= target {
+                return None;
+            }
+            target = next;
+        };
         if reduced.len() >= indices.len()
             || reduced.is_empty()
             || !error.is_finite()
@@ -248,6 +284,15 @@ impl<V: Vertex> Builder<'_, V> {
         Some((triangles, error))
     }
 
+    /// World and texture area of triangles given in source indices.
+    fn covered(&self, ids: &[u32]) -> [f64; 2] {
+        area(self.vertices, ids.iter().copied())
+    }
+    /// World and texture area of triangles given in local indices.
+    fn area(&self, original: &[u32], local: &[u32]) -> [f64; 2] {
+        area(self.vertices, local.iter().map(|&i| original[i as usize]))
+    }
+
     /// Simplify the union of the roots with only the group's own border
     /// and islands locked. Borders between roots no longer bind, so this
     /// can fall well below the roots. Each pass may lose at most `limit`,
@@ -268,6 +313,14 @@ impl<V: Vertex> Builder<'_, V> {
         }
         self.target = target;
         self.limit = limit;
+        // Each pass kept a cutout's covered area; the steps must not add
+        // up past the same bound against the roots.
+        if self.cutout {
+            let all = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
+            if !covers(self.covered(&all), self.covered(&indices)) {
+                return None;
+            }
+        }
         // Worth a level only if it saves a quarter of the roots.
         (indices.len() * 4 <= start * 3).then_some((indices, inherited + error))
     }
@@ -418,9 +471,11 @@ pub(super) fn build<V: Vertex>(
         .max(count.div_ceil(target * 64))
         .min((count / (target * 3)).max(1));
     let skinned = settings.skinned;
+    let cutout = settings.cutout;
     let mut builder = Builder {
         vertices,
         skinned,
+        cutout,
         remap: vec![u32::MAX; vertices.len()],
         target,
         // Bound the per-step simplification error even when a patch is

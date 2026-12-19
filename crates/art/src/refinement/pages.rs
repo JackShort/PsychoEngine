@@ -228,7 +228,7 @@ impl Models {
                 input.len() / 30
             };
             let Some(mut draft) =
-                builder::build(vertices, input, coarse, Settings { skinned: piece.skin.is_some(), ..settings_value }, slot, i as u32)
+                builder::build(vertices, input, coarse, Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings_value }, slot, i as u32)
             else {
                 ranges.push(foundation.append(vertices, input));
                 continue;
@@ -252,12 +252,11 @@ impl Models {
             ranges.push([start, foundation.indices.len() as u32 - start]);
             if piece.material.cutoff==0. {
                 foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support,settings_value.contour_support);
-                // A cutout keeps its roots as the floor: simplifying cards
-                // across roots would change their covered area.
-                if let Some((ids, error)) = draft.apex.take() {
-                    let [at, count] = foundation.append(vertices, &ids);
-                    draft.group.apex = Some(Apex { first: base_first + at, count, error });
-                }
+            }
+            // A cutout's apex kept its covered area against the roots.
+            if let Some((ids, error)) = draft.apex.take() {
+                let [at, count] = foundation.append(vertices, &ids);
+                draft.group.apex = Some(Apex { first: base_first + at, count, error });
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();

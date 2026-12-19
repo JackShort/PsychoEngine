@@ -50,6 +50,10 @@ pub struct Settings {
     /// Set by the cooker for a skinned piece, never authored.
     #[serde(skip)]
     pub skinned: bool,
+    /// Set by the cooker for a cutout piece, never authored: every level
+    /// keeps the surface and texture area its alpha test covers.
+    #[serde(skip)]
+    pub cutout: bool,
 }
 fn zero_kib(v: &usize) -> bool {
     *v == 0
@@ -64,6 +68,7 @@ impl Default for Settings {
             near_support_kib: 0,
             canopy_support_kib: 0,
             skinned: false,
+            cutout: false,
         }
     }
 }

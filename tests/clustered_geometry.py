@@ -14,6 +14,7 @@ import zlib
 
 from motion_roster import copy_project
 from skinned_bend import bend
+from cutout_lattice import lattice
 from visual_diagnostics import Client, binary, root
 
 
@@ -126,8 +127,16 @@ def author(c, out, count=0):
                      author="Engine test", license="Original generated fixture", distribute=True, requestKey="import-bend",
                      settings=dict(visual=True, triangles=20000, coarseTriangles=1200,
                                    clustered=dict(leafTriangles=128, pixelError=1.25, pageKiB=96)))["revision"]
+        # An alpha-tested sheet well outside the relief views, for the
+        # covered-area check from its own camera.
+        lattice(stage / "assets/lattice.glb")
+        revision = c("asset.import", base=revision, id="lattice", path="assets/lattice.glb",
+                     author="Engine test", license="Original generated fixture", distribute=True, requestKey="import-lattice",
+                     settings=dict(visual=True, triangles=20000, coarseTriangles=1200,
+                                   clustered=dict(leafTriangles=128, pixelError=1.25, pageKiB=96)))["revision"]
         bender = [dict(op="create", id="bender", at=[-3.2,.3,.65],
-                       components={"Visual":dict(kind="model", asset="bend", clip="bend")})]
+                       components={"Visual":dict(kind="model", asset="bend", clip="bend")}),
+                  dict(op="create", id="lattice", at=[14,.3,0], components={"Visual":dict(kind="model", asset="lattice")})]
     visual = dict(kind="model", asset="relief")
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
@@ -159,10 +168,11 @@ def conventional(c, out):
     changed = c("models.refinement", base=base, id="relief", digest=original["asset"]["digest"], mode="off",
                 requestKey="conventional")
     revision = changed["revision"]
-    if (stage / "assets/bend.glb").exists():
-        skinned = c("asset.inspect", revision=revision, id="bend", verify=True)
-        revision = c("models.refinement", base=revision, id="bend", digest=skinned["asset"]["digest"], mode="off",
-                     requestKey="conventional-bend")["revision"]
+    for extra in ["bend", "lattice"]:
+        if (stage / "assets" / (extra+".glb")).exists():
+            asset = c("asset.inspect", revision=revision, id=extra, verify=True)
+            revision = c("models.refinement", base=revision, id=extra, digest=asset["asset"]["digest"], mode="off",
+                         requestKey="conventional-"+extra)["revision"]
     state = build(c, stage, revision, "build-conventional")
     meta = json.loads((Path(state["app"])/"scenery.json").read_text())
     assert not meta["visuals"].get("hierarchy") and meta["visuals"]["conventional"], meta["visuals"].get("conventional")
