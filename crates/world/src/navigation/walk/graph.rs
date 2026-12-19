@@ -3,14 +3,14 @@
 use super::*;
 use bake::{Context, Layer, Span};
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub(super) struct Edge {
     pub to: Cell,
     pub cost: u32,
     pub link: Option<u16>,
     pub sides: Option<[Cell; 2]>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Polygon {
     id: u32,
     support: String,
@@ -19,7 +19,7 @@ pub(super) struct Polygon {
     cells: usize,
     pub neighbors: Vec<u32>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Portal {
     pub polygons: [u32; 2],
     spans: [Cell; 2],
@@ -28,7 +28,7 @@ pub(super) struct Portal {
 pub(super) fn mm(a: Point, b: Point) -> u32 {
     ((Vec3::from(a) - Vec3::from(b)).length() * 1000.).round() as u32
 }
-fn edges(a: Cell, b: Cell, layer: &mut Layer, sides: Option<[Cell; 2]>) {
+pub(super) fn edges(a: Cell, b: Cell, layer: &mut Layer, sides: Option<[Cell; 2]>) {
     let d = mm(layer.spans[a as usize].at, layer.spans[b as usize].at).max(1);
     layer.spans[a as usize].edges.push(Edge {
         to: b,
@@ -73,7 +73,7 @@ impl Link {
 }
 
 impl Context<'_> {
-    fn connect(&self, p: &Profile, a: &Span, b: &Span, links: &[Link]) -> Result<bool> {
+    pub(super) fn connect(&self, p: &Profile, a: &Span, b: &Span, links: &[Link]) -> Result<bool> {
         let dy = (a.at[1] - b.at[1]).abs();
         if dy > p.step_height + 0.004 {
             let n = p.floor_normal();
@@ -154,16 +154,18 @@ impl Context<'_> {
 }
 
 impl Layer {
-    fn through(&self, a: Cell, b: Cell, column: usize) -> Option<Cell> {
-        self.spans[a as usize]
-            .edges
+    /// The highest span of `column` with a plain passage from `a` and to `b`.
+    pub(super) fn through(&self, a: Cell, b: Cell, column: usize) -> Option<Cell> {
+        let plain = |from: Cell, to: Cell| {
+            self.spans[from as usize]
+                .edges
+                .iter()
+                .any(|e| e.to == to && e.sides.is_none() && e.link.is_none())
+        };
+        self.columns[column]
             .iter()
-            .filter(|e| e.sides.is_none())
-            .find_map(|e| {
-                let side = &self.spans[e.to as usize];
-                (side.column == column && side.edges.iter().any(|f| f.to == b && f.sides.is_none()))
-                    .then_some(e.to)
-            })
+            .copied()
+            .find(|&side| plain(a, side) && plain(side, b))
     }
     pub fn connect(&mut self, c: &Context<'_>, config: &Config) -> Result<()> {
         // Diagonal movement needs both orthogonal passages at the same
@@ -201,7 +203,32 @@ impl Layer {
                 }
             }
         }
-        for (i, link) in config.links.iter().enumerate() {
+        for i in 0..config.links.len() {
+            let pair = self.attach(c, config, i)?;
+            self.links.push(pair);
+        }
+        self.traverse(c, config)?;
+        self.index();
+        Ok(())
+    }
+    /// Sort every edge list and number the edges in one flat sequence.
+    pub(super) fn index(&mut self) {
+        let mut offset = 0;
+        for span in &mut self.spans {
+            span.edges.sort_by_key(|e| (e.to, e.link));
+            span.first_edge = offset;
+            offset += span.edges.len() as u32;
+        }
+    }
+    /// Resolve the landings of one authored link and add its edges.
+    pub(super) fn attach(
+        &mut self,
+        c: &Context<'_>,
+        config: &Config,
+        i: usize,
+    ) -> Result<std::result::Result<[Cell; 2], String>> {
+        let link = &config.links[i];
+        {
             let mut pair = self.links_in_scope(link);
             if let Ok([a, b]) = pair {
                 let start = self.spans[a as usize].at;
@@ -239,16 +266,8 @@ impl Layer {
                     }
                 }
             }
-            self.links.push(pair);
+            Ok(pair)
         }
-        self.traverse(c, config)?;
-        let mut offset = 0;
-        for span in &mut self.spans {
-            span.edges.sort_by_key(|e| (e.to, e.link));
-            span.first_edge = offset;
-            offset += span.edges.len() as u32;
-        }
-        Ok(())
     }
 
     fn compatible(&self, anchor: &Span, other: &Span) -> bool {
@@ -273,7 +292,15 @@ impl Layer {
     }
     pub fn merge(&mut self) {
         let [dx, dz] = self.grid.spacing;
-        for i in 0..self.spans.len() {
+        // Column by column, highest floor first: the order the bake numbers
+        // its spans in, and one that a repaired mesh still has.
+        let order = self.columns.iter().flatten().copied().collect::<Vec<_>>();
+        let mut place = vec![u32::MAX; self.spans.len()];
+        for (at, &k) in order.iter().enumerate() {
+            place[k as usize] = at as u32;
+        }
+        for &i in &order {
+            let i = i as usize;
             let anchor = &self.spans[i];
             if anchor.poly != u32::MAX {
                 continue;
@@ -318,9 +345,12 @@ impl Layer {
             }
         }
         let mut pairs = BTreeSet::new();
-        for (i, a) in self.spans.iter().enumerate() {
-            for edge in &a.edges {
-                if edge.link.is_some() || edge.sides.is_some() || edge.to <= i as u32 {
+        for &i in &order {
+            let a = &self.spans[i as usize];
+            let mut plain = a.edges.iter().filter(|e| e.link.is_none() && e.sides.is_none()).collect::<Vec<_>>();
+            plain.sort_by_key(|e| place[e.to as usize]);
+            for edge in plain {
+                if place[edge.to as usize] <= place[i as usize] {
                     continue;
                 }
                 let b = &self.spans[edge.to as usize];
@@ -335,7 +365,7 @@ impl Layer {
                 };
                 self.portals.push(Portal {
                     polygons: [a.poly, b.poly],
-                    spans: [i as Cell, edge.to],
+                    spans: [i, edge.to],
                     points: [(mid - side).to_array(), (mid + side).to_array()],
                 });
                 pairs.insert((a.poly, b.poly));

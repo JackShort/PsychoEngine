@@ -200,6 +200,8 @@ pub fn live(game: &Arcade, stage: &Stage, tick: u32, query: &Value) -> Result<Va
         );
         return Ok(json!({"tick":tick,"configured":false}));
     };
+    // A baked body that moved at runtime is repaired in the game's own copy.
+    let mesh = game.walk_mesh(stage).unwrap_or(&**mesh);
     let view = View {
         mesh,
         terrain: &stage.terrain,

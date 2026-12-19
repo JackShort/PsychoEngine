@@ -163,7 +163,10 @@ impl Page<'_, '_> {
                 flags |= w::NAV_TERRAIN;
             }
             let mut blocked_by = 0;
-            if let Some(v) = self.view {
+            if s.dead() {
+                // Removed by a runtime rebake. The index stays allocated.
+                flags |= w::NAV_UNAVAILABLE | w::NAV_BLOCKED;
+            } else if let Some(v) = self.view {
                 work.charge(v, 1)?;
                 blocked_by = mark(v.blocked(s.at, s.at, None)?, &mut flags);
             }
@@ -324,6 +327,8 @@ impl<'a> Cache<'a> {
     pub(crate) fn read(
         &mut self,
         stage: &'a crate::Stage,
+        // The mesh as repaired at runtime, where the caller has the game.
+        walk: Option<&'a Mesh>,
         physics: &'a Physics,
         tick: u32,
         q: &w::NavQuery,
@@ -341,7 +346,13 @@ impl<'a> Cache<'a> {
         if q.ignore != 0 && (q.profile == 0 || q.flags & w::NAV_BAKED != 0) {
             return Err("ignore requires one live navigation profile".into());
         }
-        let Some(mesh) = stage.walk.as_ref().map_err(Clone::clone)?.as_deref() else {
+        let Some(mesh) = stage
+            .walk
+            .as_ref()
+            .map_err(Clone::clone)?
+            .as_deref()
+            .map(|base| walk.unwrap_or(base))
+        else {
             return if q.profile == 0 {
                 Ok(Rows::Count(0))
             } else {

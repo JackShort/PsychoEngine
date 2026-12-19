@@ -43,6 +43,18 @@ pub(super) fn travel(
     ticks: u32,
     restore: u32,
 ) -> Trip {
+    journey(m, t, p, goals, ticks, restore, |_, _, _| {})
+}
+/// The same, with a hook that may change the world before each tick.
+pub(super) fn journey(
+    m: &Mesh,
+    t: &Terrain,
+    p: &mut Physics,
+    goals: &BTreeMap<String, Goal>,
+    ticks: u32,
+    restore: u32,
+    mut before: impl FnMut(u32, &mut Physics, &Agents),
+) -> Trip {
     let mut agents = Agents::default();
     let mut arrived = BTreeMap::new();
     let mut gap = f32::MAX;
@@ -53,6 +65,7 @@ pub(super) fn travel(
         if restore > 0 && tick % restore == 0 {
             agents = serde_json::from_slice(&serde_json::to_vec(&agents).unwrap()).unwrap();
         }
+        before(tick, p, &agents);
         let clock = std::time::Instant::now();
         let intents = agents.moves(m, t, p, tick, goals).unwrap();
         cost.push(clock.elapsed());
@@ -126,7 +139,7 @@ fn two_walkers_pass_each_other_in_a_doorway() {
 }
 
 /// Walkers on a ring, each bound for the opposite point.
-fn ring(count: usize, radius: f32, half: f32) -> (Terrain, Physics, Mesh, BTreeMap<String, Goal>) {
+pub(super) fn ring(count: usize, radius: f32, half: f32) -> (Terrain, Physics, Mesh, BTreeMap<String, Goal>) {
     let t = flat();
     let mut p = Physics::default();
     let mut g = serde_json::Map::new();

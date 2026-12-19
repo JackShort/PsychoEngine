@@ -181,6 +181,21 @@ impl<'a> View<'a> {
             )
         }))
     }
+    /// Blocked even without the profile's padding. A body that only rests
+    /// against its neighbour may still leave.
+    pub fn wedged(&self, from: Point, to: Point) -> Result<bool> {
+        let mut bare = self.profile().clone();
+        bare.padding = 0.;
+        Ok(bake::blocked(
+            &self.shared.index,
+            self.terrain,
+            &bare,
+            from,
+            to,
+            self.ignore.as_deref(),
+        )?
+        .is_some())
+    }
     pub fn dock(&self, link: &Link, at: Point, tolerance: f32) -> Result<bool> {
         let hit = bake::support(
             &self.shared.index,
@@ -354,9 +369,13 @@ impl Mesh {
                 }
                 _ => {
                     let cell = &l.spans[k];
-                    json!({"id":k,"polygon":cell.poly,"foot":cell.at,"normal":cell.normal,
+                    if cell.dead() {
+                        json!({"id":k,"removed":true})
+                    } else {
+                        json!({"id":k,"polygon":cell.poly,"foot":cell.at,"normal":cell.normal,
                        "support":cell.support,"blocked":v.blocked(cell.at,cell.at,None)?,
                        "edges":cell.edges})
+                    }
                 }
             })
         }

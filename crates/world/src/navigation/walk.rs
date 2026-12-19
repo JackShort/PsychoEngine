@@ -23,6 +23,7 @@ mod overlay;
 pub use overlay::{Mark, Preview};
 #[cfg(any(test, feature = "compiler"))]
 mod proof;
+mod rebake;
 #[cfg(any(test, feature = "compiler"))]
 mod regions;
 mod search;
@@ -71,6 +72,12 @@ fn budget() -> usize {
 fn tolerance() -> f32 {
     0.1
 }
+fn columns() -> usize {
+    32
+}
+fn standard(n: &usize) -> bool {
+    *n == columns()
+}
 fn profiles() -> BTreeMap<String, Profile> {
     BTreeMap::from([("walk".into(), Profile::default())])
 }
@@ -94,6 +101,10 @@ pub struct Config {
     /// Steering between followers and around other round moving bodies.
     #[serde(default, skip_serializing_if = "Avoidance::is_default")]
     pub avoidance: Avoidance,
+    /// Grid columns rebuilt per tick after a baked body moves or is
+    /// disabled. Zero refuses such a change, as a full bake would.
+    #[serde(default = "columns", skip_serializing_if = "standard")]
+    pub rebake_per_tick: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -281,8 +292,9 @@ impl Config {
             || r - x < self.cell
             || b - z < self.cell
             || !(1..=MAX_PROFILES).contains(&self.profiles.len())
+            || self.rebake_per_tick > 1024
         {
-            return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096".into());
+            return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096, rebakePerTick 0–1024".into());
         }
         self.avoidance.validate()?;
         let grid = bake::Grid::new(self);
@@ -379,5 +391,10 @@ impl crate::Arcade {
             .as_mut()
             .ok_or("navigation state unavailable")?
             .moves(mesh, &stage.terrain, &self.physics, tick, goals)
+    }
+    /// The level's walk mesh with any runtime rebake applied.
+    pub fn walk_mesh<'a>(&'a self, stage: &'a crate::Stage) -> Option<&'a Mesh> {
+        let base = stage.walk.as_ref().ok()?.as_deref()?;
+        Some(self.navigation.as_ref().map_or(base, |a| a.mesh(base)))
     }
 }

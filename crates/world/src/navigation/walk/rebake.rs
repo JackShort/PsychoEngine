@@ -1,0 +1,607 @@
+//! Repairs the bake while the game runs. When a baked body moves or is
+//! disabled, the grid columns under its old and new footprint are emptied at
+//! once and rebuilt a few per tick with the tests of the bake itself. The
+//! repaired mesh is a cache. A snapshot stores the patch: every span that
+//! differs from the bake, from which the cache is rebuilt exactly.
+use super::*;
+use bake::{Context, Layer, Span, Stats};
+use graph::Edge;
+
+type Pose = (Point, [f32; 4]);
+type Pair = std::result::Result<[Cell; 2], String>;
+/// to, cost in millimetres, link, sides.
+type Compact = (Cell, u32, Option<u16>, Option<[Cell; 2]>);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct Record {
+    column: usize,
+    at: Point,
+    normal: Point,
+    support: String,
+    edges: Vec<Compact>,
+}
+/// One profile's difference from the bake.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Strip {
+    len: usize,
+    spans: BTreeMap<Cell, Option<Record>>,
+    columns: BTreeMap<usize, Vec<Cell>>,
+    links: Vec<Pair>,
+    /// Generated links by slot: kind and landing cells.
+    hops: Vec<Option<(Kind, Cell, Cell)>>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Patch {
+    /// Counts every tick on which the mesh changed. Zero is the bake.
+    epoch: u32,
+    worked: u32,
+    /// Baked bodies away from their baked pose. None is a disabled body.
+    fixed: BTreeMap<String, Option<Pose>>,
+    /// Emptied columns that still wait for their floors.
+    dirty: BTreeSet<usize>,
+    /// Columns whose spans offer their generated links again.
+    sources: BTreeSet<usize>,
+    relink: bool,
+    layers: BTreeMap<String, Strip>,
+    jobs: u32,
+    columns: u64,
+}
+impl Patch {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+    fn busy(&self) -> bool {
+        self.relink || !self.dirty.is_empty() || !self.sources.is_empty()
+    }
+    pub fn summary(&self) -> Value {
+        json!({"epoch":self.epoch,"jobs":self.jobs,"columns":self.columns,
+            "pending":self.dirty.len()+self.sources.len(),"busy":self.busy(),
+            "moved":self.fixed.keys().collect::<Vec<_>>()})
+    }
+}
+/// The repaired mesh. It never takes part in equality or in a snapshot.
+#[derive(Clone, Default)]
+pub(super) struct Cache(std::sync::OnceLock<Arc<Mesh>>);
+impl PartialEq for Cache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() { "Cache(built)" } else { "Cache(empty)" })
+    }
+}
+
+fn blank() -> Span {
+    Span {
+        column: usize::MAX,
+        at: [0.; 3],
+        normal: [0.; 3],
+        support: String::new(),
+        poly: u32::MAX,
+        first_edge: 0,
+        edges: vec![],
+    }
+}
+fn removed() -> Link {
+    hop::generated(Kind::Passage, 0, 0, [0.; 3], [0.; 3], 0.)
+}
+/// Grow [minX,minZ,maxX,maxZ] over a shape at a pose.
+fn footprint(shape: &Shape, pose: Pose, out: &mut [f32; 4]) {
+    let q = glam::Quat::from_array(pose.1).normalize();
+    let o = Vec3::from(pose.0);
+    let mut add = |p: Vec3, r: f32| {
+        let w = o + q * p;
+        *out = [out[0].min(w.x - r), out[1].min(w.z - r), out[2].max(w.x + r), out[3].max(w.z + r)];
+    };
+    match shape {
+        Shape::Sphere { radius } => add(Vec3::ZERO, *radius),
+        Shape::Capsule { radius, half_height } => {
+            add(Vec3::Y * *half_height, *radius);
+            add(Vec3::NEG_Y * *half_height, *radius)
+        }
+        Shape::Box { half_extents: [x, y, z] } => {
+            for i in 0..8 {
+                let sign = |bit: u32| if i & bit == 0 { -1. } else { 1. };
+                add(vec3(sign(1) * x, sign(2) * y, sign(4) * z), 0.)
+            }
+        }
+        Shape::Convex { vertices, .. } | Shape::Mesh { vertices, .. } => {
+            for v in vertices {
+                add(Vec3::from(*v), 0.)
+            }
+        }
+        Shape::Compound { parts } => {
+            for part in parts {
+                footprint(part, pose, out)
+            }
+        }
+    }
+}
+
+impl Layer {
+    /// Empty these columns. Their spans die and every edge that used one,
+    /// as an end or as the side of a diagonal, goes with them.
+    fn clear(&mut self, columns: &BTreeSet<usize>, authored: usize, touched: &mut BTreeSet<Cell>) {
+        let mut dead = BTreeSet::new();
+        for &c in columns {
+            dead.extend(std::mem::take(&mut self.columns[c]));
+        }
+        if dead.is_empty() {
+            return;
+        }
+        let mut near = BTreeSet::new();
+        for &c in columns {
+            for (dx, dz) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                if let Some(n) = self.grid.offset(c, dx, dz) {
+                    near.extend(self.columns[n].iter().copied());
+                }
+            }
+        }
+        for id in near {
+            let edges = &mut self.spans[id as usize].edges;
+            let before = edges.len();
+            edges.retain(|e| {
+                e.link.is_some()
+                    || !(dead.contains(&e.to) || e.sides.is_some_and(|s| s.iter().any(|k| dead.contains(k))))
+            });
+            if edges.len() != before {
+                touched.insert(id);
+            }
+        }
+        for i in 0..self.links.len() {
+            let Ok([a, b]) = self.links[i] else {
+                continue;
+            };
+            if !dead.contains(&a) && !dead.contains(&b) {
+                continue;
+            }
+            for end in [a, b] {
+                if !dead.contains(&end) {
+                    self.spans[end as usize].edges.retain(|e| e.link != Some(i as u16));
+                    touched.insert(end);
+                }
+            }
+            if i >= authored {
+                self.links[i] = Err("removed".into());
+                self.hops[i - authored] = removed();
+                self.spare.insert((i - authored) as u16);
+            } else {
+                self.links[i] = Err("rebaking".into());
+            }
+        }
+        for id in dead {
+            self.spans[id as usize] = blank();
+            self.free.insert(id);
+            touched.insert(id);
+        }
+    }
+    /// A diagonal passage between two spans of diagonal columns, where both
+    /// orthogonal ways round exist. Oriented from the lower row like the bake.
+    fn cross(&mut self, c: &Context<'_>, links: &[Link], m: Cell, n: Cell, touched: &mut BTreeSet<Cell>) -> Result<()> {
+        let w = self.grid.width;
+        let row = |k: Cell| self.spans[k as usize].column / w;
+        let (a, b) = if row(m) < row(n) { (m, n) } else { (n, m) };
+        if self.spans[a as usize].edges.iter().any(|e| e.to == b && e.sides.is_some()) {
+            return Ok(());
+        }
+        let (from, to) = (self.spans[a as usize].column, self.spans[b as usize].column);
+        let dx = (to % w) as i32 - (from % w) as i32;
+        let (Some(x), Some(z)) = (
+            self.through(a, b, self.grid.offset(from, dx, 0).unwrap()),
+            self.through(a, b, self.grid.offset(from, 0, 1).unwrap()),
+        ) else {
+            return Ok(());
+        };
+        if c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)? {
+            graph::edges(a, b, self, Some([x, z]));
+            touched.extend([a, b]);
+        }
+        Ok(())
+    }
+    /// Give one emptied column its floors and passages back.
+    fn rebuild(
+        &mut self,
+        c: &Context<'_>,
+        config: &Config,
+        column: usize,
+        room: &mut usize,
+        touched: &mut BTreeSet<Cell>,
+    ) -> Result<()> {
+        let mut floors = vec![];
+        c.column(&self.profile, &self.grid, column, &mut Stats::default(), &mut floors)?;
+        if floors.len() > 8 {
+            return Err("more than eight walkable floors in a navigation column".into());
+        }
+        let mut fresh = vec![];
+        for (at, normal, support) in floors {
+            let id = match self.free.pop_first() {
+                Some(id) => id,
+                None if *room == 0 => return Err("navigation exceeds 65536 walkable floor spans".into()),
+                None => {
+                    *room -= 1;
+                    self.spans.push(blank());
+                    self.spans.len() as Cell - 1
+                }
+            };
+            self.spans[id as usize] = Span { column, at, normal, support, ..blank() };
+            self.columns[column].push(id);
+            fresh.push(id);
+            touched.insert(id);
+        }
+        let links = &config.links;
+        // The bake tests a passage from the lower column of the pair.
+        for (dx, dz, forward) in [(1, 0, true), (-1, 0, false), (0, 1, true), (0, -1, false)] {
+            let Some(next) = self.grid.offset(column, dx, dz) else {
+                continue;
+            };
+            for &m in &fresh {
+                for slot in 0..self.columns[next].len() {
+                    let n = self.columns[next][slot];
+                    let (a, b) = if forward { (m, n) } else { (n, m) };
+                    if c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)? {
+                        graph::edges(a, b, self, None);
+                        touched.insert(n);
+                    }
+                }
+            }
+        }
+        for (dx, dz) in [(1, 1), (-1, 1), (1, -1), (-1, -1)] {
+            // Diagonals that start here, then the one that cuts this corner.
+            if let Some(next) = self.grid.offset(column, dx, dz) {
+                for &m in &fresh {
+                    for slot in 0..self.columns[next].len() {
+                        self.cross(c, links, m, self.columns[next][slot], touched)?;
+                    }
+                }
+            }
+            let (Some(p), Some(q)) = (self.grid.offset(column, dx, 0), self.grid.offset(column, 0, dz)) else {
+                continue;
+            };
+            for i in 0..self.columns[p].len() {
+                for j in 0..self.columns[q].len() {
+                    self.cross(c, links, self.columns[p][i], self.columns[q][j], touched)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Withdraw and offer again the generated links that start in a column.
+    fn reoffer(&mut self, c: &Context<'_>, config: &Config, column: usize, touched: &mut BTreeSet<Cell>) -> Result<()> {
+        let base = config.links.len();
+        for slot in 0..self.columns[column].len() {
+            let from = self.columns[column][slot];
+            let before = self.spans[from as usize].edges.clone();
+            let mut gone = vec![];
+            self.spans[from as usize].edges.retain(|e| match e.link {
+                Some(k) if k as usize >= base => {
+                    gone.push(k as usize);
+                    false
+                }
+                _ => true,
+            });
+            for k in gone {
+                self.links[k] = Err("removed".into());
+                self.hops[k - base] = removed();
+                self.spare.insert((k - base) as u16);
+            }
+            self.offer(c, config, from)?;
+            let after = &mut self.spans[from as usize].edges;
+            after.sort_by_key(|e| (e.to, e.link));
+            if *after != before {
+                touched.insert(from);
+            }
+        }
+        Ok(())
+    }
+    /// Resolve every authored link again once the floor is whole.
+    fn relink(&mut self, c: &Context<'_>, config: &Config, touched: &mut BTreeSet<Cell>) -> Result<()> {
+        for i in 0..config.links.len() {
+            let tag = Some(i as u16);
+            let held = |layer: &Self, pair: &Pair| {
+                pair.iter()
+                    .flatten()
+                    .flat_map(|&k| layer.spans[k as usize].edges.iter().filter(|e| e.link == tag).copied())
+                    .collect::<Vec<_>>()
+            };
+            let old = self.links[i].clone();
+            let before = held(self, &old);
+            for &end in old.iter().flatten() {
+                self.spans[end as usize].edges.retain(|e| e.link != tag);
+            }
+            self.links[i] = self.attach(c, config, i)?;
+            let new = self.links[i].clone();
+            if new != old || held(self, &new) != before {
+                touched.extend(old.iter().flatten());
+                touched.extend(new.iter().flatten());
+            }
+        }
+        Ok(())
+    }
+    fn remerge(&mut self) {
+        self.polygons.clear();
+        self.portals.clear();
+        for span in &mut self.spans {
+            span.poly = u32::MAX
+        }
+        self.merge()
+    }
+    fn unmerge(&mut self) {
+        if !self.polygons.is_empty() {
+            self.polygons.clear();
+            self.portals.clear();
+            for span in &mut self.spans {
+                span.poly = u32::MAX
+            }
+        }
+        self.stats.portals = 0;
+    }
+    fn strip(&self, strip: &mut Strip, authored: usize, touched: &BTreeSet<Cell>, columns: &BTreeSet<usize>) {
+        strip.len = self.spans.len();
+        for &id in touched {
+            let s = &self.spans[id as usize];
+            let record = (!s.dead()).then(|| Record {
+                column: s.column,
+                at: s.at,
+                normal: s.normal,
+                support: s.support.clone(),
+                edges: s.edges.iter().map(|e| (e.to, e.cost, e.link, e.sides)).collect(),
+            });
+            strip.spans.insert(id, record);
+        }
+        for &c in columns {
+            strip.columns.insert(c, self.columns[c].clone());
+        }
+        strip.links = self.links[..authored].to_vec();
+        strip.hops = (0..self.hops.len())
+            .map(|k| self.links[authored + k].as_ref().ok().map(|&[a, b]| (self.hops[k].kind, a, b)))
+            .collect();
+    }
+}
+
+impl Patch {
+    /// The bake with this patch applied. The cache holds exactly this.
+    pub fn rebuild(&self, base: &Mesh) -> Mesh {
+        let mut mesh = base.clone();
+        mesh.revision = crate::fingerprint(&(&base.revision, self.epoch));
+        for (id, pose) in &self.fixed {
+            match pose {
+                Some(pose) => mesh.fixed.insert(id.clone(), *pose),
+                None => mesh.fixed.remove(id),
+            };
+        }
+        let authored = base.config.links.len();
+        for (name, strip) in &self.layers {
+            let Some(layer) = mesh.layers.get_mut(name) else {
+                continue;
+            };
+            layer.spans.resize_with(strip.len.max(layer.spans.len()), blank);
+            for (&id, record) in &strip.spans {
+                if id as usize >= layer.spans.len() {
+                    continue;
+                }
+                layer.spans[id as usize] = match record {
+                    Some(r) => Span {
+                        column: r.column,
+                        at: r.at,
+                        normal: r.normal,
+                        support: r.support.clone(),
+                        edges: r.edges.iter().map(|&(to, cost, link, sides)| Edge { to, cost, link, sides }).collect(),
+                        ..blank()
+                    },
+                    None => blank(),
+                }
+            }
+            for (&c, list) in &strip.columns {
+                if c < layer.columns.len() {
+                    layer.columns[c].clone_from(list)
+                }
+            }
+            layer.free = (0..layer.spans.len() as Cell).filter(|&k| layer.spans[k as usize].dead()).collect();
+            layer.links = strip.links.clone();
+            layer.links.resize(authored, Err("rebaking".into()));
+            let width = 2. * (layer.profile.radius + layer.profile.padding);
+            layer.hops.clear();
+            layer.spare.clear();
+            for (slot, hop) in strip.hops.iter().enumerate() {
+                let live = hop.filter(|&(_, a, b)| (a.max(b) as usize) < layer.spans.len());
+                layer.hops.push(match live {
+                    Some((kind, a, b)) => {
+                        hop::generated(kind, a, b, layer.spans[a as usize].at, layer.spans[b as usize].at, width)
+                    }
+                    None => removed(),
+                });
+                layer.links.push(match live {
+                    Some((_, a, b)) => Ok([a, b]),
+                    None => Err("removed".into()),
+                });
+                if live.is_none() {
+                    layer.spare.insert(slot as u16);
+                }
+            }
+            layer.index();
+            if self.busy() {
+                layer.unmerge()
+            } else {
+                layer.remerge()
+            }
+        }
+        mesh
+    }
+}
+
+impl Agents {
+    /// The bake as repaired so far. Every reader of the mesh during play
+    /// should come through here.
+    pub fn mesh<'a>(&'a self, base: &'a Mesh) -> &'a Mesh {
+        if self.patch.is_empty() {
+            return base;
+        }
+        self.cache.0.get_or_init(|| Arc::new(self.patch.rebuild(base)))
+    }
+    pub(super) fn current(&self, base: &Mesh) -> Option<Arc<Mesh>> {
+        (!self.patch.is_empty())
+            .then(|| self.cache.0.get_or_init(|| Arc::new(self.patch.rebuild(base))).clone())
+    }
+    /// Notice baked bodies that moved, then spend this tick's rebuild budget.
+    pub(super) fn sync(&mut self, base: &Mesh, t: &Terrain, physics: &Physics) -> Result<()> {
+        let budget = base.config.rebake_per_tick;
+        if budget == 0 {
+            return Ok(());
+        }
+        let mut moved = vec![];
+        for (id, baked) in &base.fixed {
+            let applied = self.patch.fixed.get(id).copied().unwrap_or(Some(*baked));
+            let now = physics
+                .pose(id)
+                .filter(|p| p.enabled)
+                .map(|p| (p.translation, p.rotation));
+            if now != applied {
+                moved.push((id.as_str(), applied, now));
+            }
+        }
+        let work = self.patch.busy() && self.patch.worked != self.tick;
+        if moved.is_empty() && !work {
+            return Ok(());
+        }
+        if self.cache.0.get().is_none() {
+            let _ = self.cache.0.set(Arc::new(self.patch.rebuild(base)));
+        }
+        let patch = &mut self.patch;
+        let Mesh { layers, fixed, revision, .. } = Arc::make_mut(self.cache.0.get_mut().unwrap());
+        let authored = base.config.links.len();
+        let stats = layers.values().map(|l| l.stats.clone()).collect::<Vec<_>>();
+        let mut touched = layers.keys().map(|k| (k.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>();
+        let mut cleared = BTreeSet::new();
+        if !moved.is_empty() {
+            let grid = layers.values().next().ok_or("navigation has no profile")?.grid;
+            let reach = layers.values().map(|l| l.profile.radius + l.profile.padding).fold(0., f32::max)
+                + Vec2::from(grid.spacing).length()
+                + 0.01;
+            for (id, old, new) in moved {
+                let shape = &physics.body(id).ok_or_else(|| format!("missing baked body {id}"))?.shape;
+                let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for pose in [old, new].into_iter().flatten() {
+                    footprint(shape, pose, &mut rect)
+                }
+                let [l, n, _, _] = grid.bounds;
+                let index = |v: f32, origin: f32, pitch: f32, count: usize| {
+                    (((v - origin) / pitch).floor() as i64).clamp(0, count as i64 - 1) as usize
+                };
+                if rect[0] - reach <= grid.bounds[2] && rect[2] + reach >= l && rect[1] - reach <= grid.bounds[3] && rect[3] + reach >= n {
+                    let x = [index(rect[0] - reach, l, grid.spacing[0], grid.width), index(rect[2] + reach, l, grid.spacing[0], grid.width)];
+                    let z = [index(rect[1] - reach, n, grid.spacing[1], grid.height), index(rect[3] + reach, n, grid.spacing[1], grid.height)];
+                    for row in z[0]..=z[1] {
+                        cleared.extend((x[0]..=x[1]).map(|col| row * grid.width + col));
+                    }
+                }
+                match new {
+                    Some(pose) => fixed.insert(id.to_string(), pose),
+                    None => fixed.remove(id),
+                };
+                if new == Some(base.fixed[id]) {
+                    patch.fixed.remove(id);
+                } else {
+                    patch.fixed.insert(id.to_string(), new);
+                }
+            }
+            if !patch.busy() {
+                patch.jobs += 1;
+            }
+            for (name, layer) in layers.iter_mut() {
+                layer.clear(&cleared, authored, touched.get_mut(name).unwrap());
+                if layer.profile.traversal.generates() {
+                    // A generated link runs straight along one grid axis.
+                    for &c in &cleared {
+                        patch.sources.insert(c);
+                        for (axis, (dx, dz)) in [(1, 0), (0, 1)].into_iter().enumerate() {
+                            let far = layer.scan(axis).1;
+                            for k in 1..=far {
+                                patch.sources.extend(layer.grid.offset(c, dx * k, dz * k));
+                                patch.sources.extend(layer.grid.offset(c, -dx * k, -dz * k));
+                            }
+                        }
+                    }
+                }
+            }
+            patch.dirty.extend(cleared.iter().copied());
+            patch.relink = true;
+        }
+        let mut rebuilt = BTreeSet::new();
+        if patch.busy() && patch.worked != self.tick {
+            patch.worked = self.tick;
+            let index = physics.query_index_where(|id, _, _| fixed.contains_key(id));
+            let soup = |b: &crate::Body| matches!(b.shape, Shape::Mesh { .. } | Shape::Compound { .. });
+            let simple = fixed
+                .keys()
+                .any(|id| physics.body(id).is_some_and(soup))
+                .then(|| physics.query_index_where(|id, b, _| fixed.contains_key(id) && !soup(b)));
+            let water = crate::water::Field::new(t, base.water_y, None);
+            let context = |layer: &Layer| Context {
+                terrain: t,
+                index: &index,
+                simple: simple.as_ref(),
+                water: &water,
+                empty: fixed.is_empty(),
+                ground: layer.profile.mask & physics.config().terrain_layer != 0,
+            };
+            let mut room = MAX_CELLS.saturating_sub(layers.values().map(|l| l.spans.len()).sum());
+            let mut left = budget;
+            while left > 0
+                && let Some(column) = patch.dirty.pop_first()
+            {
+                left -= 1;
+                patch.columns += 1;
+                rebuilt.insert(column);
+                for (name, layer) in layers.iter_mut() {
+                    let c = context(layer);
+                    layer.rebuild(&c, &base.config, column, &mut room, touched.get_mut(name).unwrap())?;
+                }
+            }
+            while left > 0
+                && patch.dirty.is_empty()
+                && let Some(column) = patch.sources.pop_first()
+            {
+                left -= 1;
+                for (name, layer) in layers.iter_mut() {
+                    let c = context(layer);
+                    layer.reoffer(&c, &base.config, column, touched.get_mut(name).unwrap())?;
+                }
+            }
+            if patch.dirty.is_empty() && patch.sources.is_empty() && patch.relink {
+                patch.relink = false;
+                for (name, layer) in layers.iter_mut() {
+                    let c = context(layer);
+                    layer.relink(&c, &base.config, touched.get_mut(name).unwrap())?;
+                }
+            }
+        }
+        cleared.extend(rebuilt);
+        let changed = touched.values().any(|set| !set.is_empty());
+        if changed {
+            patch.epoch += 1;
+            *revision = crate::fingerprint(&(&base.revision, patch.epoch));
+        }
+        for ((name, layer), stats) in layers.iter_mut().zip(stats) {
+            layer.stats = stats;
+            let set = &touched[name];
+            if !set.is_empty() || patch.layers.contains_key(name) {
+                layer.index();
+                layer.strip(patch.layers.entry(name.clone()).or_default(), authored, set, &cleared);
+                if patch.busy() {
+                    layer.unmerge()
+                } else {
+                    layer.remerge()
+                }
+            }
+        }
+        if changed {
+            for agent in self.followers.values_mut() {
+                agent.remesh(revision, &touched)
+            }
+        }
+        Ok(())
+    }
+}

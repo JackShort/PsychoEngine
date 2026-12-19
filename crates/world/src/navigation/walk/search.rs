@@ -143,6 +143,10 @@ type Rank = (u32, u32, Cell);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Search {
     pub start: Cell,
+    /// The cell the body stood in, when its own cell was covered and the
+    /// search had to start from a neighbour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stood: Option<Cell>,
     pub end: Cell,
     started_on: String,
     open: BTreeSet<Rank>,
@@ -164,15 +168,34 @@ impl Search {
         (cost.saturating_add(h), h, n)
     }
     pub fn new(v: &View<'_>, from: Point, to: Point) -> Result<std::result::Result<Self, Block>> {
-        let Some(start) = v.layer.pick(from) else {
+        let Some(mut start) = v.layer.pick(from) else {
             return Ok(Err(Block::new("startOffMesh", None, None)));
         };
+        let mut stood = None;
         let Some(end) = v.layer.pick(to) else {
             return Ok(Err(Block::new("targetOffMesh", None, None)));
         };
-        if let Some(mut hit) = v.blocked(from, v.at(start), None)? {
-            hit.reason = "startBlocked".into();
-            return Ok(Err(hit));
+        if let Some(mut hit) = v.blocked(from, v.at(start), None)?
+            && v.wedged(from, v.at(start))?
+        {
+            // A resting body covers the centre of this cell. Leave through
+            // the nearest neighbour that can be reached from here.
+            let mut way = None::<(f32, Cell)>;
+            for e in &v.layer.spans[start as usize].edges {
+                let d = dist(from, v.at(e.to));
+                if e.link.is_none()
+                    && way.is_none_or(|(best, n)| d < best || d == best && e.to < n)
+                    && !v.wedged(from, v.at(e.to))?
+                {
+                    way = Some((d, e.to));
+                }
+            }
+            let Some((_, next)) = way else {
+                hit.reason = "startBlocked".into();
+                return Ok(Err(hit));
+            };
+            stood = Some(start);
+            start = next;
         }
         if let Some(mut hit) = v.blocked(v.at(end), to, None)? {
             hit.reason = "targetBlocked".into();
@@ -186,6 +209,7 @@ impl Search {
         };
         Ok(Ok(Self {
             start,
+            stood,
             end,
             started_on: v.revision.clone(),
             expansions: 0,
@@ -313,6 +337,10 @@ impl Search {
     }
     pub fn len(&self) -> usize {
         self.labels.len()
+    }
+    /// Whether a repair of these cells could change what was explored.
+    pub fn touches(&self, cells: &BTreeSet<Cell>) -> bool {
+        cells.contains(&self.end) || self.labels.keys().any(|c| cells.contains(c))
     }
 }
 

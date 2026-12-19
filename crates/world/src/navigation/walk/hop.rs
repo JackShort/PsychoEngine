@@ -69,7 +69,7 @@ impl Traversal {
         }
         Ok(())
     }
-    fn generates(&self) -> bool {
+    pub(super) fn generates(&self) -> bool {
         self.jump_distance > 0. || self.drop_height > 0. || self.climb_height > 0.
     }
     fn penalty(&self, kind: Kind, a: Point, b: Point) -> f32 {
@@ -323,14 +323,32 @@ impl Layer {
     /// Offer a jump, a drop and a climb from every span whose walk ends at
     /// an edge, straight out along each grid axis to the nearest landing.
     pub(super) fn traverse(&mut self, c: &Context<'_>, config: &Config) -> Result<()> {
-        let t = self.profile.traversal.clone();
-        if !t.generates() {
+        if !self.profile.traversal.generates() {
             return Ok(());
+        }
+        for from in 0..self.spans.len() as Cell {
+            if !self.offer(c, config, from)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    /// How many columns out a generated link can land, along one grid axis.
+    pub(super) fn scan(&self, axis: usize) -> (i32, i32) {
+        let pitch = self.grid.spacing[axis];
+        let near = (1.5 / pitch).ceil().max(1.) as i32;
+        (near, near.max((self.profile.traversal.jump_distance / pitch).floor() as i32))
+    }
+    /// Generate the links that start at one span. False once the table is full.
+    pub(super) fn offer(&mut self, c: &Context<'_>, config: &Config, from: Cell) -> Result<bool> {
+        let t = self.profile.traversal.clone();
+        if !t.generates() || self.spans[from as usize].dead() {
+            return Ok(true);
         }
         let step = self.profile.step_height + 0.004;
         let width = 2. * (self.profile.radius + self.profile.padding);
         let base = config.links.len();
-        for from in 0..self.spans.len() as Cell {
+        {
             let (column, a) = (self.spans[from as usize].column, self.spans[from as usize].at);
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let Some(next) = self.grid.offset(column, dx, dz) else {
@@ -339,9 +357,9 @@ impl Layer {
                 if self.joined_to(from, next) {
                     continue;
                 }
-                let pitch = self.grid.spacing[if dx != 0 { 0 } else { 1 }];
-                let near = (1.5 / pitch).ceil().max(1.) as i32;
-                let far = near.max((t.jump_distance / pitch).floor() as i32);
+                let axis = if dx != 0 { 0 } else { 1 };
+                let pitch = self.grid.spacing[axis];
+                let (near, far) = self.scan(axis);
                 let mut found = [false; 3];
                 for k in 1..=far {
                     let Some(column) = self.grid.offset(column, dx * k, dz * k) else {
@@ -369,40 +387,53 @@ impl Layer {
                         if found[which] {
                             continue;
                         }
-                        let link = Link {
-                            id: format!("{}-{from}-{to}", kind.tag()),
-                            kind,
-                            from: a,
-                            to: b,
-                            body: None,
-                            ride: None,
-                            width,
-                            bidirectional: false,
-                            extra_cost: 0.,
-                        };
+                        let link = generated(kind, from, to, a, b, width);
                         let Ok(cost) = c.inspect_hop(&self.profile, &link, a, b)? else {
                             self.stats.rejected += 1;
                             continue;
                         };
-                        if self.hops.len() >= MAX_HOPS {
-                            self.stats.truncated = true;
-                            return Ok(());
-                        }
+                        // A slot released by a rebake is used before a new one.
+                        let slot = match self.spare.pop_first() {
+                            Some(slot) => slot as usize,
+                            None if self.hops.len() >= MAX_HOPS => {
+                                self.stats.truncated = true;
+                                return Ok(false);
+                            }
+                            None => {
+                                self.hops.push(link.clone());
+                                self.links.push(Ok([from, to]));
+                                self.hops.len() - 1
+                            }
+                        };
                         found[which] = true;
+                        self.hops[slot] = link;
+                        self.links[base + slot] = Ok([from, to]);
                         self.spans[from as usize].edges.push(Edge {
                             to,
                             cost,
-                            link: Some((base + self.hops.len()) as u16),
+                            link: Some((base + slot) as u16),
                             sides: None,
                         });
                         self.stats.connections += 1;
                         self.stats.traversals += 1;
-                        self.links.push(Ok([from, to]));
-                        self.hops.push(link);
                     }
                 }
             }
         }
-        Ok(())
+        Ok(true)
+    }
+}
+/// A generated link is fully named by its kind and its two landing cells.
+pub(super) fn generated(kind: Kind, from: Cell, to: Cell, a: Point, b: Point, width: f32) -> Link {
+    Link {
+        id: format!("{}-{from}-{to}", kind.tag()),
+        kind,
+        from: a,
+        to: b,
+        body: None,
+        ride: None,
+        width,
+        bidirectional: false,
+        extra_cost: 0.,
     }
 }

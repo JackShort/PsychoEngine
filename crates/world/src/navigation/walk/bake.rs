@@ -48,7 +48,7 @@ impl Grid {
         ]
     }
 }
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Stats {
     samples: usize,
@@ -73,7 +73,9 @@ pub(super) struct Stats {
 fn none(n: &usize) -> bool {
     *n == 0
 }
-#[derive(Debug)]
+/// A column of `usize::MAX` marks a span removed by a runtime rebake. Its
+/// ID stays allocated so that live routes never alias another floor.
+#[derive(Clone, Debug)]
 pub(super) struct Span {
     pub column: usize,
     pub at: Point,
@@ -83,7 +85,12 @@ pub(super) struct Span {
     pub first_edge: u32,
     pub edges: Vec<Edge>,
 }
-#[derive(Debug)]
+impl Span {
+    pub fn dead(&self) -> bool {
+        self.column == usize::MAX
+    }
+}
+#[derive(Clone, Debug)]
 pub(super) struct Layer {
     pub grid: Grid,
     pub profile: Profile,
@@ -95,6 +102,9 @@ pub(super) struct Layer {
     pub links: Vec<std::result::Result<[Cell; 2], String>>,
     pub hops: Vec<Link>,
     pub stats: Stats,
+    /// Span IDs and generated link slots released by a runtime rebake.
+    pub free: BTreeSet<Cell>,
+    pub spare: BTreeSet<u16>,
 }
 impl Layer {
     pub fn pick(&self, point: Point) -> Option<Cell> {
@@ -129,10 +139,11 @@ impl Layer {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Mesh {
     pub config: Config,
     pub revision: String,
+    pub(super) water_y: f32,
     pub(super) layers: BTreeMap<String, Layer>,
     /// Poses whose geometry is baked into walkability. A moving body
     /// belongs in the live index, never silently on a stale static surface.
@@ -250,6 +261,8 @@ impl Mesh {
                 links: vec![],
                 hops: vec![],
                 stats: Stats::default(),
+                free: BTreeSet::new(),
+                spare: BTreeSet::new(),
             };
             let context = Context {
                 terrain,
@@ -268,6 +281,7 @@ impl Mesh {
         Ok(Self {
             config: config.clone(),
             revision,
+            water_y,
             layers,
             fixed,
         })
@@ -281,7 +295,7 @@ impl Mesh {
 pub(super) struct Context<'a> {
     pub terrain: &'a Terrain,
     pub index: &'a QueryIndex<'a>,
-    simple: Option<&'a QueryIndex<'a>>,
+    pub simple: Option<&'a QueryIndex<'a>>,
     pub water: &'a crate::water::Field<'a>,
     pub empty: bool,
     pub ground: bool,
@@ -401,23 +415,56 @@ impl Context<'_> {
         Ok(true)
     }
     fn floors(&self, layer: &mut Layer, limit: usize) -> Result<()> {
-        let p = &layer.profile;
-        let grid = &layer.grid;
+        let p = layer.profile.clone();
+        let grid = layer.grid;
+        let mut floors = vec![];
+        for column in 0..grid.count() {
+            self.column(&p, &grid, column, &mut layer.stats, &mut floors)?;
+            for (at, normal, support) in floors.drain(..) {
+                if layer.spans.len() >= limit {
+                    return Err("navigation exceeds 65536 walkable floor spans".into());
+                }
+                if layer.columns[column].len() >= 8 {
+                    return Err("more than eight walkable floors in a navigation column".into());
+                }
+                let slot = layer.spans.len() as u32;
+                layer.spans.push(Span {
+                    column,
+                    at,
+                    normal,
+                    support,
+                    poly: u32::MAX,
+                    first_edge: 0,
+                    edges: vec![],
+                });
+                layer.columns[column].push(slot);
+            }
+        }
+        Ok(())
+    }
+    /// The walkable floors of one grid column, highest first. The bake and a
+    /// runtime rebake of a single column run this same test.
+    pub(super) fn column(
+        &self,
+        p: &Profile,
+        grid: &Grid,
+        column: usize,
+        stats: &mut Stats,
+        floors: &mut Vec<(Point, Point, String)>,
+    ) -> Result<()> {
         let t = self.terrain;
         let r = p.radius + p.padding;
         let floor_y = p.floor_normal();
         let mut filter = p.filter(None);
         filter.limit = 33;
         let mut candidates = Vec::<(Point, Point, String)>::new();
-        for column in 0..grid.count() {
+        {
             let [x, z] = grid.centre(column);
             let [l, n, h, b] = grid.bounds;
-            let stats = &mut layer.stats;
             if x - l < r || h - x < r || z - n < r || b - z < r {
                 stats.boundary += 1;
-                continue;
+                return Ok(());
             }
-            candidates.clear();
             if self.ground && p.terrain && t.form != Landform::Void {
                 let normal = t.normal(x, z).to_array();
                 candidates.push(([x, t.height(x, z), z], normal, GROUND_ID.into()));
@@ -452,7 +499,7 @@ impl Context<'_> {
             }
             if candidates.is_empty() {
                 stats.void += 1;
-                continue;
+                return Ok(());
             }
             candidates.sort_by(|a, b| {
                 b.0[1]
@@ -518,29 +565,13 @@ impl Context<'_> {
                     }
                     continue;
                 }
-                if let Some(&upper) = layer.columns[column].last() {
-                    let prev = &layer.spans[upper as usize];
-                    if (prev.at[1] - at[1]).abs() <= p.step_height + 0.005 {
-                        continue;
-                    }
+                if floors
+                    .last()
+                    .is_some_and(|prev| (prev.0[1] - at[1]).abs() <= p.step_height + 0.005)
+                {
+                    continue;
                 }
-                if layer.spans.len() >= limit {
-                    return Err("navigation exceeds 65536 walkable floor spans".into());
-                }
-                if layer.columns[column].len() >= 8 {
-                    return Err("more than eight walkable floors in a navigation column".into());
-                }
-                let slot = layer.spans.len() as u32;
-                layer.spans.push(Span {
-                    column,
-                    at,
-                    normal,
-                    support: id,
-                    poly: u32::MAX,
-                    first_edge: 0,
-                    edges: vec![],
-                });
-                layer.columns[column].push(slot);
+                floors.push((at, normal, id));
                 stats.accepted += 1;
             }
         }

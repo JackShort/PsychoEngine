@@ -728,4 +728,5 @@ fn stacked_compound_navigation_bakes_all_levels_under_one_support() {
 
 
 mod links;
+mod repair;
 mod travel;

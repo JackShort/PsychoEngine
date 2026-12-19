@@ -86,7 +86,7 @@ struct Track {
     hop: u16,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Agent {
+pub(super) struct Agent {
     goal: Goal,
     track: Track,
     route: Option<Ticket>,
@@ -138,12 +138,34 @@ impl Agent {
         self.track.stuck = 0;
         self.track.index = 0;
         self.track.points = 0;
-        self.track.phase = Phase::Ground;
+        // A body in the air has to come down before it can plan again.
+        let airborne = matches!(self.track.phase, Phase::Hop | Phase::Fall);
+        self.track.phase = if airborne { Phase::Fall } else { Phase::Ground };
         self.track.hop = 0;
         self.board_offset = None;
         self.track.status.clear();
         self.route = None;
         self.search = None;
+    }
+    /// The mesh was repaired. A route through an untouched part of it is
+    /// carried over to the new revision. Any other route is planned again.
+    pub(super) fn remesh(&mut self, revision: &str, touched: &BTreeMap<String, BTreeSet<Cell>>) {
+        let Some(set) = touched.get(&self.goal.profile) else {
+            return;
+        };
+        // A frontier that never saw a repaired cell is still exact.
+        if self.search.as_ref().is_some_and(|s| s.touches(set)) {
+            self.search = None;
+        }
+        let Some(route) = &mut self.route else {
+            return;
+        };
+        let hit = route.cells.iter().any(|c| set.contains(c));
+        if hit {
+            self.invalidate(Block::new("meshChanged", None, None));
+        } else {
+            route.mesh_revision = revision.into();
+        }
     }
     fn update_route(&mut self, v: &View<'_>, at: Point, budget: usize) -> Result<()> {
         let changed = self.track.navigation_revision != v.revision;
@@ -197,7 +219,7 @@ impl Agent {
         if self
             .search
             .as_ref()
-            .is_some_and(|q| Some(q.start) != v.layer.pick(at))
+            .is_some_and(|q| Some(q.stood.unwrap_or(q.start)) != v.layer.pick(at))
         {
             self.invalidate(Block::new("actorMoved", None, None));
             self.track.status = "planning".into();
@@ -323,7 +345,6 @@ impl Agent {
                             // Something stopped the body in the air. Let it
                             // fall where it is and plan again from the floor.
                             self.invalidate(Block::new("missedLanding", None, Some(link)));
-                            self.track.phase = Phase::Fall;
                             self.track.status = "falling".into();
                             return Ok(stationary());
                         }
@@ -489,13 +510,18 @@ impl Agent {
 /// Idle games pay no per-tick path cost and never serialize polygon data.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Agents {
-    tick: u32,
+    pub(super) tick: u32,
     spent: usize,
     queries: usize,
-    followers: BTreeMap<String, Agent>,
+    pub(super) followers: BTreeMap<String, Agent>,
+    /// Where the mesh differs from the bake after a runtime rebake.
+    #[serde(default, skip_serializing_if = "rebake::Patch::is_empty")]
+    pub(super) patch: rebake::Patch,
+    #[serde(skip)]
+    pub(super) cache: rebake::Cache,
 }
 impl Agents {
-    fn begin(&mut self, tick: u32) {
+    pub(super) fn begin(&mut self, tick: u32) {
         if self.tick != tick {
             self.tick = tick;
             self.spent = 0;
@@ -541,9 +567,13 @@ impl Agents {
         Ok(Some(result))
     }
     pub fn summary(&self) -> Value {
-        json!({"tick":self.tick,"spent":self.spent,"queries":self.queries,
+        let mut out = json!({"tick":self.tick,"spent":self.spent,"queries":self.queries,
             "followers":self.followers.iter().map(|(id,a)|json!({"id":id,"status":a.track.status,
-                "target":a.goal.to,"index":a.track.index,"visited":a.search.as_ref().map(Search::len)})).collect::<Vec<_>>()})
+                "target":a.goal.to,"index":a.track.index,"visited":a.search.as_ref().map(Search::len)})).collect::<Vec<_>>()});
+        if !self.patch.is_empty() {
+            out["rebake"] = self.patch.summary()
+        }
+        out
     }
     pub fn query(
         &mut self,
@@ -554,6 +584,9 @@ impl Agents {
         query: &Value,
     ) -> Result<Value> {
         self.begin(tick);
+        self.sync(mesh, t, physics)?;
+        let live = self.current(mesh);
+        let mesh = live.as_deref().unwrap_or(mesh);
         if self.queries >= 16 {
             return Err("at most 16 navigation queries per tick".into());
         }
@@ -674,6 +707,9 @@ impl Agents {
         goals: &BTreeMap<String, Goal>,
     ) -> Result<BTreeMap<String, CharacterMove>> {
         self.begin(tick);
+        self.sync(mesh, t, physics)?;
+        let live = self.current(mesh);
+        let mesh = live.as_deref().unwrap_or(mesh);
         if goals.len() > MAX_FOLLOWERS {
             return Err(format!("at most {MAX_FOLLOWERS} active navigation goals"));
         }
@@ -692,8 +728,17 @@ impl Agents {
             let mut mobile = goals
                 .keys()
                 .filter(|id| {
-                    self.followers.get(*id).is_none_or(|a| {
-                        !matches!(a.track.status.as_str(), "arrived" | "blocked")
+                    // Two followers stopped by each other would wait for
+                    // ever. Only a block by the world makes one an obstacle.
+                    self.followers.get(*id).is_none_or(|a| match a.track.status.as_str() {
+                        "arrived" => false,
+                        "blocked" => a
+                            .track
+                            .blocked
+                            .as_ref()
+                            .and_then(|b| b.body.as_ref())
+                            .is_some_and(|body| goals.contains_key(body)),
+                        _ => true,
                     })
                 })
                 .cloned()
