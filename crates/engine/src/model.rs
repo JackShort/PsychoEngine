@@ -131,6 +131,7 @@ impl Context3d{
     }
 }
 pub fn parse(bytes:&[u8],settings:&Value)->Result<Mesh>{
+    pipeline::check_gltf(bytes)?;
     let model=Gltf::from_slice(bytes)?;
     let (document,mut ctx)=unpack(model)?;
     let scene=document.default_scene().or_else(||document.scenes().next()).context("a glTF scene is required")?;

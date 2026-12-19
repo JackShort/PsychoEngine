@@ -394,7 +394,7 @@ struct OutlineChannel {
 /// reports that index as out of range, and never validates animation channel
 /// targets, which the document accessors later unwrap. A damaged file would
 /// panic in either place, so both are checked here first.
-pub(super) fn guard(bytes: &[u8]) -> Result<()> {
+pub(in crate::model) fn guard(bytes: &[u8]) -> Result<()> {
     let (text, _) = split(bytes)?;
     let Ok(doc) = serde_json::from_slice::<Outline>(text) else {
         // The reader reports a malformed document itself.

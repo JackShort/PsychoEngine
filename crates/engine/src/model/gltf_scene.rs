@@ -8,7 +8,7 @@ use gltf::{
 use image::RgbaImage;
 #[path = "gltf_expand.rs"]
 mod expand;
-pub(super) use expand::required as needs_expansion;
+pub(super) use expand::{guard as check_document, required as needs_expansion};
 
 fn external(files: &Files, file: &str, uri: &str) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {

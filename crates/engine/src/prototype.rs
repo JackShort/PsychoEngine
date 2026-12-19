@@ -22,6 +22,7 @@ struct ArchiveModel<'a>{doc:gltf::Document,buffers:Vec<&'a[u8]>}
 impl<'a> ArchiveModel<'a>{
     fn open(files:&'a BTreeMap<String,Vec<u8>>,file:&str)->Result<Self>{
         let bytes=files.get(file).context("missing glTF member")?;
+        crate::model::pipeline::check_gltf(bytes)?;
         let raw=Gltf::from_slice(bytes)?;
         let doc=raw.document;
         ensure!(doc.nodes().len()<8192&&doc.meshes().len()<4096&&doc.accessors().len()<65536,"model metadata exceeds the cooker limits");
@@ -194,4 +195,14 @@ pub fn decode(bytes:&[u8],settings:&Value)->Result<[Mesh;2]>{
         ensure!(m.verts.iter().all(|v|(32..64).contains(&v.finish[2])&&v.pos.iter().all(|x|x.is_finite()&&x.abs()<512.)),"invalid model geometry");
     }
     Ok(mesh)
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    /// The gltf crate panics validating this, so it is refused first.
+    #[test]fn archive_member_the_gltf_reader_would_panic_on_is_refused(){
+        let doc=br#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":2}}]}]}"#;
+        let files=BTreeMap::from([("a.gltf".to_string(),doc.to_vec())]);
+        let found=format!("{:#}",make(&files,&json!({"file":"a.gltf"})).err().unwrap());
+        assert!(found.contains("names POSITION accessor 2, which is missing"),"{found}");
+    }
 }

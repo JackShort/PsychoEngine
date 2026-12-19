@@ -42,6 +42,11 @@ pub use bundle::{describe, for_project, from_fab, import_local};
 pub fn compressed_gltf(bytes: &[u8]) -> bool {
     gltf_scene::needs_expansion(bytes)
 }
+/// Refuses a GLB or glTF that would make the `gltf` crate's validating reader
+/// panic. Call it before `gltf::Gltf::from_slice` on bytes from outside.
+pub fn check_gltf(bytes: &[u8]) -> Result<()> {
+    gltf_scene::check_document(bytes)
+}
 type Files = BTreeMap<String, Vec<u8>>;
 
 const MAX_TRIANGLES: usize = 3_000_000;

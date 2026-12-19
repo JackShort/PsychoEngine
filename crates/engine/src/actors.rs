@@ -213,6 +213,7 @@ fn skin_mesh(file:&gltf::Gltf,p:gltf::Primitive<'_>,s:&Skeleton,slot:u8)->Result
     Ok(mesh)
 }
 pub fn embedded(bytes:&[u8])->Result<gltf::Gltf>{
+    crate::model::pipeline::check_gltf(bytes)?;
     let file=gltf::Gltf::from_slice(bytes)?;
     let binary=file.blob.as_ref().context("a GLB with embedded data is required")?;
     ensure!(file.buffers().len()==1&&file.views().len()<=65536,"unexpected source buffers");
