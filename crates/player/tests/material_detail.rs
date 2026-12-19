@@ -38,6 +38,7 @@ fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
                 include_str!("../src/shaders/global.wgsl"),
                 world::extension_gpu::illumination::NATIVE_LOCAL,
                 world::extension_gpu::illumination::NATIVE_SUN,
+                include_str!("../src/shaders/trace.wgsl"),
                 main.as_str(),
                 include_str!("../src/shaders/diagnostics.wgsl"),
             ]
