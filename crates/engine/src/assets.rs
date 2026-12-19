@@ -198,10 +198,12 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let file=path.file_name().and_then(|s|s.to_str()).context("invalid asset filename")?;
     let (format,raw,report)=if surface{
         let (packed,report)=crate::surfaces::import_local(p,key,&format,&raw,&settings)?;
+        within_limit(&packed,&report)?;
         settings=json!({"slot":report["slot"],"flags":report["flags"],"sourceDigest":hash,"recipe":settings,"report":report,"importer":1});
         ("surface".to_string(),packed,report)
     }else if convert{
         let (packed,mut report)=model::pipeline::import_local(file,&raw,&settings)?;
+        within_limit(&packed,&report)?;
         model::pipeline::separate_motion(&mut settings,&mut report);
         settings["sourceDigest"]=json!(hash);settings["report"]=report.clone();settings["importer"]=json!(2);
         ("model".to_string(),packed,report)
@@ -225,6 +227,18 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         (format,raw,json!({"vertices":m.verts.len(),"triangles":m.indices.len()/3,"sphere":m.bounds(),"meters":true,"material":"baked vertex PBR"}))
     };
     finish(root,p,a,key,format,raw,settings,report)
+}
+/// A cooked model or surface is stored like any source, at most 24 MiB.
+/// Virtual material pages count toward it, so say what they take.
+fn within_limit(packed:&[u8],report:&Value)->Result<()>{
+    if packed.len()<=MAX_FILE{return Ok(())}
+    let virt=&report["virtualTexture"];
+    let pages=virt["bytes"].as_u64().unwrap_or(0)+virt["layers"].as_array().into_iter().flatten().filter_map(|l|l["bytes"].as_u64()).sum::<u64>();
+    let mib=|n:f64|n/(1024.*1024.);
+    if pages>0{
+        anyhow::bail!("the cooked asset is {:.1} MiB, over the 24 MiB asset limit. Its virtual material pages take {:.1} MiB. Lower textureEdge to 2048 on some materials",mib(packed.len() as f64),mib(pages as f64))
+    }
+    anyhow::bail!("the cooked asset is {:.1} MiB, over the 24 MiB asset limit",mib(packed.len() as f64))
 }
 #[allow(clippy::too_many_arguments)]
 fn finish(root:&Path,p:&mut Project,a:&Value,key:&str,format:String,raw:Vec<u8>,settings:Value,report:Value)->Result<Value>{

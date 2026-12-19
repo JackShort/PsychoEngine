@@ -168,22 +168,22 @@ impl Maps{
         }
         Ok((rgb,response,extra))
     }
-    /// Every level above the 512 array as bordered tiles in pages. Levels
-    /// below the source come from the same box filter the player uses for
-    /// the array's own mips.
+    /// Every level above the 512 array as bordered tiles in pages. Each
+    /// level is resampled from the source as the 512 and 256 packets are, so
+    /// tiles and array agree where the trilinear blend crosses between them.
     pub(crate) fn encode_virtual(&self,flags:u32,settings:&Value,edge:u32)->Result<Vec<u8>>{
         use material::tiled::{self,SLOT};
         tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
-        let (rgb,response,extra)=self.planes(edge,settings)?;
-        let mut color=Vec::with_capacity(rgb.len()/3*4);let mut params=Vec::with_capacity(color.capacity());
-        for ((c,r),e) in rgb.chunks_exact(3).zip(response.chunks_exact(3)).zip(extra.chunks_exact(2)){
-            color.extend([c[0],c[1],c[2],e[0]]);
-            params.extend([r[0],r[1],r[2],e[1]]);
-        }
-        drop((rgb,response,extra));
         let mut out=vec![];
-        let mut n=edge;
         for level in 0..tiled::levels(edge){
+            let n=edge>>level;
+            let (rgb,response,extra)=self.planes(n,settings)?;
+            let mut color=Vec::with_capacity(rgb.len()/3*4);let mut params=Vec::with_capacity(color.capacity());
+            for ((c,r),e) in rgb.chunks_exact(3).zip(response.chunks_exact(3)).zip(extra.chunks_exact(2)){
+                color.extend([c[0],c[1],c[2],e[0]]);
+                params.extend([r[0],r[1],r[2],e[1]]);
+            }
+            drop((rgb,response,extra));
             let side=tiled::side(edge,level);
             let span=tiled::tiles(edge,level)/side;
             for gy in 0..span{for gx in 0..span{
@@ -199,9 +199,6 @@ impl Maps{
                 }}
                 out.extend(tiled::write_page(edge,level,gx,gy,flags,&tiles));
             }}
-            material::downsample(&mut color,n as usize,true);
-            material::downsample(&mut params,n as usize,false);
-            n/=2;
         }
         Ok(out)
     }
