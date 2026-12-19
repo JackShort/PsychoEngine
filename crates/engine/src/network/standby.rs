@@ -729,6 +729,7 @@ fn promote<T: HostTransport>(
         tx.commit()?;
         Ok(())
     })
+    .map(drop)
 }
 
 #[cfg(test)]

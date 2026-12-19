@@ -31,6 +31,7 @@ mod rfc6455;
 mod room;
 pub mod services;
 mod datagram;
+mod dedicated;
 mod standby;
 mod tcp;
 #[cfg(test)]
@@ -41,6 +42,7 @@ mod ws;
 use authority::*;
 use config::*;
 pub use host::{HostReply, HostRequest, HostTransport, run_local_host, serve};
+pub use dedicated::run_host_cli;
 pub use journal::dispatch;
 pub use relay::{RelayConfig, RelayHandle, run_relay_cli, start_relay};
 use peer::*;

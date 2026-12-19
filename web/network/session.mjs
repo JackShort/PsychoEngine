@@ -137,7 +137,7 @@ function clockLabel(){
   const base=running()?'Playing'
     :peer.clock?.state==='expired'?'Clock expired'
     :peer.clock?.state==='paused'?'Host paused'
-    :peer.tick===0?'Waiting for host':'Connected'
+    :peer.tick===0?(peer.roster?.dedicated?'Waiting for players':'Waiting for host'):'Connected'
   return peer.spectator?'Spectating · '+base:base
 }
 function renderRosterUI(){
@@ -598,7 +598,7 @@ function renderLobby(){
   const statusStr=lobby.ended?'Game complete'
     :['queued','running'].includes(lobby.clock?.state)?`In progress · Tick ${lobby.tick}`
     :lobby.tick>0?`Tick ${lobby.tick}`:'Waiting in lobby'
-  text('lobbyMeta',`${statusStr} · ${lobby.code}`)
+  text('lobbyMeta',`${statusStr} · ${lobby.code}`+(roster.dedicated?' · Dedicated server':''))
   text('seatSummary',`${roster.openCount} open · ${roster.readyCount}/${roster.claimedCount} ready`)
   const list=el('seatList')
   list.replaceChildren()

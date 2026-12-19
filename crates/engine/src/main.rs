@@ -33,6 +33,8 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe verify [folder]                 Verify a web player or collection
   pe verify --hosted [folder] [--profile PROFILE] [--max-file-bytes N]
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
+  pe relay [--bind 0.0.0.0:7777]      Forward multiplayer rooms for hosts behind NAT
+  pe host --project DIR [--help]      Run one multiplayer room as a dedicated server
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe registry add --official --online --key official-1
   pe registry add ID --source DIR --key register-1
@@ -105,6 +107,10 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     }
     if raw.first().is_some_and(|x|x=="relay"){
         engine::network::run_relay_cli(&raw[1..])?;return Ok(None)
+    }
+    if raw.first().is_some_and(|x|x=="host"){
+        *op="host".to_owned();
+        engine::network::run_host_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="__worker"){
         ensure!(raw.len()==6,"invalid build worker");

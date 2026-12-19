@@ -1,6 +1,6 @@
 # Room depth
 
-This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, and the datagram path next to the WebSocket.
+This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, the datagram path next to the WebSocket, and `pe host`, a dedicated server that runs a room with no window and no operator.
 
 ## Rooms of up to 16 seats
 
@@ -172,13 +172,84 @@ The browser pings the datagram path once a second. After 3.5 s without any datag
 - The relay forwards WebSocket frames only. `datagram: true` needs `transport: "ws"`.
 - The datagram port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
 - A standby can open its own datagram port with `datagram: true`, but the roster carries only its WebSocket address. After a host migration play continues on the WebSocket.
-- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour.
+- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour, and a [dedicated server](#dedicated-server) at most a day.
 
 ### Compatibility
 
 The handshake still reports `engine-local-v1`. A listener without `datagram: true` opens no UDP port and behaves as before. `transport.json` and the result of `network.listen` gain an optional `datagram` object that older pages ignore. The WebSocket gains one optional client frame, `{"type":"datagrams","on":false,"invitation"}`. Peer messages are unchanged.
 
 The engine gains two direct dependencies, `wtransport` 0.7.2 and `tokio`, and `Cargo.lock` gains 55 packages.
+
+## Dedicated server
+
+`pe host` runs one room in one process with no window, no player on that machine and no operator. It seals a build of the project, opens a room, exports the browser page, serves a lobby, and runs the match: players claim seats with the join code and ready up, the server keeps the clock running, and the room closes itself when the game is over or everyone has left.
+
+```sh
+pe host --project /srv/games/arena --bind 0.0.0.0:7777 --public-url https://play.example/arena/ \
+  --join-code ARENA-2026 --room room.json
+```
+
+The room is the same authority that `network.listen` serves, behind the same WebSocket host or relay connection, so every bound in [multiplayer](network.md) applies unchanged: the 8 KiB header read, the live-connection caps, the 32 peers and the datagram limits.
+
+The process writes two JSON lines on stdout and its progress on stderr. The first line is the result of `network.listen` with `dedicated: true`, `session`, `network`, `build`, `emptySeconds` and `lingerSeconds`, and without `invitations`, since the server holds no seat. It carries `url`, `wsUrl`, `joinCode` and `shareUrl` for players. The last line says how the room ended: `{"ended":true,"reason":"ended","network":"…","tick":2400,"result":{…}}`. The exit status is 0 whenever the room was closed.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--project DIR` | required | The game. The server opens a private session on it. |
+| `--build ID` | a new build | Serve a build this project already sealed instead of sealing one. |
+| `--room FILE` | the build's seats | A JSON object of `network.open` arguments: `seats`, `seed`, `snapshotTicks`, `maxPrediction`, `graceTicks`, `lagTicks`, `link`. At most 64 KiB. It cannot set `session`, `build`, `network` or `requestKey`. |
+| `--bind ADDR`, `--public-url URL`, `--allow-origin ORIGIN` | `0.0.0.0:7777` | The direct WebSocket listener, as in `network.listen`. `--allow-origin` repeats. |
+| `--relay URL`, `--relay-token SECRET` | | Register with a `pe relay` instead of listening. The token can also come from `PSYCHOENGINE_RELAY_TOKEN`. |
+| `--join-code CODE` | generated | The lobby's join code. |
+| `--spectators N` | 8 | Spectator slots, 0 to 16. |
+| `--min-ready N` | every seat | Ready players that start the match, 1 to 16. |
+| `--datagram` | off | Open the [datagram port](#datagram-transport). Direct listener only. |
+| `--standby` | off | Accept a standby for [host migration](#host-migration). The first line then carries `standbyToken`. |
+| `--no-page` | page on | Skip the browser page. Players then need a page of their own. |
+| `--ttl-seconds N` | 3600 | Listener lifetime, 30 to 86,400. |
+| `--interval-ticks N` | 3600 | Ticks in each clock interval, 1 to 3,600. |
+| `--empty-seconds N` | 60 | Close a started match after no player has been connected this long, 5 to 3,600. |
+| `--linger-seconds N` | 30 | Keep a finished match readable this long before closing, 0 to 600. |
+
+The page goes to `dist/host-<room>` in the project and is removed when the server ends.
+
+### How an unattended room runs
+
+The listener loop decides on every pass, with the same clock that `network.play` sets:
+
+- Before the match starts the lobby waits for as long as the listener lives. The first interval starts when the players are ready, as `autoStartTicks` does.
+- When an interval finishes, the server grants the next one at once, never past the game's tick limit or the listener's own expiry. A clock paused with `network.pause` from the server's session stays paused. Each grant is an ordinary `network.play` event in the project, marked `autoStart`.
+- A started match keeps running while everyone is away, for `--empty-seconds`. A player who comes back starts that time again. Then the room closes with reason `empty`.
+- A game with a result, or at its tick limit, stays readable for `--linger-seconds` and closes with reason `ended`.
+- A clock that failed, for example on a full journal, cannot be continued. The room closes with reason `stopped` after the linger time. So does a room whose grant was refused five times in a row.
+- A listener that reaches its lifetime closes the room with reason `expired`.
+- `SIGTERM` or `SIGINT` closes the room with reason `closed`, so players are told the game ended. A second signal ends the process at once with status 130. A killed server gives no notice, and a standby treats that as a lost host.
+
+The server never writes to a seat. Players' inputs reach the journal exactly as on any host.
+
+### Behind a relay
+
+With `--relay` the server connects outbound and needs no open port. A relay grants a room at most its `--max-ttl`, 3,600 s by default. The server then ends with the relay's room and says so on stderr. Start the relay with `pe relay --max-ttl 86400` for a room that lives a day. `--datagram` needs a direct listener.
+
+### With a standby
+
+`--standby` works as on `network.listen`. A player's machine, or another server, runs `network.standby` with the first line's `wsUrl` and `standbyToken`. The standby receives the unattended settings with the rest of the lobby, so after a takeover it keeps granting intervals and closes the room by the same rules. A standby's own listener lives at most an hour, so a promoted room ends no later than that. For the page, copy the server's `dist/host-<room>` directory into the standby's project while the server runs, and pass that path as `package`.
+
+### In the browser
+
+The roster of an unattended room carries `dedicated: {emptySeconds, lingerSeconds}`. The page shows **Dedicated server** in the lobby, and a player in a room that has not started sees **Waiting for players** where a hosted room says **Waiting for host**. An older page ignores the field.
+
+### Limits
+
+- One room per process. Run one server per room, each on its own port or relay room.
+- The server does not terminate TLS. For `https:` pages put it behind a reverse proxy and pass `--public-url`, or use a relay with `wss:`.
+- A build sealed by the server comes from the project's checked-out revision.
+
+### Compatibility
+
+No protocol, journal or recording format changed. The roster gains the optional `dedicated` field. The lobby settings a standby receives gain an optional `dedicated` object: an older standby ignores it and continues the room as a hosted one that needs an operator, and settings written without it still load.
+
+Unix signal handling comes from the `signal` feature of `tokio`, which adds `signal-hook-registry` 1.4.8 and `errno` 0.3.15 to `Cargo.lock`. Both are `MIT OR Apache-2.0` and ship their licence texts in their crate archives, which the release assembler reads, so `licenses/third-party.json` needs no record for them.
 
 ## Tests
 
@@ -189,15 +260,17 @@ The engine gains two direct dependencies, `wtransport` 0.7.2 and `tokio`, and `C
 ./scripts/with-env cargo test --locked -p engine --lib network::standby
 ./scripts/with-env cargo test --locked -p engine --lib network::datagram
 ./scripts/with-env cargo test --locked -p engine --lib network::ws
+./scripts/with-env cargo test --locked -p engine --lib network::lobby
+./scripts/with-env cargo test --locked -p engine --lib network::dedicated
 ```
 
-`network::ws` opens real WebTransport sessions against the listener from a Rust client.
+`network::ws` opens real WebTransport sessions against the listener from a Rust client. `network::lobby` checks the unattended clock and close rules, and `network::dedicated` the options of `pe host` and its room file.
 
-The end-to-end check starts real engine processes: a 16-seat room over WebSocket, a host that is killed while two players are in a match, a room that is closed while a standby follows it, and two players in headless Chromium on the datagram path, once clean and once with 30% of all datagrams dropped. In the first three parts the players are the exported browser client loaded in Node. The last part needs Playwright and a Chromium, like the other browser checks.
+The end-to-end check starts real engine processes: a 16-seat room over WebSocket, a host that is killed while two players are in a match, a room that is closed while a standby follows it, two players in headless Chromium on the datagram path, once clean and once with 30% of all datagrams dropped, and `pe host`. The dedicated part seals a build, plays a match from the lobby to its end over four clock intervals, kills a server whose standby then continues the room and closes it once it is empty, and stops a server with `SIGTERM`. Except on the datagram path the players are the exported browser client loaded in Node, or plain WebSocket connections. The datagram part needs Playwright and a Chromium, like the other browser checks.
 
 ```sh
 ./scripts/build.sh
 ./scripts/with-env node tests/network-depth.mjs
 ```
 
-Pass `seats`, `migration`, `close` or `datagram` to run one part. The first three need no browser: `node tests/network-depth.mjs seats migration close`.
+Pass `seats`, `migration`, `close`, `datagram` or `dedicated` to run one part. All but `datagram` need no browser: `node tests/network-depth.mjs seats migration close dedicated`.

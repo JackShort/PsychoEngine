@@ -150,10 +150,12 @@ struct Endpoint {
     datagram: Option<u32>,
 }
 impl Endpoint {
-    fn read(a: &Value, default: &str) -> Result<Self> {
+    /// `long` is the lifetime bound of a dedicated server, which no
+    /// operator renews.
+    fn read(a: &Value, default: &str, long: Option<u32>) -> Result<Self> {
         let transport: String = a.opt("transport").unwrap_or(default).into();
         let max_ttl = if matches!(transport.as_str(), "ws" | "relay") {
-            3600
+            long.unwrap_or(3600)
         } else {
             900
         };
@@ -205,9 +207,15 @@ impl Endpoint {
         })
     }
 }
-fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Value)> {
+fn settings(
+    db: &Db,
+    s: &Session,
+    n: &Network,
+    a: &Value,
+    dedicated: Option<lobby::Dedicated>,
+) -> Result<(Startup, Value)> {
     ensure!(!n.room.closed, "network is closed");
-    let endpoint = Endpoint::read(a, "http")?;
+    let endpoint = Endpoint::read(a, "http", dedicated.as_ref().map(|_| DEDICATED_TTL))?;
     let standby_key = if a.flag("standby") {
         ensure!(
             matches!(endpoint.transport.as_str(), "ws" | "relay"),
@@ -276,6 +284,7 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         max_spectators,
         auto_start_ticks,
         min_ready,
+        dedicated,
     };
 
     let empty_clients = Vec::new();
@@ -348,7 +357,7 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
 /// The worker arguments of `network.standby`: a listener of its own, with no
 /// room yet, and the host whose journal it follows.
 pub(super) fn standby_settings(db: &Db, s: &Session, a: &Value) -> Result<Startup> {
-    let endpoint = Endpoint::read(a, "ws")?;
+    let endpoint = Endpoint::read(a, "ws", None)?;
     ensure!(
         matches!(endpoint.transport.as_str(), "ws" | "relay"),
         "a standby listens with transport ws or relay"
@@ -424,7 +433,7 @@ fn check_endpoint(init: &Startup) -> Result<()> {
     Ok(())
 }
 pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Value> {
-    let (init, keys) = settings(db, s, n, a)?;
+    let (init, keys) = settings(db, s, n, a, None)?;
     check_endpoint(&init)?;
     let mut ready = spawn(&init)?;
     ready["invitations"] = keys;
@@ -1040,7 +1049,7 @@ pub(super) fn drive<T: HostTransport>(
     mut init: Startup,
     mut adapter: T,
     ready: impl FnOnce(&Db, &Session, Value) -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     let db = Db::open(&init.root, &init.actor)?;
     let session = || -> Result<Session> {
         let s = db.session(&init.actor, &init.session)?;
@@ -1064,9 +1073,10 @@ pub(super) fn drive<T: HostTransport>(
         init.package.as_deref(),
     )?;
     succession.package = files.seal.clone();
+    let expires_at = store::now() + i64::from(init.ttl);
     let mut result = json!({"ready":true,"url":adapter.address(),"transport":adapter.name(),
         "presentation":init.presentation,"playable":init.package.is_some(),"package":init.package,"packageSha256":files.seal,
-        "ttlSeconds":init.ttl,"expiresAt":store::now()+i64::from(init.ttl),
+        "ttlSeconds":init.ttl,"expiresAt":expires_at,
         "handshake":network.room.config.handshake(),"authority":"host","listener":init.listener});
     if let Some(ws_url) = adapter.ws_address() {
         result["wsUrl"] = json!(ws_url);
@@ -1089,6 +1099,11 @@ pub(super) fn drive<T: HostTransport>(
     ready(&db, &s, result)?;
     let until = Instant::now() + Duration::from_secs(init.ttl as u64);
     let mut pacer = pace::Pacer::new(&init.listener);
+    let mut watch = lobby::Watch::default();
+    // Why an unattended room closed itself, if it did.
+    let mut unattended = None;
+    // Clock grants refused in a row, for example on a stale version.
+    let mut refused = 0u32;
     if let Some(adopted) = &mut adoption {
         adopted.resume(&db, &s, &network, &init.listener, &adapter);
     }
@@ -1111,6 +1126,53 @@ pub(super) fn drive<T: HostTransport>(
             break;
         }
         let wait = pacer.poll(&db, &s, &mut network)?;
+        // A dedicated server has no operator. The listener keeps the clock
+        // running and ends the room itself.
+        if let Some(policy) = lobby.config.dedicated.clone() {
+            let state = &network.room.server.run.state;
+            let clock = pace::status(&db.sql, &network.id)?;
+            let standing = lobby::Standing {
+                started: lobby.auto_started,
+                over: state.result.is_some() || network.room.tick() >= state.limit,
+                clock: clock["state"].as_str(),
+                remaining: state.limit.saturating_sub(network.room.tick()),
+                online: standby::online(&network, &seats, &adapter),
+                // The listener's registered expiry, which network.play
+                // checks a grant against.
+                lifetime: u64::try_from(expires_at - store::now()).unwrap_or(0),
+            };
+            let mut next = watch.next(&policy, standing, Instant::now());
+            if let lobby::Unattended::Play(ticks) = next {
+                // A refused grant is tried again on the next pass. One that
+                // keeps failing ends the match where it stands.
+                match lobby.play(&db, &s, &network, &init.listener, ticks) {
+                    Ok(_) => refused = 0,
+                    Err(e) => {
+                        refused += 1;
+                        eprintln!("unattended room: clock grant refused ({refused}): {e:#}");
+                        if refused >= lobby::GRANT_ATTEMPTS {
+                            next = lobby::Unattended::Close("stopped");
+                        }
+                    }
+                }
+            }
+            match next {
+                lobby::Unattended::Wait | lobby::Unattended::Play(_) => {}
+                lobby::Unattended::Close(reason) => {
+                    if let Some(why) = clock["reason"].as_str() {
+                        eprintln!("unattended room: the clock stopped: {why}");
+                    }
+                    // Players see the last tick before the room goes.
+                    if adapter.supports_push() {
+                        push_updates(&db, &network, &mut seats, &mut lobby, &mut adapter)?;
+                    }
+                    network.close(&db, &s, reason)?;
+                    succession.farewell(&mut adapter);
+                    unattended = Some(reason);
+                    break;
+                }
+            }
+        }
         if adapter.supports_push() {
             push_updates(&db, &network, &mut seats, &mut lobby, &mut adapter)?;
         } else {
@@ -1171,7 +1233,7 @@ pub(super) fn drive<T: HostTransport>(
     if let Some(adopted) = &adoption {
         adopted.stop();
     }
-    Ok(())
+    Ok(unattended)
 }
 
 /// Embedders can drive the same authority over a private local channel.
@@ -1185,9 +1247,37 @@ pub fn run_local_host<T: HostTransport>(
     adapter: T,
     ready: impl FnOnce(Value) -> Result<()>,
 ) -> Result<()> {
+    host_in_process(db, s, args, None, adapter, ready).map(drop)
+}
+
+/// The longest a dedicated server lives.
+pub(super) const DEDICATED_TTL: u32 = 86_400;
+
+/// `pe host`: the same listener in the calling process, with no operator.
+/// It takes the arguments of network.listen with a lobby, and a listener
+/// lifetime of up to a day.
+pub(super) fn run_dedicated_host<T: HostTransport>(
+    db: &Db,
+    s: &Session,
+    args: &Value,
+    policy: lobby::Dedicated,
+    adapter: T,
+    ready: impl FnOnce(Value) -> Result<()>,
+) -> Result<Option<&'static str>> {
+    host_in_process(db, s, args, Some(policy), adapter, ready)
+}
+
+fn host_in_process<T: HostTransport>(
+    db: &Db,
+    s: &Session,
+    args: &Value,
+    dedicated: Option<lobby::Dedicated>,
+    adapter: T,
+    ready: impl FnOnce(Value) -> Result<()>,
+) -> Result<Option<&'static str>> {
     s.require("execute")?;
     let n = Network::load(db, s, args.text("network")?)?;
-    let (init, keys) = settings(db, s, &n, args)?;
+    let (init, keys) = settings(db, s, &n, args, dedicated)?;
     let join_code = init.lobby.join_code.clone();
     let standby_key = init.standby_key.clone();
     drop(n);
@@ -1228,13 +1318,13 @@ pub fn serve() -> Result<()> {
         if init.follow.is_some() {
             standby::run(init, adapter, ready)
         } else {
-            drive(init, adapter, ready)
+            drive(init, adapter, ready).map(drop)
         }
     }
     let result = (|| match init.transport.as_str() {
         "http" => {
             let http = http::Http::new(&init.path, lobby_enabled, spectators_enabled)?;
-            drive(init, http, ready)
+            drive(init, http, ready).map(drop)
         }
         "ws" => {
             let ws = ws::WsHost::open(
@@ -1262,7 +1352,7 @@ pub fn serve() -> Result<()> {
             )?;
             launch(init, relay_host, ready)
         }
-        "tcp-json" => drive(init, tcp::JsonLines::new()?, ready),
+        "tcp-json" => drive(init, tcp::JsonLines::new()?, ready).map(drop),
         _ => bail!("unknown built-in listener"),
     })();
     if let Err(e) = result {

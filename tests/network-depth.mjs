@@ -9,12 +9,17 @@
 //   4) the datagram transport: two players in headless Chromium play over
 //      WebTransport, once on a clean path and once with 30% of all datagrams
 //      dropped. This part needs Playwright and a Chromium (see README).
+//   5) `engine host`, the dedicated server: it seals a build, serves a lobby
+//      and plays a match to its end with no operator; it continues a room
+//      unattended after a host migration and closes it once everyone left;
+//      and it closes its room on SIGTERM.
 import assert from 'node:assert/strict'
-import {spawnSync} from 'node:child_process'
+import {spawn, spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import readline from 'node:readline'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -28,6 +33,7 @@ let seq = 0
 const sessions = []
 const tempDirs = [stateDir]
 const closers = []
+const servers = []
 
 function cli(op, args = {}, failure) {
   const proc = spawnSync(engine, [op, '-'], {
@@ -79,46 +85,53 @@ function createArena() {
   const project = path.join(dir, 'arena')
   cli('project.create', {path: project, template: 'blank', requestKey: `${key}/create`})
   const ctx = openSession(project, 'host')
-  const patched = ctx.write('scene.patch', {
-    base: ctx.revision,
-    ops: [
-      {op: 'game.set', field: 'name', value: 'Depth Arena'},
-      {op: 'game.set', field: 'rules', value: 'game'},
-      {op: 'terrain.configure', value: {form: 'flat', elevation: 0, water: 'dry'}},
-      {
-        op: 'game.set',
-        field: 'play',
-        value: {
-          state: {sums: AXES.map(() => 0), ticks: 0},
-          controls: {
-            move: true,
-            actions: AXES.slice(2).map((id, i) => ({id, label: `Action ${i}`, key: `Key${'FGHJKLZXCVBNMQ'[i]}`})),
-          },
-          ui: {title: 'Depth Arena', start: 'Play'},
-        },
-      },
-      {op: 'create', id: 'cam', at: [0, 8, 12], components: {Camera: {target: [0, 0.8, 0], fov: 50}}},
-      {
-        op: 'script.set',
-        id: 'game',
-        source: [
-          `const AXES = ${JSON.stringify(AXES)}`,
-          'function step(f) {',
-          '  const c = f.input || {}',
-          '  const s = f.state',
-          '  s.ticks += 1',
-          '  for (let i = 0; i < AXES.length; i++) s.sums[i] += Math.round((c[AXES[i]] || 0) * 1000)',
-          '  return {state: s, actors: {}, events: []}',
-          '}',
-          'return {step}',
-        ].join('\n'),
-      },
-    ],
-  })
+  const patched = ctx.write('scene.patch', {base: ctx.revision, ops: arenaOps()})
   const job = ctx.write('build.create', {revision: patched.revision})
   const end = ctx.read('job.wait', {job: job.id, timeoutMs: 180000})
   assert.equal(end.state, 'succeeded', JSON.stringify(end.error))
   return {...ctx, build: end.build, dir}
+}
+
+// `finishAt` ends the game at that tick.
+function arenaOps(finishAt) {
+  return [
+    {op: 'game.set', field: 'name', value: 'Depth Arena'},
+    {op: 'game.set', field: 'rules', value: 'game'},
+    {op: 'terrain.configure', value: {form: 'flat', elevation: 0, water: 'dry'}},
+    {
+      op: 'game.set',
+      field: 'play',
+      value: {
+        state: {sums: AXES.map(() => 0), ticks: 0},
+        controls: {
+          move: true,
+          actions: AXES.slice(2).map((id, i) => ({id, label: `Action ${i}`, key: `Key${'FGHJKLZXCVBNMQ'[i]}`})),
+        },
+        ui: {title: 'Depth Arena', start: 'Play'},
+      },
+    },
+    {op: 'create', id: 'cam', at: [0, 8, 12], components: {Camera: {target: [0, 0.8, 0], fov: 50}}},
+    {
+      op: 'script.set',
+      id: 'game',
+      source: arenaScript(finishAt),
+    },
+  ]
+}
+
+function arenaScript(finishAt) {
+  const finish = finishAt ? `s.ticks >= ${finishAt} ? {win: true, reason: 'done'} : null` : 'null'
+  return [
+    `const AXES = ${JSON.stringify(AXES)}`,
+    'function step(f) {',
+    '  const c = f.input || {}',
+    '  const s = f.state',
+    '  s.ticks += 1',
+    '  for (let i = 0; i < AXES.length; i++) s.sums[i] += Math.round((c[AXES[i]] || 0) * 1000)',
+    `  return {state: s, actors: {}, events: [], finish: ${finish}}`,
+    '}',
+    'return {step}',
+  ].join('\n')
 }
 
 // The peer protocol over a plain WebSocket, for clients that hold no world.
@@ -152,6 +165,7 @@ class Wire {
   }
   call(message) {
     const id = this.#next++
+    if (this.#socket.readyState !== WebSocket.OPEN) return Promise.resolve({status: 0, body: {message: 'connection closed'}})
     return new Promise(resolve => {
       this.#waiting.set(id, resolve)
       this.#socket.send(JSON.stringify({type: 'req', id, invitation: this.invitation, message}))
@@ -457,6 +471,163 @@ async function datagramTransport(ctx) {
   }
 }
 
+// `engine host` as a child process. Its first stdout line says where the
+// room is and its last how it ended.
+function startServer(project, args) {
+  const child = spawn(engine, ['host', '--project', project, '--bind', '127.0.0.1:0', ...args], {
+    cwd: root,
+    env: {...process.env, ENGINE_HOME: root, ENGINE_STATE: stateDir},
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  servers.push(child)
+  const lines = []
+  let stderr = ''
+  readline.createInterface({input: child.stdout}).on('line', line => lines.push(JSON.parse(line)))
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const exited = new Promise(resolve => child.on('exit', (code, signal) => resolve({code, signal})))
+  const ready = () => until('the dedicated server is ready', () => {
+    // A failure is one JSON line too, with a message.
+    if (lines.length && lines[0].ready !== true) throw Error(`engine host failed: ${JSON.stringify(lines[0])} ${stderr}`)
+    if (lines.length) return lines[0]
+    if (child.exitCode !== null) throw Error(`engine host exited ${child.exitCode}: ${stderr}`)
+  }, 300000)
+  const ended = async (timeoutMs = 30000) => {
+    const timer = sleep(timeoutMs).then(() => { throw Error(`engine host did not end: ${stderr}`) })
+    const {code, signal} = await Promise.race([exited, timer])
+    assert.equal(code, 0, `engine host exited ${code ?? signal}: ${stderr}`)
+    assert.equal(lines.length, 2, stderr)
+    return lines[1]
+  }
+  return {child, ready, ended}
+}
+
+function writeRoom(dir, room) {
+  const file = path.join(dir, `room-${randomUUID().slice(0, 8)}.json`)
+  fs.writeFileSync(file, JSON.stringify(room))
+  return file
+}
+
+// Claim a seat with the join code on a plain socket and mark it ready. The
+// returned socket holds the seat's push subscription, so the seat counts as
+// online until it is closed.
+async function claimReady(wsUrl, code, handshake, seat) {
+  const lobby = await Wire.open(wsUrl, 'lobby')
+  const claimed = await lobby.ok({op: 'lobby_claim', code, handshake, seat, name: `Seat ${seat}`})
+  lobby.close()
+  const player = await Wire.open(wsUrl, claimed.invitation)
+  await player.ok({op: 'sync', handshake})
+  const ready = await player.ok({op: 'ready', ready: true})
+  return {player, invitation: claimed.invitation, ready}
+}
+
+async function dedicatedServer(ctx, standby, project) {
+  console.log('5) A dedicated server with no window and no operator...')
+  // A copy of the arena whose game ends by itself at tick 240. The server
+  // seals the project's checked-out revision, so the change goes to main.
+  const edit = cli('session.open', {project, branch: 'main', requestKey: `${key}/open-dedicated`})
+  cli('scene.patch', {session: edit.session, base: edit.revision, requestKey: `${key}/finish`, ops: arenaOps(240)})
+  cli('session.close', {session: edit.session, requestKey: `${key}/close-dedicated`})
+  const seats = [{axes: ['moveX']}, {axes: ['moveY']}]
+
+  // a) It seals a build, exports the page, serves the lobby, and starts the
+  //    match when both players are ready. Short clock intervals show that
+  //    the server grants the next one by itself until the game is over.
+  const roomFile = writeRoom(ctx.dir, {seed: 5, snapshotTicks: 1, maxPrediction: 12, seats})
+  const first = startServer(project, [
+    '--room', roomFile, '--join-code', 'DEDI-2345', '--interval-ticks', '60',
+    '--empty-seconds', '5', '--linger-seconds', '3', '--ttl-seconds', '300',
+  ])
+  const ready = await first.ready()
+  assert.equal(ready.dedicated, true)
+  assert.equal(ready.lobby, true)
+  assert.equal(ready.joinCode, 'DEDI-2345')
+  assert.equal(ready.invitations, undefined, 'a dedicated server holds no seat')
+  assert.equal(ready.playable, true)
+  assert.match(ready.package, /^dist\/host-/)
+  assert.equal(ready.autoStartTicks, 60)
+  assert.ok(fs.existsSync(path.join(project, ready.package, 'network.mjs')))
+  // The server answers the page and its transport description over HTTP.
+  const described = await (await fetch(new URL('transport.json', ready.url))).json()
+  assert.equal(described.lobby, true)
+  assert.equal(JSON.stringify(described).includes('DEDI-2345'), false, 'transport.json never shows the join code')
+
+  globalThis.location ??= {href: 'http://127.0.0.1/'}
+  const {LobbyClient, NetworkPeer} =
+    await import(pathToFileURL(path.join(project, ready.package, 'network.mjs')).href)
+  const lobbies = await Promise.all([0, 1].map(() => LobbyClient.open('dedi-2345', {wsUrl: ready.wsUrl})))
+  assert.deepEqual(lobbies[0].roster.dedicated, {emptySeconds: 5, lingerSeconds: 3})
+  const claims = await Promise.all(lobbies.map((lobby, seat) => lobby.claim({seat, name: ['Ann', 'Ben'][seat]})))
+  const peers = await Promise.all(claims.map(claim =>
+    NetworkPeer.connect(claim.transport, ready.handshake, {remoteAssets: true})))
+  closers.push(...peers.map(peer => () => peer.close()))
+  await Promise.all(peers.map(peer => peer.setReady(true)))
+  await peers[0].send({moveX: 0.5})
+  await peers[1].send({moveY: -0.25})
+  const last = await until('the match plays to its end', async () => {
+    const all = await Promise.all(peers.map(peer => peer.sync()))
+    return all.every(s => s.tick === 240 && s.pending === 0) && all
+  }, 60000)
+  assert.equal(last[0].digest, last[1].digest)
+  assert.ok(peers.every(peer => peer.confirmedEnded))
+  const end = await first.ended()
+  assert.deepEqual([end.ended, end.reason, end.tick, end.network], [true, 'ended', 240, ready.network])
+  assert.equal(end.result.reason, 'done')
+  assert.equal(fs.existsSync(path.join(project, ready.package)), false, 'the page is removed again')
+  for (const peer of peers) peer.close()
+  console.log(`   four 60-tick intervals in a row, game over at tick ${end.tick}, room closed as "${end.reason}"`)
+
+  // b) With a standby, the room stays unattended after a host migration: the
+  //    standby grants the next intervals and closes the room once it is empty.
+  //    This server uses the arena build the standby's project also holds.
+  const shared = writeRoom(ctx.dir, {seed: 6, snapshotTicks: 1, seats})
+  const second = startServer(ctx.project, [
+    '--build', ctx.build, '--room', shared, '--join-code', 'MOVE-2345', '--no-page', '--standby',
+    '--min-ready', '1', '--interval-ticks', '60', '--empty-seconds', '10', '--ttl-seconds', '300',
+  ])
+  const host = await second.ready()
+  assert.equal(host.playable, false)
+  assert.match(host.standbyToken, /^stby_[a-f0-9]{32}$/)
+  const next = standby.write('network.standby', {
+    host: host.wsUrl, token: host.standbyToken, transport: 'ws', bind: '127.0.0.1:0', takeoverSeconds: 2, ttlSeconds: 300,
+  })
+  const solo = await claimReady(host.wsUrl, 'MOVE-2345', host.handshake, 0)
+  assert.ok(['queued', 'running'].includes(solo.ready.clock.state), 'one ready player of the --min-ready 1 starts the match')
+  await until('the room passes its first interval', async () => (await solo.player.ok({op: 'sync', after: 0, handshake: host.handshake})).to > 70)
+  second.child.kill('SIGKILL')
+  const {invitation} = solo
+  solo.player.close()
+  const moved = await until('the player is back on the standby', async () => {
+    const wire = await Wire.open(next.wsUrl, invitation)
+    const reply = await wire.call({op: 'sync', handshake: host.handshake})
+    if (reply.status === 200) return wire
+    wire.close()
+  }, 30000, 250)
+  const tickAt = () => standby.read('network.inspect', {network: host.network}).tick
+  const promoted = tickAt()
+  // Past the interval that was running when the host died: the standby
+  // granted the next ones by itself.
+  await until('the standby keeps the clock running', () => tickAt() >= Math.ceil((promoted + 1) / 60) * 60 + 60, 30000, 200)
+  moved.close()
+  const left = Date.now()
+  await until('the standby closes the empty room',
+    () => standby.read('network.inspect', {network: host.network}).closed === true, 40000, 500)
+  const waited = Date.now() - left
+  assert.ok(waited >= 9000, `the room closed ${waited} ms after the last player left`)
+  console.log(`   the standby took over at tick ${promoted}, kept granting intervals and closed the room ${waited} ms after the last player left`)
+
+  // c) SIGTERM closes the room, so players are told, and the process ends.
+  const third = startServer(ctx.project, ['--build', ctx.build, '--room', shared, '--no-page'])
+  const stopping = await third.ready()
+  const watcher = await Wire.open(stopping.wsUrl, 'lobby')
+  assert.equal((await watcher.ok({op: 'lobby_info', code: stopping.joinCode})).ended, false)
+  third.child.kill('SIGTERM')
+  const stopped = await third.ended()
+  assert.deepEqual([stopped.reason, stopped.tick], ['closed', 0])
+  assert.notEqual((await watcher.call({op: 'lobby_info', code: stopping.joinCode})).status, 200)
+  watcher.close()
+  console.log('   SIGTERM closed the room and ended the process')
+}
+
 try {
   const ctx = createArena()
   // A second machine holds the same project and so the same sealed build.
@@ -464,14 +635,21 @@ try {
   const twin = path.join(ctx.dir, 'standby')
   fs.cpSync(ctx.project, twin, {recursive: true})
   const standby = openSession(twin, 'standby')
+  // A third copy for the dedicated server, which changes its game.
+  const server = path.join(ctx.dir, 'server')
+  fs.cpSync(ctx.project, server, {recursive: true})
   if (wanted('seats')) await sixteenSeats(ctx)
   if (wanted('migration')) await hostMigration(ctx, standby)
   if (wanted('close')) await closingEndsTheStandby(ctx, standby)
   if (wanted('datagram')) await datagramTransport(ctx)
+  if (wanted('dedicated')) await dedicatedServer(ctx, standby, server)
   console.log('ALL ROOM DEPTH TESTS PASSED.')
 } finally {
   for (const close of closers) {
     try { close() } catch {}
+  }
+  for (const child of servers) {
+    try { child.kill('SIGKILL') } catch {}
   }
   for (const s of sessions) {
     try { cli('session.close', {session: s, requestKey: `${key}/close-${++seq}`}) } catch {}
