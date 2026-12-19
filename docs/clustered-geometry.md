@@ -1,6 +1,6 @@
-# Clustered static geometry
+# Clustered geometry
 
-A large, rigid model can draw several resolutions at once. A foreground wall may need leaf triangles at its nearest corner, an intermediate mesh farther away and no geometry behind an occluder. The browser chooses these regions every frame. Each site has a resident parent even when the network stalls. Geometry choices belong to presentation and never enter the game state, collision scene or replay.
+A large, rigid model can draw several resolutions at once. A foreground wall may need leaf triangles at its nearest corner, an intermediate mesh farther away and no geometry behind an occluder. The browser chooses these regions every frame. Each site has a resident parent even when the network stalls. The model may stand still or move with the simulation, such as a door, a vehicle or debris. Detail pages live in a fixed budget per profile and leave it least recently needed first. Geometry choices belong to presentation and never enter the game state, collision scene or replay.
 
 ## Author a model
 
@@ -18,7 +18,8 @@ Use the [model importer](models.md) through `asset.import` or a licensed `fab.im
 * `leafTriangles` ranges from 64 to 512 and controls the partition target. `pageKiB` ranges from 32 to 2,048 and controls the packing target for model data. A sibling set is atomic and may exceed the target. Scenery prototypes share the original named page.
 * `pixelError` ranges from 0.05 to 64. The default is 1.25 at Standard. Compact multiplies this value by 1.65. This controls the projected simplification estimate, without promising an exact pixel difference on textured or perforated surfaces.
 * [`nearSupportKiB`](near-support.md) requests an extra 0 to 32 KiB of source faces per asset to reduce gaps on close approaches. It defaults to zero. The scene budget may reduce the allocation.
-* A moving placement, active skin or morph, clip, translucent surface or transmissive material keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies of static models share the source buffers and pages, with independent cuts per instance.
+* A placement whose transform the simulation drives keeps the hierarchy. This covers a `Driver`, a body that is not static and any child of either. See [Moving placements](#moving-placements).
+* A clip or bound deformation on any placement (`animated`), an active skin or morph (`deformed`), or a translucent surface or transmissive material (`transparent`) keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies share the source buffers and pages, with independent cuts per instance, whether they move or not.
 * Input triangle limits still apply. Leaf triangles recover the imported fine mesh after any preparation and reduction. A conventional `threshold` controls whole-model transitions where a hierarchy is absent.
 
 ### Change a prepared model
@@ -94,7 +95,7 @@ The residency route holds detail, installs a partial set and then delivers the r
 4. A deterministic prefix pass packs selected index spans in tree order. Indexed indirect commands use the placement's own instance-buffer offset and a zero first instance. Counts and decisions are written in the same submission. Diagnostic replay follows the actual destination order. The audit rejects missing or double-covered branches, selected nonresident pages, gaps, overlaps and discrepancies between commands and reductions.
 5. A ring of asynchronous GPU readbacks prioritizes missing pages by projected error, then conventional detail and prefetch. The worker limits concurrent fetches. The player verifies page bytes, ownership and ranges before upload. Vertex and index uploads precede publication of the address table. A failed page leaves its parent drawable. Independent static and animated geometry retains its usual residency logic.
 
-Hierarchy depth is bounded at 12. Each domain admits up to 65,535 placed nodes, 4,096 placed groups and six million output indices. Source and output buffers reserve upper bounds. Compare `residentPageBytes`, `geometryBufferBytes` and `cutBufferBytes` when budgeting. Residency grows until scene replacement. There is no automatic page eviction, dynamic subdivision of animated meshes or guarantee of identical silhouettes for approximate parents.
+Hierarchy depth is bounded at 12. Each domain admits up to 65,535 placed nodes, 4,096 placed groups and six million output indices. Model pages live in a pool bounded by the profile budget. Prototype pages and output buffers reserve upper bounds. Compare `residentPageBytes`, `geometryBufferBytes`, `cutBufferBytes` and `residency` when budgeting. See [Bounded residency](#bounded-residency) and [Limits](#limits).
 
 ### Protecting opaque surfaces during a stall
 
@@ -131,6 +132,30 @@ Large offline jobs split their views and quotas into three fixed sequences. At m
 
 This pass improves held close views. It cannot restore all shading, interiors, inter-object occlusion or texture alpha. A coarse triangle spanning a tent opening may still show through the recovered canvas. Intermediate hierarchy levels keep their ordinary bounded simplification. Keep genuine openings and inspect multiple bearings before accepting a particular substitute.
 
+## Bounded residency
+
+Model hierarchy pages live in a pool with a fixed budget per profile: 128 MiB at Standard, 48 MiB at Compact and 24 MiB at Mobile. `renderer.report().tier.geometryBudget` gives the active value. The foundation, conventional detail levels and prototype hierarchy pages keep a fixed region of their own and never leave it. When every hierarchy page of a build fits the budget, the pool is exactly their total and nothing is evicted unless a diagnostic lowers the ceiling. Otherwise each of the vertex and index pools holds the budget plus the largest page.
+
+1. The pack pass marks every page that a node of the current cut drew from or opened. A selected node whose children were prefetched also marks its children's page. The readback ring folds these marks into a last-needed frame per page.
+2. A page may leave only after it has been resident for 8 observed cut frames and no cut has marked it for 8 more. The foundation is never a candidate.
+3. When a requested page does not fit, the player evicts the least recently needed candidates first, then the earliest installed, until the page fits. If it would also have to evict a protected page, it evicts nothing and defers the request. The parent keeps drawing. A missing page is not fetched while there is no room for it.
+4. If the free space is large enough but scattered, the player compacts the pool. Resident pages slide to the start through scratch buffers, because WebGPU cannot copy within one buffer. A compute pass rebases each moved page's indices to its new vertex range. The moves are submitted before the new page is written, and the new addresses are published before the next cut.
+5. An evicted page's address is cleared before the next submission, so no later cut can select it. `renderer.released()` returns the evicted IDs once. The browser worker and the desktop host then forget them and request them again when a cut misses them.
+
+The cut audit in `clusterSnapshot` checks residency on every read. A selected or substituted span must lie inside its page's committed allocation, and no two resident pages may share index storage. An evicted page counts as nonresident, so a cut that selects it fails. Geometry choices stay out of the simulation, collision and static proxies.
+
+`renderer.geometry.residency` and `visuals.residency` report `budget`, the ceiling `limit`, `poolBytes`, `residentBytes`, `peakResidentBytes`, `residentPages`, `evictablePages`, `protectedPages`, `evictions`, `returns`, `deferred`, `evictedPages`, `lastEvicted`, the largest free vertex and index runs, `compactions`, `movedBytes`, `hold` and `observedFrame`. `visuals.refinement.neededPages` counts the pages the last observed cut marked. A diagnostic may lower the ceiling with `await renderer.geometryBudget(bytes)` and restore it with `renderer.geometryBudget()`. Lowering it evicts candidates at once.
+
+The relief route's eviction phase lowers the ceiling to 60% of the resident bytes. At Standard, 28 pages held 1,839,472 bytes and the ceiling was 1,103,683. For 12 frames on the full cut, nothing left and every frame drew all 189,477 indices without a substitution. Looking away for 24 frames evicted 11 pages and left 1,066,496 bytes. On return under the low ceiling, the cut asked for 6 pages. Two returned, 4 were deferred and their parents drew. The ceiling was then restored and the missing pages loaded. That compaction moved 1,718,644 bytes, after which the cut drew all 189,477 indices again with no substitution or miss. Every frame passed the audit and kept both digests. Compact behaved the same way, with 12 evictions, 4 returns and 1,640,556 bytes moved.
+
+## Moving placements
+
+A placement that the simulation moves keeps the shared hierarchy. This covers a `Driver`, a kinematic or dynamic body and any child of either: doors, vehicles and debris. Each copy has its own cut. The cooker output is identical to the static cook of the same model. Moving copies need no new page data, only the placement matrix.
+
+Every frame submits the current and previous placement rows. The cut uses the current matrix for bounds, projected error and frustum tests. Occlusion uses the depth prepass of the same frame, so a moved occluder or a moved subject never tests against stale depth. The forward pass writes motion vectors from the previous row in the same way for clustered and conventional draws. Neither the cut nor the pose enters the simulation.
+
+The relief fixture adds a driven copy that slides and turns every tick. The browser check rebuilds each of its pixels' surface points from device depth, carries the point back through the pose change reported by `motion_sample` and compares the expected screen motion with the motion vector channel. On the measured run, 1,299 mover pixels moving 3.54 pixels on average had a median error of 0.0014 pixels and a 90th percentile of 0.0028 pixels. Still pixels stayed below 0.0027 pixels. Turning current-frame depth rejection on changed none of the mover's 1,299 ID, material and depth records. A fine and a coarse cut on the same tick left the simulation digest and proxy digest unchanged.
+
 ## Reproduce
 
 Run from the engine directory with a current release host and web client. Select new output directories after each rebuild.
@@ -139,15 +164,19 @@ Run from the engine directory with a current release host and web client. Select
 cargo test --locked -p art --features cook
 cargo test --locked -p player
 cargo test --locked -p engine diagnostics
-python3 tests/clustered_geometry.py --out target/relief-check --agent
+python3 tests/clustered_geometry.py --out target/relief-check --agent --conventional
 python3 tests/clustered_geometry.py --out target/relief-check --compact
 node tests/cluster-stream.mjs target/relief-check
+node tests/cluster-measure.mjs target/relief-check
+python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
+node tests/cluster-measure.mjs target/crowd-check
+node tests/cluster-measure.mjs target/crowd-check --compact
 python3 tests/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
 python3 tests/clustered_geometry.py --out target/valley-check --compact
 node tests/cluster-stream.mjs target/valley-check
 ```
 
-The first case generates and imports a textured two-material relief, repeats it with nonuniform scale and places an occluder. The second needs authorized local Four Banners sources. It operates on a private project copy. The browser fixture also sends corrupt page bytes, reads the same view twice and checks a mixed cut before and after installation. The separate worker check exercises the unmodified published player over localhost at 20 Mbps with 50 ms RTT and an extra 1.2 s delay on the first two hierarchy requests. It requires a visible parent substitution, convergence to zero visible misses and no duplicate or invalid requests.
+The first case generates and imports a textured two-material relief, repeats it with nonuniform scale, adds a driven copy that slides and turns every tick and places an occluder. `--conventional` also builds the same revision with conventional levels for `cluster-measure.mjs`, and `--crowd` adds driven rows for a heavier measurement. The residency route then lowers the ceiling and checks that the full cut keeps its pages, that looking away evicts down to the ceiling and releases the evicted IDs, that returning requests them again, and that restoring the budget recovers the full cut. The motion phase checks the mover's cut, per-pixel motion vectors and occlusion, and checks that its geometry choice leaves both digests alone. The Four Banners case needs authorized local sources. It operates on a private project copy. The browser fixture also sends corrupt page bytes, reads the same view twice and checks a mixed cut before and after installation. The separate worker check exercises the unmodified published player over localhost at 20 Mbps with 50 ms RTT and an extra 1.2 s delay on the first two hierarchy requests. It requires a visible parent substitution, convergence to zero visible misses and no duplicate or invalid requests.
 
 ### Measured examples
 
@@ -165,6 +194,21 @@ Chromium 147 on Apple Metal ran both profiles. These examples describe the named
 | Hierarchy files delivered by the published worker | 28 | 1 |
 
 On the Standard relief view, enabling current-frame depth rejection reduced submitted clustered triangles across both placements from 41,690 to 32,439. All 91,978 frontmost subject pixels retained their ID, material and depth. Forty out of 768,000 albedo components differed by more than 1/255. Repeating the same depth setting changed none. The arch view had no changed depth, IDs, materials or albedo components in either profile.
+
+### Clustered and conventional on one scene
+
+`tests/cluster-measure.mjs` loads every page of a clustered build and of a conventional rebuild of the same revision. It holds four cameras at 960 × 540 while the simulation runs, and reads 240 frames of GPU timestamps, submitted triangles and the renderer's memory estimate. The crowd scene adds 60 driven copies of the relief at a third of its size in rows behind the occluder, for 63 placements in all. Chromium 147 on Apple Metal ran it twice at Standard. The timestamps are quantized to 0.066 ms. Triangle counts come from the first run. The second differed by less than 3%.
+
+| Shot | Clustered triangles | Conventional triangles | Clustered GPU p50, two runs | Conventional GPU p50, two runs |
+|---|---:|---:|---:|---:|
+| Near, the relief fills the view | 62,467 | 359,077 | 3.34, 5.24 ms | 2.88, 1.90 ms |
+| Close, behind the occluder | 10,790 | 613,364 | 3.08, 2.36 ms | 2.88, 1.97 ms |
+| Far, 67.5 m back | 156,668 | 100,974 | 3.67, 2.56 ms | 2.62, 1.44 ms |
+| Wide, over the rows | 192,518 | 159,218 | 3.34, 2.36 ms | 3.08, 2.03 ms |
+
+The clustered build drew 6 to 57 times fewer triangles in the near and occluded views. It still took more GPU time in every shot of both runs. The depth prepass, pyramid and cut passes alone take 0.26 to 0.39 ms in the visibility interval, against 0.07 ms on the conventional path. At this scale this GPU is not limited by triangles. Totals on this GPU moved by up to 57% between runs, so read the direction of each comparison, not its size. Far away, every placement draws at least its roots: about 2,480 triangles per copy, against the 1,600-triangle coarse level that the conventional path draws.
+
+The memory estimate was 116.7 MB against 88.8 MB. Most of the difference is the cut buffers, 27.0 MB, which reserve the terminal triangles of every placement. The page pool held 1.8 MB. Compact showed the same pattern: 35,270 against 242,589 triangles near, 2.95 ms for both near, and 80.2 MB against 52.3 MB. The three-placement relief alone gave the same direction. In one run the near shot drew 50,140 clustered triangles in 1.97 ms and 92,460 conventional triangles in 1.90 ms.
 
 ### Opaque coverage follow-up
 
@@ -389,3 +433,14 @@ python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed
   --regression docs/evidence/g10-perspective-regression.json --require-hit
 node tests/silhouette-sweep.mjs "$APP" wall.json --only=oldwall --paired --opaque --seed=0xc7fa0acd
 ```
+
+## Limits
+
+Bounded residency and moving rigid placements are in place. Skinned models, cutout-aware simplification and higher output limits are not.
+
+* **Skinned and morphing models** keep conventional levels, reported as `deformed`. A clip or bound deformation on a placement keeps them too, reported as `animated`. A hierarchy for skinned meshes would need a joint set per node, with each parent holding the union of its children's sets. Its bounds would be the box around every influencing joint's transform of the bind-pose box. Linear blend skinning makes each posed point a convex combination of those transforms, so the box is conservative. Projected error would scale with the largest joint stretch. The simplifier would have to keep skin weights on locked boundaries, so siblings deform alike and cuts stay crack-free in every pose. Morph targets would stay conventional.
+* **Cutout materials** already enter hierarchies. Every pass tests coverage at the material's cutoff, including the visibility prepass that feeds occlusion, so a clear texel never hides what is behind it. The simplifier still treats a cutout as an opaque surface. It neither thins nor merges cards while keeping their covered area, as [materials](materials.md#tiling-and-cutouts) does across mips. The stall coverage pass uses opaque masks. No fixture yet measures a cutout model's covered area across levels. The simplifier keeps every disconnected part, so a model made mostly of separate cards can leave its foundation above half the source indices. It then keeps conventional levels.
+* **Output limits** are unchanged: 65,535 placed nodes, 4,096 placed groups and six million output indices per domain. Each relief placement uses 742 nodes, so about 88 copies fit. The cut buffers already reserve every placement's terminal triangles: 27.0 MB for 63 copies in the crowd scene. Raising the limits needs a shared output budget that degrades the cut when it fills, not larger reservations.
+* **Very small triangles** go through hardware rasterization like every other cluster. Triangles far below a pixel waste most of each 2 × 2 shading quad. Drawing them well would need a compute rasterizer for small clusters. It would write depth and a cluster-triangle ID into a 64-bit visibility buffer with atomic min, followed by a material resolve pass. Far views would also need a coarser floor than the current roots. These keep about 2,480 triangles per crowd copy, where the conventional coarse level keeps 1,600.
+* **Residency** covers model hierarchy pages only. Prototype hierarchy pages, conventional detail levels and the foundation stay resident. The hold is a fixed eight observed frames. A compaction moves every resident page at once, on the frame that admits the page: 1.7 MB in the relief fixture. A deferred page is fetched again only after a cut misses it while room exists.
+* **Moving placements** take their motion vectors from the previous placement row, as conventional draws do. The frame after a teleport carries a vector across the jump.
