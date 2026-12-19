@@ -1364,6 +1364,9 @@ fn published_joint_and_ragdoll_examples_deserialize() {
     assert_eq!(doll.parts.len(), 6);
     assert_eq!(doll.joints.len(), 5);
     assert_eq!(doll.joints[0].id.as_deref().map(|id| id.starts_with("hero.")), Some(true));
+    let linked: PhysicsConfig = serde_json::from_value(guide_json(7)).unwrap();
+    linked.validate().unwrap();
+    assert_eq!((linked.ragdolls[0].actor.as_str(), linked.ragdolls[0].parts[0].body.as_str()), ("hero", "hero.Hips"));
 }
 
 fn scripted_run(script: &str) -> crate::Run {

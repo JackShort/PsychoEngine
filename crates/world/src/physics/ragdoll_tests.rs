@@ -367,3 +367,115 @@ fn thread_count_never_changes_a_result() {
     assert_eq!(run_with(0), single);
     crate::physics::set_threads(0);
 }
+
+/// The character starts a ragdoll on tick 20 and lets go on tick 140.
+const LINKED: &str = r#"function step(f){
+    const a=f.actors.actor
+    const r=a.animation?a.animation.ragdoll:null
+    const animation={graph:{id:"hero"}}
+    if(f.tick>=20&&f.tick<140) animation.ragdoll={active:true,blendIn:0.1}
+    if(f.tick>=140) animation.ragdoll={active:false,blendOut:0.2,getUp:{node:"mixamorig:Hips",up:"jump",down:"walk"}}
+    return {state:{phase:r?r.phase:"",weight:r?r.weight:-1},actors:{actor:{animation}}}
+} return {step}"#;
+
+/// The animation fixture's character with a kinematic body in the ragdoll's
+/// group, standing at (1, 0, 2), and a linked ragdoll waiting disabled ten
+/// metres away.
+fn linked_project() -> (crate::Project, Ragdoll) {
+    use serde_json::json;
+    let mut p = crate::visual::graph::tests::scripted();
+    let doll = Ragdoll::assemble(&skeleton(), &Options { prefix: "hero".into(), group: 1, ..Default::default() }).unwrap();
+    let mut entities = p.scene.entities.iter().map(|e| serde_json::to_value(e).unwrap()).collect::<Vec<_>>();
+    let actor = entities.iter_mut().find(|e| e["id"] == "actor").unwrap();
+    actor["components"]["Transform"] = json!({"translation":[1, 0, 2]});
+    actor["components"]["Body"] = json!({"kind":"kinematic","group":1,"shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}});
+    for part in &doll.parts {
+        // Stored out of the way, so the start has to place them.
+        let at = [part.translation[0] + 11., part.translation[1], part.translation[2] + 2.];
+        let body = Body { enabled: false, ..part.body.clone() };
+        entities.push(json!({"id":part.id,"name":part.name,"components":{
+            "Transform":{"translation":at,"rotation":part.rotation},"Body":body}}));
+    }
+    p.scene.entities = serde_json::from_value(json!(entities)).unwrap();
+    let mut play = serde_json::to_value(p.game.play.as_ref().unwrap()).unwrap();
+    play["physics"] = json!({"joints":doll.joints,"ragdolls":[doll.link("actor")]});
+    p.game.play = Some(serde_json::from_value(play).unwrap());
+    (p, doll)
+}
+
+#[test]
+fn an_animated_character_switches_into_its_linked_ragdoll_and_back() {
+    use crate::visual::ragdoll::Phase;
+    let (mut p, doll) = linked_project();
+    let mut run = crate::visual::graph::tests::start(&mut p, LINKED, 400);
+    let frame = |run: &crate::Run| run.state.play.as_ref().unwrap().clone();
+    let enabled = |run: &crate::Run, id: &str| frame(run).physics.pose(id).unwrap().enabled;
+    let hips = &doll.parts[0];
+    run.advance(19).unwrap();
+    assert!(!enabled(&run, &hips.id) && enabled(&run, "actor"));
+    assert!(frame(&run).poses["actor"].animation.as_ref().unwrap().ragdoll.is_none());
+
+    // Tick 20 switches the bodies on at the rest pose under the actor, which
+    // keeps its own body and stays visible. Physics supplies every part's
+    // node, the root with a position.
+    run.advance(1).unwrap();
+    let f = frame(&run);
+    assert!(doll.parts.iter().all(|part| f.physics.pose(&part.id).unwrap().enabled));
+    assert!(enabled(&run, "actor") && run.state.presentation("actor", 1.).unwrap().visible);
+    let live = f.poses["actor"].animation.as_ref().unwrap().ragdoll.clone().unwrap();
+    assert_eq!((live.phase, live.weight, live.bones.len()), (Phase::Simulated, 0., doll.parts.len()));
+    assert_eq!(live.bones[0].node, "mixamorig:Hips");
+    let at = live.bones[0].translation.unwrap();
+    assert!((glam::Vec3::from_array(at) - glam::Vec3::new(1., 1., 2.)).length() < 0.01, "hips at {at:?}");
+    assert!(live.bones[1..].iter().all(|b| b.translation.is_none()));
+
+    // The limp body falls and the supplied bones follow the bodies.
+    run.advance(119).unwrap();
+    let f = frame(&run);
+    let live = f.poses["actor"].animation.as_ref().unwrap().ragdoll.clone().unwrap();
+    assert_eq!(live.weight, 1.);
+    let read = doll.pose(&f.physics).unwrap();
+    let (bone_at, bone_turn) = read[0].1;
+    assert_eq!(live.bones[0].translation, Some(bone_at));
+    assert!(glam::Quat::from_array(live.bones[0].rotation).dot(glam::Quat::from_array(bone_turn)).abs() > 0.99999);
+    assert!(bone_at[1] < 0.5, "the hips are still {} m up", bone_at[1]);
+
+    // Tick 140 lets go: the bodies switch off and the animation side
+    // freezes the last supplied pose.
+    run.advance(1).unwrap();
+    let held = frame(&run).poses["actor"].animation.as_ref().unwrap().ragdoll.clone().unwrap();
+    assert_eq!(held.phase, Phase::Recovering);
+    assert_eq!(held.bones, live.bones);
+    assert!(!enabled(&run, &hips.id) && enabled(&run, "actor"));
+
+    // The whole exchange replays and restores bit for bit.
+    run.advance(30).unwrap();
+    let digest = run.state.digest();
+    let tick = run.state.tick;
+    run.seek(60).unwrap();
+    run.advance(tick - 60).unwrap();
+    assert_eq!(run.state.digest(), digest);
+}
+
+#[test]
+fn links_are_validated_with_the_configuration() {
+    let doll = Ragdoll::assemble(&skeleton(), &Options::default()).unwrap();
+    let config = |ragdolls: Vec<Link>| PhysicsConfig { ragdolls, ..Default::default() }.validate();
+    config(vec![doll.link("hero")]).unwrap();
+    // One actor or body linked twice, the actor among its own parts, a
+    // repeated node and a skewed offset rotation are all refused.
+    assert!(config(vec![doll.link("hero"), doll.link("hero")]).is_err());
+    assert!(config(vec![doll.link("hero"), doll.link("villain")]).is_err());
+    let own = doll.parts[0].id.clone();
+    assert!(config(vec![doll.link(&own)]).is_err());
+    let mut twice = doll.link("hero");
+    twice.parts[1].node = twice.parts[0].node.clone();
+    assert!(config(vec![twice]).is_err());
+    let mut skewed = doll.link("hero");
+    skewed.parts[2].node_rotation = [0., 0., 0., 2.];
+    assert!(config(vec![skewed]).is_err());
+    assert!(config(vec![Link { actor: "hero".into(), parts: vec![] }]).is_err());
+    // A link survives the snapshot only when present.
+    let json = serde_json::to_string(&PhysicsConfig::default()).unwrap();
+    assert!(!json.contains("ragdolls"));
+}

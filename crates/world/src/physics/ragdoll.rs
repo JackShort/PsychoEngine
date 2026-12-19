@@ -239,6 +239,116 @@ pub struct Ragdoll {
     pub damping: f32,
 }
 
+/// Hands an animated actor over to its ragdoll bodies and back, for the
+/// blend in `crate::visual::ragdoll`. Listed under `ragdolls` in the physics
+/// configuration. `Ragdoll::link` writes one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Link {
+    /// The actor whose rig the bodies take over.
+    pub actor: String,
+    /// One body per simulated rig node. The first is the root and is the
+    /// only one to report a position, so bone lengths stay exact.
+    pub parts: Vec<LinkPart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkPart {
+    pub body: String,
+    /// The rig node the body carries.
+    pub node: String,
+    /// Rest pose of the body in the actor's model space.
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    /// The node's origin and orientation in the body's frame.
+    pub offset: [f32; 3],
+    pub node_rotation: [f32; 4],
+}
+
+/// Most linked ragdolls in one world.
+pub const MAX_LINKS: usize = 256;
+
+impl Link {
+    pub fn validate(&self) -> Result<()> {
+        let fail = || Err(format!(
+            "ragdolls.{}: expected 1–{} parts with valid unique body IDs other than the actor, unique nodes of 1–128 bytes, rest poses within ±100 km, offsets within ±1000 m and unit quaternions",
+            self.actor,
+            crate::visual::ragdoll::MAX_BONES
+        ));
+        if !valid_id(&self.actor) || !(1..=crate::visual::ragdoll::MAX_BONES).contains(&self.parts.len()) {
+            return fail();
+        }
+        let (mut bodies, mut nodes) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for p in &self.parts {
+            if !valid_id(&p.body)
+                || p.body == self.actor
+                || !(1..=128).contains(&p.node.len())
+                || !bodies.insert(p.body.as_str())
+                || !nodes.insert(p.node.as_str())
+                || check_transform(p.translation, p.rotation).is_err()
+                || !bounded(p.offset, 1000.)
+                || !valid_rotation(p.node_rotation)
+            {
+                return fail();
+            }
+        }
+        Ok(())
+    }
+    /// Whether the bodies are switched on, judged by the root part.
+    pub fn live(&self, w: &Physics) -> Result<bool> {
+        let root = &self.parts[0].body;
+        w.pose(root).map(|p| p.enabled).ok_or_else(|| format!("ragdolls.{}: unknown body {root}", self.actor))
+    }
+    /// Switch every part on at its rest pose under the actor's transform,
+    /// moving with `velocity`. The actor's own body is left alone: a disabled
+    /// body hides its actor, and the actor still shows the blended pose.
+    pub fn start(&self, w: &mut Physics, translation: [f32; 3], rotation: [f32; 4], velocity: [f32; 3]) -> Result<()> {
+        check_transform(translation, rotation)?;
+        let (p, q) = (vec(translation), quat(rotation));
+        for part in &self.parts {
+            let (at, turned) = (arr(p + q * vec(part.translation)), turn((q * quat(part.rotation)).normalize()));
+            w.apply(&part.body, BodyAction::Enabled(true))?;
+            w.apply(&part.body, BodyAction::Teleport { translation: at, rotation: turned })?;
+            w.apply(&part.body, BodyAction::Velocity(velocity))?;
+            w.apply(&part.body, BodyAction::AngularVelocity([0.; 3]))?;
+        }
+        Ok(())
+    }
+    /// Switch the parts off.
+    pub fn stop(&self, w: &mut Physics) -> Result<()> {
+        for part in &self.parts {
+            w.apply(&part.body, BodyAction::Enabled(false))?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads live linked ragdolls back as rig bones, the pose source for
+/// `crate::visual::ragdoll::supply`.
+pub struct Bones<'a>(pub &'a Physics);
+impl crate::visual::ragdoll::PoseSource for Bones<'_> {
+    fn bones(&self, actor: &str, out: &mut Vec<crate::visual::ragdoll::Bone>) -> bool {
+        let Some(link) = self.0.config().ragdolls.iter().find(|l| l.actor == actor) else { return false };
+        if !link.live(self.0).unwrap_or(false) {
+            return false;
+        }
+        for (k, part) in link.parts.iter().enumerate() {
+            let Some(pose) = self.0.pose(&part.body) else {
+                out.clear();
+                return false;
+            };
+            let q = quat(pose.rotation);
+            out.push(crate::visual::ragdoll::Bone {
+                node: part.node.clone(),
+                rotation: turn((q * quat(part.node_rotation)).normalize()),
+                translation: (k == 0).then(|| arr(vec(pose.translation) + q * vec(part.offset))),
+            });
+        }
+        true
+    }
+}
+
 fn turn(q: Q) -> [f32; 4] {
     q.to_array().map(|x| zero(x as f32))
 }
@@ -526,6 +636,18 @@ impl Ragdoll {
         })
     }
 
+    /// The link that lets `actor`'s animation switch into these bodies.
+    pub fn link(&self, actor: &str) -> Link {
+        let parts = self.parts.iter().map(|p| LinkPart {
+            body: p.id.clone(),
+            node: p.name.clone(),
+            translation: p.translation,
+            rotation: p.rotation,
+            offset: p.offset,
+            node_rotation: p.joint_rotation,
+        });
+        Link { actor: actor.into(), parts: parts.collect() }
+    }
     /// Insert the bodies at the rest pose under a root transform and connect
     /// them. A disabled ragdoll waits, costing nothing, for `enter`.
     pub fn install(&self, w: &mut Physics, translation: [f32; 3], rotation: [f32; 4], enabled: bool) -> Result<()> {

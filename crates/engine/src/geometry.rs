@@ -142,11 +142,20 @@ fn evaluate(p: &Project, name: &str, item: &Value, args: &Value) -> Result<Value
                 local: bool,
                 #[serde(default)]
                 options: Options,
+                #[serde(default)]
+                actor: Option<String>,
             }
             let input: Input = decode(item)?;
             ensure!(input.bones.len() <= 1024, "At most 1,024 bones");
             let bones = if input.local { checked(Bone::from_local(&input.bones))? } else { input.bones };
-            Ok(json!(checked(Ragdoll::assemble(&bones, &input.options))?))
+            let doll = checked(Ragdoll::assemble(&bones, &input.options))?;
+            let mut out = json!(doll);
+            if let Some(actor) = input.actor {
+                let link = doll.link(&actor);
+                checked(link.validate())?;
+                out["link"] = json!(link);
+            }
+            Ok(out)
         }
         "geometry.mesh" => {
             let recipe: Recipe = decode(item)?;

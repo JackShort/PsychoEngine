@@ -430,6 +430,26 @@ impl Arcade{
         c.snap=true;
         self.apply(id,c)
     }
+    /// Switch each linked ragdoll's bodies on when its actor's animation starts
+    /// a ragdoll and off when it lets go. See physics::ragdoll::Link.
+    fn switch_ragdolls(&mut self,locks:&crate::Locks)->Result<()>{
+        for link in self.physics.config().ragdolls.clone(){
+            if locks.actors.contains(&link.actor){continue}
+            let pose=self.poses.get(&link.actor).ok_or_else(||format!("ragdolls.{}: unknown actor",link.actor))?;
+            let simulated=pose.animation.as_ref().and_then(|a|a.ragdoll.as_deref()).is_some_and(|r|r.phase==crate::visual::ragdoll::Phase::Simulated);
+            let (at,turn,unit)=(pose.translation,pose.rotation,pose.scale.iter().all(|s|(s-1.).abs()<=0.001));
+            match(simulated,link.live(&self.physics)?){
+                (true,false)=>{
+                    if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
+                    let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
+                    link.start(&mut self.physics,at,turn,velocity).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?
+                }
+                (false,true)=>link.stop(&mut self.physics).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?,
+                _=>{}
+            }
+        }
+        Ok(())
+    }
     fn apply(&mut self,id:&str,mut c:Change)->Result<()>{
         if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
         if let Some(patch)=c.take_mass()?{c.actions.insert(0,BodyAction::MassProperties(patch))}
@@ -668,6 +688,7 @@ impl State{
         }
         if !locks.has("physics"){
             for(id,edit)in std::mem::take(&mut changes.joints){game.physics.tune(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
+            if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(&locks)?;}
         }
         temp.measure(3);
         if !game.extensions.is_empty()&&!locks.has("physics"){
@@ -682,6 +703,9 @@ impl State{
                 };
                 target.translation=body.translation;
                 target.rotation=body.rotation;
+            }
+            if !game.physics.config().ragdolls.is_empty(){
+                crate::visual::ragdoll::supply(&mut game.poses,&physics::ragdoll::Bones(&game.physics),&locks)?;
             }
             for c in game.physics.events().iter().filter(|c| c.phase!=ContactPhase::Stay){
                 let kind=match (c.sensor,c.phase){

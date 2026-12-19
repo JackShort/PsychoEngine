@@ -459,6 +459,9 @@ pub struct PhysicsConfig {
     pub terrain_friction: f32,
     pub terrain_restitution: f32,
     pub joints: Vec<Joint>,
+    /// Actors whose animated ragdolls these bodies simulate.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ragdolls: Vec<ragdoll::Link>,
 }
 
 impl Default for PhysicsConfig {
@@ -472,6 +475,7 @@ impl Default for PhysicsConfig {
             terrain_friction: 0.7,
             terrain_restitution: 0.,
             joints: vec![],
+            ragdolls: vec![],
         }
     }
 }
@@ -506,6 +510,16 @@ impl PhysicsConfig {
             }
             if let Some(plane) = self.plane {
                 plane.joint(joint)?;
+            }
+        }
+        if self.ragdolls.len() > ragdoll::MAX_LINKS {
+            return Err(format!("At most {} ragdolls", ragdoll::MAX_LINKS));
+        }
+        let (mut actors, mut bodies) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for link in &self.ragdolls {
+            link.validate()?;
+            if !actors.insert(link.actor.as_str()) || link.parts.iter().any(|p| !bodies.insert(p.body.as_str())) {
+                return Err(format!("ragdolls.{}: an actor or body is linked twice", link.actor));
             }
         }
         Ok(())

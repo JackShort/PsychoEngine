@@ -354,6 +354,13 @@ fn ragdoll_rows_assemble_bodies_and_joints_from_bones() -> Result<()> {
             assert!((a["translation"][k].as_f64().unwrap() - b["translation"][k].as_f64().unwrap()).abs() < 1e-5);
         }
     }
+    assert!(row.get("link").is_none());
+    // Naming the actor adds the link that lets its animation switch over.
+    let mut linked = example.clone();
+    linked["items"][0]["actor"] = json!("hero");
+    let link: world::physics::ragdoll::Link = serde_json::from_value(inspect(&p, "r", "geometry.ragdoll", &linked)?["rows"][0]["link"].clone())?;
+    assert_eq!((link.actor.as_str(), link.parts.len(), link.parts[0].body.as_str(), link.parts[0].node.as_str()), ("hero", 6, "hero.Hips", "Hips"));
+    world::PhysicsConfig { joints: vec![], ragdolls: vec![link], ..Default::default() }.validate().map_err(anyhow::Error::msg)?;
     // A skeleton with no recognisable bones is refused with a reason.
     let bad = json!({"items":[{"bones":[{"name":"a","translation":[0,0,0]}]}]});
     assert!(inspect(&p, "r", "geometry.ragdoll", &bad).is_err());

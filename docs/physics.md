@@ -265,7 +265,20 @@ Masses follow common body-segment proportions of the total, 75 kg by default. Ev
 }
 ```
 
-Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. Add `"local":true` when bone poses are relative to their parents. A scene can hold the parts as entities with disabled bodies. A script then switches a character over by enabling them with the pose and velocity of each bone.
+Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. Add `"local":true` when bone poses are relative to their parents. Add `"actor":"hero"` to also receive a `link` for `game.play.physics.ragdolls`.
+
+### Switch an animated character into its ragdoll
+
+Hold the parts as scene entities with disabled bodies, add the joints, and list the link under `ragdolls`.
+
+```json
+{"joints":[], "ragdolls":[{"actor":"hero","parts":[
+  {"body":"hero.Hips","node":"Hips","translation":[0,1,0],"rotation":[0,0,0,1],"offset":[0,0,0],"nodeRotation":[0,0,0,1]}]}]}
+```
+
+The [animation side](animation-graph.md#ragdoll-blending) then decides when the bodies run. When gameplay sends `animation.ragdoll:{active:true}` for the actor, the parts are switched on at their rest pose under the actor's transform, moving with the actor's body velocity. After every physics step, each part reports its rig node's world rotation and the root part also reports its position, so the blend shows the simulated body. When gameplay lets go, the parts switch off and the animation side holds the last pose. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide, and move it with the body if it should follow. A link needs 1–128 parts, unique bodies and nodes, an actor with unit scale and at most 256 links per world. A body cannot be linked twice. The first part is the root.
+
+The parts start from the rest pose, not the animated pose, because the simulation does not evaluate rigs. Use `blendIn` to ease over the difference, or call `enter` from Rust with evaluated bone poses.
 
 From Rust, an animation system uses these calls and keeps ownership of the skeleton.
 
@@ -278,7 +291,7 @@ From Rust, an animation system uses these calls and keeps ownership of the skele
 | `drive(world, Some((pose, drive)))` | Pull every joint toward a target pose with springs given as a natural `frequency` in Hz, a `dampingRatio` and an optional `maxAcceleration`. `None` returns the body to limp. |
 | `exit(world)` | Disable the parts again. |
 
-Blending an animated pose with the simulated one is left to the animation layer. It has what it needs: `pose` for the simulated bones, `drive` for powered ragdolls and partial strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
+An animation system written in Rust can drive the parts directly. It has `pose` for the simulated bones, `drive` for powered ragdolls and partial strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. `Ragdoll::link` builds the link and `physics::ragdoll::Bones` is the `PoseSource` that the game tick passes to the animation side. The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
 
 A hard landing can open a ragdoll joint by a few hundredths of a radian or about a centimetre for a tick or two before it closes again. The limits are met at rest.
 
