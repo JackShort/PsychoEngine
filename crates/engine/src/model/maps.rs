@@ -393,6 +393,9 @@ impl Textures {
                 None => (Relief { occlusion, height, anisotropy }, None),
             }
         });
+        // The edge relief and emissive tiles follow, when the colour map
+        // streams as tiles.
+        let mut colour_edge = None;
         if mapped || relief.is_some() {
             prepare_color(m, self.alpha);
             if let Some(base) = &mut fallback {
@@ -449,8 +452,7 @@ impl Textures {
                 .decode()
                 .map_err(anyhow::Error::msg)?;
             finish.average = average(&tile.color, true);
-            // The edge relief tiles follow, when the colour streams as tiles.
-            let colour_edge = art::material::tiled::check_pages(
+            colour_edge = art::material::tiled::check_pages(
                 &art::material::tiled::stream_pages(&raw).map_err(anyhow::Error::msg)?,
                 flags,
             )
@@ -507,14 +509,18 @@ impl Textures {
                 } else {
                     0
                 };
-            // Emissive maps keep the array path. A virtual request leaves
-            // them at 512; 1024 and 2048 keep their whole-pyramid packets.
-            let limit = if source.image_edge > 2048 { 512 } else { source.image_edge };
+            // An emissive map streams as tiles when its colour map does, and
+            // otherwise keeps the array path: 4096 leaves it at 512, 1024
+            // and 2048 keep their whole-pyramid packets.
+            let (limit, options) = match colour_edge {
+                Some(_) => (source.image_edge, json!({"virtual":true})),
+                None => (if source.image_edge > 2048 { 512 } else { source.image_edge }, Value::Null),
+            };
             finish.emissive_map = Some(source.texture(encode(
                 &maps,
                 legacy.as_ref(),
                 emissive_flags,
-                &Value::Null,
+                &options,
                 limit,
             )?)?);
         }

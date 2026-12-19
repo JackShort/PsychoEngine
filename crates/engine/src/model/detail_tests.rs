@@ -202,3 +202,59 @@ fn a_virtual_colour_map_carries_its_relief_map_into_tiles_of_the_same_grid() {
     assert!(material::tiled::stream_pages(&small[1]).unwrap().is_empty());
     assert_eq!(material::parse(&small[1]).unwrap().len(), material::EDGES.len());
 }
+
+#[test]
+fn virtual_cutouts_keep_their_covered_area_and_emissive_maps_follow_their_colour() {
+    let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));
+        let mut out = vec![];
+        image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    };
+    // Leaves: discs with thin stalks, opaque inside, soft at the rim.
+    let n = 2048;
+    let card = png(n, &|x, y| {
+        let (cx, cy) = ((x % 256) as f32 - 128., (y % 256) as f32 - 128.);
+        let disc = (90. - (cx * cx + cy * cy).sqrt()).clamp(0., 6.) / 6.;
+        let stalk = if cx.abs() < 1.5 && cy > 0. { 1. } else { 0. };
+        [60, 140, 40, (disc.max(stalk) * 255.) as u8]
+    });
+    let glow = png(n, &|x, y| [((x ^ y) & 255) as u8, 30, 200, 255]);
+    let mut source = Source::default();
+    let settings = json!({"textureEdge":2048,"virtual":true});
+    let (map, fallback) = maps::load(&mut source, &settings, "leaves", |s| {
+        let data = surfaces::Maps { color: Some(s.decode(&card)?), ..Default::default() };
+        Ok(maps::Textures { data, alpha: true, emissive: Some(s.decode(&glow)?), ..Default::default() })
+    })
+    .unwrap();
+    map.cook(&mut source, Finish::default(), &settings, "leaves", fallback).unwrap();
+    let tiles = material::parse(&source.maps[0]).unwrap();
+    assert_ne!(tiles[0].flags & material::CUTOUT, 0);
+    let pages = material::tiled::stream_pages(&source.maps[0]).unwrap();
+    assert_eq!(material::tiled::check_pages(&pages, tiles[0].flags).unwrap(), Some(2048));
+    // The share of texel centres at or over half opacity, per level, over
+    // the tiles' own texels.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let mut share = [(0u64, 0u64); 2];
+    for page in &pages {
+        for i in 0..page.count() {
+            let (color, _) = page.decode(i).unwrap();
+            for y in BORDER..BORDER + TILE {
+                for x in BORDER..BORDER + TILE {
+                    let s = &mut share[page.level as usize];
+                    s.0 += (color[((y * SLOT + x) * 4 + 3) as usize] >= 128) as u64;
+                    s.1 += 1;
+                }
+            }
+        }
+    }
+    let [fine, coarse] = share.map(|(k, n)| k as f64 / n as f64);
+    assert!(fine > 0.3 && (fine - coarse).abs() < 0.005, "covered {fine} then {coarse}");
+    // The emissive map streams beside its colour map at the same edge.
+    let emissive = material::tiled::stream_pages(&source.maps[1]).unwrap();
+    let flags = material::parse(&source.maps[1]).unwrap()[0].flags;
+    assert_eq!(material::tiled::check_pages(&emissive, flags).unwrap(), Some(2048));
+    // A blended material keeps the whole-pyramid path.
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), None);
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::CUTOUT | material::MODEL), Some(4096));
+}
