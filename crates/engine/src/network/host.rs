@@ -75,6 +75,11 @@ pub(super) struct Invitation {
     pub(super) client: String,
     pub(super) generation: u32,
     pub(super) key: String,
+    /// Set on a promoted standby: the digest of the invitation the previous
+    /// host issued. `key` is an unguessable placeholder until the player
+    /// presents the invitation that matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) adopted: Option<String>,
     #[serde(skip)]
     pub(super) retry: Option<(String, String, Value)>,
     #[serde(skip)]
@@ -85,16 +90,16 @@ pub(super) struct Invitation {
     pub(super) synced_roster_rev: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
-struct Startup {
-    root: PathBuf,
-    session: String,
-    actor: String,
-    network: String,
+pub(super) struct Startup {
+    pub(super) root: PathBuf,
+    pub(super) session: String,
+    pub(super) actor: String,
+    pub(super) network: String,
     path: String,
     transport: String,
-    package: Option<String>,
-    listener: String,
-    ttl: u32,
+    pub(super) package: Option<String>,
+    pub(super) listener: String,
+    pub(super) ttl: u32,
     presentation: bool,
     #[serde(default)]
     bind: Option<String>,
@@ -107,22 +112,82 @@ struct Startup {
     #[serde(default)]
     relay_token: Option<String>,
     #[serde(default)]
-    lobby: lobby::LobbyConfig,
-    seats: Vec<Invitation>,
+    pub(super) lobby: lobby::LobbyConfig,
+    pub(super) seats: Vec<Invitation>,
+    /// The token a standby presents to follow this room's journal.
+    #[serde(default)]
+    pub(super) standby_key: Option<String>,
+    /// Present on a standby worker: the host it follows.
+    #[serde(default)]
+    pub(super) follow: Option<standby::Follow>,
+    /// Present once a standby has taken a room over.
+    #[serde(default)]
+    pub(super) adoption: Option<standby::Adoption>,
+}
+/// Where a listener is reachable. `network.listen` and `network.standby`
+/// accept the same options.
+struct Endpoint {
+    transport: String,
+    ttl: u32,
+    bind: Option<String>,
+    public_url: Option<String>,
+    allow_origins: Vec<String>,
+    relay: Option<String>,
+    relay_token: Option<String>,
+}
+impl Endpoint {
+    fn read(a: &Value, default: &str) -> Result<Self> {
+        let transport: String = a.opt("transport").unwrap_or(default).into();
+        let max_ttl = if matches!(transport.as_str(), "ws" | "relay") {
+            3600
+        } else {
+            900
+        };
+        let ttl = a.int("ttlSeconds", 120)?;
+        ensure!(
+            (5..=max_ttl).contains(&ttl),
+            "listener TTL is 5 to {max_ttl} seconds"
+        );
+        let mut allow_origins = Vec::new();
+        if let Some(list) = a.get("allowOrigins") {
+            let arr = list.as_array().context("allowOrigins must be an array")?;
+            ensure!(arr.len() <= 16, "at most 16 allowed origins");
+            for item in arr {
+                let origin = item
+                    .as_str()
+                    .context("each allowOrigins entry must be a string")?;
+                ensure!(
+                    (origin.starts_with("http://") || origin.starts_with("https://"))
+                        && origin.len() <= 256
+                        && !origin.chars().any(|c| c.is_control() || c.is_whitespace()),
+                    "invalid allowOrigins entry"
+                );
+                allow_origins.push(origin.to_owned());
+            }
+        }
+        Ok(Self {
+            transport,
+            ttl,
+            bind: a.opt("bind").map(str::to_owned),
+            public_url: a.opt("publicUrl").map(str::to_owned),
+            allow_origins,
+            relay: a.opt("relay").map(str::to_owned),
+            relay_token: a.opt("relayToken").map(str::to_owned),
+        })
+    }
 }
 fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Value)> {
     ensure!(!n.room.closed, "network is closed");
-    let transport: String = a.opt("transport").unwrap_or("http").into();
-    let max_ttl = if matches!(transport.as_str(), "ws" | "relay") {
-        3600
+    let endpoint = Endpoint::read(a, "http")?;
+    let standby_key = if a.flag("standby") {
+        ensure!(
+            matches!(endpoint.transport.as_str(), "ws" | "relay"),
+            "a standby follows a ws or relay listener"
+        );
+        Some(store::token(&db.sql, "stby")?)
     } else {
-        900
+        None
     };
-    let ttl = a.int("ttlSeconds", 120)?;
-    ensure!(
-        (5..=max_ttl).contains(&ttl),
-        "listener TTL is 5 to {max_ttl} seconds"
-    );
 
     let explicit_code = a
         .opt("joinCode")
@@ -219,32 +284,12 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
             client: id.into(),
             generation: p.generation,
             key,
+            adopted: None,
             retry: None,
             synced_tick: None,
             synced_clock: None,
             synced_roster_rev: None,
         });
-    }
-    let bind = a.opt("bind").map(str::to_owned);
-    let public_url = a.opt("publicUrl").map(str::to_owned);
-    let relay = a.opt("relay").map(str::to_owned);
-    let relay_token = a.opt("relayToken").map(str::to_owned);
-    let mut allow_origins = Vec::new();
-    if let Some(list) = a.get("allowOrigins") {
-        let arr = list.as_array().context("allowOrigins must be an array")?;
-        ensure!(arr.len() <= 16, "at most 16 allowed origins");
-        for item in arr {
-            let origin = item
-                .as_str()
-                .context("each allowOrigins entry must be a string")?;
-            ensure!(
-                (origin.starts_with("http://") || origin.starts_with("https://"))
-                    && origin.len() <= 256
-                    && !origin.chars().any(|c| c.is_control() || c.is_whitespace()),
-                "invalid allowOrigins entry"
-            );
-            allow_origins.push(origin.to_owned());
-        }
     }
     let init = Startup {
         root: db.root.clone(),
@@ -253,22 +298,74 @@ fn settings(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<(Startup, Va
         network: n.id.clone(),
         path: store::token(&db.sql, "loopback")?,
         listener: store::token(&db.sql, "listener")?,
-        ttl,
+        ttl: endpoint.ttl,
         presentation: a.flag("presentation") || a.get("package").is_some(),
-        transport,
+        transport: endpoint.transport,
         package: a.opt("package").map(str::to_owned),
-        bind,
-        public_url,
-        allow_origins,
-        relay,
-        relay_token,
+        bind: endpoint.bind,
+        public_url: endpoint.public_url,
+        allow_origins: endpoint.allow_origins,
+        relay: endpoint.relay,
+        relay_token: endpoint.relay_token,
         lobby: lobby_cfg,
         seats,
+        standby_key,
+        follow: None,
+        adoption: None,
     };
     Ok((init, keys))
 }
-pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Value> {
-    let (init, keys) = settings(db, s, n, a)?;
+/// The worker arguments of `network.standby`: a listener of its own, with no
+/// room yet, and the host whose journal it follows.
+pub(super) fn standby_settings(db: &Db, s: &Session, a: &Value) -> Result<Startup> {
+    let endpoint = Endpoint::read(a, "ws")?;
+    ensure!(
+        matches!(endpoint.transport.as_str(), "ws" | "relay"),
+        "a standby listens with transport ws or relay"
+    );
+    let host = a.text("host")?;
+    rfc6455::WsUrl::parse(host).context("host is the ws:// or wss:// URL of the room to follow")?;
+    let token = a.text("token")?;
+    ensure!(
+        token.starts_with("stby_") && token.len() <= 128,
+        "token is the standbyToken that network.listen returned"
+    );
+    let takeover = a.int("takeoverSeconds", standby::TAKEOVER_SECONDS)?;
+    ensure!(
+        (2..=120).contains(&takeover),
+        "takeoverSeconds must be 2 to 120"
+    );
+    let init = Startup {
+        root: db.root.clone(),
+        session: s.id.clone(),
+        actor: s.actor.clone(),
+        network: String::new(),
+        path: store::token(&db.sql, "loopback")?,
+        listener: store::token(&db.sql, "listener")?,
+        ttl: endpoint.ttl,
+        presentation: a.flag("presentation") || a.get("package").is_some(),
+        transport: endpoint.transport,
+        package: a.opt("package").map(str::to_owned),
+        bind: endpoint.bind,
+        public_url: endpoint.public_url,
+        allow_origins: endpoint.allow_origins,
+        relay: endpoint.relay,
+        relay_token: endpoint.relay_token,
+        lobby: lobby::LobbyConfig::default(),
+        seats: Vec::new(),
+        // A standby that takes over can be followed in turn.
+        standby_key: Some(store::token(&db.sql, "stby")?),
+        follow: Some(standby::Follow {
+            host: host.into(),
+            token: token.into(),
+            takeover,
+        }),
+        adoption: None,
+    };
+    check_endpoint(&init)?;
+    Ok(init)
+}
+fn check_endpoint(init: &Startup) -> Result<()> {
     ensure!(
         matches!(init.transport.as_str(), "http" | "tcp-json" | "ws" | "relay"),
         "choose http, tcp-json, ws or relay for the built-in listener"
@@ -293,6 +390,26 @@ pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Val
             .context("transport relay requires a ws:// or wss:// relay URL")?;
         rfc6455::WsUrl::parse(url)?;
     }
+    Ok(())
+}
+pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Value> {
+    let (init, keys) = settings(db, s, n, a)?;
+    check_endpoint(&init)?;
+    let mut ready = spawn(&init)?;
+    ready["invitations"] = keys;
+    if let Some(code) = &init.lobby.join_code {
+        ready["joinCode"] = json!(code);
+        if let Some(url) = ready["url"].as_str() {
+            ready["shareUrl"] = json!(format!("{url}?code={code}"));
+        }
+    }
+    if let Some(key) = &init.standby_key {
+        ready["standbyToken"] = json!(key);
+    }
+    Ok(ready)
+}
+/// Start the listener worker and wait for the one status line it prints.
+pub(super) fn spawn(init: &Startup) -> Result<Value> {
     let mut child = Process::new(std::env::current_exe()?)
         .arg("__network")
         .stdin(Stdio::piped())
@@ -303,7 +420,7 @@ pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Val
         .stdin
         .take()
         .context("cannot start transport worker")?
-        .write_all(&serde_json::to_vec(&init)?)?;
+        .write_all(&serde_json::to_vec(init)?)?;
     let stdout = child
         .stdout
         .take()
@@ -325,20 +442,13 @@ pub(super) fn listen(db: &Db, s: &Session, n: &Network, a: &Value) -> Result<Val
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    let mut ready: Value =
+    let ready: Value =
         serde_json::from_str(&line).context("local transport listener failed to start")?;
     ensure!(
         ready["ready"] == true,
         "local transport listener unavailable: {}",
         ready["message"]
     );
-    ready["invitations"] = keys;
-    if let Some(code) = &init.lobby.join_code {
-        ready["joinCode"] = json!(code);
-        if let Some(url) = ready["url"].as_str() {
-            ready["shareUrl"] = json!(format!("{url}?code={code}"));
-        }
-    }
     Ok(ready)
 }
 
@@ -373,7 +483,9 @@ fn peer_message<T: HostTransport>(
                 .get("after")
                 .map(|_| data.int("after", 0))
                 .transpose()?;
-            let mut result = n.room.sync(&seat.client, generation, after)?;
+            let mut result = n
+                .room
+                .sync(&seat.client, generation, after, data.opt("digest"))?;
             let clock = pace::status(&db.sql, &n.id)?;
             result["clock"] = clock.clone();
             result["network"] = json!(n.id);
@@ -496,7 +608,10 @@ fn push_updates<T: HostTransport>(
         if confirmed <= last && !clock_changed {
             continue;
         }
-        let Ok(mut delta) = network.room.sync(&seat.client, seat.generation, Some(last)) else {
+        let Ok(mut delta) = network
+            .room
+            .sync(&seat.client, seat.generation, Some(last), None)
+        else {
             continue;
         };
         delta["clock"] = clock.clone();
@@ -521,6 +636,7 @@ fn push_updates<T: HostTransport>(
         let Ok((mut delta, actors)) = network.room.sync_spectator(
             &spec.id,
             Some(last),
+            None,
             &spec.last_actors,
             spec.last_actors_tick,
         ) else {
@@ -583,10 +699,14 @@ fn dispatch<T: HostTransport>(
     adapter: &T,
     listener: &str,
     files: &package::Media,
+    succession: &mut standby::Succession,
 ) -> (HostReply, Option<(String, String)>) {
     match req {
         HostRequest::Invalid => (HostReply::invalid(), None),
         HostRequest::Read { invitation, path } => {
+            if let Some(presented) = invitation.as_deref() {
+                standby::claim(seats, lobby, presented);
+            }
             let active_player = seats.iter().any(|i| {
                 Some(i.key.as_str()) == invitation.as_deref()
                     && n.room
@@ -612,6 +732,14 @@ fn dispatch<T: HostTransport>(
                 return (HostReply::invalid(), None);
             };
             let op = data.opt("op").unwrap_or("");
+
+            // A standby host following this room's journal.
+            if succession.accepts(&invitation) {
+                return (succession.reply(&data, db, n, seats, lobby, adapter), None);
+            }
+            // A player returning to a promoted standby with the invitation
+            // the previous host issued.
+            standby::claim(seats, lobby, &invitation);
 
             // Unseated lobby operations authenticated by join code.
             if invitation.is_empty() || invitation == "lobby" {
@@ -688,6 +816,7 @@ fn dispatch<T: HostTransport>(
                         match n.room.sync_spectator(
                             &spec.id,
                             after,
+                            data.opt("digest"),
                             &spec.last_actors,
                             spec.last_actors_tick,
                         ) {
@@ -848,8 +977,8 @@ fn dispatch<T: HostTransport>(
     }
 }
 
-fn drive<T: HostTransport>(
-    init: Startup,
+pub(super) fn drive<T: HostTransport>(
+    mut init: Startup,
     mut adapter: T,
     ready: impl FnOnce(&Db, &Session, Value) -> Result<()>,
 ) -> Result<()> {
@@ -859,17 +988,23 @@ fn drive<T: HostTransport>(
         s.require("execute")?;
         Ok(s)
     };
-    let mut seats = init.seats;
+    let mut seats = std::mem::take(&mut init.seats);
     let s = session()?;
     let mut network = Network::load(&db, &s, &init.network)?;
     ensure!(!network.room.closed, "network closed");
     let mut lobby = lobby::Lobby::new(init.lobby.clone(), &network);
+    let mut adoption = init.adoption.take();
+    if let Some(adopted) = &adoption {
+        lobby.adopt(adopted);
+    }
+    let mut succession = standby::Succession::new(init.standby_key.clone());
     let files = package::Media::new(
         &db,
         &network.room.config,
         init.presentation,
         init.package.as_deref(),
     )?;
+    succession.package = files.seal.clone();
     let mut result = json!({"ready":true,"url":adapter.address(),"transport":adapter.name(),
         "presentation":init.presentation,"playable":init.package.is_some(),"package":init.package,"packageSha256":files.seal,
         "ttlSeconds":init.ttl,"expiresAt":store::now()+i64::from(init.ttl),
@@ -892,10 +1027,25 @@ fn drive<T: HostTransport>(
     ready(&db, &s, result)?;
     let until = Instant::now() + Duration::from_secs(init.ttl as u64);
     let mut pacer = pace::Pacer::new(&init.listener);
+    if let Some(adopted) = &mut adoption {
+        adopted.resume(&db, &s, &network, &init.listener, &adapter);
+    }
     while Instant::now() < until {
         let Ok(s) = session() else { break };
         network.refresh(&db, &s)?;
         if network.room.closed {
+            succession.farewell(&mut adapter);
+            break;
+        }
+        // The host this standby replaced is alive and keeps the room. Send
+        // anyone who came here back to it and end this copy.
+        if let Some(adopted) = &adoption
+            && adopted.stands_down(standby::online(&network, &seats, &adapter))
+        {
+            if let Some(back) = adopted.previous() {
+                standby::redirect(&network, &seats, &lobby, &mut adapter, &back);
+            }
+            let _ = network.close(&db, &s, "stand-down");
             break;
         }
         let wait = pacer.poll(&db, &s, &mut network)?;
@@ -919,7 +1069,17 @@ fn drive<T: HostTransport>(
         };
         network.refresh(&db, &s)?;
         if network.room.closed || Instant::now() >= until {
-            adapter.respond(ticket, ended());
+            let closed = network.room.closed;
+            adapter.respond(
+                ticket,
+                HostReply::json(
+                    410,
+                    json!({"message":"The host ended this game. Ask for a new invitation.","closed":closed}),
+                ),
+            );
+            if closed {
+                succession.farewell(&mut adapter);
+            }
             break;
         }
         let (reply, rotated) = dispatch(
@@ -932,11 +1092,22 @@ fn drive<T: HostTransport>(
             &adapter,
             &init.listener,
             &files,
+            &mut succession,
         );
         adapter.respond(ticket, reply);
         if let Some((old_key, new_key)) = rotated {
             adapter.rekey_subscriber(&old_key, &new_key);
         }
+        // A promoted standby reported in and nobody is connected here. Send
+        // any stragglers to it and end this copy of the room.
+        if let Some(next) = succession.fenced.clone() {
+            standby::redirect(&network, &seats, &lobby, &mut adapter, &next);
+            let _ = network.close(&db, &s, "yield");
+            break;
+        }
+    }
+    if let Some(adopted) = &adoption {
+        adopted.stop();
     }
     Ok(())
 }
@@ -956,6 +1127,7 @@ pub fn run_local_host<T: HostTransport>(
     let n = Network::load(db, s, args.text("network")?)?;
     let (init, keys) = settings(db, s, &n, args)?;
     let join_code = init.lobby.join_code.clone();
+    let standby_key = init.standby_key.clone();
     drop(n);
     drive(init, adapter, |db, s, mut result| {
         let sql = store::transaction(&db.sql)?;
@@ -969,6 +1141,9 @@ pub fn run_local_host<T: HostTransport>(
                 result["shareUrl"] = json!(format!("{url}?code={code}"));
             }
         }
+        if let Some(key) = &standby_key {
+            result["standbyToken"] = json!(key);
+        }
         ready(result)
     })
 }
@@ -980,8 +1155,20 @@ pub fn serve() -> Result<()> {
         io::stdout().flush()?;
         Ok(())
     };
-    let lobby_enabled = init.lobby.enabled;
-    let spectators_enabled = init.lobby.max_spectators > 0;
+    // A standby learns the room's lobby settings only when it takes over.
+    let lobby_enabled = init.lobby.enabled || init.follow.is_some();
+    let spectators_enabled = init.lobby.max_spectators > 0 || init.follow.is_some();
+    fn launch<T: HostTransport>(
+        init: Startup,
+        adapter: T,
+        ready: impl FnOnce(&Db, &Session, Value) -> Result<()>,
+    ) -> Result<()> {
+        if init.follow.is_some() {
+            standby::run(init, adapter, ready)
+        } else {
+            drive(init, adapter, ready)
+        }
+    }
     let result = (|| match init.transport.as_str() {
         "http" => {
             let http = http::Http::new(&init.path, lobby_enabled, spectators_enabled)?;
@@ -996,7 +1183,7 @@ pub fn serve() -> Result<()> {
                 lobby_enabled,
                 spectators_enabled,
             )?;
-            drive(init, ws, ready)
+            launch(init, ws, ready)
         }
         "relay" => {
             let url = init
@@ -1010,7 +1197,7 @@ pub fn serve() -> Result<()> {
                 lobby_enabled,
                 spectators_enabled,
             )?;
-            drive(init, relay_host, ready)
+            launch(init, relay_host, ready)
         }
         "tcp-json" => drive(init, tcp::JsonLines::new()?, ready),
         _ => bail!("unknown built-in listener"),

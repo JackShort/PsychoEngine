@@ -38,6 +38,8 @@ pub(super) struct Spectator {
     pub connected_once: bool,
     pub detached_since: Option<Instant>,
     pub last_seen: Instant,
+    /// Digest of the token a previous host issued. See `Invitation::adopted`.
+    pub adopted: Option<String>,
 }
 
 pub(super) struct Lobby {
@@ -52,6 +54,10 @@ pub(super) struct Lobby {
     pub last_pushed_revision: u64,
     last_state_fp: String,
     bad_codes: VecDeque<Instant>,
+    /// The standby that takes this room over if the host stops answering,
+    /// and when it last reported in. Players read it from the roster.
+    pub successor: Option<standby::Successor>,
+    successor_seen: Option<Instant>,
 }
 
 pub(super) fn generate_join_code() -> String {
@@ -185,7 +191,59 @@ impl Lobby {
             last_pushed_revision: 0,
             last_state_fp: String::new(),
             bad_codes: VecDeque::new(),
+            successor: None,
+            successor_seen: None,
         }
+    }
+
+    /// Whether a different standby is reporting to this host right now.
+    pub fn has_other_successor(&self, next: &standby::Successor) -> bool {
+        self.successor.as_ref().is_some_and(|current| current != next)
+            && self
+                .successor_seen
+                .is_some_and(|seen| seen.elapsed() < standby::RIVAL_WINDOW)
+    }
+    /// A standby reported in. Players learn of a new or changed successor
+    /// through the next roster revision.
+    pub fn set_successor(&mut self, next: standby::Successor) {
+        self.successor_seen = Some(Instant::now());
+        if self.successor.as_ref() != Some(&next) {
+            self.successor = Some(next);
+            self.bump();
+        }
+    }
+
+    /// Continue the lobby of the host this standby replaced.
+    pub fn adopt(&mut self, adopted: &standby::Adoption) {
+        self.names.extend(adopted.names.clone());
+        self.ready.extend(adopted.ready.clone());
+        self.auto_started = adopted.auto_started;
+        // Players reach a new host only after they notice the old one is
+        // gone, so give each spectator a minute before its slot is pruned.
+        let seen = Instant::now() + standby::RETURN_GRACE;
+        for (index, spec) in adopted.spectators.iter().enumerate() {
+            self.spectators.push(Spectator {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                key: spec.placeholder.clone(),
+                synced_tick: None,
+                synced_clock: None,
+                synced_roster_rev: None,
+                last_actors: Actors::new(),
+                last_actors_tick: 0,
+                connected_once: false,
+                detached_since: None,
+                last_seen: seen,
+                adopted: Some(spec.key.clone()),
+            });
+            self.next_spec = self.next_spec.max(index as u32 + 2);
+        }
+        for spec in &self.spectators {
+            if let Some(n) = spec.id.strip_prefix("spec-").and_then(|n| n.parse::<u32>().ok()) {
+                self.next_spec = self.next_spec.max(n + 1);
+            }
+        }
+        self.bump();
     }
 
     pub fn min_ready(&self, seat_count: usize) -> usize {
@@ -294,6 +352,14 @@ impl Lobby {
     /// and advance `self.revision` so all connected peers and lobby browsers stay in sync.
     pub fn sync_live_state<T: HostTransport>(&mut self, n: &Network, seats: &[Invitation], adapter: &T) {
         self.prune_spectators(adapter);
+        if self
+            .successor_seen
+            .is_some_and(|seen| seen.elapsed() >= standby::SUCCESSOR_FRESH)
+        {
+            self.successor = None;
+            self.successor_seen = None;
+            self.bump();
+        }
         // Clear ready state for any client no longer actively seated.
         for (client, is_ready) in self.ready.iter_mut() {
             if *is_ready
@@ -456,6 +522,7 @@ impl Lobby {
             "allReady": all_ready,
             "autoStartTicks": self.config.auto_start_ticks,
             "autoStarted": self.auto_started,
+            "successor": self.successor,
         })
     }
 
@@ -648,6 +715,7 @@ impl Lobby {
             client: client_id.clone(),
             generation,
             key: key.clone(),
+            adopted: None,
             retry: None,
             synced_tick: None,
             synced_clock: None,
@@ -740,6 +808,7 @@ impl Lobby {
             connected_once: false,
             detached_since: None,
             last_seen: Instant::now(),
+            adopted: None,
         });
         self.bump();
         let roster = self.roster_json(n, seats, adapter);

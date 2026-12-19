@@ -398,15 +398,45 @@ impl Room {
         }
     }
 
+    /// The digest this authority committed at a tick, if it has that tick.
+    /// Tick zero is the pinned build and seed, which the handshake checks.
+    fn committed(&self, tick: u32) -> Option<&str> {
+        (tick > 0)
+            .then(|| self.server.commits.get(tick as usize - 1))
+            .flatten()
+            .map(|c| c.digest.as_str())
+    }
+    /// A client that names the digest of its confirmed tick may hold history
+    /// this authority never committed: after host migration it can be ahead
+    /// of the new authority, or hold ticks the new one replaced. Such a
+    /// client gets a full baseline, never deltas on top of a different past.
+    fn cursor(&self, after: Option<u32>, known: Option<&str>, end: u32) -> (Option<u32>, bool) {
+        match (after, known) {
+            (Some(tick), Some(digest))
+                if tick > end || (tick > 0 && self.committed(tick) != Some(digest)) =>
+            {
+                (None, true)
+            }
+            _ => (after, false),
+        }
+    }
+
     // A browser receives the state of its own reliable channel only. It can
     // request a baseline or a bounded contiguous interval of tick deltas.
-    pub fn sync(&self, id: &str, generation: u32, after: Option<u32>) -> Result<Value> {
+    pub fn sync(
+        &self,
+        id: &str,
+        generation: u32,
+        after: Option<u32>,
+        known: Option<&str>,
+    ) -> Result<Value> {
         let p = self.peer(id)?;
         ensure!(
             !self.closed && p.status.is_none() && p.generation == generation,
             "client disconnected or replaced"
         );
         let end = p.confirmed.state.tick;
+        let (after, rewound) = self.cursor(after, known, end);
         let start = after.unwrap_or(0);
         ensure!(start <= end, "cursor beyond last confirmed tick");
         let baseline = after.is_none() || end - start > 180;
@@ -415,6 +445,9 @@ impl Room {
             "handshake":self.config.handshake(),"slot":settings,"ownership":self.ownership(),"serverTick":self.tick(),
             "status":p.summary(&self.config,self.tick())["status"],"from":start,"to":end,"ack":p.ack,"next":p.next,
             "maxPrediction":self.config.max_prediction,"lastRequested":p.last_requested,"digest":p.confirmed.state.digest()});
+        if rewound {
+            response["rewound"] = json!(true);
+        }
         if !baseline && (start == end || start == p.previous_tick) {
             let mut changed = Actors::new();
             let mut removed = Vec::new();
@@ -480,11 +513,13 @@ impl Room {
         &self,
         id: &str,
         after: Option<u32>,
+        known: Option<&str>,
         previous_actors: &Actors,
         previous_tick: u32,
     ) -> Result<(Value, Actors)> {
         ensure!(!self.closed, "network is closed");
         let end = self.tick();
+        let (after, rewound) = self.cursor(after, known, end);
         let start = after.unwrap_or(0);
         ensure!(start <= end, "cursor beyond last confirmed tick");
         let baseline = after.is_none() || end - start > 180;
@@ -509,6 +544,9 @@ impl Room {
             "lastRequested": 0,
             "digest": self.server.run.state.digest()
         });
+        if rewound {
+            response["rewound"] = json!(true);
+        }
         if !baseline && (start == end || start == previous_tick) {
             let mut changed = Actors::new();
             let mut removed = Vec::new();

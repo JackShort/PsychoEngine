@@ -1,0 +1,386 @@
+// End-to-end room depth test. It runs real engine processes and needs no
+// browser: players are the exported network client loaded in Node, or plain
+// WebSocket connections that speak the peer protocol.
+//
+//   1) sixteen seats in one room over the WebSocket host
+//   2) host migration: the host process is killed and a standby engine
+//      process in a second copy of the project continues the room
+//   3) closing a room ends its standby instead of triggering a takeover
+import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {fileURLToPath, pathToFileURL} from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const engine = path.resolve(process.env.ENGINE_BIN || path.join(root, 'target/release/engine'))
+const key = 'netdepth/' + randomUUID()
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-depth-state-'))
+const only = new Set(process.argv.slice(2))
+const wanted = name => !only.size || only.has(name)
+
+let seq = 0
+const sessions = []
+const tempDirs = [stateDir]
+const closers = []
+
+function cli(op, args = {}, failure) {
+  const proc = spawnSync(engine, [op, '-'], {
+    input: JSON.stringify(args),
+    encoding: 'utf8',
+    maxBuffer: 64e6,
+    cwd: root,
+    env: {...process.env, ENGINE_HOME: root, ENGINE_STATE: stateDir},
+  })
+  if (proc.error) throw proc.error
+  const data = JSON.parse(proc.stdout)
+  if (op === 'session.open' && !proc.status) sessions.push(data.session)
+  if (failure) {
+    assert.notEqual(proc.status, 0, `${op} unexpectedly succeeded`)
+    assert.match(`${data.message || ''} ${data.code || ''}`, failure)
+  } else if (proc.status !== 0) {
+    throw Error(`${op} failed: ${proc.stdout.slice(0, 1200)} ${proc.stderr}`)
+  }
+  return data
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function until(label, probe, timeoutMs = 20000, everyMs = 40) {
+  const deadline = Date.now() + timeoutMs
+  let last
+  while (Date.now() < deadline) {
+    last = await probe()
+    if (last) return last
+    await sleep(everyMs)
+  }
+  throw Error(`Timed out waiting for ${label}`)
+}
+
+// One axis per seat: sixteen seats need sixteen control fields.
+const AXES = ['moveX', 'moveY', ...Array.from({length: 14}, (_, i) => `a${i}`)]
+
+function openSession(project, label) {
+  const {session, revision} = cli('session.open', {project, requestKey: `${key}/open-${label}`})
+  const read = (op, args) => cli(op, {session, ...args})
+  const write = (op, args, err) => cli(op, {session, requestKey: `${key}/${++seq}`, ...args}, err)
+  return {session, revision, read, write, project}
+}
+
+// A scripted game whose state is the running sum of every seat's axis. Any
+// input applied twice, dropped or reordered changes the sums and the digest.
+function createArena() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-depth-arena-'))
+  tempDirs.push(dir)
+  const project = path.join(dir, 'arena')
+  cli('project.create', {path: project, template: 'blank', requestKey: `${key}/create`})
+  const ctx = openSession(project, 'host')
+  const patched = ctx.write('scene.patch', {
+    base: ctx.revision,
+    ops: [
+      {op: 'game.set', field: 'name', value: 'Depth Arena'},
+      {op: 'game.set', field: 'rules', value: 'game'},
+      {op: 'terrain.configure', value: {form: 'flat', elevation: 0, water: 'dry'}},
+      {
+        op: 'game.set',
+        field: 'play',
+        value: {
+          state: {sums: AXES.map(() => 0), ticks: 0},
+          controls: {
+            move: true,
+            actions: AXES.slice(2).map((id, i) => ({id, label: `Action ${i}`, key: `Key${'FGHJKLZXCVBNMQ'[i]}`})),
+          },
+          ui: {title: 'Depth Arena', start: 'Play'},
+        },
+      },
+      {op: 'create', id: 'cam', at: [0, 8, 12], components: {Camera: {target: [0, 0.8, 0], fov: 50}}},
+      {
+        op: 'script.set',
+        id: 'game',
+        source: [
+          `const AXES = ${JSON.stringify(AXES)}`,
+          'function step(f) {',
+          '  const c = f.input || {}',
+          '  const s = f.state',
+          '  s.ticks += 1',
+          '  for (let i = 0; i < AXES.length; i++) s.sums[i] += Math.round((c[AXES[i]] || 0) * 1000)',
+          '  return {state: s, actors: {}, events: []}',
+          '}',
+          'return {step}',
+        ].join('\n'),
+      },
+    ],
+  })
+  const job = ctx.write('build.create', {revision: patched.revision})
+  const end = ctx.read('job.wait', {job: job.id, timeoutMs: 180000})
+  assert.equal(end.state, 'succeeded', JSON.stringify(end.error))
+  return {...ctx, build: end.build, dir}
+}
+
+// The peer protocol over a plain WebSocket, for clients that hold no world.
+class Wire {
+  #socket
+  #next = 1
+  #waiting = new Map()
+  pushes = []
+  static async open(url, invitation) {
+    const wire = new Wire()
+    wire.invitation = invitation
+    wire.#socket = new WebSocket(url)
+    await new Promise((resolve, reject) => {
+      wire.#socket.addEventListener('open', resolve, {once: true})
+      wire.#socket.addEventListener('error', () => reject(Error(`cannot connect to ${url}`)), {once: true})
+    })
+    wire.#socket.addEventListener('message', event => {
+      if (typeof event.data !== 'string') return
+      const frame = JSON.parse(event.data)
+      if (frame.type === 'push') wire.pushes.push(frame.body)
+      if (frame.type !== 'res') return
+      wire.#waiting.get(frame.id)?.(frame)
+      wire.#waiting.delete(frame.id)
+    })
+    wire.#socket.addEventListener('close', () => {
+      for (const done of wire.#waiting.values()) done({status: 0, body: {message: 'connection closed'}})
+      wire.#waiting.clear()
+    })
+    closers.push(() => wire.close())
+    return wire
+  }
+  call(message) {
+    const id = this.#next++
+    return new Promise(resolve => {
+      this.#waiting.set(id, resolve)
+      this.#socket.send(JSON.stringify({type: 'req', id, invitation: this.invitation, message}))
+    })
+  }
+  async ok(message) {
+    const {status, body} = await this.call(message)
+    assert.equal(status, 200, `${message.op}: ${JSON.stringify(body).slice(0, 300)}`)
+    return body
+  }
+  close() {
+    try { this.#socket.close() } catch {}
+  }
+}
+
+// Engine listener processes started under this test's state directory.
+function workers() {
+  if (process.platform !== 'linux') return []
+  const found = []
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue
+    try {
+      if (!fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('__network')) continue
+      const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
+      if (env.includes(`ENGINE_STATE=${stateDir}`)) found.push(Number(pid))
+    } catch {}
+  }
+  return found
+}
+
+async function sixteenSeats(ctx) {
+  console.log('1) Sixteen seats in one room over WebSocket...')
+  const seats = AXES.map(axis => ({axes: [axis]}))
+  ctx.write('network.open', {build: ctx.build, seats: [...seats, {axes: ['extra']}]}, /one to 16 seats/)
+  const room = ctx.write('network.open', {build: ctx.build, seed: 16, snapshotTicks: 1, seats})
+  assert.equal(room.handshake.protocol, 'engine-local-v1')
+  const clients = AXES.map((_, seat) => `player-${seat}`)
+  for (const [seat, client] of clients.entries())
+    ctx.write('network.join', {network: room.network, client, seat, handshake: room.handshake})
+  const host = ctx.write('network.listen', {
+    network: room.network, clients, transport: 'ws', bind: '127.0.0.1:0', ttlSeconds: 120,
+  })
+  assert.equal(Object.keys(host.invitations).length, 16)
+  const wires = await Promise.all(clients.map(client => Wire.open(host.wsUrl, host.invitations[client])))
+  const first = await Promise.all(wires.map(wire => wire.ok({op: 'sync', handshake: room.handshake})))
+  assert.deepEqual(first.map(s => s.seat), AXES.map((_, seat) => seat))
+
+  // Every seat proposes its own value for the same tick, at the same time.
+  const receipts = await Promise.all(wires.map((wire, seat) =>
+    wire.ok({op: 'input', sequence: 1, tick: 1, input: {[AXES[seat]]: (seat + 1) / 100}})))
+  assert.ok(receipts.every(r => r.requestedTick === 1 && r.sequence === 1))
+  ctx.write('network.play', {network: room.network, listener: host.listener, ticks: 30})
+  const last = await until('sixteen seats at tick 30', async () => {
+    const all = await Promise.all(wires.map(wire => wire.ok({op: 'sync', after: 0, handshake: room.handshake})))
+    return all.every(s => s.to === 30) && all
+  })
+  assert.equal(new Set(last.map(s => s.digest)).size, 1, 'all sixteen replicas agree')
+  assert.ok(last.every(s => s.ack === 1))
+  const {fields} = ctx.read('network.inspect', {network: room.network, fields: ['/play/state/sums']})
+  // Each value is held from tick 1, so thirty ticks add it thirty times.
+  assert.deepEqual(fields['/play/state/sums'].value, AXES.map((_, seat) => (seat + 1) * 10 * 30))
+  // Each seat received pushed ticks without asking.
+  assert.ok(wires.every(wire => wire.pushes.some(p => p.to > 0)))
+  ctx.write('network.close', {network: room.network})
+  for (const wire of wires) wire.close()
+  console.log('   sixteen replicas converged at tick 30 with one digest')
+}
+
+async function loadClient(ctx, network) {
+  const rel = `dist/depth-${randomUUID().slice(0, 8)}`
+  ctx.write('network.export', {network, path: rel})
+  // The exported client expects a page. Node has everything else it uses.
+  globalThis.location ??= {href: 'http://127.0.0.1/'}
+  const module = await import(pathToFileURL(path.join(ctx.project, rel, 'network.mjs')).href)
+  return {rel, ...module}
+}
+
+async function hostMigration(ctx, standby) {
+  console.log('2) Host migration to a standby engine process...')
+  const seats = [{axes: ['moveX']}, {axes: ['moveY']}]
+  const room = ctx.write('network.open', {
+    build: ctx.build, seed: 7, snapshotTicks: 1, maxPrediction: 12, graceTicks: 600, seats,
+  })
+  const {rel, NetworkPeer} = await loadClient(ctx, room.network)
+  fs.cpSync(path.join(ctx.project, rel), path.join(standby.project, rel), {recursive: true})
+  for (const [seat, client] of ['alice', 'bob'].entries())
+    ctx.write('network.join', {network: room.network, client, seat, handshake: room.handshake})
+
+  const before = workers()
+  const host = ctx.write('network.listen', {
+    network: room.network, clients: ['alice', 'bob'], transport: 'ws', bind: '127.0.0.1:0',
+    package: rel, lobby: true, joinCode: 'DEPTH-2345', standby: true, ttlSeconds: 300,
+  })
+  assert.match(host.standbyToken, /^stby_[a-f0-9]{32}$/)
+  const hostPid = workers().filter(pid => !before.includes(pid))
+
+  // A standby needs the room's token and a project of its own.
+  standby.write('network.standby', {host: host.wsUrl, token: 'stby_' + '0'.repeat(32), transport: 'ws', bind: '127.0.0.1:0'},
+    /refused|token|invitation/i)
+  ctx.write('network.standby', {host: host.wsUrl, token: host.standbyToken, transport: 'ws', bind: '127.0.0.1:0'},
+    /already holds room/)
+  const next = standby.write('network.standby', {
+    host: host.wsUrl, token: host.standbyToken, transport: 'ws', bind: '127.0.0.1:0',
+    package: rel, takeoverSeconds: 2, ttlSeconds: 300,
+  })
+  assert.equal(next.standby, true)
+  assert.equal(next.network, room.network)
+  assert.notEqual(next.wsUrl, host.wsUrl)
+  assert.deepEqual(next.handshake, host.handshake)
+
+  const connect = client => NetworkPeer.connect(host.invitations[client], host.handshake,
+    {wsUrl: host.wsUrl, remoteAssets: true, migrationTimeoutMs: 30000})
+  const [alice, bob] = await Promise.all([connect('alice'), connect('bob')])
+  closers.push(() => alice.close(), () => bob.close())
+  const moved = []
+  alice.onmigrate = report => moved.push(report)
+
+  // Players learn where the standby is from the roster, while the host lives.
+  await until('the roster names the standby', async () => {
+    await alice.fetchRoster()
+    await bob.fetchRoster()
+    return alice.successor?.wsUrl === next.wsUrl && bob.successor?.wsUrl === next.wsUrl
+  })
+  // A standby answers players only after it has taken over.
+  const early = await Wire.open(next.wsUrl, host.invitations.alice)
+  const refused = await early.call({op: 'sync', handshake: host.handshake})
+  assert.equal(refused.status, 503)
+  assert.equal(refused.body.standby, true)
+  early.close()
+
+  ctx.write('network.play', {network: room.network, listener: host.listener, ticks: 900})
+  await alice.send({moveX: 0.5})
+  await bob.send({moveY: -0.25})
+  await until('play before the host leaves', () => alice.tick >= 40 && bob.tick >= 40)
+  assert.equal(alice.migrations, 0)
+
+  // The host leaves without warning.
+  const lastTick = alice.tick
+  if (hostPid.length === 1) process.kill(hostPid[0], 'SIGKILL')
+  else cli('session.close', {session: ctx.session, requestKey: `${key}/host-leaves`})
+  const left = Date.now()
+  // Input given during the outage waits for the new authority.
+  const during = alice.send({moveX: -1})
+
+  await until('both players on the standby', () => alice.migrations === 1 && bob.migrations === 1, 30000)
+  const receipt = await during
+  console.log(`   players moved ${Date.now() - left} ms after the host died, at tick ${alice.tick} (host reached ${lastTick})`)
+  assert.equal(moved.length, 1)
+  assert.equal(moved[0].host, next.wsUrl)
+  assert.ok(Number.isSafeInteger(receipt.requestedTick))
+  assert.equal(alice.lostInputs, 0)
+
+  // The clock interval the old host was running continues to its target.
+  await until('the room keeps ticking', () => alice.tick > lastTick + 30 && bob.tick > lastTick + 30)
+  await bob.send({moveY: 1})
+  const final = await until('the interval ends on the standby', async () => {
+    const [a, b] = [await alice.sync(), await bob.sync()]
+    return a.tick === 900 && b.tick === 900 && a.pending === 0 && b.pending === 0 && [a, b]
+  }, 30000)
+  assert.equal(final[0].digest, final[1].digest)
+  assert.equal(final[0].corrections, 0, 'no replica had to be corrected across the takeover')
+
+  // The standby's project now owns the room, with the whole journal.
+  const adopted = standby.read('network.inspect', {network: room.network, fields: ['/play/state/ticks', '/play/state/sums']})
+  assert.equal(adopted.tick, 900)
+  assert.equal(adopted.fields['/play/state/ticks'].value, 900)
+  const state = adopted.fields['/play/state/sums'].value
+  assert.equal(standby.read('network.compare', {network: room.network}).converged, true)
+
+  // It is a full host: its own clock, the same join code, a new standby token.
+  assert.match(next.standbyToken, /^stby_[a-f0-9]{32}$/)
+  standby.write('network.play', {network: room.network, listener: next.listener, ticks: 60})
+  await until('play under the new host', () => alice.tick === 960 && bob.tick === 960)
+  assert.equal(alice.digest, bob.digest)
+  const lobby = await Wire.open(next.wsUrl, '')
+  const info = await lobby.ok({op: 'lobby_info', code: 'DEPTH-2345'})
+  assert.equal(info.network, room.network)
+  assert.deepEqual(info.roster.seats.map(s => s.client), ['alice', 'bob'])
+  lobby.close()
+  // An invitation the old host never issued is still worthless here.
+  const stranger = await Wire.open(next.wsUrl, 'peer_' + '0'.repeat(32))
+  assert.notEqual((await stranger.call({op: 'sync', handshake: host.handshake})).status, 200)
+  stranger.close()
+
+  standby.write('network.close', {network: room.network})
+  alice.close()
+  bob.close()
+  return state
+}
+
+async function closingEndsTheStandby(ctx, standby) {
+  console.log('3) Closing a room ends its standby...')
+  const room = ctx.write('network.open', {build: ctx.build, seats: [{axes: ['moveX']}]})
+  ctx.write('network.join', {network: room.network, client: 'solo', seat: 0, handshake: room.handshake})
+  const host = ctx.write('network.listen', {
+    network: room.network, clients: ['solo'], transport: 'ws', bind: '127.0.0.1:0', standby: true, ttlSeconds: 120,
+  })
+  const next = standby.write('network.standby', {
+    host: host.wsUrl, token: host.standbyToken, transport: 'ws', bind: '127.0.0.1:0', takeoverSeconds: 2,
+  })
+  const probe = await Wire.open(next.wsUrl, host.invitations.solo)
+  assert.equal((await probe.call({op: 'sync', handshake: host.handshake})).status, 503)
+  ctx.write('network.close', {network: room.network})
+  // Well past the takeover window the standby has gone and holds no room.
+  await sleep(4000)
+  await assert.rejects(Wire.open(next.wsUrl, host.invitations.solo), /cannot connect/)
+  cli('network.inspect', {session: standby.session, network: room.network}, /unknown network|open a local multiplayer room first/)
+  probe.close()
+}
+
+try {
+  const ctx = createArena()
+  // A second machine holds the same project and so the same sealed build.
+  // Copy it before any room exists: a room lives in one project at a time.
+  const twin = path.join(ctx.dir, 'standby')
+  fs.cpSync(ctx.project, twin, {recursive: true})
+  const standby = openSession(twin, 'standby')
+  if (wanted('seats')) await sixteenSeats(ctx)
+  if (wanted('migration')) await hostMigration(ctx, standby)
+  if (wanted('close')) await closingEndsTheStandby(ctx, standby)
+  console.log('ALL ROOM DEPTH TESTS PASSED.')
+} finally {
+  for (const close of closers) {
+    try { close() } catch {}
+  }
+  for (const s of sessions) {
+    try { cli('session.close', {session: s, requestKey: `${key}/close-${++seq}`}) } catch {}
+  }
+  for (const pid of workers()) {
+    try { process.kill(pid, 'SIGTERM') } catch {}
+  }
+  for (const dir of tempDirs) {
+    try { fs.rmSync(dir, {recursive: true, force: true}) } catch {}
+  }
+}

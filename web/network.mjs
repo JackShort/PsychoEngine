@@ -66,6 +66,43 @@ function defaultWsUrl(){
   u.protocol=u.protocol==='https:'?'wss:':'ws:'
   return u.href
 }
+function wsHref(raw){
+  let parsed
+  try{parsed=new URL(raw,location.href)}catch{throw Error('Enter a valid ws:// or wss:// host URL.')}
+  if(parsed.protocol==='http:')parsed.protocol='ws:'
+  else if(parsed.protocol==='https:')parsed.protocol='wss:'
+  if(!['ws:','wss:'].includes(parsed.protocol)||parsed.username||parsed.password)
+    throw Error('Enter a valid ws:// or wss:// host URL.')
+  return parsed.href
+}
+// Host migration. A room that has a standby names it in the roster. The
+// address comes from the host this client already trusts with the game.
+function successorOf(value){
+  if(!value||typeof value.wsUrl!=='string'||value.wsUrl.length>512)return null
+  try{return {url:typeof value.url==='string'?value.url:'',wsUrl:wsHref(value.wsUrl)}}catch{return null}
+}
+const MIGRATION_TIMEOUT_MS=150000
+// Try the standby and the host in turn until one answers as the authority.
+// A standby that has not taken over replies 503, which is retryable. With
+// pinned set the host itself sent this client away, so only `next` is tried.
+async function reach(link,next,pinned,timeout,attempt,stopped){
+  const home=link.url
+  const until=performance.now()+timeout
+  let failure
+  for(let turn=0;!stopped()&&performance.now()<until;turn++){
+    const url=pinned||turn%2===0?next.wsUrl:home
+    try{
+      if(link.url!==url)link.redirect(url)
+      return {value:await attempt(),moved:url!==home}
+    }catch(error){
+      failure=error
+      if(error?.retryable!==true)break
+    }
+    await new Promise(resolve=>setTimeout(resolve,400))
+  }
+  if(!pinned&&!stopped()&&link.url!==home)link.redirect(home)
+  throw failure??Error('The host did not come back.')
+}
 
 export class WebSocketTransport{
   #key=''
@@ -76,21 +113,30 @@ export class WebSocketTransport{
   #pending=new Map()
   #pings=new Map()
   #closed=false
+  #epoch=0
   onpush=null
   onroster=null
-  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,rosterPushes:0,mediaBytes:0,rttMs:null}
+  // Called when an open connection is lost, not when this side closes it.
+  ondown=null
+  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,rosterPushes:0,mediaBytes:0,rttMs:null,redirects:0}
   constructor(key=null,options={}){
     if(key!==null&&key!=='')this.authorize(key)
-    const raw=options.url||defaultWsUrl()
-    let parsed
-    try{parsed=new URL(raw,location.href)}catch{throw Error('Enter a valid ws:// or wss:// host URL.')}
-    if(parsed.protocol==='http:')parsed.protocol='ws:'
-    else if(parsed.protocol==='https:')parsed.protocol='wss:'
-    if(!['ws:','wss:'].includes(parsed.protocol)||parsed.username||parsed.password)
-      throw Error('Enter a valid ws:// or wss:// host URL.')
-    this.#url=parsed.href
+    this.#url=wsHref(options.url||defaultWsUrl())
   }
   get url(){return this.#url}
+  // Point this transport at another host. The invitation stays the same.
+  // Requests in flight fail as retryable and the next request reconnects.
+  redirect(url){
+    if(this.#closed)throw Error('WebSocket transport closed')
+    this.#url=wsHref(url)
+    this.#epoch++
+    this.counters.redirects++
+    const old=this.#socket
+    this.#socket=null
+    this.#opening=null
+    this.#failPending('Host connection moved')
+    if(old){try{old.close(1000)}catch{}}
+  }
   authorize(key){
     if(typeof key!=='string'||!INVITATION_PATTERN.test(key))throw Error('Enter the private invitation from your host.')
     this.#key=key
@@ -112,46 +158,59 @@ export class WebSocketTransport{
     if(this.#closed)return Promise.reject(Error('WebSocket transport closed'))
     if(this.#socket&&this.#socket.readyState===WebSocket.OPEN)return Promise.resolve(this.#socket)
     if(this.#opening)return this.#opening
-    this.#opening=new Promise((resolve,reject)=>{
+    const epoch=this.#epoch
+    const opening=new Promise((resolve,reject)=>{
       let settled=false
       const ws=new WebSocket(this.#url)
       ws.binaryType='arraybuffer'
       const timer=setTimeout(()=>{
         if(settled)return
         settled=true
-        this.#opening=null
+        done()
         try{ws.close()}catch{}
         reject(Object.assign(Error('Timed out connecting to multiplayer host'),{retryable:true}))
       },10000)
+      // A redirect starts a new attempt. An older one must not clear it.
+      const done=()=>{if(this.#opening===opening)this.#opening=null}
       ws.addEventListener('open',()=>{
         if(settled)return
         settled=true
         clearTimeout(timer)
+        done()
+        if(epoch!==this.#epoch){
+          try{ws.close()}catch{}
+          reject(Object.assign(Error('Host connection moved'),{retryable:true}))
+          return
+        }
         this.#socket=ws
-        this.#opening=null
         resolve(ws)
       })
       ws.addEventListener('error',()=>{
         if(!settled){
           settled=true
           clearTimeout(timer)
-          this.#opening=null
+          done()
           reject(Object.assign(Error('Could not connect to multiplayer host'),{retryable:true}))
         }
       })
       ws.addEventListener('close',()=>{
-        if(this.#socket===ws)this.#socket=null
+        const current=this.#socket===ws
+        if(current)this.#socket=null
         if(!settled){
           settled=true
           clearTimeout(timer)
-          this.#opening=null
+          done()
           reject(Object.assign(Error('Host connection closed'),{retryable:true}))
         }
+        // A socket this transport already left owns no pending request.
+        if(epoch!==this.#epoch)return
         this.#failPending('Host connection interrupted',!this.#closed)
+        if(current&&!this.#closed)this.ondown?.()
       })
-      ws.addEventListener('message',event=>this.#onMessage(event.data))
+      ws.addEventListener('message',event=>{if(epoch===this.#epoch)this.#onMessage(event.data)})
     })
-    return this.#opening
+    this.#opening=opening
+    return opening
   }
   #onMessage(data){
     if(data instanceof ArrayBuffer){
@@ -281,6 +340,7 @@ export class WebSocketTransport{
     this.#closed=true
     this.onpush=null
     this.onroster=null
+    this.ondown=null
     this.#failPending('WebSocket transport closed',false)
     if(this.#socket){
       try{this.#socket.close(1000)}catch{}
@@ -313,6 +373,19 @@ export class LobbyClient{
           lobby.onroster?.(msg)
         }
       }
+      if('onpush' in link){
+        // The host handed the room to its standby and is about to close.
+        link.onpush=msg=>{
+          const next=msg?.kind==='migrate'&&msg.network===lobby.network?successorOf(msg.successor):null
+          if(lobby.#closed||!next)return
+          lobby.successor=next
+          lobby.#ask({op:'lobby_info',code:clean},true).then(info=>{
+            if(lobby.#closed)return
+            lobby.#applyInfo(info)
+            lobby.onroster?.(info)
+          }).catch(()=>{})
+        }
+      }
       return lobby
     }catch(error){
       link.close?.()
@@ -325,14 +398,37 @@ export class LobbyClient{
     if(info.clock!==undefined)this.clock=info.clock
     if(typeof info.tick==='number')this.tick=info.tick
     if(typeof info.ended==='boolean')this.ended=info.ended
-    if(info.roster)this.roster=info.roster
+    if(info.roster){
+      this.roster=info.roster
+      if('successor' in info.roster)this.successor=successorOf(info.roster.successor)
+    }
   }
+  // A request that cannot reach the host goes to the standby the roster
+  // named, once that standby has taken the room over.
+  async #ask(payload,pinned=false){
+    const link=this.#transport
+    const send=()=>link.exchange(structuredClone(payload))
+    const next=this.successor
+    const able=next&&typeof link.redirect==='function'
+    if(!pinned){
+      try{return await send()}
+      catch(error){if(!able||this.#closed||error?.retryable!==true)throw error}
+    }else if(!able)return send()
+    const {value,moved}=await reach(link,next,pinned,MIGRATION_TIMEOUT_MS,send,()=>this.#closed||this.#transport!==link)
+    if(moved){
+      this.successor=null
+      this.migrations++
+    }
+    return value
+  }
+  successor=null
+  migrations=0
   get code(){return this.#code}
   get pushEnabled(){return Boolean(this.#transport&&'onroster' in this.#transport)}
   get traffic(){return this.#transport?.counters?{...this.#transport.counters}:null}
   async refresh(){
     if(this.#closed||!this.#transport)throw Error('Lobby closed')
-    const info=await this.#transport.exchange({op:'lobby_info',code:this.#code})
+    const info=await this.#ask({op:'lobby_info',code:this.#code})
     this.#applyInfo(info)
     return this.roster
   }
@@ -342,7 +438,7 @@ export class LobbyClient{
     if(seat!==undefined&&seat!==null)payload.seat=seat
     if(name)payload.name=name
     try{
-      const res=await this.#transport.exchange(payload)
+      const res=await this.#ask(payload)
       this.#applyInfo(res)
       this.#transport.authorize(res.invitation)
       const transport=this.detachTransport()
@@ -357,7 +453,7 @@ export class LobbyClient{
     const payload={op:'lobby_spectate',code:this.#code,handshake:handshake??this.handshake}
     if(name)payload.name=name
     try{
-      const res=await this.#transport.exchange(payload)
+      const res=await this.#ask(payload)
       this.#applyInfo(res)
       this.#transport.authorize(res.invitation)
       const transport=this.detachTransport()
@@ -370,6 +466,7 @@ export class LobbyClient{
   detachTransport(){
     const link=this.#transport
     if(link&&'onroster' in link)link.onroster=null
+    if(link&&'onpush' in link)link.onpush=null
     this.#transport=null
     this.#closed=true
     return link
@@ -416,6 +513,15 @@ export class NetworkPeer{
   #view
   #previous={}
   #actors={}
+  #wanted=new WeakMap()
+  #recovered=new Map()
+  #migrating=false
+  // The room's standby host, if it has one, and how often this peer moved.
+  successor=null
+  migrations=0
+  lostInputs=0
+  onmigrate=null
+  migrationTimeout=MIGRATION_TIMEOUT_MS
   static async connect(invitation,handshake,options={}){
     const link=typeof invitation==='string'
       ?(options?.transport==='ws'||options?.wsUrl?new WebSocketTransport(invitation,{url:options.wsUrl}):new ReliableTransport(invitation))
@@ -424,6 +530,8 @@ export class NetworkPeer{
     const peer=new NetworkPeer()
     peer.#transport=link
     peer.onupdate=null
+    if(Number.isFinite(options?.migrationTimeoutMs)&&options.migrationTimeoutMs>0)
+      peer.migrationTimeout=Math.min(options.migrationTimeoutMs,600000)
     const initial=await peer.#exchange({op:'sync',handshake})
     const fetchAsset=async(name,text=false)=>{
       if(options?.remoteAssets&&typeof link.asset==='function')return link.asset(name,text)
@@ -478,11 +586,19 @@ export class NetworkPeer{
         peer.onupdate?.(msg)
       }
     }
+    if(typeof link==='object'&&link&&'ondown' in link){
+      // Without requests in flight nothing else would notice a dead host.
+      link.ondown=()=>{
+        if(peer.#closed||peer.#disconnected||peer.#migrating||!peer.successor)return
+        peer.sync().then(update=>peer.onupdate?.(update)).catch(()=>{})
+      }
+    }
     return peer
   }
   #updateRoster(roster){
     if(!roster)return
     this.roster=roster
+    if('successor' in roster)this.successor=successorOf(roster.successor)
     if(!this.spectator&&Array.isArray(roster.seats)){
       const mine=roster.seats.find(s=>s.client===this.client)
       if(mine)this.ready=Boolean(mine.ready)
@@ -494,7 +610,16 @@ export class NetworkPeer{
   get pushEnabled(){return Boolean(this.#transport&&'onpush' in this.#transport)}
   ping(){return typeof this.#transport?.ping==='function'?this.#transport.ping():Promise.resolve(null)}
   #onPush(snapshot){
-    if(this.#closed||this.#disconnected)return
+    if(this.#closed)return
+    if(snapshot?.kind==='migrate'){
+      // This host gave the room to its standby and is closing.
+      const next=snapshot.network===this.network?successorOf(snapshot.successor):null
+      if(!next||typeof this.#transport.redirect!=='function')return
+      this.successor=next
+      this.#queue(()=>this.#recover(null,null,true)).then(()=>this.onupdate?.(snapshot)).catch(()=>{})
+      return
+    }
+    if(this.#disconnected)return
     this.#queue(async()=>{
       if(this.#closed||this.#disconnected)return
       if(snapshot.client!==this.client||snapshot.seat!==this.seat||
@@ -508,7 +633,7 @@ export class NetworkPeer{
       }
       if(!snapshot.recording&&snapshot.from>this.tick){
         // Dropped push under backpressure: fall back cleanly to an ordered sync.
-        const fresh=await this.#exchange({op:'sync',after:this.tick,handshake:this.handshake})
+        const fresh=await this.#exchange(this.#cursor())
         if(!this.#closed&&!this.#disconnected){
           this.#apply(fresh)
           this.onupdate?.(fresh)
@@ -543,8 +668,101 @@ export class NetworkPeer{
     }catch(error){
       if(this.#closed||error?.retryable!==true)throw error
       this.#retries++
-      return this.#transport.exchange(frozen)
+      if(!this.#movable)return this.#transport.exchange(frozen)
+      try{
+        return await this.#transport.exchange(structuredClone(frozen))
+      }catch(again){
+        if(this.#closed||again?.retryable!==true)throw again
+        return this.#recover(message,frozen,false)
+      }
     }
+  }
+  // The confirmed tick and its digest. A host that committed that tick
+  // differently, or has not reached it, answers with a baseline.
+  #cursor(){return {op:'sync',after:this.tick,digest:this.digest,handshake:this.handshake}}
+  get #movable(){
+    return !this.#migrating&&Boolean(this.successor)&&typeof this.#transport.redirect==='function'
+  }
+  // Host migration. Runs inside the queue, in place of the request that
+  // could not reach the host, and returns that request's reply. It ends on
+  // whichever of the two hosts answers as the authority, which is the
+  // original host when only the connection failed.
+  async #recover(message,frozen,pinned){
+    const link=this.#transport
+    const next=this.successor
+    this.#migrating=true
+    try{
+      // A reserved seat cannot sync. Its own request is the probe.
+      const probe=this.#disconnected&&frozen
+        ?()=>link.exchange(structuredClone(frozen))
+        :()=>link.exchange(this.#cursor())
+      const {value,moved}=await reach(link,next,pinned,this.migrationTimeout,probe,()=>this.#closed)
+      if(this.#closed)throw Error('Network peer closed')
+      if(moved){
+        this.successor=null
+        this.migrations++
+      }
+      if(this.#disconnected){
+        if(moved)this.onmigrate?.({host:link.url,tick:this.tick,rewound:false,resent:0,lost:0})
+        return frozen?value:undefined
+      }
+      const report=await this.#resume(value)
+      if(moved)this.onmigrate?.({host:link.url,...report})
+      if(!frozen)return undefined
+      if(frozen.op==='sync')return link.exchange(this.#cursor())
+      if(frozen.op!=='input')return link.exchange(frozen)
+      const outcome=this.#recovered.get(message)
+      this.#recovered.delete(message)
+      if(outcome?.error)throw outcome.error
+      // With no receipt of its own the authority already holds this input:
+      // the previous host journaled it and died before answering.
+      return {...(outcome?.accepted??{sequence:message.sequence,requestedTick:this.#lastRequested,tick:this.serverTick}),recovered:true}
+    }finally{
+      this.#migrating=false
+    }
+  }
+  // Adopt the authority's view, then give it again every input the previous
+  // host accepted but never passed on. Sequence numbers continue from the
+  // authority's own count, so nothing is applied twice.
+  async #resume(packet){
+    const from=this.tick
+    const lost=this.#pending.filter(p=>p.sequence!=null&&p.sequence>=packet.next)
+    this.#lastRequested=0
+    this.#recovered.clear()
+    this.#apply(packet)
+    let resent=0,dropped=0
+    for(const proposal of lost){
+      proposal.sequence=this.sequence
+      const again={op:'input',sequence:proposal.sequence,condition:structuredClone(proposal.condition),tick:this.#wanted.get(proposal),
+        ...(this.#controllers?{input:structuredClone(proposal.input)}:{command:structuredClone(proposal.command)})}
+      try{
+        let accepted
+        try{accepted=await this.#transport.exchange(structuredClone(again))}
+        catch(error){
+          if(error?.retryable!==true)throw error
+          accepted=await this.#transport.exchange(again)
+        }
+        if(accepted.sequence!==proposal.sequence||!Number.isSafeInteger(accepted.requestedTick))throw Error('Invalid proposal receipt')
+        proposal.tick=accepted.requestedTick
+        this.sequence=proposal.sequence+1
+        this.#lastRequested=Math.max(this.#lastRequested,proposal.tick)
+        this.#recovered.set(proposal,{accepted})
+        resent++
+      }catch(error){
+        if(error?.retryable===true)throw error
+        // The new authority refused it, for example a tick it has passed.
+        this.#pending=this.#pending.filter(p=>p!==proposal)
+        this.#recovered.set(proposal,{error})
+        this.lostInputs++
+        dropped++
+      }
+    }
+    if(lost.length){
+      const head=this.game.tick()
+      this.#restore()
+      this.predict(head)
+    }
+    return {tick:this.tick,from,rewound:packet.rewound===true,resent,lost:dropped}
   }
   get revision(){return this.#revision}
   get closed(){return this.#closed}
@@ -738,7 +956,7 @@ export class NetworkPeer{
         this.generation=next.generation
         attempt.rotated=true
       }
-      const packet=await this.#exchange({op:'sync',after:this.tick,handshake:this.handshake})
+      const packet=await this.#exchange(this.#cursor())
       if(this.#closed)throw Error('Network peer closed')
       this.#lastRequested=0
       this.#disconnected=false
@@ -795,7 +1013,7 @@ export class NetworkPeer{
       this.seat=res.seat
       this.generation=res.generation
       this.ready=false
-      const packet=await this.#exchange({op:'sync',after:this.tick,handshake:this.handshake})
+      const packet=await this.#exchange(this.#cursor())
       if(this.#closed)throw Error('Network peer closed')
       this.slot=packet.slot
       this.ownership=packet.ownership
@@ -812,12 +1030,13 @@ export class NetworkPeer{
   sync(){
     return this.#queue(async()=>{
       if(this.#disconnected)throw Error('Reconnect this seat first.')
-      const update=await this.#exchange({op:'sync',after:this.tick,handshake:this.handshake})
+      const update=await this.#exchange(this.#cursor())
       if(this.#closed)throw Error('Network peer closed')
       this.#apply(update)
       return {client:this.client,tick:this.tick,digest:this.digest,predicted:this.game.digest(),
         predictedTick:this.game.tick(),serverTick:this.serverTick,status:this.status,ack:this.ack,clock:this.clock,
-        corrections:this.corrections.length,pending:this.pending,retries:this.retries,events:this.events.length,eventOrigin:this.eventOrigin,eventGap:this.eventGap,traffic:this.traffic,reconciliation:this.reconciliation}
+        corrections:this.corrections.length,pending:this.pending,retries:this.retries,events:this.events.length,eventOrigin:this.eventOrigin,eventGap:this.eventGap,traffic:this.traffic,reconciliation:this.reconciliation,
+        migrations:this.migrations,lostInputs:this.lostInputs}
     })
   }
   async send(action,tick,condition){
@@ -827,6 +1046,7 @@ export class NetworkPeer{
     if(tick!==undefined&&(!Number.isSafeInteger(tick)||tick<1))throw Error('Invalid input tick')
     const proposal={op:'input',tick,condition:structuredClone(condition),
       ...(this.#controllers?{input:structuredClone(action)}:{command:structuredClone(action)})}
+    if(tick!==undefined)this.#wanted.set(proposal,tick)
     this.#pending.push(proposal)
     return this.#queue(async()=>{
       proposal.sequence=this.sequence
@@ -834,12 +1054,14 @@ export class NetworkPeer{
         if(this.#disconnected)throw Error('Reconnect this seat first.')
         const accepted=await this.#exchange(proposal)
         if(this.#closed)throw Error('Network peer closed')
+        // A receipt recovered through host migration was checked there, and
+        // the new authority may have scheduled the input on another tick.
         if(accepted.sequence!==proposal.sequence||!Number.isSafeInteger(accepted.requestedTick)||
-           accepted.requestedTick<=this.#lastRequested||proposal.tick!==undefined&&accepted.requestedTick!==proposal.tick)
+           !accepted.recovered&&(accepted.requestedTick<=this.#lastRequested||tick!==undefined&&accepted.requestedTick!==tick))
           throw Error('Invalid proposal receipt')
         proposal.tick=accepted.requestedTick
-        this.sequence++
-        this.#lastRequested=proposal.tick
+        this.sequence=Math.max(this.sequence,proposal.sequence+1)
+        this.#lastRequested=Math.max(this.#lastRequested,proposal.tick)
         this.serverTick=Math.max(this.serverTick,accepted.tick)
         // A newly proposed action may fall inside an existing prediction.
         // Rewind only the speculative suffix and immediately replay it.
@@ -925,5 +1147,6 @@ export class NetworkPeer{
     this.#pending.length=0
     this.#forecast.clear()
     this.#seen.clear()
+    this.#recovered.clear()
   }
 }

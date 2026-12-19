@@ -520,6 +520,12 @@ function start(){
   peer.onroster=()=>{
     if(phase==='playing')updateStatus()
   }
+  peer.onmigrate=()=>{
+    if(phase!=='playing')return
+    effects.caption('The host changed. Play continues.')
+    predict()
+    updateStatus()
+  }
   if(peer.pushEnabled){
     lastPingAt=performance.now()
     peer.ping().then(()=>{if(phase==='playing')updateStatus()}).catch(()=>{})
