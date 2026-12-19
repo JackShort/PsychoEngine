@@ -318,18 +318,54 @@ struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
 }
-async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<Context>{
+/// Optional trailing argument of `Renderer.connect`. Absent fields keep the
+/// automatic choice, so existing callers are unaffected.
+#[derive(Deserialize,Default)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+pub(crate) struct ConnectOptions{
+    /// Force one block format for testing: `bc7`, `astc`, `etc2` or `rgba8`.
+    /// A format the adapter lacks falls back to `rgba8`.
+    textures:Option<String>,
+}
+impl ConnectOptions{
+    fn parse(text:Option<String>)->JsResult<Self>{
+        text.map_or(Ok(Self::default()),|t|world::parse_json(&t).map_err(err))
+    }
+}
+/// One compression feature at most. BC stays first, so a desktop device
+/// is created with exactly the features it had before ASTC and ETC2.
+fn texture_feature(available:w::Features,forced:Option<&str>)->JsResult<w::Features>{
+    use art::material::block::Format;
+    let has=|f|available.contains(f);
+    let [bc,astc,etc2]=[w::Features::TEXTURE_COMPRESSION_BC,w::Features::TEXTURE_COMPRESSION_ASTC,w::Features::TEXTURE_COMPRESSION_ETC2];
+    let format=match forced{
+        None=>Format::select(has(bc),has(astc),has(etc2)),
+        Some("bc7")=>Format::select(has(bc),false,false),
+        Some("astc")=>Format::select(false,has(astc),false),
+        Some("etc2")=>Format::select(false,false,has(etc2)),
+        Some("rgba8")=>Format::Rgba8,
+        Some(other)=>return Err(err(format!("unknown texture format {other}"))),
+    };
+    Ok(match format{Format::Bc7=>bc,Format::Astc4x4=>astc,Format::Etc2Rgba8=>etc2,Format::Rgba8=>w::Features::empty()})
+}
+async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
       let instance=w::Instance::default();
       let output=instance.create_surface(w::SurfaceTarget::OffscreenCanvas(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
-      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::TEXTURE_COMPRESSION_BC|w::Features::SHADER_F16);
+      let blocks=texture_feature(features,options.textures.as_deref())?;
+      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
+      let has=|f|requested.contains(f);
+      let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
          "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
          "f16Available":features.contains(w::Features::SHADER_F16),"f16Enabled":requested.contains(w::Features::SHADER_F16),
          "bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
-         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC)});
+         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC),
+         "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
+         "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
+         "textureCompression":texture_format.name()});
       let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
@@ -363,9 +399,10 @@ impl Renderer{
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
+      let options=ConnectOptions::parse(options)?;
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
+      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h,&options).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=dims(rw,rh,scale);

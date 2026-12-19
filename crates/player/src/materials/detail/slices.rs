@@ -142,7 +142,7 @@ impl Materials {
             .unwrap()
             .texture;
         let first = 2 * u32::from(self.detail.layout.pairs[slot as usize]);
-        let bc7 = self.bc7;
+        let format = self.format;
         let mut budget = BUDGET;
         while let Some(rows) = p.cursor.next(budget) {
             let n = rows.bytes.end - rows.bytes.start;
@@ -159,7 +159,7 @@ impl Materials {
                 rows.side,
                 rows.count,
                 data,
-                bc7,
+                format,
             );
             budget -= n;
         }

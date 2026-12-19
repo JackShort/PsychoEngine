@@ -4,6 +4,8 @@ let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
+// Optional host overrides forwarded to Renderer.connect, such as {textures:'astc'}.
+let rendererOptions
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
@@ -228,7 +230,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight)
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight,rendererOptions&&JSON.stringify(rendererOptions))
   if (generation !== loadGeneration) { next.free(); return }
   if(interfacePack){
     next.interface_load(interfacePack)
@@ -295,6 +297,7 @@ async function start(data) {
   resolveWidth = data.resolveWidth
   resolveHeight = data.resolveHeight
   quality = data.quality
+  rendererOptions = data.renderer
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
   // Verify its bytes against this build just like every other asset.
