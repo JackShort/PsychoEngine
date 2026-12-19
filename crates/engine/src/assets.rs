@@ -183,7 +183,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         if let Some(caption)=a["settings"].get("caption"){settings["caption"]=caption.clone()}
         return finish(root,p,a,key,"wav".into(),cooked,settings,report)
     }
-    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);
+    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);
     let raw=if convert||surface{
         let meta=fs::symlink_metadata(&path)?;
         ensure!(meta.is_file()&&meta.len()<=384*1024*1024,"local model or surface source must be a regular file up to 384 MiB");

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 const MAX_LINE: usize = 1 << 20;
 const MAX_ELEMENTS: usize = 9_000_000;
 const MAX_CORNERS: usize = 4096;
-const MAX_EAR_CORNERS: usize = 32;
+pub(super) const MAX_EAR_CORNERS: usize = 32;
 const MAX_MATERIALS: usize = 1024;
 const MAX_LIBRARIES: usize = 16;
 const MAX_NAME: usize = 256;
@@ -109,7 +109,7 @@ struct Corner {
 
 /// Ear clipping in the polygon's own plane. A fan is the fallback for
 /// degenerate input and for polygons above the quadratic work bound.
-fn triangulate(points: &[Vec3], out: &mut Vec<[usize; 3]>) -> bool {
+pub(super) fn triangulate(points: &[Vec3], out: &mut Vec<[usize; 3]>) -> bool {
     let n = points.len();
     out.clear();
     let fan = |out: &mut Vec<[usize; 3]>, list: &[usize]| {

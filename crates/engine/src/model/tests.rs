@@ -47,6 +47,8 @@ mod obj;
 mod compressed;
 #[path = "ktx_tests.rs"]
 mod ktx2;
+#[path = "usd_tests.rs"]
+mod usd;
 
 #[derive(Default)]
 struct Document {

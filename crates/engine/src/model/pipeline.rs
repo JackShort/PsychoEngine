@@ -35,6 +35,8 @@ mod lightmap;
 mod gltf_scene;
 #[path = "obj_scene.rs"]
 mod obj_scene;
+#[path = "usd_scene.rs"]
+mod usd_scene;
 pub use bundle::{describe, for_project, from_fab, import_local};
 /// True for a GLB or glTF with Draco, meshopt or quantized geometry.
 pub fn compressed_gltf(bytes: &[u8]) -> bool {
@@ -677,13 +679,20 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     let lower = |s: &str| s.to_lowercase();
     // Earlier tiers win, so an archive that pairs an FBX with an OBJ copy
     // still selects the same file as before the later formats existed.
-    let tiers: [&[&str]; 2] = [&[".glb", ".gltf", ".fbx"], &[".obj"]];
+    let tiers: [&[&str]; 3] = [&[".glb", ".gltf", ".fbx"], &[".obj"], &usd_scene::EXTENSIONS];
+    // A USDZ package names its own root: the first member.
+    let packaged = (settings.opt("file").is_none() && lower(file).ends_with(".usdz"))
+        .then(|| usd_scene::default_layer(bytes))
+        .flatten()
+        .filter(|name| files.contains_key(name));
     let supported = |s: &str| tiers.iter().any(|t| t.iter().any(|x| lower(s).ends_with(x)));
     let path = if let Some(name) = settings.opt("file") {
         ensure!(
             files.contains_key(name),
             "model file {name} is missing. Use a path in the archive"
         );
+        name
+    } else if let Some(name) = &packaged {
         name
     } else {
         let candidates = tiers
@@ -700,12 +709,12 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
             .unwrap_or_default();
         ensure!(
             candidates.len() == 1,
-            "choose settings.file from the GLB, glTF, FBX or OBJ files: {:?}",
+            "choose settings.file from the GLB, glTF, FBX, OBJ or USD files: {:?}",
             candidates.iter().take(12).collect::<Vec<_>>()
         );
         candidates[0]
     };
-    ensure!(supported(path), "expected GLB, glTF, FBX or OBJ");
+    ensure!(supported(path), "expected GLB, glTF, FBX, OBJ or USD");
     let mut source = Source::default();
     if path.to_lowercase().ends_with(".fbx") {
         ensure!(!lightmaps, "lightmap requires a GLB or glTF model");
@@ -717,6 +726,10 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     } else if path.to_lowercase().ends_with(".obj") {
         ensure!(!lightmaps, "lightmap requires a GLB or glTF model");
         source.read_obj(&files, path, settings)?;
+        prep::import(source, path, settings)
+    } else if usd_scene::EXTENSIONS.iter().any(|e| lower(path).ends_with(e)) {
+        ensure!(!lightmaps, "lightmap requires a GLB or glTF model");
+        source.read_usd(&files, path, settings)?;
         prep::import(source, path, settings)
     } else {
         source.read_gltf(&files, path, settings)?;

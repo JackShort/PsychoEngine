@@ -61,9 +61,43 @@ The meshopt decoders are the ones in the bundled meshoptimizer library. Draco st
 cargo test --locked -p engine --lib model::pipeline::tests::compressed
 ```
 
+## Universal Scene Description
+
+Import a `.usda` text layer, a `.usdc` binary crate, a `.usd` file holding either, a `.usdz` package, or a ZIP holding layers and their textures. A package's root is its first member. A ZIP with several layers needs `settings.file`.
+
+```js
+const result = await call("asset.import", {
+  id: "kiosk", path: "assets/kiosk.usdz",
+  author: "Studio", license: "CC-BY-4.0", distribute: true,
+  settings: { fitHeight: 2.4, clips: ["Wave"] }
+});
+```
+
+USD is a large format. The [`openusd`](https://crates.io/crates/openusd) crate parses the layers and composes them, and the importer reads this subset of the composed stage:
+
+| Area | Read | Left out |
+|---|---|---|
+| Composition | Sublayers, references, payloads, inherits, variant selections and scene graph instances, between members of the archive. Every instance of a prototype shares its cooked material. | Layers outside the archive, which stop the import with the missing name. Value clips and nested `.usdz` packages. |
+| Stage | `upAxis` Y or Z and `metersPerUnit`, converted to Y up and metres. A stage that states no unit is in centimetres, as USD defines. `settings.up` and `settings.metresPerUnit` apply on top. `timeCodesPerSecond` and the start time code set clip time. | Cameras, lights, physics and render settings. |
+| Transforms | `xformOpOrder` with translate, scale, rotateX, rotateY, rotateZ, the six three-axis rotations, orient and transform ops in any precision, and `!invert!`. Each `Xform`, `Mesh`, `SkelRoot`, `Skeleton` or prim with ops becomes a node. | Animated ops. An attribute with time samples and no default value uses its earliest sample, with a warning. |
+| Meshes | `Mesh` points, polygons of up to 4,096 corners with ear clipping, holes, left-handed orientation, normals and `primvars:normals`, one texture coordinate set, and indexed primvars in constant, uniform, vertex, varying and face-varying interpolation. `GeomSubset` face sets with their own material. `visibility` and the `guide` and `proxy` purposes hide a subtree. | Subdivision: a mesh whose `subdivisionScheme` is not `none` imports as its control cage with smooth normals, with a warning. Creases, point caches, `Cube`, `Sphere` and the other shape prims, curves, points, volumes and `PointInstancer`, each named in a warning. |
+| Materials | `material:binding`, inherited down the hierarchy, with the preview purpose preferred. `UsdPreviewSurface` diffuse color, emissive color, roughness, metallic, opacity, opacity threshold, normal and occlusion, as values or `UsdUVTexture` files, through material and node graph interfaces. A single channel output picks that channel. `UsdTransform2d` scale and translation and the `UsdPrimvarReader_float2` primvar name. A mesh without a surface shader shows `displayColor` and `displayOpacity` as vertex colors. | MaterialX, MDL and other shader networks, which import plain with a warning. The specular workflow, clearcoat, IOR and displacement. Texture rotation, wrap modes and `<UDIM>` tiles. Collection based bindings. |
+| Skeletons | `Skeleton` joints with rest and bind transforms, either derived from the other when one is absent. `skel:skeleton`, inherited. Joint indices and weights of any element size in vertex or constant interpolation, reduced to the four strongest, a mesh's own `skel:joints` order and `geomBindTransform`. | Blend shapes, with a warning. |
+| Animation | `SkelAnimation` translations, rotations and scales from the skeleton's `skel:animationSource`, one clip per animation, selected with `settings.clips`. Samples keep their times and interpolate linearly. | Spline curves and animated blend shape weights. |
+
+Texture files resolve against the layer that names them, then by the usual archive lookup. The texture coordinate primvar is the one the material's reader names, else `st`, `UVMap`, `st0`, `uv` or `map1`.
+
+Limits: 64 layers and 256 MiB of them per archive, 64 MiB per text layer, 65,536 composed prims nested at most 64 deep, 4,096 nodes and joints together, 1,024 materials and 1,024 subsets per mesh, and the shared triangle, vertex, key and clip budgets. Before a binary crate is opened its header, section table and every value are checked: versions 0.4 to 0.12, at most 1,048,576 entries in a table, 256 MiB for one decoded array and 256 MiB for all samples of one attribute. A count that exceeds these is refused before anything is allocated for it. The text parser stops at 256 nested prims or dictionaries and runs on its own stack. A parse error is reported as one line without an excerpt of the file.
+
+The `openusd` crate is MIT licensed and carries OpenUSD schema definitions under the Tomorrow Open Source Technology License 1.0, whose text and notice are in its archive. [Third-party inventory](release-licenses.md) lists it for review.
+
+```sh
+cargo test --locked -p engine --lib model::pipeline::tests::usd
+```
+
 ## KTX2 and Basis Universal textures
 
-A `.ktx2` file is accepted wherever a PNG, JPEG, TGA or WebP texture is: as a named surface, as a map in a ZIP, as an FBX or OBJ material texture, and as a glTF image. Only the base level is decoded, to RGBA8. It then follows the ordinary path through `crates/art`, so the cooked tiles, sizes and budgets are the same as for a PNG of the same pixels.
+A `.ktx2` file is accepted wherever a PNG, JPEG, TGA or WebP texture is: as a named surface, as a map in a ZIP, as an FBX, OBJ or USD material texture, and as a glTF image. Only the base level is decoded, to RGBA8. It then follows the ordinary path through `crates/art`, so the cooked tiles, sizes and budgets are the same as for a PNG of the same pixels.
 
 | Content | Support |
 |---|---|
