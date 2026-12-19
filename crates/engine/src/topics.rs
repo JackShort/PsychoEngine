@@ -51,7 +51,7 @@ const SYMBOLS:&[Symbol]=&[
  ("decide","(selected: string, options?: Data): void","Record a behavior choice with named conditions and rejected alternatives.","c.decide('wait',{rejected:['follow']})"),
 ];
 const RULES:&[(&str,&str,&str)]=&[
- ("physics.invalid","Use a nonzero body layer and positive shape size. Sphere radius and box half extents must be 0.001–1000 metres. A collision mesh is static only.","component.Body"),
+ ("physics.invalid","Use a nonzero body layer and positive shape size. Sphere radius and box half extents must be 0.001–1000 metres. A collision mesh needs a static or kinematic body.","component.Body"),
  ("driver.data","Driver.data is a static JSON payload up to 4 KiB. Put changing values in typed state or components.","component.Driver"),
  ("sdk.required","Enable game.play.sdk with version 1 before declaring behavior bindings, custom components or pools.","component.Driver"),
  ("camera.bounds","Set a camera field of view of 10–100 degrees. Each authored target coordinate must have magnitude below 500 metres.","component.Camera"),
