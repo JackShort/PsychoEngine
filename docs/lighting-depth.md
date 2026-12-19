@@ -20,6 +20,9 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `refraction` | Bent, blurred and tinted view through glass, and the opaque scene reflected in smooth glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
 | `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
+| `localShadowMaps` | [Local shadow atlas](local-shadows.md#shadow-atlas); `false` sends every mapped light to proxy visibility | `localShadows.timings`, one entry per depth stage |
+| `localSoftShadows` | [Soft local shadows](local-shadows.md#soft-local-shadows) for lights with a source; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
+| `areaLights` | [Rectangle and tube lights](local-shadows.md#area-lights); `false` lights them as points at their centres | none of its own: compare `forwardMs` with and without it |
 
 The sun settings report under `shading.sunShadows`. Clusters, soft shadows and decals share the timing of the passes that evaluate them. When glass is in view, transparent surfaces draw in a pass of their own, so `forwardMs` then leaves out the lamps, shadows and decals of blended surfaces, which count in `transparentMs`.
 
@@ -109,7 +112,7 @@ Soft filtering has no pass of its own. It runs inside the forward pass for every
 
 ### Limits
 
-The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [GPU extensions](extension-gpu.md#read-scene-lighting) read the near and far pair with the fixed comparison. Rigged actors of the earlier cast system keep their own caster range around the eye. Local light shadows are unchanged.
+The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [GPU extensions](extension-gpu.md#read-scene-lighting) read the near and far pair with the fixed comparison. Rigged actors of the earlier cast system keep their own caster range around the eye. Local lights have a [soft filter](local-shadows.md#soft-local-shadows) of their own.
 
 ## Refraction
 
