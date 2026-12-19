@@ -21,7 +21,9 @@ For a project on disk, export in one step:
 ./game/dist/native/<project-id>
 ```
 
-In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
+Add `--icon assets/icon.png` to give the program the game's own icon, and `--app` on macOS to wrap it in an application bundle. See [Icon and application bundle](#icon-and-application-bundle).
+
+In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`, and optionally `icon` and `app`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
 | Field | Meaning |
 | --- | --- |
@@ -30,6 +32,8 @@ In an agent session, build as for the web and call `export.native` with the buil
 | `target` | Operating system and architecture of the packed player, such as `macos-aarch64`. |
 | `manifestSha256` | SHA-256 of `content/manifest.json`. |
 | `playerSha256` | SHA-256 of the executable. |
+| `icon` | `game` when the export carries the game's icon, `default` for the PsychoEngine seal. |
+| `app` | The application bundle, with `app`. The executable is then inside it. |
 
 The export is for the platform that built the player. To export for another platform, build the player there and point the engine at it with `ENGINE_NATIVE_PLAYER=/path/to/psychoengine-player`. Its notice file must sit beside it.
 
@@ -44,9 +48,12 @@ dist/native/
     world.json  orders.psbc     the simulation
     interface.pui               the engine interface, when the game has one
     scenery/  audio/  ...       the cooked files of the web build, byte for byte
+    desktop/icon.png            the game's icon, when the export was given one
 ```
 
 `content/` is the web build without its page: no HTML, scripts, Wasm, styles or page fonts. Each file keeps the digest it has in the web manifest, and `source` in the native manifest is the SHA-256 of the web export's top-level manifest. The player checks size and digest of every file it reads and refuses a file that is not listed. Files stored only as Brotli stay compressed on disk.
+
+The icon is the only file not taken from the web build. It is listed in the native manifest with its digest like the others.
 
 Keep the whole folder together when you distribute it, including the notices. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
 
@@ -55,6 +62,32 @@ The player looks for `content/` beside itself, then in `../Resources/content` so
 ```sh
 target/native/psychoengine-player ./game/dist/web
 ```
+
+## Icon and application bundle
+
+Without `icon` the player shows the PsychoEngine seal, which is built into it. With `icon` the export squares the PNG on a transparent background, scales it to at most 1024 pixels and stores it as `content/desktop/icon.png`. The icon must be a PNG in the project, at least 16 pixels on a side. Give it a 1024 pixel square that fills the square, as Windows and Linux icons do. On macOS, where icon artwork sits in 824 of 1024 pixels with a clear margin, the player and the application bundle place an icon on that grid unless its outer edge is already transparent, so it matches the size of the other icons in the Dock. The seal is treated the same way.
+
+| System | Where the icon appears |
+| --- | --- |
+| macOS | The Dock and the application switcher while the game runs. With `app`, also Finder, Launchpad and the Dock before launch. |
+| Windows | The window's title bar and the taskbar while the game runs. The `.exe` file itself keeps the generic program icon. |
+| Linux on X11 | The window icon. |
+| Linux on Wayland | Nothing. Wayland compositors take icons from a desktop entry, which the export does not write. |
+
+`app` is for macOS and is refused elsewhere. It writes:
+
+```text
+dist/native/
+  THIRD-PARTY-NOTICES.txt
+  lantern-road.app/Contents/
+    Info.plist                  name, identifier games.psychoengine.<project-id>, version
+    MacOS/lantern-road          the player
+    Resources/icon.icns         the icon at 16 to 512 points, at one and two pixels per point
+    Resources/content/          as above
+    Resources/THIRD-PARTY-NOTICES.txt
+```
+
+The bundle is not signed or notarized. It opens on the Mac that exported it. Downloaded on another Mac it is quarantined, and Gatekeeper blocks it until that Mac's owner allows it in System Settings. To distribute it, sign and notarize it with your own Apple developer identity.
 
 ## Which games run
 
@@ -94,8 +127,11 @@ Without an engine interface there is no menu or HUD to draw, so the journey shel
 | 1 to 8 | Choose a dialogue option. |
 | Escape | Pause, or cancel a dialogue. |
 | F5 and F9 | Save and resume. |
+| M | Sound on or off. The choice is kept. |
 
-Not ported from the journey page: click to walk, the camera moving out from behind scenery, the goal marker and the page's own interface sounds. Give the game an engine interface to get the full shell.
+The journey page makes its own sounds, and so does this shell: footsteps, the dash, a click for each line of dialogue and chimes for a completed stop or journey, from the same events, notes and levels. The page starts with sound off until the player turns it on, because a browser asks for a gesture first. The desktop program starts with it on.
+
+Not ported from the journey page: click to walk, the camera moving out from behind scenery and the goal marker. Give the game an engine interface to get the full shell.
 
 ## Sound
 
@@ -107,6 +143,7 @@ Differences from the page:
 - Generated music and ambience presets are a port of the page's synthesis and are close, not sample-identical.
 - There are no per-bus spectrum meters. `inspect` reports the mix peak, the loudest scheduled voice and the device callback count instead.
 - Sound never feeds back into the simulation, on either player.
+- A journey game without an engine interface has no mix of its own. Its shell plays the page's footsteps, chimes and clicks through the same output, as described [above](#journey-games).
 
 `--audio null` runs without a device. `--audio-dump FILE` writes the whole mix as a 48 kHz stereo WAV when the player exits, which is how the tests check that a game makes sound.
 
@@ -165,7 +202,7 @@ The same thing by hand, for an exported game:
 
 **A played session.** In a scripted window run, a `record` step writes the inputs so far with the digest they led to. Feeding that recording back as an inline route, with `expect.digest` set to the window's digest, shows that a headless run given only the window's inputs reaches the same state.
 
-**The test.** `tests/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless.
+**The test.** `tests/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured.
 
 ```sh
 ./scripts/with-env python3 -B tests/desktop_player.py --client target/client
@@ -219,10 +256,11 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 
 ## Limits and what was checked
 
-- Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
+- Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
 - Windows: the player type-checks for `x86_64-pc-windows-gnu` from a Mac. It has not been linked or run. The Zig link wrapper that [cross-builds the CLI](cross-build.md) does not accept the export list of the `player` library's DLL form, nor the import libraries of the `windows` and `winapi` crates, so a link needs a Windows toolchain.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs the ALSA and udev development packages.
-- An export is for one platform. There is no cross-platform `export.native` and no code signing, installer or application bundle. The player does work from `Contents/MacOS` with content in `Contents/Resources/content` if you assemble a bundle yourself.
+- An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.
+- The shells are ports of the page shells at commit `6312550`, where this work began. Page-side work merged into `main` after that, or still on its own branch, is not in the desktop shells until it is ported. That includes the interface toolkit's clipboard, multi-line text entry, click counting and extra controller buttons. It also includes the positional fields and live occlusion that the spatial audio work (`graphMix.spatial`) sends to the page's continuous stream. Continuous sound graphs run in the same `SoundBank` here, so they follow whatever renderer that bank uses. Finite clips are panned in the desktop mixer, as the page pans them in Web Audio. Check a bank that uses `graphMix.spatial` after merging.
 - One window, one controller, no fullscreen switch in the shell. Use the system's own fullscreen control.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
 - The player is about 20 MB before the game's files.
