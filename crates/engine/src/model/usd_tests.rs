@@ -960,6 +960,48 @@ fn damaged_layers_never_panic() {
     }
 }
 
+/// The composer expands a shared sublayer once for every path that reaches
+/// it. A few small layers that share sublayers would expand without end, so
+/// each layer stack is measured before the stage is composed.
+#[test]
+fn shared_sublayers_are_measured_before_composition() {
+    let mesh = "def Mesh \"Tri\" {\n    int[] faceVertexCounts = [3]\n    int[] faceVertexIndices = [0, 1, 2]\n    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n    uniform token subdivisionScheme = \"none\"\n}\n";
+    let layer = |subs: &[String], body: &str| {
+        let list = subs.iter().map(|s| format!("@{s}@")).collect::<Vec<_>>().join(", ");
+        format!("#usda 1.0\n(\n    subLayers = [{list}]\n)\n{body}")
+    };
+    let open = |members: &[(String, String)], root: &str| {
+        let members = members.iter().map(|(n, t)| (n.as_str(), t.as_bytes())).collect::<Vec<_>>();
+        convert("stack.zip", &archive(&members), &json!({"file":root}))
+    };
+    // Two layers per level, each sublayering both of the next: 2^30 paths.
+    let mut ladder = vec![];
+    for i in 0..31 {
+        for side in ["a", "b"] {
+            let subs = if i < 30 { vec![format!("a{}.usda", i + 1), format!("b{}.usda", i + 1)] } else { vec![] };
+            ladder.push((format!("{side}{i}.usda"), layer(&subs, if i == 30 { mesh } else { "" })));
+        }
+    }
+    let error = format!("{:#}", open(&ladder, "a0.usda").err().unwrap());
+    assert!(error.contains("expand to more than 256 layers"), "{error}");
+    // Every layer sublayering every other one: cycles are cut, paths are not.
+    let names = (0..12).map(|i| format!("l{i}.usda")).collect::<Vec<_>>();
+    let mesh_of = names
+        .iter()
+        .map(|n| (n.clone(), layer(&names.iter().filter(|m| *m != n).cloned().collect::<Vec<_>>(), mesh)))
+        .collect::<Vec<_>>();
+    let error = format!("{:#}", open(&mesh_of, "l0.usda").err().unwrap());
+    assert!(error.contains("expand to more than 256 layers"), "{error}");
+    // An ordinary diamond and a cycle back to the root still compose.
+    let diamond = [
+        ("top.usda".to_string(), layer(&["left.usda".into(), "right.usda".into()], "")),
+        ("left.usda".to_string(), layer(&["base.usda".into(), "top.usda".into()], "")),
+        ("right.usda".to_string(), layer(&["base.usda".into()], "")),
+        ("base.usda".to_string(), layer(&[], mesh)),
+    ];
+    assert_eq!(open(&diamond, "top.usda").unwrap().report["inputTriangles"], 1);
+}
+
 #[test]
 fn public_asset_import_converts_a_usdz_package() {
     let base = std::env::temp_dir().join(format!(

@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 pub(super) const EXTENSIONS: [&str; 3] = [".usd", ".usda", ".usdc"];
 const MAX_LAYERS: usize = 64;
+/// Layers in one composed layer stack, its sublayers counted per path.
+const MAX_STACK: usize = 256;
 const MAX_LAYER_BYTES: usize = 256 << 20;
 const MAX_TEXT: usize = 64 << 20;
 /// Tokens, strings, fields, paths and specs of one crate.
@@ -237,6 +239,77 @@ fn normal(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// An asset path as an archive member name, relative to the layer naming it.
+fn identify(asset_path: &str, anchor: &str) -> String {
+    if asset_path.is_empty() || asset_path.len() > 2048 {
+        return String::new();
+    }
+    if asset_path.starts_with(['/', '\\']) {
+        return normal(asset_path);
+    }
+    let folder = anchor.rsplit_once('/').map_or("", |(folder, _)| folder);
+    normal(&format!("{folder}/{asset_path}"))
+}
+
+/// The composer expands a sublayer once per path that reaches it, skipping
+/// only a layer already above it, so shared sublayers multiply. Walk every
+/// layer stack the archive can form with the same rule and refuse one that
+/// would hold more than MAX_STACK layers, before the composer expands it.
+/// A sublayer given as an expression may name any layer.
+fn sublayer_stacks(layers: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    if layers.len() < 2 {
+        return Ok(());
+    }
+    let mut edges = BTreeMap::new();
+    for (name, bytes) in layers {
+        // A layer that does not parse is reported by the composer if used.
+        let listed = sdf::Layer::from_bytes(short(name), bytes.clone())
+            .ok()
+            .and_then(|layer| layer.pseudo_root().and_then(|root| root.sublayers()))
+            .unwrap_or_default();
+        ensure!(
+            listed.len() <= MAX_LAYERS,
+            "USD layer {} lists more than {MAX_LAYERS} sublayers",
+            short(name)
+        );
+        let mut children = Vec::new();
+        for path in &listed {
+            if path.starts_with('`') {
+                children.extend(layers.keys().cloned());
+            } else {
+                children.push(identify(path, name));
+            }
+        }
+        children.retain(|child| layers.contains_key(child));
+        edges.insert(name.clone(), children);
+    }
+    for root in layers.keys() {
+        let mut members = 0;
+        let mut above = BTreeSet::new();
+        let mut work = vec![(root, false)];
+        while let Some((layer, leaving)) = work.pop() {
+            if leaving {
+                above.remove(layer);
+                continue;
+            }
+            members += 1;
+            ensure!(
+                members <= MAX_STACK,
+                "the sublayers of {} expand to more than {MAX_STACK} layers. Share fewer sublayers between layers",
+                short(root)
+            );
+            above.insert(layer);
+            work.push((layer, true));
+            for child in edges[layer].iter().rev() {
+                if !above.contains(child) {
+                    work.push((child, false));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Serves layers from the archive alone. A path that is not a member is
 /// unresolved; the host filesystem and the network are never consulted.
 struct Archive {
@@ -245,17 +318,10 @@ struct Archive {
 }
 impl ar::Resolver for Archive {
     fn create_identifier(&self, asset_path: &str, anchor: Option<&ar::ResolvedPath>) -> String {
-        if asset_path.is_empty() || asset_path.len() > 2048 {
-            return String::new();
-        }
-        if asset_path.starts_with(['/', '\\']) {
-            return normal(asset_path);
-        }
         let base = anchor
             .map(|a| a.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let folder = base.rsplit_once('/').map_or("", |(folder, _)| folder);
-        normal(&format!("{folder}/{asset_path}"))
+        identify(asset_path, &base)
     }
     fn resolve(&self, asset_path: &str) -> Option<ar::ResolvedPath> {
         self.names
@@ -300,6 +366,7 @@ fn open(files: &Files, file: &str) -> Result<usd::Stage> {
     }
     let root = normal(file);
     ensure!(layers.contains_key(&root), "{} is not a USD layer", short(file));
+    sublayer_stacks(&layers)?;
     let names = files.keys().map(|k| normal(k)).collect();
     usd::Stage::builder()
         .resolver(Archive {
