@@ -155,15 +155,9 @@ impl Stats{
          "min":self.min.map(extreme),"max":self.max.map(extreme),"mean":(self.numeric>0).then_some(self.mean)})
    }
 }
-pub(super) fn measure(mut live:Live,id:&str,a:&Value)->Result<Value>{
-    let r=&mut live.run;
-    let tick=r.state.tick;
-    let digest=r.state.digest();
-    let from=a.int("from",0)?;
-    let to=a.int("to",tick)?;
-    let every=a.int("every",1)?;
-    ensure!(from<=to&&to<=r.horizon&&every>0,"expected a recorded interval and a positive cadence");
-    let mut probes:Vec<Probe>=serde_json::from_value(a["probes"].clone())?;
+/// Probes are parsed, checked and named once, then shared by every replay.
+pub(super) fn probes(v:&Value)->Result<Vec<Probe>>{
+    let mut probes:Vec<Probe>=serde_json::from_value(v.clone())?;
     ensure!((1..=32).contains(&probes.len()),"measure 1–32 probes per replay");
     let mut unique=BTreeSet::new();
     for (i,p) in probes.iter_mut().enumerate(){
@@ -171,30 +165,113 @@ pub(super) fn measure(mut live:Live,id:&str,a:&Value)->Result<Value>{
         if p.name.is_empty(){p.name=format!("p{i}")}
         ensure!(unique.insert(p.name.clone()),"duplicate probe name")
     }
-    let count=(to-from)/every+1;
-    let raw=a.flag("raw");
-    ensure!(count as usize*probes.len()<=300000,"narrow the interval or reduce the cadence");
-    let mut stats=probes.iter().map(|_|Stats::default()).collect::<Vec<_>>();
-    let mut rows=vec![];
-    let mut bytes=0;
-    let offset=a.int("start",0)?;
-    let limit=a.int("limit",120)?;
-    ensure!((1..=1000).contains(&limit)&&offset<=count,"limit 1..1000, start must fit in the sampled window");
-    r.seek(from).map_err(anyhow::Error::msg)?;
-    for i in 0..count{
-        if i>0{r.advance(every).map_err(anyhow::Error::msg)?;}
-        let t=from+i*every;
-        ensure!(t==r.state.tick,"run stopped before measurement finished");
+    Ok(probes)
+}
+/// One forward pass over committed ticks. Single-run measurement and sweep
+/// variants share this reader, so equal timelines give equal reports.
+pub(super) struct Sampler<'a>{
+    probes:&'a [Probe],from:u32,every:u32,stats:Vec<Stats>,
+    raw:Option<(u32,u32)>,rows:Vec<Value>,bytes:usize,count:u32,
+}
+impl<'a> Sampler<'a>{
+    pub fn new(probes:&'a [Probe],from:u32,every:u32,raw:Option<(u32,u32)>)->Self{
+        Self{probes,from,every,stats:probes.iter().map(|_|Stats::default()).collect(),raw,rows:vec![],bytes:0,count:0}
+    }
+    pub fn due(&self,tick:u32)->bool{tick>=self.from&&(tick-self.from)%self.every==0}
+    /// Samples taken so far. Sample `i` is always tick `from + i * every`.
+    pub fn count(&self)->u32{self.count}
+    pub fn last(&self)->Option<u32>{self.count.checked_sub(1).map(|i|self.from+i*self.every)}
+    /// Read the committed tick when it is due. Ticks must arrive in order.
+    pub fn see(&mut self,r:&Run)->Result<()>{
+        let t=r.state.tick;
+        if !self.due(t){return Ok(())}
+        let i=self.count;
+        ensure!(t==self.from+i*self.every,"run stopped before measurement finished");
         let mut row=json!({"tick":t,"samples":{}});
-        let include=raw&&i>=offset&&i-offset<limit&&bytes<1_500_000;
-        for (p,s) in probes.iter().zip(&mut stats){
+        let include=self.raw.is_some_and(|(offset,limit)|i>=offset&&i-offset<limit)&&self.bytes<1_500_000;
+        for (p,s) in self.probes.iter().zip(&mut self.stats){
             let v=p.read(r)?;
             s.add(&v,p,t);
             if include{row["samples"][&p.name]=v;}
         }
-        if include{bytes+=row.to_string().len();rows.push(row)}
+        if include{self.bytes+=row.to_string().len();self.rows.push(row)}
+        self.count+=1;
+        Ok(())
     }
-    let summary=probes.iter().zip(&stats).map(|(p,s)|(&p.name,s.report())).collect::<std::collections::BTreeMap<_,_>>();
+    pub fn summary(&self)->std::collections::BTreeMap<&String,Value>{
+        self.probes.iter().zip(&self.stats).map(|(p,s)|(&p.name,s.report())).collect()
+    }
+    pub fn rows(self)->Vec<Value>{self.rows}
+}
+/// run.measure. Probes are read during the replay that verifies the stored
+/// recording, so a measurement costs one pass over the ledger. Ticks cannot be
+/// replayed in parallel: each one starts from the state the previous one left.
+pub(super) fn measure(db:&Db,s:&Session,id:&str,a:&Value)->Result<Value>{
+    let (rev,old)=saved(db,s,id)?;
+    let tick=old.recording.ticks;
+    let from=a.int("from",0)?;
+    let to=a.int("to",tick)?;
+    let every=a.int("every",1)?;
+    ensure!(from<=to&&to<=old.horizon.max(tick)&&every>0,"expected a recorded interval and a positive cadence");
+    let probes=probes(&a["probes"])?;
+    let count=(to-from)/every+1;
+    let raw=a.flag("raw");
+    ensure!(count as usize*probes.len()<=300000,"narrow the interval or reduce the cadence");
+    let offset=a.int("start",0)?;
+    let limit=a.int("limit",120)?;
+    ensure!((1..=1000).contains(&limit)&&offset<=count,"limit 1..1000, start must fit in the sampled window");
+    let mut sampler=Sampler::new(&probes,from,every,raw.then_some((offset,limit)));
+    // A reload changes the simulation id. Report the one of the last sampled tick.
+    let mut simulation=String::new();
+    let mut see=|r:&Run|->std::result::Result<(),String>{
+        if r.state.tick>to||!sampler.due(r.state.tick){return Ok(())}
+        sampler.see(r).map_err(|e|format!("{e:#}"))?;
+        if simulation!=r.simulation{simulation=r.simulation.clone()}
+        Ok(())
+    };
+    let mut run=restore(&stored(db),&rev,old.build.as_deref(),old.base_build.as_deref(),&old.recording,false,old.edits,&mut see)?;
+    // A run that was sought back keeps its recorded future. Measure it by stepping on.
+    while run.state.tick<to{
+        let before=run.state.tick;
+        ensure!(run.advance(1).map_err(anyhow::Error::msg)?>before,"run stopped before measurement finished");
+        see(&run).map_err(anyhow::Error::msg)?;
+    }
+    ensure!(sampler.count()==count,"run stopped before measurement finished");
+    let summary=json!(sampler.summary());
+    let last=sampler.last();
+    let rows=sampler.rows();
+    let next=offset+rows.len()as u32;
+    Ok(json!({"run":id,"build":old.build,"revision":rev,"simulation":simulation,"tick":tick,
+        "digest":old.recording.digest,"source":"fixed-step reconstruction","from":from,"to":to,"every":every,"lastSample":last,
+        "experiment":old.origin.is_some(),"summary":summary,"rows":rows,"next":(raw&&next<count).then_some(next)}))
+}
+/// The earlier two-pass measurement: rebuild the run, seek back, replay again.
+/// Kept as the reference the one-pass reader is tested against.
+#[cfg(test)]
+pub(super) fn measure_two_pass(mut live:Live,id:&str,a:&Value)->Result<Value>{
+    let r=&mut live.run;
+    let tick=r.state.tick;
+    let digest=r.state.digest();
+    let from=a.int("from",0)?;
+    let to=a.int("to",tick)?;
+    let every=a.int("every",1)?;
+    ensure!(from<=to&&to<=r.horizon&&every>0,"expected a recorded interval and a positive cadence");
+    let probes=probes(&a["probes"])?;
+    let count=(to-from)/every+1;
+    let raw=a.flag("raw");
+    ensure!(count as usize*probes.len()<=300000,"narrow the interval or reduce the cadence");
+    let offset=a.int("start",0)?;
+    let limit=a.int("limit",120)?;
+    ensure!((1..=1000).contains(&limit)&&offset<=count,"limit 1..1000, start must fit in the sampled window");
+    let mut sampler=Sampler::new(&probes,from,every,raw.then_some((offset,limit)));
+    r.seek(from).map_err(anyhow::Error::msg)?;
+    for i in 0..count{
+        if i>0{r.advance(every).map_err(anyhow::Error::msg)?;}
+        ensure!(from+i*every==r.state.tick,"run stopped before measurement finished");
+        sampler.see(r)?;
+    }
+    let summary=json!(sampler.summary());
+    let rows=sampler.rows();
     let next=offset+rows.len()as u32;
     Ok(json!({"run":id,"build":live.build,"revision":live.revision,"simulation":r.simulation,"tick":tick,
         "digest":digest,"source":"fixed-step reconstruction","from":from,"to":to,"every":every,"lastSample":r.state.tick,
