@@ -230,6 +230,30 @@ fn the_evaluator_blends_world_bones_over_the_animated_pose() {
         assert_eq!(pose.world, standing.world);
     }
 
+    // Actors that share a clip time share one cached pose. A ragdolled
+    // actor never takes part, in either direction.
+    let mut budget = 1 << 16;
+    let mut cache = crate::visual::evaluator::ClipSamples::for_model(&rig, 4, &mut budget);
+    let plain = Animation::default();
+    let down = pose_with(fallen.clone(), 1.);
+    let mut reuse = vec![];
+    for animation in [&plain, &down, &plain, &down] {
+        let playback = Playback {
+            clip: None,
+            seconds: 0.,
+            speed: 1.,
+            looping: true,
+            animation: Some(animation),
+            model,
+        };
+        let mut out = Pose::default();
+        let (_, _, reused) = cache.sample(&rig, &[], playback, &mut out, Default::default());
+        let expect = if animation.ragdoll.is_some() { &pose } else { &standing };
+        assert_eq!(out.world, expect.world);
+        reuse.push(reused);
+    }
+    assert_eq!(reuse, [false, false, true, false]);
+
     // Capturing a pose and supplying it back changes nothing. This is how
     // physics seeds its bodies from the animated pose.
     let mut seed = vec![];
