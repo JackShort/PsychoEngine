@@ -1057,6 +1057,13 @@ impl Mixer {
             let mut event = data.clone();
             event["tick"] = json!(event_tick);
             event["clockTick"] = json!(tick);
+            // The name a probe beside the game gave this positional sound.
+            match ev.get("voice").filter(|v| !v.is_null()) {
+                Some(voice) => event["voice"] = voice.clone(),
+                None => {
+                    event.as_object_mut().map(|o| o.remove("voice"));
+                }
+            }
             let cue = cue.to_string();
             self.play_at(e, &cue, &event, now + clamp(0.026 + delta, 0.003, 0.26));
         }

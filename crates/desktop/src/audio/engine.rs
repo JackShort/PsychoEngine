@@ -179,6 +179,10 @@ impl Stream {
             error: None,
         }
     }
+    /// Whether the bank returns the five lanes of graphMix.spatial too.
+    pub fn wide(&self) -> bool {
+        self.width == 20
+    }
     /// Start a fresh transport whose sample zero is the given device frame.
     pub fn reset(&mut self, device_frame: u64) {
         self.bank.reset_stream();
