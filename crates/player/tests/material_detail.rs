@@ -6,6 +6,59 @@ mod detail;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use std::collections::BTreeSet;
 
+/// Bindings each entry point reads, of every kind.
+fn used(module: &naga::Module, info: &naga::valid::ModuleInfo) -> Vec<(String, BTreeSet<u32>)> {
+    module
+        .entry_points
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let reads = info.get_entry_point(index);
+            let set = module
+                .global_variables
+                .iter()
+                .filter(|(h, _)| !reads[*h].is_empty())
+                .filter_map(|(_, g)| g.binding.as_ref().map(|b| b.binding))
+                .collect();
+            (entry.name.clone(), set)
+        })
+        .collect()
+}
+
+#[test]
+fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
+    // The renderer adds bindings 40 to 43 to every material bind group, so
+    // every entry point that reads the array must read all four and nothing
+    // else the plain shader does not.
+    for detail_on in [false, true] {
+        let linked = |tiles: bool| {
+            let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), detail_on);
+            let main = detail::link_virtual(main, tiles);
+            let src = [
+                include_str!("../src/shaders/global.wgsl"),
+                world::extension_gpu::illumination::NATIVE_LOCAL,
+                world::extension_gpu::illumination::NATIVE_SUN,
+                main.as_str(),
+                include_str!("../src/shaders/diagnostics.wgsl"),
+            ]
+            .join("\n");
+            let module = naga::front::wgsl::parse_str(&src).unwrap();
+            let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+            used(&module, &info)
+        };
+        let (plain, tiles) = (linked(false), linked(true));
+        for ((name, before), (_, after)) in plain.iter().zip(&tiles) {
+            let mut expected = before.clone();
+            if before.contains(&10) {
+                expected.extend([40, 41, 42, 43]);
+            }
+            assert_eq!(after, &expected, "{name} detail={detail_on}");
+        }
+    }
+}
+
 #[test]
 fn linked_color_depth_and_observation_bind_only_declared_banks() {
     for mask in 0..8 {
