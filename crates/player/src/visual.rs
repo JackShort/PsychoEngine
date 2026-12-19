@@ -26,7 +26,8 @@ use morph::{MorphRows, Shapes};
 #[cfg(any(test, target_arch = "wasm32"))]
 #[path = "diagnostics/visual.rs"]
 mod diagnostics;
-#[cfg(any(test, target_arch = "wasm32"))]
+// Read by the frame diagnostics, which exist only in the WebAssembly player.
+#[cfg(target_arch = "wasm32")]
 pub(crate) use diagnostics::{MeasuredBatch, PosedJoint, VertexPayload};
 
 #[repr(C)]
