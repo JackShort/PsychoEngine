@@ -372,6 +372,19 @@ fn array_view(t: &w::Texture) -> w::TextureView {
     t.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() })
 }
 
+/// Whether a project holds an asset that asks for virtual tiles, so a game
+/// that changes levels reserves tile feedback before a level brings them,
+/// as it keeps every other binding. Mirrors `virtual_edge` in the engine's
+/// surfaces.rs: `textureEdge` 4096 or `virtual: true`, on the asset or one
+/// of its named materials.
+pub fn may_stream(project: &world::Project) -> bool {
+    let asks = |v: &serde_json::Value| v["textureEdge"].as_u64() == Some(4096) || v["virtual"] == true;
+    project.assets.values().any(|a| {
+        matches!(a.format.as_str(), "model" | "surface" | "glb" | "gltf")
+            && (asks(&a.settings) || a.settings["materials"].as_object().is_some_and(|m| m.values().any(asks)))
+    })
+}
+
 /// Cache slots along each side for a byte budget.
 pub fn side_for(budget: usize, format: Format) -> u32 {
     let pair = 2 * tiled::tile_bytes(format);
@@ -455,12 +468,16 @@ impl Tiles {
         true
     }
 
-    /// Record the feedback gather and its readback. `feedback` is the
-    /// coverage attachment of the view that just drew.
-    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>) {
+    /// Record the feedback gather of one view. `feedback` is the coverage
+    /// attachment of the view that just drew. Every view of a frame adds
+    /// its requests to the same bits: the first clears them and the last
+    /// starts their readback.
+    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>, first: bool, last: bool) {
         let Some(gather) = &self.gather else { return };
-        q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, STRIDE, self.state.words, 0]));
-        e.clear_buffer(&self.bits, 0, None);
+        if first {
+            q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, STRIDE, self.state.words, 0]));
+            e.clear_buffer(&self.bits, 0, None);
+        }
         let group = crate::gpu::group(d, gather, &[
             crate::gpu::tex(0, feedback),
             crate::gpu::buf(1, &self.bits),
@@ -472,6 +489,9 @@ impl Tiles {
             pass.set_pipeline(gather);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(size[0].div_ceil(8 * STRIDE), size[1].div_ceil(8 * STRIDE), 1);
+        }
+        if !last {
+            return;
         }
         let mut s = self.readback.lock().unwrap();
         let Some(slot) = s.busy.iter().position(|b| !*b) else {
@@ -800,6 +820,25 @@ mod tests {
         assert_eq!(r.companions[0], None);
         let r = Residency::new(&[colour(0, 1024, 1), Layer { slot: 1, ..Default::default() }], 8).unwrap();
         assert_eq!(r.companions[0], None);
+    }
+
+    #[test]
+    fn a_project_that_asks_for_tiles_anywhere_reserves_feedback() {
+        let mut project = world::fixtures::example();
+        assert!(!may_stream(&project));
+        let asset = |format: &str, settings| world::Asset {
+            digest: String::new(), format: format.into(), source: String::new(), license: String::new(),
+            author: String::new(), distribute: false, bytes: 0, settings,
+        };
+        project.assets.insert("crate".into(), asset("model", serde_json::json!({"textureEdge":2048})));
+        assert!(!may_stream(&project));
+        project.assets.insert("rock".into(), asset("model", serde_json::json!({"materials":{"Rock":{"virtual":true}}})));
+        assert!(may_stream(&project));
+        project.assets.remove("rock");
+        project.assets.insert("ground".into(), asset("surface", serde_json::json!({"textureEdge":4096})));
+        assert!(may_stream(&project));
+        project.assets.insert("ground".into(), asset("png", serde_json::json!({"textureEdge":4096})));
+        assert!(!may_stream(&project));
     }
 
     #[test]

@@ -531,7 +531,7 @@ impl Renderer{
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
-         .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()));
+         .with_feedback(!compact&&(manifest.materials.iter().any(|m|m.virtual_edge.is_some())||switching&&crate::materials::tiles::may_stream(&game.project)));
       let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
@@ -1196,8 +1196,9 @@ impl Renderer{
         }
     }
     // The coverage test has written every pixel's tile request by now.
-    if observe&&let Some(requests)=v.signals.feedback.as_ref(){
-        r.materials.tiles.encode(&self.device,&self.queue,e,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)));
+    // Every view adds its own; the last one reads them back.
+    if let Some(requests)=v.signals.feedback.as_ref(){
+        r.materials.tiles.encode(&self.device,&self.queue,e,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
