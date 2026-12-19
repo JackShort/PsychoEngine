@@ -272,7 +272,7 @@ impl Bank {
             .plans
             .get(name)
             .ok_or_else(|| format!("unknown graph {name}"))?;
-        let clip = Arc::new(dsp::bake(plan).map_err(|e| format!("graph {name}: {e}"))?);
+        let clip = plan.clip().map_err(|e| format!("graph {name}: {e}"))?;
         self.cache.insert(name.to_string(), clip.clone());
         Ok(clip)
     }

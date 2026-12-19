@@ -454,8 +454,19 @@ pub(super) struct Plan {
     pub work: u64,
     pub live_cost: u64,
     pub delay_frames: u32,
+    /// The baked clip of a finite graph, shared by the bank and its streams.
+    pub baked: std::sync::OnceLock<std::sync::Arc<Clip>>,
 }
 impl Plan {
+    /// Bake a finite graph once. A stream on the audio thread then finds
+    /// the clip that the bank baked while loading.
+    pub fn clip(&self) -> Result<std::sync::Arc<Clip>> {
+        if let Some(clip) = self.baked.get() {
+            return Ok(clip.clone());
+        }
+        let clip = std::sync::Arc::new(dsp::bake(self)?);
+        Ok(self.baked.get_or_init(|| clip).clone())
+    }
     pub fn compile(mut spec: Graph, parameters: &BTreeMap<String, Parameter>) -> Result<Self> {
         let n = spec.nodes.len();
         if !(1..=MAX_NODES).contains(&n)
@@ -579,6 +590,7 @@ impl Plan {
             work,
             live_cost,
             delay_frames: delay,
+            baked: Default::default(),
         })
     }
 }

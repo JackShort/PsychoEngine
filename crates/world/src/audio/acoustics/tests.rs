@@ -558,15 +558,97 @@ fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
         assert_eq!(m.report.voices.iter().filter(|v| v.spatial.is_some()).count(), 6);
         assert_eq!(m.report.digest, v["digest"][key].as_str().unwrap(), "{key}");
     }
-    // The continuous stream as the audio worklet drives it, five buses wide.
+    // The live stream as the audio worklet drives it: five buses for the
+    // host's room send, then five of 3D voices and zone returns.
     let mut stream = Stream::new(&bank);
     stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(v["stream"]["events"].clone()).unwrap()).unwrap();
     let mut pcm: Vec<f32> = vec![];
     for n in v["stream"]["packets"].as_array().unwrap() {
         pcm.extend(stream.render(n.as_u64().unwrap() as usize, true).unwrap())
     }
-    assert!(pcm.len() == 200770 && pcm.iter().any(|x| x.abs() > 0.01));
+    assert!(pcm.len() == 401540 && pcm.iter().any(|x| x.abs() > 0.01));
+    assert_eq!(stream.report()["starts"], 4);
     // FNV-1a over the little-endian sample bytes, which the script can also compute.
     let fnv = bytemuck::cast_slice::<_, u8>(&pcm).iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
     assert_eq!(format!("{fnv:016x}"), v["stream"]["fnv"].as_str().unwrap());
+}
+
+/// A positional trigger of a finite cue plays once in the live stream. With
+/// the listener still and Doppler off it is the offline mix sample for sample.
+#[test]
+fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
+    let config = json!({
+        "graphs":{
+            "hiss":{"duration":0.25,"gain":0.5,"fade":0.01,"nodes":[{"id":"n","type":"noise","seed":9}]},
+            "tone":{"duration":0.25,"gain":0.5,"fade":0.01,"bus":"dialogue","nodes":[{"id":"n","type":"oscillator","hz":700}]},
+            "hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}
+        },
+        "cues":{"low":{"graph":"hiss","pitch":0.8,"gain":0.7,"spatial":{"panning":"pan"}}},
+        "graphMix":{"voices":4,"spatial":{"doppler":0,"distance":{"model":"inverse","min":1,"max":50},
+            "portals":[{"id":"door","zones":["a","b"],"center":[4,1,0],"halfExtents":[0.5,1,1]}]},
+          "zones":[{"id":"a","center":[0,1,0],"halfExtents":[4,2,4],"send":0.3,"wall":0.3},
+                   {"id":"b","center":[8,1,0],"halfExtents":[4,2,4],"send":0.6,"room":0.8}]}
+    });
+    let mut bank = Bank::compile(&config).unwrap();
+    let listener = json!({"eye":[1,1,-2],"target":[2,1,-2.5]});
+    let shots = json!([
+        {"sample":40,"cue":"hiss","at":[9,1,-3]},
+        {"sample":3000,"cue":"low","at":[-2,1.5,1],"gain":0.9},
+        {"sample":5000,"cue":"tone","instance":"line","at":[2,1,3],"pitch":1.3}
+    ]);
+    let mut offline = request(json!({"samples":24000,"listeners":[listener.clone()],"events":shots.clone()}));
+    offline.acoustics = serde_json::from_value(json!([{"voice":"voice-0","sample":40,"transmission":0.2,"lowpass":900,"portalTransmission":0.6,"portalLowpass":5000}])).unwrap();
+    let expected = render(&mut bank, &offline).unwrap();
+    assert_eq!(expected.report.voices.len(), 3, "{:?}", expected.report.voices.iter().map(|v| (&v.cue, v.start, v.end, v.at)).collect::<Vec<_>>());
+
+    let mut events = vec![json!({"sample":0,"listener":listener})];
+    events.extend(shots.as_array().unwrap().iter().cloned());
+    events[1]["instance"] = json!("first");
+    events.push(json!({"sample":40,"instance":"first","obstruction":[0.2,900,0.6,5000]}));
+    let events: Vec<StreamEvent> = serde_json::from_value(Value::Array(events)).unwrap();
+    let mut stream = Stream::new(&bank);
+    stream.schedule(&events).unwrap();
+    let mut live = vec![];
+    for size in [100, 4096, 4096, 3000, 4096, 4096, 4096, 420] {
+        live.extend(stream.render(size, false).unwrap())
+    }
+    assert_eq!(stream.report()["starts"], 3);
+    assert_eq!(stream.active(), 0);
+    let live: Vec<Vec2> = live.chunks(2).map(|p| vec2(p[0], p[1])).collect();
+    let worst = live.iter().zip(&expected.frames).map(|(a, b)| (*a - *b).abs().max_element()).fold(0., f32::max);
+    assert!(expected.report.peak > 0.02 && worst == 0., "peak {}, worst difference {worst}", expected.report.peak);
+
+    // The wide form keeps the 3D voices and zone returns apart from the
+    // lanes a host sends to its own listener room.
+    let mut stream = Stream::new(&bank);
+    stream.schedule(&events).unwrap();
+    assert_eq!(stream.lanes(), 10);
+    let wide = stream.render(4096, true).unwrap();
+    assert_eq!(wide.len(), 4096 * 20);
+    assert!(wide.chunks(20).all(|f| f[..10].iter().all(|x| *x == 0.)));
+    assert!(wide.chunks(20).any(|f| f[14].abs() > 0.01) && wide.chunks(20).skip(3100).any(|f| f[14] != f[15]));
+    for (i, f) in wide.chunks(20).enumerate() {
+        let sum = vec2(f[10..].iter().step_by(2).sum(), f[11..].iter().skip(0).step_by(2).sum());
+        assert!((sum - live[i]).abs().max_element() < 1e-6, "{i}");
+    }
+
+    // Finite cues stay out of a stream with no position or no spatial block,
+    // a stop ends a one-shot early and priorities bound the voices. The
+    // sixth, more important shot takes the place of the oldest.
+    let reject = |stream: &mut Stream, e: Value| stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(json!([e])).unwrap()).is_err();
+    assert!(reject(&mut Stream::new(&bank), json!({"sample":0,"cue":"hiss"})));
+    assert!(reject(&mut Stream::new(&bank), json!({"sample":0,"cue":"hiss","at":[0,0,0],"pitch":9})));
+    let mut plain = config.clone();
+    plain["graphMix"] = json!({});
+    assert!(reject(&mut Stream::new(&Bank::compile(&plain).unwrap()), json!({"sample":0,"cue":"hiss","at":[0,0,0]})));
+    let mut stream = Stream::new(&bank);
+    let burst: Vec<Value> = (0..6).map(|i| json!({"sample":i,"cue":"hiss","at":[1,1,0],"priority":if i == 5 { 3 } else { 1 }})).collect();
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(Value::Array(burst)).unwrap()).unwrap();
+    stream.schedule(&serde_json::from_value::<Vec<StreamEvent>>(json!([{"sample":900,"stop":"shot-1"}])).unwrap()).unwrap();
+    stream.render(800, false).unwrap();
+    let report = stream.report();
+    assert_eq!((report["starts"].as_u64(), report["dropped"].as_u64(), report["stolen"].as_u64()), (Some(5), Some(1), Some(1)), "{report}");
+    assert!(report["active"].as_array().unwrap().iter().all(|v| v["once"] == true && v["cost"] == 2));
+    stream.render(2000, false).unwrap();
+    assert_eq!(stream.active(), 3);
 }

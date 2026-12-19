@@ -22,14 +22,15 @@ try{
     assert.equal(report.digest,digest[key],key)
     out[key]=report.digest
   }
-  // The continuous stream as the audio worklet drives it, five buses wide.
+  // The live stream as the audio worklet drives it: five buses for the page's
+  // room send, then five of 3D voices and zone returns.
   // FNV-1a over the little-endian sample bytes, as the native test computes it.
   let h=0xcbf29ce484222325n
   let first=JSON.stringify(stream.events),loud=false
   for(const n of stream.packets){
     const pcm=bank.streamBuses(first,n)
     first=''
-    assert.equal(pcm.length,n*10)
+    assert.equal(pcm.length,n*20)
     loud||=pcm.some(x=>Math.abs(x)>.01)
     for(const b of new Uint8Array(pcm.buffer,pcm.byteOffset,pcm.byteLength))h=((h^BigInt(b))*0x100000001b3n)&0xffffffffffffffffn
   }

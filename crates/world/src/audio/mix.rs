@@ -6,6 +6,7 @@ use graph::Mode;
 use std::sync::Arc;
 
 mod resample;
+pub(super) use resample::Reader;
 mod schedule;
 pub(super) mod spatial;
 use acoustics::{BLOCK, Renderer, Rooms, Scene};

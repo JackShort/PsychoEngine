@@ -34,7 +34,7 @@ fn table(bucket: usize) -> &'static [Weights] {
     })
 }
 
-pub(super) struct Reader {
+pub(in crate::audio) struct Reader {
     weights: Option<&'static [Weights]>,
     speed: f64,
     offset: f64,
@@ -80,6 +80,15 @@ impl Reader {
             return data[(frame as usize + self.offset as usize) % data.len()];
         };
         self.at(clip, f64::from(frame) * self.speed)
+    }
+    /// One frame of a voice that keeps its own source position: `travelled`
+    /// when the reader interpolates, else the whole frame `index`.
+    pub fn at_rate(&self, clip: &Clip, travelled: f64, index: u32) -> Vec2 {
+        if self.weights.is_some() {
+            self.at(clip, travelled)
+        } else {
+            clip.samples.get(index as usize).copied().unwrap_or(Vec2::ZERO)
+        }
     }
     /// Read at an accumulated source position, in frames past the offset.
     pub fn at(&self, clip: &Clip, travelled: f64) -> Vec2 {

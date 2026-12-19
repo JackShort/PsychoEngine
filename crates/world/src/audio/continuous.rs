@@ -2,6 +2,7 @@
 //! buses, native previews and film stems. No wall time or device state enters DSP.
 use super::acoustics::{BLOCK, Head, Renderer, Rooms, Scene};
 use super::graph::Plan;
+use super::mix::Reader;
 use super::mix::spatial::{Key, Location};
 use super::*;
 use std::collections::VecDeque;
@@ -11,6 +12,11 @@ pub const MAX_STREAM_COST: u64 = 96;
 pub const MAX_BLOCK: usize = 4096;
 const DELAY_LIMIT: u32 = RATE * 12;
 const QUEUE: usize = 4096;
+/// Processing units of a one-shot clip voice: a resampler and its renderer.
+const SHOT_COST: u64 = 2;
+/// A one-shot is resampled, so its Doppler range is fixed when it starts:
+/// its own speed, and a listener no faster than this, in metres per second.
+const LISTENER_SPEED: f32 = 60.;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -66,6 +72,23 @@ struct Start {
     instance: String,
     at: Option<[f32; 3]>,
     velocity: Vec3,
+    /// The baked clip of a finite cue, played once through the 3D renderer.
+    clip: Option<Arc<Clip>>,
+}
+impl Start {
+    /// Processing units and delay memory this voice holds while it plays.
+    fn load(&self) -> (u64, u32) {
+        match self.clip {
+            Some(_) => (SHOT_COST, 0),
+            None => (self.plan.live_cost, self.plan.delay_frames),
+        }
+    }
+}
+/// A finite clip read at the voice's pitch and Doppler rate.
+struct Shot {
+    clip: Arc<Clip>,
+    reader: Reader,
+    travelled: f64,
 }
 enum Command {
     Start(Start),
@@ -95,7 +118,8 @@ impl Glide {
 }
 struct Playing {
     start: Start,
-    dsp: dsp::VoiceDsp,
+    dsp: Option<dsp::VoiceDsp>,
+    shot: Option<Shot>,
     since: u64,
     release: Option<u64>,
     fade: u32,
@@ -122,6 +146,8 @@ impl Playing {
 pub struct Stream {
     cursor: u64,
     bindings: BTreeMap<String, (Binding, Arc<Plan>)>,
+    /// Finite cues a positional trigger may play once under graphMix.spatial.
+    shots: BTreeMap<String, (Binding, Arc<Plan>)>,
     params: BTreeMap<String, Parameter>,
     ramps: Vec<Ramp>,
     values: Vec<f32>,
@@ -150,6 +176,15 @@ impl Stream {
         let listener = Key::new(&Listener::default(), &[]).unwrap();
         let scene = Scene::new(&bank.routing);
         let values = params.values().map(|p| p.default).collect();
+        let pick = |continuous: bool| {
+            bank.bindings
+                .iter()
+                .filter_map(|(name, b)| {
+                    let plan = &bank.plans[&b.graph];
+                    (plan.spec.continuous == continuous).then(|| (name.clone(), (b.clone(), plan.clone())))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
         let ramps = params
             .values()
             .map(|p| Ramp {
@@ -161,16 +196,8 @@ impl Stream {
             .collect();
         Self {
             cursor: 0,
-            bindings: bank
-                .bindings
-                .iter()
-                .filter_map(|(name, b)| {
-                    let plan = &bank.plans[&b.graph];
-                    plan.spec
-                        .continuous
-                        .then(|| (name.clone(), (b.clone(), plan.clone())))
-                })
-                .collect(),
+            bindings: pick(true),
+            shots: if scene.is_some() { pick(false) } else { BTreeMap::new() },
             params,
             ramps,
             values,
@@ -267,19 +294,29 @@ impl Stream {
         }
         match (&e.cue, &e.stop, &e.parameter, e.value) {
             (Some(cue), None, None, None) => {
-                let (base, plan) = self
-                    .bindings
-                    .get(cue)
+                // A positional trigger of a finite cue plays its clip once.
+                let shot = self.shots.get(cue).filter(|_| e.at.is_some() && !self.bindings.contains_key(cue));
+                let (base, plan) = shot
+                    .or_else(|| self.bindings.get(cue))
                     .ok_or_else(|| format!("unknown continuous cue {cue}"))?;
                 plan.require_samples()?;
-                let instance = e.instance.as_ref().unwrap_or(cue);
+                let clip = match shot {
+                    Some(_) => Some(plan.clip().map_err(|e| format!("graph {}: {e}", base.graph))?),
+                    None => None,
+                };
+                let unnamed = String::new();
+                let instance = match (&e.instance, shot) {
+                    (Some(id), _) => id,
+                    (None, Some(_)) => &unnamed,
+                    (None, None) => cue,
+                };
                 let gain = e.gain.unwrap_or(1.);
                 let pitch = e.pitch.unwrap_or(1.);
                 let priority = e.priority.unwrap_or(base.priority);
                 if e.at
                     .is_some_and(|p| p.iter().any(|v| !(-100000.0..=100000.).contains(v)))
                     || e.range.is_some_and(|r| !(0.1..=10000.).contains(&r))
-                    || !valid_id(instance)
+                    || !(valid_id(instance) || (shot.is_some() && e.instance.is_none()))
                     || !(0.0..=3.).contains(&gain)
                     || !(0.22..=4.).contains(&pitch)
                     || priority > 5
@@ -302,6 +339,7 @@ impl Stream {
                     instance: instance.clone(),
                     at: e.at,
                     velocity: e.velocity.unwrap_or_default().into(),
+                    clip,
                 }))
             }
             (None, Some(id), None, None) if !attrs && valid_id(id) => Ok(Command::Stop(id.clone())),
@@ -382,18 +420,22 @@ impl Stream {
         self.voices.len()
     }
 
-    fn admit(&mut self, start: Start) {
+    fn admit(&mut self, mut start: Start) {
+        if start.instance.is_empty() {
+            // An unnamed one-shot never replaces another voice.
+            start.instance = format!("shot-{}", self.starts + self.dropped);
+        }
         let mut count = 1;
-        let mut work = start.plan.live_cost;
-        let mut delay = start.plan.delay_frames;
+        let (mut work, mut delay) = start.load();
         let mut remove = 0u32;
         for (i, v) in self.voices.iter().enumerate() {
             if v.start.instance == start.instance {
                 remove |= 1u32 << i;
                 continue;
             }
-            work += v.start.plan.live_cost;
-            delay += v.start.plan.delay_frames;
+            let (cost, memory) = v.start.load();
+            work += cost;
+            delay += memory;
             count += 1;
         }
         let mut steals = 0;
@@ -413,8 +455,9 @@ impl Stream {
             };
             remove |= 1u32 << i;
             steals += 1;
-            work -= v.start.plan.live_cost;
-            delay -= v.start.plan.delay_frames;
+            let (cost, memory) = v.start.load();
+            work -= cost;
+            delay -= memory;
             count -= 1;
         }
         for i in (0..self.voices.len()).rev() {
@@ -423,13 +466,29 @@ impl Stream {
             }
         }
         let fade = frames(start.plan.spec.fade);
-        let dsp = dsp::VoiceDsp::new(&start.plan);
         let to = self.listener.locate(start.at, start.binding.range);
-        // Speeds are not known ahead of a live stream. Allow the full range.
+        // Speeds are not known ahead of a live stream. A continuous voice
+        // shifts its oscillators and readers directly and allows the full range.
+        let speeds = match start.clip {
+            Some(_) => [start.velocity.length(), LISTENER_SPEED],
+            None => [1000.; 2],
+        };
         let spatial = self.scene.as_ref().filter(|_| start.at.is_some()).map(|scene| {
-            Box::new(Renderer::new(scene, &start.binding.spatial, start.binding.range, 1000., 1000.))
+            Box::new(Renderer::new(scene, &start.binding.spatial, start.binding.range, speeds[0], speeds[1]))
         });
+        // The clip was baked with its own fades and with no pitch applied.
+        let shot = start.clip.clone().map(|clip| {
+            let rate = f64::from(start.binding.pitch);
+            let fastest = spatial.as_ref().map_or(1., |r| r.bounds()[1]);
+            Shot {
+                clip,
+                reader: if fastest == 1. { Reader::new(rate, false, 0.) } else { Reader::moving(rate, rate * f64::from(fastest), false, 0.) },
+                travelled: 0.,
+            }
+        });
+        let dsp = shot.is_none().then(|| dsp::VoiceDsp::new(&start.plan));
         self.voices.push(Playing {
+            shot,
             origin: start.at.unwrap_or_default().into(),
             moved: self.cursor,
             spatial,
@@ -538,11 +597,20 @@ impl Stream {
 
     /// One frame with this stream's own rooms, as a live device hears it.
     pub(super) fn frame(&mut self) -> Result<[Vec2; 5]> {
+        let (mut frame, placed) = self.frame_split()?;
+        for bus in 0..5 {
+            frame[bus] += placed[bus]
+        }
+        Ok(frame)
+    }
+    /// The same frame in two parts: voices for the listener's own room send,
+    /// then the 3D voices and zone returns, which already carry their rooms.
+    fn frame_split(&mut self) -> Result<([Vec2; 5], [Vec2; 5])> {
+        let mut placed = [Vec2::ZERO; 5];
         if self.scene.is_none() {
-            return self.frame_into(None, &mut [Vec2::ZERO; 5]);
+            return Ok((self.frame_into(None, &mut placed)?, placed));
         }
         let mut rooms = self.rooms.take();
-        let mut placed = [Vec2::ZERO; 5];
         self.apply();
         if let Some(rooms) = &mut rooms
             && self.cursor % u64::from(BLOCK) == 0
@@ -554,11 +622,7 @@ impl Stream {
             rooms.frame(&mut placed)
         }
         self.rooms = rooms;
-        let mut frame = result?;
-        for bus in 0..5 {
-            frame[bus] += placed[bus]
-        }
-        Ok(frame)
+        Ok((result?, placed))
     }
     /// Voices of the 3D renderer go to `placed`, which the caller adds after
     /// its own room send, and feed the caller's rooms.
@@ -578,7 +642,13 @@ impl Stream {
         while i < self.voices.len() {
             let voice = &mut self.voices[i];
             let age = (at - voice.since).min(u64::from(u32::MAX - 1)) as u32;
-            let mut gate = if age < voice.fade {
+            if voice.shot.as_ref().is_some_and(|s| s.travelled >= s.clip.samples.len() as f64) {
+                self.voices.remove(i);
+                continue;
+            }
+            let mut gate = if voice.shot.is_some() {
+                1.
+            } else if age < voice.fade {
                 age as f32 / voice.fade as f32
             } else {
                 1.
@@ -601,16 +671,27 @@ impl Stream {
                 r.retarget(&head.at(next), there, velocity, at, (next - at) as u32)
             }
             let b = &voice.start.binding;
+            if let (Some(shot), Some(r)) = (&mut voice.shot, &mut voice.spatial) {
+                // As the offline mixer reads it: the source position advances
+                // by the pitch and the Doppler ratio of each sample.
+                let dry = shot.reader.at_rate(&shot.clip, shot.travelled, age);
+                shot.travelled += shot.reader.speed() * f64::from(r.rate());
+                placed[b.bus as usize] += r.frame(dry * (b.gain * gate), b.bus, rooms.as_deref_mut());
+                i += 1;
+                continue;
+            }
+            let Some(dsp) = &mut voice.dsp else {
+                self.voices.remove(i);
+                continue;
+            };
             if let Some(r) = &mut voice.spatial {
                 let pitch = b.pitch * r.rate();
-                let dry = voice.dsp.frame(&voice.start.plan, age, &self.values, pitch, gate)?;
+                let dry = dsp.frame(&voice.start.plan, age, &self.values, pitch, gate)?;
                 placed[b.bus as usize] += r.frame(dry * b.gain, b.bus, rooms.as_deref_mut());
                 i += 1;
                 continue;
             }
-            let output = voice
-                .dsp
-                .frame(&voice.start.plan, age, &self.values, b.pitch, gate)?;
+            let output = dsp.frame(&voice.start.plan, age, &self.values, b.pitch, gate)?;
             let output = if voice.start.at.is_some() {
                 voice.position(at).apply(output, &mut voice.filter)
             } else {
@@ -632,21 +713,35 @@ impl Stream {
         Ok(frame)
     }
 
-    /// Frame-major interleaved stereo, or five stereo lanes in Bus::ALL order.
-    /// Graph routing gains are applied once before the device or stem mixer.
+    /// Stereo lanes in each frame of `render(_, true)`: five buses, and with
+    /// graphMix.spatial five more for the 3D voices and zone returns. A host
+    /// adds the second five after its own room send, never into it.
+    pub fn lanes(&self) -> usize {
+        if self.scene.is_some() { 10 } else { 5 }
+    }
+    /// Frame-major interleaved stereo, or the stereo lanes of `lanes` in
+    /// Bus::ALL order. Graph routing gains are applied once before the device
+    /// or stem mixer.
     pub fn render(&mut self, block: usize, separate: bool) -> Result<Vec<f32>> {
         if !(1..=MAX_BLOCK).contains(&block) {
             return Err("stream packet must contain 1–4096 frames".into());
         }
-        let mut out = Vec::with_capacity(block * if separate { 10 } else { 2 });
+        let wide = separate && self.scene.is_some();
+        let mut out = Vec::with_capacity(block * if separate { 2 * self.lanes() } else { 2 });
         for _ in 0..block {
-            let raw = self.frame()?;
+            let (raw, placed) = self.frame_split()?;
             let mut stereo = Vec2::ZERO;
             for bus in Bus::ALL {
-                let pair = raw[bus as usize] * self.gains.at(bus);
+                let lane = if wide { raw[bus as usize] } else { raw[bus as usize] + placed[bus as usize] };
+                let pair = lane * self.gains.at(bus);
                 stereo += pair;
                 if separate {
                     out.extend((pair * self.gains.master).to_array());
+                }
+            }
+            if wide {
+                for bus in Bus::ALL {
+                    out.extend((placed[bus as usize] * (self.gains.at(bus) * self.gains.master)).to_array());
                 }
             }
             stereo *= self.gains.master;
@@ -663,9 +758,10 @@ impl Stream {
         ).collect::<BTreeMap<_,_>>();
         let voices=self.voices.iter().map(|v|{let mut row=json!({
             "instance":v.start.instance,"graph":v.start.binding.graph,"bus":v.start.binding.bus,
-            "start":v.since,"age":self.cursor-v.since,"stop":v.release,"cost":v.start.plan.live_cost
+            "start":v.since,"age":self.cursor-v.since,"stop":v.release,"cost":v.start.load().0
         });
-        if let Some(readers)=v.dsp.readers(&v.start.plan){row["readers"]=readers}
+        if v.shot.is_some(){row["once"]=json!(true)}
+        if let Some(readers)=v.dsp.as_ref().and_then(|d|d.readers(&v.start.plan)){row["readers"]=readers}
         row}).collect::<Vec<_>>();
         json!({"rate":RATE,"sample":self.cursor,"starts":self.starts,"stops":self.stops,
              "edits":self.edits,"pending":self.pending.len(),"maxActive":self.high_water,
