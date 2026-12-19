@@ -1,16 +1,22 @@
 """Desktop player checks: export.native, digest parity with the headless runner, and a windowed run.
+It also exports examples/lantern-road with `pe export --target native`, plays its routes in the
+exported player and plays it in a window with sound, and checks game and default icons.
 
 Needs a player built by scripts/native.sh. DESKTOP_PLAYER names another one.
 DESKTOP_WINDOW=0 skips the part that opens a window. With --browser the
 same route also runs in Chromium. DESKTOP_PROOF names a file for the report.
 """
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
+import sys
 import wave
+import zlib
 from engine_fixture import ROOT, fixture
 
 PLAYER = Path(os.environ.get("DESKTOP_PLAYER") or
@@ -48,6 +54,25 @@ def author(p):
     return p.mcp("scene.patch", base=rev, ops=ops, requestKey="author")["revision"]
 
 
+def icon_png(w, h):
+    """A plain RGBA PNG, wider than tall, so the export has to square it."""
+    rows = b"".join(b"\0" + b"".join(bytes([255, x * 255 // w, y * 255 // h, 255]) for x in range(w)) for y in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def inspect_menu(binary, work, name):
+    """Start an exported player, read its first menu state and close."""
+    work.mkdir(parents=True, exist_ok=True)
+    (work/"menu.json").write_text(json.dumps([{"wait": {"phase": "menu"}}, {"wait": {"frames": 3}},
+                                               {"inspect": name}, {"exit": True}]))
+    proc = subprocess.run([str(binary), "--audio", "null", "--data", str(work/"data"), "--script", str(work/"menu.json")],
+                          capture_output=True, text=True, timeout=240, cwd=work)
+    assert not proc.returncode, proc.stderr[-2000:]
+    return json.loads((work/name).read_text())
+
+
 def player(*args, timeout=240):
     proc = subprocess.run([str(PLAYER), *map(str, args)], capture_output=True, text=True, timeout=timeout)
     assert not proc.returncode, (args, proc.stdout[-800:], proc.stderr[-3000:])
@@ -78,7 +103,99 @@ def exported(p, rev):
                for f in (folder/"content").rglob("*") if f.is_file()}
     assert on_disk == names | {"manifest.json"}, on_disk ^ names
     p.call("export.native", build=p.build, path="outside", requestKey="outside", reject="dist")
+    assert out["icon"] == "default" and "desktop/icon.png" not in names
     return folder, binary, out
+
+
+def icons(p):
+    """A game icon travels in the content folder. Without one the player shows the PsychoEngine seal.
+    On macOS the export can also be an application bundle with the icon in its icon family."""
+    (p.root/"assets").mkdir(exist_ok=True)
+    (p.root/"assets"/"icon.png").write_bytes(icon_png(96, 64))
+    mac = sys.platform == "darwin"
+    out = p.call("export.native", build=p.build, path="dist/desktop-icon", icon="assets/icon.png", app=mac, requestKey="native-icon")
+    assert out["icon"] == "game", out
+    folder = Path(out["path"])
+    if mac:
+        app = Path(out["app"])
+        assert app.parent == folder and app.suffix == ".app", out
+        assert Path(out["executable"]) == app/"Contents/MacOS"/app.stem
+        content = app/"Contents/Resources/content"
+        family = (app/"Contents/Resources/icon.icns").read_bytes()
+        assert family[:4] == b"icns" and int.from_bytes(family[4:8], "big") == len(family)
+        members, at = set(), 8
+        while at < len(family):
+            members.add(family[at:at+4].decode())
+            at += int.from_bytes(family[at+4:at+8], "big")
+        assert members == {"icp4", "icp5", "ic07", "ic08", "ic09", "ic10", "ic11", "ic12", "ic13", "ic14"}, members
+        plist = (app/"Contents/Info.plist").read_text()
+        assert "<string>%s</string>" % app.stem in plist and "icon.icns" in plist
+        assert (folder/"THIRD-PARTY-NOTICES.txt").is_file() and (app/"Contents/Resources/THIRD-PARTY-NOTICES.txt").is_file()
+    else:
+        content = folder/"content"
+    manifest = json.loads((content/"manifest.json").read_text())
+    entry = manifest["files"]["desktop/icon.png"]
+    assert manifest["icon"] == "desktop/icon.png" and entry["sha256"] == sha256((content/"desktop/icon.png").read_bytes())
+    head = (content/"desktop/icon.png").read_bytes()[16:24]
+    assert struct.unpack(">II", head) == (96, 96), "the icon is squared"
+    p.call("export.native", build=p.build, path="dist/desktop-bad", icon="game.json", requestKey="bad-icon", reject="PNG")
+    state = inspect_menu(Path(out["executable"]), p.temp/"icon-run", "icon.json")
+    assert state["icon"] == "game" and state["phase"] == "menu", state
+    return dict(icon=out["icon"], app=out.get("app"), files=out["files"])
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def example(p, window):
+    """examples/lantern-road through `pe export --target native`: its routes reach the headless
+    digests in the exported player, and a window run plays the journey's own sounds."""
+    project = p.temp/"lantern-road"
+    shutil.copytree(ROOT/"examples/lantern-road", project, ignore=shutil.ignore_patterns("dist"))
+    run = lambda *a: json.loads(subprocess.run([str(p.binary), *map(str, a)], capture_output=True, text=True,
+                                               env=p.env, cwd=ROOT, timeout=600, check=True).stdout)
+    out = run("export", project, "--target", "native", "--output", "dist/native")
+    binary = Path(out["executable"])
+    assert out["icon"] == "default" and binary.is_file(), out
+    report = dict(build=out["build"], routes={})
+    for route in sorted((project/"routes").glob("*.json")):
+        headless = run("dev.route", project, "--route", route.stem)
+        file = p.temp/("lantern-%s.json" % route.stem)
+        proc = subprocess.run([str(binary), "--route", str(route), "--report", str(file)], capture_output=True, text=True, timeout=300)
+        assert not proc.returncode, proc.stderr[-2000:]
+        desktop = json.loads(file.read_text())
+        assert headless["verdict"] == desktop["verdict"] == "pass", (headless["verdict"], desktop["verdict"])
+        assert desktop["digest"] == headless["status"]["digest"] and desktop["tick"] == headless["status"]["tick"], route
+        assert desktop["restored"] and all(c["match"] for c in desktop["checkpoints"])
+        report["routes"][route.stem] = desktop["digest"]
+    if not window:
+        return report
+    work = p.temp/"lantern-window"
+    work.mkdir()
+    steps = [
+        {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"inspect": "menu.json"},
+        {"tap": "Enter"}, {"wait": {"phase": "playing"}}, {"wait": {"tick": 30}},
+        {"tap": "KeyE"}, {"wait": {"tick": 50}}, {"key": "Digit1", "down": True, "typed": "1"}, {"key": "Digit1", "down": False},
+        {"wait": {"tick": 70}}, {"key": "KeyW", "down": True}, {"wait": {"tick": 200}}, {"tap": "Space"},
+        {"wait": {"phase": "result"}}, {"key": "KeyW", "down": False}, {"wait": {"frames": 60}},
+        {"inspect": "end.json", "capture": "end.png"}, {"record": "played.json"}, {"exit": True}]
+    (work/"script.json").write_text(json.dumps(steps))
+    proc = subprocess.run([str(binary), "--size", "960x540", "--data", str(work/"data"), "--audio-dump", str(work/"mix.wav"),
+                           "--script", str(work/"script.json")], capture_output=True, text=True, timeout=300, cwd=work)
+    assert not proc.returncode, proc.stderr[-4000:]
+    menu, end = (json.loads((work/n).read_text()) for n in ("menu.json", "end.json"))
+    assert menu["shell"] == "journey" and menu["icon"] == "default" and not end["errors"], end["errors"]
+    assert end["phase"] == "result" and end["hud"]["outcome"]["winner"] == 0, end["hud"].get("outcome")
+    assert end["audio"]["sound"] and end["audio"]["scheduled"] > 20, end["audio"]
+    with wave.open(str(work/"mix.wav")) as f:
+        samples = struct.unpack("<%dh" % (f.getnframes()*2), f.readframes(f.getnframes()))
+    peak = max(map(abs, samples), default=0)
+    assert peak > 300, "the journey is silent"
+    assert (work/"end.png").stat().st_size > 2000
+    played = json.loads((work/"played.json").read_text())
+    report.update(tick=played["tick"], digest=played["digest"], scheduled=end["audio"]["scheduled"], peak=peak)
+    return report
 
 
 def routes(p, rev, binary):
@@ -164,6 +281,7 @@ def windowed(p, folder, binary):
     launch("again.json", "--audio", "null")
     read = lambda name: json.loads((work/name).read_text())
     saved, restored = read("at-save.json"), read("restored.json")
+    assert read("menu.json")["icon"] == "default"
     assert read("paused.json")["persistence"] == dict(mode="persistent", slot="local", tick=saved["tick"], generation=1)
     assert restored["recording"]["inputs"] == saved["recording"]["inputs"] and restored["tick"] > saved["tick"]
     resumed = dict(seat=0, seed=restored["recording"]["seed"], recording=restored["recording"],
@@ -205,12 +323,14 @@ if __name__ == "__main__":
         rev = author(p)
         folder, binary, receipt = exported(p, rev)
         report = dict(build=p.build, target=receipt["target"], files=receipt["files"], route=routes(p, rev, binary))
+        report["icons"] = icons(p)
         if browser:
             report["browser"] = browser_route(p, report["route"]["route"])
         if os.environ.get("DESKTOP_WINDOW", "1") != "0":
             report["window"] = windowed(p, folder, binary)
             assert report["window"]["inputs"] >= 2, report["window"]
             assert report["window"]["peak"] > 300, "the mix is silent"
+        report["example"] = example(p, os.environ.get("DESKTOP_WINDOW", "1") != "0")
         if "DESKTOP_PROOF" in os.environ:
             Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n")
         print(json.dumps(report))
