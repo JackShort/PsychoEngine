@@ -2,7 +2,7 @@
 //! shaders always sample the base view, even during a replacement.
 use super::Dome;
 use art::backdrop::{DECODED, HEADER, HEIGHT, PIXELS, ROW, WIDTH};
-use js_sys::Uint8Array;
+use crate::shared::{Packet as Uint8Array, same};
 use wgpu as w;
 
 const ROWS: usize = 64;
@@ -105,7 +105,7 @@ impl Dome {
             .pending
             .as_mut()
             .ok_or("no pending background upload")?;
-        if !js_sys::Object::is(&job.packet, packet) || job.next != offset as usize {
+        if !same(&job.packet, packet) || job.next != offset as usize {
             return Err("stale or out-of-order background rows".into());
         }
         let rows = ROWS.min(HEIGHT - job.next);

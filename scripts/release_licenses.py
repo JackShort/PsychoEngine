@@ -18,7 +18,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 WEB = "wasm32-unknown-unknown"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-WORKSPACE = {"engine", "player", "interface", "world", "art"}
+WORKSPACE = {"engine", "player", "interface", "world", "art", "desktop"}
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"
 PIN = REVIEW + "_SHA256"
 PLATFORMS = {
@@ -100,12 +100,12 @@ def environment():
 
 
 def graph(root, env, target, lock):
-    """Use Cargo's target/feature resolver separately for the two actual release roots."""
+    """Use Cargo's target/feature resolver separately for each actual release root."""
     meta = json.loads(command(root, env, "cargo", "metadata", "--format-version", "1", "--locked", "--offline"))
     packages = {(p["name"], p["version"]): p for p in meta["packages"]}
     require(len(packages) == len(meta["packages"]), "multiple sources for one package version")
     roles = {}
-    for name, platform, role in [("engine", target, "native"), ("player", WEB, "web")]:
+    for name, platform, role in [("engine", target, "native"), ("player", WEB, "web"), ("desktop", target, "desktop")]:
         for edges, usage in [("normal,build", role + "-build"), ("normal,no-proc-macro", role)]:
             text = command(root, env, "cargo", "tree", "--locked", "--offline", "-p", name,
                            "--target", platform, "--edges", edges, "--prefix", "none", "--format", "{p}")
