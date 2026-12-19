@@ -1,3 +1,6 @@
+// The renderer and most of its helpers compile for wasm32 only, so a native
+// or test build leaves them unused. Dead code is still reported for wasm32.
+#![cfg_attr(not(target_arch="wasm32"),allow(dead_code))]
 //! WebAssembly boundary. DOM input and audio live on the page. This instance runs in a worker.
 mod materials;
 mod audio;
