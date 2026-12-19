@@ -86,6 +86,7 @@ impl Lamps {
                         scattering: Some(*scattering),
                         spot: spot.clone(),
                         shadow: None,
+                        source: None,
                         when_complete: None,
                         emissive: None,
                     };
