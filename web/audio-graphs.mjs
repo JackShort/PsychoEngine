@@ -13,6 +13,7 @@ function validTrigger(e,buses){
     (e.bus==null||typeof e.bus==='string'&&has(buses,e.bus))&&
     (e.id==null||typeof e.id==='string'&&e.id.length>0&&new TextEncoder().encode(e.id).length<=128&&
        !/[\x00-\x1f\x7f-\x9f]/.test(e.id))&&
+    (e.velocity==null||Array.isArray(e.velocity)&&e.velocity.length===3&&e.velocity.every(v=>Number.isFinite(v)&&Math.abs(v)<=1000))&&
     inRange(e.gain,0,3)&&inRange(e.pitch,.22,4)&&inRange(e.range,.1,10000)&&
     (e.priority==null||validEvent(e.priority)&&e.priority<=5)
 }
@@ -106,6 +107,57 @@ function load(config,module,libraries,build,samples){
   })
 }
 
+// Live occlusion under graphMix.spatial. It runs beside the game, in the
+// simulation worker: `SoundProbe` is the player export and `config` the
+// linked sound config of the mixer (`Mixer.occlusion`). It reads the game's
+// colliders and never changes the game, so replays and digests are unaffected.
+export class Occlusion{
+  constructor(SoundProbe,config){
+    this.probe=SoundProbe?.open(config)??null
+    this.voices=0
+    // Game events that play.audio.events maps to a cue, spaced as the mixer
+    // spaces them, so a mapping with `at` is measured too.
+    try{this.mapped=JSON.parse(config).events||{}}catch{this.mapped={}}
+    this.lastCue=new Map()
+  }
+  // Name each positional sound in this batch of game events (`event.voice`,
+  // which the mixer gives the stream as its instance), then measure the
+  // voices still playing from the listener's eye. Returns the rows for
+  // `Mixer.acoustics`, or nothing when occlusion is off.
+  measure(game,eye,events){
+    if(!this.probe||eye?.length!==3||!eye.every(Number.isFinite))return
+    const sounds=[]
+    for(const e of events){
+      const mapping=e.kind!=='audio'&&Object.hasOwn(this.mapped,e.kind)?this.mapped[e.kind]:null
+      if(e.kind!=='audio'&&!mapping)continue
+      let packet
+      if(mapping){
+        if(typeof mapping!=='object')continue
+        if(Number.isFinite(mapping.minTicks)){
+          const last=this.lastCue.get(e.kind)
+          if(e.tick>=last&&e.tick-last<mapping.minTicks)continue
+          this.lastCue.set(e.kind,e.tick)
+        }
+        const {minTicks,...rest}=mapping
+        packet=rest
+      }else try{packet=typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{continue}
+      if(!packet||typeof packet!=='object'||packet.cursor)continue
+      if(packet.cue&&packet.at)e.voice='v'+(this.voices++)
+      sounds.push({tick:e.tick,voice:e.voice,packet})
+    }
+    try{return JSON.parse(this.probe.measure(game,eye[0],eye[1],eye[2],JSON.stringify(sounds)))}
+    catch(e){
+      // Sound goes on without occlusion.
+      this.error=errorText(e)
+      this.free()
+    }
+  }
+  free(){
+    this.probe?.free()
+    this.probe=null
+  }
+}
+
 function readMeter(probe){
   const data=new Float32Array(probe.fftSize)
   probe.getFloatTimeDomainData(data)
@@ -153,6 +205,11 @@ class Continuous{
     this.config=bank.linked
     this.files=bank.files
     this.live=new Set(bank.plan.graphs.filter(v=>v.continuous).map(v=>v.id))
+    // Under graphMix.spatial the stream also plays positional clips, and
+    // returns its 3D voices and zone reverb on five more lanes that must
+    // bypass the page's own room send. It reuses the clips baked here.
+    this.wide=!!bank.plan.graphMix.spatial
+    this.clips=this.wide?bank.sources.map(v=>({id:v.id,pcm:v.pcm.slice()})):[]
     this.pending=[]
     this.status={ready:false}
   }
@@ -166,16 +223,20 @@ class Continuous{
     this.load=(async()=>{
       if(!this.module||!ctx.audioWorklet)throw Error('Continuous sound requires the player module and AudioWorklet on a secure origin')
       await ctx.audioWorklet.addModule(new URL('./audio-worklet.mjs',import.meta.url))
+      const count=this.wide?10:5
       const node=new AudioWorkletNode(ctx,'engine-sound-v1',{
-        numberOfInputs:0,numberOfOutputs:5,outputChannelCount:[2,2,2,2,2],
-        processorOptions:{module:this.module,config:this.config,files:this.files}
+        numberOfInputs:0,numberOfOutputs:count,outputChannelCount:Array(count).fill(2),
+        processorOptions:{module:this.module,config:this.config,files:this.files,clips:this.clips}
       })
       node.onprocessorerror=()=>this.fail('Continuous sound processor error')
       node.port.onmessage=({data})=>{
         if(data.error)this.fail(data.error)
         else this.status={ready:true,...data,listenerLeadSamples:this.listenerLead}
       }
-      lanes.forEach((name,i)=>node.connect(this.m.bus[name],i))
+      lanes.forEach((name,i)=>{
+        node.connect(this.m.bus[name],i)
+        if(this.wide)node.connect(this.m.placed[name],i+5)
+      })
       this.node=node
       if(this.pending.length){
         // Keep event separation on first load, even after asynchronous
@@ -207,8 +268,9 @@ class Continuous{
     this.queue({sample:Math.max(at,Math.round(time*RATE)),listener})
   }
   submit(cue,e,time){
-    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop}=e
-    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop})
+    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move}=e
+    // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
+    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move})
   }
   async bake(ctx){
     if(!this.offline||!this.pending.length)return
@@ -217,6 +279,9 @@ class Continuous{
     const bank=new SoundBank(this.config)
     try{
       for(const {id,bytes} of this.files)bank.bindSample(id,bytes)
+      for(const {id,pcm} of this.clips)bank.bindClip(id,pcm)
+      const count=this.wide?10:5,W=2*count
+      // A stable sort keeps an obstruction after the start it belongs to.
       const rows=this.pending.sort((a,b)=>a.sample-b.sample)
       let j=0
       for(let start=0;start<ctx.length;start+=32768){
@@ -226,22 +291,23 @@ class Continuous{
           const n=Math.min(size-i,4096),first=j
           while(j<rows.length&&rows[j].sample<start+i+n)j++
           const pcm=bank.streamBuses(j===first?'':JSON.stringify(rows.slice(first,j)),n)
-          for(let b=0;b<5;b++){
+          if(pcm.length!==n*W)throw Error('Stream lanes do not match the sound bank')
+          for(let b=0;b<count;b++){
             let buffer=buffers[b]
             if(!buffer){
               let k=2*b
-              for(;k<pcm.length;k+=10)if(pcm[k]||pcm[k+1])break
+              for(;k<pcm.length;k+=W)if(pcm[k]||pcm[k+1])break
               if(k>=pcm.length)continue
               buffer=buffers[b]=ctx.createBuffer(2,size,RATE)
             }
             const left=buffer.getChannelData(0),right=buffer.getChannelData(1)
-            for(let f=0,k=2*b;f<n;f++,k+=10){left[i+f]=pcm[k];right[i+f]=pcm[k+1]}
+            for(let f=0,k=2*b;f<n;f++,k+=W){left[i+f]=pcm[k];right[i+f]=pcm[k+1]}
           }
         }
         buffers.forEach((buffer,b)=>{
           const voice=ctx.createBufferSource()
           voice.buffer=buffer
-          voice.connect(this.m.bus[lanes[b]])
+          voice.connect(b<5?this.m.bus[lanes[b]]:this.m.placed[lanes[b-5]])
           voice.start(start/RATE)
         })
       }
@@ -252,7 +318,9 @@ class Continuous{
 
 class Sources{
   constructor(mixer,bank,milliseconds,spatial,module){
-    if(bank.plan.graphs.some(g=>g.continuous))this.stream=new Continuous(mixer,bank,module)
+    if(bank.plan.graphs.some(g=>g.continuous)||bank.plan.graphMix.spatial)this.stream=new Continuous(mixer,bank,module)
+    // When each stream voice starts, to time the obstruction measured for it.
+    this.starts=new Map()
     this.m=mixer
     this.spatial=spatial
     this.plan=bank.plan
@@ -288,6 +356,7 @@ class Sources{
         const meter=ctx.createAnalyser()
         meter.fftSize=1024
         node.connect(meter)
+        this.m.placed[name]?.connect(meter)
         this.meters.set(name,meter)
       }
     }
@@ -315,6 +384,7 @@ class Sources{
   }
   reset(){
     this.stream?.reset()
+    this.starts.clear()
     this.anchor=null
     this.batchTick=null
     this.ids=new Set()
@@ -382,14 +452,36 @@ class Sources{
       this.ids.add(key)
     }
     const def=bindings[cue],source=this.clips.get(def.graph)
-    if(this.stream?.live.has(def.graph)){
+    // Under graphMix.spatial a clip with a position plays in the stream,
+    // through the same 3D renderer as the offline mixer. Without a working
+    // worklet it keeps the stereo panner below.
+    const placed=!!(this.stream?.wide&&event.at&&source&&!this.stream.status.error)
+    if(placed||this.stream?.live.has(def.graph)){
       const t=this.time(event,m.ctx.currentTime,when)
-      this.stream.submit(cue,event,t)
+      const instance=placed?event.voice:event.instance??cue
+      this.stream.submit(cue,placed?{...event,instance}:event,t)
+      if(instance!=null){
+        if(this.starts.size>=512)this.starts.delete(this.starts.keys().next().value)
+        this.starts.delete(instance)
+        this.starts.set(instance,t)
+      }
       this.scheduled++
       m.scheduled++
+      const bus=has(m.bus,event.bus)?event.bus:def.bus
+      const row={cue,bus,instance:placed?instance:event.instance,time:t,tick,graph:def.graph,
+        continuous:!placed,offsetSamples:event.offsetSamples||0,clockSample:Math.round(t*RATE)}
+      if(placed){
+        row.placed=true
+        row.duration=source.clip.frames/RATE/clamp((event.pitch??1)*def.pitch,.22,4)
+        if(bus==='dialogue'||def.duck){
+          const duck=m.duck.gain
+          duck.cancelScheduledValues(t)
+          duck.setTargetAtTime(this.policy.duck,t,.036)
+          duck.setTargetAtTime(1,t+row.duration,.285)
+        }
+      }
       if(m.history.length>=48)m.history.shift()
-      m.history.push({cue,bus:event.bus??def.bus,instance:event.instance,time:t,tick,graph:def.graph,
-        continuous:true,offsetSamples:event.offsetSamples||0,clockSample:Math.round(t*RATE)})
+      m.history.push(row)
       return
     }
     if(!source?.buffer)return this.drop(cue,'unavailable',tick)
@@ -427,6 +519,17 @@ class Sources{
     m.history.push(row)
     if(this.recent.length>=32)this.recent.shift()
     this.recent.push(row)
+  }
+  // Rows a SoundProbe measured beside the game: {voice, obstruction}. A
+  // voice that has not started yet takes its first row as it starts, so it
+  // never opens clear and then closes.
+  obstruct(rows){
+    if(!this.stream||!this.m.ctx||this.offline||!Array.isArray(rows))return
+    const now=this.m.ctx.currentTime+.012
+    for(const {voice,obstruction} of rows){
+      if(typeof voice!=='string'||obstruction?.length!==4)continue
+      this.stream.queue({sample:Math.round(Math.max(now,this.starts.get(voice)??0)*RATE),instance:voice,obstruction})
+    }
   }
   startLoops(t){
     const m=this.m

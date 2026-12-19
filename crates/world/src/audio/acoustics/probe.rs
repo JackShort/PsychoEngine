@@ -1,0 +1,543 @@
+//! Obstruction measured against the physics world, the way NPC hearing tests
+//! a line to its listener. The mixer has no world access. A host that owns a
+//! tick's committed poses runs this probe and hands the result to the mix as
+//! plain rows, so the samples stay a function of the request alone.
+use super::*;
+use crate::{
+    Landform, Physics, Terrain,
+    physics::{GROUND_ID, PhysicsQuery, QueryFilter, QueryIndex},
+};
+use std::sync::Arc;
+
+fn muffled() -> f32 {
+    900.
+}
+fn open() -> f32 {
+    OPEN
+}
+
+/// How much of a sound one obstacle lets through, and the corner of the
+/// low-pass it leaves behind.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Material {
+    pub transmission: f32,
+    #[serde(default = "muffled")]
+    pub lowpass: f32,
+}
+impl Material {
+    fn valid(&self) -> bool {
+        (0.0..=1.).contains(&self.transmission) && (20.0..=OPEN).contains(&self.lowpass)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LayerMaterial {
+    pub mask: u32,
+    pub material: String,
+}
+
+/// `graphMix.spatial.occlusion`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Occlusion {
+    pub enabled: bool,
+    /// Named acoustic materials.
+    pub materials: BTreeMap<String, Material>,
+    /// Body ID to material name.
+    pub surfaces: BTreeMap<String, String>,
+    /// The first rule whose mask shares a bit with a body's layer applies.
+    pub layers: Vec<LayerMaterial>,
+    /// Any other body, and the ground.
+    pub default: Material,
+    pub terrain: Material,
+    /// Bodies that never block, such as the player's own capsule.
+    pub ignore: Vec<String>,
+    /// Rays per voice, 1–9. The extra rays fan out around the source so an
+    /// edge closes gradually.
+    pub rays: u32,
+    pub radius: f32,
+    /// Hits this close to either end belong to the source or the listener.
+    pub clearance: f32,
+    /// Rays per tick shared by every voice.
+    pub budget: u32,
+    pub smooth_ms: f32,
+    pub layer: u32,
+    pub mask: u32,
+}
+impl Default for Occlusion {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            materials: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
+            layers: vec![],
+            default: Material { transmission: 0.12, lowpass: 900. },
+            terrain: Material { transmission: 0.03, lowpass: 500. },
+            ignore: vec![],
+            rays: 5,
+            radius: 0.35,
+            clearance: 0.5,
+            budget: 96,
+            smooth_ms: 90.,
+            layer: u32::MAX,
+            mask: u32::MAX,
+        }
+    }
+}
+impl Occlusion {
+    pub(super) fn validate(&self) -> Result<()> {
+        let named = |name: &String| self.materials.contains_key(name);
+        if self.materials.len() > 64
+            || self.surfaces.len() > 1024
+            || self.layers.len() > 32
+            || self.ignore.len() > 64
+            || !self.materials.iter().all(|(k, m)| valid_id(k) && m.valid())
+            || !self.surfaces.values().all(named)
+            || !self.layers.iter().all(|l| named(&l.material))
+            || !self.default.valid()
+            || !self.terrain.valid()
+            || !(1..=9).contains(&self.rays)
+            || !(0.0..=10.).contains(&self.radius)
+            || !(0.0..=10.).contains(&self.clearance)
+            || !(1..=4096).contains(&self.budget)
+            || !(0.0..=2000.).contains(&self.smooth_ms)
+        {
+            return Err("graphMix.spatial.occlusion accepts up to 64 materials {transmission 0–1, lowpass 20–20000 Hz}, surfaces and layers naming them, rays 1–9, radius and clearance 0–10 m, budget 1–4096 rays per tick and smoothMs 0–2000".into());
+        }
+        Ok(())
+    }
+    fn material(&self, id: &str, physics: &Physics) -> Material {
+        if id == GROUND_ID {
+            return self.terrain;
+        }
+        let name = self.surfaces.get(id).or_else(|| {
+            let layer = physics.body(id)?.layer;
+            self.layers.iter().find(|l| l.mask & layer != 0).map(|l| &l.material)
+        });
+        name.and_then(|n| self.materials.get(n)).copied().unwrap_or(self.default)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Obstruction {
+    pub transmission: f32,
+    pub lowpass: f32,
+}
+impl Obstruction {
+    pub const CLEAR: Self = Self { transmission: 1., lowpass: OPEN };
+}
+
+/// One measurement for one voice, as carried by `mix.acoustics`. A voice is
+/// a trigger ID or a continuous instance. Values hold before the first row
+/// and after the last, and interpolate in between.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Acoustic {
+    pub voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<u32>,
+    #[serde(default = "one")]
+    pub transmission: f32,
+    #[serde(default = "open")]
+    pub lowpass: f32,
+    #[serde(default = "one")]
+    pub portal_transmission: f32,
+    #[serde(default = "open")]
+    pub portal_lowpass: f32,
+}
+impl Acoustic {
+    pub(in crate::audio) fn row(&self) -> Result<[f32; 4]> {
+        let row = [self.transmission, self.lowpass, self.portal_transmission, self.portal_lowpass];
+        if !(0.0..=1.).contains(&row[0])
+            || !(0.0..=1.).contains(&row[2])
+            || !(20.0..=OPEN).contains(&row[1])
+            || !(20.0..=OPEN).contains(&row[3])
+        {
+            return Err(format!(
+                "acoustics for {}: transmission 0–1 and lowpass 20–20000 Hz",
+                self.voice
+            ));
+        }
+        Ok(row)
+    }
+}
+
+const DISC: [[f32; 2]; 8] = [
+    [1., 0.],
+    [-1., 0.],
+    [0., 1.],
+    [0., -1.],
+    [0.70710677, 0.70710677],
+    [-0.70710677, -0.70710677],
+    [0.70710677, -0.70710677],
+    [-0.70710677, 0.70710677],
+];
+
+/// Rays against one immutable frame. The collider tree is built on first use.
+pub struct Tracer<'a> {
+    physics: &'a Physics,
+    terrain: &'a Terrain,
+    config: &'a Occlusion,
+    index: Option<QueryIndex<'a>>,
+    pub rays: u32,
+}
+impl<'a> Tracer<'a> {
+    pub fn new(physics: &'a Physics, terrain: &'a Terrain, config: &'a Occlusion) -> Self {
+        Self { physics, terrain, config, index: None, rays: 0 }
+    }
+    /// Fold every new collider between two points into `out`. Hits within
+    /// `near` of the start or `far` of the end are not obstacles.
+    fn cast(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        [near, far]: [f32; 2],
+        seen: &mut Vec<String>,
+        out: &mut Obstruction,
+    ) -> Result<()> {
+        let (mut a, mut b) = (from.as_dvec3(), to.as_dvec3());
+        if let Some(plane) = self.physics.config().plane {
+            a = plane.project(a);
+            b = plane.project(b);
+        } else if self.terrain.form != Landform::Void {
+            // A source resting on the ground is not under it.
+            for p in [&mut a, &mut b] {
+                let h = f64::from(self.terrain.height(p.x as f32, p.z as f32));
+                if p.y - h < 0.05 && p.y - h > -0.5 {
+                    p.y = h + 0.05
+                }
+            }
+        }
+        let delta = b - a;
+        let distance = delta.length();
+        self.rays += 1;
+        if distance < 0.002 {
+            return Ok(());
+        }
+        let query = PhysicsQuery::Ray {
+            origin: a.as_vec3().into(),
+            direction: (delta / distance).as_vec3().into(),
+            distance: (distance - 0.001) as f32,
+            filter: QueryFilter {
+                limit: 8,
+                ignore: None,
+                sensors: false,
+                terrain: true,
+                layer: self.config.layer,
+                mask: self.config.mask,
+            },
+        };
+        let index = self.index.get_or_insert_with(|| self.physics.query_index());
+        for hit in index.query(self.terrain, &query)? {
+            if hit.distance < near
+                || hit.distance > distance as f32 - far
+                || self.config.ignore.contains(&hit.id)
+                || seen.contains(&hit.id)
+            {
+                continue;
+            }
+            let m = self.config.material(&hit.id, self.physics);
+            out.transmission *= m.transmission;
+            out.lowpass = out.lowpass.min(m.lowpass);
+            seen.push(hit.id);
+        }
+        Ok(())
+    }
+    /// Mean obstruction of `rays` lines from the listener to the source and
+    /// to points on a disc around it that faces the listener.
+    pub fn path(&mut self, listener: Vec3, source: Vec3, rays: u32) -> Result<Obstruction> {
+        let line = source - listener;
+        let Some(dir) = line.try_normalize() else {
+            return Ok(Obstruction::CLEAR);
+        };
+        let pole = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let u = dir.cross(pole).normalize();
+        let v = dir.cross(u);
+        let c = self.config;
+        let ends = [c.clearance.min(0.5 * line.length()), c.clearance];
+        let (mut pass, mut hz) = (0., 0.);
+        for i in 0..rays as usize {
+            let to = match i.checked_sub(1) {
+                Some(j) => source + (u * DISC[j][0] + v * DISC[j][1]) * c.radius,
+                None => source,
+            };
+            let mut one = Obstruction::CLEAR;
+            self.cast(listener, to, ends, &mut vec![], &mut one)?;
+            pass += one.transmission;
+            hz += one.lowpass;
+        }
+        Ok(Obstruction {
+            transmission: pass / rays as f32,
+            lowpass: hz / rays as f32,
+        })
+    }
+    /// Obstruction of a bent path: source to the middle of its first opening,
+    /// middle of the last opening to the listener. A door standing in an
+    /// opening counts once. Legs between openings are not measured.
+    pub fn bent(&mut self, listener: Vec3, source: Vec3, route: &Route) -> Result<Obstruction> {
+        let c = self.config.clearance;
+        let (mut seen, mut out) = (vec![], Obstruction::CLEAR);
+        let [first, last] = route.probe;
+        let through = (first - source).try_normalize().unwrap_or(Vec3::ZERO) * 0.25;
+        self.cast(source, first + through, [c.min(0.5 * (first - source).length()), 0.], &mut seen, &mut out)?;
+        self.cast(last, listener, [0., c.min(0.5 * (listener - last).length())], &mut seen, &mut out)?;
+        Ok(out)
+    }
+}
+
+struct Tracked {
+    voice: String,
+    start: u32,
+    end: u32,
+    at: Vec3,
+    velocity: Vec3,
+    /// When the source was at `at`: its start, or its latest move.
+    epoch: u32,
+    source: Source,
+    last: Option<u32>,
+}
+struct Moved {
+    sample: u32,
+    voice: String,
+    at: Option<Vec3>,
+    velocity: Vec3,
+}
+
+/// Follows the positional voices of one request through its ticks and
+/// collects their measurements under the per-tick ray budget.
+pub struct Probe {
+    scene: Arc<Scene>,
+    sources: Vec<Tracked>,
+    /// Moves of continuous instances still ahead, in time order.
+    moves: Vec<Moved>,
+    rows: Vec<Acoustic>,
+    rays: u32,
+    probes: u32,
+    deferred: u32,
+    peak: u32,
+}
+impl Probe {
+    /// `None` when the bank has no spatial block, occlusion is disabled or no
+    /// scheduled voice has a position.
+    pub fn new(bank: &Bank, request: &Request) -> Result<Option<Self>> {
+        let Some(scene) = Scene::new(&bank.routing) else {
+            return Ok(None);
+        };
+        if !scene.spatial.occlusion.enabled {
+            return Ok(None);
+        }
+        let mut sources = vec![];
+        let mut moves = vec![];
+        let mut finite = 0;
+        for e in &request.events {
+            if let Some(voice) = &e.moved {
+                moves.push(Moved {
+                    sample: mix::when(e.sample, e.tick)?.saturating_add(e.offset_samples),
+                    voice: voice.clone(),
+                    at: e.at.map(Vec3::from),
+                    velocity: e.velocity.unwrap_or_default().into(),
+                });
+                continue;
+            }
+            let stream = e.stream_event(bank)?;
+            let index = finite;
+            finite += usize::from(stream.is_none());
+            let (Some(at), Some(binding)) = (e.at, bank.bindings.get(&e.cue)) else {
+                continue;
+            };
+            let emitter = e.spatial.clone().unwrap_or_default().over(&binding.spatial);
+            let source = scene.spatial.source(&emitter, e.range.unwrap_or(binding.range));
+            if source.occlusion == 0. {
+                continue;
+            }
+            let start = mix::when(e.sample, e.tick)?.saturating_add(e.offset_samples);
+            let (voice, end) = if stream.is_some() {
+                let name = e.instance.clone().unwrap_or_else(|| e.cue.clone());
+                let stop = request
+                    .events
+                    .iter()
+                    .filter(|s| s.stop.as_ref() == Some(&name))
+                    .filter_map(|s| mix::when(s.sample, s.tick).ok())
+                    .filter(|&s| s >= start)
+                    .min();
+                (name, stop.map_or(u32::MAX, |s| s.saturating_add(RATE)))
+            } else {
+                let pitch = (e.pitch.unwrap_or(1.) * binding.pitch).clamp(0.22, 4.);
+                let frames = bank.plans[&binding.graph].samples as f32 / pitch * 1.25;
+                let end = e.window.map_or(start.saturating_add(frames as u32 + TICK), |w| w.until_sample);
+                (e.id.clone().unwrap_or_else(|| format!("voice-{index}")), end)
+            };
+            sources.push(Tracked {
+                voice,
+                start,
+                end,
+                at: at.into(),
+                velocity: e.velocity.unwrap_or_default().into(),
+                epoch: start,
+                source,
+                last: None,
+            })
+        }
+        moves.sort_by_key(|m| m.sample);
+        Ok((!sources.is_empty()).then_some(Self {
+            scene,
+            sources,
+            moves,
+            rows: vec![],
+            rays: 0,
+            probes: 0,
+            deferred: 0,
+            peak: 0,
+        }))
+    }
+    /// Measure the voices sounding during the tick that starts at `sample`.
+    /// New voices go first, then the ones measured longest ago.
+    pub fn tick(&mut self, sample: u32, eye: [f32; 3], physics: &Physics, terrain: &Terrain) -> Result<()> {
+        let scene = self.scene.clone();
+        let config = &scene.spatial.occlusion;
+        let eye = Vec3::from(eye);
+        let ahead = self.moves.partition_point(|m| m.sample < sample.saturating_add(TICK));
+        for m in self.moves.drain(..ahead).collect::<Vec<_>>() {
+            self.moved(&m.voice, m.at.map(Into::into), m.velocity.into(), m.sample)
+        }
+        let place = |s: &Tracked| {
+            let t = sample.max(s.start);
+            (t, s.at + s.velocity * (t.saturating_sub(s.epoch) as f32 / HZ))
+        };
+        let mut due = (0..self.sources.len())
+            .filter(|&i| {
+                let s = &self.sources[i];
+                s.start < sample.saturating_add(TICK)
+                    && s.end > sample
+                    && s.source.distance.gain((place(s).1 - eye).length(), s.source.range) >= 0.001
+            })
+            .collect::<Vec<_>>();
+        due.sort_by_key(|&i| (self.sources[i].last.map_or(0, |t| u64::from(t) + 1), i));
+        let mut tracer = Tracer::new(physics, terrain, config);
+        for i in due {
+            let (t, at) = place(&self.sources[i]);
+            let route = scene.route(at, eye);
+            let cost = config.rays + 2 * u32::from(route.is_some());
+            if tracer.rays > 0 && tracer.rays + cost > config.budget {
+                self.deferred += 1;
+                continue;
+            }
+            let direct = tracer.path(eye, at, config.rays)?;
+            let bent = match &route {
+                Some(route) => tracer.bent(eye, at, route)?,
+                None => Obstruction::CLEAR,
+            };
+            let s = &mut self.sources[i];
+            s.last = Some(sample);
+            self.probes += 1;
+            self.rows.push(Acoustic {
+                voice: s.voice.clone(),
+                sample: Some(t),
+                tick: None,
+                transmission: direct.transmission,
+                lowpass: direct.lowpass,
+                portal_transmission: bent.transmission,
+                portal_lowpass: bent.lowpass,
+            })
+        }
+        self.rays += tracer.rays;
+        self.peak = self.peak.max(tracer.rays);
+        Ok(())
+    }
+    /// A probe for a host that learns of each voice as it starts. Follow
+    /// voices with `track`, measure with `tick` and collect with `drain`.
+    pub fn live(bank: &Bank) -> Option<Self> {
+        let scene = Scene::new(&bank.routing).filter(|s| s.spatial.occlusion.enabled)?;
+        Some(Self { scene, sources: vec![], moves: vec![], rows: vec![], rays: 0, probes: 0, deferred: 0, peak: 0 })
+    }
+    /// Follow a trigger that starts at `start` on the mix clock under the
+    /// name the host gives its voice. False when the voice needs no rays:
+    /// it has no position or its occlusion is zero.
+    pub fn track(&mut self, bank: &Bank, voice: &str, e: &Trigger, start: u32) -> bool {
+        let (Some(at), Some(binding)) = (e.at, bank.bindings.get(&e.cue)) else {
+            return false;
+        };
+        let emitter = e.spatial.clone().unwrap_or_default().over(&binding.spatial);
+        let source = self.scene.spatial.source(&emitter, e.range.unwrap_or(binding.range));
+        if source.occlusion == 0. || self.sources.len() >= 256 {
+            return false;
+        }
+        let plan = &bank.plans[&binding.graph];
+        let end = if plan.spec.continuous {
+            u32::MAX
+        } else {
+            // Long enough for the slowest Doppler rate a live one-shot allows.
+            let pitch = (e.pitch.unwrap_or(1.) * binding.pitch).clamp(0.22, 4.);
+            start.saturating_add((plan.samples as f32 / pitch * 2.) as u32 + TICK)
+        };
+        self.sources.retain(|s| s.voice != voice);
+        self.sources.push(Tracked {
+            voice: voice.into(),
+            start,
+            end,
+            at: at.into(),
+            velocity: e.velocity.unwrap_or_default().into(),
+            epoch: start,
+            source,
+            last: None,
+        });
+        true
+    }
+    /// Apply one sound packet of a running game: a start, a move or a stop.
+    /// `voice` is the name the host gave a one-shot. A continuous sound goes
+    /// by its instance. True when the packet started a voice that is measured.
+    pub fn observe(&mut self, bank: &Bank, voice: Option<&str>, e: &Trigger, sample: u32) -> bool {
+        if let Some(id) = &e.moved {
+            self.moved(id, e.at, e.velocity.unwrap_or_default(), sample);
+            return false;
+        }
+        if let Some(id) = &e.stop {
+            self.halt(id, sample);
+            return false;
+        }
+        let Some(binding) = bank.bindings.get(&e.cue) else {
+            return false;
+        };
+        let name = match (bank.plans[&binding.graph].spec.continuous, voice) {
+            (true, _) => e.instance.as_deref().unwrap_or(&e.cue),
+            (false, Some(voice)) => voice,
+            (false, None) => return false,
+        };
+        self.track(bank, name, e, sample)
+    }
+    /// A followed voice is at `at`, or where it had got to, from `sample` on.
+    pub fn moved(&mut self, voice: &str, at: Option<[f32; 3]>, velocity: [f32; 3], sample: u32) {
+        for s in self.sources.iter_mut().filter(|s| s.voice == voice) {
+            s.at = at.map_or(s.at + s.velocity * (sample.saturating_sub(s.epoch) as f32 / HZ), Vec3::from);
+            s.velocity = velocity.into();
+            s.epoch = sample;
+        }
+    }
+    /// A followed voice was stopped at `sample`. Its release is still heard.
+    pub fn halt(&mut self, voice: &str, sample: u32) {
+        for s in self.sources.iter_mut().filter(|s| s.voice == voice) {
+            s.end = s.end.min(sample.saturating_add(RATE))
+        }
+    }
+    /// Take the rows measured since the last call and forget the voices
+    /// that ended before `sample`.
+    pub fn drain(&mut self, sample: u32) -> Vec<Acoustic> {
+        self.sources.retain(|s| s.end > sample);
+        std::mem::take(&mut self.rows)
+    }
+    pub fn following(&self) -> usize {
+        self.sources.len()
+    }
+    /// Move the measurements into the request and report the work done.
+    pub fn finish(self, request: &mut Request) -> Value {
+        let report = json!({"voices":self.sources.len(),"rows":self.rows.len(),"probes":self.probes,
+            "rays":self.rays,"peakRaysPerTick":self.peak,"deferred":self.deferred,
+            "budget":self.scene.spatial.occlusion.budget});
+        request.acoustics.extend(self.rows);
+        report
+    }
+}

@@ -6,8 +6,10 @@ use graph::Mode;
 use std::sync::Arc;
 
 mod resample;
+pub(super) use resample::Reader;
 mod schedule;
 pub(super) mod spatial;
+use acoustics::{BLOCK, Renderer, Rooms, Scene};
 use schedule::schedule;
 use spatial::{Key, Location};
 
@@ -35,6 +37,14 @@ pub struct Trigger {
     pub at: Option<[f32; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<SourceWindow>,
+    /// Metres per second. The source leaves `at` in a straight line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<Emitter>,
+    /// Move a playing continuous instance to `at` with a new `velocity`.
+    #[serde(rename = "move", skip_serializing_if = "Option::is_none")]
+    pub moved: Option<String>,
 }
 
 /// An absolute graph source offset, playback rate and exclusive mixer end.
@@ -62,6 +72,9 @@ pub struct Listener {
     pub cut: bool,
     pub tension: f32,
     pub gains: Gains,
+    /// Metres per second for Doppler. Leave absent to derive it from the keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<[f32; 3]>,
 }
 impl Default for Listener {
     fn default() -> Self {
@@ -75,6 +88,7 @@ impl Default for Listener {
             cut: false,
             tension: 0.,
             gains: Default::default(),
+            velocity: None,
         }
     }
 }
@@ -95,6 +109,9 @@ pub struct Request {
     #[serde(skip)]
     pub stream_history: Vec<StreamEvent>,
     pub stem: Option<Bus>,
+    /// Measured obstruction per voice, from `Probe` or written by hand.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acoustics: Vec<Acoustic>,
 }
 impl Default for Request {
     fn default() -> Self {
@@ -107,6 +124,7 @@ impl Default for Request {
             loop_origin: 0,
             stream_history: Vec::new(),
             stem: None,
+            acoustics: vec![],
         }
     }
 }
@@ -129,6 +147,8 @@ pub struct Voice {
     pub initial_pan: f32,
     pub initial_attenuation: f32,
     pub levels: Levels,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<Placed>,
 }
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -197,7 +217,7 @@ impl Mix {
     }
 }
 
-fn when(sample: Option<u32>, tick: Option<u32>) -> Result<u32> {
+pub(in crate::audio) fn when(sample: Option<u32>, tick: Option<u32>) -> Result<u32> {
     match (sample, tick) {
         (Some(_), Some(_)) => Err("choose either tick or sample".into()),
         (Some(n), _) => Ok(n),
@@ -215,10 +235,18 @@ fn lerp(a: f32, b: f32, x: f32) -> f32 {
 }
 
 impl Trigger {
+    /// Check the 3D fields a simulation may attach to any sound.
+    pub(super) fn placement(&self) -> Result<()> {
+        if self.velocity.is_some_and(|v| !v.iter().all(|x| x.abs() <= 1000.)) {
+            return Err("sound velocity exceeds 1000 m/s".into());
+        }
+        self.spatial.as_ref().map_or(Ok(()), Emitter::validate)
+    }
     pub fn stream_event(&self, bank: &Bank) -> Result<Option<StreamEvent>> {
         if self.parameter.is_none()
             && self.value.is_none()
             && self.stop.is_none()
+            && self.moved.is_none()
             && !bank.is_continuous(&self.cue)
         {
             return Ok(None);
@@ -243,6 +271,10 @@ impl Trigger {
             listener: None,
             at: self.at,
             range: self.range,
+            velocity: self.velocity,
+            spatial: self.spatial.clone(),
+            moved: self.moved.clone(),
+            obstruction: None,
         }))
     }
 }
@@ -261,6 +293,11 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     }
     let keys = Key::keys(&request.listeners, &bank.routing.zones)?;
     let mut room = (!bank.routing.zones.is_empty()).then(zone::Return::new);
+    let scene = Scene::new(&bank.routing);
+    let mut rooms = scene.as_ref().and_then(Rooms::new);
+    if request.acoustics.len() > 65_536 || (scene.is_none() && !request.acoustics.is_empty()) {
+        return Err("mix.acoustics requires graphMix.spatial and holds at most 65536 rows".into());
+    }
     if request.events.len() > MAX_EVENTS {
         return Err("at most 1024 commands per mix".into());
     }
@@ -277,6 +314,19 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             finite.events.push(row.clone())
         }
     }
+    let (mut jobs, drops) = schedule(bank, &finite, stop, scene.as_ref(), &keys)?;
+    // Rows that name no finite voice belong to a continuous instance.
+    for row in &request.acoustics {
+        if bank.has_streams() && !jobs.iter().any(|j| j.voice.id == row.voice) {
+            live.push(StreamEvent {
+                sample: when(row.sample, row.tick)?.into(),
+                instance: Some(row.voice.clone()),
+                obstruction: Some(row.row()?),
+                ..Default::default()
+            })
+        }
+    }
+    live.sort_by_key(|e| e.sample);
     let mut dsp = if !live.is_empty() || !request.stream_history.is_empty() {
         let mut stream = Stream::new(bank);
         if !request.stream_history.is_empty() {
@@ -290,7 +340,6 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     } else {
         None
     };
-    let (mut jobs, drops) = schedule(bank, &finite, stop)?;
     let mut channels = [Meter::default(); 5];
     let mut master = Meter::default();
     let mut data = Vec::with_capacity(request.samples as usize);
@@ -340,24 +389,39 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             let metered = i >= request.offset;
             let a = i.saturating_sub(left.sample) as f32 * reciprocal;
             let tension = lerp(left.tension, right.tension, a);
+            // Voices of the 3D renderer bring their own room. They join the
+            // buses after the listener's send so they are not sent twice.
+            let mut placed = [Vec2::ZERO; 5];
+            if let Some(rooms) = &mut rooms
+                && (i == 0 || i % BLOCK == 0)
+            {
+                let next = (i / BLOCK + 1) * BLOCK;
+                rooms.retarget(&Key::at(&keys, next), next - i);
+            }
             let mut buses = if let Some(stream) = &mut dsp {
                 if i == left.sample {
-                    stream.listener(*left);
+                    stream.listener(*left, keys.get(key + 1));
                 }
-                stream.frame()?
+                stream.frame_into(rooms.as_mut(), &mut placed)?
             } else {
                 [Vec2::ZERO; 5]
             };
             for &j in &active {
                 let job = &mut jobs[j];
-                buses[job.voice.bus as usize] += job.mix(i, a, tension, metered)
+                let lane = if job.placed() { &mut placed } else { &mut buses };
+                lane[job.voice.bus as usize] += job.mix(i, a, tension, metered, &keys, rooms.as_mut())
+            }
+            if let Some(rooms) = &mut rooms {
+                rooms.frame(&mut placed)
             }
             duck += (target - duck) * speed;
-            if metered || room.is_some() {
+            if metered || room.is_some() || scene.is_some() {
                 buses[Bus::Music as usize] *= duck;
+                placed[Bus::Music as usize] *= duck;
                 for bus in Bus::ALL {
                     let level = gains.at(bus) * lerp(left.gains.at(bus), right.gains.at(bus), a);
                     buses[bus as usize] *= level;
+                    placed[bus as usize] *= level;
                 }
                 if let Some(room) = &mut room {
                     room.process(
@@ -366,6 +430,11 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
                         &mut buses,
                         lerp(left.send, right.send, a),
                     );
+                }
+                if scene.is_some() {
+                    for bus in Bus::ALL {
+                        buses[bus as usize] += placed[bus as usize]
+                    }
                 }
             }
             if metered {
@@ -396,6 +465,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
         .into_iter()
         .map(|mut j| {
             j.voice.levels = j.meter.read();
+            j.voice.spatial = j.spatial.take().map(|r| r.placed);
             j.voice
         })
         .collect::<Vec<_>>();

@@ -543,6 +543,8 @@ function configure(data){
   input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard})
   display=new Display(ui,prefs,input)
   audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule,config.plugins)
+  const mixer=audio
+  mixer.graphLoad?.then(()=>{if(mixer.occlusion)post('acoustics',{config:mixer.occlusion})})
   bindSettings()
   for(const id of ['save','home','restart','again','recover','defaults','import','guide','saves']){
     const target=$(id).querySelector('span')||$(id)
@@ -596,6 +598,7 @@ function changed(data){
   if(!data.all&&playing()){
     audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
     audio.events(data.events||[],hud.tick)
+    audio.acoustics(data.acoustics)
   }
   if(mode==='playing'&&hud.outcome)result()
   else if(mode==='playing'&&hud.tick-lastAuto>=1800){

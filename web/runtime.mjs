@@ -10,6 +10,7 @@ let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
+let SoundProbe,occlusion=null
 let armController=null, armFoundation=null, armActive=false
 
 function discardArm(){
@@ -309,6 +310,7 @@ async function start(data) {
   Renderer=bindings.Renderer
   PlanarRenderer=bindings.PlanarRenderer
   CameraController=bindings.CameraController
+  SoundProbe=bindings.SoundProbe
   if (!res.ok) throw Error('The game manifest is missing.')
   manifest = await res.json()
   if (manifest.schema !== 1 || manifest.build !== data.build) throw Error('Build mismatch. Reload this tab.')
@@ -449,7 +451,9 @@ function state(all=false,listener) {
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
   eventsIndex = all ? events.length : eventsIndex + events.length
   const receipts = hud.journey||hud.play?(hud.receipt?[hud.receipt]:[]):JSON.parse(g.receipts())
-  send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener})},[positions.buffer])
+  // Occlusion for the sounds now playing, measured beside the simulation.
+  const acoustics = !all&&occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
+  send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})},[positions.buffer])
 }
 async function stepLevels(data,steps){
   for(let i=0;i<steps&&!g.ended();i++){
@@ -584,6 +588,12 @@ async function handle(data) {
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
+    case 'acoustics':
+      // Sound plays without occlusion if this cannot start.
+      occlusion?.free()
+      try{occlusion=new (await import('./audio-graphs.mjs')).Occlusion(SoundProbe,data.config)}
+      catch{occlusion=null}
+      return
     case 'embed': {
       try {
         const {gameControls}=await import('./embed.mjs')
