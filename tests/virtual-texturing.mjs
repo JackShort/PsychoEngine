@@ -71,7 +71,38 @@ function install(){
     for(let i=0;i<w*h;i++)l[i]=.2126*p[3*i]+.7152*p[3*i+1]+.0722*p[3*i+2]
     return {w,h,l:Array.from(l)}
   }
-  window.vt={report,serve,settle,luma,transfer}
+  // Every page of `slots`, all tiles each, whatever feedback asks for.
+  async function serveAll(slots,camera){
+    prepare??=(await import('./player.js')).prepare_virtual_page
+    let tiles=0
+    for(const layer of report().layers.filter(l=>slots.includes(l.slot))){
+      for(let level=0;level<layer.levels;level++){
+        const count=(layer.edge/128)>>level,side=Math.min(4,count)
+        for(let y=0;y<count/side;y++)for(let x=0;x<count/side;x++){
+          const res=await fetch('materials/'+layer.slot+'-v'+level+'-'+x+'-'+y+'.mat')
+          if(!res.ok)throw Error('missing page')
+          const bytes=new Uint8Array(await res.arrayBuffer())
+          tiles+=r.virtualTiles(layer.slot,prepare(bytes,0xffffffff,r.virtualFormat()))
+          await draw(camera)
+        }
+      }
+    }
+    return tiles
+  }
+  // Shares of the centre that read as leaf (magenta) and as glow (cyan).
+  async function cover(){
+    const [w,h]=JSON.parse(r.report()).internal
+    const p=await r.linearPixels(0,0,w,h)
+    let leaf=0,glow=0,n=0
+    for(let y=h>>2;y<h-(h>>2);y++)for(let x=w>>2;x<w-(w>>2);x++){
+      const i=3*(y*w+x),[R,G,B]=[p[i],p[i+1],p[i+2]]
+      if(R>1.5*G&&B>1.5*G)leaf++
+      if(G>1.5*R&&B>1.5*R)glow++
+      n++
+    }
+    return {leaf:leaf/n,glow:glow/n}
+  }
+  window.vt={report,serve,serveAll,settle,luma,cover,transfer}
 }
 
 // Image measures on luminance, over a centred window of a quarter of each side.
@@ -95,17 +126,18 @@ function stats(img,{x0,y0,x1,y1}=window_(img)){
 function compare(a,b,{x0,y0,x1,y1}=window_(a,.05)){
   const mean=img=>{let s=0,n=0;for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){s+=img.l[y*img.w+x];n++}return s/n}
   const [ma,mb]=[mean(a),mean(b)]
-  let worst=0,col=0,at=null
+  let worst=0,col=0,at=null,off=0
   for(let x=x0;x<x1;x++){
     let c=0
     for(let y=y0;y<y1;y++){
       const d=Math.abs(a.l[y*a.w+x]/ma-b.l[y*b.w+x]/mb)
       if(d>worst){worst=d;at=[x,y]}
+      if(d>.02)off++
       c+=d
     }
     col=Math.max(col,c/(y1-y0))
   }
-  return {worst,column:col,at,exposure:ma/mb}
+  return {worst,column:col,at,exposure:ma/mb,share:off/((x1-x0)*(y1-y0))}
 }
 // Grey PGM of luminance over twice the mean, for looking at failures.
 function dump(name,img,scale=null){
@@ -202,8 +234,9 @@ await fixture(async page=>{
   const run=(name,camera,options)=>page.evaluate(({camera,options})=>vt.settle(camera,options),{camera,options})
   const luma=()=>page.evaluate(()=>vt.luma())
   const shot=name=>page.screenshot({path:path.join(out,name+'.png')})
+  const wall=(r,name)=>r.layers.find(l=>l.slot===state.wallSlots[name])
   const first=await page.evaluate(()=>vt.report())
-  check('enabled',first.enabled&&first.feedback&&first.budgetBytes===64*1024*1024&&first.layers.length===2,
+  check('enabled',first.enabled&&first.feedback&&first.budgetBytes===64*1024*1024&&first.layers.length===6,
     {format:first.format,slots:first.slots,budget:first.budgetBytes,feedback:first.feedback})
   check('lazy cache',first.cacheBytes===0&&!first.allocated,first.cacheBytes)
 
@@ -218,8 +251,8 @@ await fixture(async page=>{
   // Coarse levels only: finer tiles fall back to their resident ancestors.
   const partial=await run('partial',views.grid,{levels:[1,2]})
   const partialImage=await luma()
-  check('partial.ancestors',partial.report.layers[0].residentLevels.every(l=>l>=1)&&partial.report.residentTiles>0,
-    partial.report.layers[0])
+  check('partial.ancestors',wall(partial.report,'grid').residentLevels.every(l=>l>=1)&&partial.report.residentTiles>0,
+    wall(partial.report,'grid'))
   check('partial.drawable',stats(partialImage).bad===0,stats(partialImage))
 
   // Everything the close-up wants.
@@ -228,8 +261,8 @@ await fixture(async page=>{
   await shot('grid-streamed')
   const [h,p,s]=[heldImage,partialImage,gridImage].map(i=>stats(i))
   results.grid={held:h,partial:p,streamed:s,settle:{frames:grid.frames,ms:grid.ms},report:grid.report}
-  check('grid.resident',grid.report.missingTiles===0&&grid.report.layers[0].residentLevels.includes(0),
-    {resident:grid.report.residentTiles,levels:grid.report.layers[0].residentLevels,frames:grid.frames})
+  check('grid.resident',grid.report.missingTiles===0&&wall(grid.report,'grid').residentLevels.includes(0),
+    {resident:grid.report.residentTiles,levels:wall(grid.report,'grid').residentLevels,frames:grid.frames})
   check('grid.detail',s.contrast>1.5*h.contrast&&p.contrast>h.contrast,{held:h.contrast,partial:p.contrast,streamed:s.contrast})
   // Crisp texels average brighter than the array, which is resampled from
   // sRGB values. The partial view sits between them.
@@ -249,7 +282,7 @@ await fixture(async page=>{
   const seam={...compare(smoothImage,smoothHeld),streamed:seams(smoothImage,lines),held:seams(smoothHeld,lines)}
   dump('smooth-held',smoothHeld);dump('smooth-streamed',smoothImage);dump('smooth-difference',difference(smoothImage,smoothHeld),.2)
   results.smooth={seam,report:smooth.report,settle:{frames:smooth.frames,ms:smooth.ms}}
-  check('smooth.resident',smooth.report.missingTiles===0&&smooth.report.layers[1].residentLevels.includes(0),smooth.report.layers[1])
+  check('smooth.resident',smooth.report.missingTiles===0&&wall(smooth.report,'smooth').residentLevels.includes(0),wall(smooth.report,'smooth'))
   // Against the array: no tile out of place. At the borders: no step.
   check('smooth.placement',seam.column<.06&&seam.worst<.3,{worst:seam.worst,column:seam.column,at:seam.at})
   check('smooth.seams',seam.streamed.lines>=10&&seam.streamed.columns<Math.max(2,1.5*seam.held.columns)&&
@@ -270,6 +303,59 @@ await fixture(async page=>{
     Math.abs(floorStats.far.streamed.mean-floorStats.far.held.mean)/floorStats.far.held.mean<.1,floorStats.far)
 
   // GPU time with the cache filled, and the cost of the array fallback path.
+  // Companions. The brick panel at a grazing angle, where its 20 mm relief
+  // moves reads by up to most of a tile: relief tiles stream beside colour,
+  // and every tile parallax reads was asked for, so serving every tile of
+  // both layers changes nothing.
+  const slots=state.panelSlots
+  const layer=(r,slot)=>r.layers.find(l=>l.slot===slot)
+  const graze={eye:[5.5,2,.5],target:[9.5,2,0],fov:50,jitter:false}
+  // Lighting and exposure keep converging for a while after a cut. Each
+  // image waits the same 120 frames, and two images of the same state that
+  // far apart give the floor of what time alone changes.
+  const calm=()=>page.evaluate(c=>draw(c,120),graze)
+  await run('bricks-held',graze,{feed:false,max:24})
+  await calm()
+  const heldBrick=await luma()
+  await shot('bricks-held')
+  const brick=await run('bricks',graze)
+  await calm()
+  const brickImage=await luma()
+  await shot('bricks-feedback')
+  check('relief.resident',layer(brick.report,slots.relief).resident>0&&layer(brick.report,slots.relief).residentLevels.includes(0),
+    {colour:layer(brick.report,slots.bricks),relief:layer(brick.report,slots.relief),frames:brick.frames})
+  const served=await page.evaluate(({s,c})=>vt.serveAll([s.bricks,s.relief],c),{s:slots,c:graze})
+  const full=await run('bricks-full',graze)
+  await calm()
+  const fullImage=await luma()
+  await shot('bricks-full')
+  await calm()
+  const laterImage=await luma()
+  // Only the brick wall, the left of the view. The sky and the ground
+  // change with time between the two runs.
+  const bricksOnly={x0:Math.round(.02*fullImage.w),y0:Math.round(.05*fullImage.h),x1:Math.round(.45*fullImage.w),y1:Math.round(.95*fullImage.h)}
+  const agree=compare(brickImage,fullImage,bricksOnly)
+  const unstreamed=compare(heldBrick,fullImage,bricksOnly)
+  const drift=compare(fullImage,laterImage,bricksOnly)
+  check('parallax.agreement',agree.worst<=Math.max(1.5*drift.worst,.02)&&agree.column<=Math.max(1.5*drift.column,.006)&&
+    unstreamed.worst>4*agree.worst,
+    {...agree,drift,unstreamed,served,requested:brick.report.requestedTiles,resident:full.report.residentTiles})
+  // The leaf card: a cutout keeps its covered share from the array to the
+  // tiles, and its emissive map streams beside its colour.
+  const card={eye:[11.6,2,.9],target:[11.6,2,0],fov:50,jitter:false}
+  await run('card-held',card,{feed:false,max:24})
+  const cardHeld={...await page.evaluate(()=>vt.cover()),...stats(await luma())}
+  await shot('card-held')
+  const cardRun=await run('card',card)
+  const cardStreamed={...await page.evaluate(()=>vt.cover()),...stats(await luma())}
+  await shot('card-streamed')
+  check('cutout.cover',cardStreamed.leaf>.2&&Math.abs(cardStreamed.leaf-cardHeld.leaf)<.02,{held:cardHeld,streamed:cardStreamed})
+  check('cutout.detail',layer(cardRun.report,slots.leaves).residentLevels.includes(0)&&cardStreamed.contrast>cardHeld.contrast,
+    {held:cardHeld.contrast,streamed:cardStreamed.contrast,leaves:layer(cardRun.report,slots.leaves)})
+  check('emissive.resident',layer(cardRun.report,slots.glow).resident>0,{glow:layer(cardRun.report,slots.glow),held:cardHeld.glow,streamed:cardStreamed.glow})
+  results.companions={brick:{frames:brick.frames,ms:brick.ms,report:brick.report},agreement:agree,served,
+    card:{held:cardHeld,streamed:cardStreamed,frames:cardRun.frames,ms:cardRun.ms}}
+
   results.timing={streamed:await timing(page,views.grid)}
   results.memory=await page.evaluate(()=>{const s=JSON.parse(r.report());return {memoryEstimate:s.memoryEstimate,materialBytes:s.materialBytes,
     tier:s.tier.virtualCacheBytes,cacheBytes:s.virtualTexture.cacheBytes,tableBytes:s.virtualTexture.tableBytes,slots:s.virtualTexture.slots,format:s.virtualTexture.format}})
