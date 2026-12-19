@@ -11,7 +11,11 @@ const TIMELINE_QUERIES: u32 = 34;
 // When geometry uses current-frame occlusion, include the depth prepass
 // in the same public visibility interval as the subsequent depth pyramid.
 // Slot 17 is the opaque depth prepass. 18..20 measure local map writes.
-const QUERIES: u32 = TIMELINE_QUERIES + 2 + 2 * crate::shadows::UPDATES as u32;
+const LOCAL_QUERIES: u32 = TIMELINE_QUERIES + 2 + 2 * crate::shadows::UPDATES as u32;
+// Lighting passes added after the public trace rows keep their own pairs:
+// the occlusion trace and its filter. Read them with `lighting`.
+pub(crate) const LIGHTING_PAIRS: usize = 5;
+const QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
 pub(crate) struct Timer {
     set: QuerySet,
@@ -21,6 +25,7 @@ pub(crate) struct Timer {
     period: f32,
     overlay: Rc<RefCell<Option<(u32, f32)>>>,
     extensions: Rc<RefCell<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>>,
+    lighting: Rc<RefCell<[Option<(u32, f32)>; LIGHTING_PAIRS]>>,
     ready: Rc<RefCell<Vec<f32>>>,
     detail: Option<Rc<RefCell<Vec<f64>>>>,
 }
@@ -50,6 +55,7 @@ impl Timer {
             detail: None,
             overlay: Rc::default(),
             extensions: Rc::default(),
+            lighting: Rc::default(),
         })
     }
     pub fn compute(&self, i: u32) -> w::ComputePassTimestampWrites<'_> {
@@ -96,6 +102,7 @@ impl Timer {
     pub fn collect(&mut self, buf: Buffer) {
         let overlay = self.overlay.clone();
         let extensions = self.extensions.clone();
+        let lighting = self.lighting.clone();
         let result = self.ready.clone();
         let detail = self.detail.clone();
         let self_period = f64::from(self.period);
@@ -133,6 +140,11 @@ impl Timer {
                     } else {
                         None
                     };
+                }
+                for (i, slot) in lighting.borrow_mut().iter_mut().enumerate() {
+                    let pair = LOCAL_QUERIES as usize / 2 + i;
+                    let (a, b) = (t(2 * pair), t(2 * pair + 1));
+                    *slot = (a != 0 && a >= start && b > a).then(|| (n, (b - a) as f32 * scale));
                 }
                 if end <= start {
                     continue;
@@ -193,6 +205,15 @@ impl Timer {
             .map(|s| std::mem::take(&mut *s.borrow_mut()))
             .unwrap_or_default()
     }
+    /// Timestamp pair index for lighting pass `i`, for `compute` or `render`.
+    pub const fn lighting_pair(i: usize) -> u32 {
+        LOCAL_QUERIES / 2 + i as u32
+    }
+    /// Milliseconds and submission frame of lighting pass `i` in the last
+    /// completed batch, or nothing if that frame did not encode the pass.
+    pub fn lighting(&self, i: usize) -> Option<(u32, f32)> {
+        self.lighting.borrow().get(i).copied().flatten()
+    }
     pub fn extension(&self, i: usize) -> Option<(u32, f32)> {
         self.extensions.borrow().get(i).copied().flatten()
     }
@@ -206,6 +227,13 @@ impl Timer {
             (v.is_finite() && v > 0.).then_some(v)
         });
         Some((row[0] as u32, times))
+    }
+    /// One pass of the last completed public trace row, under the same terms.
+    pub fn recent_pass(&self, i: usize) -> Option<(u32, f32)> {
+        let ready = self.ready.borrow();
+        let row = ready.chunks_exact(PAIRS as usize + 2).next_back()?;
+        let v = row[2 + i];
+        (v.is_finite() && v > 0.).then_some((row[0] as u32, v))
     }
     pub fn ui(&self) -> Option<(u32, f32)> {
         *self.overlay.borrow()

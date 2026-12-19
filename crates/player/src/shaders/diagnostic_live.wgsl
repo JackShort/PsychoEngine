@@ -4,7 +4,7 @@ struct LiveFilter{
     params:vec4u, // x=isolate (0/1), y=tagCount (0..64), z=xray (0/1), w=reserved
     tags:array<vec4u,16>,
 }
-@group(0) @binding(37) var<uniform> live_filter:LiveFilter;
+@group(0) @binding(38) var<uniform> live_filter:LiveFilter;
 
 fn live_tag_match(tag:u32)->bool{
     let n=min(live_filter.params.y,64u);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::audio::acoustics::Head;
 
 #[derive(Clone, Copy)]
 pub(in crate::audio) struct Key {
@@ -10,6 +11,7 @@ pub(in crate::audio) struct Key {
     eye: Vec3,
     forward: Vec3,
     side: Vec3,
+    velocity: Option<Vec3>,
 }
 impl Key {
     pub fn new(v: &Listener, zones: &[Zone]) -> Result<Self> {
@@ -20,6 +22,7 @@ impl Key {
             || !v.roll.is_finite()
             || !(0.0..=1.).contains(&v.tension)
             || !v.gains.valid()
+            || v.velocity.is_some_and(|v| !v.iter().all(|x| x.abs() <= 1000.))
         {
             return Err("invalid listener coordinates, roll, tension or gains".into());
         }
@@ -53,6 +56,7 @@ impl Key {
             eye,
             forward,
             side,
+            velocity: v.velocity.map(Vec3::from),
         })
     }
     pub fn keys(listeners: &[Listener], zones: &[Zone]) -> Result<Vec<Self>> {
@@ -74,6 +78,58 @@ impl Key {
             result.push(key)
         }
         Ok(result)
+    }
+    fn head(&self, velocity: Vec3) -> Head {
+        Head {
+            eye: self.eye,
+            forward: self.forward,
+            right: self.side,
+            velocity: self.velocity.unwrap_or(velocity),
+        }
+    }
+    /// Metres per second from this key to the next, unless that one cuts.
+    fn drift(&self, next: &Self) -> Vec3 {
+        if next.cut || next.sample <= self.sample {
+            Vec3::ZERO
+        } else {
+            (next.eye - self.eye) * (HZ / (next.sample - self.sample) as f32)
+        }
+    }
+    pub fn moving(&self) -> bool {
+        self.velocity.is_some()
+    }
+    /// Both ends of the glide from one key to the next.
+    pub fn span(left: &Self, right: &Self) -> (Head, Head) {
+        let drift = left.drift(right);
+        if right.cut {
+            (left.head(drift), left.head(drift))
+        } else {
+            (left.head(drift), right.head(drift))
+        }
+    }
+    /// A single key for a stream, moving at the velocity it reports.
+    pub fn still(&self) -> Head {
+        self.head(Vec3::ZERO)
+    }
+    /// The listener at any sample. A cut holds the previous key until it lands.
+    pub fn at(keys: &[Self], sample: u32) -> Head {
+        let i = keys.partition_point(|k| k.sample <= sample).saturating_sub(1);
+        let left = &keys[i];
+        let Some(right) = keys.get(i + 1).filter(|_| sample >= left.sample) else {
+            return left.still();
+        };
+        let drift = left.drift(right);
+        if right.cut {
+            return left.head(drift);
+        }
+        let t = (sample - left.sample) as f32 / (right.sample - left.sample) as f32;
+        left.head(drift).lerp(&right.head(drift), t)
+    }
+    /// The greatest listener speed anywhere on the path.
+    pub fn speed(keys: &[Self]) -> f32 {
+        let moving = keys.windows(2).map(|w| w[0].drift(&w[1]).length());
+        let stated = keys.iter().filter_map(|k| k.velocity).map(Vec3::length);
+        moving.chain(stated).fold(0., f32::max)
     }
     pub fn locate(&self, p: Option<[f32; 3]>, range: f32) -> Location {
         let Some(p) = p else {

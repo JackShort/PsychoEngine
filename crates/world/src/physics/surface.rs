@@ -89,8 +89,15 @@ fn sample(c: Collider, t: &Terrain, mut visit: impl FnMut(Contact)) {
                 }
             }
         }
-        Shape::Convex { .. } | Shape::Compound { .. } => {
+        Shape::Convex { .. }
+        | Shape::Compound { .. }
+        | Shape::Cylinder { .. }
+        | Shape::Cone { .. } => {
             for h in c.hull.unwrap().leaves() {
+                if let Some(f) = h.curve() {
+                    f.placed(c.q, c.p).samples(!flat, |p| check(p, 0.));
+                    continue;
+                }
                 for &v in &h.points {
                     check(c.p + c.q * v, 0.);
                 }

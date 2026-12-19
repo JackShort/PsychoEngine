@@ -12,7 +12,6 @@ pub struct PreparedLevel {
     bind: SteadyBindings,
     detail_program: bool,
     select: scene_order::Selection,
-    blend: Option<[BindGroup; 2]>,
     compose: [BindGroup; 2],
     dust: BindGroup,
 }
@@ -65,8 +64,11 @@ impl Renderer {
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {
             local:local_shadow::Atlas::new(d,project,self.compact),
+            // A new world has new casters, so its distant cascades start empty.
+            distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
             lamps:crate::lamps::Lamps::new(project),
-            medium:medium::Grid::new(d,project,self.compact),
+            decals:crate::decals::Decals::new(project,self.compact),
+            medium:medium::Grid::new(d,project,self.tier.froxels()),
             dome,
             fx,
             transport,
@@ -83,7 +85,6 @@ impl Renderer {
         let u = &steady.uniform;
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
-        let blend = Targets::blend_groups(d, p, &steady, &steady.materials, steady.world.visuals.as_ref(), &t.water, &t.depth);
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact);
         let dust = group(
             d,
@@ -107,7 +108,6 @@ impl Renderer {
             bind,
             detail_program: p.detail,
             select,
-            blend,
             compose,
             dust,
         })
@@ -182,7 +182,6 @@ impl Renderer {
         };
         self.targets.select = level.select;
         if level.detail_program == self.program.detail {
-            self.targets.blend = level.blend;
             self.targets.compose = level.compose;
         } else {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);

@@ -171,6 +171,13 @@ impl Config {
             if !nav.links.is_empty() || !nav.blockers.is_empty() {
                 return Err("play.navigation: streamed navigation does not support links or blockers yet".into());
             }
+            // Tiles hold walk floors. Generated hops and volumes do not tile yet.
+            for (name, p) in &nav.profiles {
+                let t = &p.traversal;
+                if !p.medium.is_walk() || t.jump_distance > 0. || t.drop_height > 0. || t.climb_height > 0. {
+                    return Err(format!("play.navigation profile {name}: streamed navigation supports walking profiles without generated jumps, drops or climbs yet"));
+                }
+            }
         }
         for (name, d) in &c.scenes {
             if d.navigation.is_some() || d.environment.is_some() {

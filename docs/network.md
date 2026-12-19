@@ -56,6 +56,10 @@ Committed events have stable IDs. Each newly verified event is delivered through
 
 Import `inspect` from `./network-session.mjs` for a read-only browser report. It includes controls, interface semantics, clock, acknowledgment, speculative and confirmed ticks, renderer metrics, event counts, recovery, audio scheduling and errors. It excludes invitations. When a client outpaces its prediction allowance the status bar displays **Catching up**. A failed exchange offers a retry. A disconnected player sees the reservation deadline in host ticks.
 
+## Larger rooms, host migration, datagrams and dedicated servers
+
+[Room depth](network-rooms.md) covers rooms of up to 16 seats and what bounds them, host migration, where a standby engine started with `network.standby` follows the room and continues it when the host leaves, the datagram transport, where `datagram: true` on a `ws` listener adds a WebTransport port for input and tick deltas, and `pe host`, a [dedicated server](network-rooms.md#dedicated-server) that seals a build, serves one lobby room with no window or operator, keeps its clock running and closes the room when the game ends or everyone leaves.
+
 ## Optional host services
 
 [Local service contracts and measured results](network-services.md) cover identities, lobbies, release channels, leaderboards, save conflicts and the durable write queue. The game host opts in through `network.enqueue`, `network.flush`, `network.cancel` and `network.services`. Single-player and local multiplayer both work with these services disabled.
@@ -110,7 +114,7 @@ const result = await call("network.advance", {
 return { network, result }
 ```
 
-Use actor names and axis names from the project. The example above assumes two scripted characters. Projects can expose independent characters by reading different named axes, or assign subsets of a shared control surface. Each seat owns a disjoint list of axes, up to 48 fields in total. Multiple seats may opt into interface events with `ui:true`; the server merges all seats' `uiEvents` per tick in seat order and tags each event object with its `seat` index. An input replaces only the sender's held axes. An empty object releases that seat's controls. The server merges the resulting controls once per tick and validates them with the same game logic as local input. A client cannot supply entity state, choose another seat's axes or generate seat-assignment commands.
+Use actor names and axis names from the project. The example above assumes two scripted characters. Projects can expose independent characters by reading different named axes, or assign subsets of a shared control surface. Declare one to 16 seats. Each seat owns a disjoint list of axes, up to 48 fields in total across the room. Multiple seats may opt into interface events with `ui:true`; the server merges all seats' `uiEvents` per tick in seat order and tags each event object with its `seat` index. An input replaces only the sender's held axes. An empty object releases that seat's controls. The server merges the resulting controls once per tick and validates them with the same game logic as local input. A client cannot supply entity state, choose another seat's axes or generate seat-assignment commands.
 
 With no seat declaration a scripted game gets one seat using its declared controls. A journey has one walker. An army world uses each authored army's original ownership. A human seat suspends automatic orders for that army. A server-generated `take_seat` command records changes to the human seat set. The optional `controlledSeats` list is absent from single-player recordings. For a multi-army browser replay, build the player with current multiplayer support.
 
@@ -258,7 +262,7 @@ For an army game, `peer.attach(canvas,{clearance:true})` enables the exported [C
 
 ## Persistence and limits
 
-The room stores a versioned operation journal under the session's project database. Reopening the CLI reconstructs the worlds and verifies the authority digest. The server bounds the journal at 10,000 operations and 8 MiB. A room supports up to eight active clients and 32 historical client IDs. A new client receives a verified input baseline. Incremental packets carry a contiguous tick interval, state digests, pose deltas, event IDs and acknowledgments. Recovery does not accept saved world objects from the client.
+The room stores a versioned operation journal under the session's project database. Reopening the CLI reconstructs the worlds and verifies the authority digest. The server bounds the journal at 8 MiB and 10,000 operations, or 20,000 for a room with more than eight seats. A room supports up to 16 seats and remembers four client IDs per seat, at least 32. See [larger rooms](network-rooms.md#rooms-of-up-to-16-seats). A new client receives a verified input baseline. Incremental packets carry a contiguous tick interval, state digests, pose deltas, event IDs and acknowledgments. Recovery does not accept saved world objects from the client.
 
 This approach favors repeatability for local tests. Long histories increase reconstruction time. Large-scale internet operation, real-time scheduling guarantees and secret-state replication have not been qualified. The `network.recording` result pins the simulation bytes of the sealed build. Recompiling a historical source revision with a changed Psychoscript compiler can produce a different fingerprint. Always use the original build to validate an archived take.
 

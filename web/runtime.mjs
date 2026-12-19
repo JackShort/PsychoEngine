@@ -4,12 +4,15 @@ let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
+// Optional host overrides forwarded to Renderer.connect, such as {textures:'astc'}.
+let rendererOptions
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, interfacePack=null,layout=null,remap={}
+let controlKey=null, cutTick=-1, viewCutTick=-1, interfacePack=null,layout=null,remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
+let SoundProbe,occlusion=null
 let armController=null, armFoundation=null, armActive=false
 
 function discardArm(){
@@ -17,6 +20,36 @@ function discardArm(){
   armController=null
   armFoundation=null
   armActive=false
+}
+// One camera per local player when the game returns `views`, each with its
+// screen area. A view's history restarts once per tick, like `camera.cut`.
+function seatViews(data,sample,alpha){
+  // The planar renderer draws one camera.
+  if(sample||data.camera||data.menu||!source.game.play||!g.game_views||!renderer.viewLayout)return []
+  const views=JSON.parse(g.game_views(alpha,width,height))
+  const fresh=viewCutTick!==g.tick()
+  if(views.some(v=>v.cut)&&fresh)viewCutTick=g.tick()
+  for(const v of views){
+    v.fov=normal(v.fov*normal(data.fovScale??1,.6,1.5),5,155)
+    if(data.reducedMotion)v.roll=0
+    v.cut=v.cut&&fresh
+  }
+  return views
+}
+// Headset eyes for this frame, or null. The planar renderer draws one camera.
+let stereoRefused=false,stereoCopy=null
+function headset(data){
+  if(!data.stereo)return null
+  if(renderer.viewLayout)return data.stereo
+  if(!stereoRefused)send('notice',{reason:'A headset needs the spatial renderer.'})
+  stereoRefused=true
+  return null
+}
+function copyEyes(){
+  stereoCopy??=new OffscreenCanvas(output.width,output.height)
+  if(stereoCopy.width!==output.width||stereoCopy.height!==output.height){stereoCopy.width=output.width;stereoCopy.height=output.height}
+  stereoCopy.getContext('2d',{alpha:false}).drawImage(output,0,0)
+  return stereoCopy.transferToImageBitmap()
 }
 function resolveArm(lens,opts,menu){
   if(!lens?.arm||menu){armActive=false;return}
@@ -208,7 +241,7 @@ function publishLevel(bundle,game){
     skyMap=bundle.sky
     queueMaterials(renderer.residentMaterials?.())
   }
-  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;controlKey=null
+  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;controlKey=null
 }
 async function navigate(mutate,beforeCommit){
   if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
@@ -229,8 +262,10 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,quality==='compact',width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,quality==='compact',width,height,scale,fixedProducts,resolveWidth,resolveHeight)
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions())
   if (generation !== loadGeneration) { next.free(); return }
+  // Debug draw is off unless this export's manifest opted in.
+  if(manifest.debugDraw===true)next.set_debug_draw?.(true)
   if(interfacePack){
     next.interface_load(interfacePack)
     // A host drawing just the scene never submitted a UI model. Replaying
@@ -246,15 +281,15 @@ async function connect() {
   mustRefresh = true
 }
 function queueMaterials(resident){
-  const edge=quality==='compact'?256:512
+  const edge=reduced()?256:512
   const layers=scenery.materials||[]
   materialRequests=[]
-  backgroundRequest=!!(skyMap?.length && quality!=='compact' && scenery.backgroundWidth)
+  backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
   for(const layer of layers){
     if(!(resident?.[layer.slot]>=edge))
       materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags})
   }
-  if(quality!=='compact')for(const layer of layers){
+  if(!reduced())for(const layer of layers){
     if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
       materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags})
   }
@@ -286,6 +321,16 @@ function nextMaterial(){
   }
   return materialRequests.splice(best,1)[0]
 }
+// Mobile is Compact's content (256 px materials, no extra detail or photographed
+// sky) with smaller renderer targets. Standard and Compact pass no tier, so
+// their Renderer.connect call is the same as before the Mobile tier existed.
+// Declared here, inside the part of this file that
+// tests/material-queue.test.mjs runs on its own.
+function reduced(){return quality==='compact'||quality==='mobile'}
+function connectOptions(){
+  const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions
+  return options&&JSON.stringify(options)
+}
 async function start(data) {
   if (!self.navigator.gpu) throw Error('WebGPU is unavailable in this browser.')
   if (!self.isSecureContext) throw Error('Open the game over HTTPS or localhost.')
@@ -296,6 +341,7 @@ async function start(data) {
   resolveWidth = data.resolveWidth
   resolveHeight = data.resolveHeight
   quality = data.quality
+  rendererOptions = data.renderer
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
   // Verify its bytes against this build just like every other asset.
@@ -308,6 +354,7 @@ async function start(data) {
   Renderer=bindings.Renderer
   PlanarRenderer=bindings.PlanarRenderer
   CameraController=bindings.CameraController
+  SoundProbe=bindings.SoundProbe
   if (!res.ok) throw Error('The game manifest is missing.')
   manifest = await res.json()
   if (manifest.schema !== 1 || manifest.build !== data.build) throw Error('Build mismatch. Reload this tab.')
@@ -450,7 +497,9 @@ function state(all=false,listener) {
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
   eventsIndex = all ? events.length : eventsIndex + events.length
   const receipts = hud.journey||hud.play?(hud.receipt?[hud.receipt]:[]):JSON.parse(g.receipts())
-  send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener})},[positions.buffer])
+  // Occlusion for the sounds now playing, measured beside the simulation.
+  const acoustics = !all&&occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
+  send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})},[positions.buffer])
 }
 async function stepLevels(data,steps){
   for(let i=0;i<steps&&!g.ended();i++){
@@ -477,7 +526,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;controlKey=null;cutTick=-1;mustRefresh=true
+    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -532,9 +581,18 @@ async function render(data) {
   const opts = {...lens, ...sample?.lighting, scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
-  const cameraArm=resolveArm(lens,opts,data.menu)
+  // Headset eyes sit at the game camera, after the spring arm has placed it.
+  const stereo=headset(data)
+  const views=stereo?[]:seatViews(data,sample,alpha)
+  if(views.length)opts.views=views
+  if(stereo)opts.stereo=stereo
+  const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
+  // The page copies the eyes into the headset layer. Chromium 147 crashes
+  // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
+  // canvas. The page's own canvas keeps the frame as a mirror.
+  const image=stereo?copyEyes():null
   if(cellFeed){
     cellFeed.tick(renderer,g)
     if(cellFeed.frame%240===1)send('level',{phase:'cells',...cellFeed.report()})
@@ -565,9 +623,9 @@ async function render(data) {
   }
   const feedback=interfacePack?renderer.interface_feedback():null
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
-      ...(cameraArm&&{cameraArm}),
+      ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
-      detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},[matrix.buffer])
+      detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
 }
 function checkpoint(id) {
   if (!g) return
@@ -575,7 +633,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;mustRefresh=true;controlKey=null;cutTick=-1
+  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){
@@ -589,6 +647,12 @@ async function handle(data) {
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
+    case 'acoustics':
+      // Sound plays without occlusion if this cannot start.
+      occlusion?.free()
+      try{occlusion=new (await import('./audio-graphs.mjs')).Occlusion(SoundProbe,data.config)}
+      catch{occlusion=null}
+      return
     case 'embed': {
       try {
         const {gameControls}=await import('./embed.mjs')

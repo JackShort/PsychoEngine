@@ -94,6 +94,39 @@ fn interrupted_parameter_ramps_and_control_order() {
 }
 
 #[test]
+fn moves_reach_a_playing_stream_in_order_and_reject_the_rest() {
+    let p = plan();
+    let mut state = SoundTimeline::default();
+    let events = tick(
+        &mut state,
+        &p,
+        1,
+        vec![
+            json!({"move":"wind","at":[4,1,0],"velocity":[6,0,0],"offsetSamples":300}),
+            json!({"cue":"air","instance":"wind","at":[0,1,0],"velocity":[6,0,0],"spatial":{"doppler":0.5}}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(events[0]["instance"], "wind");
+    assert_eq!(events[0]["spatial"]["doppler"], 0.5);
+    assert_eq!(events[1], json!({"move":"wind","at":[4,1,0],"velocity":[6,0,0],"offsetSamples":300}));
+    for v in [
+        json!({"move":"gone","at":[0,0,0]}),
+        json!({"move":"wind","at":[0,0,0],"gain":2}),
+        json!({"move":"wind","at":[0,200000,0]}),
+        json!({"move":"wind","velocity":[0,2000,0]}),
+        json!({"cue":"a","velocity":[0,2000,0]}),
+        json!({"cue":"a","spatial":{"doppler":9}}),
+        json!({"cue":"a","spatial":{"panning":"surround"}}),
+    ] {
+        assert!(tick(&mut state.clone(), &p, 2, vec![v.clone()]).is_err(), "{v}")
+    }
+    // A finite cue may carry a velocity and its own spatial settings.
+    let cue = json!({"cue":"a","at":[1,0,0],"velocity":[0,0,3],"spatial":{"panning":"pan","occlusion":0}});
+    assert_eq!(tick(&mut state, &p, 2, vec![cue.clone()]).unwrap().len(), 1);
+}
+
+#[test]
 fn future_start_pauses_with_game_and_survives_save() {
     let p = plan();
     let mut state = SoundTimeline::default();

@@ -84,7 +84,7 @@ impl Plan {
             Some(q) if dist(p, q) < 1e-3 => q,
             _ => p,
         };
-        let aim = |to: Point| Goal { profile: goal.profile.clone(), to: snap(to), speed: goal.speed, acceptance: goal.acceptance, cell: None };
+        let aim = |to: Point| Goal { to: snap(to), cell: None, to_level: None, exit: None, ..goal.clone() };
         let end = goal.cell.unwrap_or_else(|| t.cell_of(target));
         // A far destination cannot know its ground height. Once its cell
         // is live, use the walk floor nearest the given point.
@@ -157,5 +157,17 @@ impl Plan {
                 aim(target)
             }
         }
+    }
+}
+
+/// A streamed world's `toLevel`: the named or implicit cell, as a cell goal.
+pub(super) fn named(goal: &Goal, frame: &Frame<'_>, t: &Tiled, name: &str) -> Result<Goal> {
+    if goal.exit.is_some() || goal.cell.is_some() {
+        return Err("in a streamed world give toLevel or cell, without an exit".into());
+    }
+    let cell = frame.grid.and_then(|g| g.origins.get(name).copied()).or_else(|| crate::levels::stream::parse(name));
+    match cell {
+        Some(c) if (t.exists)(c) => Ok(Goal { cell: Some(c), to_level: None, ..goal.clone() }),
+        _ => Err(format!("unknown streamed cell {name}")),
     }
 }

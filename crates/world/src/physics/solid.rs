@@ -90,7 +90,7 @@ impl<'a> World<'a> {
                     ],
                 }
             }
-            Primitive::Round(_) => unreachable!(),
+            Primitive::Round(_) | Primitive::Curved(_) => unreachable!(),
         }
     }
     fn from_hull(hull: &'a Hull, transform: impl Fn(V) -> V, rotate: impl Fn(V) -> V) -> Self {
@@ -148,6 +148,9 @@ fn cross_axis(u: V, v: V) -> Option<V> {
 }
 
 pub(in crate::physics) fn part_gap(a: &Hull, b: &Hull) -> f64 {
+    if a.curve().is_some() || b.curve().is_some() {
+        return support::local_gap(a, b);
+    }
     let left = World::from_hull(a, |v| v, |n| n);
     let right = World::from_hull(b, |v| v, |n| n);
     sat::<true>(&left, &right, false).gap
@@ -435,6 +438,12 @@ fn extent(m: Motion, q: Q, direction: V) -> f64 {
             .fold(f64::NEG_INFINITY, f64::max),
         Shape::Box { half_extents } => local.abs().dot(vec(*half_extents)),
         Shape::Capsule { half_height, .. } => local.y.abs() * f64::from(*half_height),
+        Shape::Cylinder { .. } | Shape::Cone { .. } => m
+            .collider
+            .shape
+            .frustum()
+            .expect("solid of revolution")
+            .extent(local),
         // Spherical radii are invariant. A mesh target is always fixed.
         Shape::Sphere { .. } | Shape::Mesh { .. } => 0.,
         Shape::Compound { .. } => unreachable!("casts use individual parts"),

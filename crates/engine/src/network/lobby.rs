@@ -24,6 +24,99 @@ pub(super) struct LobbyConfig {
     pub max_spectators: usize,
     pub auto_start_ticks: Option<u32>,
     pub min_ready: Option<usize>,
+    /// Set by `pe host`. A standby reads it with the rest of this
+    /// configuration, so the room stays unattended after a host migration.
+    #[serde(default)]
+    pub dedicated: Option<Dedicated>,
+}
+
+/// How a room runs with no operator. The listener grants the next clock
+/// interval when one finishes, and closes the room by itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Dedicated {
+    /// Ticks in each clock interval.
+    pub interval_ticks: u32,
+    /// Close a started match once no player has been connected this long.
+    pub empty_seconds: u32,
+    /// Keep a finished match readable this long before closing the room.
+    pub linger_seconds: u32,
+}
+
+/// Clock grants an unattended room may have refused in a row before it
+/// stops the match.
+pub(super) const GRANT_ATTEMPTS: u32 = 5;
+
+/// What an unattended room does next.
+#[derive(Debug, PartialEq)]
+pub(super) enum Unattended {
+    Wait,
+    /// Grant this many ticks of paced play.
+    Play(u32),
+    /// Close the room and give this reason.
+    Close(&'static str),
+}
+
+/// What the listener knows when it decides.
+pub(super) struct Standing<'a> {
+    /// The lobby started the match.
+    pub started: bool,
+    /// The game has a result or reached its tick limit.
+    pub over: bool,
+    /// State of the last clock, if there was one.
+    pub clock: Option<&'a str>,
+    /// Ticks until the game's tick limit.
+    pub remaining: u32,
+    /// Players with a live connection.
+    pub online: usize,
+    /// Seconds until this listener expires.
+    pub lifetime: u64,
+}
+
+/// The timers of an unattended room.
+#[derive(Default)]
+pub(super) struct Watch {
+    over: Option<Instant>,
+    empty: Option<Instant>,
+}
+impl Watch {
+    pub fn next(&mut self, policy: &Dedicated, at: Standing, now: Instant) -> Unattended {
+        // A clock that failed, for example on a full journal, cannot be
+        // continued. The match is over where it stands.
+        let stuck = at.clock == Some("failed");
+        if at.over || stuck {
+            let since = *self.over.get_or_insert(now);
+            let linger = Duration::from_secs(policy.linger_seconds.into());
+            return if now.duration_since(since) >= linger {
+                Unattended::Close(if stuck { "stopped" } else { "ended" })
+            } else {
+                Unattended::Wait
+            };
+        }
+        // Before the match starts the lobby waits for as long as the
+        // listener lives.
+        if !at.started {
+            return Unattended::Wait;
+        }
+        if at.online == 0 {
+            let since = *self.empty.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(policy.empty_seconds.into()) {
+                return Unattended::Close("empty");
+            }
+        } else {
+            self.empty = None;
+        }
+        // An operator's pause holds. Only a finished interval is followed
+        // by the next one, and never past the listener's own deadline.
+        if at.clock != Some("finished") {
+            return Unattended::Wait;
+        }
+        let affordable = u32::try_from(at.lifetime.saturating_sub(3) * world::HZ as u64)
+            .unwrap_or(u32::MAX);
+        match policy.interval_ticks.min(at.remaining).min(affordable) {
+            0 => Unattended::Wait,
+            ticks => Unattended::Play(ticks),
+        }
+    }
 }
 
 pub(super) struct Spectator {
@@ -38,6 +131,8 @@ pub(super) struct Spectator {
     pub connected_once: bool,
     pub detached_since: Option<Instant>,
     pub last_seen: Instant,
+    /// Digest of the token a previous host issued. See `Invitation::adopted`.
+    pub adopted: Option<String>,
 }
 
 pub(super) struct Lobby {
@@ -52,6 +147,10 @@ pub(super) struct Lobby {
     pub last_pushed_revision: u64,
     last_state_fp: String,
     bad_codes: VecDeque<Instant>,
+    /// The standby that takes this room over if the host stops answering,
+    /// and when it last reported in. Players read it from the roster.
+    pub successor: Option<standby::Successor>,
+    successor_seen: Option<Instant>,
 }
 
 pub(super) fn generate_join_code() -> String {
@@ -185,7 +284,59 @@ impl Lobby {
             last_pushed_revision: 0,
             last_state_fp: String::new(),
             bad_codes: VecDeque::new(),
+            successor: None,
+            successor_seen: None,
         }
+    }
+
+    /// Whether a different standby is reporting to this host right now.
+    pub fn has_other_successor(&self, next: &standby::Successor) -> bool {
+        self.successor.as_ref().is_some_and(|current| current != next)
+            && self
+                .successor_seen
+                .is_some_and(|seen| seen.elapsed() < standby::RIVAL_WINDOW)
+    }
+    /// A standby reported in. Players learn of a new or changed successor
+    /// through the next roster revision.
+    pub fn set_successor(&mut self, next: standby::Successor) {
+        self.successor_seen = Some(Instant::now());
+        if self.successor.as_ref() != Some(&next) {
+            self.successor = Some(next);
+            self.bump();
+        }
+    }
+
+    /// Continue the lobby of the host this standby replaced.
+    pub fn adopt(&mut self, adopted: &standby::Adoption) {
+        self.names.extend(adopted.names.clone());
+        self.ready.extend(adopted.ready.clone());
+        self.auto_started = adopted.auto_started;
+        // Players reach a new host only after they notice the old one is
+        // gone, so give each spectator a minute before its slot is pruned.
+        let seen = Instant::now() + standby::RETURN_GRACE;
+        for (index, spec) in adopted.spectators.iter().enumerate() {
+            self.spectators.push(Spectator {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                key: spec.placeholder.clone(),
+                synced_tick: None,
+                synced_clock: None,
+                synced_roster_rev: None,
+                last_actors: Actors::new(),
+                last_actors_tick: 0,
+                connected_once: false,
+                detached_since: None,
+                last_seen: seen,
+                adopted: Some(spec.key.clone()),
+            });
+            self.next_spec = self.next_spec.max(index as u32 + 2);
+        }
+        for spec in &self.spectators {
+            if let Some(n) = spec.id.strip_prefix("spec-").and_then(|n| n.parse::<u32>().ok()) {
+                self.next_spec = self.next_spec.max(n + 1);
+            }
+        }
+        self.bump();
     }
 
     pub fn min_ready(&self, seat_count: usize) -> usize {
@@ -294,6 +445,14 @@ impl Lobby {
     /// and advance `self.revision` so all connected peers and lobby browsers stay in sync.
     pub fn sync_live_state<T: HostTransport>(&mut self, n: &Network, seats: &[Invitation], adapter: &T) {
         self.prune_spectators(adapter);
+        if self
+            .successor_seen
+            .is_some_and(|seen| seen.elapsed() >= standby::SUCCESSOR_FRESH)
+        {
+            self.successor = None;
+            self.successor_seen = None;
+            self.bump();
+        }
         // Clear ready state for any client no longer actively seated.
         for (client, is_ready) in self.ready.iter_mut() {
             if *is_ready
@@ -444,7 +603,7 @@ impl Lobby {
             })
             .collect();
         let (claimed, open, ready_count, min_ready, all_ready) = self.ready_counts(n);
-        json!({
+        let mut roster = json!({
             "revision": self.revision,
             "seats": seat_rows,
             "spectators": spectators,
@@ -456,7 +615,14 @@ impl Lobby {
             "allReady": all_ready,
             "autoStartTicks": self.config.auto_start_ticks,
             "autoStarted": self.auto_started,
-        })
+            "successor": self.successor,
+        });
+        // An unattended room says so. Older pages ignore the field.
+        if let Some(policy) = &self.config.dedicated {
+            roster["dedicated"] = json!({"emptySeconds":policy.empty_seconds,
+                "lingerSeconds":policy.linger_seconds});
+        }
+        roster
     }
 
     pub fn maybe_auto_start(
@@ -484,10 +650,23 @@ impl Lobby {
         if grant == 0 {
             return Ok(None);
         }
+        let clock = self.play(db, s, n, listener, grant)?;
+        self.auto_started = true;
+        Ok(Some(clock))
+    }
+    /// Grant the listener an interval of paced play, as `network.play` does.
+    pub fn play(
+        &mut self,
+        db: &Db,
+        s: &Session,
+        n: &Network,
+        listener: &str,
+        ticks: u32,
+    ) -> Result<Value> {
         let args = json!({
             "network": n.id,
             "listener": listener,
-            "ticks": grant
+            "ticks": ticks
         });
         let sql = store::transaction(&db.sql)?;
         store::check_active(&sql, s)?;
@@ -505,9 +684,8 @@ impl Lobby {
             }),
         )?;
         sql.commit()?;
-        self.auto_started = true;
         self.bump();
-        Ok(Some(clock))
+        Ok(clock)
     }
 
     pub fn claim_seat<T: HostTransport>(
@@ -648,6 +826,7 @@ impl Lobby {
             client: client_id.clone(),
             generation,
             key: key.clone(),
+            adopted: None,
             retry: None,
             synced_tick: None,
             synced_clock: None,
@@ -740,6 +919,7 @@ impl Lobby {
             connected_once: false,
             detached_since: None,
             last_seen: Instant::now(),
+            adopted: None,
         });
         self.bump();
         let roster = self.roster_json(n, seats, adapter);
@@ -762,6 +942,108 @@ impl Lobby {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unattended_room_keeps_its_clock_running_and_closes_itself() {
+        let policy = Dedicated {
+            interval_ticks: 600,
+            empty_seconds: 20,
+            linger_seconds: 5,
+        };
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let standing = |started, clock, online| Standing {
+            started,
+            over: false,
+            clock,
+            remaining: 9000,
+            online,
+            lifetime: 3000,
+        };
+        let mut watch = Watch::default();
+
+        // The lobby waits for players as long as the listener lives, with
+        // nobody connected and no clock.
+        assert_eq!(watch.next(&policy, standing(false, None, 0), at(0)), Unattended::Wait);
+        assert_eq!(watch.next(&policy, standing(false, None, 0), at(900)), Unattended::Wait);
+
+        // A started match gets the next interval when one finishes, and
+        // only then. A pause by an operator holds.
+        for clock in ["queued", "running", "paused", "expired"] {
+            let next = watch.next(&policy, standing(true, Some(clock), 2), at(901));
+            assert_eq!(next, Unattended::Wait, "{clock}");
+        }
+        assert_eq!(
+            watch.next(&policy, standing(true, Some("finished"), 2), at(902)),
+            Unattended::Play(600)
+        );
+        // The interval never passes the game's tick limit or the
+        // listener's own deadline.
+        let near_limit = Standing {
+            remaining: 45,
+            ..standing(true, Some("finished"), 2)
+        };
+        assert_eq!(watch.next(&policy, near_limit, at(903)), Unattended::Play(45));
+        let near_deadline = Standing {
+            lifetime: 8,
+            ..standing(true, Some("finished"), 2)
+        };
+        assert_eq!(watch.next(&policy, near_deadline, at(903)), Unattended::Play(300));
+        let at_deadline = Standing {
+            lifetime: 3,
+            ..standing(true, Some("finished"), 2)
+        };
+        assert_eq!(watch.next(&policy, at_deadline, at(903)), Unattended::Wait);
+
+        // The match goes on while everyone is away, for a while. A player
+        // who comes back starts that time again.
+        assert_eq!(
+            watch.next(&policy, standing(true, Some("finished"), 0), at(910)),
+            Unattended::Play(600)
+        );
+        assert_eq!(watch.next(&policy, standing(true, Some("running"), 0), at(929)), Unattended::Wait);
+        assert_eq!(watch.next(&policy, standing(true, Some("running"), 1), at(929)), Unattended::Wait);
+        assert_eq!(watch.next(&policy, standing(true, Some("running"), 0), at(940)), Unattended::Wait);
+        assert_eq!(watch.next(&policy, standing(true, Some("running"), 0), at(959)), Unattended::Wait);
+        assert_eq!(
+            watch.next(&policy, standing(true, Some("running"), 0), at(960)),
+            Unattended::Close("empty")
+        );
+
+        // A finished game stays readable for the linger time, then closes,
+        // whoever is still connected.
+        let mut watch = Watch::default();
+        let over = || Standing {
+            over: true,
+            remaining: 0,
+            ..standing(true, Some("finished"), 2)
+        };
+        assert_eq!(watch.next(&policy, over(), at(1000)), Unattended::Wait);
+        assert_eq!(watch.next(&policy, over(), at(1004)), Unattended::Wait);
+        assert_eq!(watch.next(&policy, over(), at(1005)), Unattended::Close("ended"));
+
+        // A clock that failed, as on a full journal, is not granted again.
+        let mut watch = Watch::default();
+        assert_eq!(watch.next(&policy, standing(true, Some("failed"), 2), at(0)), Unattended::Wait);
+        assert_eq!(
+            watch.next(&policy, standing(true, Some("failed"), 2), at(5)),
+            Unattended::Close("stopped")
+        );
+
+        // A standby reads the policy with the rest of the lobby settings,
+        // and settings written before it existed still load.
+        let config = LobbyConfig {
+            enabled: true,
+            dedicated: Some(policy.clone()),
+            ..Default::default()
+        };
+        let copy: LobbyConfig = serde_json::from_value(json!(config)).unwrap();
+        assert_eq!(copy.dedicated, Some(policy));
+        let old: LobbyConfig = serde_json::from_value(json!({"enabled":true,"join_code":null,
+            "max_spectators":0,"auto_start_ticks":null,"min_ready":null}))
+        .unwrap();
+        assert_eq!(old.dedicated, None);
+    }
 
     #[test]
     fn join_code_generation_validation_and_normalization() {

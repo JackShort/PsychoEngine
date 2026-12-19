@@ -27,7 +27,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Player","Walkable","Goal","Interaction","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Decal","Player","Walkable","Goal","Interaction","Custom"];
 
 fn deformation_schema() -> Value {
     let span = json!({
@@ -62,6 +62,8 @@ pub fn component(name:&str)->Result<Value>{
     let convex=json!({"type":"object","description":"Closed solid for 3D bodies. Zero-based indices, outward right-hand winding. Validate with geometry.convex.",
                  "properties":{"type":{"const":"convex"},"vertices":{"type":"array","items":point,"minItems":4,"maxItems":64},
                   "triangles":{"type":"array","minItems":4,"maxItems":124,"items":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":63}}}},"required":["type","vertices","triangles"]});
+    let revolved=json!({"type":"object","description":"Exact solid cylinder or cone for 3D bodies. center and unit axis are body-local and default to the origin and +Y. A cone's base disc is halfHeight below center and its apex halfHeight above.",
+                 "properties":{"type":{"enum":["cylinder","cone"]},"radius":range(0.001,1000.,"metres"),"halfHeight":range(0.001,1000.,"metres"),"center":point,"axis":point},"required":["type","radius","halfHeight"]});
     let (class,properties,required)=match name{
         "Transform"=>("source",json!({"translation":point,"scale":point,"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"normalized XYZW"}}),json!([])),
         "Driver"=>("simulation",json!({"bindings":{"type":"object"},"components":{"type":"object"},"pool":{"type":["string","null"]},"hidden":{"type":"boolean"},"receive":{"type":["boolean","null"],"description":"Include in script actor views"},"data":{"description":"Up to 4096 bytes of gameplay data"}}),json!([])),
@@ -71,10 +73,11 @@ pub fn component(name:&str)->Result<Value>{
                 {"type":"object","properties":{"type":{"const":"box"},"halfExtents":{"type":"array","minItems":3,"maxItems":3,"items":range(0.001,1000.,"metres")}},"required":["type","halfExtents"]},
                 {"type":"object","properties":{"type":{"const":"sphere"},"radius":range(0.001,1000.,"metres")},"required":["type","radius"]},
                 {"type":"object","properties":{"type":{"const":"capsule"},"radius":range(0.001,1000.,"metres"),"halfHeight":range(0.,1000.,"metres")},"required":["type","radius","halfHeight"]},
+                revolved,
                 convex,
-                {"type":"object","description":"One 3D body with nonoverlapping convex parts in body-local coordinates. Up to 256 vertices and 496 triangles in total. Validate with geometry.compound.",
-                 "properties":{"type":{"const":"compound"},"parts":{"type":"array","items":convex,"minItems":1,"maxItems":16}},"required":["type","parts"]},
-                {"type":"object","properties":{"type":{"const":"mesh"},"vertices":{"type":"array","items":point},"triangles":{"type":"array","items":point}},"required":["type","vertices","triangles"]}
+                {"type":"object","description":"One 3D body with nonoverlapping convex, cylinder or cone parts in body-local coordinates. Convex parts have up to 256 vertices and 496 triangles in total. Validate with geometry.compound.",
+                 "properties":{"type":{"const":"compound"},"parts":{"type":"array","items":{"oneOf":[convex,revolved]},"minItems":1,"maxItems":16}},"required":["type","parts"]},
+                {"type":"object","description":"Two-sided triangles for a static or kinematic body. 3–65,536 vertices and 1–131,072 triangles.","properties":{"type":{"const":"mesh"},"vertices":{"type":"array","items":point},"triangles":{"type":"array","items":point}},"required":["type","vertices","triangles"]}
             ]},
             "velocity":point,"angularVelocity":point,"mass":range(0.001,1.0e6,"kg"),"gravityScale":range(-100.,100.,"multiplier"),
             "inertia":{"type":"array","minItems":3,"maxItems":3,"items":range(1.0e-12,1.0e13,"kg m²"),
@@ -116,6 +119,9 @@ pub fn component(name:&str)->Result<Value>{
         "Camera"=>("presentation",json!({"target":point,"fov":range(10.,100.,"degrees"),
             "grade":crate::grading::grade_schema(),"optics":crate::grading::optics_schema()}),json!(["target","fov"])),
         "Collider"=>("simulation",json!({"radius":{"type":"number","exclusiveMinimum":0,"maximum":40,"description":"metres"},"sensor":{"type":"boolean"}}),json!(["radius"])),
+        "Decal"=>("presentation",json!({"size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.01,64.,"metres: width, depth along the local -Y projection, length")},
+            "color":color,"opacity":range(0.,1.,"linear, default 1"),"shape":{"type":"string","enum":["box","disc"],"default":"box"},
+            "edge":range(0.,1.,"fraction of the footprint that fades at the rim, default 0.1"),"roughness":range(0.,1.,"replaces the surface roughness")}),json!(["size","color"])),
         "Emitter"=>("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color,
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",

@@ -62,7 +62,10 @@ impl Room {
                 old.is_none(),
                 "client already exists, reconnect the disconnected identifier"
             );
-            ensure!(self.peers.len() < 32, "network peer history is full");
+            ensure!(
+                self.peers.len() < self.config.client_history(),
+                "network peer history is full"
+            );
             let index = a.int("seat", u32::MAX)? as usize;
             ensure!(index < self.config.seats.len(), "unknown seat");
             if let Some(owner) = self.peers_at(index) {
@@ -395,15 +398,45 @@ impl Room {
         }
     }
 
+    /// The digest this authority committed at a tick, if it has that tick.
+    /// Tick zero is the pinned build and seed, which the handshake checks.
+    fn committed(&self, tick: u32) -> Option<&str> {
+        (tick > 0)
+            .then(|| self.server.commits.get(tick as usize - 1))
+            .flatten()
+            .map(|c| c.digest.as_str())
+    }
+    /// A client that names the digest of its confirmed tick may hold history
+    /// this authority never committed: after host migration it can be ahead
+    /// of the new authority, or hold ticks the new one replaced. Such a
+    /// client gets a full baseline, never deltas on top of a different past.
+    fn cursor(&self, after: Option<u32>, known: Option<&str>, end: u32) -> (Option<u32>, bool) {
+        match (after, known) {
+            (Some(tick), Some(digest))
+                if tick > end || (tick > 0 && self.committed(tick) != Some(digest)) =>
+            {
+                (None, true)
+            }
+            _ => (after, false),
+        }
+    }
+
     // A browser receives the state of its own reliable channel only. It can
     // request a baseline or a bounded contiguous interval of tick deltas.
-    pub fn sync(&self, id: &str, generation: u32, after: Option<u32>) -> Result<Value> {
+    pub fn sync(
+        &self,
+        id: &str,
+        generation: u32,
+        after: Option<u32>,
+        known: Option<&str>,
+    ) -> Result<Value> {
         let p = self.peer(id)?;
         ensure!(
             !self.closed && p.status.is_none() && p.generation == generation,
             "client disconnected or replaced"
         );
         let end = p.confirmed.state.tick;
+        let (after, rewound) = self.cursor(after, known, end);
         let start = after.unwrap_or(0);
         ensure!(start <= end, "cursor beyond last confirmed tick");
         let baseline = after.is_none() || end - start > 180;
@@ -412,6 +445,9 @@ impl Room {
             "handshake":self.config.handshake(),"slot":settings,"ownership":self.ownership(),"serverTick":self.tick(),
             "status":p.summary(&self.config,self.tick())["status"],"from":start,"to":end,"ack":p.ack,"next":p.next,
             "maxPrediction":self.config.max_prediction,"lastRequested":p.last_requested,"digest":p.confirmed.state.digest()});
+        if rewound {
+            response["rewound"] = json!(true);
+        }
         if !baseline && (start == end || start == p.previous_tick) {
             let mut changed = Actors::new();
             let mut removed = Vec::new();
@@ -477,11 +513,13 @@ impl Room {
         &self,
         id: &str,
         after: Option<u32>,
+        known: Option<&str>,
         previous_actors: &Actors,
         previous_tick: u32,
     ) -> Result<(Value, Actors)> {
         ensure!(!self.closed, "network is closed");
         let end = self.tick();
+        let (after, rewound) = self.cursor(after, known, end);
         let start = after.unwrap_or(0);
         ensure!(start <= end, "cursor beyond last confirmed tick");
         let baseline = after.is_none() || end - start > 180;
@@ -506,6 +544,9 @@ impl Room {
             "lastRequested": 0,
             "digest": self.server.run.state.digest()
         });
+        if rewound {
+            response["rewound"] = json!(true);
+        }
         if !baseline && (start == end || start == previous_tick) {
             let mut changed = Actors::new();
             let mut removed = Vec::new();
@@ -558,5 +599,108 @@ impl Room {
         }
         response["commandEncoding"] = json!("json-text");
         Ok((response, actors))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    #[test]
+    fn sixteen_seats_commit_simultaneous_input_and_converge() {
+        let source = scripted_source(AXIS_SCRIPT);
+        let state = source.run(7).unwrap().state;
+        assert!(validate_seats(&axis_seats(MAX_SEATS), &state).is_ok());
+        for count in [0, MAX_SEATS + 1] {
+            let error = validate_seats(&axis_seats(count), &state).unwrap_err();
+            assert_eq!(error.to_string(), "assign one to 16 seats");
+        }
+
+        let mut room = scripted_room(&source, MAX_SEATS);
+        for seat in 0..MAX_SEATS {
+            join(&mut room, &source, &format!("player-{seat}"), seat).unwrap();
+        }
+        // The seat count does not loosen ownership: seat 15 cannot move seat 0.
+        assert!(
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client":"player-15","sequence":1,"tick":1,"input":{"p0":1}}),
+            )
+            .is_err()
+        );
+        // Submit in reverse so the commit order comes from the seat index.
+        // Controls are fixed point in thousandths, so use exact hundredths.
+        for seat in (0..MAX_SEATS).rev() {
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client":format!("player-{seat}"),"sequence":1,"tick":1,
+                    "input":{format!("p{seat}"):(seat as f64 + 1.) / 100.}}),
+            )
+            .unwrap();
+        }
+        let step = room
+            .apply(&source, "network.advance", &json!({"ticks":3,"settle":true}))
+            .unwrap();
+        assert_eq!(step["converged"], true);
+        assert_eq!(step["ownership"].as_array().unwrap().len(), MAX_SEATS);
+
+        let play = room.server.run.state.play.as_ref().unwrap();
+        for seat in 0..MAX_SEATS {
+            assert_eq!(play.state[format!("p{seat}")], (seat as f64 + 1.) / 100.);
+        }
+        // All sixteen proposals for tick 1 became one canonical control record.
+        assert_eq!(room.server.commits[0].commands.len(), 1);
+        let digest = room.server.run.state.digest();
+        assert_eq!(room.peers.len(), MAX_SEATS);
+        for peer in room.peers.values() {
+            assert_eq!(peer.confirmed.state.digest(), digest);
+            assert_eq!(peer.predicted.state.digest(), digest);
+            assert_eq!(peer.ack, 1);
+        }
+    }
+
+    #[test]
+    fn client_history_and_journal_budgets_grow_only_past_eight_seats() {
+        let source = scripted_source(AXIS_SCRIPT);
+        for (seats, history, operations) in
+            [(1, 32, 10_000), (8, 32, 10_000), (9, 36, 20_000), (16, 64, 20_000)]
+        {
+            let config = scripted_config(&source, axis_seats(seats));
+            assert_eq!(config.client_history(), history, "{seats} seats");
+            assert_eq!(config.journal_operations(), operations, "{seats} seats");
+        }
+
+        // Fill every seat, let each reservation lapse and seat new clients
+        // until the room refuses another identifier.
+        let fill = |seats: usize| {
+            let mut room = scripted_room(&source, seats);
+            let mut joined = 0;
+            loop {
+                for seat in 0..seats {
+                    let client = format!("client-{joined}");
+                    if join(&mut room, &source, &client, seat).is_err() {
+                        return joined;
+                    }
+                    joined += 1;
+                }
+                for id in room
+                    .peers
+                    .values()
+                    .filter(|p| p.status.is_none())
+                    .map(|p| p.id.clone())
+                    .collect::<Vec<_>>()
+                {
+                    room.apply(&source, "network.disconnect", &json!({"client":id}))
+                        .unwrap();
+                }
+                room.apply(&source, "network.advance", &json!({"ticks":3}))
+                    .unwrap();
+            }
+        };
+        assert_eq!(fill(8), 32);
+        assert_eq!(fill(16), 64);
     }
 }

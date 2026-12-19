@@ -354,6 +354,31 @@ fn a_follower_routes_to_a_cell_that_was_unloaded_when_asked() {
 }
 
 #[test]
+fn to_level_names_a_streamed_cell_like_a_cell_goal() {
+    // The same far goal by cell coordinates and by implicit cell name.
+    let by_cell = run(&walker(TRAVEL, 40));
+    let named = TRAVEL.replace("cell:[9,0,-2]", "toLevel:\"c9_0_-2\"");
+    let by_name = run(&walker(&named, 40));
+    let mut pair = [by_cell, by_name];
+    for r in &mut pair {
+        for _ in 0..240 {
+            r.step().unwrap();
+        }
+    }
+    let [a, b] = &pair;
+    let pose = |r: &Run| r.state.play.as_ref().unwrap().poses["hero"].translation;
+    assert_eq!(pose(a), pose(b));
+    assert_eq!(a.state.play.as_ref().unwrap().state["long"], "seam");
+    assert_eq!(b.state.play.as_ref().unwrap().state["long"], "seam");
+    // An exit belongs to swapped levels. An unknown cell is refused.
+    for bad in ["toLevel:\"c9_0_-2\",exit:[1,0,1]", "toLevel:\"nowhere\""] {
+        let mut r = run(&walker(&TRAVEL.replace("cell:[9,0,-2]", bad), 40));
+        let e = r.step().unwrap_err();
+        assert!(e.contains("streamed"), "{e}");
+    }
+}
+
+#[test]
 fn packages_place_statics_and_let_moving_trees_follow_poses() {
     let p = world(IDLE, [0, 0, 0], 20, 32, [0.; 3]);
     let w = World::new(Arc::new(p)).unwrap();

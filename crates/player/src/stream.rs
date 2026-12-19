@@ -17,7 +17,7 @@ pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
     let mut ids=BTreeSet::new();
     if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>1056
       ||manifest.pages.iter().any(|p|p.id>=1056||!ids.insert(p.id)||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
-      ||manifest.proxies.len()>2048||manifest.lights.len()>64{return Err("incompatible scenery manifest".into())}
+      ||manifest.proxies.len()>2048||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
 
@@ -121,18 +121,24 @@ impl Resources{
     self.resident.insert(id);
     Ok(())
  }
- #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,cast:&Cast,view:&View,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
+ /// Clear the indirect draw and its counters before a view culls into them.
+ pub fn rewind(&self,q:&w::Queue){
     q.write_buffer(&self.commands,0,bytemuck::cast_slice(&[0u32,1,0,0,0,0,0,0,0,0,0,0]));
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub fn update(&mut self,q:&w::Queue,cast:&Cast,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
+    self.rewind(q);
     if !cast.skins.is_empty(){q.write_buffer(&self.poses,0,bytemuck::cast_slice(&cast.skins));}
-    self.instances.update(q,&self.manifest.prototypes,&self.ranges,view);
+    self.instances.update(q,&self.manifest.prototypes,&self.ranges,sight);
     self.requests.clone_from(&self.instances.requests);self.pending=self.instances.deferred;self.max_extent=self.instances.peak;self.checks+=1;
     for c in &self.ranges{
         let page=c.coarse[3];if c.fine[2]&INSTANCE!=0||page==0||self.resident.contains(&page){continue}
         let s=Vec4::from_array(c.sphere);
-        if !view.visible(s.truncate(),s.w+1.){continue}
-        let w=(view.clip*s.truncate().extend(1.)).w;
-        let estimate=2.*(s.w+0.32)*view.px/(w-s.w-0.32).max(0.1);
+        // The largest projection among the views that see the cluster.
+        let Some(estimate)=sight.views().iter().filter(|view|view.visible(s.truncate(),s.w+1.)).map(|view|{
+            let w=(view.clip*s.truncate().extend(1.)).w;
+            2.*(s.w+0.32)*view.px/(w-s.w-0.32).max(0.1)
+        }).reduce(f32::max)else{continue};
         if estimate>=c.fine[3]as f32{
             self.pending+=1;self.max_extent=self.max_extent.max(estimate)
         }
@@ -140,7 +146,7 @@ impl Resources{
     }
     if let Some(visuals)=&mut self.visuals{
         let budget=4096usize.saturating_sub(self.manifest.proxies.len()+extra+cast.proxies.len());
-        visuals.update(q,&self.manifest.visuals,state,view,alpha,reset,audit,budget);
+        visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget);
         self.requests.extend(visuals.requests());
     }
     self.misses+=self.pending as u32;

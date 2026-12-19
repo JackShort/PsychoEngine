@@ -1,7 +1,7 @@
 use art::{*,scene::{Manifest,BoxProxy,Radiance}};
 use wgpu::{self as w,BindGroup,Buffer,Device,Queue,RenderPipeline,ComputePipeline,TextureFormat};
 use std::sync::{Arc,Mutex};
-use super::{Game,JsResult,err,gpu::*,rig::{Cast,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
+use super::{Game,JsResult,err,gpu::*,rig::{Cast,Sight,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
 use wasm_bindgen::prelude::*;
 use serde::Deserialize;
 #[path="cinema.rs"]
@@ -14,9 +14,13 @@ mod cinema;
 use frame_graph::{Journal,Pass};
 #[path="medium.rs"]mod medium;
 #[path="local_shadow.rs"]mod local_shadow;
+#[path="distant_shadow.rs"]mod distant_shadow;
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
+#[path="views.rs"]mod views;
+use crate::lens::Lens;
+use super::quality;
 #[path="level_render.rs"]
 mod level_render;
 #[path="replacement.rs"]
@@ -32,6 +36,7 @@ struct Camera{
     #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
     grade:Option<world::grading::Grade>,optics:Option<world::grading::Optics>,
     measure_draw:Option<extensions::Coverage>,
+    shading:quality::Overrides,
     cluster_error:Option<f32>,cluster_depth:bool,
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
     mask:[u32;4],selected:Vec<usize>,cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
@@ -40,12 +45,17 @@ struct Camera{
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     live_view:Option<diagnostics::LiveView>,
+    /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
+    views:Vec<Lens>,
+    /// Headset eyes in the session's reference space, placed at eye and
+    /// target. Draws one view per eye and replaces `views`.
+    stereo:Vec<crate::stereo::Eye>,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
-      grade:None,optics:None,_arm:None,cluster_error:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,shading:Default::default(),cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,live_view:None}}
+      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,live_view:None,views:vec![],stereo:vec![]}}
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
@@ -91,9 +101,9 @@ struct Programs{
     signals:opaque::Demand,
     graph:graphics::Modules,
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
-    contact_half:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
+    contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -111,11 +121,11 @@ impl Programs{
        forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
-       contact_half:cs(d,&post,"contact_half"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
+       contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
-       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),
+       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
@@ -124,15 +134,16 @@ impl Programs{
 }
 
 struct Persistent{
-    lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,
+    lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,distant:distant_shadow::Distant,
+    decals:crate::decals::Decals,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],blend:[BindGroup;2],
 }
 struct SteadyBindings{
-    medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,
+    medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
     visuals:Option<VisualBindings>,
     fixed:[BindGroup;2],animated:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;4],gi:[BindGroup;2],
     scenery:[BindGroup;2],figures:[BindGroup;2]
@@ -155,13 +166,13 @@ impl SteadyBindings{
     let u=&r.uniform;
     let t=&r.transport;
     let gi=std::array::from_fn(|i|group(d,&p.update,&[
-        buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
-        buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
+        buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+        buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
         buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
     ]));
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
-        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
-            buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
+        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
@@ -179,10 +190,11 @@ impl SteadyBindings{
             shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
             coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
+            blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,r,maps,models),
+    Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
          medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,&p.shadow_filter,&p.sampler),
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
@@ -194,58 +206,79 @@ impl SteadyBindings{
 struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
-    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,water:Image,history:[Image;2],post_hdr:Image,
+    /// Copy of the opaque scene that glass refracts, and the transparent
+    /// pipeline's second group: with that copy and scene depth, or without.
+    scene:Image,refract:Option<[BindGroup;2]>,
+    /// For each blurred level of `scene`: its view and the group that reads the level above.
+    scene_levels:Vec<(w::TextureView,BindGroup)>,
+    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,water:Image,history:[Image;2],post_hdr:Image,
     vel_tile:Image,vel_max:Image,dof_coc:Image,dof_near_tile:Image,dof_near:Image,dof_far:Image,
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
-    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,blend:Option<[BindGroup;2]>,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
+    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
     vel_tile_bg:[BindGroup;2],vel_neighbor_bg:BindGroup,mb_bg:[BindGroup;2],
     dof_pre_bg:[BindGroup;3],dof_dilate_bg:BindGroup,dof_bokeh_bg:BindGroup,
     filter:[BindGroup;3],hist:[BindGroup;3],adapt:BindGroup,out:[BindGroup;3],debug:BindGroup,
 }
 impl Targets{
+ /// The composition pass reads one frame's targets and one world's steady
+ /// resources. Resizing replaces the former, a level change the latter.
  pub(super) fn compose_groups(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image)->[BindGroup;2]{
     let u=&r.uniform;
     std::array::from_fn(|i|group(d,&p.compose,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
         tex(8,&r.shadow[0].view),tex(25,&r.shadow[1].view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
-        buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.tiles),
+        buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
     ]))
  }
- pub(super) fn blend_groups(d:&Device,p:&Programs,r:&Persistent,maps:&crate::materials::Materials,models:Option<&crate::visual::Visuals>,water:&Image,depth:&Image)->Option<[BindGroup;2]>{
-    let (programs,models)=p.visuals.as_ref().zip(models)?;
-    let u=&r.uniform;let t=&r.transport;
-    Some(std::array::from_fn(|i|{
-        let list=vec![
-            buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),
-            buf(28,&t.lights),buf(29,&t.tiles),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),
-            tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
-            tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),
-            sample(34,&p.shadow_filter),buf(14,&models.joints),buf(26,&models.deltas),
-            tex(37,&depth.view),tex(38,&water.view),sample(39,&p.sampler),
-        ];
-        material_group(d,p,maps,&programs.blend,&list)
-    }))
- }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact);
-    self.blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&self.water,&self.depth);
+    self.refract=Self::refract_groups(d,p,&self.scene,&self.depth);
  }
- fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4])->Self{
+ /// The transparent pipeline's second group: the copy of the opaque scene
+ /// with scene depth, or without. The group belongs to that pipeline, so a
+ /// rebuilt pipeline needs it made again.
+ fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->Option<[BindGroup;2]>{
+    p.visuals.as_ref().map(|programs|{
+        // Rough glass reads between levels.
+        let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
+        // The depth target cannot be bound while a pass writes it, so a
+        // frame without refraction binds a texel of its own instead.
+        let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
+        let layout=programs.blend.get_bind_group_layout(1);
+        let make=|z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some("refraction scene"),layout:&layout,
+            entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
+        [make(depth),make(&blank)]
+    })
+ }
+ /// `lens` is false when the tier never runs motion blur or bokeh depth
+ /// of field. Their targets then hold one texel and are never written.
+ fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4],lens:bool)->Self{
     let [w,h,full_w,full_h]=dim;
+    let (lens_w,lens_h)=if lens{(full_w,full_h)}else{(1,1)};
     let color=Image::new(d,"opaque",w,h,HDR);
     let motion=Image::new(d,"motion",w,h,HDR);
     let depth=Image::new(d,"depth",w,h,DEPTH);
+    // A scene without models has no glass and keeps a single texel.
+    let (scene_w,scene_h,levels)=if p.visuals.is_some(){(w,h,5.min(w.min(h).ilog2()+1))}else{(1,1,1)};
+    let texture=d.create_texture(&w::TextureDescriptor{label:Some("refraction scene"),size:w::Extent3d{width:scene_w,height:scene_h,depth_or_array_layers:1},
+        dimension:w::TextureDimension::D2,format:HDR,mip_level_count:levels,sample_count:1,
+        usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_DST,view_formats:&[],texture_binding_view_dimension:None});
+    let level=|k:u32|texture.create_view(&w::TextureViewDescriptor{base_mip_level:k,mip_level_count:Some(1),..Default::default()});
+    let scene_levels=(1..levels).map(|k|(level(k),group(d,&p.scene_mip,&[tex(1,&level(k-1)),sample(4,&p.sampler)]))).collect();
+    let scene=Image{name:"refraction scene",width:scene_w,height:scene_h,bytes:(scene_w*scene_h*8)as usize*4/3,view:texture.create_view(&Default::default()),texture};
+    let refract=Self::refract_groups(d,p,&scene,&depth);
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
     let contact=Image::storage(d,"contact",w.div_ceil(2).max(1),h.div_ceil(2).max(1),TextureFormat::R32Uint);
-    let water=Image::with_usage(d,"water and particles",w,h,HDR,w::TextureUsages::COPY_DST);
+    let contact_trace=Image::storage(d,"contact trace",contact.width,contact.height,TextureFormat::R32Uint);
+    let water=Image::new(d,"water and particles",w,h,HDR);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
-    let post_hdr=Image::new(d,"motion blur hdr",full_w,full_h,HDR);
-    let tw=full_w.div_ceil(16).max(1);let th=full_h.div_ceil(16).max(1);
+    let post_hdr=Image::new(d,"motion blur hdr",lens_w,lens_h,HDR);
+    let tw=lens_w.div_ceil(16).max(1);let th=lens_h.div_ceil(16).max(1);
     let vel_tile=Image::storage(d,"velocity tile max",tw,th,HDR);
     let vel_max=Image::storage(d,"velocity neighbor max",tw,th,HDR);
     let w0=full_w.div_ceil(2).max(1);let h0=full_h.div_ceil(2).max(1);
@@ -253,10 +286,11 @@ impl Targets{
     let w2=w1.div_ceil(2).max(1);let h2=h1.div_ceil(2).max(1);
     let w3=w2.div_ceil(2).max(1);let h3=h2.div_ceil(2).max(1);
     let w4=w3.div_ceil(2).max(1);let h4=h3.div_ceil(2).max(1);
-    let dof_coc=Image::new(d,"dof prefilter coc",w0,h0,HDR);
-    let dof_near_tile=Image::new(d,"dof near tile",w0.div_ceil(8).max(1),h0.div_ceil(8).max(1),TextureFormat::R32Float);
-    let dof_near=Image::new(d,"dof near bokeh",w0,h0,HDR);
-    let dof_far=Image::new(d,"dof far bokeh",w0,h0,HDR);
+    let (dw,dh)=if lens{(w0,h0)}else{(1,1)};
+    let dof_coc=Image::new(d,"dof prefilter coc",dw,dh,HDR);
+    let dof_near_tile=Image::new(d,"dof near tile",dw.div_ceil(8).max(1),dh.div_ceil(8).max(1),TextureFormat::R32Float);
+    let dof_near=Image::new(d,"dof near bokeh",dw,dh,HDR);
+    let dof_far=Image::new(d,"dof far bokeh",dw,dh,HDR);
     let mut bloom=Image::storage(d,"bloom",w0,h0,HDR);
     let bloom_m1=Image::storage(d,"bloom m1",w1,h1,HDR);
     let bloom_m2=Image::storage(d,"bloom m2",w2,h2,HDR);
@@ -269,8 +303,8 @@ impl Targets{
     let u=&r.uniform;let s=&r.world;
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact.view),sample(34,&p.shadow_filter)]);
-    let blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&water,&depth);
+    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
+    let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
@@ -288,21 +322,24 @@ impl Targets{
     let out=std::array::from_fn(|i|output(post_sources[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals:p.signals.allocate(d,w,h),custom,color,motion,depth,hiz,wide,reduce,contact,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,blend,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
+    Self{signals:p.signals.allocate(d,w,h),custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
- fn allocations(&self)->[&Image;17]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.water,&self.history[0],&self.history[1],&self.post_hdr,&self.vel_tile,&self.vel_max,&self.dof_coc,&self.dof_near_tile,&self.dof_near,&self.dof_far,&self.bloom]}
+ fn allocations(&self)->[&Image;18]{[&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.water,&self.history[0],&self.history[1],&self.post_hdr,&self.vel_tile,&self.vel_max,&self.dof_coc,&self.dof_near_tile,&self.dof_near,&self.dof_far,&self.bloom]}
 }
 
 #[wasm_bindgen]
 pub struct Renderer{
    pub(crate) device:Device,queue:Queue,output:w::Surface<'static>,pub(crate) config:w::SurfaceConfiguration,
    pub(crate) overlay:Option<crate::ui::Overlay>,
+   pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
-   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
-   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
+   grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
+   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,live:Option<diagnostics::LiveInspector>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
+   subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
    cells:far_field::Field,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
@@ -317,23 +354,67 @@ fn dims(w:u32,h:u32,scale:f32)->[u32;4]{
     let inner=|v:u32|((v as f32*scale.clamp(0.46,1.))as u32).max(8).next_multiple_of(2);
     [inner(x),inner(y),x,y]
 }
+/// Standard and Compact pass the host's scale through unchanged.
+fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier)->[u32;4]{
+    let [x,y]=display_dims(w,h);
+    dims(w,h,tier.internal_scale(scale,x,y))
+}
 #[path="planar.rs"]pub(crate) mod planar;
 struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
 }
-async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<Context>{
+/// Optional trailing argument of `Renderer.connect`. Absent fields keep the
+/// automatic choice, so existing callers are unaffected.
+#[derive(Deserialize,Default)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+pub(crate) struct ConnectOptions{
+    /// Force one block format for testing: `bc7`, `astc`, `etc2` or `rgba8`.
+    /// A format the adapter lacks falls back to `rgba8`.
+    textures:Option<String>,
+    /// Quality tier: `standard`, `compact` or `mobile`. Absent, the
+    /// `compact` argument selects Standard or Compact as before.
+    tier:Option<String>,
+}
+impl ConnectOptions{
+    fn parse(text:Option<String>)->JsResult<Self>{
+        text.map_or(Ok(Self::default()),|t|world::parse_json(&t).map_err(err))
+    }
+}
+/// One compression feature at most. BC stays first, so a desktop device
+/// is created with exactly the features it had before ASTC and ETC2.
+fn texture_feature(available:w::Features,forced:Option<&str>)->JsResult<w::Features>{
+    use art::material::block::Format;
+    let has=|f|available.contains(f);
+    let [bc,astc,etc2]=[w::Features::TEXTURE_COMPRESSION_BC,w::Features::TEXTURE_COMPRESSION_ASTC,w::Features::TEXTURE_COMPRESSION_ETC2];
+    let format=match forced{
+        None=>Format::select(has(bc),has(astc),has(etc2)),
+        Some("bc7")=>Format::select(has(bc),false,false),
+        Some("astc")=>Format::select(false,has(astc),false),
+        Some("etc2")=>Format::select(false,false,has(etc2)),
+        Some("rgba8")=>Format::Rgba8,
+        Some(other)=>return Err(err(format!("unknown texture format {other}"))),
+    };
+    Ok(match format{Format::Bc7=>bc,Format::Astc4x4=>astc,Format::Etc2Rgba8=>etc2,Format::Rgba8=>w::Features::empty()})
+}
+async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
       let instance=w::Instance::default();
       let output=instance.create_surface(w::SurfaceTarget::OffscreenCanvas(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
-      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::TEXTURE_COMPRESSION_BC|w::Features::SHADER_F16);
+      let blocks=texture_feature(features,options.textures.as_deref())?;
+      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
+      let has=|f|requested.contains(f);
+      let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
          "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
          "f16Available":features.contains(w::Features::SHADER_F16),"f16Enabled":requested.contains(w::Features::SHADER_F16),
          "bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
-         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC)});
+         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC),
+         "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
+         "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
+         "textureCompression":texture_format.name()});
       let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
@@ -367,12 +448,15 @@ impl Renderer{
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
+      let options=ConnectOptions::parse(options)?;
+      let tier=crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?;
+      let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
+      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h,&options).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
-      let dim=dims(rw,rh,scale);
+      let dim=tier_dims(rw,rh,scale,tier);
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let graph=game.project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
@@ -385,7 +469,7 @@ impl Renderer{
       let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
-      let shadow_size=if compact{1024}else{2048};
+      let shadow_size=tier.sun_shadow();
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=[Image::new(&device,"near sun",shadow_size,shadow_size,DEPTH),Image::new(&device,"far sun",shadow_size,shadow_size,DEPTH)];
       let transport=Transport::new(&device,&manifest,compact,game.project.game.terrain(),&game.project.game.environment);
@@ -408,15 +492,13 @@ impl Renderer{
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
-      let mut exposure_init=[0u32;68];
-      exposure_init[64]=1.0f32.to_bits();exposure_init[65]=1.0f32.to_bits();exposure_init[66]=0.18f32.to_bits();
-      let exposure=upload(&device,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&exposure_init);
-      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let exposure=views::exposure_buffer(&device);
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,compact),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
-      let targets=Targets::new(&device,&program,&steady,dim);
+      let targets=Targets::new(&device,&program,&steady,dim,tier.lens_effects());
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),cells:Default::default()})
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],cells:Default::default()})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -466,12 +548,13 @@ impl Renderer{
        let display=display_dims(w,h);
        self.resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
        let [rw,rh]=resolve_dims(display,self.resolve);
-       let value=dims(rw,rh,scale);
+       let value=tier_dims(rw,rh,scale,self.tier);
        if display[0]!=self.config.width||display[1]!=self.config.height{
           self.config.width=display[0];self.config.height=display[1];self.output.configure(&self.device,&self.config);
        }
-       if value==self.targets.dimensions(){return}
-       self.targets=Targets::new(&self.device,&self.program,&self.steady,value);
+       // A split layout is sized per view by the next draw.
+       if value==self.targets.dimensions()||!self.ports.is_empty(){return}
+       self.targets=Targets::new(&self.device,&self.program,&self.steady,value,self.tier.lens_effects());
        self.extensions.targets_changed();
        self.live=None;
        self.generation=0;
@@ -496,26 +579,46 @@ impl Renderer{
            bytes+=img.bytes;
            allocations.push(json!({"id":img.name,"bytes":img.bytes,"width":img.width,"height":img.height,"format":format!("{:?}",img.texture.format())}))
        }
-       json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
+       for (k,size) in self.subs.iter().map(views::Sub::bytes).enumerate(){
+           bytes+=size;allocations.push(json!({"id":format!("view{}",k+1),"bytes":size}));
+       }
+       let mut report=json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
           "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
               let mut info=r.report();if let Some((frame,ms))=self.clock.as_ref().and_then(|c|c.ui()){
                 info["timing"]=json!({"frame":frame,"gpu":ms,"unit":"ms","source":"timestamp-query"});
               }info
-          }),"device":self.device_info,"profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,
+          }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
           "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
-          "pluginLights":r.lamps.published_report(r.transport.coverage.omitted(),r.transport.coverage.partial()),"localShadows":r.local.report(self.clock.as_ref()),
+          "pluginLights":r.lamps.published_report(&r.transport.clusters.omitted,&r.transport.clusters.partial),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
-          "mode":f.settings[3],"debug":f.settings[2]}).to_string()
+          "mode":f.settings[3],"debug":f.settings[2]});
+       // A separate member keeps the literal above inside the macro's depth.
+       report["shading"]=self.shading_report();
+       report["tier"]=self.tier.report();
+       report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
-      let camera:Camera=world::parse_json(options).map_err(err)?;
+      let mut camera:Camera=world::parse_json(options).map_err(err)?;
+      // A headset frame has no depth of field or motion blur, and its 2D
+      // interface runs without being drawn.
+      let stereo=!camera.stereo.is_empty();
+      if stereo&&(!camera.views.is_empty()||self.film.is_some()){return Err(err("stereo replaces views and needs a live presentation"))}
+      let lenses=if stereo{
+          camera.optics=None;
+          crate::stereo::place(&camera.stereo,camera.eye,camera.target).map_err(err)?
+      }else{std::mem::take(&mut camera.views)};
+      if let Some(first)=lenses.first(){
+          camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
+      }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
-      if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>64){return Err(err("presentation capacity exceeded"))}
-      if (camera.scale-self.frame.lens.w).abs()>0.002{
+      if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
+      if !lenses.is_empty()||!self.ports.is_empty(){
+          self.arrange(&game.project,&lenses,camera.scale).map_err(err)?;
+      }else if (camera.scale-self.frame.lens.w).abs()>0.002{
           let (rw,rh)=self.resolve.map_or((None,None),|[x,y]|(Some(x),Some(y)));
           self.resize(self.config.width,self.config.height,camera.scale,rw,rh);
       }
@@ -525,7 +628,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let grade=camera.grade.or(game.project.game.environment.grade).unwrap_or_default();
       grade.validate().map_err(err)?;
-      let lens=if offline{None}else{camera.optics};
+      // A tier without lens effects renders as a game with no camera lens.
+      let lens=if offline||!self.tier.lens_effects(){None}else{camera.optics};
       let resolve_height=self.targets.dimensions()[3] as f32;
       let mut optics=match lens{
           Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
@@ -562,6 +666,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let fov=camera.fov.clamp(5.,155.).to_radians();
       let proj=Mat4::perspective_rh(fov,width/height,near,far);
       let px=height/(2.*(fov*0.5).tan());
+      // A headset pose or an off-axis frustum replaces the look-at camera.
+      let (view,proj,px)=match lenses.first().filter(|l|l.orientation.is_some()||l.tangents.is_some()){
+          Some(lens)=>{let o=lens.optic(width,height);(o.view,o.proj,o.px)}
+          None=>(view,proj,px),
+      };
       let ticks=game.run.state.tick;
       let last=self.frame;
       let delta=last.eye.truncate().distance(eye);
@@ -582,8 +691,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Gameplay time, camera distance and lighting may change arbitrarily
       // within that shot. Explicit cuts and all real-time resets still win.
       let pair=offline&&camera.film_previous;
-      let reset=camera.cut||self.generation==0||camera.debug!=last.settings[2]||camera.clear_gi||
-          !pair&&(ticks<self.last_tick||delta>8.||sky.discontinuity(&last));
+      let cut=camera.cut||camera.debug!=last.settings[2]||camera.clear_gi||!pair&&(ticks<self.last_tick||sky.discontinuity(&last));
+      let reset=cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
       if reset{self.generation=0}
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
@@ -592,17 +701,21 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let t=game.project.game.terrain();
       let sun=sky.sun;
       let sun_position=sun.truncate();
-      let near_size=(eye.distance(focus)*0.895).clamp(18.,56.);
+      // Sun cascades and probes are drawn once for every view.
+      let (anchor,near_size)=crate::lens::anchor(focus,(eye.distance(focus)*0.895).clamp(18.,56.),&lenses);
       let shadows=self.steady.shadow[0].width;
-      let center=vec3(focus.x,focus.y.clamp(-128.,256.),focus.z);
+      let center=vec3(anchor.x,anchor.y.clamp(-128.,256.),anchor.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
+      let quality=quality::Quality::new(self.compact,offline,&camera.shading,height);
+      self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
       let mut display_params=grade.compile().params;
       if offline{display_params[4].z=0.;}
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
           prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
-          motion_ctrl:if offline{Vec4::ZERO}else{grade.motion_blur_params(lens)},
+          motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)},
+          shading:[quality.features,0,0,0],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -635,25 +748,39 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.extensions.dispatch_history(&self.device,&self.queue,&self.targets);
           return Ok(true);
       }
-      let interface_clip=proj*view;
+      // World-anchored interface nodes follow one camera. With several views
+      // none is projected, so no marker lands in another player's view.
+      let interface_clip=if self.ports.is_empty(){proj*view}else{Mat4::ZERO};
       let view=View{eye,clip,px,compact:self.compact};
+      let (sights,seen)=self.sights(view,&lenses);
       let r=&mut self.steady;
       let prep=super::timestamp();
       if let Some(film)=&self.film{film.pose(&mut r.cast,ticks,camera.alpha)?;}
       r.cast.realtime=!offline;
       r.cast.wind=weather.x;
-      r.cast.prepare(t,&game.run.state,view,camera.seconds,camera.alpha.clamp(0.0,1.),reset&&!offline,&camera.selected,camera.audit);
+      let sight=Sight::new(&sights[..seen]);
+      r.cast.prepare(t,&game.run.state,sight,camera.seconds,camera.alpha.clamp(0.0,1.),reset&&!offline,&camera.selected,camera.audit);
       let poses=super::timestamp();
       let layered=if offline&&!camera.film_actors.is_empty(){
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,camera.alpha.clamp(0.,1.),weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
-      r.world.update(&self.queue,&r.cast,&view,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
+      let casters=[quality.cascades.casters(0),quality.cascades.casters(1)];
+      r.world.instances.focus=center;r.world.instances.reach=casters;r.world.instances.pair=quality.cascades.pair();
+      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters)}
+      r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}));
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
       let lights=r.lamps.presented(&game.run,camera.alpha.clamp(0.,1.),&camera.film_lights).map_err(err)?;
+      // Decals follow their entities. Their grid and rows sit after the
+      // light clusters and are written only when one of them changed.
+      let posed=layered.as_ref().unwrap_or(&game.run.state);
+      if r.decals.update(quality.has(quality::DECALS),[center.x,center.z],|id|posed.presentation(id,camera.alpha)){
+          self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
+      }
+      f.decal=r.decals.header();f.decal_grid=r.decals.grids();
       let signature=if camera.boxes.is_empty(){String::new()}else{world::fingerprint(&camera.boxes)};
       let density_change=f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035);
       let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]||signature!=self.box_signature
@@ -673,9 +800,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       r.local.prepare(&self.queue,&mut f,lights,shadow_keys,deforming,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps);
+      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,sun_position,self.frames,reset||offline,skip_maps);
       if offline && !camera.film_lights.is_empty()
-        && let Some(id)=r.lamps.film_slots(r.transport.coverage.omitted()).next(){
-         return Err(err(format!("film light {id} occluded by the eight-source tile limit")));
+        && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
+         return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
       }
       r.medium.setup(&mut f);
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
@@ -691,11 +819,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
       self.prepare_cells(game,camera.alpha.clamp(0.,1.));
-      self.grade=grade;self.optics=lens;
+      self.grade=grade;self.optics=lens;self.quality=quality;
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
-      self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal);
+      self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+      if lenses.len()>1&&let Some(display)=&display{
+          let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather};
+          commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
+      }
+      if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
       if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
          self.encode_live_view(game, &mut commands, destination, lv)?;
       }
@@ -704,6 +837,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          // UI and pointer projection use the stable camera after temporal resolve.
          // Only scene-depth reads need the current jitter in texture coordinates.
          layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];
+         layer.hidden=stereo;
          layer.record(game,&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,interface_clip.to_cols_array(),camera.alpha,self.clock.as_ref().filter(|_|camera.debug==0).map(|c|c.render(10)))?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1))}else{None};
@@ -718,6 +852,41 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
    }
 }
 impl Renderer{
+  /// Resolved lighting settings of the last draw. A pass timing names the
+  /// submission it was measured on, which trails the current frame.
+  fn shading_report(&self)->Value{
+      let mut report=self.quality.report();
+      let pass=|i:usize|self.clock.as_ref().and_then(|c|c.lighting(i));
+      report["ambientOcclusion"]["timing"]=match (pass(0),pass(1)){
+          (Some((frame,trace)),Some((_,filter)))=>json!({"frame":frame,"traceMs":trace,"filterMs":filter,"source":"timestamp-query","includes":"sun contact shadow"}),
+          _=>json!({"unavailable":"No completed timestamp batch for an interactive frame."}),
+      };
+      let mut clusters=self.steady.transport.clusters.report();
+      clusters["enabled"]=json!(self.quality.has(quality::LIGHT_CLUSTERS));
+      // Lamps are evaluated inside these passes, so compare them between
+      // a draw with clusters and one that requests the fixed grid.
+      let recent=|i:usize|self.clock.as_ref().and_then(|c|c.recent_pass(i));
+      clusters["timing"]=match (recent(4),recent(3),recent(6)){
+          (Some((frame,forward)),indirect,compose)=>json!({"frame":frame,"forwardMs":forward,"indirectMs":indirect.map(|v|v.1),"composeMs":compose.map(|v|v.1),"source":"timestamp-query","includes":"all shading in each pass"}),
+          _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
+      };
+      report["lightClusters"]=clusters;
+      // Decals add no pass. Their cost is inside the forward pass.
+      let mut decals=self.steady.decals.report(self.quality.has(quality::DECALS));
+      decals["timing"]=match recent(4){
+          Some((frame,forward))=>json!({"frame":frame,"forwardMs":forward,"source":"timestamp-query","includes":"all shading in the forward pass"}),
+          None=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
+      };
+      report["decals"]=decals;
+      report["refraction"]["sceneBytes"]=json!(self.targets.scene.bytes);
+      report["refraction"]["drawn"]=json!(self.journal.has_refraction());
+      report["refraction"]["timing"]=match pass(4){
+          Some((frame,ms))=>json!({"frame":frame,"transparentMs":ms,"source":"timestamp-query","includes":"every transparent surface of the frame; the scene copy before it is not timed"}),
+          None=>json!({"unavailable":"No completed timestamp batch drew glass."}),
+      };
+      report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
+      report
+  }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
@@ -737,11 +906,16 @@ impl Renderer{
             if ids{v.draw(pass,false,true);}
         }
   }
-  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal){
+  /// `k` is the view being drawn. Only the first view records the passes every
+  /// view shares (sun cascades, local shadows, probes) and carries pass timers.
+  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize){
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
-    let timer=self.clock.as_ref().filter(|_|self.frame.settings[2]==0);
+    let timer=self.clock.as_ref().filter(|_|k==0&&self.frame.settings[2]==0);
+    // One view a frame reports cluster demand, in turn, so the three-deep
+    // readback ring serves every view's streaming requests.
+    let observe=self.ports.len()<2||self.frames as usize%self.ports.len()==k;
     let render=|i|timer.map(|clock|clock.render(i));
     let compute=|i|timer.map(|clock|clock.compute(i));
     if p.signals.deformation{self.extensions.before_geometry(e,v,geo.visuals.as_ref(),journal);}
@@ -755,13 +929,13 @@ impl Renderer{
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("cull and refine"),timestamp_writes:compute(0)});
         p.select.encode(&mut pass,&v.select,geo.ranges.len() as u32);
         for (cut,source) in geo.cuts(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,false);
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,false,k);
         }
     }
-    if !depth_cut{for (cut,_) in geo.cuts(){cut.schedule(e)}}
+    if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
     // ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
-    if !(self.film.is_some()&&matches!(self.frame.settings[2],4|12)){
+    if k==0&&!(self.film.is_some()&&matches!(self.frame.settings[2],4|12)){
     for level in 0..2{
         journal.add(Pass::Shadow(level));
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade"),timestamp_writes:render(1+level as u32),color_attachments:&[],
@@ -776,6 +950,10 @@ impl Renderer{
             pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
             v.draw(&mut pass,true,false);
         }
+    }
+    if r.distant.due.contains(&true){
+        journal.add(Pass::DistantShadows);
+        r.distant.record(e,geo,p,&b.distant,&r.cast,timer);
     }
     if !r.local.plan.updates.is_empty(){
         journal.add(Pass::LocalShadows);
@@ -802,10 +980,10 @@ impl Renderer{
         dispatch(e,"coarse depth pyramid",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("current conservative depth"),timestamp_writes:compute(5)});
         for (cut,source) in geo.cuts(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true);
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true,k);
         }
         drop(pass);
-        for (cut,_) in geo.cuts(){cut.schedule(e)}
+        if observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
     let ids=matches!(self.frame.settings[2],4|12);
@@ -824,23 +1002,34 @@ impl Renderer{
             pass.set_pipeline(&program.solid);pass.set_bind_group(0,&bind.solid[i],&[]);
             v.draw(&mut pass,false,false);
         }
-        self.cells.draw(&mut pass);
+        self.cells.draw(&mut pass,&self.queue,&self.frame);
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
+        if let (Some(((m,program),bind)),Some(scene))=(models,v.refract.as_ref()){
+            // Glass in view ends the pass here: the transparent surfaces
+            // then draw over a copy of the opaque scene and read its depth.
+            let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
+            if refract{
+                drop(pass);
+                e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
+                    w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
+                journal.add(Pass::Refraction);
+                // Rough glass reads a blurred scene. Each level is a small pass.
+                if m.frosted(){
+                    for (view,source) in &v.scene_levels{
+                        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
+                        pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+                    }
+                }
+                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the refracted scene"),
+                    timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
+                    color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
+                    depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
+            }
+            pass.set_pipeline(&program.blend);pass.set_bind_group(0,&bind.blend[i],&[]);
+            pass.set_bind_group(1,&scene[1-refract as usize],&[]);
+            m.draw(&mut pass,false,true);
         }
-    }
-    if !ids && let Some(((vis,program),_)) = models && vis.has_transparent() && let Some(blend)=&v.blend{
-        // Copy opaque HDR into `water` (unused until compose) so refractive glass
-        // can sample ray-bent background pixels alongside read-only scene depth.
-        e.copy_texture_to_texture(
-            v.color.texture.as_image_copy(),
-            v.water.texture.as_image_copy(),
-            w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1},
-        );
-        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refractive and transparent"),timestamp_writes:None,
-            color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
-            depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
-        pass.set_pipeline(&program.blend);pass.set_bind_group(0,&blend[i],&[]);
-        vis.draw(&mut pass,false,true);
+        }
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
@@ -851,9 +1040,14 @@ impl Renderer{
     if !depth_cut{journal.add(Pass::Pyramid);dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
         if r.fx.simulation.count>0{journal.add(Pass::Particles)}
-        r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some());
+        r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
         if self.film.is_none(){
-            dispatch(e,"half-res contact",&p.contact_half,&v.contact_pass,v.contact.width.div_ceil(8),v.contact.height.div_ceil(8),None);
+            // The filter samples what the trace stored. Separate passes keep
+            // that order explicit and give each its own timer pair.
+            journal.add(Pass::Occlusion);
+            let (x,y)=(v.contact.width.div_ceil(8),v.contact.height.div_ceil(8));
+            dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
+            dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
         }
         {
             journal.add(Pass::Compose);
@@ -904,8 +1098,8 @@ impl Renderer{
             dispatch(e,"exposure adaptation",&p.hist_adapt,&v.adapt,1,1,None);
         }
         journal.add(Pass::Present);
-        quad(e,"color grade and transfer",&p.present,&v.out[src_idx],display,render(9));
-    }else if let Some(display)=display{journal.add(Pass::Debug);quad(e,"diagnostic output",&p.present,&v.debug,display,None);}
+        self.present(e,"color grade and transfer",&p.present,&v.out[src_idx],display,k,render(9));
+    }else if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.debug,display,k,None);}
   }
 }
 fn halton(n:u32)->Vec2{

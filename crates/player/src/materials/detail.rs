@@ -28,9 +28,9 @@ impl Detail {
             pending: None,
         })
     }
-    fn resident(&self, i: usize, bc7: bool) -> usize {
+    fn resident(&self, i: usize, blocks: bool) -> usize {
         if self.banks[i].is_some() {
-            let per_pair = if bc7 {
+            let per_pair = if blocks {
                 paired_bc7_bytes(DETAIL_EDGES[i])
             } else {
                 paired_bytes(DETAIL_EDGES[i])
@@ -40,8 +40,8 @@ impl Detail {
             0
         }
     }
-    fn planned(&self, bc7: bool) -> usize {
-        if bc7 {
+    fn planned(&self, blocks: bool) -> usize {
+        if blocks {
             self.layout.count[0] as usize * paired_bc7_bytes(DETAIL_EDGES[0])
                 + self.layout.count[1] as usize * paired_bc7_bytes(DETAIL_EDGES[1])
         } else {
@@ -53,17 +53,17 @@ impl Detail {
 impl Materials {
     pub fn detail_report(&self) -> serde_json::Value {
         let l = &self.detail.layout;
-        let bc7 = self.bc7;
+        let blocks = self.format.compressed();
         let banks = [0, 1].map(|i| {
             serde_json::json!({
-                "edge":DETAIL_EDGES[i],"slots":l.count[i],"allocatedBytes":self.detail.resident(i, bc7),
+                "edge":DETAIL_EDGES[i],"slots":l.count[i],"allocatedBytes":self.detail.resident(i, blocks),
                 "resident":self.parameters.iter().filter(|p|p[0] as u32==DETAIL_EDGES[i]).count(),
             })
         });
         serde_json::json!({
-            "enabled":self.dim==512&&l.bytes>0,"format":if bc7{"bc7-rgba-unorm"}else{"rgba8-unorm"},
-            "plannedBytes":if self.dim==512{self.detail.planned(bc7)}else{0},
-            "allocatedBytes":self.detail.resident(0, bc7)+self.detail.resident(1, bc7),
+            "enabled":self.dim==512&&l.bytes>0,"format":self.format.name(),
+            "plannedBytes":if self.dim==512{self.detail.planned(blocks)}else{0},
+            "allocatedBytes":self.detail.resident(0, blocks)+self.detail.resident(1, blocks),
             "limitBytes":material::detail::DETAIL_LIMIT,"banks":banks,
         })
     }
@@ -119,11 +119,7 @@ impl Materials {
             mip_level_count: n.ilog2() + 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
-            format: if self.bc7 {
-                w::TextureFormat::Bc7RgbaUnorm
-            } else {
-                w::TextureFormat::Rgba8Unorm
-            },
+            format: super::texture_format(self.format),
             usage: w::TextureUsages::TEXTURE_BINDING
                 | w::TextureUsages::COPY_DST
                 | w::TextureUsages::COPY_SRC,
@@ -135,7 +131,7 @@ impl Materials {
             ..Default::default()
         });
         self.detail.banks[i] = Some(Bank { texture, view });
-        self.bytes += self.detail.resident(i, self.bc7);
+        self.bytes += self.detail.resident(i, self.format.compressed());
         true
     }
 
@@ -198,9 +194,9 @@ impl Materials {
         self.detail.rebind |= self.allocate(d, i);
         let tex = &self.detail.banks[i].as_ref().unwrap().texture;
         let first = u32::from(self.detail.layout.pairs[slot as usize]) * 2;
-        let bc7 = self.bc7;
+        let format = self.format;
         let upload = |n: u32, map: u32, bytes: &[u8]| {
-            super::write_mip(q, tex, edge.ilog2() - n.ilog2(), 0, first + map, n, n, bytes, bc7);
+            super::write_mip(q, tex, edge.ilog2() - n.ilog2(), 0, first + map, n, n, bytes, format);
         };
         if let Some(tile) = raw {
             tile.levels(|n, a, b| {

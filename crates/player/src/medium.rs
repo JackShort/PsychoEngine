@@ -11,12 +11,9 @@ pub(super) struct Grid {
     pub bytes: usize,
 }
 impl Grid {
-    pub fn new(d: &Device, _project: &world::Project, compact: bool) -> Self {
-        let [width, height, depth] = if compact {
-            [72, 40, 32]
-        } else {
-            [120, 68, 48]
-        };
+    /// `size` is the tier's froxel grid: width, height and depth slices.
+    pub fn new(d: &Device, _project: &world::Project, size: [u32; 3]) -> Self {
+        let [width, height, depth] = size;
         let make = |label: &'static str| {
             d.create_texture(&w::TextureDescriptor {
                 label: Some(label),
@@ -66,7 +63,7 @@ impl Grid {
                     tex(25, &shadow[1].view),
                     buf(13, &t.acceleration),
                     buf(28, &t.lights),
-                    buf(29, &t.tiles),
+                    buf(29, &t.cluster_words),
                     tex(30, &self.scatter[i]),
                     tex(32, &self.scatter[1 - i]),
                     tex(33, &local.image.view),

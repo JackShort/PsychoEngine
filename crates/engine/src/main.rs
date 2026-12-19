@@ -26,14 +26,17 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe mcp [--session <id>] [--tools fab,view] [--direct] [--no-output-schema]
   pe daemon --socket /absolute/path.sock
   pe --socket /absolute/path.sock session.list
+  pe daemon --socket \\.\pipe\NAME      On Windows, a named pipe for this user
   pe dev.route [project] --route ID   Run a route from disk
   pe cook [project] --output dist/core
   pe export [project] --output dist/web [--compressed-only] [--max-file-bytes N]
-    [--profile portable|static-10mib|static-25mib]
+    [--profile portable|static-10mib|static-25mib] [--debug-draw]
   pe verify [folder]                 Verify a web player or collection
   pe verify --hosted [folder] [--profile PROFILE] [--max-file-bytes N]
   pe serve [folder] [--port 4178]     Serve a verified player or collection locally
   pe play [project] [--edit]          Launch a live WebGPU game (--edit enables F1 live-edit studio)
+  pe relay [--bind 0.0.0.0:7777]      Forward multiplayer rooms for hosts behind NAT
+  pe host --project DIR [--help]      Run one multiplayer room as a dedicated server
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe registry add --official --online --key official-1
   pe registry add ID --source DIR --key register-1
@@ -106,6 +109,10 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     }
     if raw.first().is_some_and(|x|x=="relay"){
         engine::network::run_relay_cli(&raw[1..])?;return Ok(None)
+    }
+    if raw.first().is_some_and(|x|x=="host"){
+        *op="host".to_owned();
+        engine::network::run_host_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="__worker"){
         ensure!(raw.len()==6,"invalid build worker");
@@ -232,7 +239,12 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                 project::cook_for(&p,&root,&folder)?
             }else{
                 let options=pack::ExportOptions::from_args(&data)?;
-                pack::export_for_with_options(&p,&root,&folder,options)?
+                let mut result=pack::export_for_with_options(&p,&root,&folder,options)?;
+                if pack::debug_draw_requested(&data)?{
+                    pack::mark_debug_draw(&folder,options.max_file_bytes)?;
+                    result["debugDraw"]=json!(true);
+                }
+                result
             };
             if op=="export"&&let Some(profile)=data.get("deliveryProfile"){result["deliveryProfile"]=profile.clone();}
             result["path"]=json!(folder);

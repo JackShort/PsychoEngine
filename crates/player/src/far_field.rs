@@ -79,6 +79,8 @@ pub(crate) struct Field {
     counts: [u32; 3],
     ranges: [(u32, u32); 3],
     stats: Value,
+    /// Farthest drawn distance in metres.
+    reach: f32,
 }
 
 fn hash(v: &impl std::hash::Hash) -> u64 {
@@ -228,8 +230,26 @@ impl Field {
         let shapes = shapes().map(|(v, i)| (upload(bytemuck::cast_slice(&v), w::BufferUsages::VERTEX), upload(bytemuck::cast_slice(&i), w::BufferUsages::INDEX), i.len() as u32));
         Gpu { near: make("terrain", &terrain), horizon: make("horizon", &terrain), proxy: make("proxy", &proxy), proxy_horizon: make("proxy_horizon", &proxy), uniform, bind: [bind, bind2], terrain: None, shapes, instances: None }
     }
-    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>) {
+    /// Every view writes the shared uniform from its own frame, after the
+    /// view before it was submitted, so each sees its own camera.
+    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame) {
         let Some(g) = &self.gpu else { return };
+        if self.reach == 0. {
+            return;
+        }
+        let sky = f.zenith.truncate() * f.sky.z;
+        let u = Uniform {
+            clip: f.clip.to_cols_array(),
+            previous: f.previous.to_cols_array(),
+            eye: f.eye.to_array(),
+            sun: f.sun.to_array(),
+            direct: f.direct.to_array(),
+            ambient: sky.extend(1.).to_array(),
+            aerial: f.aerial.to_array(),
+            horizon: (sky * 1.15 + f.direct.truncate() * 0.04).extend(1.).to_array(),
+            screen: Vec4::new(f.screen.x, f.screen.y, self.reach, 0.).to_array(),
+        };
+        queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // Within the far plane first, then the same geometry past it at the
         // back of depth, where it only fills what would be sky.
         for (ground, boxes) in [(&g.near, &g.proxy), (&g.horizon, &g.proxy_horizon)] {
@@ -274,6 +294,10 @@ fn instance(row: &[f32], offset: Vec3, pose: Option<(Vec3, Quat, Vec3, Quat)>) -
 impl Renderer {
     pub(crate) fn prepare_cells(&mut self, game: &Game, alpha: f32) {
         let (Some(region), Some(live)) = (game.run.stream_region(), game.run.active_level().and_then(|a| a.stream.as_ref())) else {
+            // No longer a streamed world, for example after a live reload.
+            if self.cells.gpu.is_some() {
+                self.cells = Field::default();
+            }
             return;
         };
         let world = &region.world;
@@ -411,19 +435,7 @@ impl Renderer {
         } else {
             field.ranges = [(0, 0); 3];
         }
-        let sky = f.zenith.truncate() * f.sky.z;
-        let u = Uniform {
-            clip: f.clip.to_cols_array(),
-            previous: f.previous.to_cols_array(),
-            eye: f.eye.to_array(),
-            sun: f.sun.to_array(),
-            direct: f.direct.to_array(),
-            ambient: sky.extend(1.).to_array(),
-            aerial: f.aerial.to_array(),
-            horizon: (sky * 1.15 + f.direct.truncate() * 0.04).extend(1.).to_array(),
-            screen: Vec4::new(f.screen.x, f.screen.y, ((far.cells + 16) * size) as f32, 0.).to_array(),
-        };
-        self.queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
+        field.reach = ((far.cells + 16) * size) as f32;
     }
 }
 

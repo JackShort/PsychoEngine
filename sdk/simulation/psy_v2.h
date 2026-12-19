@@ -54,6 +54,8 @@ static inline uint32_t psy_key(const char *utf8) {
 #define PSY_MESH 4u
 #define PSY_CONVEX 5u
 #define PSY_COMPOUND 6u
+#define PSY_CYLINDER 7u
+#define PSY_CONE 8u
 #define PSY_BEGIN 1u
 #define PSY_STAY 2u
 #define PSY_END 3u
@@ -111,9 +113,14 @@ static inline uint32_t psy_key(const char *utf8) {
 #define PSY_NAV_RIDE 256u
 #define PSY_NAV_DOCKED_FROM 512u
 #define PSY_NAV_DOCKED_TO 1024u
+#define PSY_NAV_VOLUME 2048u
 #define PSY_NAV_PASSAGE 1u
 #define PSY_NAV_DOOR 2u
 #define PSY_NAV_PLATFORM 3u
+#define PSY_NAV_JUMP 4u
+#define PSY_NAV_DROP 5u
+#define PSY_NAV_CLIMB 6u
+#define PSY_NAV_LADDER 7u
 #define PSY_CONTROLLER_VERSION 1u
 #define PSY_CONTROLLER_PAGE 64u
 #define PSY_CONTROLLER_MAX 256u

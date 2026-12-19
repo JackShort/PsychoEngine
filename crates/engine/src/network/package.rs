@@ -201,6 +201,26 @@ fn load(db: &Db, cfg: &Config, raw: &str) -> Result<(String, PathBuf, Value, Str
     let m = validate(&path, cfg, &seal)?;
     Ok((rel, path, m, seal))
 }
+/// A standby serves a copy of the host's exported package. The host names
+/// the manifest digest, so a copy with any other content is refused here,
+/// when the standby starts, and not when it has to take the room over.
+pub(super) fn adopt(db: &Db, s: &Session, cfg: &Config, raw: &str, seal: &str) -> Result<()> {
+    let (rel, path) = file_path(db, raw)?;
+    ensure!(
+        seal.len() == 64 && seal.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid network package digest"
+    );
+    validate(&path, cfg, seal).context("copy the host's exported package into this project first")?;
+    let tx = store::transaction(&db.sql)?;
+    store::check_active(&tx, s)?;
+    tx.execute_batch("create table if not exists network_packages(path text primary key,build text not null,digest text not null)")?;
+    tx.execute(
+        "insert or replace into network_packages values(?,?,?)",
+        params![rel, cfg.build, seal],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
 pub(super) fn verify(db: &Db, cfg: &Config, a: &Value) -> Result<Value> {
     let (rel, _, m, seal) = load(db, cfg, a.text("path")?)?;
     Ok(report(&rel, cfg, &m, &seal))

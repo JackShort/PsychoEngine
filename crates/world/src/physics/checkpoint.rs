@@ -21,10 +21,21 @@ pub(super) fn body(b: &mut Body) {
         Shape::Capsule { half_height, .. } => *half_height = zero(*half_height),
         Shape::Compound { parts } => {
             for part in parts {
-                if let Shape::Convex {vertices,..}=part {
-                    for p in vertices {*p=p.map(zero)}
+                match part {
+                    Shape::Convex {vertices,..} => {
+                        for p in vertices {*p=p.map(zero)}
+                    }
+                    Shape::Cylinder { center, axis, .. } | Shape::Cone { center, axis, .. } => {
+                        *center = center.map(zero);
+                        *axis = axis.map(zero);
+                    }
+                    _ => {}
                 }
             }
+        }
+        Shape::Cylinder { center, axis, .. } | Shape::Cone { center, axis, .. } => {
+            *center = center.map(zero);
+            *axis = axis.map(zero);
         }
         Shape::Convex { vertices, .. } | Shape::Mesh { vertices, .. } => {
             for p in vertices {
@@ -41,22 +52,72 @@ pub(super) fn config(c: &mut PhysicsConfig) {
     for j in &mut c.joints {
         j.anchor_a = j.anchor_a.map(zero);
         j.anchor_b = j.anchor_b.map(zero);
-        match &mut j.kind {
-            JointKind::Distance { distance } | JointKind::Rope { length: distance } => {
-                *distance = zero(*distance)
+        let soft = |s: &mut Option<Spring>| {
+            if let Some(s) = s {
+                for x in [&mut s.stiffness, &mut s.damping, &mut s.rest, &mut s.max_force] {
+                    *x = zero(*x);
+                }
             }
+        };
+        let range = |r: &mut Option<[f32; 2]>| {
+            if let Some(r) = r {
+                *r = r.map(zero);
+            }
+        };
+        match &mut j.kind {
+            JointKind::Distance { distance, spring } => {
+                *distance = zero(*distance);
+                soft(spring);
+            }
+            JointKind::Rope { length } => *length = zero(*length),
             JointKind::Hinge {
                 axis_a,
                 axis_b,
                 motor_speed,
                 max_torque,
+                limits,
+                spring,
             } => {
                 *axis_a = axis_a.map(zero);
                 *axis_b = axis_b.map(zero);
                 *motor_speed = zero(*motor_speed);
                 *max_torque = zero(*max_torque);
+                range(limits);
+                soft(spring);
             }
             JointKind::Fixed { rotation } => *rotation = rotation.map(zero),
+            JointKind::Slider {
+                axis_b,
+                rotation,
+                limits,
+                motor_speed,
+                max_force,
+                spring,
+            } => {
+                *axis_b = axis_b.map(zero);
+                *rotation = rotation.map(zero);
+                *motor_speed = zero(*motor_speed);
+                *max_force = zero(*max_force);
+                range(limits);
+                soft(spring);
+            }
+            JointKind::ConeTwist {
+                axis_a,
+                axis_b,
+                swing,
+                twist,
+                spring,
+                target,
+            } => {
+                *axis_a = axis_a.map(zero);
+                *axis_b = axis_b.map(zero);
+                *swing = zero(*swing);
+                range(twist);
+                soft(spring);
+                if let Some(q) = target {
+                    *q = q.map(zero);
+                }
+            }
             JointKind::Ball => {}
         }
     }
@@ -133,6 +194,9 @@ impl TryFrom<Snapshot> for Physics {
                 }
             }
         }
+        for j in &mut data.joint_impulses {
+            *j = j.map(zero);
+        }
         for e in &mut data.events {
             e.normal = e.normal.map(zero);
             e.point = e.point.map(zero);
@@ -152,6 +216,12 @@ impl Physics {
         self.0.config.validate()?;
         self.check_links()?;
         for (id,owner) in &self.0.cell_owners {self.validate_cell(id,owner)?;}
+        let stored = &self.0.joint_impulses;
+        if (!stored.is_empty() && stored.len() != self.0.config.joints.len())
+            || stored.iter().flatten().any(|x| !x.is_finite())
+        {
+            return Err("Joint impulses must be finite and match the joint list".into());
+        }
         if self.len() > MAX_BODIES
             || self.events().len() > MAX_CONTACTS * 2
             || self

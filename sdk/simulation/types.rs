@@ -51,6 +51,12 @@ pub const CONVEX:u32=5;
 /// One body with disjoint convex pieces. dimensions[0] counts parts.
 /// mesh kind 2 returns [first_vertex, vertices, first_triangle, triangles].
 pub const COMPOUND:u32=6;
+/// Solid cylinder or cone. dimensions are [radius, half_height, 0] with
+/// the axis on local Y through the body origin. A query uses that
+/// placement. A body authored with another center or axis reports the
+/// same code and dimensions without its placement.
+pub const CYLINDER:u32=7;
+pub const CONE:u32=8;
 pub const BEGIN:u32=1;
 pub const STAY:u32=2;
 pub const END:u32=3;
@@ -189,9 +195,17 @@ pub const NAV_BIDIRECTIONAL:u32=128;
 pub const NAV_RIDE:u32=256;
 pub const NAV_DOCKED_FROM:u32=512;
 pub const NAV_DOCKED_TO:u32=1024;
+// A profile that flies or swims. Its cells are open poses, not floors.
+pub const NAV_VOLUME:u32=2048;
 pub const NAV_PASSAGE:u32=1;
 pub const NAV_DOOR:u32=2;
 pub const NAV_PLATFORM:u32=3;
+// Jumps, drops, climbs and ladders are listed for inspection. Their edges
+// are always NAV_BLOCKED|NAV_UNAVAILABLE: the engine runs those courses.
+pub const NAV_JUMP:u32=4;
+pub const NAV_DROP:u32=5;
+pub const NAV_CLIMB:u32=6;
+pub const NAV_LADDER:u32=7;
 record!(NavQuery {
     version:u32, table:u32, profile:u32, ignore:u32, flags:u32,
 });

@@ -1,7 +1,7 @@
 // Devices feed the game's checked mapping. The server repeats the ownership
 // checks, merges each seat's held levels and assigns a canonical input tick.
 import * as devices from './input.mjs'
-const {ActionQueue,PadAdapter,keyName,pointerName,padName,clamp}=devices
+const {ActionQueue,PadHub,Haptics,keyName,pointerName,padName,clamp}=devices
 // The network shell can join an older sealed player. Its input module
 // predates cursor policy and has always supplied a free pointer.
 const PlayCursor=devices.PlayCursor??class {
@@ -27,7 +27,8 @@ export class SeatControls{
   #error
   #events=[]
   #keys=new ActionQueue()
-  #pad=new PadAdapter()
+  #pad=new PadHub()
+  #haptics=new Haptics(this.#pad)
   #aim=[0,0]
   #pulse=Object.create(null)
   #sent='{}'
@@ -76,6 +77,7 @@ export class SeatControls{
     this.#cursor.release()
     this.#keys.clear()
     this.#pad.reset()
+    this.#haptics.stop()
     this.#aim=[0,0]
     this.#pulse=Object.create(null)
     this.#events=[{type:'cancel',source:'device'}]
@@ -101,7 +103,7 @@ export class SeatControls{
     return {ui:{backend:'wgpu',stack:f.stack,focus:f.focus,modal:f.modal,editing:f.editing,
                 digest:f.digest,semantics:this.#semantics,commands:this.commands},
       input:{cursor:this.cursor,levels:this.levels,active:this.#active(),focused:this.#focused,hidden:document.hidden,bindings:this.bindings,submitted:this.submissions,
-              dropped:this.#keys.dropped,withheld:this.withheld,padConnected:this.#pad.id!==null}}
+              dropped:this.#keys.dropped,withheld:this.withheld,padConnected:this.#pad.connected,pads:this.#pad.inspect(),haptics:this.#haptics.inspect()}}
   }
   #route(event){
     if(!this.#active())return
@@ -189,7 +191,17 @@ export class SeatControls{
     })
     on(window,'pagehide',()=>this.reset())
     on(window,'focus',()=>{this.#focused=true})
-    on(window,'gamepaddisconnected',()=>this.#pad.detach(this.#keys))
+    on(window,'gamepaddisconnected',e=>this.#pad.drop(e.gamepad?.index,this.#keys))
+    // Committed `haptic` cues arrive with the other effects. One aimed at a
+    // seat shakes only that peer's controllers. All local pads share its seat.
+    on(document,'network-event',({detail:e})=>{
+      if(e?.kind!=='haptic')return
+      let cue
+      try{cue=JSON.parse(e.detail)}catch{return}
+      if(cue?.seat!==undefined&&cue.seat!==this.#peer.seat)return
+      const {seat:_,...local}=cue||{}
+      this.#haptics.events([{...e,detail:local}],this.#peer.tick,{live:!e.recovered&&this.#inGame()})
+    })
     on(document,'visibilitychange',()=>{if(document.hidden)this.reset()})
   }
   #access(packet){
@@ -272,10 +284,10 @@ export class SeatControls{
     this.#cursor.sync(this.#inGame())
     if(peer.spectator||!peer.controller||peer.pending>=6||peer.game.ended()||peer.disconnected)return
     const active=this.#active()&&this.#focused&&!document.hidden
-    let pad
-    if(active)try{pad=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected)}catch{}
+    let pads=[]
+    if(active)try{pads=[...(navigator.getGamepads?.()||[])]}catch{}
     const menu=!active||this.modal||this.editing
-    const analog=this.#pad.poll(pad,this.#map,menu,this.#keys,e=>this.#route(e))
+    const analog=this.#pad.poll(pads,this.#map,menu,this.#keys,e=>this.#route(e))
     if(this.#aim[0]||this.#aim[1]){analog.lookX=this.#aim[0];analog.lookY=this.#aim[1]}
     this.#aim=[0,0]
     const current=menu?{}:this.#keys.sample(analog)

@@ -30,6 +30,7 @@ function step(input){
     if(!last.pulse){
       points++
       events.push({kind:'audio',tick,detail:JSON.stringify({cue:'signal',at:[2,1,0]})})
+      events.push({kind:'haptic',tick,detail:JSON.stringify({strong:.6,weak:.3,ticks:12})})
     }
     hold++
   }else hold=0

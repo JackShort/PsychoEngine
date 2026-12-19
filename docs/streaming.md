@@ -64,7 +64,7 @@ In the browser, the worker asks the renderer which pages and packages it would d
 
 ## Near and far drawing
 
-The cell renderer draws inside the forward pass, before the sky. Live cells with a package get ground at full lattice detail and their visuals as primitives. Cell actors follow their interpolated poses. Catalogue pages within `far.cells` give coarse ground: full page detail within one page of the focus, half beyond. Skirts under every page and cell edge hide joins between detail levels. Ground and stand-ins past the 490 m far plane are drawn a second time in a thin band at the back of the depth range, ordered by distance, so terrain continues to the horizon and hills still hide stand-ins behind them. Stand-ins for cells outside the live set are taken nearest first, up to `far.standins`. Shading is sun, sky ambient and the frame's aerial fog. Cell ground and visuals do not receive shadows or the main terrain materials. The renderer drops pages more than one page beyond reach and packages more than three cells from the focus.
+The cell renderer draws inside the forward pass, before the sky. Live cells with a package get ground at full lattice detail and their visuals as primitives. Cell actors follow their interpolated poses. Catalogue pages within `far.cells` give coarse ground: full page detail within one page of the focus, half beyond. Skirts under every page and cell edge hide joins between detail levels. Ground and stand-ins past the 490 m far plane are drawn a second time in a thin band at the back of the depth range, ordered by distance, so terrain continues to the horizon and hills still hide stand-ins behind them. Stand-ins for cells outside the live set are taken nearest first, up to `far.standins`. Shading is sun, sky ambient and the frame's aerial fog. With several views (split screen or a headset), each view draws the far field from its own camera. Cell ground and visuals do not receive shadows or the main terrain materials. The renderer drops pages more than one page beyond reach and packages more than three cells from the focus.
 
 ## Navigation
 
@@ -72,7 +72,7 @@ With `play.navigation`, each cell bakes its own walk tile. See [streamed navigat
 
 ## Restrictions
 
-These are not supported in a streamed world yet and are rejected by validation: the component SDK (`play.sdk`), `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, navigation links and blockers. Joints may only join shared bodies. Each stratum keeps its own ground. Navigation covers the origin's stratum. Live cells use primitive visuals. Model assets in cells draw as their bounding primitive.
+These are not supported in a streamed world yet and are rejected by validation: the component SDK (`play.sdk`), `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, navigation links and blockers, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Navigation covers the origin's stratum. Live cells use primitive visuals. Model assets in cells draw as their bounding primitive.
 
 ## Not done yet
 
@@ -80,7 +80,7 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Navigation tiles take about 0.5 MB per cell in memory. A packed span format would reduce this.
 - The export manifest lists every cell package. A world of a few thousand cells adds a few hundred kilobytes to startup. Much larger worlds need a paged manifest.
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
-- Navigation covers one stratum and has no links or blockers.
+- Navigation covers one stratum. It has no links or blockers, no generated jumps, drops or climbs, and no fly or swim profiles.
 - Cell visuals draw as primitives. Model assets in cells, vegetation and terrain materials are not drawn for streamed cells.
 
 ## Measurements

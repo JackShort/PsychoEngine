@@ -9,7 +9,7 @@ import {delay,openGPU,observe,serve} from './harness.mjs'
 
 const out='target/arcade-lab',root=path.join(out,'build'),app=path.join(root,'app')
 fs.mkdirSync(path.join(app,'audio'),{recursive:true})
-for(const [a,b=a] of [['arcade.mjs','main.mjs'],['arcade.css','style.css'],['audio.mjs'],['hud.mjs'],['input.mjs'],['dom-input.mjs']]){
+for(const [a,b=a] of [['arcade.mjs','main.mjs'],['arcade.css','style.css'],['audio.mjs'],['hud.mjs'],['input.mjs'],['dom-input.mjs'],['support.mjs']]){
   fs.copyFileSync('web/'+a,path.join(app,b))
 }
 fs.copyFileSync('tests/arcade-fixture.mjs',path.join(app,'runtime.mjs'))
@@ -61,8 +61,12 @@ async function inputDevices(page,inspect){
   await until(r=>!Object.keys(r.input.levels).length)
   // Virtual devices exercise the real browser polling and reconnect paths.
   await page.evaluate(()=>{
-    window.pad={index:8,connected:true,buttons:Array.from({length:16},(_,i)=>({pressed:i===0})),axes:[1,0,0,0]}
-    Object.defineProperty(navigator,'getGamepads',{value:()=>window.pad?[window.pad]:[]})
+    const motor=calls=>({playEffect:(...a)=>{calls.push(a);return Promise.resolve('complete')},reset:()=>Promise.resolve()})
+    window.pad={index:8,connected:true,buttons:Array.from({length:16},(_,i)=>({pressed:i===0})),axes:[1,0,0,0],calls:[]}
+    window.pad.vibrationActuator=motor(window.pad.calls)
+    window.other={index:3,connected:false,buttons:Array.from({length:16},()=>({pressed:false})),axes:[0,0,0,0],calls:[]}
+    window.other.vibrationActuator=motor(window.other.calls)
+    Object.defineProperty(navigator,'getGamepads',{value:()=>[null,window.other,window.pad].filter(p=>!p||p.connected)})
   })
   await until(r=>r.input.controller===8)
   await delay(90)
@@ -71,8 +75,31 @@ async function inputDevices(page,inspect){
   await delay(95)
   await page.evaluate(()=>{window.pad.buttons[0].pressed=true;window.pad.axes=[.72,-.5,.67,.52]})
   await until(r=>r.input.levels.moveX>0&&r.input.levels.moveY>0&&r.input.levels.lookY<0&&r.input.levels.pulse===1)
-  await page.evaluate(()=>{window.pad=null})
-  await until(r=>r.phase==='paused')
+  // The fixture answers each pulse with a rumble cue for the controller in use.
+  await until(r=>r.input.haptics.last?.reached===1)
+  assert.deepEqual(await page.evaluate(()=>window.pad.calls[0]),
+    ['dual-rumble',{startDelay:0,duration:200,strongMagnitude:.6,weakMagnitude:.3}])
+  // Plug in a second controller. It takes over on a press while the first
+  // rests, without pausing, and its held button waits for a release.
+  await page.evaluate(()=>{window.pad.buttons[0].pressed=false;window.pad.axes.fill(0);window.other.connected=true})
+  await until(r=>!r.input.levels.pulse)
+  await delay(90)
+  assert.equal((await inspect()).input.controller,8)
+  await page.evaluate(()=>{window.other.buttons[0].pressed=true})
+  await until(r=>r.input.controller===3)
+  await delay(90)
+  assert.deepEqual([(await inspect()).input.levels,(await inspect()).phase],[{},'playing'])
+  await page.evaluate(()=>{window.other.buttons[0].pressed=false})
+  await delay(90)
+  const before=(await inspect()).input.haptics.delivered
+  await page.evaluate(()=>{window.other.buttons[0].pressed=true})
+  await until(r=>r.input.levels.pulse===1&&r.input.haptics.delivered>before)
+  assert.deepEqual(await page.evaluate(()=>[window.other.calls.length,window.pad.calls.length]),[1,1])
+  // Unplugging the controller in use pauses. The remaining one is adopted.
+  await page.evaluate(()=>{window.other.connected=false})
+  await until(r=>r.phase==='paused'&&r.input.controller===8)
+  await page.evaluate(()=>{window.pad.connected=false})
+  await until(r=>r.input.controller===-1)
   await page.locator('#guide').click()
   await page.check('#pointerLock')
   await page.locator('#close').click()
@@ -228,15 +255,41 @@ try{
         await multiTouch(page,inspect)
         await page.setViewportSize({width:844,height:390})
         await delay(140);await snapshot('landscape')
+        const turned=await inspect()
+        assert.ok(turned.width>turned.height,'rotation resized the game to '+turned.width+'x'+turned.height)
       }else if(style==='bold')await inputDevices(page,inspect)
       else await offlineAudio(page)
       assert.deepEqual(errors,[])
       assert.deepEqual(outside,[])
+      // Automatic quality: a touch phone gets the Mobile tier, a desktop window never
+      // does. The precision run switches to Compact by hand above.
+      if(style!=='precision')assert.equal(info.quality==='mobile',small,style+' picked '+info.quality)
       console.log('PASS',style,info.width+'x'+info.height,info.quality)
     }catch(e){
       console.error((await page.locator('body').innerText()).slice(-540))
       await snapshot('error')
       throw e
+    }finally{await page.close()}
+  }
+  // A browser without WebGPU, or without OffscreenCanvas, gets an explanation
+  // and advice instead of a blank page.
+  for(const [reason,heading,init] of [
+    ['webgpu',/WebGPU required/i,()=>{delete Navigator.prototype.gpu}],
+    ['offscreen',/Browser update needed/i,()=>{delete HTMLCanvasElement.prototype.transferControlToOffscreen}]]){
+    fs.writeFileSync(path.join(app,'fixture.json'),JSON.stringify(game))
+    const page=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,deviceScaleFactor:1})
+    const errors=observe(page)
+    try{
+      await page.addInitScript(init)
+      await page.goto(server.url)
+      await page.waitForSelector('body[data-phase=failure]',{timeout:4200})
+      assert.equal(await page.getAttribute('body','data-reason'),reason)
+      const text=await page.locator('body').innerText()
+      assert.match(text,heading)
+      assert.match(text,/Chrome|Safari/)
+      await page.screenshot({path:path.join(out,'unsupported-'+reason+'.png')})
+      assert.deepEqual(errors,[])
+      console.log('PASS unsupported',reason)
     }finally{await page.close()}
   }
 }finally{await browser?.close();await server.close()}

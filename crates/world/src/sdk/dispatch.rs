@@ -177,6 +177,7 @@ impl<'a> Turn<'a>{
             for name in ["tick","seat","seed","dt","input","pressed","released","weather"]{frame[name]=self.frozen[name].clone()}
             if let Some(values)=self.frozen.get("soundParameters"){frame["soundParameters"]=values.clone()}
             if let Some(rows)=self.frozen.get("soundCursors"){frame["soundCursors"]=rows.clone()}
+            if let Some(rows)=self.frozen.get("joints"){frame["joints"]=rows.clone()}
             frame
         };
         frame["readable"]=if module=="world"{

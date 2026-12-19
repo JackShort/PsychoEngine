@@ -3,12 +3,14 @@
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
 export class Resolution {
   constructor(profile='standard',mode='auto'){
-    this.low=profile==='compact'
+    // Mobile paces like Compact and starts lower. The renderer also caps its
+    // internal size at 960 x 540 pixels in that tier.
+    this.low=profile==='compact'||profile==='mobile'
     this.ms=1000/(this.low?30:60)
     this.gpuBudget=this.low?24:12
     this.memoryBudget=(this.low?192:384)*1048576
     this.floor=this.low?.58:.66
-    this.start=this.low?.73:.88
+    this.start=profile==='mobile'?.66:this.low?.73:.88
     this.scale=this.start
     this.history=[]
     this.mode='auto'
@@ -95,7 +97,7 @@ export class Resolution {
 // and interpolation always use actual elapsed time, never this recommendation.
 export class Cadence {
   constructor(profile='standard', preference='auto'){
-    this.base=profile==='compact'?30:60
+    this.base=profile==='compact'||profile==='mobile'?30:60
     this.mode='auto'
     this.refresh=1000/60
     this.display=[]

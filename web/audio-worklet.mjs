@@ -1,5 +1,7 @@
 // One persistent Rust sound bank for all five stereo buses. The rendering
 // thread uses the precompiled release module and never loads a guest binary.
+// Under graphMix.spatial there are ten outputs: the five buses, then five of
+// 3D voices and zone returns that the page keeps out of its own room send.
 import './audio-utf8.mjs'
 import {initSync,SoundBank} from './player.js'
 
@@ -8,10 +10,14 @@ const counter=()=>({received:0,late:0,lastLeadSamples:null,minLeadSamples:null,m
 class StreamPlayer extends AudioWorkletProcessor {
   constructor(options){
     super()
-    const {module,config,files=[]}=options.processorOptions
+    const {module,config,files=[],clips=[]}=options.processorOptions
     initSync({module})
     this.bank=new SoundBank(config)
     for(const {id,bytes} of files)this.bank.bindSample(id,bytes)
+    // Clips the page already baked. This thread must never bake one.
+    for(const {id,pcm} of clips)this.bank.bindClip(id,pcm)
+    this.lanes=options.numberOfOutputs||5
+    this.width=2*this.lanes
     this.ratio=48000/sampleRate
     this.late=0
     this.timing={rate:48000,epoch:0,
@@ -52,7 +58,8 @@ class StreamPlayer extends AudioWorkletProcessor {
     device.discontinuities++
     device.missingFrames+=Math.max(0,jump)
     device.repeatedFrames+=Math.max(0,-jump)
-    const prior=this.carry?.length/10||0
+    const W=this.width
+    const prior=this.carry?.length/W||0
     const advance=this.phase+jump*this.ratio
     const whole=Math.floor(advance),missing=Math.max(0,whole-prior)
     if(jump>0&&missing<=1024){
@@ -64,7 +71,7 @@ class StreamPlayer extends AudioWorkletProcessor {
         device.catchUpSamples+=missing
       }
       this.phase=advance-whole
-      this.carry=whole<prior?this.carry.slice(whole*10):null
+      this.carry=whole<prior?this.carry.slice(whole*W):null
     }else{
       // A suspension or clock reversal cannot be replayed unboundedly on
       // the rendering thread. Preserve voices and their relative queue.
@@ -79,7 +86,7 @@ class StreamPlayer extends AudioWorkletProcessor {
   process(inputs,outputs){
     if(this.done)return false
     try{
-      const count=outputs[0][0].length
+      const count=outputs[0][0].length,W=this.width
       const device=this.timing.device
       this.anchor(device)
       this.nextFrame=currentFrame+count
@@ -88,7 +95,7 @@ class StreamPlayer extends AudioWorkletProcessor {
       const next=this.phase+count*this.ratio
       const consumed=Math.floor(next)
       const need=this.ratio===1?count:Math.max(consumed,Math.floor(next-this.ratio)+2)
-      const prior=this.carry?.length/10||0
+      const prior=this.carry?.length/W||0
       const n=need-prior
       let events=''
       if(this.pending.length){
@@ -120,24 +127,25 @@ class StreamPlayer extends AudioWorkletProcessor {
         this.pending.length=0
       }
       const pcm=this.bank.streamBuses(events,n)
+      if(pcm.length!==n*W)throw Error('Stream lanes do not match the sound bank')
       this.cursor+=n
       if(this.ratio===1){
-        for(let b=0;b<5;b++){
+        for(let b=0;b<this.lanes;b++){
           const [l,r]=outputs[b]
-          for(let i=0,k=2*b;i<count;i++,k+=10){l[i]=pcm[k];r[i]=pcm[k+1]}
+          for(let i=0,k=2*b;i<count;i++,k+=W){l[i]=pcm[k];r[i]=pcm[k+1]}
         }
       }else{
-        const buf=new Float32Array(need*10)
+        const buf=new Float32Array(need*W)
         if(prior)buf.set(this.carry)
-        buf.set(pcm,prior*10)
+        buf.set(pcm,prior*W)
         for(let i=0;i<count;i++){
           const x=this.phase+i*this.ratio,j=Math.floor(x),t=x-j
-          for(let k=0;k<10;k++){
-            const a=j*10+k
-            outputs[k>>1][k&1][i]=buf[a]+t*(buf[a+10]-buf[a])
+          for(let k=0;k<W;k++){
+            const a=j*W+k
+            outputs[k>>1][k&1][i]=buf[a]+t*(buf[a+W]-buf[a])
           }
         }
-        this.carry=buf.slice(consumed*10)
+        this.carry=buf.slice(consumed*W)
         this.phase=next-consumed
       }
       if(currentFrame>=this.nextReport){

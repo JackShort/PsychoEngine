@@ -12,6 +12,10 @@ fn fade() -> f32 {
 fn send() -> f32 {
     0.35
 }
+/// The shared room of every zone that does not describe its own.
+pub(super) const ROOM: f32 = 0.42;
+pub(super) const DAMPING: f32 = 0.45;
+pub(super) const WALL_HZ: f32 = 700.;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -23,6 +27,18 @@ pub struct Zone {
     pub fade: f32,
     #[serde(default = "send")]
     pub send: f32,
+    /// Size and damping of this room's own reverb for positional sources
+    /// inside it. Used by `graphMix.spatial`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f32>,
+    /// Fraction of a sound that crosses this zone's boundary away from a
+    /// portal, and the corner of the low-pass the wall leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_lowpass: Option<f32>,
 }
 impl Zone {
     pub(super) fn validate(zones: &[Self]) -> Result<()> {
@@ -37,9 +53,13 @@ impl Zone {
                 || !z.half_extents.iter().all(|x| (0.1..=10000.).contains(x))
                 || !(0.0..=1000.).contains(&z.fade)
                 || !(0.0..=1.).contains(&z.send)
+                || [z.room, z.damping, z.wall]
+                    .iter()
+                    .any(|v| v.is_some_and(|v| !(0.0..=1.).contains(&v)))
+                || z.wall_lowpass.is_some_and(|v| !(20.0..=20000.).contains(&v))
             {
                 return Err(format!(
-                    "invalid audio zone {} (unique id, center, positive halfExtents, fade 0–1000 metres, send 0–1)",
+                    "invalid audio zone {} (unique id, center, positive halfExtents, fade 0–1000 metres, send, room, damping and wall 0–1, wallLowpass 20–20000 Hz)",
                     z.id
                 ));
             }

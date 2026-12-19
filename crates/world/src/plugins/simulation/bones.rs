@@ -178,6 +178,20 @@ impl Catalog {
     }
 }
 
+/// A model's checked pose binding outside any plugin dispatch: its rig,
+/// animation keys and correction. A linked physics ragdoll starts from the
+/// pose this evaluates. Ensemble actors are not models and are refused.
+pub(crate) fn binding(
+    source: &crate::Asset,
+    total: &mut usize,
+) -> Result<(crate::visual::evaluator::Rig, Vec<crate::visual::evaluator::Key>, Option<[f32; 16]>)> {
+    if source.format == "actor" {
+        return Err("an ensemble actor has no single rig".into());
+    }
+    let data = asset::Data::load(source, total)?;
+    Ok((data.rig, data.keys, data.correction))
+}
+
 pub(crate) fn ensemble(stage: &crate::Stage) -> Option<&Catalog> {
     stage.plugins.as_ref().ok()?.1.animation.as_deref()
 }

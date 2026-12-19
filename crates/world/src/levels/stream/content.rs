@@ -63,5 +63,5 @@ pub(super) fn assemble(w: &Arc<World>, live: &Live, config: &walk::Config) -> Re
     }
     let world = w.clone();
     let exists: Arc<dyn Fn(Cell) -> bool + Send + Sync> = Arc::new(move |c| world.exists(c));
-    Ok(Some(Arc::new(tiles::assemble(config, w.size(), live.origin, &tiles, exists)?)))
+    Ok(Some(Arc::new(tiles::assemble(config, w.size(), live.origin, w.project.game.environment.water_y, &tiles, exists)?)))
 }

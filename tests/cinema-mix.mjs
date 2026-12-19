@@ -18,7 +18,7 @@ function find(keys,sample){
   return Math.max(0,low-1)
 }
 
-export async function soundtrack({samples,offset,events,listeners,audio,stem},base,build,send,plugins){
+export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics},base,build,send,plugins){
   if(!Number.isSafeInteger(samples)||!Number.isSafeInteger(offset)||offset<0||samples<1||
      offset+samples>rate*600||!listeners?.length)throw Error('invalid PCM range or listener')
   const options={...base,...audio,cues:{...base?.cues,...audio?.cues}}
@@ -36,7 +36,7 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem},ba
   m.master.connect(ctx.destination)
   m.master.gain.cancelScheduledValues(0)
   m.master.gain.setValueAtTime(1,0)
-  for(const node of Object.values(m.bus))node.gain.cancelScheduledValues(0)
+  for(const node of [...Object.values(m.bus),...Object.values(m.placed)])node.gain.cancelScheduledValues(0)
   m.startLoops()
   for(const key of listeners){
     const time=when(key.sample)
@@ -46,7 +46,12 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem},ba
       else node.gain.linearRampToValueAtTime(gain,time)
     }
     set(m.master,key.gains?.master??.82)
-    for(const [name,node] of Object.entries(m.bus))set(node,stem&&stem!==name?0:key.gains?.[name]??1)
+    for(const [name,node] of Object.entries(m.bus)){
+      const gain=stem&&stem!==name?0:key.gains?.[name]??1
+      set(node,gain)
+      // 3D voices from the stream take the same bus level.
+      set(m.placed[name],gain)
+    }
     for(const bed of m.beds)set(bed.v.out,bed.level*(1+bed.rise*(key.tension||0)))
   }
   let beats=0
@@ -101,6 +106,18 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem},ba
       }
     }
   }
+  // Occlusion the film clock measured from the take. Each event's `voice`
+  // named its stream voice, and a row queued after the start it belongs to
+  // reaches that voice even at the same sample.
+  if(acoustics?.length){
+    const stream=m.graphs?.stream
+    if(!stream?.wide)throw Error('acoustics require a graphMix.spatial stream')
+    for(const {voice,sample,obstruction} of acoustics){
+      if(typeof voice!=='string'||!Number.isSafeInteger(sample)||sample<0||sample>=offset+samples||obstruction?.length!==4)
+        throw Error('invalid acoustics row '+voice)
+      stream.queue({sample:sample+guard,instance:voice,obstruction})
+    }
+  }
   await m.graphs?.stream?.bake(ctx)
   if(m.errors.length)throw Error('stream mix: '+m.errors.join(', '))
   const rendered=await ctx.startRendering()
@@ -120,5 +137,6 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem},ba
     await send(interleaved)
   }
   return {rate,samples,offset,channels:2,layout:'L R',bits:16,peak,clipped,rms:Math.sqrt(sumSquares/(samples*2)),
-    beats,voices:m.scheduled,continuous:m.graphs?.stream?.status,maxDriftSamples:maxDrift,files:[...m.files.keys()],stem:stem||'mix'}
+    beats,voices:m.scheduled,continuous:m.graphs?.stream?.status,maxDriftSamples:maxDrift,files:[...m.files.keys()],stem:stem||'mix',
+    ...(acoustics&&{acoustics:acoustics.length})}
 }

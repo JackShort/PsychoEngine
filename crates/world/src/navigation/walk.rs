@@ -12,23 +12,32 @@ use std::{
     sync::Arc,
 };
 
+mod avoid;
 mod bake;
+mod cross;
 mod drive;
 mod graph;
+mod hop;
 pub(crate) mod guest;
 mod live;
 mod overlay;
 pub use overlay::{Mark, Preview};
 #[cfg(any(test, feature = "compiler"))]
 mod proof;
+mod rebake;
 #[cfg(any(test, feature = "compiler"))]
 mod regions;
 mod search;
 pub mod tiles;
+mod volume;
 #[cfg(any(test, feature = "compiler"))]
 pub use proof::{Action, Proof};
 #[cfg(test)]
 mod tests;
+pub use avoid::Avoidance;
+pub use cross::Frame;
+pub use hop::Traversal;
+pub use volume::{Medium, Volume};
 pub use bake::Mesh;
 pub use drive::{Agents, Goal};
 pub use search::{Check, Request, Ticket};
@@ -41,7 +50,7 @@ const MAX_PROFILES: usize = 4;
 const MAX_LINKS: usize = 64;
 const MAX_ROUTE: usize = 1024;
 const MAX_SEARCH: usize = 8192;
-const MAX_FOLLOWERS: usize = 32;
+const MAX_FOLLOWERS: usize = 128;
 const UNIT: [f32; 4] = [0., 0., 0., 1.];
 
 fn horizontal(p: Point) -> Vec2 {
@@ -68,6 +77,12 @@ fn budget() -> usize {
 fn tolerance() -> f32 {
     0.1
 }
+fn columns() -> usize {
+    32
+}
+fn standard(n: &usize) -> bool {
+    *n == columns()
+}
 fn profiles() -> BTreeMap<String, Profile> {
     BTreeMap::from([("walk".into(), Profile::default())])
 }
@@ -88,6 +103,13 @@ pub struct Config {
     pub blockers: Vec<String>,
     #[serde(default = "budget")]
     pub expansions_per_tick: usize,
+    /// Steering between followers and around other round moving bodies.
+    #[serde(default, skip_serializing_if = "Avoidance::is_default")]
+    pub avoidance: Avoidance,
+    /// Grid columns rebuilt per tick after a baked body moves or is
+    /// disabled. Zero refuses such a change, as a full bake would.
+    #[serde(default = "columns", skip_serializing_if = "standard")]
+    pub rebake_per_tick: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -105,6 +127,14 @@ pub struct Profile {
     pub terrain: bool,
     pub layer: u32,
     pub mask: u32,
+    /// Jumps, drops and climbs this agent can make, and which are generated.
+    #[serde(skip_serializing_if = "Traversal::is_default")]
+    pub traversal: Traversal,
+    /// Walk on floors, or move through a volume of air or water.
+    #[serde(skip_serializing_if = "Medium::is_walk")]
+    pub medium: Medium,
+    #[serde(skip_serializing_if = "Volume::is_default")]
+    pub volume: Volume,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -119,6 +149,9 @@ impl Default for Profile {
             terrain: true,
             layer: 1,
             mask: u32::MAX,
+            traversal: Traversal::default(),
+            medium: Medium::Walk,
+            volume: Volume::default(),
         }
     }
 }
@@ -137,7 +170,10 @@ impl Profile {
         {
             return Err("expected radius 0.025–5 m, height ≥ diameter through 12 m, stepHeight 0–2 m, maxSlopeDegrees 0–80, padding 0–0.5 m, supportRadius 0 through radius, wadeDepth 0–100 m and a nonzero layer".into());
         }
-        Ok(())
+        if !self.medium.is_walk() {
+            self.volume.validate()?;
+        }
+        self.traversal.validate()
     }
     fn filter(&self, ignore: Option<&str>) -> QueryFilter {
         QueryFilter {
@@ -166,7 +202,12 @@ impl Profile {
     /// tested against the step limit at every portal, not treated as a wall.
     fn shape(&self) -> (Shape, f32) {
         let radius = self.radius + self.padding;
-        let step = self.step_height.min((self.height - 2. * radius).max(0.));
+        // A body in a volume has no feet to lift over a step.
+        let step = if self.medium.is_walk() {
+            self.step_height.min((self.height - 2. * radius).max(0.))
+        } else {
+            0.
+        };
         let half_height = ((self.height + self.padding - step) * 0.5 - radius).max(0.);
         (
             Shape::Capsule {
@@ -222,6 +263,14 @@ pub enum Kind {
     Passage,
     Door,
     Platform,
+    /// A ballistic arc between two landings.
+    Jump,
+    /// Off an edge and down under gravity. One way.
+    Drop,
+    /// Up or down a face between two landings.
+    Climb,
+    /// A climb along an authored ladder.
+    Ladder,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -263,21 +312,31 @@ impl Config {
             || r - x < self.cell
             || b - z < self.cell
             || !(1..=MAX_PROFILES).contains(&self.profiles.len())
+            || self.rebake_per_tick > 1024
         {
-            return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096".into());
+            return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096, rebakePerTick 0–1024".into());
         }
-        let grid = bake::Grid::new(self);
-        if grid.width > 1024 || grid.height > 1024 || grid.count() * self.profiles.len() > MAX_CELLS
-        {
-            return Err(
-                "navigation exceeds 65536 grid cells across profiles or 1024 along an axis".into(),
-            );
-        }
+        self.avoidance.validate()?;
+        // A volume sizes its own lattice, so check it before counting cells.
         for (name, profile) in &self.profiles {
             if !valid_id(name) {
                 return Err(format!("invalid navigation profile {name}"));
             }
             profile.validate().map_err(|e| format!("{name}: {e}"))?;
+        }
+        let grid = bake::Grid::new(self);
+        let cells = self
+            .profiles
+            .values()
+            .map(|p| {
+                let grid = bake::Grid::of(self, p);
+                grid.count() * if p.medium.is_walk() { 1 } else { p.volume.levels() }
+            })
+            .sum::<usize>();
+        if grid.width > 1024 || grid.height > 1024 || cells > MAX_CELLS {
+            return Err(
+                "navigation exceeds 65536 grid cells across profiles or 1024 along an axis".into(),
+            );
         }
         if self.links.len() > MAX_LINKS || self.blockers.len() > 512 {
             return Err("navigation supports 64 links and 512 additional live blockers".into());
@@ -293,7 +352,8 @@ impl Config {
                 || (Vec3::from(l.from) - Vec3::from(l.to)).length() < 0.05
                 || !(0.05..=30.).contains(&l.width)
                 || !(0.0..=1000.).contains(&l.extra_cost)
-                || (l.kind == Kind::Passage) != l.body.is_none()
+                || matches!(l.kind, Kind::Door | Kind::Platform) != l.body.is_some()
+                || l.kind == Kind::Drop && l.bidirectional
                 || l.body.as_ref().is_some_and(|id| !valid_id(id))
                 || l.ride.as_ref().is_some_and(|r| {
                     l.kind != Kind::Platform
@@ -308,7 +368,7 @@ impl Config {
                         || (l.from[1] - l.to[1]).abs() > 8.)
             {
                 return Err(format!(
-                    "invalid navigation link {}: check id, landings, width, cost, body and platform docks",
+                    "invalid navigation link {}: check id, landings, width, cost, body and platform docks. A drop is one way and needs bidirectional false",
                     l.id
                 ));
             }
@@ -341,7 +401,7 @@ impl crate::Arcade {
         self.navigation
             .as_mut()
             .ok_or("navigation state unavailable")?
-            .query(mesh, &stage.terrain, &self.physics, tick, query)
+            .query(mesh, &stage.terrain, &self.physics, tick, query, &Frame::of(stage))
     }
     pub(crate) fn navigate(
         &mut self,
@@ -358,6 +418,11 @@ impl crate::Arcade {
         self.navigation
             .as_mut()
             .ok_or("navigation state unavailable")?
-            .moves(mesh, &stage.terrain, &self.physics, tick, goals)
+            .travel(mesh, &stage.terrain, &self.physics, tick, goals, &Frame::of(stage))
+    }
+    /// The level's walk mesh with any runtime rebake applied.
+    pub fn walk_mesh<'a>(&'a self, stage: &'a crate::Stage) -> Option<&'a Mesh> {
+        let base = stage.walk.as_ref().ok()?.as_deref()?;
+        Some(self.navigation.as_ref().map_or(base, |a| a.mesh(base)))
     }
 }

@@ -53,20 +53,22 @@ test('visible foreground detail preempts zero-demand offscreen base layers',()=>
   while(w.size){const it=w.next();rest.push([it.slot,it.edge])}
   assert.deepEqual(rest,[[40,512],[41,512],[41,1024]])
 })
-test('compact schedules 256px display layers once even on former hardcoded slots',()=>{
-  const layers=[{slot:14,flags:16},{slot:19,flags:3},{slot:20,flags:32,detailEdge:2048},
-                {slot:12,flags:0},{slot:18,flags:32}]
-  const w=worker(layers,'compact')
-  w.reset({18:512})
-  w.demand[20]=.2
-  const slots=[]
-  while(w.size){
-    const it=w.next()
-    assert.equal(it.edge,256)
-    assert.equal(it.extra,false)
-    slots.push(it.slot)
+test('compact and mobile schedule 256px display layers once even on former hardcoded slots',()=>{
+  for(const quality of ['compact','mobile']){
+    const layers=[{slot:14,flags:16},{slot:19,flags:3},{slot:20,flags:32,detailEdge:2048},
+                  {slot:12,flags:0},{slot:18,flags:32}]
+    const w=worker(layers,quality)
+    w.reset({18:512})
+    w.demand[20]=.2
+    const slots=[]
+    while(w.size){
+      const it=w.next()
+      assert.equal(it.edge,256)
+      assert.equal(it.extra,false)
+      slots.push(it.slot)
+    }
+    assert.deepEqual(slots,[20,14,19,12],quality)
   }
-  assert.deepEqual(slots,[20,14,19,12])
 })
 test('renumbering import slots preserves priority and stable ties',()=>{
   for(const ids of [[12,14,15],[127,17,26]]){
@@ -81,14 +83,16 @@ test('connection and device recovery query the new coarse map before dispatch',a
   const materials=[{slot:19,flags:3},{slot:81,flags:16},{slot:7,flags:32,detailEdge:1024}]
   const begin=runtime.indexOf('async function connect()')
   assert(begin>=0&&begin<start)
-  for(const quality of ['compact','standard']){
+  for(const quality of ['compact','mobile','standard']){
+    const connected=[]
     const context={
-      quality,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
+      quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
       output:{},g:{},base:null,humans:null,horses:null,coarseMaterials:{19:64,81:256,7:64},
       width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
       backgroundRequest:false,fixedProducts:false,discardArm(){},
-      Renderer:{connect:async()=>{
+      Renderer:{connect:async(...args)=>{
+        connected.push(args)
         const levels=new Uint32Array(128)
         return {
           materials:initial=>Object.assign(levels,initial),
@@ -100,7 +104,10 @@ test('connection and device recovery query the new coarse map before dispatch',a
       '\n;({connect,requests:()=>materialRequests})',context)
     await run.connect()
     const packets=()=>Array.from(run.requests(),p=>[p.slot,p.edge])
-    assert.deepEqual(packets(),quality==='compact'?[[19,256],[7,256]]:[[19,512],[81,512],[7,512],[7,1024]])
+    assert.deepEqual(packets(),quality==='standard'?[[19,512],[81,512],[7,512],[7,1024]]:[[19,256],[7,256]])
+    // The compact flag, then the trailing options: only Mobile names a tier.
+    assert.equal(connected[0][6],quality!=='standard')
+    assert.equal(connected[0].at(-1),quality==='mobile'?'{"tier":"mobile"}':undefined)
     // The lost device's upgraded layers must not suppress the fresh downloads.
     context.renderer.materials({19:512,81:512,7:1024})
     const initial=packets()
@@ -109,7 +116,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
   }
 })
 test('only a Standard world with a matching base requests a background, including after recovery',()=>{
-  for(const quality of ['compact','standard']){
+  for(const quality of ['compact','mobile','standard']){
     const context={quality,scenery:{materials:[],backgroundWidth:4096},
       skyMap:new Uint8Array([1]),backgroundRequest:false,materialRequests:[]}
     const reset=vm.runInNewContext(runtime.slice(start,end)+'\n;queueMaterials',context)

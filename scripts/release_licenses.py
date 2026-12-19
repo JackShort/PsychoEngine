@@ -705,7 +705,7 @@ def bundled_notices(book, root):
     directory = root / "licenses"
     catalog = read_local(directory / "third-party.json")
     require(not directory.is_symlink() and
-            digest(catalog) == "9e3e7f232bbd506e7f4f7717fbf9c88401287a70ab875e30f5d10d37c04c0daa",
+            digest(catalog) == "6a2c5fd27d02b8e605ddd0677c799c2f87cb8b6eb058abee0cb9eb031c573a8f",
             "review third-party.json and its source pins")
     inputs = exact(document(catalog), "schema", "records", "related")
     book.put("third-party.json", catalog)

@@ -28,7 +28,10 @@ pub(super) fn inertia(body: &Body) -> V {
             let y = (0.5 * cyl + 0.4 * caps) * r * r;
             dvec3(x, y, x)
         }
-        Shape::Convex { .. } | Shape::Compound { .. } => body.derived_frame().0,
+        Shape::Convex { .. }
+        | Shape::Compound { .. }
+        | Shape::Cylinder { .. }
+        | Shape::Cone { .. } => body.derived_frame().0,
         Shape::Mesh { .. } => V::ZERO,
     }
 }
@@ -199,6 +202,9 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
         MoveAndSlide(mut request) => {
             if body.kind != BodyKind::Kinematic || body.sensor {
                 return Err("Character movement needs a solid kinematic body".into());
+            }
+            if matches!(body.shape, Shape::Mesh { .. }) {
+                return Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape".into());
             }
             request.validate()?;
             checkpoint::movement(&mut request);

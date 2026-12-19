@@ -435,6 +435,8 @@ async function sweep(q,status,page){
 async function capture(q){
   const {views,width,height,tick,warmup,frames,fps,work}=q
   const status=await loadScene(q),page=active.page
+  // The warm renderer is reused. Set the presentation-only debug pass for this request alone.
+  await page.evaluate(on=>{r.set_debug_draw?.(on)},q.debugDraw===true)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
   const lenses=[],images=[]

@@ -36,7 +36,7 @@ impl Work {
     // Do not let a single moving bridge hide 192 casts behind one row.
     fn charge(&mut self, v: &View<'_>, n: u32) -> Result<()> {
         self.checks += n;
-        self.candidate_bound += n * v.moved.len() as u32;
+        self.candidate_bound += n * v.moved().len() as u32;
         if self.checks > 4096 || self.candidate_bound > 2_097_152 {
             return Err("navigation live query budget exceeded".into());
         }
@@ -118,6 +118,9 @@ impl Page<'_, '_> {
         if p.wade_depth.is_some() {
             flags |= w::NAV_WADE
         }
+        if !p.medium.is_walk() {
+            flags |= w::NAV_VOLUME
+        }
 
         Ok(w::NavProfile {
             version: w::NAV_VERSION,
@@ -163,7 +166,10 @@ impl Page<'_, '_> {
                 flags |= w::NAV_TERRAIN;
             }
             let mut blocked_by = 0;
-            if let Some(v) = self.view {
+            if s.dead() {
+                // Removed by a runtime rebake. The index stays allocated.
+                flags |= w::NAV_UNAVAILABLE | w::NAV_BLOCKED;
+            } else if let Some(v) = self.view {
                 work.charge(v, 1)?;
                 blocked_by = mark(v.blocked(s.at, s.at, None)?, &mut flags);
             }
@@ -194,7 +200,10 @@ impl Page<'_, '_> {
             let from = spans.partition_point(|s| s.first_edge <= i as u32) - 1;
             let s = &spans[from];
             let e = &s.edges[i - s.first_edge as usize];
-            let link = e.link.map(|k| &self.mesh.config.links[k as usize]);
+            let link = e.link.map(|k| self.layer.link(&self.mesh.config, k));
+            // A guest moves its own bodies and has no course for a jump, a
+            // drop or a climb. Those edges stay in the table, closed.
+            let hop = link.is_some_and(|l| l.kind.hop());
             let mut flags = self.flags();
             if e.sides.is_some() {
                 flags |= w::NAV_DIAGONAL;
@@ -202,8 +211,11 @@ impl Page<'_, '_> {
             if link.is_some() {
                 flags |= w::NAV_LINK;
             }
+            if hop {
+                flags |= w::NAV_UNAVAILABLE | w::NAV_BLOCKED;
+            }
             let mut blocked_by = 0;
-            if let Some(v) = self.view {
+            if let Some(v) = self.view.filter(|_| !hop) {
                 work.charge(
                     v,
                     link.map(link_work)
@@ -236,14 +248,14 @@ impl Page<'_, '_> {
             if link.ride.is_some() {
                 flags |= w::NAV_RIDE;
             }
-            if pair.is_err() {
+            if pair.is_err() || link.kind.hop() {
                 flags |= w::NAV_UNAVAILABLE | w::NAV_BLOCKED;
             }
 
             let mut blocked_by = 0;
-            if let Some(v) = self.view {
+            if let Some(v) = self.view.filter(|_| !link.kind.hop()) {
                 work.charge(v, link_work(link))?;
-                blocked_by = mark(v.link(i as u8)?, &mut flags);
+                blocked_by = mark(v.link(i as u16)?, &mut flags);
                 if let Some(r) = &link.ride {
                     if v.dock(link, r.board, r.tolerance)? {
                         flags |= w::NAV_DOCKED_FROM;
@@ -264,6 +276,10 @@ impl Page<'_, '_> {
                     Kind::Passage => w::NAV_PASSAGE,
                     Kind::Door => w::NAV_DOOR,
                     Kind::Platform => w::NAV_PLATFORM,
+                    Kind::Jump => w::NAV_JUMP,
+                    Kind::Drop => w::NAV_DROP,
+                    Kind::Climb => w::NAV_CLIMB,
+                    Kind::Ladder => w::NAV_LADDER,
                 },
                 body: link.body.as_deref().map_or(0, w::key),
                 flags,
@@ -314,6 +330,8 @@ impl<'a> Cache<'a> {
     pub(crate) fn read(
         &mut self,
         stage: &'a crate::Stage,
+        // The mesh as repaired at runtime, where the caller has the game.
+        walk: Option<&'a Mesh>,
         physics: &'a Physics,
         tick: u32,
         q: &w::NavQuery,
@@ -331,7 +349,13 @@ impl<'a> Cache<'a> {
         if q.ignore != 0 && (q.profile == 0 || q.flags & w::NAV_BAKED != 0) {
             return Err("ignore requires one live navigation profile".into());
         }
-        let Some(mesh) = stage.walk.as_ref().map_err(Clone::clone)?.as_deref() else {
+        let Some(mesh) = stage
+            .walk
+            .as_ref()
+            .map_err(Clone::clone)?
+            .as_deref()
+            .map(|base| walk.unwrap_or(base))
+        else {
             return if q.profile == 0 {
                 Ok(Rows::Count(0))
             } else {

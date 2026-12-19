@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 #[path="camera_arm.rs"]
 mod camera_arm;
 pub use camera_arm::CameraArm;
+mod haptics;
+mod seats;
+pub use seats::{SeatView,MAX_VIEWS};
+pub use haptics::{MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -97,6 +101,8 @@ pub struct Stage{
     pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
     pub trigger_specs:BTreeMap<String,crate::params::TriggerSpec>,
     pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
+    /// Evaluable models of the actors linked to physics ragdolls.
+    pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
 }
 impl Stage{
     pub fn from_project(p:&Project)->Self{
@@ -111,7 +117,7 @@ impl Stage{
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,ragdoll_models:crate::physics::animated::prepare(p)}
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -172,6 +178,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather_blend:Option<crate::climate::Transition>,
     pub state:Value,pub ui:Value,
     pub camera:Lens,pub previous_camera:Lens,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
     pub controls:BTreeMap<String,i16>,
     pub physics:Physics,
     pub poses:BTreeMap<String,Presentation>,
@@ -183,6 +191,8 @@ pub struct Arcade{
     pub hits:Value,
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
+    /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
+    #[serde(skip)]pub debug:crate::debug_draw::Layer,
 }
 // Only finite validated numbers enter an authoritative frame.
 impl Eq for Arcade{}
@@ -198,10 +208,15 @@ struct Changes{
     params:BTreeMap<String,Value>,
     triggers:Vec<Value>,
     actors:BTreeMap<String,Change>,
+    /// Named physics joint to the fields of its kind to change.
+    joints:BTreeMap<String,Value>,
     events:Vec<Signal>,
     sounds:Vec<Value>,
+    rumble:Vec<haptics::Rumble>,
+    views:Option<Vec<SeatView>>,
     queries:BTreeMap<String,Value>,
     finish:Option<Finish>,
+    debug:Option<Value>,
 }
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -339,8 +354,8 @@ impl Arcade{
         physics.validate()?;
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
         let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,state,
-            ui:json!({}),controls:Default::default(),hits:json!({}),params};
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
+            ui:json!({}),controls:Default::default(),hits:json!({}),params,debug:Default::default()};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -409,6 +424,8 @@ impl Arcade{
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
             "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
         frame["actors"]=Value::Object(actors);
+        let joints=self.physics.named_joints();
+        if !joints.is_empty(){frame["joints"]=json!(joints)}
         if !self.sounds.is_empty(){frame["soundCursors"]=self.sounds.snapshot()}
         let bank=stage.sound_bank.as_ref().map_err(Clone::clone)?;
         if bank.has_parameters(){frame["soundParameters"]=self.sound_timeline.parameters(bank,tick)}
@@ -422,6 +439,35 @@ impl Arcade{
         let mut c:Change=serde_json::from_value(v).map_err(|e|e.to_string())?;
         c.snap=true;
         self.apply(id,c)
+    }
+    /// Switch each linked ragdoll's bodies on when its actor's animation starts
+    /// a ragdoll and off when it lets go. See physics::ragdoll::Link. A bound
+    /// model starts the bodies on its animated bones, moving as they moved
+    /// since the last tick, and an unbound one from the rest pose.
+    fn switch_ragdolls(&mut self,stage:&Stage,tick:u32,locks:&crate::Locks)->Result<()>{
+        let models=stage.ragdoll_models.as_ref().map_err(Clone::clone)?;
+        for link in self.physics.config().ragdolls.clone(){
+            if locks.actors.contains(&link.actor){continue}
+            let pose=self.poses.get(&link.actor).ok_or_else(||format!("ragdolls.{}: unknown actor",link.actor))?;
+            let simulated=pose.animation.as_ref().and_then(|a|a.ragdoll.as_deref()).is_some_and(|r|r.phase==crate::visual::ragdoll::Phase::Simulated);
+            let (at,turn,unit)=(pose.translation,pose.rotation,pose.scale.iter().all(|s|(s-1.).abs()<=0.001));
+            match(simulated,link.live(&self.physics)?){
+                (true,false)=>{
+                    if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
+                    let started=if let Some(model)=models.get(&link.actor){
+                        let (now,before)=(model.bones(&self.poses,tick)?,model.bones(&self.previous,tick-1)?);
+                        link.enter(&mut self.physics,&now,&before)
+                    }else{
+                        let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
+                        link.start(&mut self.physics,at,turn,velocity)
+                    };
+                    started.map_err(|e|format!("ragdolls.{}: {e}",link.actor))?
+                }
+                (false,true)=>link.stop(&mut self.physics).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?,
+                _=>{}
+            }
+        }
+        Ok(())
     }
     fn apply(&mut self,id:&str,mut c:Change)->Result<()>{
         if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
@@ -472,6 +518,7 @@ impl Arcade{
             if !valid_id(&signal.kind)||signal.detail.to_string().len()>1024{return Err("invalid game event".into())}
             step.events.push(Event::new(tick,&format!("game.{}",signal.kind),None,None,None,&signal.detail.to_string()));
         }
+        haptics::emit(std::mem::take(&mut changes.rumble),step,tick)?;
         Ok(())
     }
 }
@@ -583,9 +630,12 @@ impl State{
             if !ui.is_object()||ui.to_string().len()>32768{return Err("ui must be an object up to 32 KiB".into())}
             game.ui=ui;
         }
+        // Immediate mode: each step replaces the set. Stored as returned and never read here.
+        game.debug.set(changes.debug.take());
         game.previous_camera.clone_from(&game.camera);
         game.camera.cut=false;
         if let Some(cam)=changes.camera.take(){cam.validate()?;if !locks.has("camera"){game.camera=cam;}}
+        game.commit_views(changes.views.take(),locks.has("camera"))?;
         // A weather lock holds both the current value and any active blend.
         // Explicit run.intervene patches still use the checked setter directly.
         if let Some(w)=changes.weather.take() && !locks.has("weather"){game.set_weather(stage,w)?;}
@@ -595,6 +645,7 @@ impl State{
         game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
         temp.mark(crate::sdk::Cut::Changes);
         if changes.queries.len()>64||changes.actors.len()>512{return Err("tick budget is 64 queries and 512 actor changes".into())}
+        if changes.joints.len()>256{return Err("tick budget is 256 joint changes".into())}
         let mut hits=serde_json::Map::new();
         let mut results=0;
         let mut water=crate::water::Queries::default();
@@ -656,6 +707,10 @@ impl State{
             if !game.extensions.is_empty() && change.changes_controller(){changed_motion.insert(id.clone());}
             game.apply(&id,change).map_err(|e|format!("actors.{id}: {e}"))?;
         }
+        if !locks.has("physics"){
+            for(id,edit)in std::mem::take(&mut changes.joints){game.physics.tune(&id,&edit).map_err(|e|format!("joints.{id}: {e}"))?;}
+            if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(stage,tick,&locks)?;}
+        }
         temp.measure(3);
         if !game.extensions.is_empty()&&!locks.has("physics"){
             game.systems_owned(stage,tick,self.seed,crate::plugins::simulation::Phase::PrePhysics,changed_mass,changed_motion)?;
@@ -669,6 +724,9 @@ impl State{
                 };
                 target.translation=body.translation;
                 target.rotation=body.rotation;
+            }
+            if !game.physics.config().ragdolls.is_empty(){
+                crate::visual::ragdoll::supply(&mut game.poses,&physics::ragdoll::Bones(&game.physics),&locks)?;
             }
             for c in game.physics.events().iter().filter(|c| c.phase!=ContactPhase::Stay){
                 let kind=match (c.sensor,c.phase){
@@ -753,6 +811,50 @@ mod tests{
     r.restore(&saved).unwrap();r.advance(140).unwrap();assert_eq!(end,r.state.digest());
     let mut branch=r.branch(5).unwrap();branch.enqueue(input(6,"back",-1.)).unwrap();branch.advance(245).unwrap();
     assert_ne!(end,branch.state.digest());assert_eq!(branch.state.result.unwrap().winner,None);
+ }
+ #[test]fn debug_draw_is_carried_for_presentation_and_absent_from_state(){
+    let script=|debug:&str|format!(r#"
+      function step(f) {{
+        const x=(f.state.x||0)+(f.input.right||0)
+        return {{state:{{x}},actors:{{mover:{{translation:[x,0,0]}}}},camera:{{eye:[x,4,7],target:[x,0,0],fov:53}}{debug}}}
+      }}
+      return {{step}}"#);
+    let drawn=script(r##",debug:x%2?{lines:[{from:[0,0,0],to:[x,1,0],color:"#ff0000"}],labels:[{at:[x,2,0],text:"x="+x}],junk:[1,{a:null}]}:null"##);
+    let mut with=start(&drawn);let mut without=start(&script(""));
+    for r in [&mut with,&mut without]{r.enqueue(input(1,"go",1.)).unwrap();r.advance(7).unwrap();}
+    // The value arrives as returned, replaced each tick and cleared by null.
+    let layer=|r:&Run|r.state.play.as_ref().unwrap().debug.shared().map(|v|(**v).clone());
+    assert_eq!(layer(&with).unwrap()["lines"][0]["to"],json!([7,1,0]));
+    assert_eq!(layer(&with).unwrap()["labels"][0]["text"],"x=7");
+    assert!(layer(&without).is_none());
+    with.advance(1).unwrap();without.advance(1).unwrap();
+    assert!(layer(&with).is_none());
+    with.advance(1).unwrap();without.advance(1).unwrap();
+    assert!(layer(&with).is_some());
+    // Same simulation: digest, serialized state, events and recording agree.
+    assert_eq!(with.state.digest(),without.state.digest());
+    assert_eq!(with.state,without.state);
+    let text=serde_json::to_string(&with.state).unwrap();
+    assert_eq!(text,serde_json::to_string(&without.state).unwrap());
+    assert!(!text.contains("debug")&&!text.contains("x=9"));
+    assert_eq!(serde_json::to_value(&with.events).unwrap(),serde_json::to_value(&without.events).unwrap());
+    let (a,b)=(with.recording(),without.recording());
+    assert_eq!(a.digest,b.digest);
+    assert_eq!(serde_json::to_string(&a.inputs).unwrap(),serde_json::to_string(&b.inputs).unwrap());
+    assert!(!serde_json::to_string(&a).unwrap().contains("debug"));
+    // Restore and seek reproduce the same digest, and a seek shows that tick's set.
+    with.advance(20).unwrap();without.advance(20).unwrap();
+    let end=with.state.digest();assert_eq!(end,without.state.digest());
+    with.restore(&a).unwrap();with.advance(20).unwrap();assert_eq!(end,with.state.digest());
+    with.seek(5).unwrap();
+    assert_eq!(layer(&with).unwrap()["lines"][0]["to"],json!([5,1,0]));
+    // A restored state starts with an empty layer until the next step.
+    let copy:crate::sim::State=serde_json::from_str(&text).unwrap();
+    assert!(copy.play.as_ref().unwrap().debug.shared().is_none());
+    // Malformed debug content never fails a tick.
+    let mut odd=start(&script(r#",debug:f.tick<3?"text":[1,2,3]"#));
+    odd.advance(5).unwrap();
+    assert_eq!(layer(&odd).unwrap(),json!([1,2,3]));
  }
  #[test]fn camera_arm_script_records_requests_and_fails_bad_edits_atomically(){
     let mut r=start(r#"return {step(f) {
@@ -907,5 +1009,47 @@ mod tests{
     })).unwrap();
     let grants=["gpu.frame","gpu.storage","gpu.compute"].into_iter().map(String::from).collect();
     crate::extension_gpu::validate(&graph,&grants,&grants,&Default::default()).unwrap();
+ }
+ fn door(src:&str)->Run{
+    let mut p=fixtures::example();
+    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"joints":[
+        {"id":"door.hinge","a":"door","b":"frame","anchorA":[-0.5,0,0],
+         "kind":{"type":"hinge","axisA":[0,1,0],"axisB":[0,1,0],"limits":[0,1.5]}},
+        {"a":"door","b":"frame","kind":{"type":"rope","length":4}}]}})).unwrap());
+    let body=|kind:&str|json!({"kind":kind,"shape":{"type":"box","halfExtents":[0.5,0.05,0.05]},"terrain":false});
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
+     "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"door","name":"Door","components":{"Transform":{"translation":[0.5,5,0]},"Driver":{},"Body":body("dynamic")}},
+        {"id":"frame","name":"Frame","components":{"Transform":{"translation":[0,5,0]},"Body":body("static")}}]})).unwrap();
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+ }
+ #[test]fn scripts_read_and_tune_named_joints(){
+    let mut r=door(r#"return {step(f){
+        const hinge=f.joints["door.hinge"]
+        const state={angle:hinge.angle,names:Object.keys(f.joints)}
+        if(f.tick===1)return {state,joints:{"door.hinge":{motorSpeed:2,maxTorque:5}}}
+        if(f.tick===150)return {state,joints:{"door.hinge":{limits:[0,0.5],maxTorque:0}}}
+        return {state}
+    }}"#);
+    r.advance(140).unwrap();
+    let angle=|r:&Run|r.state.play.as_ref().unwrap().state["angle"].as_f64().unwrap();
+    assert!((angle(&r)-1.5).abs()<0.002,"{}",angle(&r));
+    // Only named joints are reported.
+    assert_eq!(r.state.play.as_ref().unwrap().state["names"],json!(["door.hinge"]));
+    let saved=r.recording();
+    r.advance(160).unwrap();
+    assert!((angle(&r)-0.5).abs()<0.002,"{}",angle(&r));
+    let end=r.state.digest();
+    r.seek(100).unwrap();r.advance(200).unwrap();assert_eq!(end,r.state.digest());
+    r.restore(&saved).unwrap();r.advance(160).unwrap();assert_eq!(end,r.state.digest());
+    // A bad edit names the joint and fails the tick.
+    for (src,expect) in [("{nobody:{}}","joints.nobody: Unknown joint nobody"),("{'door.hinge':{limits:[2,1]}}","joints.door.hinge: "),("{'door.hinge':7}","joints.door.hinge: ")]{
+        let mut bad=door(&format!("return {{step(f){{return {{joints:{src}}}}}}}"));
+        let error=bad.advance(1).unwrap_err();
+        assert!(error.contains(expect),"{error}");
+    }
  }
 }

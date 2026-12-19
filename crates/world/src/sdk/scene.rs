@@ -294,7 +294,7 @@ impl Scene {
                 self.navigation
                     .as_mut()
                     .ok_or("navigation state unavailable")?
-                    .query(mesh, terrain, &self.physics, self.tick, request)
+                    .query(mesh, terrain, &self.physics, self.tick, request, &crate::navigation::walk::Frame::of(stage))
             }
             _ => {
                 let q: PhysicsQuery =

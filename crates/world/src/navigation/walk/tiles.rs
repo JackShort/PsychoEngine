@@ -131,7 +131,7 @@ impl Tiled {
 }
 
 /// Join the tiles of the live cells of one stratum into a region mesh.
-pub fn assemble(config: &Config, size: u32, origin: [i32; 3], tiles: &[([i32; 3], Arc<Tile>)], exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>) -> Result<Mesh> {
+pub fn assemble(config: &Config, size: u32, origin: [i32; 3], water_y: f32, tiles: &[([i32; 3], Arc<Tile>)], exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>) -> Result<Mesh> {
     let (k, _) = side(config, size)?;
     let tiles = tiles.iter().filter(|(c, _)| c[1] == origin[1]).collect::<Vec<_>>();
     let cells = tiles.iter().map(|(c, _)| *c).collect::<Vec<_>>();
@@ -162,7 +162,7 @@ pub fn assemble(config: &Config, size: u32, origin: [i32; 3], tiles: &[([i32; 3]
     let mut ranges = BTreeMap::new();
     let mut total = 0;
     for (name, profile) in &config.profiles {
-        let mut layer = Layer { grid, profile: profile.clone(), spans: vec![], columns: vec![vec![]; grid.count()], polygons: vec![], portals: vec![], links: vec![], stats: Stats::default() };
+        let mut layer = Layer { grid, profile: profile.clone(), spans: vec![], columns: vec![vec![]; grid.count()], polygons: vec![], portals: vec![], links: vec![], hops: vec![], free: BTreeSet::new(), spare: BTreeSet::new(), stats: Stats::default() };
         let mut bases = vec![];
         let mut range = vec![];
         for (c, tile) in &tiles {
@@ -260,6 +260,7 @@ pub fn assemble(config: &Config, size: u32, origin: [i32; 3], tiles: &[([i32; 3]
         revision,
         layers,
         fixed: BTreeMap::new(),
+        water_y,
         tiled: Some(Arc::new(Tiled { origin, size, side: k, cells, joined, ranges, exists })),
     })
 }

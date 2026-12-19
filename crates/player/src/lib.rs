@@ -5,6 +5,15 @@ mod audio;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
+/// The block encoder the renderer runs at upload, for load-time measurement
+/// and decoder cross-checks. `format` is `bc7`, `astc` or `etc2`.
+#[wasm_bindgen]
+pub fn encode_blocks(format:&str,rgba:&[u8],width:u32,height:u32)->JsResult<Vec<u8>>{
+    use art::material::block::Format;
+    let format=match format{"bc7"=>Format::Bc7,"astc"=>Format::Astc4x4,"etc2"=>Format::Etc2Rgba8,_=>return Err(err("expected bc7, astc or etc2"))};
+    if width==0||height==0||rgba.len()as u64!=4*u64::from(width)*u64::from(height){return Err(err("expected width*height RGBA8 texels"))}
+    Ok(format.encode(rgba,width,height).unwrap())
+}
 #[wasm_bindgen]
 pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
 mod instances;
@@ -13,15 +22,20 @@ mod visual;
 mod stream;
 mod levels;
 #[cfg(any(target_arch="wasm32",test))]mod camera_arm;
+#[cfg(any(target_arch="wasm32",test))]mod tier;
 #[cfg(target_arch="wasm32")]mod render;
 #[cfg(target_arch="wasm32")]mod ui;
 #[cfg(target_arch="wasm32")]mod effects;
 #[cfg(target_arch="wasm32")]mod emission;
 #[cfg(target_arch="wasm32")]mod timing;
 mod gpu;mod lighting;
+mod debug_draw;
 mod lamps;
+mod quality;mod cascades;mod decals;
 mod shadows;
 mod rig;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod lens;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod stereo;
 use wasm_bindgen::prelude::*;
 use world::{Command,Project,Run,Recording,PLAYER_NONE};
 use serde_json::{json,Value};
@@ -150,6 +164,14 @@ impl Game{
             return json!(sample.camera).to_string();
         }
         self.run.state.play.as_ref().map(|g|json!(g.camera.interpolated(&g.previous_camera,alpha.clamp(0.,1.))).to_string()).unwrap_or("null".into())
+    }
+    /// The local players' cameras for a display of `width` by `height`, as
+    /// renderer views with their screen areas. Empty when the game shows one camera.
+    pub fn game_views(&self,alpha:f32,width:u32,height:u32)->String{
+        let Some(g)=self.run.state.play.as_ref().filter(|_|self.sequence.is_none())else{return "[]".into()};
+        let views=g.seat_views(alpha.clamp(0.,1.));
+        let rects=crate::lens::split(views.len(),[width,height]);
+        json!(views.iter().zip(rects).map(|(v,rect)|json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect})).collect::<Vec<_>>()).to_string()
     }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{

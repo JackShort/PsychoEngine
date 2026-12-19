@@ -3,6 +3,7 @@
 import {PlayerInput,keyName,padName} from './dom-input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
+import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
 
 const $=id=>document.getElementById(id)
 const canvas=$('world'),panel=$('panel')
@@ -29,8 +30,11 @@ const settingsKey='arcade.preferences.1'
 const prefs={...defaults,keys:{}}
 const savedPrefs=storage.read(settingsKey)
 for(const [k,v] of Object.entries(defaults))if(typeof savedPrefs?.[k]===typeof v)prefs[k]=savedPrefs[k]
-const profile=()=>['standard','compact'].includes(prefs.quality)?prefs.quality:
+const profile=()=>['standard','compact','mobile'].includes(prefs.quality)?prefs.quality:phone()?'mobile':
   innerWidth<740||navigator.hardwareConcurrency<=4||navigator.maxTouchPoints>0&&innerHeight<680?'compact':'standard'
+// Mobile shares Compact's content, frame rate and display size, renders
+// fewer internal pixels and leaves out the lens passes.
+const reduced=()=>quality==='compact'||quality==='mobile'
 let quality=profile(),width,height,scale
 let worker,game,config,ui={},hud,sim,input,display,audio,menuCamera
 let cameraArm
@@ -160,11 +164,9 @@ function fail(reason){
   if(mode==='failure')return
   ready=false;operation=null;frameJob=null
   phase('failure')
-  const gpu=/webgpu|adapter|device[ _]lost|gpu device|secure context|offscreen/i.test(reason)
-  const explanation=gpu?'Open the game over HTTPS or localhost in a browser with WebGPU and hardware acceleration enabled. ': ''
-  cover(game?.name||document.title,gpu?'WebGPU required':'Unable to continue',
-    explanation+String(reason||'The game could not be loaded.').slice(0,360),latest()?['again','recover']:['again'])
-  $('blurb').setAttribute('role','alert')
+  const text=failureText(reason,'Unable to continue',360)
+  cover(game?.name||document.title,text.title,text.message,latest()?['again','recover']:['again'])
+  $('blurb').setAttribute('role','alert');document.body.dataset.reason=text.code
   focus('again')
 }
 
@@ -526,7 +528,7 @@ function bindPage(){
   })
   window.addEventListener('blur',pause)
   window.addEventListener('pagehide',pause)
-  window.addEventListener('resize',resize)
+  watchViewport(resize)
 }
 
 function configure(data){
@@ -543,6 +545,8 @@ function configure(data){
   input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard})
   display=new Display(ui,prefs,input)
   audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule,config.plugins)
+  const mixer=audio
+  mixer.graphLoad?.then(()=>{if(mixer.occlusion)post('acoustics',{config:mixer.occlusion})})
   bindSettings()
   for(const id of ['save','home','restart','again','recover','defaults','import','guide','saves']){
     const target=$(id).querySelector('span')||$(id)
@@ -554,10 +558,10 @@ function configure(data){
 }
 function resize(){
   const w=Math.max(innerWidth,1),h=Math.max(innerHeight,1)
-  const compact=quality==='compact'
+  const compact=reduced()
   const ratio=Math.min(devicePixelRatio,(compact?1280:1920)/Math.max(w,h),(compact?720:1080)/Math.min(w,h))
   width=Math.max(1,Math.round(w*ratio));height=Math.max(1,Math.round(h*ratio))
-  scale=compact?.74:.84
+  scale=quality==='mobile'?.7:compact?.74:.84
   display?.resize(w,h,compact)
   fitTitle()
   cut=true;metrics.resizes++
@@ -596,6 +600,8 @@ function changed(data){
   if(!data.all&&playing()){
     audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
     audio.events(data.events||[],hud.tick)
+    audio.acoustics(data.acoustics)
+    input?.haptics.events(data.events,hud.tick,{live:mode==='playing'&&!document.hidden})
   }
   if(mode==='playing'&&hud.outcome)result()
   else if(mode==='playing'&&hud.tick-lastAuto>=1800){
@@ -681,7 +687,7 @@ function frame(t){
   input?.poll()
   if(!ready||frameJob||operation||replay?.seek)return
   const active=playing()
-  const fps=active?(quality==='compact'?30:60):titleScreen()?30:12
+  const fps=active?(reduced()?30:60):titleScreen()?30:12
   if(deadline&&t<deadline-.65)return
   // Align requests to the display interval without slowing 60 Hz simulation
   // on a non-multiple refresh rate. At most one frame is in flight.
@@ -729,7 +735,8 @@ export function inspect(){
 bindPage()
 resize()
 try{
-  if(!isSecureContext||!navigator.gpu||!canvas.transferControlToOffscreen)throw Error('WebGPU or OffscreenCanvas is unavailable.')
+  const unsupported=webgpuIssue(canvas)
+  if(unsupported)throw unsupported
   const surface=canvas.transferControlToOffscreen()
   worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
   worker.onmessage=e=>{try{receive(e)}catch(error){fail(error.message)}}
@@ -737,4 +744,4 @@ try{
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
   post('init',{canvas:surface,build,width,height,quality,scale},[surface])
   requestAnimationFrame(frame)
-}catch(e){fail(e.message)}
+}catch(e){fail(e)}

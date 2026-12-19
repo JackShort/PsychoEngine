@@ -218,7 +218,10 @@ impl Rigid<'_> {
                 radius,
                 half_height,
             } => vessel.capsule(radius.into(), half_height.into())?,
-            Shape::Convex { .. } | Shape::Compound { .. } => {
+            Shape::Convex { .. }
+            | Shape::Compound { .. }
+            | Shape::Cylinder { .. }
+            | Shape::Cone { .. } => {
                 let group = self.body.hull().unwrap();
                 for h in group.leaves() {
                     let offset = self.q * h.centroid();
@@ -231,7 +234,7 @@ impl Rigid<'_> {
                     }
                 }
             }
-            Shape::Mesh { .. } => {} // static only
+            Shape::Mesh { .. } => {} // never dynamic
         }
         let mut water = vessel.forces;
         if let Some(s) = field.fall(self.origin().as_vec3(), Some(self.id))

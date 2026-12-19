@@ -122,6 +122,8 @@ pub(super) struct RelayHost {
     room: String,
     url: String,
     ws_url: String,
+    /// The lifetime the relay granted, which its `--max-ttl` may shorten.
+    granted_ttl: u32,
     out_tx: SyncSender<OutFrame>,
     incoming: Receiver<Pending>,
     subscribers: Arc<Mutex<RelaySubscribers>>,
@@ -166,6 +168,9 @@ impl RelayHost {
         let room = ready.text("room")?.to_owned();
         let url = ready.text("url")?.to_owned();
         let ws_url = ready.text("wsUrl")?.to_owned();
+        let granted_ttl = ready["ttlSeconds"]
+            .as_u64()
+            .map_or(ttl, |granted| ttl.min(u32::try_from(granted).unwrap_or(u32::MAX)));
 
         let (out_tx, out_rx) = mpsc::sync_channel::<OutFrame>(OUTBOUND_CAP);
         let (in_tx, incoming) = mpsc::sync_channel::<Pending>(32);
@@ -384,11 +389,18 @@ impl RelayHost {
             room,
             url,
             ws_url,
+            granted_ttl,
             out_tx,
             incoming,
             subscribers,
             closed,
         })
+    }
+}
+
+impl RelayHost {
+    pub fn granted_ttl(&self) -> u32 {
+        self.granted_ttl
     }
 }
 

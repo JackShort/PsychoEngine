@@ -1,9 +1,11 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadAdapter,ActionQueue,PlayCursor} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence} from './resolution.mjs'
+import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
+import {Stereo,support as headsetSupport} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
@@ -12,7 +14,7 @@ function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
 const preferred=preference('game.renderer.profile')
-const profile=['compact','standard'].includes(preferred)?preferred:innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+const profile=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
 const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
@@ -22,14 +24,23 @@ let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
-let pending={},pendingCount=0,speed=1,aim=[0,0],pointer,selection=[],nextId=1
+let pending={},pendingCount=0,speed=1,aim=[0,0],selection=[],nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   contrast:matchMedia('(prefers-contrast:more)').matches}
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
 const input=new ActionQueue((source,binding,down,value)=>{
   device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
-}),padAdapter=new PadAdapter(),levelMetrics=[]
+}),pads=new PadHub(),haptics=new Haptics(pads),levelMetrics=[]
+haptics.enabled=preference('game.input.haptics')!=='off'
+// Touch look follows each finger from its own last position, so it does not
+// depend on movementX. A finger that lands on an interactive part of the
+// game's interface, such as its own on-screen buttons, does not turn the view.
+const fingers=new Map()
+const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interactive&&!disabled&&b&&
+  x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
 let bindingState={mode:'default'},focused=true
+// A WebXR session, while one is open. Its frames replace the page's.
+let stereo=null,stereoWait=null,xr={supported:false,active:false}
 const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
 let releasedAt=-Infinity
@@ -56,8 +67,12 @@ function device(event){
   sample(deviceTrace,{frame:currentFrame(),tick,phase,focus:feedback.focus,...event},64)
 }
 function fatal(message){
-  cursor.release();ready=false;phase='failure';lastError=String(message)
-  document.body.dataset.phase=phase;startup.hidden=false;startup.textContent=lastError
+  const text=failureText(message,'Unable to continue')
+  cursor.release();ready=false;phase='failure';lastError=text.gpu?text.title+': '+String(message?.message??message):text.message
+  document.body.dataset.phase=phase;document.body.dataset.reason=text.code;startup.hidden=false
+  const title=document.createElement('strong');title.textContent=text.title
+  const detail=document.createElement('p');detail.textContent=text.message
+  startup.replaceChildren(title,detail);startup.setAttribute('role','alert')
   const line=document.createElement('div')
   line.textContent='Build '+build
   const restart=document.createElement('button')
@@ -71,7 +86,7 @@ function fatal(message){
   console.error(lastError)
 }
 function size(){
-  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile==='compact'
+  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile!=='standard'
   const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
   const scene=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
   const width=Math.round(w*ratio),height=Math.round(h*ratio)
@@ -80,9 +95,9 @@ function size(){
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
-function resetInput(){input.clear();aim=[0,0];pending={};pendingCount=0;padAdapter.reset();sentControls=''}
+function resetInput(){input.clear();aim=[0,0];fingers.clear();pending={};pendingCount=0;pads.reset();sentControls=''}
 function bind(mapping){
-   controls=mapping;axes=controls.bindings;resetInput()
+   controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
 }
 function route(event){
   if(!ready)return
@@ -91,7 +106,9 @@ function route(event){
   events.push({source:'device',...event})
 }
 function change(next){
-  if(phase!==next){if(next!=='playing')cursor.release()
+  if(phase!==next){if(next!=='playing'){cursor.release();haptics.stop()}
+    // The 2D interface is not drawn in a headset, so menus end the session.
+    if(next!=='playing'&&next!=='replay')stereo?.stop().catch(e=>{xr={...xr,error:e.message}})
     resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick);resetInput();cut=true;previous=0}
 }
 // Audio initialization can take hundreds of milliseconds on the first click.
@@ -304,6 +321,11 @@ function command(c){
     // Copy and cut raised by the UI itself, for example from a test or a
     // host shortcut. Native copy in the text entry needs no command.
     case 'clipboard':navigator.clipboard?.writeText(String(d.text??'')).catch(()=>{});break
+    case 'haptics':
+      haptics.enabled=d.enabled!==false
+      if(!haptics.enabled)haptics.stop()
+      try{localStorage.setItem('game.input.haptics',haptics.enabled?'on':'off')}catch{}
+      break
     case 'save':send('save',{id:d.slot||'local'});break
     case 'load':case 'replay':restore(saves.open(d.slot||'local'),c.name);break
     case 'exportRecording':download(d.slot||'local');break
@@ -338,6 +360,10 @@ function command(c){
        }else camera=baseCamera
        cut=!!d.cut;break
     }
+    case 'xr':
+       if(d.exit)stereo?.stop().catch(e=>{xr={...xr,error:e.message}})
+       else enterXR().catch(()=>{})
+       break
     case 'select':selection=(d.ids||[]).filter(x=>Number.isInteger(x)&&x>=0).slice(0,256);break
     case 'order':
        if(phase==='playing'){const id=nextId++;send('order',{id,command:{seat:hud.seat,id:'action-'+id,...d}})}
@@ -346,10 +372,12 @@ function command(c){
   }
 }
 function pollDevices(){
-   let pad
-   if(focused)try{pad=[...(navigator.getGamepads?.()||[])].find(p=>p?.connected)}catch{}
+   // Every connected controller is polled. An unfocused page sees none,
+   // which releases whatever they held.
+   let list=[]
+   if(focused)try{list=[...(navigator.getGamepads?.()||[])]}catch{}
    const menu=phase!=='playing'||feedback.modal||feedback.editing
-   const analog=padAdapter.poll(pad,controls,!!menu,input,route)
+   const analog=pads.poll(list,controls,!!menu,input,route)
    if(!cursor.locked&&(aim[0]||aim[1])){analog.lookX=aim[0];analog.lookY=aim[1]}
    return menu||!focused?{}:input.sample(analog)
 }
@@ -457,26 +485,32 @@ function actions(){
      if(type==='pointerdown'){
        cursor.arm(e)
        try{surface.setPointerCapture(e.pointerId)}catch{}
-       pointer={x,y,id:e.pointerId}
+       if(device==='touch')fingers.set(e.pointerId,{x,y,control:onControl(x,y)})
        sound()
        // Second and third presses in place select a word and a line.
        const t=now(),again=t-press.t<450&&press.button===button&&Math.hypot(x-press.x,y-press.y)<6
        press={t,x,y,button,count:again?press.count%3+1:1}
        clicks=press.count
      }
-     if(type==='pointermove'&&inGame()&&controls.look)look(e,device==='touch')
+     const finger=device==='touch'&&fingers.get(e.pointerId)
+     if(finger&&type==='pointermove'){
+       if(!finger.control&&inGame()&&controls.look)look({movementX:x-finger.x,movementY:y-finger.y},true)
+       finger.x=x;finger.y=y
+     }else if(device!=='touch'&&type==='pointermove'&&inGame()&&controls.look)look(e)
      if(type==='pointercancel')resetInput()
-     if(type==='pointerup'||type==='pointercancel')pointer=null
+     if(type==='pointerup')fingers.delete(e.pointerId)
      route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks})
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{
     composing=false;justCommitted=null
     if(phase==='playing'&&(cursor.locked||cursor.pending))change('paused')
-    cursor.release();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
+    cursor.release();haptics.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
-  addEventListener('gamepaddisconnected',()=>{device({kind:'disconnect',source:'pad',owner:'platform'});padAdapter.detach(input)})
-  addEventListener('resize',()=>{resetPresentation();view=size()})
+  // The next poll would notice too. Release a pulled controller's input now.
+  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});pads.drop(e.gamepad?.index,input)})
+  addEventListener('gamepadconnected',e=>device({kind:'connect',source:'pad',owner:'platform',index:e.gamepad?.index}))
+  watchViewport(()=>{resetPresentation();view=size()})
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
@@ -534,6 +568,7 @@ function receive({data:d}){
         lastSaved=storedSave.tick
       }
       audio=new Mixer(audioConfig(game.play?.audio,presentation.audio),prefs,build,(str,ms)=>{caption=str;captionUntil=now()+(ms||2000)},d.audioModule,game.play?.plugins)
+      {const mixer=audio;mixer.graphLoad?.then(()=>{if(mixer.occlusion)send('acoustics',{config:mixer.occlusion})})}
       prepareOutput()
       break
    }
@@ -571,7 +606,8 @@ function receive({data:d}){
       hud=d.hud
       if(d.all)cameraArm=undefined
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
-      audio?.events(d.events||[],hud.tick);break
+      audio?.events(d.events||[],hud.tick);audio?.acoustics(d.acoustics)
+      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)
@@ -608,9 +644,11 @@ function receive({data:d}){
         restoring=false;previous=0;persistence={...persistence,error:d.reason}
       }else sample(errors,d.reason)
       break
-   case 'skip':busy=false;break
+   // A skip answers the one frame in flight.
+   case 'skip':busy=false;settleStereo(stereoWait?.sequence,null);break
    case 'frame':{
       busy=false
+      settleStereo(d.sequence,d.stereo)
       if(!frame||d.sequence!==frame.sequence)break
       cameraArm=d.cameraArm
       const arrival=now()
@@ -640,7 +678,7 @@ function receive({data:d}){
         }
       }
       if(startup.hidden)document.body.dataset.phase=frame.phase
-      sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode},120)
+      sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode,...(d.views&&{views:d.views})},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
       if(timings.length===16){mark('game-frames',timings);timings=[]}
@@ -653,12 +691,18 @@ function receive({data:d}){
 let busyCallbacks=0,heldCallbacks=0
 function loop(time){
  requestAnimationFrame(loop)
+ // An open headset session paces frames itself.
+ if(!stereo)step(time)
+}
+// One frame request, with headset eyes when `eyes` is given. Returns its
+// sequence number, or 0 when no frame was requested.
+function step(time,eyes){
  const scan=time-lastDisplay;lastDisplay=time
  cadence.callback(scan)
- if(!ready||restoring||document.hidden){busyCallbacks=heldCallbacks=0;return}
- if(busy){busyCallbacks++;return}
+ if(!ready||restoring||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
+ if(busy){busyCallbacks++;return 0}
  const active=phase==='playing'||phase==='replay'
- if(!cadence.due(time,active,events.length>0)){heldCallbacks++;return}
+ if(!cadence.due(time,active,events.length>0)){heldCallbacks++;return 0}
  const ms=previous?time-previous:0
  if(previous&&active)sample(intervals,ms,180)
  previous=time
@@ -680,13 +724,55 @@ function loop(time){
  busyCallbacks=heldCallbacks=0
  const activeInput=phase==='playing'?values:undefined
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
-    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
- const args={width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
+    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected,xr:{supported:xr.supported,active:xr.active}},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+ const shape=eyes?headsetShape(eyes.size):view
+ const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
     interface:{model,viewport:view.viewport,timeMs:time,events:ui},
-    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion}
+    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false
+ return sequence
 }
+// The worker draws at the headset layer's size, within the texture limit,
+// and resolves the scene within a budget like the page's.
+function headsetShape([w,h]){
+ const k=Math.min(1,4096/w,4096/h)
+ const width=Math.max(64,Math.round(w*k)),height=Math.max(48,Math.round(h*k))
+ const s=Math.min(1,Math.sqrt((profile==='standard'?2.6e6:1.3e6)/(width*height)))
+ return {width,height,resolveWidth:Math.max(64,Math.round(width*s)),resolveHeight:Math.max(48,Math.round(height*s))}
+}
+function settleStereo(sequence,image){
+ if(stereoWait?.sequence===sequence){stereoWait.resolve(image||null);stereoWait=null}
+ else image?.close()
+}
+// Open an immersive session. Browsers require a user gesture, so call it from
+// an input handler or the `xr` platform command of a button.
+export async function enterXR(options={}){
+ if(stereo||xr.starting)return xr
+ const session=new Stereo({
+   render:(eyes,size,time)=>{
+     const sent=step(time,{eyes,size})
+     return sent?new Promise(resolve=>{stereoWait={sequence:sent,resolve}}):null
+   },
+   onEnd:()=>{
+     stereo=null;cut=true;previous=0
+     stereoWait?.resolve(null);stereoWait=null
+     xr={...xr,active:false,last:session.inspect()}
+   }})
+ try{
+   if(!ready||!(phase==='playing'||phase==='replay'))throw Error('A headset session starts during play.')
+   // The page keeps drawing while the browser asks the player for consent.
+   xr={...xr,starting:true}
+   await session.start(navigator.xr,options)
+   stereo=session;cut=true;previous=0
+   xr={...xr,starting:false,active:true,error:undefined}
+ }catch(e){
+   xr={...xr,starting:false,active:false,error:e.message}
+   throw e
+ }
+ return xr
+}
+export async function exitXR(){await stereo?.stop()}
 export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
@@ -694,17 +780,20 @@ export function inspect(){
     persistence,metrics:{load:latestMetrics,resolution:resolution.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
+    xr:{...xr,...(stereo&&{session:stereo.inspect()})},
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
-    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:padAdapter.id!==null,trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
+    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:[...fingers.values()].map(f=>({control:f.control})),padConnected:pads.connected,pads:pads.inspect(),haptics:haptics.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
 }
 try{
- if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('This game requires WebGPU on a secure connection or localhost.')
+ const unsupported=webgpuIssue(surface)
+ if(unsupported)throw unsupported
  view=size()
  const canvas=surface.transferControlToOffscreen()
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
  worker.addEventListener('message',receive)
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
+ headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
  send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale},[canvas])
  requestAnimationFrame(loop)
-}catch(e){fatal(e.message)}
+}catch(e){fatal(e)}

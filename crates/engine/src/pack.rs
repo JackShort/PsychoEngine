@@ -287,12 +287,13 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
    }
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"|"support.mjs"|"xr.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
-   }else{files.remove("platform.mjs");files.remove("resolution.mjs");}
+   }else{files.remove("platform.mjs");files.remove("resolution.mjs");files.remove("xr.mjs");}
    let audio=crate::audio::linked(p, &crate::audio::effective(p))?;
-   if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true)){
+   // Under graphMix.spatial the stream also plays positional clips.
+   if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true))&&!audio["graphMix"]["spatial"].is_object(){
        files.remove("audio-worklet.mjs");
        files.remove("audio-utf8.mjs");
    }
@@ -460,6 +461,26 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
 }
 pub fn verify(dest:&Path)->Result<Value>{
     verify_layout(dest,None)
+}
+/// The explicit export opt-in for the presentation-only debug draw pass.
+pub fn debug_draw_requested(args:&Value)->Result<bool>{
+    match args.get("debugDraw"){
+        None|Some(Value::Null)=>Ok(false),
+        Some(v)=>v.as_bool().context("expected boolean debugDraw"),
+    }
+}
+/// Mark a finished export so its player turns the debug draw pass on.
+/// Only the two manifest copies change. Game files and the build ID stay the same.
+pub fn mark_debug_draw(dest:&Path,max_file_bytes:Option<u64>)->Result<Value>{
+   let mut manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
+   ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
+   let folder=format!("app-{}",manifest["build"].as_str().context("missing build id")?);
+   manifest["debugDraw"]=json!(true);
+   let data=serde_json::to_vec(&manifest)?;
+   let discovery_opts=ExportOptions{compressed_only:false,max_file_bytes};
+   emit_with_options(dest,&format!("{folder}/manifest.json"),&data,true,discovery_opts)?;
+   emit_with_options(dest,"manifest.json",&data,true,discovery_opts)?;
+   verify(dest)
 }
 
 /// Static hosts may omit negotiated gzip sidecars. Every declared original
@@ -853,6 +874,27 @@ mod tests {
             fs::write(&path,bytes)?;
         }
         hosted()?;
+
+        // Debug draw is an explicit opt-in recorded only in the two manifest copies.
+        assert!(!debug_draw_requested(&json!({}))?);
+        assert!(!debug_draw_requested(&json!({"debugDraw":false}))?);
+        assert!(debug_draw_requested(&json!({"debugDraw":true}))?);
+        assert!(debug_draw_requested(&json!({"debugDraw":"true"})).is_err());
+        crate::registry::get("export.web")?.validate(&json!({"session":"s","path":"dist/a","requestKey":"key","debugDraw":true}))?;
+        assert!(capped_manifest.get("debugDraw").is_none());
+        let marked = capped.parent().unwrap().join("marked");
+        fs::create_dir_all(&marked)?;
+        let limit = ExportOptions { compressed_only: false, max_file_bytes: Some(60_000) };
+        let (plain_proof, _) = copy_export_with_options(&full, &marked, limit)?;
+        let marked_proof = mark_debug_draw(&marked, limit.max_file_bytes)?;
+        let marked_manifest: Value = crate::project::json_file(marked.join("manifest.json"))?;
+        assert_eq!(marked_manifest["debugDraw"], true);
+        assert_eq!(fs::read(marked.join("manifest.json"))?, fs::read(marked.join(format!("{folder}/manifest.json")))?);
+        assert_eq!(marked_manifest["build"], build);
+        assert_eq!(marked_manifest["files"], capped_manifest["files"]);
+        assert_eq!(marked_proof["build"], plain_proof["build"]);
+        assert_ne!(marked_proof["manifestSha256"], plain_proof["manifestSha256"]);
+        verify_hosted(&marked, limit)?;
 
         // 3. Verification rejects stray uncompressed files or tampered .br payloads.
         fs::write(capped.join(format!("{folder}/scenery/bunker.mesh")), &big_mesh)?;

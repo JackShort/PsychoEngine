@@ -42,6 +42,12 @@ fn mesh() -> Shape {
 fn put(w: &mut Physics, id: &str, b: Body, p: [f32; 3]) {
     w.insert(id, &b, p, IDENTITY).unwrap();
 }
+/// The contact thread count is set for the whole process. Tests that set it
+/// take turns, so each one runs at the counts it names.
+static THREAD_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn thread_turn() -> std::sync::MutexGuard<'static, ()> {
+    THREAD_COUNT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 fn near(a: f32, b: f32, tol: f32) {
     assert!((a - b).abs() <= tol, "{a} != {b} (tolerance {tol})");
 }
@@ -467,6 +473,7 @@ fn triangle_floor_supports_three_shape_families() {
 
 fn joint_world(kind: JointKind) -> Physics {
     let joint = Joint {
+        id: None,
         a: "bob".into(),
         b: "pin".into(),
         anchor_a: [0.; 3],
@@ -489,7 +496,7 @@ fn joint_world(kind: JointKind) -> Physics {
 #[test]
 fn joint_rows_constrain_pendulum_rope_motor_and_fixed_pose() {
     for kind in [
-        JointKind::Distance { distance: 1. },
+        JointKind::Distance { distance: 1., spring: None },
         JointKind::Rope { length: 1. },
     ] {
         let mut w = joint_world(kind);
@@ -505,6 +512,8 @@ fn joint_rows_constrain_pendulum_rope_motor_and_fixed_pose() {
         axis_b: [0., 1., 0.],
         motor_speed: 3.,
         max_torque: 1.,
+        limits: None,
+        spring: None,
     });
     run(&mut hinge, &void(), 60);
     let p = hinge.pose("bob").unwrap();
@@ -1168,7 +1177,8 @@ fn rotating_capsule_is_invariant_to_axial_spin() {
 #[test]
 fn contact_and_snapshot_limits_are_enforced_atomically() {
     let mut w = free();
-    for i in 0..130 {
+    // 182 coincident sensors touch in 16,471 pairs, just past the budget.
+    for i in 0..182 {
         put(
             &mut w,
             &format!("s{i}"),
@@ -1336,6 +1346,27 @@ fn published_query_and_configuration_examples_deserialize() {
     config.validate().unwrap();
     let action: BodyAction = serde_json::from_value(guide_json(4)).unwrap();
     assert!(matches!(action, BodyAction::Wheel(_)));
+}
+
+#[test]
+fn published_joint_and_ragdoll_examples_deserialize() {
+    let config: PhysicsConfig = serde_json::from_value(guide_json(5)).unwrap();
+    config.validate().unwrap();
+    let kinds = config.joints.iter().map(|j| &j.kind).collect::<Vec<_>>();
+    assert!(matches!(kinds[0], JointKind::Hinge { limits: Some(_), spring: Some(_), .. }));
+    assert!(matches!(kinds[1], JointKind::Slider { limits: Some(_), .. }));
+    assert!(matches!(kinds[2], JointKind::ConeTwist { twist: Some(_), .. }));
+    assert!(matches!(kinds[3], JointKind::Distance { spring: Some(_), .. }));
+    let item = guide_json(6);
+    let bones: Vec<ragdoll::Bone> = serde_json::from_value(item["bones"].clone()).unwrap();
+    let options: ragdoll::Options = serde_json::from_value(item["options"].clone()).unwrap();
+    let doll = ragdoll::Ragdoll::assemble(&bones, &options).unwrap();
+    assert_eq!(doll.parts.len(), 6);
+    assert_eq!(doll.joints.len(), 5);
+    assert_eq!(doll.joints[0].id.as_deref().map(|id| id.starts_with("hero.")), Some(true));
+    let linked: PhysicsConfig = serde_json::from_value(guide_json(7)).unwrap();
+    linked.validate().unwrap();
+    assert_eq!((linked.ragdolls[0].actor.as_str(), linked.ragdolls[0].parts[0].body.as_str()), ("hero", "hero.Hips"));
 }
 
 fn scripted_run(script: &str) -> crate::Run {
@@ -1555,6 +1586,8 @@ fn motor_torque_budget_and_local_joint_anchors() {
         axis_b: [0., 1., 0.],
         motor_speed: 12.,
         max_torque: 0.16,
+        limits: None,
+        spring: None,
     });
     run(&mut w, &void(), 1);
     near(
@@ -1564,6 +1597,7 @@ fn motor_torque_budget_and_local_joint_anchors() {
     );
 
     let joint = Joint {
+        id: None,
         a: "pin".into(),
         b: "bar".into(),
         anchor_a: [0.; 3],
@@ -1839,3 +1873,7 @@ fn cached_character_queries_include_pending_kinematic_targets() {
 mod mass_tests;
 #[path = "inertia_tests.rs"]
 mod inertia_tests;
+#[path = "joint_tests.rs"]
+mod joint_tests;
+#[path = "ragdoll_tests.rs"]
+mod ragdoll_tests;
