@@ -1,5 +1,14 @@
 use super::*;
 
+/// A seat index travels as a JSON number and as `Command.seat: u8`, so the
+/// count is a policy bound, not a wire format. Sixteen seats plus the default
+/// eight spectators still fit the 32 WebSocket peers a listener or relay room
+/// accepts, and three axes per seat fit the 48 fields of one control record.
+pub(super) const MAX_SEATS: usize = 16;
+/// Rooms of up to this many seats keep the journal and client-history
+/// budgets that rooms had before larger rooms existed.
+const BASE_SEATS: usize = 8;
+
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Seat {
@@ -99,7 +108,7 @@ impl Config {
         } else {
             vec![Seat::default()]
         };
-        ensure!((1..=8).contains(&seats.len()), "assign one to eight seats");
+        seat_count(seats.len())?;
         if battle {
             ensure!(seats.len() == run.state.sides, "use one seat per army");
             for (idx, seat) in seats.iter_mut().enumerate() {
@@ -147,6 +156,16 @@ impl Config {
             lag_ticks: bounded("lagTicks", 24, 0, 120)?,
             link,
         })
+    }
+    /// Client IDs a room remembers, connected or not: four per seat, and
+    /// never fewer than the 32 that every room had at eight seats.
+    pub fn client_history(&self) -> usize {
+        (self.seats.len() * 4).max(BASE_SEATS * 4)
+    }
+    /// Journal operations a room accepts. Each input is one operation, so a
+    /// room past eight seats gets a second 10,000. The 8 MiB bound is fixed.
+    pub fn journal_operations(&self) -> usize {
+        10_000 * self.seats.len().div_ceil(BASE_SEATS).max(1)
     }
     pub fn handshake(&self) -> Value {
         json!({"protocol":PROTOCOL,"version":world::ENGINE_API,"simulation":self.simulation,
@@ -265,7 +284,15 @@ impl From<&world::Presentation> for Actor {
         }
     }
 }
+pub(super) fn seat_count(seats: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_SEATS).contains(&seats),
+        "assign one to {MAX_SEATS} seats"
+    );
+    Ok(())
+}
 pub(super) fn validate_seats(seats: &[Seat], state: &State) -> Result<()> {
+    seat_count(seats.len())?;
     let mut axes = BTreeSet::new();
     let mut owners = BTreeSet::new();
     let mut ui = false;

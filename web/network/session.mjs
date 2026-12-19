@@ -51,7 +51,7 @@ async function copyShareLink(btn){
 function connectOptions(endpointOverride=''){
   const ep=(endpointOverride||activeEndpoint||el('endpoint')?.value||el('lobbyEndpoint')?.value||'').trim()
   if(ep)return {transport:'ws',wsUrl:ep}
-  if(transportInfo?.transport==='ws')return {transport:'ws',wsUrl:transportInfo.wsPath||'./ws'}
+  if(transportInfo?.transport==='ws')return {transport:'ws',wsUrl:transportInfo.wsPath||'./ws',datagram:transportInfo.datagram}
   return {}
 }
 function setJoinMode(mode){
@@ -137,7 +137,7 @@ function clockLabel(){
   const base=running()?'Playing'
     :peer.clock?.state==='expired'?'Clock expired'
     :peer.clock?.state==='paused'?'Host paused'
-    :peer.tick===0?'Waiting for host':'Connected'
+    :peer.tick===0?(peer.roster?.dedicated?'Waiting for players':'Waiting for host'):'Connected'
   return peer.spectator?'Spectating · '+base:base
 }
 function renderRosterUI(){
@@ -520,6 +520,12 @@ function start(){
   peer.onroster=()=>{
     if(phase==='playing')updateStatus()
   }
+  peer.onmigrate=()=>{
+    if(phase!=='playing')return
+    effects.caption('The host changed. Play continues.')
+    predict()
+    updateStatus()
+  }
   if(peer.pushEnabled){
     lastPingAt=performance.now()
     peer.ping().then(()=>{if(phase==='playing')updateStatus()}).catch(()=>{})
@@ -592,7 +598,7 @@ function renderLobby(){
   const statusStr=lobby.ended?'Game complete'
     :['queued','running'].includes(lobby.clock?.state)?`In progress · Tick ${lobby.tick}`
     :lobby.tick>0?`Tick ${lobby.tick}`:'Waiting in lobby'
-  text('lobbyMeta',`${statusStr} · ${lobby.code}`)
+  text('lobbyMeta',`${statusStr} · ${lobby.code}`+(roster.dedicated?' · Dedicated server':''))
   text('seatSummary',`${roster.openCount} open · ${roster.readyCount}/${roster.claimedCount} ready`)
   const list=el('seatList')
   list.replaceChildren()
