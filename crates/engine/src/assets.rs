@@ -102,6 +102,9 @@ pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
     if asset.format=="wav"&&let Some(info)=asset.settings.get("pcm"){
         ensure!(crate::audio::budget::pcm(&b)?==*info,"WAV metadata differs from the immutable source");
     }
+    if asset.format=="wav"&&let Some(info)=asset.settings.get("stream"){
+        ensure!(crate::audio::stream::parse(&b)?.is_some_and(|v|v.describe()==*info),"streamed audio metadata differs from the immutable source");
+    }
     Ok(b)
 }
 pub fn checkout(root:&Path,p:&Project)->Result<()>{
@@ -168,6 +171,18 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"ktx2"|"zip"|"glb"),"use a PNG, JPEG, WebP, TGA, KTX2, GLB or ZIP for a named surface");
         ensure!(!a["settings"].flag("interface"),"import UI images and PBR surfaces separately");
     }
+    // A music-length recording is hashed and decoded from disk in pieces.
+    let stream=a["settings"].get("stream").is_some_and(|v|!v.is_null());
+    if stream{
+        ensure!(a["settings"]["stream"]==true&&!surface,"settings.stream must be true, on a recording");
+        let (cooked,report,hash)=crate::audio::stream::import(&path,&format,&a["settings"])?;
+        if let Some(pin)=a.opt("digest"){ensure!(pin==hash,"source digest mismatch")}
+        let info=crate::audio::stream::parse(&cooked)?.context("invalid cooked stream")?.describe();
+        let mut settings=json!({"cue":a["settings"].opt("cue").unwrap_or(key),"stream":info,"sourceDigest":hash,
+            "recipe":a["settings"],"report":report,"importer":1});
+        if let Some(caption)=a["settings"].get("caption"){settings["caption"]=caption.clone()}
+        return finish(root,p,a,key,"wav".into(),cooked,settings,report)
+    }
     let convert=matches!(format.as_str(),"fbx"|"obj"|"zip")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);
     let raw=if convert||surface{
         let meta=fs::symlink_metadata(&path)?;
@@ -199,7 +214,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         let report=crate::ui::describe_asset(&format,&raw)?;
         (format,raw,report)
     }else if format=="wav"{
-        let pcm=crate::audio::budget::pcm(&raw)?;
+        let pcm=crate::audio::budget::pcm(&raw).context("a longer recording imports with settings.stream:true")?;
         let rate=pcm["sampleRate"].as_u64().unwrap();
         let seconds=pcm["frames"].as_u64().unwrap() as f64/rate as f64;
         let report=json!({"rate":rate,"seconds":seconds,"channels":pcm["channels"],"frames":pcm["frames"]});
@@ -209,6 +224,10 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         let m=mesh(&format,&raw,&settings)?;
         (format,raw,json!({"vertices":m.verts.len(),"triangles":m.indices.len()/3,"sphere":m.bounds(),"meters":true,"material":"baked vertex PBR"}))
     };
+    finish(root,p,a,key,format,raw,settings,report)
+}
+#[allow(clippy::too_many_arguments)]
+fn finish(root:&Path,p:&mut Project,a:&Value,key:&str,format:String,raw:Vec<u8>,settings:Value,report:Value)->Result<Value>{
     let hash=digest(&raw);
     let asset=Asset{source:source_name(&hash,&format),digest:hash.clone(),format,license:a.text("license")?.into(),
         author:a.text("author")?.into(),distribute:a.flag("distribute"),bytes:raw.len(),settings};

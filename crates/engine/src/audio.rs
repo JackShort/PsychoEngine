@@ -12,6 +12,7 @@ use world::{
     audio::{self, Bank, Request},
 };
 pub(crate) mod budget;
+pub(crate) mod stream;
 mod take;
 
 pub const GUIDE: &str = "Set play.audio.graphs with game.set or call audio.set with base, id and value {duration:0.35,bus:'ui',nodes:[{id:'tone',type:'oscillator',hz:660},{id:'ring',type:'envelope',input:'tone',attack:0.004,decay:0.24,sustain:0.1,release:0.08}]}. Return {sounds:[{cue:'bell',at:[1,0,-3]}]} or use the SDK sound command. audio.inspect checks graph budgets, referenced WAV files and source-rate PCM decode bytes. audio.render with mix {samples:24000,events:[{cue:'bell',sample:0}]} creates a private 48 kHz stereo WAV. Provide a run to mix recorded graph cues at their camera positions. See docs/audio.md.";

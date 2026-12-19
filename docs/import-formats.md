@@ -81,3 +81,39 @@ Limits: 8,192 texels per edge, 14 levels in the index and 256 MiB of decoded pix
 ```sh
 cargo test --locked -p engine --lib ktx
 ```
+
+## Streamed long audio
+
+A sound imported whole must fit 180 seconds and 8 MiB, because the player decodes it into memory before it plays. For music, import the recording with `settings.stream:true`. The file is then decoded in pieces at import and again at playback, and is never held as whole PCM on either side.
+
+```js
+const result = await call("asset.import", {
+  base:ctx.revision, id:"theme", path:"assets/theme.flac",
+  author:"Composer", license:"Commissioned work", distribute:true,
+  settings:{stream:true}
+})
+return result.result.report
+```
+
+Then name it as a bed in `play.audio`, exactly like a whole file: `"music":{"file":"theme","gain":0.8}` or an entry of `ambient`. `gain`, `pitch` and `rise` apply as usual and the bed loops.
+
+| Stage | What happens |
+|---|---|
+| Import | The source is a WAV, FLAC, Ogg Vorbis or MP3 file of up to 1 GiB, with one or two channels at 8 to 96 kHz. It is hashed and then decoded one packet at a time from disk. `settings.start` and `settings.seconds` select a span, `settings.gain` (0 to 8) scales it and `settings.mono` folds two channels into one. |
+| Storage | The cooked asset is a standard WAV file holding IMA ADPCM, four bits per sample, at the source sampling rate. Every block of 2,041 frames restarts its own predictor, so any block decodes alone. The asset keeps format `wav` and records `settings.stream`, and the export carries it as `audio/<id>.wav` like any other sound. |
+| Playback | The player fetches the file once, checks its length and SHA-256 against the build manifest and keeps the encoded bytes. It decodes about half a second at a time and keeps 1.5 to 2 seconds scheduled ahead of the device clock. Neighbouring pieces overlap by 64 frames under complementary ramps, so the pieces add up to the cooked recording exactly, across the loop point too. An offline film mix schedules its whole length up front. |
+
+The report gives `rate`, `channels`, `frames`, `seconds`, `blocks`, `encodedBytes`, `sourceBytes` and `peakBeforeClipping`. `audio.inspect.files` marks the row with `stream:true` and adds `streamBytes` and the stream limits.
+
+Limits: a cooked stream is at most 24 MiB, the size of any stored asset. That is about 8 minutes 42 seconds of 48 kHz stereo, 9 minutes 28 seconds at 44.1 kHz, and twice as long in mono. A source that would exceed it fails with the duration that fits. All streams of one game share 48 MiB, and each counts three seconds of decoded samples against the 24 MiB decode budget.
+
+Not supported: a stream as a one-shot cue, a sound cursor or a graph `sample` node, which all need whole PCM. `audio.inspect` reports such a binding as an issue and the player refuses the file. ADPCM is lossy: the synthetic signals in the tests keep 30 to 46 dB of signal over noise, which suits full mixes and ambience better than exposed solo tones. There is no lossless or perceptual stream codec yet, sources with more than two channels are rejected rather than folded down, and `media.import` and `fab.import` still trim to a whole sound of at most 90 seconds.
+
+What this touches in playback: `web/audio.mjs` gains `streamInfo`, `streamFrames` and `Mixer.stream`, a size argument on `sealedSample`, a branch in `loadFiles` and `startLoops`, and a `streams` list in `inspect()`. The graph, bus, voice and cue code is unchanged, and so are `crates/world/src/audio` and the export.
+
+```sh
+cargo test --locked -p engine --lib audio::stream
+cargo test --locked -p engine --lib audio::budget
+node tests/audio-stream.mjs
+node tests/pcm-source.mjs
+```
