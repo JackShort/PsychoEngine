@@ -143,6 +143,9 @@ pub struct Manifest{
  pub proxies:Vec<BoxProxy>,pub lights:Vec<Radiance>,
  #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub switches:BTreeMap<usize,String>,
  pub labels:BTreeMap<u32,String>,
+ /// Shapes of the traced triangle trees. Older packages have none and
+ /// the player builds them at load.
+ #[serde(default,skip_serializing_if="crate::trace::Cooked::is_empty")]pub traced:crate::trace::Cooked,
 }
 #[derive(Debug,Serialize,Deserialize,Default)]
 #[serde(rename_all="camelCase")]

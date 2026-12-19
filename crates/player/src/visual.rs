@@ -1363,7 +1363,7 @@ impl Visuals {
             return Ok(None);
         }
         let mut planner = Planner::new(p, manifest, &mut stream)?;
-        let traced = planner.trace(&manifest.visuals, &stream, trace_rows);
+        let traced = planner.trace(&manifest.visuals, &manifest.traced, &stream, trace_rows);
         let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();

@@ -7,22 +7,17 @@
 //! proxies. The rows go into the occluder buffer after the box rows. See
 //! docs/mesh-tracing.md.
 use art::{
-    scene::{Geometry, INSTANCE, MOVEMENT},
-    trace::{self, Model, Placement, Row, Triangle},
+    scene::Geometry,
+    trace::{self, Cooked, Model, Placement, Plan, Row, Triangle, INSTANCE_ROWS},
     Mat4, Vec3,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Rows the standard profile may spend on model parts and on scenery.
 /// Together with the box rows they make about 12.4 MiB at most.
 pub const VISUAL_ROWS: usize = 196_608;
-pub const SCENERY_ROWS: usize = 65_536;
-/// A coarse model with more triangles keeps its box proxies.
-pub const MODEL_TRIANGLES: usize = 65_536;
-/// Rows an instance adds to the instance tree: a node above it, its leaf
-/// and two rows for its inverse world matrix and material.
-const INSTANCE_ROWS: usize = 4;
+pub use art::trace::{MODEL_TRIANGLES, SCENERY_ROWS};
 
 pub struct Instance {
     pub model: usize,
@@ -42,17 +37,20 @@ pub struct Library {
     pub refused: usize,
     /// Scenery entities whose box proxies the traced rows replace.
     pub covered: BTreeSet<u32>,
+    /// Time spent making trees, and how many came from cooked shapes.
     pub millis: f64,
+    pub cooked: usize,
 }
 impl Library {
     pub fn new(budget: usize) -> Self {
         Self { budget, ..Default::default() }
     }
-    /// Build and keep a model tree if it and one placement fit.
-    pub fn model(&mut self, triangles: &[Triangle]) -> Option<usize> {
-        self.model_within(triangles, MODEL_TRIANGLES)
+    /// Keep a model tree if it and one placement fit: fitted to a cooked
+    /// shape when one matches, else built.
+    pub fn model(&mut self, triangles: &[Triangle], plan: Option<&Plan>) -> Option<usize> {
+        self.model_within(triangles, MODEL_TRIANGLES, plan)
     }
-    fn model_within(&mut self, triangles: &[Triangle], limit: usize) -> Option<usize> {
+    fn model_within(&mut self, triangles: &[Triangle], limit: usize, plan: Option<&Plan>) -> Option<usize> {
         if triangles.is_empty() {
             return None;
         }
@@ -61,7 +59,9 @@ impl Library {
             return None;
         }
         let start = crate::timestamp();
-        let model = Model::build(triangles);
+        let fitted = plan.and_then(|p| Model::with_plan(triangles, p));
+        self.cooked += fitted.is_some() as usize;
+        let model = fitted.unwrap_or_else(|| Model::build(triangles));
         self.millis += crate::timestamp() - start;
         if self.rows + model.rows.len() + INSTANCE_ROWS > self.budget {
             self.refused += triangles.len();
@@ -93,6 +93,7 @@ pub struct Mesh {
     pub triangles: usize,
     pub refused: usize,
     pub millis: f64,
+    pub cooked: usize,
     pub covered: BTreeSet<u32>,
 }
 /// Lay out `parts` from absolute row `base`: the instance tree, then
@@ -105,6 +106,7 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
         instances: count,
         refused: parts.iter().map(|p| p.refused).sum(),
         millis: parts.iter().map(|p| p.millis).sum(),
+        cooked: parts.iter().map(|p| p.cooked).sum(),
         covered: parts.iter().flat_map(|p| p.covered.iter().copied()).collect(),
         ..Default::default()
     };
@@ -144,66 +146,18 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
     mesh
 }
 
-/// Surface classes of legacy scenery that hold still and stop light.
-/// Foliage, cloth that waves, glass, team colours and decals do not.
-fn solid_class(class: u8) -> bool {
-    use art::*;
-    matches!(class, BASE | GROUND | ROCK | WOOD | METAL | FABRIC | BADGE | GLOW | SHINGLE | CLIFF | STANDARD | IMPORTED)
-}
-/// Legacy scenery from the resident base page: one world-space model of
-/// every entity whose coarse triangles are all solid. Those entities'
-/// box proxies are then covered.
-pub fn scenery(g: &Geometry, budget: usize) -> Library {
+/// Legacy scenery from the resident base page as one world-space model.
+/// The entities it holds have their box proxies covered.
+pub fn scenery(g: &Geometry, cooked: &Cooked, budget: usize) -> Library {
     let mut library = Library::new(budget);
     if budget == 0 {
         return library;
     }
-    let mut entities: BTreeMap<u32, Option<Vec<[u32; 3]>>> = BTreeMap::new();
-    for c in &g.clusters {
-        let id = c.coarse[2];
-        if id < 2000 || c.fine[2] & (INSTANCE | MOVEMENT) != 0 {
-            continue;
-        }
-        let entry = entities.entry(id).or_insert_with(|| Some(vec![]));
-        let Some(list) = entry else { continue };
-        let range = c.coarse[0] as usize..(c.coarse[0] + c.coarse[1]) as usize;
-        let Some(indices) = g.mesh.indices.get(range) else {
-            *entry = None;
-            continue;
-        };
-        for t in indices.chunks_exact(3) {
-            let k = [t[0], t[1], t[2]];
-            if k.iter().any(|&i| g.mesh.verts.get(i as usize).is_none_or(|v| !solid_class(v.finish[2]))) {
-                *entry = None;
-                break;
-            }
-            list.push(k);
-        }
-    }
-    let mut triangles = vec![];
-    let mut tags = vec![];
-    for (id, list) in entities {
-        let Some(list) = list.filter(|l| !l.is_empty()) else { continue };
-        let points: Vec<[Vec3; 3]> = list.iter().map(|k| k.map(|i| Vec3::from_array(g.mesh.verts[i as usize].pos))).collect();
-        let open = !trace::closed(&points);
-        let before = triangles.len();
-        for (k, p) in list.iter().zip(&points) {
-            let v = k.map(|i| &g.mesh.verts[i as usize]);
-            let normal: Vec3 = v.iter().map(|v| Vec3::new(v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32)).sum();
-            let color = v.iter().map(|v| Vec3::new(v.color[0] as f32, v.color[1] as f32, v.color[2] as f32) / 255.).map(|c| c * c).sum::<Vec3>() / 3.;
-            let glow = v[0].finish[2] == art::GLOW;
-            triangles.push(Triangle { points: *p, albedo: color, emission: if glow { 3.61 } else { 0. }, two_sided: open }.facing(normal));
-        }
-        if triangles.len() + 2 * triangles.len() / 3 + INSTANCE_ROWS > budget {
-            library.refused += triangles.len() - before;
-            triangles.truncate(before);
-            continue;
-        }
-        tags.push(id);
-    }
-    if let Some(model) = library.model_within(&triangles, usize::MAX) {
+    let found = trace::scenery(g, budget);
+    library.refused = found.refused;
+    if let Some(model) = library.model_within(&found.triangles, usize::MAX, cooked.scenery.as_ref()) {
         if library.place(model, Mat4::IDENTITY, Vec3::ONE, 0., 0) {
-            library.covered.extend(tags);
+            library.covered.extend(found.tags);
         }
     }
     library
@@ -218,6 +172,7 @@ pub fn summary(mesh: &Mesh, rows: usize, capacity: usize, compact: bool, reason:
         "instances": mesh.instances, "models": mesh.models, "triangles": mesh.triangles,
         "rows": rows, "capacityRows": capacity, "bytes": rows * trace::ROW_BYTES,
         "buildMs": (mesh.millis * 100.).round() / 100.,
+        "cookedTrees": mesh.cooked,
         "coveredScenery": mesh.covered.len(), "refusedTriangles": mesh.refused,
         "rowBudget": if compact { 0 } else { VISUAL_ROWS + SCENERY_ROWS },
         "source": "resident coarse geometry of static opaque model parts and scenery",
@@ -258,7 +213,7 @@ mod tests {
     #[test]
     fn assembled_rows_trace_every_instance_at_its_offset() {
         let mut lib = Library::new(1000);
-        let red = lib.model(&cube(vec3(0.8, 0.1, 0.1))).unwrap();
+        let red = lib.model(&cube(vec3(0.8, 0.1, 0.1)), None).unwrap();
         assert!(lib.place(red, Mat4::from_translation(vec3(0., 0.5, -4.)), Vec3::ONE, 0., 2001));
         assert!(lib.place(red, Mat4::from_scale_rotation_translation(vec3(2., 1., 2.), art::Quat::from_rotation_y(0.4), vec3(6., 0.5, 0.)), vec3(0.5, 1., 1.), 2., 2002));
         let base = 8192;
@@ -281,9 +236,9 @@ mod tests {
     #[test]
     fn budgets_refuse_models_whole() {
         let mut lib = Library::new(30);
-        let a = lib.model(&cube(Vec3::ONE)).unwrap();
+        let a = lib.model(&cube(Vec3::ONE), None).unwrap();
         assert!(lib.place(a, Mat4::IDENTITY, Vec3::ONE, 0., 1));
-        assert!(lib.model(&cube(Vec3::ONE)).is_none());
+        assert!(lib.model(&cube(Vec3::ONE), None).is_none());
         assert_eq!(lib.refused, 12);
         assert!(lib.rows <= 30);
         assert!(assemble(&[&Library::new(0)], 8192).rows.is_empty());
@@ -291,7 +246,7 @@ mod tests {
 
     #[test]
     fn scenery_replaces_only_entities_that_are_wholly_solid() {
-        use art::{*, scene::CAST};
+        use art::{*, scene::{CAST, MOVEMENT}};
         let mut g = Geometry::default();
         let mut push = |id: u32, class: u8, flags: u32, at: Vec3| {
             let mut m = Mesh::default();
@@ -303,14 +258,18 @@ mod tests {
         push(2001, LEAF, CAST, vec3(4., 0., 0.));
         push(2002, STANDARD, MOVEMENT, vec3(8., 0., 0.));
         push(12, STANDARD, CAST, vec3(12., 0., 0.));
-        let lib = scenery(&g, SCENERY_ROWS);
+        let lib = scenery(&g, &Cooked::default(), SCENERY_ROWS);
         assert_eq!(lib.covered.iter().copied().collect::<Vec<_>>(), vec![2000]);
-        assert_eq!((lib.models.len(), lib.instances.len()), (1, 1));
+        assert_eq!((lib.models.len(), lib.instances.len(), lib.cooked), (1, 1, 0));
+        // A cooked shape gives the same rows.
+        let cooked = Cooked { scenery: Model::plan(&trace::scenery(&g, SCENERY_ROWS).triangles), ..Default::default() };
+        let fitted = scenery(&g, &cooked, SCENERY_ROWS);
+        assert_eq!((fitted.cooked, &fitted.models[0].rows), (1, &lib.models[0].rows));
         let mesh = assemble(&[&lib], 0);
         let hit = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(0., 0., 5.), -Vec3::Z, 1e-3, 50.).unwrap();
         // A cuboid is closed, so a ray from outside meets its front.
         assert!(hit.front && hit.albedo.x > hit.albedo.y);
         assert!(trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(4., 0., 5.), -Vec3::Z, 1e-3, 50.).is_none());
-        assert!(scenery(&g, 0).models.is_empty());
+        assert!(scenery(&g, &cooked, 0).models.is_empty());
     }
 }

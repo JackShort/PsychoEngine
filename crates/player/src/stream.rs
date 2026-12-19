@@ -45,7 +45,7 @@ impl Resources{
     art::refinement::validate_prototypes(&manifest,&g)?;
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
     // Traced geometry comes from the same resident pages. The compact profile has none.
-    let scenery_trace=crate::traced::scenery(&g,if compact{0}else{crate::traced::SCENERY_ROWS});
+    let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
     let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},tier.geometry_budget())?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
     let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy)?;
