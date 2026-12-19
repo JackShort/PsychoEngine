@@ -1,5 +1,7 @@
 //! Local, declarative packages. Rule filters can restrict orders but never grant authority.
 mod content;
+#[cfg(test)]
+mod gameplay;
 mod generator;
 mod resolve;
 use crate::{

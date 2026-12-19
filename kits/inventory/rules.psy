@@ -1,0 +1,306 @@
+// Items, stacks, capacity, equipment and transfers between declared holders.
+// The catalog is data and the state belongs to the caller. State holds only
+// item IDs and whole numbers, so it is identical on every runner.
+const VERSION=1
+const keys=o=>Object.keys(o||{}).sort()
+const owned=(o,id)=>typeof id==="string"&&Object.hasOwn(o||{},id)
+const yes=(data={})=>({ok:true,...data})
+const no=(reason,id="")=>({ok:false,reason,id})
+const whole=n=>Number.isInteger(n)&&n>=0&&n<=100000000
+const plain=v=>!!v&&typeof v==="object"&&!Array.isArray(v)
+const stackOf=item=>item.stack??1
+const weightOf=item=>item.weight??0
+const fits=(accepts,item)=>!accepts.length||accepts.some(tag=>(item.tags||[]).includes(tag))
+// Section versions before VERSION convert here, one step each.
+const migrations=[]
+function inspect(book){
+  const issues=[]
+  const fault=(code,path)=>issues.push({code,path})
+  if(!plain(book)||book.version!==VERSION)return {ok:false,issues:[{code:"version",path:"version"}]}
+  const letters="0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  const named=k=>typeof k==="string"&&k.length>0&&k.length<=64&&letters.includes(k[0])&&
+    [...k].every(x=>letters.includes(x)||"._-".includes(x))
+  const tags=list=>Array.isArray(list)&&list.length<=8&&list.every(named)
+  const items=keys(book.items),holders=keys(book.holders)
+  if(!items.length||items.length>96)fault("count","items")
+  if(!holders.length||holders.length>32)fault("count","holders")
+  for(const id of items){
+    const item=book.items[id]
+    if(!named(id))fault("identifier",id)
+    if(!plain(item)){fault("item",id);continue}
+    const stack=stackOf(item),weight=weightOf(item)
+    if(!whole(stack)||stack<1||stack>9999||!whole(weight)||weight>10000)fault("item_bounds",id)
+    if(!tags(item.tags??[]))fault("tag",id)
+  }
+  for(const id of holders){
+    const h=book.holders[id]
+    if(!named(id))fault("identifier",id)
+    if(!plain(h)){fault("holder",id);continue}
+    if(!whole(h.slots)||h.slots<1||h.slots>64||!whole(h.weight??0))fault("holder_bounds",id)
+    const slots=keys(h.equip)
+    if(slots.length>8)fault("count",id+".equip")
+    for(const slot of slots)if(!named(slot)||!tags(h.equip[slot]))fault("equip",id+"."+slot)
+    for(const item of keys(h.start)){
+      if(!items.includes(item))fault("item",id+".start."+item)
+      else if(!whole(h.start[item])||!h.start[item])fault("quantity",id+".start."+item)
+    }
+    for(const slot of keys(h.worn)){
+      const item=h.worn[slot]
+      if(!slots.includes(slot))fault("slot",id+".worn."+slot)
+      else if(!items.includes(item))fault("item",id+".worn."+slot)
+      else if(tags(h.equip[slot])&&plain(book.items[item])&&!fits(h.equip[slot],book.items[item]))fault("unfit",id+".worn."+slot)
+    }
+  }
+  if(!issues.length){
+    const s=empty(book)
+    for(const id of holders)for(const item of keys(book.holders[id].start)){
+      if(!add(book,s,id,item,book.holders[id].start[item]).ok)fault("start",id+".start."+item)
+    }
+    for(const id of holders){
+      const limit=book.holders[id].weight??0
+      if(limit&&weight(book,s,id)>limit)fault("start",id+".worn")
+    }
+  }
+  return {ok:issues.length===0,issues}
+}
+function empty(book){
+  const s={version:VERSION,holders:{}}
+  for(const id of keys(book.holders)){
+    const h=book.holders[id],equip={}
+    for(const slot of keys(h.equip))equip[slot]=h.worn?.[slot]??""
+    s.holders[id]={stacks:[],equip}
+  }
+  return s
+}
+function initial(book){
+  const s=empty(book)
+  for(const id of keys(book.holders))for(const item of keys(book.holders[id].start)){
+    if(!add(book,s,id,item,book.holders[id].start[item]).ok)
+      throw new Error("inventory start does not fit "+id+"."+item)
+  }
+  return s
+}
+function schema(book){
+  const record=properties=>({type:"object",properties,required:keys(properties)})
+  const items=keys(book.items),holders={}
+  for(const id of keys(book.holders)){
+    const h=book.holders[id],equip={}
+    for(const slot of keys(h.equip))equip[slot]={type:"string",enum:["",...items]}
+    holders[id]=record({equip:record(equip),stacks:{type:"array",maxItems:h.slots,
+      items:record({item:{type:"string",enum:items},count:{type:"integer",minimum:1,maximum:9999}})}})
+  }
+  return record({version:{type:"integer",enum:[VERSION]},holders:record(holders)})
+}
+const within=(book,s,id)=>owned(book.holders,id)&&plain(s?.holders?.[id])
+function count(book,s,id,item){
+  let n=0
+  if(within(book,s,id))for(const st of s.holders[id].stacks)if(st.item===item)n+=st.count
+  return n
+}
+// Worn items weigh as much as carried ones.
+function weight(book,s,id){
+  let n=0
+  if(!within(book,s,id))return n
+  const data=s.holders[id]
+  for(const st of data.stacks)n+=st.count*weightOf(book.items[st.item])
+  for(const slot of keys(data.equip))if(data.equip[slot])n+=weightOf(book.items[data.equip[slot]])
+  return n
+}
+function slack(stacks,item,slots,stack){
+  let space=(slots-stacks.length)*stack
+  for(const st of stacks)if(st.item===item)space+=stack-st.count
+  return space
+}
+// How many more of an item fit, by free stacks first and by weight second.
+function space(book,s,id,item){
+  const def=book.items[item],h=book.holders[id]
+  const bySlots=slack(s.holders[id].stacks,item,h.slots,stackOf(def))
+  const limit=h.weight??0,each=weightOf(def)
+  const byWeight=limit&&each?Math.max(0,Math.floor((limit-weight(book,s,id))/each)):100000000
+  return {bySlots,byWeight,free:Math.min(bySlots,byWeight)}
+}
+function room(book,s,id,item){
+  return within(book,s,id)&&owned(book.items,item)?space(book,s,id,item).free:0
+}
+function put(stacks,item,n,stack){
+  for(const st of stacks){
+    if(!n)break
+    if(st.item!==item||st.count>=stack)continue
+    const part=Math.min(n,stack-st.count)
+    st.count+=part
+    n-=part
+  }
+  while(n>0){
+    const part=Math.min(n,stack)
+    stacks.push({item,count:part})
+    n-=part
+  }
+}
+// Take from the newest stack first so that at most one stack stays partial.
+function take(stacks,item,n){
+  for(let i=stacks.length-1;i>=0&&n>0;i--){
+    const st=stacks[i]
+    if(st.item!==item)continue
+    const part=Math.min(n,st.count)
+    st.count-=part
+    n-=part
+    if(!st.count)stacks.splice(i,1)
+  }
+}
+const changed=(book,s,id,item,delta)=>({kind:"inventory.changed",detail:{holder:id,item,delta,count:count(book,s,id,item)}})
+function known(book,s,id,item,n){
+  if(!within(book,s,id))return no("holder",String(id))
+  if(!owned(book.items,item))return no("item",String(item))
+  if(!whole(n)||!n)return no("quantity",item)
+  return null
+}
+function add(book,s,id,item,n,options={}){
+  const bad=known(book,s,id,item,n)
+  if(bad)return bad
+  const fit=space(book,s,id,item),added=options.partial?Math.min(n,fit.free):n
+  if(fit.free<added||!added)return no(fit.bySlots<n?"capacity":"weight",item)
+  put(s.holders[id].stacks,item,added,stackOf(book.items[item]))
+  return yes({holder:id,item,added,left:n-added,count:count(book,s,id,item),events:[changed(book,s,id,item,added)]})
+}
+function remove(book,s,id,item,n){
+  const bad=known(book,s,id,item,n)
+  if(bad)return bad
+  if(count(book,s,id,item)<n)return no("insufficient",item)
+  take(s.holders[id].stacks,item,n)
+  return yes({holder:id,item,removed:n,count:count(book,s,id,item),events:[changed(book,s,id,item,-n)]})
+}
+// Both sides change or neither does.
+function transfer(book,s,from,to,item,n){
+  const bad=known(book,s,from,item,n)||known(book,s,to,item,n)
+  if(bad)return bad
+  if(from===to)return no("same",from)
+  if(count(book,s,from,item)<n)return no("insufficient",item)
+  const fit=space(book,s,to,item)
+  if(fit.free<n)return no(fit.bySlots<n?"capacity":"weight",item)
+  take(s.holders[from].stacks,item,n)
+  put(s.holders[to].stacks,item,n,stackOf(book.items[item]))
+  return yes({from,to,item,moved:n,events:[changed(book,s,from,item,-n),changed(book,s,to,item,n)]})
+}
+const worn=(id,slot,item,previous)=>({kind:"inventory.equipped",detail:{holder:id,slot,item,previous}})
+// One item leaves the stacks for the slot. An item already worn there goes
+// back to the stacks, which must have a place for it.
+function equip(book,s,id,slot,item){
+  if(!within(book,s,id))return no("holder",String(id))
+  const h=book.holders[id],data=s.holders[id]
+  if(!owned(h.equip,slot))return no("slot",String(slot))
+  if(!owned(book.items,item))return no("item",String(item))
+  if(!fits(h.equip[slot],book.items[item]))return no("unfit",item)
+  const previous=data.equip[slot]
+  if(previous===item)return no("equipped",item)
+  if(count(book,s,id,item)<1)return no("insufficient",item)
+  const stacks=structuredClone(data.stacks)
+  take(stacks,item,1)
+  if(previous){
+    const stack=stackOf(book.items[previous])
+    if(slack(stacks,previous,h.slots,stack)<1)return no("capacity",previous)
+    put(stacks,previous,1,stack)
+  }
+  data.stacks=stacks
+  data.equip[slot]=item
+  const events=[worn(id,slot,item,previous),changed(book,s,id,item,-1)]
+  if(previous)events.push(changed(book,s,id,previous,1))
+  return yes({holder:id,slot,item,previous,events})
+}
+function unequip(book,s,id,slot){
+  if(!within(book,s,id))return no("holder",String(id))
+  const h=book.holders[id],data=s.holders[id]
+  if(!owned(h.equip,slot))return no("slot",String(slot))
+  const previous=data.equip[slot]
+  if(!previous)return no("empty",slot)
+  const stack=stackOf(book.items[previous])
+  if(slack(data.stacks,previous,h.slots,stack)<1)return no("capacity",previous)
+  put(data.stacks,previous,1,stack)
+  data.equip[slot]=""
+  return yes({holder:id,slot,item:"",previous,events:[worn(id,slot,"",previous),changed(book,s,id,previous,1)]})
+}
+// Plain data for a UI. Nothing here is presentation.
+function view(book,s,id){
+  if(!within(book,s,id))return null
+  const h=book.holders[id],data=s.holders[id]
+  return {holder:id,slots:{used:data.stacks.length,limit:h.slots},
+    weight:{used:weight(book,s,id),limit:h.weight??0},
+    stacks:data.stacks.map(st=>{
+      const def=book.items[st.item]
+      return {item:st.item,count:st.count,stack:stackOf(def),weight:weightOf(def),tags:[...(def.tags||[])]}
+    }),
+    equip:keys(h.equip).map(slot=>({slot,item:data.equip[slot],accepts:[...h.equip[slot]]}))}
+}
+function command(book,s,cmd){
+  if(!plain(cmd))return no("command")
+  const kind=cmd.kind,n=cmd.count??1
+  if(kind==="add")return add(book,s,cmd.holder,cmd.item,n,{partial:cmd.partial===true})
+  if(kind==="remove")return remove(book,s,cmd.holder,cmd.item,n)
+  if(kind==="transfer")return transfer(book,s,cmd.from,cmd.to,cmd.item,n)
+  if(kind==="equip")return equip(book,s,cmd.holder,cmd.slot,cmd.item)
+  if(kind==="unequip")return unequip(book,s,cmd.holder,cmd.slot)
+  return no("command",String(kind))
+}
+// A player may rearrange what is within reach, never create or destroy items.
+function request(book,s,cmd,reach){
+  if(!plain(cmd)||!["transfer","equip","unequip"].includes(cmd.kind))return no("command",String(cmd?.kind))
+  for(const id of cmd.kind==="transfer"?[cmd.from,cmd.to]:[cmd.holder]){
+    if(!Array.isArray(reach)||!reach.includes(id))return no("reach",String(id))
+  }
+  return command(book,s,cmd)
+}
+function exercise(book,s,cmd){
+  return {reply:command(book,s,cmd),state:s}
+}
+// Reject any state the catalog could not have produced.
+function check(book,s){
+  if(!plain(s)||s.version!==VERSION||!plain(s.holders))return no("state")
+  const ids=keys(book.holders)
+  if(keys(s.holders).join()!==ids.join())return no("holder")
+  for(const id of ids){
+    const h=book.holders[id],data=s.holders[id]
+    if(!plain(data)||!Array.isArray(data.stacks)||!plain(data.equip))return no("holder",id)
+    if(data.stacks.length>h.slots)return no("capacity",id)
+    for(const st of data.stacks){
+      if(!plain(st)||!owned(book.items,st.item))return no("item",String(st?.item))
+      if(!whole(st.count)||!st.count||st.count>stackOf(book.items[st.item]))return no("quantity",st.item)
+    }
+    if(keys(data.equip).join()!==keys(h.equip).join())return no("slot",id)
+    for(const slot of keys(h.equip)){
+      const item=data.equip[slot]
+      if(item==="")continue
+      if(!owned(book.items,item))return no("item",String(item))
+      if(!fits(h.equip[slot],book.items[item]))return no("unfit",item)
+    }
+    if((h.weight??0)&&weight(book,s,id)>h.weight)return no("weight",id)
+  }
+  return yes()
+}
+// The section a save slot stores, and the way back from one.
+function save(s){
+  return {version:VERSION,data:structuredClone(s)}
+}
+function contract(){
+  return {version:VERSION,migrations}
+}
+function restore(book,section){
+  const r=useLibrary("saves.slots").upgrade(section,contract())
+  if(!r.ok)return r
+  const checked=check(book,r.data)
+  if(!checked.ok)return checked
+  const state={version:VERSION,holders:{}}
+  for(const id of keys(book.holders)){
+    const data=r.data.holders[id],equip={}
+    for(const slot of keys(data.equip))equip[slot]=data.equip[slot]
+    state.holders[id]={stacks:data.stacks.map(st=>({item:st.item,count:st.count})),equip}
+  }
+  return yes({state,events:[{kind:"inventory.restored",detail:{holders:keys(state.holders).length}}]})
+}
+function publish(c,reply){
+  for(const e of reply?.events||[]){
+    c.event(e.kind,e.detail)
+    c.emit(e.kind,e.detail)
+  }
+  return reply
+}
+return {VERSION,inspect,initial,schema,count,weight,room,add,remove,transfer,equip,unequip,view,
+  command,request,exercise,check,save,contract,restore,publish}

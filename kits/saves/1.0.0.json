@@ -1,0 +1,110 @@
+{
+  "id": "saves",
+  "version": "1.0.0",
+  "engineApi": 1,
+  "targets": [
+    "headless",
+    "web"
+  ],
+  "permissions": [],
+  "license": "Original engine example. Permission granted to use, modify and distribute with games.",
+  "description": "Named save slots with versioned sections, size limits, migrations and portable documents.",
+  "sdk": {
+    "libraries": {
+      "saves.slots": "saves.slots"
+    },
+    "scripts": {
+      "saves.slots": "// Named save slots kept in caller-owned state. A slot holds versioned sections\n// that other kits fill and read back. Nothing here reads a host or a clock, so\n// every call replays identically from the input ledger.\nconst FORMAT=1\nconst keys=o=>Object.keys(o||{}).sort()\nconst yes=(data={})=>({ok:true,...data})\nconst no=(reason,id=\"\")=>({ok:false,reason,id})\nconst whole=n=>Number.isInteger(n)&&n>=0&&n<=100000000\nconst plain=v=>!!v&&typeof v===\"object\"&&!Array.isArray(v)\nconst letters=\"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\"\nconst named=k=>typeof k===\"string\"&&k.length>0&&k.length<=64&&letters.includes(k[0])&&\n  [...k].every(x=>letters.includes(x)||\"._-\".includes(x))\nconst order=(a,b)=>a.name<b.name?-1:a.name>b.name?1:0\n// Older formats convert one step at a time. A step takes the name, label, tick\n// and sections of one slot and returns them in the next format. Format 1 is the\n// first, so the table is empty.\nconst formats={}\n// Size in UTF-16 units of the stored sections. A native call measures it, and\n// the length does not depend on the order a host or VM listed the fields in.\nconst measure=sections=>JSON.stringify(sections).length\nfunction initial(options={}){\n  const slots=options.slots??4,bytes=options.bytes??8192\n  if(!whole(slots)||slots<1||slots>16||!whole(bytes)||bytes<256||bytes>24576)\n    throw new Error(\"saves need 1..16 slots of 256..24576 bytes\")\n  return {format:FORMAT,serial:0,limit:{slots,bytes},slots:[]}\n}\nfunction schema(sections,options={}){\n  const int={type:\"integer\",minimum:0},str=n=>({type:\"string\",maxLength:n})\n  const record=properties=>({type:\"object\",properties,required:keys(properties)})\n  const parts={}\n  for(const id of keys(sections))parts[id]=record({version:{type:\"integer\",minimum:1},data:sections[id]})\n  const slot=record({name:str(64),label:str(96),tick:int,serial:int,bytes:int,\n    sections:{type:\"object\",properties:parts}})\n  return record({format:{type:\"integer\",enum:[FORMAT]},serial:int,limit:record({slots:int,bytes:int}),\n    slots:{type:\"array\",maxItems:options.slots??4,items:slot}})\n}\nfunction usable(store){\n  return plain(store)&&store.format===FORMAT&&whole(store.serial)&&Array.isArray(store.slots)&&\n    plain(store.limit)&&whole(store.limit.slots)&&whole(store.limit.bytes)\n}\n// Bring a store written by an older kit release up to this format.\nfunction adopt(store){\n  if(!plain(store)||!whole(store.format)||store.format<1)return no(\"format\")\n  if(store.format>FORMAT)return no(\"newer\")\n  let next=structuredClone(store)\n  while(next.format<FORMAT){\n    const step=formats[next.format]\n    if(!step)return no(\"format\")\n    next={...next,slots:next.slots.map(s=>({...s,...step(s)})),format:next.format+1}\n  }\n  return usable(next)?yes({store:next}):no(\"format\")\n}\nfunction parts(sections){\n  const ids=keys(sections),copy={}\n  if(!plain(sections)||!ids.length||ids.length>16)return no(\"sections\")\n  for(const id of ids){\n    const part=sections[id]\n    if(!named(id)||!plain(part)||!whole(part.version)||!part.version||!plain(part.data))return no(\"section\",id)\n    copy[id]={version:part.version,data:structuredClone(part.data)}\n  }\n  return yes({sections:copy})\n}\nfunction store_slot(store,name,copy,meta){\n  if(!named(name))return no(\"name\",String(name))\n  const at=store.slots.findIndex(s=>s.name===name)\n  const tick=meta.tick??0,label=meta.label??(at<0?\"\":store.slots[at].label)\n  if(!whole(tick)||typeof label!==\"string\"||label.length>96)return no(\"meta\",name)\n  if(at<0&&store.slots.length>=store.limit.slots)return no(\"full\",name)\n  const bytes=measure(copy)\n  if(bytes>store.limit.bytes)return no(\"size\",name)\n  const slot={name,label,tick,serial:store.serial+1,bytes,sections:copy}\n  store.serial=slot.serial\n  if(at<0)store.slots.push(slot)\n  else store.slots[at]=slot\n  store.slots.sort(order)\n  return yes({slot:name,serial:slot.serial,tick,bytes,created:at<0})\n}\nfunction write(store,name,sections,meta={}){\n  if(!usable(store))return no(\"format\")\n  const checked=parts(sections)\n  if(!checked.ok)return checked\n  const reply=store_slot(store,name,checked.sections,meta)\n  if(reply.ok)reply.events=[{kind:\"saves.written\",detail:{slot:name,serial:reply.serial,tick:reply.tick,bytes:reply.bytes}}]\n  return reply\n}\n// Section data moves forward one declared step at a time. A step either lists\n// top-level renames, removals and defaults, or supplies apply(data) in the VM.\nfunction upgrade(part,want={}){\n  if(!plain(part)||!whole(part.version)||!part.version||!plain(part.data))return no(\"section\")\n  const target=want.version??part.version\n  if(!whole(target)||part.version>target)return no(\"newer\")\n  let version=part.version,data=structuredClone(part.data)\n  while(version<target){\n    const step=(want.migrations||[]).find(m=>m.from===version)\n    if(!step||!whole(step.to)||step.to<=version||step.to>target)return no(\"migration\")\n    for(const old of keys(step.rename)){\n      const to=step.rename[old]\n      if(!Object.hasOwn(data,old))continue\n      if(typeof to!==\"string\"||Object.hasOwn(data,to))return no(\"migration\")\n      data[to]=data[old]\n      delete data[old]\n    }\n    for(const k of step.remove||[])delete data[k]\n    for(const k of keys(step.defaults))if(!Object.hasOwn(data,k))data[k]=structuredClone(step.defaults[k])\n    if(typeof step.apply===\"function\")data=step.apply(data)\n    if(!plain(data))return no(\"migration\")\n    version=step.to\n  }\n  return yes({version,from:part.version,data})\n}\nfunction read(slot,contract){\n  const out={},migrated=[]\n  for(const id of keys(contract||slot.sections)){\n    const want=contract?contract[id]:{},part=slot.sections[id]\n    if(!part){\n      if(want.optional)continue\n      return no(\"absent\",id)\n    }\n    const r=upgrade(part,want)\n    if(!r.ok)return no(r.reason,id)\n    if(r.from!==r.version)migrated.push({id,from:r.from,to:r.version})\n    out[id]={version:r.version,data:r.data}\n  }\n  return yes({slot:slot.name,label:slot.label,tick:slot.tick,serial:slot.serial,sections:out,migrated,\n    events:[{kind:\"saves.loaded\",detail:{slot:slot.name,serial:slot.serial,tick:slot.tick}}]})\n}\nfunction load(store,name,contract){\n  if(!usable(store))return no(\"format\")\n  const slot=store.slots.find(s=>s.name===name)\n  return slot?read(slot,contract):no(\"missing\",String(name))\n}\nfunction remove(store,name){\n  if(!usable(store))return no(\"format\")\n  const at=store.slots.findIndex(s=>s.name===name)\n  if(at<0)return no(\"missing\",String(name))\n  store.slots.splice(at,1)\n  return yes({slot:name,events:[{kind:\"saves.deleted\",detail:{slot:name}}]})\n}\nfunction list(store){\n  return store.slots.map(s=>({name:s.name,label:s.label,tick:s.tick,serial:s.serial,bytes:s.bytes,\n    sections:keys(s.sections).map(id=>({id,version:s.sections[id].version}))}))\n}\nfunction view(store){\n  const rows=list(store)\n  let latest=null\n  for(const row of rows)if(!latest||row.serial>latest.serial)latest=row\n  return {count:rows.length,limit:store.limit.slots,bytes:store.limit.bytes,free:store.limit.slots-rows.length,\n    latest:latest?latest.name:\"\",slots:rows}\n}\n// A document is one slot on its own, for a host to keep outside the run. The\n// size guards against a cut or merged copy. Storage integrity is the host's\n// job, and each kit still checks its own section before using it.\nfunction exportSlot(store,name){\n  if(!usable(store))return no(\"format\")\n  const slot=store.slots.find(s=>s.name===name)\n  if(!slot)return no(\"missing\",String(name))\n  return yes({document:{format:FORMAT,name,label:slot.label,tick:slot.tick,bytes:slot.bytes,\n    sections:structuredClone(slot.sections)}})\n}\nfunction importSlot(store,document,options={}){\n  if(!usable(store))return no(\"format\")\n  if(!plain(document)||!whole(document.format)||document.format<1)return no(\"format\")\n  if(document.format>FORMAT)return no(\"newer\")\n  if(keys(document).join()!==\"bytes,format,label,name,sections,tick\")return no(\"document\")\n  if(!plain(document.sections)||measure(document.sections)!==document.bytes)return no(\"damaged\",String(document.name))\n  let body=document\n  while(body.format<FORMAT){\n    const step=formats[body.format]\n    if(!step)return no(\"format\")\n    body={...body,...step(body),format:body.format+1}\n  }\n  const checked=parts(body.sections)\n  if(!checked.ok)return checked\n  const name=options.as??body.name\n  if(!options.overwrite&&store.slots.some(s=>s.name===name))return no(\"exists\",String(name))\n  const reply=store_slot(store,name,checked.sections,{tick:body.tick,label:body.label})\n  if(reply.ok)reply.events=[{kind:\"saves.imported\",detail:{slot:name,serial:reply.serial,tick:reply.tick,bytes:reply.bytes}}]\n  return reply\n}\n// One entry point for requests that arrive as data, such as a UI event. The\n// caller supplies what a request must never carry: the tick, the captured\n// sections and the versions it can read.\nfunction command(store,cmd,ctx={}){\n  if(!plain(cmd))return no(\"command\")\n  if(cmd.kind===\"write\")return write(store,cmd.slot,ctx.sections,{tick:ctx.tick,label:cmd.label})\n  if(cmd.kind===\"load\")return load(store,cmd.slot,ctx.contract)\n  if(cmd.kind===\"remove\")return remove(store,cmd.slot)\n  if(cmd.kind===\"exportSlot\")return exportSlot(store,cmd.slot)\n  if(cmd.kind===\"importSlot\")return importSlot(store,cmd.document,{as:cmd.as,overwrite:cmd.overwrite===true})\n  return no(\"command\",String(cmd.kind))\n}\nfunction exercise(store,cmd,ctx){\n  return {reply:command(store,cmd,ctx),state:store}\n}\nfunction publish(c,reply){\n  for(const e of reply?.events||[]){\n    c.event(e.kind,e.detail)\n    c.emit(e.kind,e.detail)\n  }\n  return reply\n}\nreturn {FORMAT,initial,schema,adopt,write,load,remove,list,view,upgrade,exportSlot,importSlot,\n  command,exercise,publish}\n"
+    },
+    "events": {
+      "saves.written": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "serial": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "bytes",
+          "serial",
+          "slot",
+          "tick"
+        ]
+      },
+      "saves.imported": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "serial": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "bytes",
+          "serial",
+          "slot",
+          "tick"
+        ]
+      },
+      "saves.loaded": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "serial": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "serial",
+          "slot",
+          "tick"
+        ]
+      },
+      "saves.deleted": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "slot"
+        ]
+      }
+    }
+  }
+}
