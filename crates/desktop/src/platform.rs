@@ -732,10 +732,8 @@ impl Platform {
                     self.ops.push(Op::Order(id, order));
                 }
             }
-            // Copy and cut raised by the interface. The desktop player has no
-            // clipboard access yet, so these do nothing, as in a page without
-            // clipboard permission.
-            "clipboard" => {}
+            // Copy and cut raised by the interface, which names the text.
+            "clipboard" => crate::clipboard::write(d["text"].as_str().unwrap_or_default()),
             other => self.note(format!("Unknown platform command {other}")),
         }
     }
@@ -879,6 +877,19 @@ impl Platform {
             let movement = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete"].contains(&code);
             // Control+Enter submits a multi-line field. Plain Enter breaks the line.
             let submit = chord && code == "Enter";
+            // The interface names the copied text in a `clipboard` command.
+            // A paste reads the system clipboard here, as the page's paste
+            // event does.
+            if chord && !mods.alt && matches!(code, "KeyC" | "KeyX") {
+                self.route(json!({"type":"key","key":code,"node":self.last_editor,"shift":mods.shift,"control":mods.control,"meta":mods.meta}));
+                return;
+            }
+            if chord && !mods.alt && code == "KeyV" {
+                if let Some(text) = crate::clipboard::read().filter(|t| !t.is_empty()) {
+                    self.route(json!({"type":"paste","text":text,"node":self.last_editor}));
+                }
+                return;
+            }
             if select || movement || submit {
                 // Rust reads `control` as "by word", or "whole document" with
                 // Home and End. Option is the word key on a Mac, and Command with

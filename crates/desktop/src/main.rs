@@ -2,6 +2,7 @@
 //! around the same sealed build, simulation and renderer the browser runs.
 mod audio;
 mod bundle;
+mod clipboard;
 mod icon;
 mod input;
 mod journey;
