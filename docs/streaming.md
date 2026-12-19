@@ -46,7 +46,7 @@ Scripts see frame coordinates. Hold far destinations as a cell and local positio
 
 ## Determinism and loading
 
-Authoritative content comes only from `world.json`. A cell's content, its ground patch and its navigation tile are pure functions of the catalogue, derived on first use and cached. Natively, a worker thread warms the cells around the focus between ticks. A Wasm host warms them in `prepareLevel`. A tick whose cells are not warm derives them itself. A cold, delayed or trimmed cache changes wall time only. The test `delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged` drives a recorded route with a 40 ms delay per cell and a cache emptied every seven ticks, and compares every tick's digest with a warm run, a seek and a restored recording.
+Authoritative content comes only from `world.json`. A cell's content, its ground patch and its navigation tile are pure functions of the catalogue, derived on first use and cached. Natively, including in the desktop player, a worker thread warms the cells around the focus between ticks. A Wasm host warms them in `prepareLevel`. A tick whose cells are not warm derives them itself. A cold, delayed or trimmed cache changes wall time only. The test `delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged` drives a recorded route with a 40 ms delay per cell and a cache emptied every seven ticks, and compares every tick's digest with a warm run, a seek and a restored recording.
 
 Visuals come from separate packages and may arrive late. They never touch the simulation.
 
@@ -60,7 +60,9 @@ During play, `play.inspect` and `f.level.stream` report `origin`, `focus`, every
 
 The exporter cooks one shell foundation holding the shared roots and no ground. It writes a catalogue page for each 16 × 16 block of cells to `stream/pages/` and a package for every cell to `stream/cells/`. A page holds the far ground on a lattice of four samples per cell edge, colours, and up to six stand-in boxes per cell, the largest static visuals. A cell package lists every visual of the cell as a primitive in cell-local metres, the cell's full-detail ground heights, the authored root pose of each tree that can move and its navigation tile digest. Visuals of a moving tree follow that root's interpolated pose while it is present. Static visuals stay where they were authored. The exporter keeps the prefabs that stamps use in `world.json`, and keeps every page and package out of the startup set. `levels.json` lists the pages and the stream parameters. `build.verify` checks the index and that every page and package is present outside the startup budget.
 
-In the browser, the worker asks the renderer which pages and packages it would draw, fetches up to four at a time and installs them between frames. A missing file leaves an empty cell or a hole in the far ground until it arrives.
+In the browser, the worker asks the renderer which pages and packages it would draw, fetches up to four at a time and installs them between frames. The [desktop player](native-player.md) does the same with the files in its `content` folder. It reads up to four at a time on other threads and checks each file's size and digest against the manifest. A missing file leaves an empty cell or a hole in the far ground until it arrives. A file that fails its check is tried three times and then left out.
+
+`levels.json` of a streamed world lists only the opening scene. Every cell, named or implicit, maps to the one shell, so the index never grows with the world. Both players use the same rule, so the 32-scene limit of the index applies only to worlds without streaming.
 
 ## Near and far drawing
 
@@ -82,7 +84,6 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Navigation covers one stratum. It has no links or blockers, no generated jumps, drops or climbs, and no fly or swim profiles.
 - Cell visuals draw as primitives. Model assets in cells, vegetation and terrain materials are not drawn for streamed cells.
-- Streamed worlds play in the browser only. The [desktop player](native-player.md) does not fetch or draw cell and page packages, and its level index holds at most 32 scenes.
 
 ## Measurements
 
@@ -111,6 +112,8 @@ The agent test's 4,096-cell world (`tests/levels_stream.py`) gives these figures
 | Browser, headless Chromium | 60 ticks per second. Frame interval 16.7 ms at p50 and p95 (vsync) |
 | Browser, after eight cells | 49 files fetched (3.5 MB). 16 pages and 15 packages resident |
 | Browser draw | 100,488 ground triangles (2.5 MB of buffers), 2,048 stand-ins, 35 live static visuals |
+| Desktop player, Apple silicon, after about five cells | 43 files read (3.5 MB). 16 pages and 15 packages resident. 99,888 ground triangles, 2,048 stand-ins |
+| Desktop route of 1,500 ticks | Same digest as the headless runner. 0.66 s to simulate in the exported player |
 
 Each engine call replays the saved recording before it steps, so a call's wall time grows with the run's length. Per simulated tick, the cost matches the native figure.
 
@@ -120,8 +123,11 @@ Each engine call replays the saved recording before it steps, so a call's wall t
 ./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream
 ./scripts/with-env cargo test --locked -p world --features compiler --lib levels
 python3 -B tests/levels_stream.py --engine target/release/engine --client target/client
+./scripts/with-env python3 -B tests/desktop_stream.py --engine target/release/engine --client target/client
 CHROMIUM=/usr/bin/chromium python3 -B tests/levels_stream.py --engine target/release/engine --client target/client --browser
 ./scripts/with-env cargo test --release --locked -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
 ```
 
 The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p world --features compiler --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it and replays the recording natively and under WebAssembly. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
+
+`tests/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).

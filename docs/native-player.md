@@ -211,6 +211,12 @@ The same thing by hand, for an exported game:
 
 `tests/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
+`tests/desktop_stream.py` does the same for the 4,096-cell world of `tests/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays.
+
+```sh
+./scripts/with-env python3 -B tests/desktop_stream.py --engine target/release/engine --client target/client
+```
+
 ```sh
 ./scripts/with-env python3 -B tests/desktop_player.py --client target/client
 ./scripts/with-env python3 -B tests/desktop_player.py --client target/client --browser
@@ -258,9 +264,10 @@ The page shell's responsibilities, and what replaces each one:
 | `localStorage` and save generations | Files under the data folder, in `storage.rs`. |
 | Download and file picker for recordings | A file in `recordings/`, and drag and drop. |
 | Level streaming and background decoding | `levels.rs` with a loader thread. |
+| Catalogue pages and cell packages of a [streamed world](streaming.md) | `CellFeed` in `levels.rs`: up to four files read on other threads, installed between frames. |
 | Visibility and focus | Window focus and occlusion events. |
 
-Not replaced, because nothing on a desktop needs them or they belong to a page: the embedding API, sequences driven by a host page, the clipboard, the accessibility mirror of the interface, the service-less page font loading and the touch button overlay.
+Not replaced, because nothing on a desktop needs them or they belong to a page: the embedding API, sequences driven by a host page, the accessibility mirror of the interface, the service-less page font loading and the touch button overlay.
 
 ## Limits and what was checked
 
@@ -268,7 +275,7 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 - Windows: the player type-checks for `x86_64-pc-windows-gnu` from a Mac. It has not been linked or run. The Zig link wrapper that [cross-builds the CLI](cross-build.md) does not accept the export list of the `player` library's DLL form, nor the import libraries of the `windows` and `winapi` crates, so a link needs a Windows toolchain.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs the ALSA and udev development packages.
 - An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.
-- The shells are ports of the page shells as of the merge into `main` on 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. The interface toolkit's keys for multi-line text and selects, its click counting and its extra controller buttons are ported. Its clipboard is not: copy and cut do nothing and there is no paste, because the player has no clipboard access. Not ported either: several controllers at once (the desktop player follows one, as the DOM shell does), rumble, and the split-screen views and stereo of [multi-view](multi-view.md), since the desktop player draws one camera; [streamed worlds](streaming.md), whose cell and page packages only the page fetches and draws; and the browser's live inspector. Streamed music, positional clips in the spatial stream and live occlusion are ported, as [Sound](#sound) describes.
-- One window, one controller, no fullscreen switch in the shell. Use the system's own fullscreen control.
+- The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble, split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream and live occlusion are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on. The clipboard works on macOS only.
+- One window and no fullscreen switch in the shell. Use the system's own fullscreen control.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
 - The player is about 20 MB before the game's files.
