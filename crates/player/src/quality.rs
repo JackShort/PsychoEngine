@@ -1,0 +1,152 @@
+//! Lighting detail by graphics profile. A draw may switch one feature off
+//! to measure it against an otherwise identical frame. Nothing here reads
+//! the scene, so the same request always resolves to the same settings.
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub const AMBIENT_OCCLUSION: u32 = 1;
+pub const LIGHT_CLUSTERS: u32 = 2;
+pub const SOFT_SHADOWS: u32 = 4;
+pub const SHADOW_CASCADES: u32 = 8;
+pub const REFRACTION: u32 = 16;
+pub const DECALS: u32 = 32;
+
+/// Optional `shading` member of a draw request. An omitted field keeps the
+/// profile default. A feature the profile lacks cannot be forced on.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Overrides {
+    pub ambient_occlusion: Option<bool>,
+    pub light_clusters: Option<bool>,
+    pub soft_shadows: Option<bool>,
+    pub shadow_cascades: Option<bool>,
+    pub refraction: Option<bool>,
+    pub decals: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    pub features: u32,
+    /// World radius in metres, strength, slices, steps per side.
+    pub occlusion: [f32; 4],
+    /// Fade start and end in metres, largest footprint in internal pixels.
+    pub occlusion_range: [f32; 4],
+    pub cascades: crate::cascades::Plan,
+    /// Scene taps per glass pixel, smallest thickness in metres, largest
+    /// blur radius as a fraction of the frame height, largest thickness.
+    pub refraction: [f32; 4],
+    /// Film frames trace occlusion at full resolution inside the composite.
+    pub offline: bool,
+}
+impl Quality {
+    /// `height` is the internal render height. Offline frames have no
+    /// temporal resolve to integrate slices, so they trace more of them.
+    pub fn new(compact: bool, offline: bool, request: &Overrides, height: f32) -> Self {
+        let mut features = 0;
+        if request.ambient_occlusion.unwrap_or(true) {
+            features |= AMBIENT_OCCLUSION;
+        }
+        if request.light_clusters.unwrap_or(true) {
+            features |= LIGHT_CLUSTERS;
+        }
+        // The compact profile has no soft filter to switch off.
+        if request.soft_shadows.unwrap_or(true) && !compact {
+            features |= SOFT_SHADOWS;
+        }
+        if request.shadow_cascades.unwrap_or(true) {
+            features |= SHADOW_CASCADES;
+        }
+        if request.refraction.unwrap_or(true) {
+            features |= REFRACTION;
+        }
+        if request.decals.unwrap_or(true) {
+            features |= DECALS;
+        }
+        // One tap bends the image. More taps blur it behind rough glass.
+        let taps = if features & REFRACTION == 0 {
+            0.
+        } else if offline {
+            16.
+        } else if compact {
+            1.
+        } else {
+            6.
+        };
+        let (slices, steps, reach) = if offline {
+            (6., 6., 0.2)
+        } else if compact {
+            (2., 3., 0.12)
+        } else {
+            (3., 4., 0.18)
+        };
+        let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
+        let cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        Self {
+            cascades,
+            features,
+            refraction: [taps, 0.005, 0.03, 0.75],
+            offline,
+            occlusion: [radius, 1., slices, steps],
+            occlusion_range: [80., 112., (reach * height).max(8.), 0.],
+        }
+    }
+    pub fn has(&self, feature: u32) -> bool {
+        self.features & feature != 0
+    }
+    /// Depth taps traced per half-resolution texel.
+    pub fn occlusion_taps(&self) -> u32 {
+        if self.has(AMBIENT_OCCLUSION) {
+            (self.occlusion[2] * self.occlusion[3]) as u32 * 2
+        } else {
+            0
+        }
+    }
+    pub fn report(&self) -> Value {
+        json!({"ambientOcclusion":{"enabled":self.has(AMBIENT_OCCLUSION),"method":"horizon",
+            "radiusM":self.occlusion[0],"strength":self.occlusion[1],"slices":self.occlusion[2],
+            "stepsPerSide":self.occlusion[3],"depthTaps":self.occlusion_taps(),
+            "fadeM":[self.occlusion_range[0],self.occlusion_range[1]],"maxFootprintPx":self.occlusion_range[2],
+            "resolution":if self.offline{"full"}else{"half"},"appliesTo":"ambient share of each opaque pixel"},
+            "refraction":{"enabled":self.has(REFRACTION),"sceneTaps":self.refraction[0],
+            "minThicknessM":self.refraction[1],"maxThicknessM":self.refraction[3],
+            "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"}})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_order_occlusion_cost_and_overrides_only_remove_work() {
+        let none = Overrides::default();
+        let standard = Quality::new(false, false, &none, 720.);
+        let compact = Quality::new(true, false, &none, 480.);
+        let film = Quality::new(false, true, &none, 1080.);
+        assert!(standard.has(AMBIENT_OCCLUSION) && compact.has(AMBIENT_OCCLUSION));
+        assert_eq!(
+            (compact.occlusion_taps(), standard.occlusion_taps(), film.occlusion_taps()),
+            (12, 24, 72)
+        );
+        assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
+        let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
+        let q = Quality::new(false, false, &off, 720.);
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS, 0., 0));
+        assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
+        assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
+        assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
+        let fixed: Overrides = serde_json::from_value(json!({"lightClusters":false})).unwrap();
+        let q = Quality::new(false, false, &fixed, 720.);
+        assert!(q.has(AMBIENT_OCCLUSION) && !q.has(LIGHT_CLUSTERS));
+        assert!(!compact.has(SOFT_SHADOWS) && standard.has(SOFT_SHADOWS));
+        let hard: Overrides = serde_json::from_value(json!({"softShadows":false,"shadowCascades":false})).unwrap();
+        let q = Quality::new(false, false, &hard, 720.);
+        assert_eq!((q.cascades.count(), q.cascades.taps), (2, [0, 0]));
+        assert_eq!(standard.cascades.count(), 4);
+        assert_eq!((compact.refraction[0], standard.refraction[0], film.refraction[0]), (1., 6., 16.));
+        let straight: Overrides = serde_json::from_value(json!({"refraction":false})).unwrap();
+        let q = Quality::new(false, false, &straight, 720.);
+        assert!(q.has(DECALS) && !Quality::new(true, false, &serde_json::from_value(json!({"decals":false})).unwrap(), 480.).has(DECALS));
+        assert!(!q.has(REFRACTION) && q.refraction[0] == 0. && q.report()["refraction"]["enabled"] == false);
+    }
+}

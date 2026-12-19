@@ -27,7 +27,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Player","Walkable","Goal","Interaction","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Decal","Player","Walkable","Goal","Interaction","Custom"];
 
 fn deformation_schema() -> Value {
     let span = json!({
@@ -116,6 +116,9 @@ pub fn component(name:&str)->Result<Value>{
         "Camera"=>("presentation",json!({"target":point,"fov":range(10.,100.,"degrees"),
             "grade":crate::grading::grade_schema(),"optics":crate::grading::optics_schema()}),json!(["target","fov"])),
         "Collider"=>("simulation",json!({"radius":{"type":"number","exclusiveMinimum":0,"maximum":40,"description":"metres"},"sensor":{"type":"boolean"}}),json!(["radius"])),
+        "Decal"=>("presentation",json!({"size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.01,64.,"metres: width, depth along the local -Y projection, length")},
+            "color":color,"opacity":range(0.,1.,"linear, default 1"),"shape":{"type":"string","enum":["box","disc"],"default":"box"},
+            "edge":range(0.,1.,"fraction of the footprint that fades at the rim, default 0.1"),"roughness":range(0.,1.,"replaces the surface roughness")}),json!(["size","color"])),
         "Emitter"=>("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color,
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",

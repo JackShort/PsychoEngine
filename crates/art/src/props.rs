@@ -101,6 +101,8 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  }
  let emitters:BTreeMap<&str,u8>=project.scene.entities.iter().filter_map(|e|e.components.light.as_ref())
     .enumerate().filter_map(|(i,l)|l.emissive.as_deref().map(|id|(id,(i+1)as u8))).collect();
+ // A mesh names its lamp in eight bits, where zero means none.
+ if emitters.values().any(|&slot|slot==0){return Err("an emissive light must be among the first 255 lights".into())}
  for (i,e) in project.scene.entities.iter().enumerate(){
     let id=2000+i as u32;
     let mut m=entity_matrix(project,e);
@@ -214,7 +216,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
        if base.mesh.verts.len()+details.values().map(|d|d.mesh.verts.len()).sum::<usize>()>MAX_VERTICES-500000{return Err("geometry exceeds vertex budget".into())}
     }
  }
- if index.lights.len()>64||index.proxies.len()>2048{return Err("too many lights or GI instances".into())}
+ if index.lights.len()>256||index.proxies.len()>2048{return Err("too many lights or GI instances".into())}
  // Rounding slack may improve a masked parent only after every other range fits.
  let ceiling=(MAX_VERTICES-500000).saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());

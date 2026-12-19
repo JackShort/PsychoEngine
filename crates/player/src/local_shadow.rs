@@ -10,10 +10,78 @@ pub(super) struct Atlas {
     faces: Vec<w::TextureView>,
     uniforms: Vec<Buffer>,
 }
+/// Bind groups that draw every caster into one light view.
 pub(super) struct Binding {
     fixed: BindGroup,
     actors: BindGroup,
     models: Option<BindGroup>,
+}
+impl Binding {
+    /// Groups for the near sun depth pipelines, which take their light
+    /// view from `sun_near` of the frame copy in `u`.
+    pub fn new(
+        d: &Device,
+        p: &Programs,
+        r: &Persistent,
+        maps: &crate::materials::Materials,
+        models: Option<&crate::visual::Visuals>,
+        u: &Buffer,
+    ) -> Self {
+        Self {
+            fixed: super::material_group(
+                d,p,maps,
+                &p.fixed[0],
+                &[
+                    buf(0, u),
+                    sample(9, &p.tile),
+                    tex(10, &maps.maps[0]),
+                    buf(12, &maps.settings),
+                ],
+            ),
+            actors: group(d, &p.animated[0], &[buf(0, u), buf(7, &r.world.poses)]),
+            models: p.visuals.as_ref().zip(models).map(|(g, m)| {
+                super::material_group(
+                    d,p,maps,
+                    &g.shadow[0],
+                    &[
+                        buf(0, u),
+                        sample(9, &p.tile),
+                        tex(10, &maps.maps[0]),
+                        buf(12, &maps.settings),
+                        buf(14, &m.joints),
+                        buf(26, &m.deltas),
+                    ],
+                )
+            }),
+        }
+    }
+    /// Every shadow caster of the world into the bound depth view. A
+    /// distant sun cascade names its layer to draw its own wider caster list.
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast, distant: Option<usize>) {
+        pass.set_pipeline(&p.fixed[0]);
+        pass.set_bind_group(0, &self.fixed, &[]);
+        pass.set_vertex_buffer(0, geo.fixed.slice(..));
+        pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
+        pass.set_index_buffer(geo.shadow.slice(..), w::IndexFormat::Uint32);
+        if geo.shadow_count > 0 {
+            pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
+        }
+        match distant {
+            Some(layer) => geo.instances.draw_distant(pass, &geo.source, layer),
+            None => geo.instances.draw(pass, &geo.source, true),
+        }
+        pass.set_pipeline(&p.animated[0]);
+        pass.set_bind_group(0, &self.actors, &[]);
+        geo.draw_actors(pass, cast);
+        if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
+            pass.set_pipeline(&program.shadow[0]);
+            pass.set_bind_group(0, binding, &[]);
+            match distant {
+                Some(layer) => v.draw_distant(pass, layer),
+                None => v.draw(pass, true, false),
+            }
+        }
+    }
 }
 impl Atlas {
     pub fn new(d: &Device, project: &world::Project, compact: bool) -> Self {
@@ -96,36 +164,7 @@ impl Atlas {
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
     ) -> Vec<Binding> {
-        self.uniforms
-            .iter()
-            .map(|u| Binding {
-                fixed: super::material_group(
-                    d,p,maps,
-                    &p.fixed[0],
-                    &[
-                        buf(0, u),
-                        sample(9, &p.tile),
-                        tex(10, &maps.maps[0]),
-                        buf(12, &maps.settings),
-                    ],
-                ),
-                actors: group(d, &p.animated[0], &[buf(0, u), buf(7, &r.world.poses)]),
-                models: p.visuals.as_ref().zip(models).map(|(g, m)| {
-                    super::material_group(
-                        d,p,maps,
-                        &g.shadow[0],
-                        &[
-                            buf(0, u),
-                            sample(9, &p.tile),
-                            tex(10, &maps.maps[0]),
-                            buf(12, &maps.settings),
-                            buf(14, &m.joints),
-                            buf(26, &m.deltas),
-                        ],
-                    )
-                }),
-            })
-            .collect()
+        self.uniforms.iter().map(|u| Binding::new(d, p, r, maps, models, u)).collect()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
@@ -160,7 +199,7 @@ impl Atlas {
             for j in 0..6 {
                 v |= ((row[j / 4] >> (8 * (j % 4))) & 15) << (4 * j);
             }
-            f.shadow_slots[i / 4][i % 4] = v;
+            f.shadow_slots[i / 128][i / 4 % 32][i % 4] = v;
         }
         for (u, face) in self.uniforms.iter().zip(&self.plan.updates) {
             let mut data = *f;
@@ -186,28 +225,7 @@ impl Atlas {
                 depth_stencil_attachment: z_attach(&self.faces[face.slot]),
                 ..Default::default()
             });
-            pass.set_pipeline(&p.fixed[0]);
-            pass.set_bind_group(0, &group.fixed, &[]);
-            pass.set_vertex_buffer(0, geo.fixed.slice(..));
-            pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
-            pass.set_index_buffer(geo.shadow.slice(..), w::IndexFormat::Uint32);
-            if geo.shadow_count > 0 {
-                pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
-            }
-            geo.instances.draw(&mut pass, &geo.source, true);
-            pass.set_pipeline(&p.animated[0]);
-            pass.set_bind_group(0, &group.actors, &[]);
-            geo.draw_actors(&mut pass, cast);
-            if let Some(((v, program), binding)) = geo
-                .visuals
-                .as_ref()
-                .zip(p.visuals.as_ref())
-                .zip(group.models.as_ref())
-            {
-                pass.set_pipeline(&program.shadow[0]);
-                pass.set_bind_group(0, binding, &[]);
-                v.draw(&mut pass, true, false);
-            }
+            group.draw(&mut pass, geo, p, cast, None);
         }
     }
     pub fn report(&self, clock: Option<&crate::timing::Timer>) -> Value {

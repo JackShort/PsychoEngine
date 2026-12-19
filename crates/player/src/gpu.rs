@@ -112,8 +112,13 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
      let writes=if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
-     Some(w::ColorTargetState{format,blend:blend.then_some(w::BlendState::ALPHA_BLENDING),
-        write_mask:if !writes{w::ColorWrites::empty()}else if blend{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
+     // The opaque colour's alpha holds the share that ambient occlusion may
+     // darken. A blended surface scales it by what it lets through, so the
+     // composite darkens only the opaque light seen behind it.
+     let share=transparent&&slot==0;
+     let alpha=w::BlendComponent{src_factor:w::BlendFactor::Zero,dst_factor:w::BlendFactor::OneMinusSrcAlpha,operation:w::BlendOperation::Add};
+     Some(w::ColorTargetState{format,blend:blend.then_some(if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
+        write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
    vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs.starts_with("visual"){&model}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},

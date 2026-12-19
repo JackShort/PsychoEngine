@@ -66,13 +66,15 @@ impl Scene {
     }
     pub(super) fn upload(&mut self, q: &Queue, f: &Frame, r: &Persistent) {
         self.mapped = r.local.plan.entries.iter().any(|v| v.valid);
-        self.counts = [f.counts[1], f.counts[2], f.settings[0], 0];
+        // Extensions read the first 64 lamps through the fixed grid.
+        let lamps = f.counts[2].min(crate::lighting::clusters::TILE_LAMPS as u32);
+        self.counts = [f.counts[1], lamps, f.settings[0], 0];
         let data = Metadata {
             near: f.sun_near,
             far: f.sun_far,
             pitch: vec4(f.grade.z, f.grade.w, f.domain.x, f.domain.y),
             counts: self.counts,
-            slots: f.shadow_slots,
+            slots: std::array::from_fn(|i| f.shadow_slots[0][i]),
             clip: f.shadow_clip,
             shadow_pitch: f.shadow_pitch,
         };

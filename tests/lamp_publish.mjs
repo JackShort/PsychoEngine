@@ -91,9 +91,11 @@ for(const name of ['standard','compact','film']){
   check.equal(full.lights[1].plugin,'violet')
   check.equal(full.lights[1].lightId,9)
   check.deepEqual(full.lights.slice(2).map(x=>x.lightId),Array.from({length:15},(_,i)=>i+1))
-  check.equal(full.published.tiled,8)
+  // One light cluster cell holds every admitted row in both profiles,
+  // where the earlier eight-light tile refused half of them.
+  check.equal(full.published.tiled,16)
   check.equal(full.published.rows.filter(r=>r.status==='capacity').length,2)
-  check(full.published.rows.some(r=>r.status==='tileLimit'))
+  check(!full.published.rows.some(r=>r.status==='tileLimit'))
   check.deepEqual(seek.lights,mid.lights)
   check.equal(seek.digest,mid.digest)
   check(warm.rgb[0]>warm.rgb[2]*2&&warm.rgb[0]>clear.rgb[0]+.1)
