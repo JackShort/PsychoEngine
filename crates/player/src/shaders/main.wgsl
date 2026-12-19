@@ -632,6 +632,13 @@ fn gloss_pair(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,tight:f32,broad:f32)->vec3f{
     return mix(specular(n,v,l,f0,broad),specular(n,v,l,f0,tight),.85);
 }
 struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
+// A lamp's highlight. Area and sphere sources move it to their point
+// nearest the reflected ray and widen it by their size (area.wgsl).
+fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
+   if sample.kind==0u{return sample.radiance*specular(n,v,sample.wi,f0,rough);}
+   let g=area_glint(lights[lamp],p,reflect(-v,n),rough);
+   return sample.radiance*specular(n,v,g.l,f0,rough)*g.scale;
+}
 // Light from the lamps around a point, for every family in one walk. The
 // shadow lookup is the larger part of a surface shader, and each place that
 // asks for it is compiled in again, which slows surfaces that never go there.
@@ -657,13 +664,13 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
       }
       if flesh{
          lit.surface.diffuse+=sample.radiance*flesh_diffuse(s,sample.wi);
-         if dot(sample.wi,n)>0.{lit.surface.glossy+=sample.radiance*gloss_pair(n,v,sample.wi,f0,tight,broad);}
+         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad),lamp_gloss(lamp,sample,p,n,v,f0,tight),.85);}
          continue;
       }
       let facing=select(sample.cosine,dot(sample.wi,n),hair);
       if facing>0.{
          lit.surface.diffuse+=sample.radiance*facing;
-         lit.surface.glossy+=sample.radiance*specular(n,v,sample.wi,f0,rough);
+         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough);
       }
       if hair{
          let strand=fibre(axis,v,sample.wi,pigment,layer.reflectance,layer.rough,thin);

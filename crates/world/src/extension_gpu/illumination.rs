@@ -16,7 +16,9 @@ pub const NATIVE_LOCAL: &str = concat!(
 pub const NATIVE_SUN: &str = concat!(
     include_str!("illumination/sun.wgsl"),
     "\n",
-    include_str!("../../../player/src/shaders/light.wgsl")
+    include_str!("../../../player/src/shaders/light.wgsl"),
+    "\n",
+    include_str!("../../../player/src/shaders/area.wgsl")
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
