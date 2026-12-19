@@ -114,7 +114,7 @@ impl<'a> Collider<'a> {
             Shape::Mesh { .. } => self
                 .tree
                 .expect("validated mesh index")
-                .bounds
+                .bounds()
                 .transform(self.q, self.p),
             Shape::Sphere { radius } => Bounds::point(self.p).grow(f64::from(*radius)),
             Shape::Capsule {
@@ -208,6 +208,9 @@ impl<'a> Collider<'a> {
         let swept = b.union(b.translated(d));
         if w == V::ZERO {
             swept
+        } else if let (Shape::Mesh { .. }, Some(tree)) = (self.shape, self.tree) {
+            // Only a kinematic mesh turns. No vertex moves further than this.
+            swept.grow((w.length() * tree.radius).min(2. * tree.radius))
         } else {
             swept.grow(self.angular_travel(w).min(2. * self.angular_radius()))
         }
@@ -823,7 +826,143 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
     None
 }
 
+/// A cast against a mesh. A static mesh is fixed. A kinematic mesh that
+/// only translates is fixed in its own frame, so the other body takes the
+/// relative motion there and the hit point rides back with the mesh.
 fn cast_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+    if b.spin != V::ZERO {
+        return cast_turning_mesh(a, b, flip, accept);
+    }
+    if b.travel == V::ZERO {
+        return cast_fixed_mesh(a, b, flip, accept);
+    }
+    let carry = b.travel;
+    let lift = move |hit: Cast| Cast {
+        contact: Contact {
+            p: hit.contact.p + carry * hit.fraction,
+            ..hit.contact
+        },
+        ..hit
+    };
+    let relative = Motion {
+        travel: a.travel - carry,
+        ..a
+    };
+    cast_fixed_mesh(relative, Motion::still(b.collider), flip, &|hit| accept(lift(hit))).map(lift)
+}
+
+fn better(hit: Cast, best: Option<Cast>) -> bool {
+    best.is_none_or(|old| {
+        hit.fraction < old.fraction
+            || (hit.fraction == old.fraction && hit.contact.gap < old.contact.gap)
+    })
+}
+
+/// A turning kinematic mesh. Each candidate triangle rides with the mesh
+/// while the pair advances conservatively on its separation.
+fn cast_turning_mesh(
+    a: Motion,
+    b: Motion,
+    flip: bool,
+    accept: &impl Fn(Cast) -> bool,
+) -> Option<Cast> {
+    let Shape::Mesh {
+        vertices,
+        triangles,
+    } = b.collider.shape
+    else {
+        unreachable!("a mesh motion")
+    };
+    let tree = b.collider.tree.expect("validated mesh index");
+    // Every point of the mesh stays this close to where it started.
+    let radius = tree.radius + b.center.length();
+    let reach = b.travel.length() + (b.spin.length() * radius).min(2. * radius);
+    let filter = a.bounds().grow(reach + CAST_EPS);
+    let inv = b.collider.q.conjugate();
+    let local = filter
+        .transform(inv, -(inv * b.collider.p))
+        .grow(CAST_EPS);
+    let mut best: Option<Cast> = None;
+    tree.visit(local, &mut |index| {
+        let corners = triangles[index].map(|i| vec(vertices[usize::from(i)]));
+        let start = corners.map(|v| b.collider.p + b.collider.q * v);
+        if !Bounds::point(start[0])
+            .with(start[1])
+            .with(start[2])
+            .intersects(filter)
+        {
+            return;
+        }
+        if let Some(hit) = cast_carried(a, b, corners) {
+            let hit = if flip {
+                Cast {
+                    contact: hit.contact.flipped(),
+                    ..hit
+                }
+            } else {
+                hit
+            };
+            if accept(hit) && better(hit, best) {
+                best = Some(hit);
+            }
+        }
+    });
+    best
+}
+
+/// Conservative advancement against one triangle given in the local frame
+/// of a turning mesh. Three bounds on the closing speed hold: along the
+/// current normal, in the frame turning with a and in the frame turning
+/// with the mesh. The least of them sets each step.
+fn cast_carried(a: Motion, b: Motion, corners: [V; 3]) -> Option<Cast> {
+    let relative = a.travel - b.travel;
+    let spin_a = a.angular_bound();
+    let radius = corners
+        .iter()
+        .map(|&v| v.distance(b.center))
+        .fold(0., f64::max);
+    let turn = b.spin.length() * radius;
+    let mut fraction = 0.;
+    for _ in 0..128 {
+        let m = b.at(fraction);
+        let points = corners.map(|v| m.p + m.q * v);
+        let mut c = separation(a.at(fraction).primitive(), Primitive::Poly(Poly::Tri(points)));
+        if c.gap <= CAST_EPS {
+            // A zero-radius ray can land exactly in the triangle plane.
+            let pivot = b.pivot() + b.travel * fraction;
+            let carried = b.travel + b.spin.cross(c.p - pivot);
+            if fraction > 0. && c.n.dot(a.travel - carried) > 0. {
+                c.n = -c.n;
+            }
+            return Some(Cast {
+                contact: c,
+                fraction,
+            });
+        }
+        let mut approach = -c.n.dot(relative) + a.projected(spin_a, c.n) + b.spin.cross(c.n).length() * radius;
+        if spin_a > 0. {
+            let center = a.pivot() + a.travel * fraction;
+            let speed = points
+                .into_iter()
+                .map(|p| a.spin.cross(p - center).length_squared())
+                .fold(0., f64::max)
+                .sqrt();
+            approach = approach.min(relative.length() + speed + turn);
+        }
+        approach = approach.min(b.orbit(a, fraction, None));
+        if approach < EPS {
+            return None;
+        }
+        let next = fraction + c.gap / approach;
+        if next > 1. + EPS {
+            return None;
+        }
+        fraction = next.min(1.);
+    }
+    None
+}
+
+fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
     let mut best: Option<Cast> = None;
     b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
         if let Some(hit) = cast_convex(a, b, Some(triangle)) {

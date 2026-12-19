@@ -94,7 +94,7 @@ pub enum Shape {
     },
     /// Disjoint filled convex, cylinder or cone pieces in the common body frame.
     Compound { parts: Vec<Shape> },
-    /// Local-space triangle soup for static bodies.
+    /// Local-space triangle soup for static and kinematic bodies.
     Mesh {
         vertices: Vec<[f32; 3]>,
         triangles: Vec<[u16; 3]>,
@@ -226,8 +226,10 @@ impl Body {
             if self.kind!=BodyKind::Dynamic {return Err("Only dynamic bodies can override mass properties".into())}
             MassProperties::of(self).validate()?;
         }
-        if matches!(self.shape, Shape::Mesh { .. }) && self.kind != BodyKind::Static {
-            return Err("Mesh collision shapes require a static body".into());
+        // A triangle soup has no interior, so it has no mass properties,
+        // buoyancy or penetration depth to drive a dynamic response.
+        if matches!(self.shape, Shape::Mesh { .. }) && self.kind == BodyKind::Dynamic {
+            return Err("Mesh collision shapes require a static or kinematic body".into());
         }
         if self.layer == 0
             || !(0.001..=1.0e6).contains(&self.mass)

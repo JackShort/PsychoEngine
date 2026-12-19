@@ -1,4 +1,4 @@
-//! Local-space acceleration for simplified static meshes. The immutable shape
+//! Local-space acceleration for static and kinematic meshes. The immutable shape
 //! and its index are shared across snapshots and staged ticks. Only the authored
 //! body is serialized, compared or hashed.
 use super::geometry::Bounds;
@@ -40,7 +40,15 @@ impl SharedBody {
                     (i, bounds)
                 })
                 .collect::<Vec<_>>();
-            Some(MeshTree::build(&mut leaves))
+            let radius = vertices
+                .iter()
+                .map(|&v| vec(v).length_squared())
+                .fold(0., f64::max)
+                .sqrt();
+            Some(MeshTree {
+                root: Node::build(&mut leaves),
+                radius,
+            })
         } else {
             None
         };
@@ -89,17 +97,34 @@ impl<'de> Deserialize<'de> for SharedBody {
 
 #[derive(Debug)]
 pub(super) struct MeshTree {
-    pub bounds: Bounds,
+    root: Node,
+    /// Greatest distance of a vertex from the local origin. A turning
+    /// kinematic mesh moves no point further than its spin times this.
+    pub radius: f64,
+}
+
+impl MeshTree {
+    pub fn bounds(&self) -> Bounds {
+        self.root.bounds
+    }
+    pub fn visit(&self, bounds: Bounds, visit: &mut impl FnMut(usize)) {
+        self.root.visit(bounds, visit)
+    }
+}
+
+#[derive(Debug)]
+struct Node {
+    bounds: Bounds,
     contents: Contents,
 }
 
 #[derive(Debug)]
 enum Contents {
     Leaf(Vec<usize>),
-    Branches(Box<[MeshTree; 2]>),
+    Branches(Box<[Node; 2]>),
 }
 
-impl MeshTree {
+impl Node {
     fn build(items: &mut [(usize, Bounds)]) -> Self {
         let bounds = items.iter().fold(items[0].1, |b, (_, v)| b.union(*v));
         let contents = if items.len() <= 8 {
@@ -120,7 +145,7 @@ impl MeshTree {
         };
         Self { bounds, contents }
     }
-    pub fn visit(&self, bounds: Bounds, visit: &mut impl FnMut(usize)) {
+    fn visit(&self, bounds: Bounds, visit: &mut impl FnMut(usize)) {
         if !self.bounds.intersects(bounds) {
             return;
         }
@@ -133,3 +158,7 @@ impl MeshTree {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "moving_mesh_tests.rs"]
+mod tests;

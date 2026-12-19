@@ -234,7 +234,7 @@ impl Rigid<'_> {
                     }
                 }
             }
-            Shape::Mesh { .. } => {} // static only
+            Shape::Mesh { .. } => {} // never dynamic
         }
         let mut water = vessel.forces;
         if let Some(s) = field.fall(self.origin().as_vec3(), Some(self.id))

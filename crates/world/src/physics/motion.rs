@@ -203,6 +203,9 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
             if body.kind != BodyKind::Kinematic || body.sensor {
                 return Err("Character movement needs a solid kinematic body".into());
             }
+            if matches!(body.shape, Shape::Mesh { .. }) {
+                return Err("Character movement cannot sweep a mesh. Use a primitive, convex, compound, cylinder or cone shape".into());
+            }
             request.validate()?;
             checkpoint::movement(&mut request);
             // A scripted rotation arrives as a kinematic target before the
