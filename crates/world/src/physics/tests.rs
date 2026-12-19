@@ -42,6 +42,12 @@ fn mesh() -> Shape {
 fn put(w: &mut Physics, id: &str, b: Body, p: [f32; 3]) {
     w.insert(id, &b, p, IDENTITY).unwrap();
 }
+/// The contact thread count is set for the whole process. Tests that set it
+/// take turns, so each one runs at the counts it names.
+static THREAD_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn thread_turn() -> std::sync::MutexGuard<'static, ()> {
+    THREAD_COUNT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 fn near(a: f32, b: f32, tol: f32) {
     assert!((a - b).abs() <= tol, "{a} != {b} (tolerance {tol})");
 }

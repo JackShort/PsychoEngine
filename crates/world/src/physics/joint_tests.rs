@@ -467,6 +467,47 @@ fn every_joint_kind_replays_and_restores_identically() {
     assert!(serde_json::to_string(&w).unwrap().contains("jointImpulses"));
 }
 
+/// The mechanism beside a heap of crates, enough contact work for several
+/// worker threads. The swinging door reaches the heap, so contacts found on
+/// workers feed the joints.
+#[test]
+fn every_joint_kind_ignores_the_contact_thread_count() {
+    let _turn = thread_turn();
+    let terrain = Terrain::default();
+    let run_with = |threads: usize| {
+        crate::physics::set_threads(threads);
+        let mut w = mechanism(false);
+        for i in 0..48 {
+            let (column, level) = (i / 3, (i % 3) as f32);
+            let at = [-1.6 + (column % 8) as f32 * 0.26, 0.32 + level * 0.25, -0.75 + (column / 8) as f32 * 0.3];
+            put(&mut w, &format!("heap{i:02}"), body(cube(0.12, 0.12, 0.12)), at);
+        }
+        let mut digests = vec![];
+        for tick in 1..=300u32 {
+            if tick % 41 == 7 {
+                let bits = crate::mix(0x7ead ^ tick);
+                let id = ["door", "car", "hand", "heap40", "crate"][(bits % 5) as usize];
+                let impulse = [(bits >> 8 & 255) as f32 / 64. - 2., 0.5, (bits >> 16 & 255) as f32 / 64. - 2.];
+                w.apply(id, BodyAction::Impulse(impulse)).unwrap();
+            }
+            run(&mut w, &terrain, 1);
+            if tick % 50 == 0 {
+                digests.push(crate::fingerprint(&w));
+            }
+        }
+        digests
+    };
+    let splits = || crate::physics::solver::SPLITS.with(|n| n.get());
+    let single = run_with(1);
+    assert_eq!(splits(), 0);
+    for threads in [2, 3, 8] {
+        let before = splits();
+        assert_eq!(run_with(threads), single, "{threads} threads diverged");
+        assert!(splits() - before > 50, "{threads} threads split only {} passes", splits() - before);
+    }
+    crate::physics::set_threads(0);
+}
+
 #[test]
 fn joint_validation_and_serialized_compatibility() {
     let reject = |kind: JointKind| {

@@ -345,6 +345,7 @@ fn crowd() -> Physics {
 
 #[test]
 fn thread_count_never_changes_a_result() {
+    let _turn = thread_turn();
     let terrain = flat();
     let run_with = |threads: usize| {
         crate::physics::set_threads(threads);

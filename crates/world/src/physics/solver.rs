@@ -399,9 +399,19 @@ struct Witnessed {
     patch: Patch,
 }
 
-/// Fewest moved pairs worth a worker thread of their own.
-const WORKER_PAIRS: usize = 256;
+/// Least contact generation worth a worker thread of its own, counted in
+/// round pairs. Tests use a small share so a few bodies reach many workers.
+const WORKER_LOAD: usize = if cfg!(test) { 64 } else { 4096 };
+/// A pair involving a box, hull, mesh or compound costs about this many
+/// pairs of spheres and capsules.
+const POLYHEDRAL: usize = 16;
 static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Contact passes this thread split between workers, so a test can show
+    /// that it reached the parallel path.
+    pub(super) static SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Set how many threads may generate contacts, for every world in the
 /// process. Zero, the default, uses the machine's cores up to eight. The
@@ -596,9 +606,20 @@ impl<'a> Scene<'a> {
     /// Fill in the patches listed in `fresh`. Each is a pure function of
     /// its two poses, so the split between threads cannot show in the result.
     fn examine(&self, bodies: &[Rigid], patches: &mut [Witnessed], fresh: &[usize]) {
-        let workers = threads().min(fresh.len() / WORKER_PAIRS);
+        // The load decides only how the work is split, never what it yields.
+        let round = |k: usize| matches!(bodies[k].body.shape, Shape::Sphere { .. } | Shape::Capsule { .. });
+        let load = fresh
+            .iter()
+            .map(|&k| {
+                let (i, j) = patches[k].pair;
+                if round(i) && (j == bodies.len() - 1 || round(j)) { 1 } else { POLYHEDRAL }
+            })
+            .sum::<usize>();
+        let workers = threads().min(load / WORKER_LOAD);
         #[cfg(not(target_arch = "wasm32"))]
         if workers > 1 {
+            #[cfg(test)]
+            SPLITS.with(|n| n.set(n.get() + 1));
             let size = fresh.len().div_ceil(workers);
             let pairs = &*patches;
             let work = |chunk: &[usize]| chunk.iter().map(|&k| self.patch(bodies, pairs[k].pair)).collect::<Vec<_>>();
