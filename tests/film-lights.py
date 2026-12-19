@@ -325,7 +325,8 @@ def compare(c,old,new,project,settings,game):
         record["exposure"]=same_exposure(c,old,new,i,b)
         if not game and i<4:
             [practical]=[v for v in last["sources"] if v["id"]=="practical"]
-            assert len(last["sources"])==11
+            # The practical, the 32 lamps of the full cell and two fixtures.
+            assert len(last["sources"])==35
             record["practical"]=practical["intensity"]
             maps=last["shadows"]
             expected=6 if practical["intensity"]>0 else 0
