@@ -6,7 +6,7 @@ use crate::audio::{
     mixer::{Library, Mixer, Prefs, audio_config},
 };
 use crate::bundle::{Bundle, Res};
-use crate::input::{ActionQueue, Binding, Pad, PadAdapter, round3};
+use crate::input::{ActionQueue, Binding, Haptics, Pad, PadHub, round3};
 use crate::pacing::{Cadence, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, Runtime, Size};
 use crate::storage::{Saves, Store};
@@ -180,8 +180,10 @@ pub struct Platform {
     errors: VecDeque<String>,
     level_metrics: VecDeque<Value>,
     input: ActionQueue,
-    pads: PadAdapter,
-    pub pad: Option<Pad>,
+    /// Every connected controller, as the window host last read them.
+    pub pads: Vec<Pad>,
+    pub hub: PadHub,
+    haptics: Haptics,
     binding_state: Map<String, Value>,
     focused: bool,
     hidden: bool,
@@ -235,6 +237,7 @@ impl Platform {
         let id = bundle.manifest["project"].as_str().unwrap_or("game").to_string();
         let data = crate::storage::data_dir(&id, options.data.as_deref());
         let store = Store::new(&data);
+        let haptics = store.get("game.input.haptics").as_deref() != Some("off");
         let preferred = options.profile.or_else(|| store.get("game.renderer.profile"));
         let logical_width = window.inner_size().width as f64 / window.scale_factor();
         let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
@@ -290,6 +293,8 @@ impl Platform {
         }
         let settings = json!({"locale":"","theme":"","scale":1,"textScale":1,"variables":{},"reducedMotion":false});
         let axes = Binding::list(&controls);
+        let mut hub = PadHub::default();
+        hub.configure(&controls["players"], &mut ActionQueue::default());
         Ok(Self {
             runtime,
             store,
@@ -340,8 +345,9 @@ impl Platform {
             errors: VecDeque::new(),
             level_metrics: VecDeque::new(),
             input: ActionQueue::default(),
-            pads: PadAdapter::default(),
-            pad: None,
+            pads: vec![],
+            hub,
+            haptics: Haptics::new(haptics),
             binding_state,
             focused: true,
             hidden: false,
@@ -414,11 +420,12 @@ impl Platform {
         self.aim = [0.; 2];
         self.pending.clear();
         self.pending_count = 0;
-        self.pads.reset();
+        self.hub.reset();
         self.sent_controls.clear();
     }
     fn bind(&mut self, mapping: Value) {
         self.axes = Binding::list(&mapping);
+        self.hub.configure(&mapping["players"], &mut self.input);
         self.controls = mapping;
         self.reset_input();
     }
@@ -447,6 +454,7 @@ impl Platform {
         }
         if next != "playing" {
             self.cursor.release();
+            self.hub.stop();
         }
         self.reset_presentation(None);
         self.binding_state.remove("listening");
@@ -587,6 +595,13 @@ impl Platform {
                     self.view.size.scale = self.resolution.scale;
                     let _ = self.store.set("game.renderer.resolution", &text(&d["scale"]));
                 }
+            }
+            "haptics" => {
+                self.haptics.enabled = d["enabled"] != false;
+                if !self.haptics.enabled {
+                    self.hub.stop();
+                }
+                let _ = self.store.set("game.input.haptics", if self.haptics.enabled { "on" } else { "off" });
             }
             "cursor" => {
                 let wanted = d["mode"].as_str().unwrap_or_default();
@@ -825,10 +840,15 @@ impl Platform {
         }
     }
     fn poll_devices(&mut self) -> Map<String, Value> {
-        let pad = self.pad.clone().filter(|_| self.focused);
+        // Every connected controller is polled. An unfocused window sees none,
+        // which releases whatever they held.
+        let list = if self.focused { std::mem::take(&mut self.pads) } else { vec![] };
         let menu = self.phase != "playing" || truthy(&self.feedback["modal"]) || truthy(&self.feedback["editing"]);
         let mut routed = vec![];
-        let mut analog = self.pads.poll(pad.as_ref(), &self.controls, &self.axes, menu, &mut self.input, |key| routed.push(key));
+        let (mut analog, _) = self.hub.poll(&list, &self.controls, &self.axes, menu, &mut self.input, |key| routed.push(key));
+        if self.focused {
+            self.pads = list;
+        }
         for key in routed {
             self.route(json!({"type":"gamepad","key":key}));
         }
@@ -1003,6 +1023,7 @@ impl Platform {
             self.change("paused");
         }
         self.cursor.release();
+        self.hub.stop();
         self.focused = false;
         self.binding_state.remove("listening");
         self.device(json!({"kind":"blur","owner":"platform"}));
@@ -1030,10 +1051,14 @@ impl Platform {
         self.reset_presentation(None);
         self.measure();
     }
-    pub fn pad_lost(&mut self) {
-        self.device(json!({"kind":"disconnect","source":"pad","owner":"platform"}));
-        self.pads.detach(&mut self.input);
-        self.pad = None;
+    /// The controllers the window host reads. One that is gone releases
+    /// only what it held.
+    pub fn set_pads(&mut self, list: Vec<Pad>) {
+        for gone in self.pads.iter().map(|p| p.index).filter(|i| !list.iter().any(|p| p.index == *i)).collect::<Vec<_>>() {
+            self.device(json!({"kind":"disconnect","source":"pad","owner":"platform","index":gone}));
+            self.hub.drop_pad(gone, &mut self.input);
+        }
+        self.pads = list;
     }
 
     fn feedback_received(&mut self, packet: Option<Value>, list: &[Value]) {
@@ -1107,6 +1132,8 @@ impl Platform {
                     }
                     self.mixer.update(tick, &state);
                     self.mixer.events(&events, tick);
+                    let live = self.phase == "playing" && self.focused && !self.hidden;
+                    self.haptics.events(&mut self.hub, &events, tick as u64, live, all);
                 }
                 Event::Notice { text, reason } => self.note(if reason.is_empty() { text } else { reason }),
                 Event::Level(metrics) => sample(&mut self.level_metrics, metrics, 48),
@@ -1311,7 +1338,7 @@ impl Platform {
         };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
-        input.extend(json!({"cursor":self.cursor.read(),"padConnected":self.pads.id.is_some(),"trace":self.action_trace,"devices":self.device_trace,
+        input.extend(json!({"cursor":self.cursor.read(),"padConnected":self.hub.connected(),"pads":self.hub.inspect(),"haptics":self.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
             "levels":self.last_input,"dropped":self.input.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
         json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,

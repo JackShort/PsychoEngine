@@ -160,14 +160,17 @@ pub fn radial(x: f64, y: f64, deadzone: f64) -> (f64, f64) {
 /// D-pad right, then the left and right sticks with down and right positive.
 #[derive(Clone, Default, PartialEq)]
 pub struct Pad {
+    /// The device's slot, like the browser's `Gamepad.index`.
+    pub index: usize,
     pub id: String,
     pub buttons: [f64; 16],
     pub axes: [f64; 4],
+    /// Whether the device has a rumble motor the player can drive.
+    pub rumble: bool,
 }
 
 /// Each controller must pass through neutral after attachment, a focus
 /// change, or leaving a modal UI.
-#[derive(Default)]
 pub struct PadAdapter {
     pub id: Option<String>,
     pressed: [bool; 16],
@@ -175,14 +178,39 @@ pub struct PadAdapter {
     neutral: [bool; 2],
     mapped: BTreeMap<usize, Binding>,
     menu: Option<bool>,
+    /// Prefixes this controller's entries in the shared queue.
+    source: String,
+    /// Renames every action and stick to the local seat the controller owns.
+    pub suffix: String,
+    pub used: bool,
+}
+impl Default for PadAdapter {
+    fn default() -> Self {
+        Self::new("pad", "")
+    }
 }
 impl PadAdapter {
+    pub fn new(source: &str, suffix: &str) -> Self {
+        Self {
+            id: None,
+            pressed: [false; 16],
+            blocked: HashSet::new(),
+            neutral: [false; 2],
+            mapped: BTreeMap::new(),
+            menu: None,
+            source: source.into(),
+            suffix: suffix.into(),
+            used: false,
+        }
+    }
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let (source, suffix, used) = (std::mem::take(&mut self.source), std::mem::take(&mut self.suffix), self.used);
+        *self = Self::new(&source, &suffix);
+        self.used = used;
     }
     pub fn detach(&mut self, queue: &mut ActionQueue) {
         for (index, binding) in std::mem::take(&mut self.mapped) {
-            queue.set(&format!("pad{index}"), &binding, false);
+            queue.set(&format!("{}{index}", self.source), &binding, false);
         }
         self.reset();
     }
@@ -220,7 +248,16 @@ impl PadAdapter {
                 continue;
             }
             self.pressed[i] = down;
-            let action = bindings.iter().find(|b| b.button == Some(i as u32));
+            if down {
+                self.used = true;
+            }
+            let action = bindings.iter().find(|b| b.button == Some(i as u32)).map(|b| {
+                if self.suffix.is_empty() {
+                    return b.clone();
+                }
+                let id = format!("{}{}", b.id, self.suffix);
+                Binding { reference: format!("{id}{}", if b.sign < 0. { '-' } else { '+' }), id, ..b.clone() }
+            });
             let key = match i {
                 0 => Some("Accept"),
                 1 => Some("Back"),
@@ -237,9 +274,9 @@ impl PadAdapter {
             };
             match (action, key) {
                 (Some(action), _) if !menu => {
-                    queue.set(&format!("pad{i}"), action, down);
+                    queue.set(&format!("{}{i}", self.source), &action, down);
                     if down {
-                        self.mapped.insert(i, action.clone());
+                        self.mapped.insert(i, action);
                     } else {
                         self.mapped.remove(&i);
                     }
@@ -261,12 +298,307 @@ impl PadAdapter {
                 if !self.neutral[offset / 2] {
                     continue;
                 }
+                if x != 0. || y != 0. {
+                    self.used = true;
+                }
                 let invert = base == "look" && controls["invertY"] == true;
-                analog.insert(format!("{base}X"), x);
-                analog.insert(format!("{base}Y"), if invert { y } else { -y });
+                analog.insert(format!("{base}X{}", self.suffix), x);
+                analog.insert(format!("{base}Y{}", self.suffix), if invert { y } else { -y });
             }
         }
         analog
+    }
+}
+
+/// One rumble request for one controller, which the window host plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pulse {
+    pub index: usize,
+    pub strong: f64,
+    pub weak: f64,
+    pub ms: u32,
+}
+pub const LOCAL_SEATS: usize = 4;
+struct Slot {
+    index: usize,
+    name: String,
+    seat: Option<usize>,
+    armed: bool,
+    adapter: PadAdapter,
+    rumble: bool,
+}
+/// Every connected controller, keyed by its index. With one local seat all
+/// of them drive the same actions, so plugging in a second pad or swapping
+/// pads needs no menu. With several seats a controller claims one on its
+/// first press and keeps it. A seat stays reserved for its controller across
+/// an unplug, and only a different controller pressing with no free seat
+/// takes it.
+pub struct PadHub {
+    slots: BTreeMap<usize, Slot>,
+    reserved: BTreeMap<usize, String>,
+    suffixes: Vec<String>,
+    changes: VecDeque<Value>,
+    played: u32,
+    unsupported: u32,
+    /// Rumble the host has yet to play, and whether to stop what plays.
+    pub pulses: Vec<Pulse>,
+    pub stopped: bool,
+}
+impl Default for PadHub {
+    fn default() -> Self {
+        Self { slots: BTreeMap::new(), reserved: BTreeMap::new(), suffixes: vec![String::new()], changes: VecDeque::new(), played: 0, unsupported: 0, pulses: vec![], stopped: false }
+    }
+}
+impl PadHub {
+    /// One suffix per local seat. Seat 0 is the keyboard's and uses plain names.
+    pub fn configure(&mut self, suffixes: &Value, queue: &mut ActionQueue) {
+        let mut list: Vec<String> = suffixes.as_array().into_iter().flatten().take(LOCAL_SEATS).map(|s| s.as_str().map_or_else(|| s.to_string(), String::from)).collect();
+        if list.is_empty() {
+            list.push(String::new());
+        }
+        if list == self.suffixes {
+            return;
+        }
+        self.detach(queue);
+        self.suffixes = list;
+        self.reserved.clear();
+        let single = self.suffixes.len() == 1;
+        for slot in self.slots.values_mut() {
+            Self::seat(&self.suffixes, slot, single.then_some(0));
+        }
+    }
+    pub fn seats(&self) -> usize {
+        self.suffixes.len()
+    }
+    pub fn connected(&self) -> bool {
+        !self.slots.is_empty()
+    }
+    /// Forget transient button state. Seats and reservations survive a pause.
+    pub fn reset(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.adapter.reset();
+        }
+    }
+    pub fn detach(&mut self, queue: &mut ActionQueue) {
+        for slot in self.slots.values_mut() {
+            slot.adapter.detach(queue);
+        }
+    }
+    fn note(&mut self, kind: &str, index: usize) {
+        let Some(slot) = self.slots.get(&index) else { return };
+        if self.changes.len() >= 32 {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(json!({"kind":kind,"index":slot.index,"id":slot.name,"seat":slot.seat}));
+    }
+    fn seat(suffixes: &[String], slot: &mut Slot, seat: Option<usize>) {
+        slot.seat = seat;
+        slot.adapter.suffix = seat.map_or_else(String::new, |s| suffixes[s].clone());
+        slot.adapter.reset();
+    }
+    fn taken(&self, seat: usize) -> bool {
+        self.slots.values().any(|s| s.seat == Some(seat))
+    }
+    /// Controllers fill the seats beside the keyboard first, then share seat 0.
+    fn claim(&mut self, index: usize) -> bool {
+        let name = self.slots[&index].name.clone();
+        let open: Vec<usize> = (1..self.seats()).chain([0]).filter(|i| !self.taken(*i)).collect();
+        let seat = open
+            .iter()
+            .find(|i| self.reserved.get(i) == Some(&name))
+            .or_else(|| open.iter().find(|i| !self.reserved.contains_key(i)))
+            .or(open.first())
+            .copied();
+        let Some(seat) = seat else { return false };
+        self.reserved.remove(&seat);
+        let suffixes = self.suffixes.clone();
+        Self::seat(&suffixes, self.slots.get_mut(&index).unwrap(), Some(seat));
+        self.note("join", index);
+        true
+    }
+    pub fn drop_pad(&mut self, index: usize, queue: &mut ActionQueue) -> bool {
+        if !self.slots.contains_key(&index) {
+            return false;
+        }
+        self.note("disconnect", index);
+        let mut slot = self.slots.remove(&index).unwrap();
+        slot.adapter.detach(queue);
+        if let (Some(seat), true) = (slot.seat, self.seats() > 1) {
+            self.reserved.insert(seat, slot.name);
+        }
+        true
+    }
+    /// Poll every controller. Returns the analog levels, each axis taking the
+    /// largest deflection, and the indices of controllers that went away.
+    pub fn poll(
+        &mut self,
+        list: &[Pad],
+        controls: &Value,
+        bindings: &[Binding],
+        menu: bool,
+        queue: &mut ActionQueue,
+        mut route: impl FnMut(&'static str),
+    ) -> (BTreeMap<String, f64>, Vec<usize>) {
+        let mut analog: BTreeMap<String, f64> = BTreeMap::new();
+        let mut present = HashSet::new();
+        let trigger = controls["trigger"].as_f64().unwrap_or(0.5);
+        for pad in list {
+            if !present.insert(pad.index) {
+                continue;
+            }
+            if self.slots.get(&pad.index).is_some_and(|s| s.name != pad.id) {
+                self.drop_pad(pad.index, queue);
+            }
+            if !self.slots.contains_key(&pad.index) {
+                // The first controller keeps the historical source names.
+                let source = if pad.index == 0 { "pad".to_string() } else { format!("pad{}.", pad.index) };
+                self.slots.insert(pad.index, Slot { index: pad.index, name: pad.id.clone(), seat: None, armed: false, adapter: PadAdapter::new(&source, ""), rumble: pad.rumble });
+                self.note("connect", pad.index);
+                if self.seats() == 1 {
+                    let suffixes = self.suffixes.clone();
+                    Self::seat(&suffixes, self.slots.get_mut(&pad.index).unwrap(), Some(0));
+                } else {
+                    // A returning controller resumes its own seat without a press.
+                    let mine = self.reserved.iter().find(|(seat, name)| **name == pad.id && !self.taken(**seat)).map(|(seat, _)| *seat);
+                    if let Some(seat) = mine {
+                        self.reserved.remove(&seat);
+                        let suffixes = self.suffixes.clone();
+                        Self::seat(&suffixes, self.slots.get_mut(&pad.index).unwrap(), Some(seat));
+                        self.note("rejoin", pad.index);
+                    }
+                }
+            }
+            let slot = self.slots.get_mut(&pad.index).unwrap();
+            slot.rumble = pad.rumble;
+            if slot.seat.is_none() {
+                // Wait for a release, so a button held while plugging in cannot join.
+                let held = pad.buttons.iter().any(|b| *b > 0. && *b >= trigger.min(1.));
+                if !held {
+                    slot.armed = true;
+                } else if slot.armed {
+                    slot.armed = false;
+                    self.claim(pad.index);
+                }
+                if self.slots[&pad.index].seat.is_none() {
+                    continue;
+                }
+            }
+            let slot = self.slots.get_mut(&pad.index).unwrap();
+            let sample = slot.adapter.poll(Some(pad), controls, bindings, menu, queue, &mut route);
+            for (k, v) in sample {
+                let level = analog.entry(k).or_insert(0.);
+                if v.abs() > level.abs() {
+                    *level = v;
+                }
+            }
+        }
+        let gone: Vec<usize> = self.slots.keys().copied().filter(|i| !present.contains(i)).collect();
+        for index in &gone {
+            self.drop_pad(*index, queue);
+        }
+        (analog, gone)
+    }
+    /// Reach the controllers of one seat, or all of them. A controller that
+    /// was never touched stays still when every pad shares the single seat.
+    pub fn rumble(&mut self, seat: Option<usize>, strong: f64, weak: f64, ticks: f64) -> u32 {
+        let ms = ((ticks.clamp(1., 300.) * 1000. / 60.) + 0.5).floor() as u32;
+        let level = |v: f64| if v.is_finite() { v.clamp(0., 1.) } else { 0. };
+        let single = self.seats() == 1;
+        let mut reached = 0;
+        for slot in self.slots.values() {
+            if slot.seat.is_none() || (seat.is_some() && slot.seat != seat) || (single && !slot.adapter.used) {
+                continue;
+            }
+            if slot.rumble {
+                self.pulses.push(Pulse { index: slot.index, strong: level(strong), weak: level(weak), ms });
+                reached += 1;
+                self.played += 1;
+            } else {
+                self.unsupported += 1;
+            }
+        }
+        reached
+    }
+    pub fn stop(&mut self) {
+        self.pulses.clear();
+        self.stopped = true;
+    }
+    pub fn inspect(&self) -> Value {
+        json!({"seats":self.seats(),"played":self.played,"unsupported":self.unsupported,"changes":self.changes,
+            "reserved":self.reserved.iter().map(|(k,v)|(k.to_string(),json!(v))).collect::<Map<String,Value>>(),
+            "pads":self.slots.values().map(|s|json!({"index":s.index,"id":s.name,"seat":s.seat,"used":s.adapter.used,"rumble":s.rumble})).collect::<Vec<_>>()})
+    }
+}
+
+/// `haptic` events are cues for the present moment only. A replay, a seek, a
+/// restore or a late batch must never shake a controller.
+pub struct Haptics {
+    pub enabled: bool,
+    seen: VecDeque<String>,
+    delivered: u32,
+    late: u32,
+    muted: u32,
+    invalid: u32,
+    last: Value,
+}
+impl Default for Haptics {
+    fn default() -> Self {
+        Self { enabled: true, seen: VecDeque::new(), delivered: 0, late: 0, muted: 0, invalid: 0, last: Value::Null }
+    }
+}
+impl Haptics {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, ..Self::default() }
+    }
+    pub fn events(&mut self, hub: &mut PadHub, events: &[Value], tick: u64, live: bool, all: bool) {
+        for (i, e) in events.iter().enumerate() {
+            if e["kind"] != "haptic" {
+                continue;
+            }
+            let detail = match &e["detail"] {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let id = e["id"].as_str().map_or_else(|| format!("{}/{i}/{detail}", e["tick"]), String::from);
+            if self.seen.contains(&id) {
+                continue;
+            }
+            if self.seen.len() >= 256 {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id);
+            if all || !live || !self.enabled {
+                self.muted += 1;
+                continue;
+            }
+            let at = e["tick"].as_f64().unwrap_or(f64::NAN);
+            if !(tick as f64 - at <= 12.) {
+                self.late += 1;
+                continue;
+            }
+            let cue = match &e["detail"] {
+                Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                other => other.clone(),
+            };
+            let seat = &cue["seat"];
+            let valid_seat = seat.is_null() || seat.as_u64().is_some_and(|s| (s as usize) < LOCAL_SEATS);
+            if !cue.is_object() || !cue["ticks"].as_f64().is_some_and(f64::is_finite) || !valid_seat {
+                self.invalid += 1;
+                continue;
+            }
+            self.delivered += 1;
+            let number = |k: &str| cue[k].as_f64().unwrap_or(0.);
+            let reached = hub.rumble(seat.as_u64().map(|s| s as usize), number("strong"), number("weak"), number("ticks"));
+            let mut last = json!({"tick":e["tick"]});
+            if let (Some(last), Some(cue)) = (last.as_object_mut(), cue.as_object()) {
+                last.extend(cue.clone());
+                last.insert("reached".into(), json!(reached));
+            }
+            self.last = last;
+        }
+    }
+    pub fn inspect(&self) -> Value {
+        json!({"enabled":self.enabled,"delivered":self.delivered,"late":self.late,"muted":self.muted,"invalid":self.invalid,"last":self.last})
     }
 }
 
@@ -334,6 +666,159 @@ mod tests {
         assert_eq!(levels["moveX"], -1.0);
         q.commit();
         assert!(!q.sample(BTreeMap::new()).contains_key("moveX"));
+    }
+    // The page's tests/pads.test.mjs, against the same hub.
+    struct Rig {
+        hub: PadHub,
+        queue: ActionQueue,
+        menu: Vec<&'static str>,
+    }
+    fn rig(suffixes: Value) -> Rig {
+        let mut r = Rig { hub: PadHub::default(), queue: ActionQueue::default(), menu: vec![] };
+        r.hub.configure(&suffixes, &mut r.queue);
+        r
+    }
+    fn fire() -> Binding {
+        Binding { button: Some(0), ..binding("fire", 1., true) }
+    }
+    fn pad(index: usize, id: Option<&str>, held: bool, x: f64, rumble: bool) -> Pad {
+        let mut p = Pad { index, id: id.map_or_else(|| format!("pad-{index}"), String::from), rumble, ..Pad::default() };
+        p.buttons[0] = if held { 1. } else { 0. };
+        p.axes[0] = x;
+        p
+    }
+    fn idle(index: usize) -> Pad {
+        pad(index, None, false, 0., true)
+    }
+    fn held(index: usize) -> Pad {
+        pad(index, None, true, 0., true)
+    }
+    impl Rig {
+        // Each sample is consumed by one committed tick, as in the player loop.
+        fn poll(&mut self, list: &[Pad], modal: bool) -> Value {
+            let map = json!({"move":true,"look":true,"moveDeadzone":0.2,"lookDeadzone":0.2,"trigger":0.45});
+            let menu = &mut self.menu;
+            let (analog, _) = self.hub.poll(list, &map, &[fire()], modal, &mut self.queue, |k| menu.push(k));
+            let levels = self.queue.sample(analog);
+            self.queue.commit();
+            Value::Object(levels)
+        }
+        fn seats(&self) -> Value {
+            Value::Object(self.hub.inspect()["pads"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["seat"].clone())).collect())
+        }
+    }
+    #[test]
+    fn every_controller_drives_a_single_seat() {
+        let mut r = rig(Value::Null);
+        // A button held while connecting must be released first.
+        assert_eq!(r.poll(&[pad(0, None, true, 1., true)], false), json!({}));
+        assert_eq!(r.poll(&[idle(0)], false), json!({}));
+        assert_eq!(r.poll(&[pad(0, None, true, 1., true)], false), json!({"fire":1.0,"moveX":1.0}));
+        // A second controller arrives mid-game, with its own neutral gate.
+        assert_eq!(r.poll(&[held(0), pad(1, None, true, -1., true)], false), json!({"fire":1.0}));
+        assert_eq!(r.poll(&[held(0), idle(1)], false), json!({"fire":1.0}));
+        // Handing over within one poll keeps both edges: a release tick, then a press.
+        assert_eq!(r.poll(&[idle(0), pad(1, None, true, -1., true)], false), json!({"moveX":-1.0}));
+        assert_eq!(r.poll(&[idle(0), pad(1, None, true, -1., true)], false), json!({"fire":1.0,"moveX":-1.0}));
+        assert!(r.queue.source("pad1.0").is_some());
+        // Pull the active one. Only its input is released.
+        assert_eq!(r.poll(&[idle(0)], false), json!({}));
+        assert!(r.queue.source("pad1.0").is_none());
+        let kinds: Vec<Value> = r.hub.inspect()["changes"].as_array().unwrap().iter().map(|c| c["kind"].clone()).collect();
+        assert_eq!(kinds, [json!("connect"), json!("connect"), json!("disconnect")]);
+        assert!(r.hub.connected());
+        r.poll(&[], false);
+        assert!(!r.hub.connected());
+        // A different controller on the same index starts from neutral.
+        r.poll(&[idle(0)], false);
+        assert_eq!(r.poll(&[held(0)], false), json!({"fire":1.0}));
+        assert_eq!(r.poll(&[pad(0, Some("other"), true, 1., true)], false), json!({}));
+        r.poll(&[pad(0, Some("other"), false, 0., true)], false);
+        assert_eq!(r.poll(&[pad(0, Some("other"), true, 1., true)], false), json!({"fire":1.0,"moveX":1.0}));
+    }
+    #[test]
+    fn controllers_claim_local_seats_and_keep_them_across_a_replug() {
+        let mut r = rig(json!(["", "P2", "P3"]));
+        // Nothing joins while idle, and a press made during connection is ignored.
+        assert_eq!(r.poll(&[idle(0), held(1)], false), json!({}));
+        assert_eq!(r.seats(), json!({"pad-0":null,"pad-1":null}));
+        r.poll(&[held(0), idle(1)], false);
+        assert_eq!(r.seats(), json!({"pad-0":1,"pad-1":null}));
+        // The joining press itself is not an action.
+        assert_eq!(r.poll(&[held(0), idle(1)], false), json!({}));
+        r.poll(&[idle(0), held(1)], false);
+        r.poll(&[idle(0), idle(1)], false);
+        assert_eq!(r.seats(), json!({"pad-0":1,"pad-1":2}));
+        assert_eq!(r.poll(&[pad(0, None, true, 1., true), pad(1, None, false, -1., true)], false), json!({"fireP2":1.0,"moveXP2":1.0,"moveXP3":-1.0}));
+        // The third controller shares the keyboard's seat. A fourth has none.
+        r.poll(&[idle(0), idle(1), idle(2), idle(3)], false);
+        r.poll(&[idle(0), idle(1), held(2), idle(3)], false);
+        r.poll(&[idle(0), idle(1), idle(2), held(3)], false);
+        r.poll(&[idle(0), idle(1), idle(2), idle(3)], false);
+        assert_eq!(r.seats(), json!({"pad-0":1,"pad-1":2,"pad-2":0,"pad-3":null}));
+        assert_eq!(r.poll(&[idle(0), idle(1), held(2), held(3)], false), json!({"fire":1.0}));
+        // Unplug seat 2's controller. Its seat is held for it and its input clears.
+        assert_eq!(r.poll(&[held(0), idle(2), idle(3)], false), json!({"fireP2":1.0}));
+        assert_eq!(r.hub.inspect()["reserved"], json!({"2":"pad-1"}));
+        // It returns on another index and resumes without pressing to join.
+        r.poll(&[idle(0), pad(4, Some("pad-1"), false, 0., true), idle(2), idle(3)], false);
+        assert_eq!(r.seats()["pad-1"], json!(2));
+        assert_eq!(r.poll(&[idle(0), pad(4, Some("pad-1"), true, 0., true), idle(2), idle(3)], false), json!({"fireP3":1.0}));
+        // With the owner gone, a waiting controller may take the reserved seat.
+        r.poll(&[idle(0), idle(2), idle(3)], false);
+        r.poll(&[idle(0), idle(2), held(3)], false);
+        assert_eq!(r.seats(), json!({"pad-0":1,"pad-2":0,"pad-3":2}));
+        // Menus hear every seated controller and no gameplay action leaks.
+        r.poll(&[idle(0), idle(2), idle(3)], true);
+        assert_eq!(r.poll(&[held(0), idle(2), held(3)], true), json!({}));
+        assert_eq!(r.menu, ["Accept", "Accept"]);
+        // A pause forgets held buttons, never the seats.
+        r.hub.reset();
+        assert_eq!(r.seats(), json!({"pad-0":1,"pad-2":0,"pad-3":2}));
+    }
+    #[test]
+    fn rumble_reaches_the_requested_seat_and_only_live_cues_play() {
+        let mut r = rig(json!(["", "P2"]));
+        let c = |held| pad(2, None, held, 0., false);
+        r.poll(&[idle(0), idle(1), c(false)], false);
+        r.poll(&[held(0), idle(1), c(false)], false);
+        r.poll(&[idle(0), held(1), c(false)], false);
+        r.poll(&[idle(0), idle(1), c(false)], false);
+        let seats: Vec<Value> = r.hub.inspect()["pads"].as_array().unwrap().iter().map(|p| json!([p["seat"], p["rumble"]])).collect();
+        assert_eq!(seats, [json!([1, true]), json!([0, true]), json!([null, false])]);
+        let mut haptics = Haptics::default();
+        let cue = |tick: u64, detail: Value| json!({"tick":tick,"kind":"haptic","detail":detail.to_string()});
+        haptics.events(&mut r.hub, &[cue(10, json!({"seat":1,"strong":0.5,"weak":0.25,"ticks":30})), json!({"tick":10,"kind":"audio","detail":"{}"})], 10, true, false);
+        assert_eq!(std::mem::take(&mut r.hub.pulses), [Pulse { index: 0, strong: 0.5, weak: 0.25, ms: 500 }]);
+        // The same batch delivered again, as after a repeated state message.
+        haptics.events(&mut r.hub, &[cue(10, json!({"seat":1,"strong":0.5,"weak":0.25,"ticks":30}))], 10, true, false);
+        assert!(r.hub.pulses.is_empty());
+        haptics.events(&mut r.hub, &[cue(11, json!({"strong":2,"weak":-1,"ticks":9000}))], 11, true, false);
+        assert_eq!(std::mem::take(&mut r.hub.pulses), [Pulse { index: 0, strong: 1., weak: 0., ms: 5000 }, Pulse { index: 1, strong: 1., weak: 0., ms: 5000 }]);
+        // Replays, seeks, old ticks, a disabled preference and bad payloads stay silent.
+        haptics.events(&mut r.hub, &[cue(12, json!({"strong":1,"ticks":1}))], 12, false, false);
+        haptics.events(&mut r.hub, &[cue(13, json!({"strong":1,"ticks":1}))], 13, true, true);
+        haptics.events(&mut r.hub, &[cue(14, json!({"strong":1,"ticks":1}))], 40, true, false);
+        haptics.events(&mut r.hub, &[cue(41, json!({"seat":9,"strong":1,"ticks":1})), json!({"tick":41,"kind":"haptic","detail":"{"})], 41, true, false);
+        haptics.enabled = false;
+        haptics.events(&mut r.hub, &[cue(42, json!({"strong":1,"ticks":1}))], 42, true, false);
+        assert!(r.hub.pulses.is_empty());
+        assert_eq!(haptics.inspect(), json!({"enabled":false,"delivered":2,"late":1,"muted":3,"invalid":2,"last":{"tick":11,"strong":2,"weak":-1,"ticks":9000,"reached":2}}));
+        r.hub.stop();
+        assert!(r.hub.stopped);
+        // One shared seat: an untouched controller on the table does not shake.
+        let mut solo = rig(Value::Null);
+        solo.poll(&[idle(0), idle(1)], false);
+        solo.poll(&[held(0), idle(1)], false);
+        assert_eq!(solo.hub.rumble(None, 1., 0., 6.), 1);
+        assert_eq!(solo.hub.pulses.len(), 1);
+        assert_eq!(solo.hub.rumble(Some(1), 1., 0., 6.), 0);
+        // A seated controller without a motor is counted, not shaken.
+        let mut bare = rig(Value::Null);
+        bare.poll(&[pad(0, None, false, 0., false)], false);
+        bare.poll(&[pad(0, None, true, 0., false)], false);
+        assert_eq!(bare.hub.rumble(None, 1., 1., 6.), 0);
+        assert_eq!(bare.hub.inspect()["unsupported"], json!(1));
     }
     #[test]
     fn a_controller_must_pass_through_neutral() {

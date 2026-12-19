@@ -12,7 +12,7 @@ mod route;
 mod runtime;
 mod storage;
 use bundle::{Bundle, Res};
-use input::Pad;
+use input::{Pad, Pulse};
 use journey::Journey;
 use platform::{Mods, Options, Platform};
 use serde_json::{Value, json};
@@ -159,15 +159,19 @@ impl Shell {
             Self::Journey(j) => j.resized(),
         }
     }
-    fn pad(&mut self, pad: Option<Pad>) {
+    fn pads(&mut self, list: Vec<Pad>) {
         match self {
-            Self::Platform(p) => {
-                if pad.is_none() && p.pad.is_some() {
-                    p.pad_lost();
-                }
-                p.pad = pad;
-            }
-            Self::Journey(j) => j.pad = pad,
+            Self::Platform(p) => p.set_pads(list),
+            // The journey page follows one controller.
+            Self::Journey(j) => j.pad = list.into_iter().next(),
+        }
+    }
+    /// Rumble the shell asked for since the last frame, and whether to stop
+    /// what is playing first.
+    fn rumble(&mut self) -> (Vec<Pulse>, bool) {
+        match self {
+            Self::Platform(p) => (std::mem::take(&mut p.hub.pulses), std::mem::take(&mut p.hub.stopped)),
+            Self::Journey(_) => (vec![], false),
         }
     }
     fn frame(&mut self, time: f64) -> Res<bool> {
@@ -238,6 +242,9 @@ struct Live {
     window: Arc<Window>,
     shell: Shell,
     pads: Option<gilrs::Gilrs>,
+    /// Rumble effects still playing, each with when it ends. gilrs stops an
+    /// effect when its handle is dropped.
+    effects: Vec<(gilrs::ff::Effect, Instant)>,
     mods: Mods,
     at: [f64; 2],
     held: Vec<i64>,
@@ -262,23 +269,52 @@ fn button(b: MouseButton) -> i64 {
         MouseButton::Other(n) => n as i64,
     }
 }
-/// The browser's standard controller layout.
-fn pad(pads: &mut Option<gilrs::Gilrs>) -> Option<Pad> {
-    use gilrs::{Axis, Button};
-    let pads = pads.as_mut()?;
+/// Every connected controller in the browser's standard layout.
+fn pads(pads: &mut gilrs::Gilrs) -> Vec<Pad> {
     while pads.next_event().is_some() {}
-    let (_, g) = pads.gamepads().find(|(_, g)| g.is_connected())?;
+    pads.gamepads().filter(|(_, g)| g.is_connected()).map(|(id, g)| pad(usize::from(id), &g)).collect()
+}
+fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
+    use gilrs::{Axis, Button};
     const BUTTONS: [Button; 16] = [
         Button::South, Button::East, Button::West, Button::North, Button::LeftTrigger, Button::RightTrigger, Button::LeftTrigger2, Button::RightTrigger2,
         Button::Select, Button::Start, Button::LeftThumb, Button::RightThumb, Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight,
     ];
     let level = |b: Button| g.button_data(b).map_or(if g.is_pressed(b) { 1. } else { 0. }, |d| (d.value() as f64).max(if d.is_pressed() { 1. } else { 0. }));
-    Some(Pad {
+    Pad {
+        index,
         id: g.name().to_string(),
         buttons: BUTTONS.map(level),
         // Sticks read down and right as positive, as the page's do.
         axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
-    })
+        rumble: g.is_ff_supported(),
+    }
+}
+/// Play rumble on the real controllers. Both motors run for the duration;
+/// a controller without force feedback was already counted as unsupported.
+fn rumble(pads: &mut gilrs::Gilrs, effects: &mut Vec<(gilrs::ff::Effect, Instant)>, pulses: Vec<Pulse>, stop: bool) {
+    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
+    let now = Instant::now();
+    if stop {
+        effects.clear();
+    }
+    effects.retain(|(_, end)| *end > now);
+    for pulse in pulses {
+        let Some(id) = pads.gamepads().map(|(id, _)| id).find(|id| usize::from(*id) == pulse.index) else { continue };
+        let duration = Ticks::from_ms(pulse.ms);
+        let motor = |kind| BaseEffect { kind, scheduling: Replay { after: Ticks::from_ms(0), play_for: duration, with_delay: Ticks::from_ms(0) }, envelope: Default::default() };
+        let magnitude = |level: f64| (level * u16::MAX as f64).round() as u16;
+        let built = EffectBuilder::new()
+            .add_effect(motor(BaseEffectType::Strong { magnitude: magnitude(pulse.strong) }))
+            .add_effect(motor(BaseEffectType::Weak { magnitude: magnitude(pulse.weak) }))
+            .gamepads(&[id])
+            .repeat(Repeat::For(duration))
+            .finish(pads);
+        match built.and_then(|effect| effect.play().map(|_| effect)) {
+            Ok(effect) => effects.push((effect, now + std::time::Duration::from_millis(pulse.ms as u64 + 50))),
+            Err(e) => eprintln!("rumble: {e}"),
+        }
+    }
 }
 fn png(path: &Path, image: &player::Image8) -> Res<()> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -311,7 +347,7 @@ impl Host {
         icon.show();
         let options = Options { data: self.cli.data.clone(), audio: self.cli.audio.clone(), profile: self.cli.profile.clone() };
         let shell = Shell::open(bundle, window.clone(), options)?;
-        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
+        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -391,10 +427,27 @@ impl Host {
             if let (Some(motion), Shell::Platform(p)) = (step["motion"].as_array(), &mut live.shell) {
                 p.motion(motion[0].as_f64().unwrap_or(0.), motion[1].as_f64().unwrap_or(0.));
             }
-            if let Some(state) = step.get("pad") {
-                let list = |key: &str, n: usize| (0..n).map(|i| state[key][i].as_f64().unwrap_or(0.)).collect::<Vec<_>>();
+            // `pad` is one scripted controller, or null for none. `pads` is a
+            // list, each with an optional index, id and rumble motor.
+            if step.get("pad").is_some() || step.get("pads").is_some() {
+                let scripted = |state: &Value, i: usize| {
+                    let list = |key: &str, n: usize| (0..n).map(|k| state[key][k].as_f64().unwrap_or(0.)).collect::<Vec<_>>();
+                    Pad {
+                        index: state["index"].as_u64().map_or(i, |x| x as usize),
+                        id: state["id"].as_str().unwrap_or("script").into(),
+                        buttons: list("buttons", 16).try_into().unwrap_or([0.; 16]),
+                        axes: list("axes", 4).try_into().unwrap_or([0.; 4]),
+                        rumble: state["rumble"] == true,
+                    }
+                };
+                let list: Vec<Pad> = match (step.get("pad"), step["pads"].as_array()) {
+                    (_, Some(list)) => list.iter().enumerate().map(|(i, s)| scripted(s, i)).collect(),
+                    (Some(state), None) if state.is_object() => vec![scripted(state, 0)],
+                    _ => vec![],
+                };
                 live.pads = None;
-                live.shell.pad(state.is_object().then(|| Pad { id: "script".into(), buttons: list("buttons", 16).try_into().unwrap_or([0.; 16]), axes: list("axes", 4).try_into().unwrap_or([0.; 4]) }));
+                live.effects.clear();
+                live.shell.pads(list);
             }
             if let Some(focused) = step["focus"].as_bool() {
                 live.shell.focus(focused);
@@ -549,15 +602,19 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
-                let state = pad(&mut live.pads);
-                if live.pads.is_some() {
-                    live.shell.pad(state);
+                if let Some(gilrs) = &mut live.pads {
+                    let list = pads(gilrs);
+                    live.shell.pads(list);
                 }
                 let time = self.origin.elapsed().as_secs_f64() * 1000.;
                 let presented = match live.shell.frame(time) {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
                 };
+                let (pulses, stop) = live.shell.rumble();
+                if let Some(gilrs) = &mut live.pads {
+                    rumble(gilrs, &mut live.effects, pulses, stop);
+                }
                 match self.script(presented) {
                     Ok(true) => {}
                     Ok(false) => {
