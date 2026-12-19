@@ -1,6 +1,6 @@
 //! Arbitrary instanced visuals, driven by the same interpolated presentation as
 //! simulation, picking, shadows and DDGI. Geometry never changes on a pose update.
-use crate::{gpu::empty, rig::View};
+use crate::{gpu::empty, rig::Sight};
 use crate::refinement::{Cuts,Jobs};
 use art::{
     scene::{BoxProxy, Manifest},
@@ -611,10 +611,10 @@ impl Planner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn extract(
+    fn extract<'a>(
         &mut self,
         catalog: &Catalog,
-        view: &View,
+        sight: impl Into<Sight<'a>>,
         seconds: f32,
         reset: bool,
         audit: bool,
@@ -622,6 +622,7 @@ impl Planner {
         joints: Option<(&world::visual::joints::History, f32)>,
         mut lookup: impl FnMut(&str) -> Option<world::Presentation>,
     ) {
+        let sight = sight.into();
         self.jobs.reset();
         self.instances.clear();
         self.joints.clear();
@@ -633,7 +634,7 @@ impl Planner {
         if let Some(keys)=&mut self.shadow_keys{keys.clear()}
         self.marks.clear();
         self.requests.clear();
-        self.demand.begin(view.clip);
+        self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
         let mut current = vec![];
         for root in &mut self.roots {
@@ -772,14 +773,18 @@ impl Planner {
                 }
                 let center = bounds.center();
                 let r = bounds.radius();
-                let distance = center.distance(view.eye);
                 let binding=part.deformation.as_deref();
                 let travel=binding.map_or(0.,|s|s.travel);
-                let visible = view.visible(center, r + travel + 0.05);
+                // Refine, sort and estimate texel demand for the view that
+                // sees this part largest. Any view keeps it visible.
+                let view = sight.nearest(center, r + travel + 0.05);
+                if sight.views().len() > 1 { self.demand.aim(view.clip); }
+                let distance = center.distance(view.eye);
+                let visible = sight.visible(center, r + travel + 0.05);
                 let last_high=part.high;
                 let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
                 let away = center.distance(self.focus);
-                let shadow = part.casts && (distance <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
+                let shadow = part.casts && (sight.distance(center) <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
                 let distant = self.reach.map(|reach| part.casts && reach > 0. && away <= reach + r + travel);
                 if let Some(detail) = &model.detail {
                     let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
@@ -966,7 +971,7 @@ impl Planner {
                     } else {
                         (piece.first, piece.count)
                     };
-                    if visible && view.visible(b.center(), b.radius() + travel + 0.04) {
+                    if visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
                         let item = Pending {
                             start,
                             count,
@@ -1069,7 +1074,7 @@ impl Planner {
                     (
                         i,
                         power * (hi - lo).length_squared()
-                            / (((lo + hi) * 0.5).distance_squared(view.eye) + 1.),
+                            / (sight.distance_squared((lo + hi) * 0.5) + 1.),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -1311,7 +1316,7 @@ impl Visuals {
         q: &Queue,
         catalog: &Catalog,
         state: &world::State,
-        view: &View,
+        sight: Sight<'_>,
         alpha: f32,
         reset: bool,
         audit: bool,
@@ -1323,7 +1328,7 @@ impl Visuals {
         let joints = state.host()
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
-        frame.extract(catalog, view, seconds, reset, audit, limit, joints, |id| {
+        frame.extract(catalog, sight, seconds, reset, audit, limit, joints, |id| {
             state.presentation(id, alpha)
         });
         if !frame.instances.is_empty() {

@@ -636,6 +636,10 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Extension packages keep one host image set and one tick history.
+    pub(super) fn hosted(&self) -> bool {
+        self.host.is_some()
+    }
     pub(super) fn targets_changed(&mut self) {
         if let Some(host)=&mut self.host {
             host.size=[0;2];

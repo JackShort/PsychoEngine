@@ -113,7 +113,9 @@ export {clamp,bindable,pointerName}
 // Each controller must pass through neutral after attachment, focus changes,
 // or leaving a modal UI. Keep the keyboard and touch sources independent.
 export class PadAdapter {
-  constructor(){this.reset()}
+  // `source` prefixes this controller's entries in the shared queue. `suffix`
+  // renames every action and stick to the local seat that the controller owns.
+  constructor(source='pad',suffix=''){this.source=source;this.suffix=suffix;this.used=false;this.reset()}
   reset(){
     this.id=null
     this.pressed=[]
@@ -123,7 +125,7 @@ export class PadAdapter {
     this.menu=null
   }
   detach(queue){
-    for(const [index,binding] of this.mapped)queue.set('pad'+index,binding,false)
+    for(const [index,binding] of this.mapped)queue.set(this.source+index,binding,false)
     this.reset()
   }
   poll(pad,map,menu,queue,route){
@@ -148,10 +150,12 @@ export class PadAdapter {
       if(this.blocked.has(i))continue
       if(down===!!this.pressed[i])continue
       this.pressed[i]=down
+      if(down)this.used=true
       const action=map.bindings.find(item=>item.button===i)
       if(action&&!menu){
-        queue.set('pad'+i,action,down)
-        if(down)this.mapped.set(i,action)
+        const bound=this.suffix?{...action,id:action.id+this.suffix,ref:action.id+this.suffix+(action.sign<0?'-':'+')}:action
+        queue.set(this.source+i,bound,down)
+        if(down)this.mapped.set(i,bound)
         else this.mapped.delete(i)
       }else if(down&&keys[i]&&(menu||i===9))route({type:'gamepad',key:keys[i]})
     }
@@ -160,9 +164,173 @@ export class PadAdapter {
       const [x,y]=radial(pad.axes[offset]||0,pad.axes[offset+1]||0,map[base+'Deadzone'])
       if(!x&&!y)this.neutral[offset/2]=true
       if(!this.neutral[offset/2])continue
-      analog[base+'X']=x;analog[base+'Y']=base==='look'&&map.invertY?y:-y
+      if(x||y)this.used=true
+      analog[base+'X'+this.suffix]=x;analog[base+'Y'+this.suffix]=base==='look'&&map.invertY?y:-y
     }
     return analog
+  }
+}
+// One rumble effect on one controller. False means it has no usable motor.
+export function pulse(pad,{strong=0,weak=0,ticks=1}={}){
+  const duration=Math.round(Math.min(300,Math.max(1,Number(ticks)||1))*1000/60)
+  const level=v=>Math.min(1,Math.max(0,Number(v)||0))
+  try{
+    const motor=pad?.vibrationActuator
+    if(motor?.playEffect){
+      motor.playEffect('dual-rumble',{startDelay:0,duration,strongMagnitude:level(strong),weakMagnitude:level(weak)})?.catch?.(()=>{})
+      return true
+    }
+    // Older single-motor interface.
+    const legacy=pad?.hapticActuators?.[0]
+    if(legacy?.pulse){legacy.pulse(Math.max(level(strong),level(weak)),duration)?.catch?.(()=>{});return true}
+  }catch{}
+  return false
+}
+export function still(pad){
+  try{pad?.vibrationActuator?.reset?.()?.catch?.(()=>{})}catch{}
+}
+// Every connected controller, keyed by its browser index. With one local seat
+// all of them drive the same actions, so plugging in a second pad or swapping
+// pads needs no menu. With several seats a controller claims one on its first
+// press and keeps it. A seat stays reserved for its controller across an
+// unplug, and only a different controller pressing with no free seat takes it.
+export const LOCAL_SEATS=4
+export class PadHub {
+  constructor(){
+    this.slots=new Map()
+    this.reserved=new Map()
+    this.suffixes=['']
+    this.changes=[]
+    this.played=0
+    this.unsupported=0
+  }
+  // One suffix per local seat. Seat 0 is the keyboard's and uses plain names.
+  configure(suffixes,queue){
+    const list=Array.isArray(suffixes)&&suffixes.length?suffixes.slice(0,LOCAL_SEATS).map(String):['']
+    if(list.length===this.suffixes.length&&list.every((s,i)=>s===this.suffixes[i]))return
+    if(queue)this.detach(queue)
+    this.suffixes=list
+    this.reserved.clear()
+    for(const slot of this.slots.values())this.seat(slot,list.length===1?0:null)
+  }
+  get seats(){return this.suffixes.length}
+  get connected(){return this.slots.size>0}
+  // Forget transient button state. Seats and reservations survive a pause.
+  reset(){for(const slot of this.slots.values())slot.adapter.reset()}
+  detach(queue){for(const slot of this.slots.values())slot.adapter.detach(queue)}
+  note(kind,slot){
+    if(this.changes.length>=32)this.changes.shift()
+    this.changes.push({kind,index:slot.index,id:slot.name,seat:slot.seat})
+  }
+  seat(slot,seat){
+    slot.seat=seat
+    slot.adapter.suffix=seat===null?'':this.suffixes[seat]
+    slot.adapter.reset()
+  }
+  taken(seat){for(const s of this.slots.values())if(s.seat===seat)return true;return false}
+  // Controllers fill the seats beside the keyboard first, then share seat 0.
+  claim(slot){
+    const order=[...this.suffixes.keys()].slice(1).concat(0)
+    const open=order.filter(i=>!this.taken(i))
+    let seat=open.find(i=>this.reserved.get(i)===slot.name)
+    seat??=open.find(i=>!this.reserved.has(i))
+    seat??=open[0]
+    if(seat===undefined)return false
+    this.reserved.delete(seat)
+    this.seat(slot,seat)
+    this.note('join',slot)
+    return true
+  }
+  drop(index,queue){
+    const slot=this.slots.get(index)
+    if(!slot)return
+    slot.adapter.detach(queue)
+    this.slots.delete(index)
+    if(slot.seat!==null&&this.seats>1)this.reserved.set(slot.seat,slot.name)
+    this.note('disconnect',slot)
+  }
+  poll(list,map,menu,queue,route){
+    const analog={},present=new Set()
+    for(const pad of list||[]){
+      if(!pad?.connected||!Number.isInteger(pad.index)||present.has(pad.index))continue
+      present.add(pad.index)
+      let slot=this.slots.get(pad.index)
+      if(slot&&slot.name!==String(pad.id)){this.drop(pad.index,queue);slot=null}
+      if(!slot){
+        // The first controller keeps the historical source names.
+        slot={index:pad.index,name:String(pad.id),seat:null,armed:false,adapter:new PadAdapter(pad.index?'pad'+pad.index+'.':'pad')}
+        this.slots.set(pad.index,slot)
+        this.note('connect',slot)
+        if(this.seats===1)this.seat(slot,0)
+        else{
+          // A returning controller resumes its own seat without a press.
+          const mine=[...this.reserved].find(([seat,name])=>name===slot.name&&!this.taken(seat))
+          if(mine){this.reserved.delete(mine[0]);this.seat(slot,mine[0]);this.note('rejoin',slot)}
+        }
+      }
+      slot.pad=pad
+      if(slot.seat===null){
+        // Wait for a release, so a button held while plugging in cannot join.
+        const held=pad.buttons.some(b=>b.pressed||b.value>=map.trigger)
+        if(!held)slot.armed=true
+        else if(slot.armed){slot.armed=false;this.claim(slot)}
+        if(slot.seat===null)continue
+      }
+      const sample=slot.adapter.poll(pad,map,menu,queue,route)
+      for(const k in sample)if(Math.abs(sample[k])>Math.abs(analog[k]||0))analog[k]=sample[k]
+    }
+    for(const index of [...this.slots.keys()])if(!present.has(index))this.drop(index,queue)
+    return analog
+  }
+  // Reach the controllers of one seat, or all of them. A controller that was
+  // never touched stays still when every pad shares the single seat.
+  rumble(cue={}){
+    let reached=0
+    for(const slot of this.slots.values()){
+      if(slot.seat===null||(cue.seat!==undefined&&slot.seat!==cue.seat)||(this.seats===1&&!slot.adapter.used))continue
+      if(pulse(slot.pad,cue)){reached++;this.played++}
+      else this.unsupported++
+    }
+    return reached
+  }
+  stop(){for(const slot of this.slots.values())still(slot.pad)}
+  inspect(){
+    return {seats:this.seats,played:this.played,unsupported:this.unsupported,changes:this.changes.slice(),
+      reserved:Object.fromEntries(this.reserved),
+      pads:[...this.slots.values()].map(s=>({index:s.index,id:s.name,seat:s.seat,used:s.adapter.used,
+        rumble:!!(s.pad?.vibrationActuator?.playEffect||s.pad?.hapticActuators?.[0]?.pulse)}))}
+  }
+}
+// `haptic` events are cues for the present moment only. A replay, a seek, a
+// restore or a late batch must never shake a controller.
+export class Haptics {
+  constructor(hub){
+    this.hub=hub
+    this.enabled=true
+    this.seen=new Set()
+    this.delivered=this.late=this.muted=this.invalid=0
+    this.last=null
+  }
+  events(events,tick,{live=true,all=false}={}){
+    for(const [i,e] of (events||[]).entries()){
+      if(e?.kind!=='haptic')continue
+      const id=e.id??e.tick+'/'+i+'/'+e.detail
+      if(this.seen.has(id))continue
+      if(this.seen.size>=256)this.seen.delete(this.seen.values().next().value)
+      this.seen.add(id)
+      if(all||!live||!this.enabled){this.muted++;continue}
+      if(!(tick-e.tick<=12)){this.late++;continue}
+      let cue
+      try{cue=typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{}
+      if(!cue||typeof cue!=='object'||!Number.isFinite(cue.ticks)||
+         (cue.seat!==undefined&&!(Number.isInteger(cue.seat)&&cue.seat>=0&&cue.seat<LOCAL_SEATS))){this.invalid++;continue}
+      this.delivered++
+      this.last={tick:e.tick,...cue,reached:this.hub.rumble(cue)}
+    }
+  }
+  stop(){this.hub.stop()}
+  inspect(){
+    return {enabled:this.enabled,delivered:this.delivered,late:this.late,muted:this.muted,invalid:this.invalid,last:this.last}
   }
 }
 // The game owns a cursor policy. Only the browser knows if relative motion

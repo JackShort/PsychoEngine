@@ -103,7 +103,7 @@ pub(crate) struct Cuts{
     compacted:Buffer,
     nodes:Buffer,placements:Buffer,addresses:Buffer,
     pipelines:Pipelines,
-    bindings:RefCell<Option<Bindings>>,
+    bindings:RefCell<Vec<Option<Bindings>>>,
     ring:[Buffer;PIPELINE_DEPTH],
     readback:Arc<Mutex<Readback>>,
     upload:Vec<Placement>,
@@ -165,7 +165,7 @@ impl Cuts{
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
         let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
         Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,nodes,placements,addresses,status,commands,compacted,feedback,
-            pipelines,bindings:RefCell::new(None),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
+            pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     pub fn install(&mut self,q:&Queue,page:u32,first:u32){
         if !self.pages.contains(&page){return}
@@ -190,9 +190,14 @@ impl Cuts{
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
     }
 
-    pub fn encode(&self,device:&Device,pass:&mut w::ComputePass<'_>,uniform:&Buffer,depth:(&w::TextureView,&w::TextureView),indices:&Buffer,occlusion:bool){
+    /// `view` selects which cached bindings to use, so several views with
+    /// their own depth pyramids do not rebuild them every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(&self,device:&Device,pass:&mut w::ComputePass<'_>,uniform:&Buffer,depth:(&w::TextureView,&w::TextureView),indices:&Buffer,occlusion:bool,view:usize){
         let (depth,wide)=depth;
-        let mut cached=self.bindings.borrow_mut();
+        let mut cache=self.bindings.borrow_mut();
+        if cache.len()<=view{cache.resize_with(view+1,||None)}
+        let cached=&mut cache[view];
         let p=&self.pipelines;
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);

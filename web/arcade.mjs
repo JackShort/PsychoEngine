@@ -601,6 +601,7 @@ function changed(data){
     audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
     audio.events(data.events||[],hud.tick)
     audio.acoustics(data.acoustics)
+    input?.haptics.events(data.events,hud.tick,{live:mode==='playing'&&!document.hidden})
   }
   if(mode==='playing'&&hud.outcome)result()
   else if(mode==='playing'&&hud.tick-lastAuto>=1800){

@@ -23,10 +23,14 @@ impl Default for Demand {
 
 impl Demand {
     pub(super) fn begin(&mut self, clip: Mat4) {
-        self.clip = clip;
-        self.extent = [0, 1, 3].map(|i| clip.row(i).truncate().abs());
+        self.aim(clip);
         self.scores.fill(0.);
         self.pieces.fill(0);
+    }
+    /// Project the following bounds through another view of the same frame.
+    pub(super) fn aim(&mut self, clip: Mat4) {
+        self.clip = clip;
+        self.extent = [0, 1, 3].map(|i| clip.row(i).truncate().abs());
     }
 
     /// Project an interval using both ends of the clip-space W interval.
