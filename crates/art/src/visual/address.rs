@@ -6,6 +6,9 @@ use super::*;
 pub(super) fn zero(n: &u32) -> bool {
     *n == 0
 }
+pub(super) fn zero_f32(n: &f32) -> bool {
+    *n == 0.
+}
 
 impl Model {
     pub(super) fn validate_address(&self, stream: &Stream) -> Result<(), String> {

@@ -25,18 +25,26 @@ fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,age:u32)->vec4u{
 struct Incident{
     wi:vec3f, radiance:vec3f, cosine:f32,
 }
-fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{
+// Light from one lamp. Every caller shares this one body, so the shadow
+// lookup is compiled into a shader once. `mode` 0 is a surface lit on the
+// side `n` faces, with the lookup leaning along `side`. 1 is a fibre or a
+// thin card, lit from either side, the lookup leaning towards the lamp. 2 is
+// the side `side` names, whichever way the surface turns to the lamp. Modes
+// 1 and 2 keep the sign of the cosine against `side`.
+fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{
     let light=lights[index];
     var result:Incident;
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
-    if dd>=sq(light.pos_radius.w)||dot(d,n)<=0.||dd<.000001{return result;}
+    if dd>=sq(light.pos_radius.w)||dd<.000001||(mode==0u&&dot(d,n)<=0.){return result;}
     let wi=d*inverseSqrt(dd);
     let flux=source_power(light,wi,dd);
     if all(flux<=vec3f(0.)){return result;}
-    let transmittance=local_visibility(index,light,p,gn);
+    let facing=dot(wi,side);
+    let transmittance=local_visibility(index,light,p,select(side,-side,mode==1u&&facing<0.));
     if transmittance<=0.{return result;}
-    return Incident(wi,flux*transmittance,sat(dot(wi,n)));
+    return Incident(wi,flux*transmittance,select(facing,sat(dot(wi,n)),mode==0u));
 }
+fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
 fn lamps(p:vec3f,n:vec3f)->vec3f{
    if f.counts.z==0u{return vec3f(0.);}
    var total=vec3f(0.);

@@ -532,7 +532,10 @@ impl Runtime {
                 .filter_map(|v| v.manifest.gpu.as_ref()),
         )?;
         state.schedule = abi::order::resolve(play)?;
-        if opaque::Demand::new(project,p.signals.fixed_products)? != p.signals {
+        // Skin light is the renderer's own attachment. A scene that gains
+        // skin gains it through `Renderer::admit_skin`.
+        let wanted = opaque::Demand { scatter: p.signals.scatter, ..opaque::Demand::new(project,p.signals.fixed_products)? };
+        if wanted != p.signals {
             return Err("level changes required opaque GPU inputs".into());
         }
         let mut count = 0;

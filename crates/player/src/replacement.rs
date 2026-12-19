@@ -8,6 +8,23 @@ use crate::{
 };
 
 impl Renderer {
+    /// A project that gains its first skin gains the attachment that light
+    /// on skin is written to. The surface programs, their bindings and the
+    /// frame's targets are made again around it. Says whether they were.
+    fn admit_skin(&mut self, project: &world::Project) -> bool {
+        let p = &mut self.program;
+        let held = !self.compact && opaque::holds_skin(&self.steady.world.manifest.visuals, project);
+        if p.signals.scatter || !p.signals.with_skin(held).scatter {
+            return false;
+        }
+        p.signals.scatter = true;
+        p.skin = Some(crate::skin::pipeline(&self.device));
+        p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail);
+        self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+        self.targets = Targets::new(&self.device, &self.program, &self.steady, self.targets.dimensions(), self.tier.lens_effects());
+        self.extensions.targets_changed();
+        true
+    }
     fn stage_models(
         &self,
         game: &Game,
@@ -108,7 +125,9 @@ impl Renderer {
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.bind = bindings;
-        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        if !self.admit_skin(&game.project) {
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed models".into();
@@ -328,10 +347,12 @@ impl Renderer {
         } else {
             self.bind = bind;
         }
-        self.targets.select = select;
-        self.targets.dust = dust;
-        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         self.extensions = extensions;
+        if !self.admit_skin(&game.project) {
+            self.targets.select = select;
+            self.targets.dust = dust;
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed scene".into();

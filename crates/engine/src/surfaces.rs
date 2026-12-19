@@ -99,7 +99,7 @@ impl Maps{
     }
     fn encode_levels(&self,slot:u32,flags:u32,settings:&Value,edges:&[u32])->Result<Vec<u8>>{
         ensure!((slot as usize)<material::MAX_LAYERS,"material slots are 0..127");
-        ensure!(flags<=255,"invalid material flags");
+        ensure!(material::valid_flags(flags),"invalid material flags");
         let flip=settings.flag("flipGreen");
         let mul=settings["gain"].as_f64().unwrap_or(1.0).clamp(0.05,4.0)as f32;
         let factor=settings["roughness"].as_f64().unwrap_or(0.74).clamp(0.,1.)as f32;

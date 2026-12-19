@@ -64,6 +64,10 @@ impl Default for Camera{
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
+    /// Opaque skin and hair. Their lighting is a large share of the surface
+    /// shader, and a program that holds it runs slower on every surface, so
+    /// `solid` is compiled without it and these take the rest.
+    living:RenderPipeline,
 }
 #[path = "extensions/scene.rs"]
 mod opaque;
@@ -86,6 +90,7 @@ impl SurfacePrograms{
            shadow:std::array::from_fn(|i|raster(d,&lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
            coverage:std::array::from_fn(|i|raster(d,&lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
            solid:forward_surface(d,&lighting,"visual","model_surface",attachments,forward),
+           living:forward_surface(d,&lighting,"visual","living_surface",attachments,forward),
            blend:forward_surface(d,&lighting,"visual","transparent",attachments,forward),
        }),
        fixed:[raster(d,&lighting,"terrain_near",Some("cutout"),&[],true),raster(d,&lighting,"terrain_far",Some("cutout"),&[],true)],animated:[shadow("figure_near"),shadow("figure_far")],
@@ -109,6 +114,8 @@ struct Programs{
     contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
     dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,
+    /// Spreads diffuse light under skin. Present with its attachment.
+    skin:Option<RenderPipeline>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
@@ -129,6 +136,7 @@ impl Programs{
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
+       skin:signals.scatter.then(||crate::skin::pipeline(d)),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
        compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
@@ -145,7 +153,7 @@ struct Persistent{
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],living:[BindGroup;2],blend:[BindGroup;2],
 }
 struct SteadyBindings{
     medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
@@ -195,6 +203,7 @@ impl SteadyBindings{
             shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
             coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
+            living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
             blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
         }
     });
@@ -221,6 +230,8 @@ struct Targets{
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
     select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
+    /// The skin filter's inputs: light on skin and scene depth.
+    skin:Option<BindGroup>,
     vel_tile_bg:[BindGroup;2],vel_neighbor_bg:BindGroup,mb_bg:[BindGroup;2],
     dof_pre_bg:[BindGroup;3],dof_dilate_bg:BindGroup,dof_bokeh_bg:BindGroup,
     filter:[BindGroup;3],hist:[BindGroup;3],adapt:BindGroup,out:[BindGroup;3],debug:BindGroup,
@@ -306,6 +317,8 @@ impl Targets{
     let bloom_down=group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_m1.view),tex(12,&bloom_m2.view),tex(16,&bloom_m3.view),tex(17,&bloom_m4.view)]);
     let bloom_up=group(d,&p.bloom_up,&[tex(1,&bloom_m1.view),sample(4,&p.sampler),tex(6,&bloom_m4.view),tex(10,&bloom_m3.view),tex(11,&bloom_m2.view),tex(12,&bloom_up1.view)]);
     let u=&r.uniform;let s=&r.world;
+    let signals=p.signals.allocate(d,w,h);
+    let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
@@ -327,7 +340,7 @@ impl Targets{
     let out=std::array::from_fn(|i|output(post_sources[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals:p.signals.allocate(d,w,h),custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
+    Self{signals,skin,custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -495,7 +508,8 @@ impl Renderer{
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
       // Unknown clients, changing worlds and input timelines keep all bindings.
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
-      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?;
+      // The compact profile never spreads light on screen, so it holds no target for it.
+      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project));
       let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
@@ -802,8 +816,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
       let casters=[quality.cascades.casters(0),quality.cascades.casters(1)];
       r.world.instances.focus=center;r.world.instances.reach=casters;r.world.instances.pair=quality.cascades.pair();
-      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters)}
+      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters);v.allow_strands(quality.has(quality::STRANDS))}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
+      // Skin near enough for its light to cross pixels leaves that light to
+      // the screen filter. Farther off the surface shader keeps it all, and
+      // neither the mark nor the pass costs anything.
+      let flesh=r.world.visuals.as_ref().map_or(0.,|v|v.flesh());
+      f.shading[1]=(self.targets.skin.is_some()&&quality.has(quality::SUBSURFACE)&&camera.debug==0&&flesh>=crate::skin::NEAR[0])as u32;
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}));
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
@@ -920,6 +939,23 @@ impl Renderer{
           Some((frame,ms))=>json!({"frame":frame,"transparentMs":ms,"source":"timestamp-query","includes":"every transparent surface of the frame; the scene copy before it is not timed"}),
           None=>json!({"unavailable":"No completed timestamp batch drew glass."}),
       };
+      // The filter runs only on frames with skin near the camera.
+      let skin=&mut report["subsurface"];
+      skin["available"]=json!(self.targets.skin.is_some());
+      skin["drawn"]=json!(self.journal.has_subsurface());
+      skin["reachPx"]=json!(self.steady.world.visuals.as_ref().map_or(0.,|v|v.flesh()));
+      skin["lightBytes"]=json!(self.targets.signals.scatter.as_ref().map_or(0,|i|i.bytes));
+      skin["timing"]=match pass(5){
+          Some((frame,ms))=>json!({"frame":frame,"filterMs":ms,"source":"timestamp-query","includes":"the screen filter alone; skin shading is inside the forward pass"}),
+          None=>json!({"unavailable":"No completed timestamp batch drew the skin filter."}),
+      };
+      // Strands draw only for hair that holds them, once it is wide enough.
+      let (widest,parts,triangles)=self.steady.world.visuals.as_ref().map_or((0.,0,0),|v|v.strands());
+      let hair=&mut report["strands"];
+      hair["drawn"]=json!(parts>0);
+      hair["parts"]=json!(parts);
+      hair["triangles"]=json!(triangles);
+      hair["widestPx"]=json!(widest);
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
       report
   }
@@ -1005,7 +1041,7 @@ impl Renderer{
         journal.add(Pass::Depth);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("cluster visibility prepass"),
             timestamp_writes:render(17),
-            color_attachments:&v.forward_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach(&v.depth.view),..Default::default()});
+            color_attachments:&v.forward_attachments(false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false);
         drop(pass);
         for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}
@@ -1026,7 +1062,7 @@ impl Renderer{
     {
         journal.add(Pass::Forward);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
-            color_attachments:&v.forward_attachments(depth_cut)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
+            color_attachments:&v.forward_attachments(depth_cut,self.frame.shading[1]&1!=0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
         if !depth_cut{self.record_coverage(&mut pass,ids);}
         if !ids{
         pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
@@ -1036,26 +1072,42 @@ impl Renderer{
         pass.set_pipeline(&p.figures);pass.set_bind_group(0,&b.figures[i],&[]);geo.draw_actors(&mut pass,&r.cast);
         if let Some(((v,program),bind))=models{
             pass.set_pipeline(&program.solid);pass.set_bind_group(0,&bind.solid[i],&[]);
-            v.draw(&mut pass,false,false);
+            v.draw_opaque(&mut pass,false);
+            if v.living(){
+                pass.set_pipeline(&program.living);pass.set_bind_group(0,&bind.living[i],&[]);
+                v.draw_opaque(&mut pass,true);
+            }
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
         if let (Some(((m,program),bind)),Some(scene))=(models,v.refract.as_ref()){
             // Glass in view ends the pass here: the transparent surfaces
             // then draw over a copy of the opaque scene and read its depth.
             let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
-            if refract{
+            // Light spreads under skin before anything transparent draws
+            // over it, and before glass takes its copy of the scene.
+            let spread=p.skin.as_ref().zip(v.skin.as_ref()).filter(|_|self.frame.shading[1]&1!=0);
+            if refract||spread.is_some(){
                 drop(pass);
-                e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
-                    w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
-                journal.add(Pass::Refraction);
-                // Rough glass reads a blurred scene. Each level is a small pass.
-                if m.frosted(){
-                    for (view,source) in &v.scene_levels{
-                        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
-                        pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+                if let Some((filter,inputs))=spread{
+                    journal.add(Pass::Subsurface);
+                    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("skin diffusion"),
+                        timestamp_writes:render(crate::timing::Timer::lighting_pair(5)),
+                        color_attachments:&[attach(&v.color.view,true)],..Default::default()});
+                    pass.set_pipeline(filter);pass.set_bind_group(0,inputs,&[]);pass.draw(0..3,0..1);
+                }
+                if refract{
+                    e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
+                        w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
+                    journal.add(Pass::Refraction);
+                    // Rough glass reads a blurred scene. Each level is a small pass.
+                    if m.frosted(){
+                        for (view,source) in &v.scene_levels{
+                            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
+                            pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+                        }
                     }
                 }
-                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the refracted scene"),
+                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
                     timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
                     color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
                     depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});

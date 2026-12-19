@@ -9,6 +9,12 @@ use std::path::Path as FilePath;
 
 #[path = "maps.rs"]
 mod maps;
+#[path = "usage.rs"]
+mod usage;
+#[path = "strands.rs"]
+mod strands;
+/// The version of the settings a file may carry for its materials.
+pub(super) const CARRIED: u64 = 1;
 #[path = "coarse_uv.rs"]
 mod coarse_uv;
 #[path = "morph.rs"]
@@ -63,6 +69,8 @@ struct RawPiece {
     node: Option<usize>,
     skin: Option<usize>,
     material: Finish,
+    /// Set on hair that has both cards and strands, and on those strands.
+    tress: Option<art::visual::Tress>,
 }
 #[derive(Default)]
 struct Source {
@@ -82,6 +90,12 @@ struct Source {
     maps: Vec<Vec<u8>>,
     warnings: BTreeSet<String>,
     material_names: BTreeSet<String>,
+    /// Materials asked to grow strands, by their cooked finish.
+    grooms: Vec<(Finish, strands::Setting)>,
+    /// Materials that took settings the file carries for them.
+    carried: BTreeSet<String>,
+    /// What their cards are painted with, by texture layer.
+    pigments: BTreeMap<u32, art::visual::groom::Pigment>,
     lightmaps: Vec<Value>,
     // FBX blend shape channels to read. None reads every channel.
     morph_keep: Option<BTreeSet<String>>,
@@ -309,6 +323,28 @@ impl Source {
             "incomplete UV levels"
         );
         let mut prepared = self.atlas_coarse.into_iter();
+        // Skin thickness is in metres. A piece still in the units of its node
+        // or of its skin takes their scale at rest, then the import fit.
+        let mut rest = Pose::default();
+        self.rig.sample(&self.keys, None, 0., false, &mut rest);
+        let grown = |m: &Mat4| m.determinant().abs().cbrt();
+        let unit = |p: &RawPiece| {
+            let first = p.vertices.first().map_or(0, |v| v.joints[0] as usize);
+            let joint = p.skin.and_then(|s| rest.joints.get(rest.starts.get(s)? + first));
+            grown(&matrix) * joint.or_else(|| rest.world.get(p.node?)).map_or(1., grown)
+        };
+        let mut depths = None::<skin::Summary>;
+        let mut tresses = None::<strands::Summary>;
+        // Hair that asks for strands without a number shares one budget.
+        let wanted = self
+            .pieces
+            .iter()
+            .filter_map(|p| {
+                let (_, setting) = self.grooms.iter().find(|(finish, _)| *finish == p.material)?;
+                Some(strands::wanted(p, setting, unit(p)))
+            })
+            .sum::<f32>();
+        let share = if wanted > strands::BUDGET { strands::BUDGET / wanted } else { 1. };
         for mut p in self.pieces {
             let mut coarse_uv = prepared.next().flatten();
             if merge {
@@ -318,6 +354,31 @@ impl Source {
                         low.node = None;
                         low.bake(pose.world[index])?;
                     }
+                }
+            }
+            // Measured on the source triangles. Reduced levels keep vertices
+            // of this one, and with them the bytes.
+            if let Some(part) = p.gauge(unit(&p)) {
+                let all = depths.get_or_insert(skin::Summary { least: skin::THICK, ..Default::default() });
+                all.vertices += part.vertices;
+                all.authored += part.authored;
+                all.thin += part.thin;
+                all.least = all.least.min(part.least);
+            }
+            if let Some(low) = &mut coarse_uv {
+                low.gauge(unit(low));
+            }
+            // Hair asked to grow strands keeps its cards and gains a piece.
+            let mut grown = None;
+            if let Some((_, setting)) = self.grooms.iter().find(|(finish, _)| *finish == p.material) {
+                let pigment = p.material.texture.and_then(|layer| self.pigments.get(&layer));
+                if let Some((hair, stub, part)) = strands::grow(&p, setting, unit(&p), share, pigment) {
+                    p.tress = Some(Tress::Cards);
+                    if let Some(low) = &mut coarse_uv {
+                        low.tress = Some(Tress::Cards);
+                    }
+                    tresses.get_or_insert_with(Default::default).add(&part);
+                    grown = Some((stub, hair));
                 }
             }
             let count = p.indices.len() / 3;
@@ -334,7 +395,7 @@ impl Source {
             } else {
                 reduce(&fine, budget(coarse.min(requested)), true)?
             };
-            if merge && !fine.material.blend && fine.material.color[3] >= 1. {
+            if merge && fine.tress.is_none() && !fine.material.blend && fine.material.color[3] >= 1. {
                 let key = serde_json::to_vec(&fine.material)?;
                 let slot = *seen.entry(key).or_insert(batches.len());
                 if let Some((base, high)) = batches.get_mut(slot) {
@@ -344,16 +405,27 @@ impl Source {
                 }
             }
             batches.push((lite, fine));
+            batches.extend(grown);
         }
         let mut pack = Imported::default();
         pack.model.correction = Some(matrix.to_cols_array());
+        pack.model.strand_pixels = tresses.as_ref().map_or(0., |t| t.pixels);
         if !merge {
             pack.model.rig = self.rig;
             pack.stream.keys = self.keys;
         }
         let mut high = Vec::new();
         let mut deferred = false;
-        for (lite, fine) in batches {
+        let mut fibres = None::<flow::Summary>;
+        for (lite, mut fine) in batches {
+            if let Some(part) = fine.comb() {
+                let all = fibres.get_or_insert_with(Default::default);
+                all.kept += part.kept;
+                all.assigned += part.assigned;
+                all.open += part.open;
+                all.collapsed += part.collapsed;
+                all.mirrored += part.mirrored;
+            }
             deferred |= lite.indices.len() != fine.indices.len();
             let mut piece = append(&mut pack.stream, lite)?;
             let info = append(&mut pack.detail, fine)?;
@@ -409,6 +481,23 @@ impl Source {
         if !self.lightmaps.is_empty() {
             report["lightmaps"] = json!(self.lightmaps);
         }
+        if let Some(f) = fibres {
+            // Root to tip directions on hair vertices at the detailed level.
+            report["fibreFlow"] = json!({"authored":f.kept,"fromUv":f.assigned,"perPixel":f.open,
+                "collapsedTriangles":f.collapsed,"mirroredTriangles":f.mirrored});
+        }
+        if let Some(t) = &tresses {
+            // Strands grown on hair cards, drawn over them up close.
+            report["groom"] = t.report();
+        }
+        if !self.carried.is_empty() {
+            report["carried"] = json!({"version":CARRIED,"materials":self.carried});
+        }
+        if let Some(d) = depths {
+            // Body under skin vertices, measured at rest. Thin ones pass light.
+            report["skinThickness"] = json!({"vertices":d.vertices,"authored":d.authored,"thinVertices":d.thin,
+                "thinnestMm":(d.least * 1e4).round() / 10.});
+        }
         if !rig.nodes.is_empty() {
             report["nodeNames"] = json!(rig.nodes.iter().map(|n| &n.name).collect::<Vec<_>>());
             if !rig.morphs.is_empty() {
@@ -450,12 +539,17 @@ impl RawPiece {
         let y = m.y_axis.truncate();
         let z = m.z_axis.truncate();
         let normal = glam::Mat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * det.signum();
+        // Skin keeps a depth in the spare byte. It is in metres already and
+        // does not turn with the node.
+        let depth = self.material.shading.as_ref().is_some_and(|s| s.family == world::shading::Family::Skin);
         for (i, vertex) in self.vertices.iter_mut().enumerate() {
             vertex.pos = m.transform_point3(Vec3::from_array(vertex.pos)).to_array();
             let n = Vec3::from_array(
                 [vertex.normal[0], vertex.normal[1], vertex.normal[2]].map(f32::from),
             );
             let before = n;
+            let spare = vertex.normal[3];
+            let along = if depth { None } else { flow::decode(vertex.normal).map(|d| m.transform_vector3(d)) };
             let n = (normal * n).normalize_or(Vec3::Y);
             for shape in &mut self.targets {
                 let d = &mut shape[i];
@@ -463,6 +557,11 @@ impl RawPiece {
                 d.normal = (normal * (before / 127. + d.normal)).normalize_or(n) - n;
             }
             vertex.normal = n.extend(0.).to_array().map(|x| (x * 127.).round() as i8);
+            if depth {
+                vertex.normal[3] = spare;
+            } else if let Some(along) = along {
+                vertex.normal[3] = flow::encode(vertex.normal, along);
+            }
         }
         if det < 0. {
             for tri in self.indices.chunks_exact_mut(3) {
@@ -479,7 +578,29 @@ impl RawPiece {
             .extend(src.indices.into_iter().map(|i| base + i));
     }
 }
-fn append(stream: &mut Stream, p: RawPiece) -> Result<Piece> {
+impl RawPiece {
+    /// Hair needs a root to tip direction at every vertex. An authored one
+    /// stays, the rest follow the texture's V axis. Filled bytes are final,
+    /// so a second call changes nothing.
+    fn comb(&mut self) -> Option<flow::Summary> {
+        let hair = self
+            .material
+            .shading
+            .as_ref()
+            .is_some_and(|s| s.family == world::shading::Family::Hair);
+        // Grown strands hold their direction already. Their texture
+        // coordinates say nothing of it.
+        (hair && self.tress != Some(Tress::Strands)).then(|| flow::from_uv(&mut self.vertices, &self.indices))
+    }
+    /// Skin records how much body lies under each vertex, which the shader
+    /// turns into light through ears and nostrils. `scale` is metres per unit.
+    fn gauge(&mut self, scale: f32) -> Option<skin::Summary> {
+        let family = self.material.shading.as_ref().map(|s| s.family);
+        (family == Some(world::shading::Family::Skin)).then(|| skin::measure(&mut self.vertices, &self.indices, scale))
+    }
+}
+fn append(stream: &mut Stream, mut p: RawPiece) -> Result<Piece> {
+    p.comb();
     let first = stream.indices.len();
     let base = stream.vertices.len() as u32;
     let morph = p.encode_morphs(stream, base)?;
@@ -491,6 +612,7 @@ fn append(stream: &mut Stream, p: RawPiece) -> Result<Piece> {
     piece.node = p.node;
     piece.skin = p.skin;
     piece.material = p.material;
+    piece.tress = p.tress;
     piece.morph = morph;
     Ok(piece)
 }
@@ -599,6 +721,7 @@ fn simplify_piece(piece: &RawPiece, limit: usize, coarse: bool, preserve: bool) 
         piece.compact(&mut indices)
     };
     Ok(RawPiece {
+        tress: piece.tress,
         vertices,
         targets,
         indices,

@@ -27,7 +27,7 @@ fn live_selected(v:Varying)->bool{
 @fragment fn live_shaded(v:Varying)->@location(0) vec4f{
     coverage_test(v);
     if !live_selected(v){discard;}
-    let shaded=shade_surface(v,v.props.z>=64u);
+    let shaded=shade_surface(v,v.props.z>=64u,v.props.z>=64u);
     if f.settings.z==16u{return vec4f(shaded.motion.xy*f.screen.xy,0.,1.);}
     return shaded.color;
 }

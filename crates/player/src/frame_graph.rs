@@ -15,6 +15,7 @@ pub(super) enum Pass {
     Depth,
     Refine,
     Forward,
+    Subsurface,
     Refraction,
     Volume,
     Pyramid,
@@ -46,6 +47,9 @@ impl Default for Journal {
 impl Journal {
     pub fn has_refraction(&self) -> bool {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::Refraction))
+    }
+    pub fn has_subsurface(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::Subsurface))
     }
     pub fn add(&mut self, pass: Pass) {
         self.order[self.used] = pass;
@@ -297,6 +301,9 @@ impl Renderer {
                         if let Some(normals) = &t.signals.normals {
                             outputs.push(normals.name);
                         }
+                        if let Some(light) = &t.signals.scatter {
+                            outputs.push(light.name);
+                        }
                         if !prepass {
                             for tags in t.signals.coverage() {
                                 outputs.push(tags.name);
@@ -311,6 +318,15 @@ impl Renderer {
                         &["draw lists", "materials", "lights", "probes current"],
                     )
                 }
+                // Runs only with skin near enough for its light to spread
+                // across pixels. Transparent surfaces draw after it.
+                Pass::Subsurface => out.stage(
+                    "skinDiffusion",
+                    "render",
+                    &["skin.scatter", "depth", "opaque"],
+                    &["opaque"],
+                    &[],
+                ),
                 // The copy of the opaque scene is part of this stage.
                 Pass::Refraction => out.stage(
                     "refraction",

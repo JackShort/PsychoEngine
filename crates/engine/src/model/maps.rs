@@ -98,6 +98,8 @@ pub(super) struct Textures {
     pub emissive: Option<RgbaImage>,
     pub alpha: bool,
     pub lightmap: bool,
+    /// Where the model's triangles sample these maps, when the reader knows.
+    pub usage: Option<std::sync::Arc<super::usage::Usage>>,
 }
 impl Textures {
     pub fn override_maps(
@@ -169,6 +171,18 @@ impl Textures {
                 "Expected shading weight and roughness in [0,1] and ior in [1,2.5]"
             );
         }
+        // Strands grow on hair. A model-wide setting skips other materials,
+        // one on a material that is not hair is a mistake.
+        let hair = finish.shading.is_some_and(|s| s.family == world::shading::Family::Hair);
+        let groom = match option("groom") {
+            Some(value) => strands::Setting::parse(value)?,
+            None => None,
+        };
+        ensure!(
+            hair || groom.is_none() || settings["materials"].get(name).and_then(|m| m.get("groom")).is_none(),
+            "groom grows on a material of the hair family"
+        );
+        let groom = groom.filter(|_| hair);
         if let Some(value) = option("cutoff") {
             let value = value
                 .as_f64()
@@ -228,8 +242,22 @@ impl Textures {
             if foliage {
                 flags |= art::material::LEAVES;
             }
-            if self.alpha && !finish.blend && finish.cutoff == 0.5 {
-                flags |= art::material::CUTOUT;
+            if self.alpha && !finish.blend && finish.cutoff > 0. {
+                // The shader tests texture alpha against the cutoff divided
+                // by the material's own opacity. Every mip keeps the cover
+                // of the full image at that value.
+                flags |= art::material::cutout(finish.cutoff / finish.color[3].max(1e-8));
+                // A card's border is part of its outline. Mips must not
+                // blend it with ground no triangle samples.
+                if let Some(usage) = self.usage.as_deref() {
+                    let sets = [Some(&mut *m), fallback.as_mut().map(|f| &mut f.data)];
+                    for maps in sets.into_iter().flatten() {
+                        let Maps { color, normal, orm, roughness, metallic, ao, alpha } = maps;
+                        for image in [color, normal, orm, roughness, metallic, ao, alpha].into_iter().flatten() {
+                            usage.carry(image);
+                        }
+                    }
+                }
             }
             let options = json!({"roughness":1.,"metallic":1.,"flipGreen":settings.flag("flipGreen"),
                 "gain":settings["gain"].as_f64().unwrap_or(1.)});
@@ -245,7 +273,14 @@ impl Textures {
                 .decode()
                 .map_err(anyhow::Error::msg)?;
             finish.average = average(&tile.color, true);
-            finish.texture = Some(source.texture(raw)?);
+            let layer = source.texture(raw)?;
+            finish.texture = Some(layer);
+            if groom.is_some() {
+                let edge = ((tile.color.len() / 4) as f64).sqrt() as u32;
+                if let Some(pigment) = art::visual::groom::Pigment::reduce(&tile.color, edge, 128) {
+                    source.pigments.insert(layer, pigment);
+                }
+            }
         }
         if let Some(image) = self.emissive {
             let proxy = fallback
@@ -274,6 +309,9 @@ impl Textures {
                 &Value::Null,
                 source.image_edge,
             )?)?);
+        }
+        if let Some(setting) = groom {
+            source.grooms.push((finish, setting));
         }
         Ok(finish)
     }

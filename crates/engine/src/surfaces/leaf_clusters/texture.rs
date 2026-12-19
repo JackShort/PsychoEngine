@@ -204,7 +204,7 @@ pub(super) fn prepare(
     else {
         return Ok(None);
     };
-    if tile.flags & !material::CUTOUT != (material::ALPHA | material::LEAVES) {
+    if tile.flags & 0xff & !material::CUTOUT != (material::ALPHA | material::LEAVES) {
         return Ok(None);
     }
     let raw = tile.decode().map_err(anyhow::Error::msg)?;
