@@ -169,10 +169,13 @@ Throughput stops scaling linearly well before twelve workers here. Workers share
 
 ## Tests
 
+The first command below runs the [sweep tests](../crates/engine/src/runner/sweep_tests.rs). They compare 1, 2, 5 and 16 workers, compare each variant's digest, summary and stored ledger with the single-run commands, cover seeds, staged interventions, kept inputs, experimental bases, module reloads, script failures and an injected panic, exercise every limit, run and cancel sweep jobs, and compare the one-pass `run.measure` with the two-pass reference over 75 windows.
+
+The Rust tests run a queued sweep on a thread inside the test process. The [command-line check](../tests/sweep.py) drives a built `engine` binary instead, so a queued sweep runs in the detached worker process that a real client gets. It compares one and four workers, rebuilds one variant with the single-run commands, waits for a queued and persisted sweep, measures each stored variant again with `run.measure`, and cancels a sweep that was queued because of its size. It needs `cargo build --locked -p engine` first.
+
 ```sh
 ./scripts/with-env cargo test --locked -p engine --lib runner::
 ./scripts/with-env cargo test --locked -p world --lib
+./scripts/with-env python3 tests/sweep.py --engine target/debug/engine
 ./scripts/with-env cargo test --locked --workspace --no-fail-fast
 ```
-
-The first command runs the [sweep tests](../crates/engine/src/runner/sweep_tests.rs). They compare 1, 2, 5 and 16 workers, compare each variant's digest, summary and stored ledger with the single-run commands, cover seeds, staged interventions, kept inputs, experimental bases, module reloads, script failures and an injected panic, exercise every limit, run and cancel sweep jobs, and compare the one-pass `run.measure` with the two-pass reference over 75 windows.
