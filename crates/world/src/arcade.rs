@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 #[path="camera_arm.rs"]
 mod camera_arm;
 pub use camera_arm::CameraArm;
+mod haptics;
+mod seats;
+pub use seats::{SeatView,MAX_VIEWS};
+pub use haptics::{MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -172,6 +176,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather_blend:Option<crate::climate::Transition>,
     pub state:Value,pub ui:Value,
     pub camera:Lens,pub previous_camera:Lens,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
     pub controls:BTreeMap<String,i16>,
     pub physics:Physics,
     pub poses:BTreeMap<String,Presentation>,
@@ -204,6 +210,8 @@ struct Changes{
     joints:BTreeMap<String,Value>,
     events:Vec<Signal>,
     sounds:Vec<Value>,
+    rumble:Vec<haptics::Rumble>,
+    views:Option<Vec<SeatView>>,
     queries:BTreeMap<String,Value>,
     finish:Option<Finish>,
     debug:Option<Value>,
@@ -344,7 +352,7 @@ impl Arcade{
         physics.validate()?;
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
         let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,state,
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
             ui:json!({}),controls:Default::default(),hits:json!({}),params,debug:Default::default()};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
@@ -499,6 +507,7 @@ impl Arcade{
             if !valid_id(&signal.kind)||signal.detail.to_string().len()>1024{return Err("invalid game event".into())}
             step.events.push(Event::new(tick,&format!("game.{}",signal.kind),None,None,None,&signal.detail.to_string()));
         }
+        haptics::emit(std::mem::take(&mut changes.rumble),step,tick)?;
         Ok(())
     }
 }
@@ -615,6 +624,7 @@ impl State{
         game.previous_camera.clone_from(&game.camera);
         game.camera.cut=false;
         if let Some(cam)=changes.camera.take(){cam.validate()?;if !locks.has("camera"){game.camera=cam;}}
+        game.commit_views(changes.views.take(),locks.has("camera"))?;
         // A weather lock holds both the current value and any active blend.
         // Explicit run.intervene patches still use the checked setter directly.
         if let Some(w)=changes.weather.take() && !locks.has("weather"){game.set_weather(stage,w)?;}

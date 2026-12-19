@@ -33,6 +33,8 @@ mod debug_draw;
 mod lamps;
 mod shadows;
 mod rig;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod lens;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod stereo;
 use wasm_bindgen::prelude::*;
 use world::{Command,Project,Run,Recording,PLAYER_NONE};
 use serde_json::{json,Value};
@@ -161,6 +163,14 @@ impl Game{
             return json!(sample.camera).to_string();
         }
         self.run.state.play.as_ref().map(|g|json!(g.camera.interpolated(&g.previous_camera,alpha.clamp(0.,1.))).to_string()).unwrap_or("null".into())
+    }
+    /// The local players' cameras for a display of `width` by `height`, as
+    /// renderer views with their screen areas. Empty when the game shows one camera.
+    pub fn game_views(&self,alpha:f32,width:u32,height:u32)->String{
+        let Some(g)=self.run.state.play.as_ref().filter(|_|self.sequence.is_none())else{return "[]".into()};
+        let views=g.seat_views(alpha.clamp(0.,1.));
+        let rects=crate::lens::split(views.len(),[width,height]);
+        json!(views.iter().zip(rects).map(|(v,rect)|json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect})).collect::<Vec<_>>()).to_string()
     }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{

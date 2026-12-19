@@ -1,4 +1,5 @@
 use super::*;
+use crate::rig::View;
 use world::Presentation;
 
 fn project(entities: Value) -> Project {
