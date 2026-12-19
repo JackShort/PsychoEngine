@@ -10,6 +10,9 @@ brick panel with a 20 mm height map, whose relief tiles and parallax shift
 the forward pass reads, and a cutout leaf card with an emissive map.
 No external assets, downloads or authoring service are needed.
 
+A third project streams 4096 surface imports: the grid as the terrain's
+ground layer and the smooth gradient on a fixed plane.
+
 --desktop exports the same build natively and plays it in the desktop player
 (built by scripts/native.sh), then writes what its renderer reports about
 tiles to desktop.json beside a screenshot.
@@ -249,6 +252,34 @@ def author(c, out, edge=EDGE, name="project"):
     return state
 
 
+def ground(c, out):
+    """Terrain and a fixed surface whose named surfaces stream tiles."""
+    stage = out / "ground"
+    c("project.create", path=str(stage), template="blank", requestKey="create")
+    opened = c("session.open", project=str(stage), requestKey="open")
+    c.session = opened["session"]
+    revision = opened["revision"]
+    for id, image in [("grid", grid()), ("smooth", smooth())]:
+        source = stage / "assets" / (id + ".png")
+        source.parent.mkdir(exist_ok=True)
+        source.write_bytes(image)
+        revision = c("asset.import", base=revision, id=id, path="assets/" + id + ".png", author="Engine test",
+                     license="Original generated fixture", distribute=True, requestKey="import-" + id,
+                     settings=dict(kind="surface", textureEdge=EDGE))["revision"]
+    ops = [
+        dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566",
+                                                surfaces=dict(ground=dict(material="grid", meters=4)))),
+        dict(op="game.set", field="play", value=dict(state=dict(n=0))),
+        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
+        dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 0, 0], fov=50)),
+        dict(op="create", id="plate", at=[8, .02, 0],
+             components={"Visual": dict(kind="plane", size=[4, 1, 4], uvMeters=[4, 4], material="smooth")}),
+    ]
+    revision = c("scene.patch", base=revision, ops=ops, requestKey="scene")["revision"]
+    return build(c, stage, revision)
+
+
 def desktop(c, state, out):
     """The scene in the desktop player: its tile report after streaming."""
     native = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
@@ -297,10 +328,13 @@ def main():
     if state_path.exists():
         state = json.loads(state_path.read_text())
         c.session = state["session"]
+        if "ground" not in state:
+            state["ground"] = ground(Client(args.engine.resolve(), out / "state-ground"), out)
     else:
         state = author(c, out)
         # The same walls cooked at 512, the conventional path, for comparison.
         state["baseline"] = author(Client(args.engine.resolve(), out / "state-baseline"), out, 512, "baseline")
+        state["ground"] = ground(Client(args.engine.resolve(), out / "state-ground"), out)
         state_path.write_text(json.dumps(state, indent=2))
     meta = json.loads((Path(state["app"]) / "scenery.json").read_text())
     layers = [m for m in meta["materials"] if m.get("virtualEdge")]
@@ -315,6 +349,10 @@ def main():
     state["panelSlots"] = dict(bricks=bricks_["slot"], relief=bricks_["reliefMap"], leaves=leaves_["slot"],
                                glow=next(m["slot"] for m in panels_ if m["slot"] not in
                                          (bricks_["slot"], bricks_["reliefMap"], leaves_["slot"])))
+    terrain = json.loads((Path(state["ground"]["app"]) / "scenery.json").read_text())["materials"]
+    streamed = {m["id"]: m["slot"] for m in terrain if m.get("virtualEdge") == EDGE}
+    assert len(streamed) == 2, terrain
+    state["groundSlots"] = streamed
     state["wallSlots"] = dict(grid=next(m["slot"] for m in walls_ if m["id"] == "walls/0"),
                               smooth=next(m["slot"] for m in walls_ if m["id"] == "walls/1"))
     state_path.write_text(json.dumps(state, indent=2))

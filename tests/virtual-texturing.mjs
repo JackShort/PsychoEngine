@@ -404,6 +404,35 @@ if(state.baseline){
   },{root:state.baseline.app,client:'.',content:'.',...viewport})
 }
 
+// Surface imports at 4096: the terrain's ground layer and a fixed plane ask
+// for their own tiles.
+if(state.ground){
+  await fixture(async page=>{
+    await page.evaluate(install)
+    const slots=state.groundSlots
+    const layer=(r,id)=>r.layers.find(l=>l.slot===slots[id])
+    const run=(camera,options)=>page.evaluate(({camera,options})=>vt.settle(camera,options),{camera,options})
+    const shot=name=>page.screenshot({path:path.join(out,name+'.png')})
+    const views={terrain:{eye:[-3,1.2,3],target:[-3,0,1.6],fov:50,jitter:false},plate:{eye:[8,1.1,.6],target:[8,0,0],fov:50,jitter:false}}
+    const held=await run(views.terrain,{feed:false,max:24})
+    const heldImage=stats(await page.evaluate(()=>vt.luma()))
+    await shot('terrain-held')
+    check('terrain.requests',held.report.requestedTiles>0&&held.report.residentTiles===0,{requested:held.report.requestedTiles})
+    const terrain=await run(views.terrain)
+    const terrainImage=stats(await page.evaluate(()=>vt.luma()))
+    await shot('terrain-streamed')
+    check('terrain.resident',terrain.report.missingTiles===0&&layer(terrain.report,'grid').residentLevels.includes(0),
+      {grid:layer(terrain.report,'grid'),frames:terrain.frames})
+    check('terrain.detail',terrainImage.contrast>2*heldImage.contrast,{held:heldImage.contrast,streamed:terrainImage.contrast})
+    const plate=await run(views.plate)
+    const plateImage=stats(await page.evaluate(()=>vt.luma()))
+    await shot('plate-streamed')
+    check('fixed.resident',plate.report.missingTiles===0&&layer(plate.report,'smooth').resident>0,{smooth:layer(plate.report,'smooth'),frames:plate.frames})
+    results.ground={terrain:{frames:terrain.frames,ms:terrain.ms,held:heldImage,streamed:terrainImage,layer:layer(terrain.report,'grid')},
+      plate:{frames:plate.frames,ms:plate.ms,image:plateImage,layer:layer(plate.report,'smooth')}}
+  },{root:state.ground.app,client:'.',content:'.',...viewport})
+}
+
 // The shipped worker: it fetches and checks each page against the build
 // manifest, decodes the masked tiles in its decoder worker and hands them to
 // the renderer. The probe is appended to a private test response only.
