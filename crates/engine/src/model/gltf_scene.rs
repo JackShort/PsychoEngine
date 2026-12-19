@@ -25,10 +25,12 @@ fn external(files: &Files, file: &str, uri: &str) -> Result<Vec<u8>> {
 }
 fn unpack(files: &Files, file: &str) -> Result<(gl::Document, Vec<Vec<u8>>)> {
     let expanded = expand::expand(files, file)?;
+    let bytes = expanded.as_deref().unwrap_or(&files[file]);
+    expand::guard(bytes)?;
     let gl::Gltf {
         document: doc,
         mut blob,
-    } = gl::Gltf::from_slice(expanded.as_deref().unwrap_or(&files[file]))?;
+    } = gl::Gltf::from_slice(bytes)?;
     ensure!(
         doc.nodes().len() <= MAX_NODES
             && doc.meshes().len() <= 4096

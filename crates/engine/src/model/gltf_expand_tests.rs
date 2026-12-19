@@ -410,6 +410,33 @@ fn damaged_streams_return_errors_without_panicking() {
     }
 }
 
+/// The validating glTF reader indexes the POSITION accessor before it reports
+/// a bad index, and leaves animation targets unchecked for later unwraps. Such
+/// documents, plain or compressed, are refused before the reader sees them.
+#[test]
+fn documents_the_validating_reader_would_panic_on_are_rejected() {
+    for (label, (doc, data)) in [
+        ("plain", animated_panel(false)),
+        ("meshopt", meshopt_document(animated_panel(false))),
+    ] {
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut changed = doc.clone();
+            change(&mut changed);
+            message(label, changed, data.clone())
+        };
+        let found = with(&|d| {
+            d.as_object_mut().unwrap().remove("accessors");
+        });
+        assert!(found.contains("names POSITION accessor 0, which is missing"), "{label}: {found}");
+        let found = with(&|d| d["meshes"][0]["primitives"][0]["attributes"]["POSITION"] = json!(99));
+        assert!(found.contains("names POSITION accessor 99"), "{label}: {found}");
+        let found = with(&|d| d["animations"][0]["channels"][0]["target"]["path"] = json!("twist"));
+        assert!(found.contains("targets the unknown path twist"), "{label}: {found}");
+        let found = with(&|d| d["animations"][0]["channels"][0]["target"]["node"] = json!(40));
+        assert!(found.contains("targets node 40, which is missing"), "{label}: {found}");
+    }
+}
+
 #[test]
 fn public_asset_import_converts_compressed_gltf_without_the_visual_flag() {
     let base = std::env::temp_dir().join(format!(

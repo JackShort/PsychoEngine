@@ -361,6 +361,75 @@ fn dequantize(target: &mut Value, out: &mut Expanded) -> Result<()> {
     Ok(())
 }
 
+/// What `guard` reads of a document. Everything else is skipped unread.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Outline {
+    accessors: Vec<serde::de::IgnoredAny>,
+    nodes: Vec<serde::de::IgnoredAny>,
+    meshes: Vec<OutlineMesh>,
+    animations: Vec<OutlineAnimation>,
+}
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct OutlineMesh {
+    primitives: Vec<OutlinePrimitive>,
+}
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct OutlinePrimitive {
+    attributes: serde_json::Map<String, Value>,
+}
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct OutlineAnimation {
+    channels: Vec<OutlineChannel>,
+}
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct OutlineChannel {
+    target: serde_json::Map<String, Value>,
+}
+/// The validating reader indexes a primitive's POSITION accessor before it
+/// reports that index as out of range, and never validates animation channel
+/// targets, which the document accessors later unwrap. A damaged file would
+/// panic in either place, so both are checked here first.
+pub(super) fn guard(bytes: &[u8]) -> Result<()> {
+    let (text, _) = split(bytes)?;
+    let Ok(doc) = serde_json::from_slice::<Outline>(text) else {
+        // The reader reports a malformed document itself.
+        return Ok(());
+    };
+    for (m, mesh) in doc.meshes.iter().enumerate() {
+        for (p, primitive) in mesh.primitives.iter().enumerate() {
+            if let Some(index) = primitive.attributes.get("POSITION").and_then(Value::as_u64) {
+                ensure!(
+                    index < doc.accessors.len() as u64,
+                    "mesh {m} primitive {p} names POSITION accessor {index}, which is missing"
+                );
+            }
+        }
+    }
+    for (a, animation) in doc.animations.iter().enumerate() {
+        for (c, channel) in animation.channels.iter().enumerate() {
+            if let Some(node) = channel.target.get("node").and_then(Value::as_u64) {
+                ensure!(
+                    node < doc.nodes.len() as u64,
+                    "animation {a} channel {c} targets node {node}, which is missing"
+                );
+            }
+            if let Some(path) = channel.target.get("path").and_then(Value::as_str) {
+                ensure!(
+                    matches!(path, "translation" | "rotation" | "scale" | "weights"),
+                    "animation {a} channel {c} targets the unknown path {}",
+                    path.chars().take(32).collect::<String>()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A cheap scan of the JSON text. A hit still needs `extensionsUsed` to agree.
 fn mentioned(text: &[u8]) -> bool {
     let mentions = |name: &str| text.windows(name.len()).any(|w| w == name.as_bytes());
