@@ -5,6 +5,15 @@ mod audio;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
+/// The block encoder the renderer runs at upload, for load-time measurement
+/// and decoder cross-checks. `format` is `bc7`, `astc` or `etc2`.
+#[wasm_bindgen]
+pub fn encode_blocks(format:&str,rgba:&[u8],width:u32,height:u32)->JsResult<Vec<u8>>{
+    use art::material::block::Format;
+    let format=match format{"bc7"=>Format::Bc7,"astc"=>Format::Astc4x4,"etc2"=>Format::Etc2Rgba8,_=>return Err(err("expected bc7, astc or etc2"))};
+    if width==0||height==0||rgba.len()as u64!=4*u64::from(width)*u64::from(height){return Err(err("expected width*height RGBA8 texels"))}
+    Ok(format.encode(rgba,width,height).unwrap())
+}
 #[wasm_bindgen]
 pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
 mod instances;
@@ -13,6 +22,7 @@ mod visual;
 mod stream;
 mod levels;
 #[cfg(any(target_arch="wasm32",test))]mod camera_arm;
+#[cfg(any(target_arch="wasm32",test))]mod tier;
 #[cfg(target_arch="wasm32")]mod render;
 #[cfg(target_arch="wasm32")]mod ui;
 #[cfg(target_arch="wasm32")]mod effects;

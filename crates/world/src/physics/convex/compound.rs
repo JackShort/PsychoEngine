@@ -35,13 +35,15 @@ pub struct PartProperties {
 impl Shape {
     /// Authored local indexed pieces, in ABI order. Each slice of indices
     /// is relative to its own vertex slice. Primitives have no indexed data.
+    /// A cylinder or cone inside a compound yields one empty piece.
     pub fn indexed_parts(&self) -> impl Iterator<Item = (&[[f32; 3]], &[[u16; 3]])> {
         let parts = if let Self::Compound { parts } = self {
             parts.as_slice()
         } else {
             std::slice::from_ref(self)
         };
-        parts.iter().filter_map(|p| match p {
+        let nested = matches!(self, Self::Compound { .. });
+        parts.iter().filter_map(move |p| match p {
             Self::Convex {
                 vertices,
                 triangles,
@@ -50,6 +52,8 @@ impl Shape {
                 vertices,
                 triangles,
             } => Some((vertices.as_slice(), triangles.as_slice())),
+            // Keep one row per part. A cylinder or cone has no buffers.
+            Self::Cylinder { .. } | Self::Cone { .. } if nested => Some((&[][..], &[][..])),
             _ => None,
         })
     }
@@ -74,12 +78,14 @@ impl Shape {
             .iter()
             .enumerate()
             .map(|(index, h)| {
+                // A cylinder or cone part has no indexed buffers.
+                let indexed = h.curve.is_none();
                 let item = PartProperties {
                     index,
                     first_vertex: vertices,
                     first_triangle: triangles,
-                    vertices: h.points.len(),
-                    triangles: h.triangles.len(),
+                    vertices: if indexed { h.points.len() } else { 0 },
+                    triangles: if indexed { h.triangles.len() } else { 0 },
                     volume: h.volume(),
                     centroid: h.centroid().to_array(),
                     mass: f64::from(mass) * (h.volume() / group.volume()),
@@ -107,6 +113,17 @@ struct Scale {
 }
 impl Scale {
     fn of(h: &Hull) -> Self {
+        if let Some(f) = h.curve {
+            let (min, max) = f.bounds();
+            let magnitude = min.abs().max(max.abs()).max_element();
+            let span = (max - min).max_element();
+            return Self {
+                min,
+                max,
+                resolution: (f64::from(f32::EPSILON) * (2. * magnitude).max(4. * span)).max(1e-10),
+                depth: f.depth(),
+            };
+        }
         let min = h
             .points
             .iter()
@@ -160,6 +177,9 @@ impl Hull {
     pub(in crate::physics) fn exposed(&self, part: usize, point: V, outward: V) -> bool {
         self.members[part].neighbors.iter().all(|&(neighbor, tol)| {
             let other = &self.members[neighbor];
+            if let Some(f) = other.curve {
+                return f.outside(point).0 > tol || f.extent(outward) - outward.dot(point) <= 2. * tol;
+            }
             other
                 .faces
                 .iter()
@@ -172,31 +192,37 @@ impl Hull {
     }
     pub(super) fn compound(parts: &[Shape]) -> Result<(Self, f64)> {
         if !(1..=MAX_PARTS).contains(&parts.len()) {
-            return Err(format!("Compound requires 1–{MAX_PARTS} convex parts"));
+            return Err(format!("Compound requires 1–{MAX_PARTS} convex, cylinder or cone parts"));
         }
         let (mut nv, mut nt) = (0, 0);
         let mut members = Vec::<Hull>::with_capacity(parts.len());
         let mut scales = Vec::<Scale>::with_capacity(parts.len());
         let mut tolerance = 0f64;
         for (i, shape) in parts.iter().enumerate() {
-            let Shape::Convex {
-                vertices,
-                triangles,
-            } = shape
-            else {
-                return Err(format!(
-                    "Compound parts[{i}] must be a convex solid. Nesting is unsupported"
-                ));
-            };
-            nv += vertices.len();
-            nt += triangles.len();
-            if nv > MAX_VERTICES || nt > MAX_TRIANGLES {
-                return Err(format!(
-                    "Compound requires at most {MAX_VERTICES} vertices and {MAX_TRIANGLES} triangles in total"
-                ));
+            let mut h = match shape {
+                Shape::Convex {
+                    vertices,
+                    triangles,
+                } => {
+                    nv += vertices.len();
+                    nt += triangles.len();
+                    if nv > MAX_VERTICES || nt > MAX_TRIANGLES {
+                        return Err(format!(
+                            "Compound requires at most {MAX_VERTICES} vertices and {MAX_TRIANGLES} triangles in total"
+                        ));
+                    }
+                    Hull::new(vertices, triangles)
+                }
+                Shape::Cylinder { .. } | Shape::Cone { .. } => {
+                    curved::check(shape).map(Hull::revolved)
+                }
+                _ => {
+                    return Err(format!(
+                        "Compound parts[{i}] must be a convex solid, cylinder or cone. Nesting is unsupported"
+                    ));
+                }
             }
-            let mut h =
-                Hull::new(vertices, triangles).map_err(|e| format!("Compound parts[{i}]: {e}"))?;
+            .map_err(|e| format!("Compound parts[{i}]: {e}"))?;
             let scale = Scale::of(&h);
             for (j, other) in scales.iter().enumerate() {
                 let tol = scale.tolerance(other);
@@ -230,6 +256,7 @@ impl Hull {
                 integral,
                 members,
                 neighbors: Vec::new(),
+                curve: None,
             },
             tolerance,
         ))

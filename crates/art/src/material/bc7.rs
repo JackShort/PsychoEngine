@@ -495,11 +495,11 @@ fn encode_mode5(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Independent Khronos BC7 Mode 5 + Mode 6 decoder for exact bit-level validation.
-    fn decode_block(bytes: &[u8]) -> [[u8; 4]; 16] {
+    pub fn decode_block(bytes: &[u8]) -> [[u8; 4]; 16] {
         let bits = u128::from_le_bytes(bytes[..16].try_into().unwrap());
         let mode = bits.trailing_zeros();
         let mut out = [[0u8; 4]; 16];

@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution} from '../web/resolution.mjs'
+import {Resolution,Cadence} from '../web/resolution.mjs'
 
 function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz}={}){
    const gpu=[]
@@ -68,4 +68,12 @@ test('Compact can still use full resolution on a fast display',()=>{
   for(let i=0;i<36;i++)window(r,i*32,12,{targetHz:40})
   assert.equal(r.scale,1)
   assert.equal(r.history.length,6)
+})
+test('Mobile paces like Compact from a lower start and leaves the others unchanged',()=>{
+  const mobile=new Resolution('mobile'),compact=new Resolution('compact'),standard=new Resolution('standard')
+  assert.equal(mobile.scale,.66)
+  assert.equal(compact.scale,.73)
+  assert.equal(standard.scale,.88)
+  for(const key of ['low','ms','gpuBudget','memoryBudget','floor'])assert.equal(mobile[key],compact[key],key)
+  assert.deepEqual([new Cadence('mobile').base,new Cadence('compact').base,new Cadence().base],[30,30,60])
 })

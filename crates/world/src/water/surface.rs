@@ -637,6 +637,10 @@ impl<'a> Field<'a> {
                         let d=rot*axis;
                         body.shape.indexed_parts().flat_map(|(v,_)|v).map(|&v|Vec3::from(v).dot(d).abs()).fold(0.,f32::max)
                     }
+                    crate::Shape::Cylinder { .. } | crate::Shape::Cone { .. } => body
+                        .shape
+                        .revolved_reach((rot * axis).to_array())
+                        .unwrap_or(0.),
                     crate::Shape::Mesh { .. } => 0.,
                 }
             };

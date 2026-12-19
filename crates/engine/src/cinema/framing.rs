@@ -181,8 +181,25 @@ impl Box3 {
                     radius,
                     half_height,
                 } => DVec3::splat(*radius as f64) + DVec3::Y * (*half_height as f64),
+                world::Shape::Cylinder { .. } | world::Shape::Cone { .. } => {
+                    let mut b = Self::empty();
+                    if let Some((lo, hi)) = body.shape.revolved_bounds() {
+                        b.add(as_vec(lo));
+                        b.add(as_vec(hi));
+                    }
+                    return Some((b, "body"));
+                }
                 world::Shape::Convex { .. } | world::Shape::Mesh { .. } | world::Shape::Compound{..} => {
                     let mut b = Self::empty();
+                    for part in match &body.shape {
+                        world::Shape::Compound { parts } => parts.as_slice(),
+                        _ => &[],
+                    } {
+                        if let Some((lo, hi)) = part.revolved_bounds() {
+                            b.add(as_vec(lo));
+                            b.add(as_vec(hi));
+                        }
+                    }
                     for &p in body.shape.indexed_parts().flat_map(|(v,_)|v) {
                         b.add(as_vec(p))
                     }

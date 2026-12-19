@@ -1,9 +1,11 @@
-//! Local-space acceleration for simplified static meshes. The immutable shape
+//! Local-space acceleration for static and kinematic meshes. The immutable shape
 //! and its index are shared across snapshots and staged ticks. Only the authored
 //! body is serialized, compared or hashed.
-use super::geometry::Bounds;
 use super::*;
 use std::sync::Arc;
+#[path = "mesh_tree.rs"]
+mod tree;
+pub(super) use tree::{MeshTree, slab};
 
 #[derive(Clone, Debug)]
 pub(super) struct SharedBody(Arc<Definition>);
@@ -28,19 +30,7 @@ impl SharedBody {
             triangles,
         } = &body.shape
         {
-            let mut leaves = triangles
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let [a, b, c] = t.map(|k| vec(vertices[usize::from(k)]));
-                    let bounds = Bounds {
-                        min: a.min(b).min(c),
-                        max: a.max(b).max(c),
-                    };
-                    (i, bounds)
-                })
-                .collect::<Vec<_>>();
-            Some(MeshTree::build(&mut leaves))
+            Some(MeshTree::new(vertices, triangles))
         } else {
             None
         };
@@ -87,49 +77,6 @@ impl<'de> Deserialize<'de> for SharedBody {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct MeshTree {
-    pub bounds: Bounds,
-    contents: Contents,
-}
-
-#[derive(Debug)]
-enum Contents {
-    Leaf(Vec<usize>),
-    Branches(Box<[MeshTree; 2]>),
-}
-
-impl MeshTree {
-    fn build(items: &mut [(usize, Bounds)]) -> Self {
-        let bounds = items.iter().fold(items[0].1, |b, (_, v)| b.union(*v));
-        let contents = if items.len() <= 8 {
-            Contents::Leaf(items.iter().map(|(i, _)| *i).collect())
-        } else {
-            let span = bounds.max - bounds.min;
-            let axis = if span.y > span.x && span.y > span.z {
-                1
-            } else if span.z > span.x {
-                2
-            } else {
-                0
-            };
-            let key = |b: Bounds| b.min[axis] + b.max[axis];
-            items.sort_unstable_by(|a, b| key(a.1).total_cmp(&key(b.1)).then(a.0.cmp(&b.0)));
-            let (a, b) = items.split_at_mut(items.len() / 2);
-            Contents::Branches(Box::new([Self::build(a), Self::build(b)]))
-        };
-        Self { bounds, contents }
-    }
-    pub fn visit(&self, bounds: Bounds, visit: &mut impl FnMut(usize)) {
-        if !self.bounds.intersects(bounds) {
-            return;
-        }
-        match &self.contents {
-            Contents::Leaf(indices) => indices.iter().copied().for_each(visit),
-            Contents::Branches(children) => {
-                children[0].visit(bounds, visit);
-                children[1].visit(bounds, visit);
-            }
-        }
-    }
-}
+#[cfg(test)]
+#[path = "moving_mesh_tests.rs"]
+mod tests;

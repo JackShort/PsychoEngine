@@ -76,7 +76,7 @@ Each sample has `distance`, `fraction`, `parameter`, `position`, `tangent`, `rig
 | `junction` | Combine 2–32 open `mouths` from sweep reports. An optional `center` defines a star-shaped fan with existing rim vertices. Crossing mouths are rejected. |
 | `polygon` | Use a `triangulate` request to produce an indexed surface with holes. |
 
-An optional `transform` applies translation, unit rotation and nonzero scale, including reflection with winding correction. Place conforming geometry through its control points. `geometry.generate` also takes `appearance` with Visual surface fields, `tags`, `lod`, `collision` and `collisionLod`. Each persisted mesh uses one selected visual level and one optional static physical level. Regeneration can choose another level. These generated levels do not create an automatic runtime LOD chain. Mesh operations allow 240,000 vertices and 240,000 triangles. A static physical mesh allows 4,096 of each.
+An optional `transform` applies translation, unit rotation and nonzero scale, including reflection with winding correction. Place conforming geometry through its control points. `geometry.generate` also takes `appearance` with Visual surface fields, `tags`, `lod`, `collision` and `collisionLod`. Each persisted mesh uses one selected visual level and one optional static physical level. Regeneration can choose another level. These generated levels do not create an automatic runtime LOD chain. Mesh operations allow 240,000 vertices and 240,000 triangles. A physical mesh allows 65,536 vertices and 131,072 triangles.
 
 ## Planar regions
 

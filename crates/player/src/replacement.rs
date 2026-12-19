@@ -261,7 +261,7 @@ impl Renderer {
             let steady = Persistent {
                 local: local_shadow::Atlas::new(d, &game.project, self.compact),
                 lamps: crate::lamps::Lamps::new(&game.project),
-                medium: medium::Grid::new(d, &game.project, self.compact),
+                medium: medium::Grid::new(d, &game.project, self.tier.froxels()),
                 dome,
                 fx,
                 transport,

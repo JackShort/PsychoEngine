@@ -51,6 +51,12 @@ pub const CONVEX:u32=5;
 /// One body with disjoint convex pieces. dimensions[0] counts parts.
 /// mesh kind 2 returns [first_vertex, vertices, first_triangle, triangles].
 pub const COMPOUND:u32=6;
+/// Solid cylinder or cone. dimensions are [radius, half_height, 0] with
+/// the axis on local Y through the body origin. A query uses that
+/// placement. A body authored with another center or axis reports the
+/// same code and dimensions without its placement.
+pub const CYLINDER:u32=7;
+pub const CONE:u32=8;
 pub const BEGIN:u32=1;
 pub const STAY:u32=2;
 pub const END:u32=3;

@@ -41,7 +41,7 @@ impl PlanarRenderer {
             device_info,
             clock,
             fault,
-        } = connect_surface(canvas, width, height).await?;
+        } = connect_surface(canvas, width, height, &Default::default()).await?;
         // Depth is not sampled for a planar projection. The binding keeps
         // planar and spatial interfaces on the exact same shader and layout.
         let depth = Image::new(&device, "unused depth binding", 1, 1, DEPTH);

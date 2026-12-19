@@ -4,6 +4,7 @@ import {PadAdapter,ActionQueue,PlayCursor} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence} from './resolution.mjs'
+import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
@@ -12,7 +13,7 @@ function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
 const preferred=preference('game.renderer.profile')
-const profile=['compact','standard'].includes(preferred)?preferred:innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+const profile=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
 const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
@@ -22,13 +23,19 @@ let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
-let pending={},pendingCount=0,speed=1,aim=[0,0],pointer,selection=[],nextId=1
+let pending={},pendingCount=0,speed=1,aim=[0,0],selection=[],nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   contrast:matchMedia('(prefers-contrast:more)').matches}
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
 const input=new ActionQueue((source,binding,down,value)=>{
   device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
 }),padAdapter=new PadAdapter(),levelMetrics=[]
+// Touch look follows each finger from its own last position, so it does not
+// depend on movementX. A finger that lands on an interactive part of the
+// game's interface, such as its own on-screen buttons, does not turn the view.
+const fingers=new Map()
+const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interactive&&!disabled&&b&&
+  x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
 let bindingState={mode:'default'},focused=true
 const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
@@ -56,8 +63,12 @@ function device(event){
   sample(deviceTrace,{frame:currentFrame(),tick,phase,focus:feedback.focus,...event},64)
 }
 function fatal(message){
-  cursor.release();ready=false;phase='failure';lastError=String(message)
-  document.body.dataset.phase=phase;startup.hidden=false;startup.textContent=lastError
+  const text=failureText(message,'Unable to continue')
+  cursor.release();ready=false;phase='failure';lastError=text.gpu?text.title+': '+String(message?.message??message):text.message
+  document.body.dataset.phase=phase;document.body.dataset.reason=text.code;startup.hidden=false
+  const title=document.createElement('strong');title.textContent=text.title
+  const detail=document.createElement('p');detail.textContent=text.message
+  startup.replaceChildren(title,detail);startup.setAttribute('role','alert')
   const line=document.createElement('div')
   line.textContent='Build '+build
   const restart=document.createElement('button')
@@ -71,7 +82,7 @@ function fatal(message){
   console.error(lastError)
 }
 function size(){
-  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile==='compact'
+  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile!=='standard'
   const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
   const scene=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
   const width=Math.round(w*ratio),height=Math.round(h*ratio)
@@ -80,7 +91,7 @@ function size(){
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
-function resetInput(){input.clear();aim=[0,0];pending={};pendingCount=0;padAdapter.reset();sentControls=''}
+function resetInput(){input.clear();aim=[0,0];fingers.clear();pending={};pendingCount=0;padAdapter.reset();sentControls=''}
 function bind(mapping){
    controls=mapping;axes=controls.bindings;resetInput()
 }
@@ -457,16 +468,20 @@ function actions(){
      if(type==='pointerdown'){
        cursor.arm(e)
        try{surface.setPointerCapture(e.pointerId)}catch{}
-       pointer={x,y,id:e.pointerId}
+       if(device==='touch')fingers.set(e.pointerId,{x,y,control:onControl(x,y)})
        sound()
        // Second and third presses in place select a word and a line.
        const t=now(),again=t-press.t<450&&press.button===button&&Math.hypot(x-press.x,y-press.y)<6
        press={t,x,y,button,count:again?press.count%3+1:1}
        clicks=press.count
      }
-     if(type==='pointermove'&&inGame()&&controls.look)look(e,device==='touch')
+     const finger=device==='touch'&&fingers.get(e.pointerId)
+     if(finger&&type==='pointermove'){
+       if(!finger.control&&inGame()&&controls.look)look({movementX:x-finger.x,movementY:y-finger.y},true)
+       finger.x=x;finger.y=y
+     }else if(device!=='touch'&&type==='pointermove'&&inGame()&&controls.look)look(e)
      if(type==='pointercancel')resetInput()
-     if(type==='pointerup'||type==='pointercancel')pointer=null
+     if(type==='pointerup')fingers.delete(e.pointerId)
      route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks})
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
@@ -476,7 +491,7 @@ function actions(){
     cursor.release();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
   addEventListener('gamepaddisconnected',()=>{device({kind:'disconnect',source:'pad',owner:'platform'});padAdapter.detach(input)})
-  addEventListener('resize',()=>{resetPresentation();view=size()})
+  watchViewport(()=>{resetPresentation();view=size()})
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
@@ -696,10 +711,11 @@ export function inspect(){
     camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
-    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),padConnected:padAdapter.id!==null,trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
+    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:[...fingers.values()].map(f=>({control:f.control})),padConnected:padAdapter.id!==null,trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
 }
 try{
- if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('This game requires WebGPU on a secure connection or localhost.')
+ const unsupported=webgpuIssue(surface)
+ if(unsupported)throw unsupported
  view=size()
  const canvas=surface.transferControlToOffscreen()
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
@@ -708,4 +724,4 @@ try{
  actions()
  send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale},[canvas])
  requestAnimationFrame(loop)
-}catch(e){fatal(e.message)}
+}catch(e){fatal(e)}

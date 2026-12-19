@@ -230,8 +230,11 @@ impl Targets{
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact);
     self.blend=Self::blend_groups(d,p,r,&r.materials,r.world.visuals.as_ref(),&self.water,&self.depth);
  }
- fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4])->Self{
+ /// `lens` is false when the tier never runs motion blur or bokeh depth
+ /// of field. Their targets then hold one texel and are never written.
+ fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4],lens:bool)->Self{
     let [w,h,full_w,full_h]=dim;
+    let (lens_w,lens_h)=if lens{(full_w,full_h)}else{(1,1)};
     let color=Image::new(d,"opaque",w,h,HDR);
     let motion=Image::new(d,"motion",w,h,HDR);
     let depth=Image::new(d,"depth",w,h,DEPTH);
@@ -242,8 +245,8 @@ impl Targets{
     let water=Image::with_usage(d,"water and particles",w,h,HDR,w::TextureUsages::COPY_DST);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
-    let post_hdr=Image::new(d,"motion blur hdr",full_w,full_h,HDR);
-    let tw=full_w.div_ceil(16).max(1);let th=full_h.div_ceil(16).max(1);
+    let post_hdr=Image::new(d,"motion blur hdr",lens_w,lens_h,HDR);
+    let tw=lens_w.div_ceil(16).max(1);let th=lens_h.div_ceil(16).max(1);
     let vel_tile=Image::storage(d,"velocity tile max",tw,th,HDR);
     let vel_max=Image::storage(d,"velocity neighbor max",tw,th,HDR);
     let w0=full_w.div_ceil(2).max(1);let h0=full_h.div_ceil(2).max(1);
@@ -251,10 +254,11 @@ impl Targets{
     let w2=w1.div_ceil(2).max(1);let h2=h1.div_ceil(2).max(1);
     let w3=w2.div_ceil(2).max(1);let h3=h2.div_ceil(2).max(1);
     let w4=w3.div_ceil(2).max(1);let h4=h3.div_ceil(2).max(1);
-    let dof_coc=Image::new(d,"dof prefilter coc",w0,h0,HDR);
-    let dof_near_tile=Image::new(d,"dof near tile",w0.div_ceil(8).max(1),h0.div_ceil(8).max(1),TextureFormat::R32Float);
-    let dof_near=Image::new(d,"dof near bokeh",w0,h0,HDR);
-    let dof_far=Image::new(d,"dof far bokeh",w0,h0,HDR);
+    let (dw,dh)=if lens{(w0,h0)}else{(1,1)};
+    let dof_coc=Image::new(d,"dof prefilter coc",dw,dh,HDR);
+    let dof_near_tile=Image::new(d,"dof near tile",dw.div_ceil(8).max(1),dh.div_ceil(8).max(1),TextureFormat::R32Float);
+    let dof_near=Image::new(d,"dof near bokeh",dw,dh,HDR);
+    let dof_far=Image::new(d,"dof far bokeh",dw,dh,HDR);
     let mut bloom=Image::storage(d,"bloom",w0,h0,HDR);
     let bloom_m1=Image::storage(d,"bloom m1",w1,h1,HDR);
     let bloom_m2=Image::storage(d,"bloom m2",w2,h2,HDR);
@@ -300,7 +304,7 @@ pub struct Renderer{
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,
-   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,fault:Arc<Mutex<Option<String>>>,
+   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,live:Option<diagnostics::LiveInspector>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
@@ -315,23 +319,67 @@ fn dims(w:u32,h:u32,scale:f32)->[u32;4]{
     let inner=|v:u32|((v as f32*scale.clamp(0.46,1.))as u32).max(8).next_multiple_of(2);
     [inner(x),inner(y),x,y]
 }
+/// Standard and Compact pass the host's scale through unchanged.
+fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier)->[u32;4]{
+    let [x,y]=display_dims(w,h);
+    dims(w,h,tier.internal_scale(scale,x,y))
+}
 #[path="planar.rs"]pub(crate) mod planar;
 struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
 }
-async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32)->JsResult<Context>{
+/// Optional trailing argument of `Renderer.connect`. Absent fields keep the
+/// automatic choice, so existing callers are unaffected.
+#[derive(Deserialize,Default)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+pub(crate) struct ConnectOptions{
+    /// Force one block format for testing: `bc7`, `astc`, `etc2` or `rgba8`.
+    /// A format the adapter lacks falls back to `rgba8`.
+    textures:Option<String>,
+    /// Quality tier: `standard`, `compact` or `mobile`. Absent, the
+    /// `compact` argument selects Standard or Compact as before.
+    tier:Option<String>,
+}
+impl ConnectOptions{
+    fn parse(text:Option<String>)->JsResult<Self>{
+        text.map_or(Ok(Self::default()),|t|world::parse_json(&t).map_err(err))
+    }
+}
+/// One compression feature at most. BC stays first, so a desktop device
+/// is created with exactly the features it had before ASTC and ETC2.
+fn texture_feature(available:w::Features,forced:Option<&str>)->JsResult<w::Features>{
+    use art::material::block::Format;
+    let has=|f|available.contains(f);
+    let [bc,astc,etc2]=[w::Features::TEXTURE_COMPRESSION_BC,w::Features::TEXTURE_COMPRESSION_ASTC,w::Features::TEXTURE_COMPRESSION_ETC2];
+    let format=match forced{
+        None=>Format::select(has(bc),has(astc),has(etc2)),
+        Some("bc7")=>Format::select(has(bc),false,false),
+        Some("astc")=>Format::select(false,has(astc),false),
+        Some("etc2")=>Format::select(false,false,has(etc2)),
+        Some("rgba8")=>Format::Rgba8,
+        Some(other)=>return Err(err(format!("unknown texture format {other}"))),
+    };
+    Ok(match format{Format::Bc7=>bc,Format::Astc4x4=>astc,Format::Etc2Rgba8=>etc2,Format::Rgba8=>w::Features::empty()})
+}
+async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
       let instance=w::Instance::default();
       let output=instance.create_surface(w::SurfaceTarget::OffscreenCanvas(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
-      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::TEXTURE_COMPRESSION_BC|w::Features::SHADER_F16);
+      let blocks=texture_feature(features,options.textures.as_deref())?;
+      let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
+      let has=|f|requested.contains(f);
+      let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
          "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
          "f16Available":features.contains(w::Features::SHADER_F16),"f16Enabled":requested.contains(w::Features::SHADER_F16),
          "bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
-         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC)});
+         "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC),
+         "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
+         "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
+         "textureCompression":texture_format.name()});
       let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
@@ -365,12 +413,15 @@ impl Renderer{
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>)->JsResult<Renderer>{
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
+      let options=ConnectOptions::parse(options)?;
+      let tier=crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?;
+      let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h).await?;
+      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h,&options).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
-      let dim=dims(rw,rh,scale);
+      let dim=tier_dims(rw,rh,scale,tier);
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let graph=game.project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
@@ -383,7 +434,7 @@ impl Renderer{
       let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
-      let shadow_size=if compact{1024}else{2048};
+      let shadow_size=tier.sun_shadow();
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=[Image::new(&device,"near sun",shadow_size,shadow_size,DEPTH),Image::new(&device,"far sun",shadow_size,shadow_size,DEPTH)];
       let transport=Transport::new(&device,&manifest,compact,game.project.game.terrain(),&game.project.game.environment);
@@ -409,12 +460,12 @@ impl Renderer{
       let mut exposure_init=[0u32;68];
       exposure_init[64]=1.0f32.to_bits();exposure_init[65]=1.0f32.to_bits();exposure_init[66]=0.18f32.to_bits();
       let exposure=upload(&device,"auto exposure histogram",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST|w::BufferUsages::COPY_SRC,&exposure_init);
-      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,compact),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{local:local_shadow::Atlas::new(&device,&game.project,compact),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
-      let targets=Targets::new(&device,&program,&steady,dim);
+      let targets=Targets::new(&device,&program,&steady,dim,tier.lens_effects());
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new()})
    }
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
@@ -464,12 +515,12 @@ impl Renderer{
        let display=display_dims(w,h);
        self.resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
        let [rw,rh]=resolve_dims(display,self.resolve);
-       let value=dims(rw,rh,scale);
+       let value=tier_dims(rw,rh,scale,self.tier);
        if display[0]!=self.config.width||display[1]!=self.config.height{
           self.config.width=display[0];self.config.height=display[1];self.output.configure(&self.device,&self.config);
        }
        if value==self.targets.dimensions(){return}
-       self.targets=Targets::new(&self.device,&self.program,&self.steady,value);
+       self.targets=Targets::new(&self.device,&self.program,&self.steady,value,self.tier.lens_effects());
        self.extensions.targets_changed();
        self.live=None;
        self.generation=0;
@@ -494,18 +545,20 @@ impl Renderer{
            bytes+=img.bytes;
            allocations.push(json!({"id":img.name,"bytes":img.bytes,"width":img.width,"height":img.height,"format":format!("{:?}",img.texture.format())}))
        }
-       json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
+       let mut report=json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
           "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
               let mut info=r.report();if let Some((frame,ms))=self.clock.as_ref().and_then(|c|c.ui()){
                 info["timing"]=json!({"frame":frame,"gpu":ms,"unit":"ms","source":"timestamp-query"});
               }info
-          }),"device":self.device_info,"profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,
+          }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
           "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
           "pluginLights":r.lamps.published_report(r.transport.coverage.omitted(),r.transport.coverage.partial()),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
-          "mode":f.settings[3],"debug":f.settings[2]}).to_string()
+          "mode":f.settings[3],"debug":f.settings[2]});
+       report["tier"]=self.tier.report();
+       report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
@@ -523,7 +576,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let grade=camera.grade.or(game.project.game.environment.grade).unwrap_or_default();
       grade.validate().map_err(err)?;
-      let lens=if offline{None}else{camera.optics};
+      // A tier without lens effects renders as a game with no camera lens.
+      let lens=if offline||!self.tier.lens_effects(){None}else{camera.optics};
       let resolve_height=self.targets.dimensions()[3] as f32;
       let mut optics=match lens{
           Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
@@ -600,7 +654,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
           prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
-          motion_ctrl:if offline{Vec4::ZERO}else{grade.motion_blur_params(lens)},
+          motion_ctrl:if offline||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)},
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),

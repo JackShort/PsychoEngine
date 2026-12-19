@@ -34,14 +34,18 @@ impl Shape {
         mass: f32,
         center_of_mass: [f32; 3],
     ) -> Result<ConvexProperties> {
-        let Self::Convex {
-            vertices,
-            triangles,
-        } = self
-        else {
-            return Err("Expected shape.type convex".into());
-        };
-        Hull::new(vertices, triangles)?.properties(mass, center_of_mass)
+        match self {
+            Self::Convex {
+                vertices,
+                triangles,
+            } => Hull::new(vertices, triangles)?.properties(mass, center_of_mass),
+            // Closed-form volume and moments. A curved solid reports no
+            // faces or edges.
+            Self::Cylinder { .. } | Self::Cone { .. } => {
+                Hull::revolved(curved::check(self)?).properties(mass, center_of_mass)
+            }
+            _ => Err("Expected shape.type convex, cylinder or cone".into()),
+        }
     }
 }
 
@@ -94,6 +98,17 @@ impl Integral {
             volume,
             centroid,
             covariance,
+        }
+    }
+
+    /// Closed-form moments of a cylinder or cone. An axis along a local
+    /// coordinate axis leaves the covariance exactly diagonal.
+    pub(super) fn revolved(f: curved::Frustum) -> Self {
+        let (along, across) = f.variances();
+        Self {
+            volume: f.volume(),
+            centroid: f.centroid(),
+            covariance: M::from_diagonal(V::splat(across)) + outer(f.a) * (along - across),
         }
     }
 

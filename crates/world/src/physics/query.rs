@@ -157,7 +157,7 @@ impl Physics {
                 displacement,
                 filter,
             } => {
-                if !matches!(shape,Shape::Convex {..} | Shape::Compound {..}) {shape.validate()?;}
+                if !shape.solid() {shape.validate()?;}
                 if !bounded(*displacement, MAX_POSITION) {
                     return Err("Invalid sweep displacement".into());
                 }
@@ -169,23 +169,23 @@ impl Physics {
                 rotation,
                 filter,
             } => {
-                if !matches!(shape,Shape::Convex {..} | Shape::Compound {..}) {shape.validate()?;}
+                if !shape.solid() {shape.validate()?;}
                 (shape, *translation, *rotation, V::ZERO, filter)
             }
         };
         check_transform(translation, rotation)?;
         if let Some(plane) = self.config().plane {
-            if matches!(shape,Shape::Convex {..} | Shape::Compound {..}) {return Err("Convex and compound queries require a 3D world".into())}
+            if shape.solid() {return Err("Convex, compound, cylinder and cone queries require a 3D world".into())}
             plane.rotation(rotation)?;
             plane.linear(arr(travel))?;
         }
         if matches!(shape, Shape::Mesh { .. }) {
-            return Err("Sweep and overlap require a convex shape or a compound of convex solids".into());
+            return Err("Sweep and overlap require a convex shape or a compound of convex solids, cylinders and cones".into());
         }
         // A guest casting its own bound shape already has a validated,
         // immutable topology. An arbitrary JSON query still passes exactly
         // the same validation unless it matches that body point for point.
-        let cached = if matches!(shape, Shape::Convex { .. } | Shape::Compound { .. }) {
+        let cached = if shape.solid() {
             filter.ignore.as_ref().and_then(|id| self.0.bodies.get(id))
                 .filter(|e| &e.body.shape == shape)
                 .and_then(|e| e.body.hull())

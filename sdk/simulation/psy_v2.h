@@ -54,6 +54,8 @@ static inline uint32_t psy_key(const char *utf8) {
 #define PSY_MESH 4u
 #define PSY_CONVEX 5u
 #define PSY_COMPOUND 6u
+#define PSY_CYLINDER 7u
+#define PSY_CONE 8u
 #define PSY_BEGIN 1u
 #define PSY_STAY 2u
 #define PSY_END 3u

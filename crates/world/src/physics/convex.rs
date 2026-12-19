@@ -18,6 +18,9 @@ pub(super) struct Hull {
     /// Empty for a leaf. An aggregate root only has volume moments and children.
     members: Vec<Hull>,
     neighbors: Vec<(usize, f64)>,
+    /// A cylinder or cone in local space. Its points and triangles are
+    /// an equal-volume stand-in for wet-volume integrals, never contacts.
+    curve: Option<curved::Frustum>,
 }
 
 #[derive(Debug)]
@@ -50,6 +53,9 @@ pub(super) fn prepare(shape: &Shape) -> Result<Option<Box<Hull>>> {
             triangles,
         } => Hull::new(vertices, triangles).map(|v| Some(Box::new(v))),
         Shape::Compound { parts } => Hull::compound(parts).map(|(group, _)| Some(Box::new(group))),
+        Shape::Cylinder { .. } | Shape::Cone { .. } => {
+            curved::check(shape).map(|f| Some(Box::new(Hull::revolved(f))))
+        }
         _ => Ok(None),
     }
 }
@@ -218,7 +224,24 @@ impl Hull {
             integral,
             members: Vec::new(),
             neighbors: Vec::new(),
+            curve: None,
         })
+    }
+    pub(super) fn revolved(f: curved::Frustum) -> Self {
+        let (points, triangles) = f.proxy();
+        Self {
+            points,
+            faces: vec![],
+            edges: vec![],
+            triangles,
+            integral: Integral::revolved(f),
+            members: Vec::new(),
+            neighbors: Vec::new(),
+            curve: Some(f),
+        }
+    }
+    pub(super) fn curve(&self) -> Option<curved::Frustum> {
+        self.curve
     }
     pub(super) fn frame(&self, mass: f32, center: [f32; 3]) -> (V, Option<[f32; 4]>) {
         self.integral.frame(mass, vec(center))

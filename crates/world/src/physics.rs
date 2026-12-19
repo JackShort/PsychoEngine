@@ -11,6 +11,7 @@ mod checkpoint;
 mod cells;
 mod controller;
 mod convex;
+mod curved;
 pub use convex::{CompoundProperties, ConvexProperties, MassFrame, PartProperties};
 mod geometry;
 mod inertia_frame;
@@ -37,6 +38,9 @@ pub const GROUND_ID: &str = "@terrain";
 pub const MAX_BODIES: usize = 8192;
 pub const MAX_CONTACTS: usize = 16384;
 pub const MAX_JOINTS: usize = 4096;
+/// Every index of a mesh triangle is a u16.
+pub const MAX_MESH_VERTICES: usize = 65_536;
+pub const MAX_MESH_TRIANGLES: usize = 131_072;
 const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
@@ -72,14 +76,34 @@ pub enum Shape {
         radius: f32,
         half_height: f32,
     },
+    /// A solid capped cylinder of length 2 * half_height. Its axis is a unit
+    /// local direction through center. Both default to local Y at the origin.
+    Cylinder {
+        radius: f32,
+        half_height: f32,
+        #[serde(default, skip_serializing_if = "mass::centered")]
+        center: [f32; 3],
+        #[serde(default = "upward", skip_serializing_if = "upright")]
+        axis: [f32; 3],
+    },
+    /// A solid right circular cone. Its base disc is centred half_height
+    /// below center along the unit axis and its apex half_height above.
+    Cone {
+        radius: f32,
+        half_height: f32,
+        #[serde(default, skip_serializing_if = "mass::centered")]
+        center: [f32; 3],
+        #[serde(default = "upward", skip_serializing_if = "upright")]
+        axis: [f32; 3],
+    },
     /// A closed, outward-wound, filled convex polyhedron in local space.
     Convex {
         vertices: Vec<[f32; 3]>,
         triangles: Vec<[u16; 3]>,
     },
-    /// Disjoint filled convex pieces, all vertices in the common body frame.
+    /// Disjoint filled convex, cylinder or cone pieces in the common body frame.
     Compound { parts: Vec<Shape> },
-    /// Local-space triangle soup for static bodies.
+    /// Local-space triangle soup for static and kinematic bodies.
     Mesh {
         vertices: Vec<[f32; 3]>,
         triangles: Vec<[u16; 3]>,
@@ -102,17 +126,20 @@ impl Shape {
                 radius,
                 half_height,
             } if size(radius) && (0.0..=1000.).contains(half_height) => Ok(()),
-            Self::Convex { .. } | Self::Compound { .. } => convex::prepare(self).map(drop),
+            Self::Convex { .. }
+            | Self::Compound { .. }
+            | Self::Cylinder { .. }
+            | Self::Cone { .. } => convex::prepare(self).map(drop),
             Self::Mesh {
                 vertices,
                 triangles,
             } => {
-                if !(3..=4096).contains(&vertices.len())
-                    || !(1..=4096).contains(&triangles.len())
+                if !(3..=MAX_MESH_VERTICES).contains(&vertices.len())
+                    || !(1..=MAX_MESH_TRIANGLES).contains(&triangles.len())
                     || !vertices.iter().all(|v| bounded(*v, 1000.))
                 {
                     return Err(
-                        "Mesh requires 3–4096 local vertices (±1000 m) and 1–4096 triangles".into(),
+                        "Mesh requires 3–65,536 local vertices (±1000 m) and 1–131,072 triangles".into(),
                     );
                 }
                 for tri in triangles {
@@ -213,8 +240,10 @@ impl Body {
             if self.kind!=BodyKind::Dynamic {return Err("Only dynamic bodies can override mass properties".into())}
             MassProperties::of(self).validate()?;
         }
-        if matches!(self.shape, Shape::Mesh { .. }) && self.kind != BodyKind::Static {
-            return Err("Mesh collision shapes require a static body".into());
+        // A triangle soup has no interior, so it has no mass properties,
+        // buoyancy or penetration depth to drive a dynamic response.
+        if matches!(self.shape, Shape::Mesh { .. }) && self.kind == BodyKind::Dynamic {
+            return Err("Mesh collision shapes require a static or kinematic body".into());
         }
         if self.layer == 0
             || !(0.001..=1.0e6).contains(&self.mass)
@@ -837,6 +866,12 @@ fn is_zero_group(x: &u32) -> bool {
 }
 fn is_zero(x: &f32) -> bool {
     *x == 0.
+}
+fn upward() -> [f32; 3] {
+    [0., 1., 0.]
+}
+fn upright(axis: &[f32; 3]) -> bool {
+    *axis == upward()
 }
 fn vec(a: [f32; 3]) -> V {
     V::from_array(a.map(f64::from))

@@ -50,7 +50,10 @@ pub(super) fn vertical(c: Collider, bounds: Bounds, mut visit: impl FnMut(V, V))
     ray.travel = V::Y * (bounds.min.y - bounds.max.y);
     for (i, member) in c.members().enumerate() {
         if member.bounds().intersects(bounds)
-            && let Some(h) = solid::ray(ray, Motion::still(member))
+            && let Some(h) = match member.shape {
+                Shape::Convex { .. } => solid::ray(ray, Motion::still(member)),
+                _ => ray_curved(ray, Motion::still(member)),
+            }
             && c.exposes(i, h.contact)
         {
             visit(h.contact.on_b(), h.contact.n)

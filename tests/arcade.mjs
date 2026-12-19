@@ -9,7 +9,7 @@ import {delay,openGPU,observe,serve} from './harness.mjs'
 
 const out='target/arcade-lab',root=path.join(out,'build'),app=path.join(root,'app')
 fs.mkdirSync(path.join(app,'audio'),{recursive:true})
-for(const [a,b=a] of [['arcade.mjs','main.mjs'],['arcade.css','style.css'],['audio.mjs'],['hud.mjs'],['input.mjs'],['dom-input.mjs']]){
+for(const [a,b=a] of [['arcade.mjs','main.mjs'],['arcade.css','style.css'],['audio.mjs'],['hud.mjs'],['input.mjs'],['dom-input.mjs'],['support.mjs']]){
   fs.copyFileSync('web/'+a,path.join(app,b))
 }
 fs.copyFileSync('tests/arcade-fixture.mjs',path.join(app,'runtime.mjs'))
@@ -228,15 +228,41 @@ try{
         await multiTouch(page,inspect)
         await page.setViewportSize({width:844,height:390})
         await delay(140);await snapshot('landscape')
+        const turned=await inspect()
+        assert.ok(turned.width>turned.height,'rotation resized the game to '+turned.width+'x'+turned.height)
       }else if(style==='bold')await inputDevices(page,inspect)
       else await offlineAudio(page)
       assert.deepEqual(errors,[])
       assert.deepEqual(outside,[])
+      // Automatic quality: a touch phone gets the Mobile tier, a desktop window never
+      // does. The precision run switches to Compact by hand above.
+      if(style!=='precision')assert.equal(info.quality==='mobile',small,style+' picked '+info.quality)
       console.log('PASS',style,info.width+'x'+info.height,info.quality)
     }catch(e){
       console.error((await page.locator('body').innerText()).slice(-540))
       await snapshot('error')
       throw e
+    }finally{await page.close()}
+  }
+  // A browser without WebGPU, or without OffscreenCanvas, gets an explanation
+  // and advice instead of a blank page.
+  for(const [reason,heading,init] of [
+    ['webgpu',/WebGPU required/i,()=>{delete Navigator.prototype.gpu}],
+    ['offscreen',/Browser update needed/i,()=>{delete HTMLCanvasElement.prototype.transferControlToOffscreen}]]){
+    fs.writeFileSync(path.join(app,'fixture.json'),JSON.stringify(game))
+    const page=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,deviceScaleFactor:1})
+    const errors=observe(page)
+    try{
+      await page.addInitScript(init)
+      await page.goto(server.url)
+      await page.waitForSelector('body[data-phase=failure]',{timeout:4200})
+      assert.equal(await page.getAttribute('body','data-reason'),reason)
+      const text=await page.locator('body').innerText()
+      assert.match(text,heading)
+      assert.match(text,/Chrome|Safari/)
+      await page.screenshot({path:path.join(out,'unsupported-'+reason+'.png')})
+      assert.deepEqual(errors,[])
+      console.log('PASS unsupported',reason)
     }finally{await page.close()}
   }
 }finally{await browser?.close();await server.close()}
