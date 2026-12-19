@@ -301,7 +301,7 @@ The physics side has to do five things.
 4. Remove or disable the bodies when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
 5. Keep the bones a deterministic result of the physics step. They are stored in state and hashed with it.
 
-`physics::ragdoll::Link` and `physics::ragdoll::Bones` implement this for ragdolls listed in `game.play.physics.ragdolls`. One step differs: the bodies start from the skeleton's rest pose under the actor's transform, not from the animated pose, because the simulation does not evaluate rigs.
+`physics::ragdoll::Link` and `physics::ragdoll::Bones` implement this for ragdolls listed in `game.play.physics.ragdolls`. For step 3 the simulation evaluates the actor's model through its pose binding (`plugin.animation.bind`) on the tick the ragdoll starts and on the tick before, so the bodies start on the animated bones with their velocities. A model without a binding starts the bodies from the skeleton's rest pose.
 
 Model scale must be uniform, and bone scale is never driven. Not built here: the bodies, constraints, limits and collision of the ragdoll, starting one automatically from an impact, per-bone weights, and motors that pull a simulated body toward the animation.
 

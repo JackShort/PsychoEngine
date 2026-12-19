@@ -17,6 +17,7 @@ mod inertia_frame;
 mod joints;
 pub use joints::JointReading;
 pub mod ragdoll;
+pub(crate) mod animated;
 mod mass;
 pub use mass::{MassProperties, Keep};
 mod mesh;
