@@ -38,6 +38,9 @@ impl Mesh {
         clock: u32,
         q: &Proof,
     ) -> Result<Value> {
+        if q.goal.to_level.is_some() || q.goal.exit.is_some() {
+            return Err("navigation.prove drives one level and does not take toLevel or exit; prove each level's part on its own".into());
+        }
         let profile = &self.layer(&q.goal.profile)?.profile;
         let start = profile.check_actor(p, &q.actor)?;
         if !(1..=1200).contains(&q.ticks)

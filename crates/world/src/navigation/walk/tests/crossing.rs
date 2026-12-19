@@ -152,6 +152,10 @@ fn a_partial_route_names_the_level_that_takes_over() {
         .route(&t, &p, &parse(json!({"actor":"hero","to":[0,0,0],"toLevel":"east"})), MAX_EXPANSIONS)
         .unwrap_err();
     assert!(e.contains("play.levels"), "{e}");
+    // The private controller proof runs inside one level only.
+    let proof = parse(json!({"actor":"hero","goal":{"to":[3,0,-4],"toLevel":"east"}}));
+    let e = m.prove(&t, -2., &p, 0, &proof).unwrap_err();
+    assert!(e.contains("does not take toLevel"), "{e}");
 }
 
 #[test]
