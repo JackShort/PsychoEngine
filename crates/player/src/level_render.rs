@@ -60,7 +60,7 @@ impl Renderer {
         let cast = Cast::new(project);
         // Authored scripted actors are Visual instances. Cast dossiers belong
         // to the separate formation and fixed-traveler modes.
-        let world = Resources::new(d, q, project, manifest, base, self.compact, &[])?;
+        let world = Resources::new(d, q, project, manifest, base, self.tier, &[])?;
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {
             local:local_shadow::Atlas::new(d,project,self.compact),

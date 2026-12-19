@@ -88,6 +88,9 @@ struct Readback{
     peak_miss:f32,
     misses:u64,
     cumulative:u64,
+    /// Per page ID, the last observed cut frame that drew from the page,
+    /// opened a node on it or held it for prefetch.
+    needed:Vec<u64>,
 }
 pub(crate) struct Cuts{
     pub records:Vec<Record>,
@@ -95,6 +98,10 @@ pub(crate) struct Cuts{
     pub pages:BTreeSet<u32>,
     pub offsets:Vec<[u32;2]>,
     pub committed:Vec<[u32;2]>,
+    /// Indices each page's live allocation holds, beside `offsets`. The
+    /// foundation is unbounded here. Its roots are checked on load.
+    pub extent:Vec<u32>,
+    pub committed_extent:Vec<u32>,
     pub bytes:usize,
     pub prototype:bool,
     pub status:Buffer,
@@ -153,6 +160,7 @@ impl Cuts{
         let last=*pages.last().ok_or("cluster hierarchy requires detail pages")?;
         if last>=1056{return Err("cluster page id exceeds portable budget".into())}
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
+        let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
         let pipelines=Pipelines{classify:cs(device,&module,"assess"),rank:cs(device,&module,"rank_cut"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
         let nodes=upload(device,"cluster bounds, errors and links",B::STORAGE,&records);
@@ -161,20 +169,39 @@ impl Cuts{
         let status=empty(device,"cluster cut decisions",B::STORAGE|B::COPY_SRC,records.len()*16);
         let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,elements.len()*COMMAND);
         let compacted=empty(device,"selected cluster indices",B::STORAGE|B::INDEX|B::COPY_SRC,capacity*4);
-        let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+offsets.len())*4);
+        // Request keys per page, then one mark per page the cut needed.
+        let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+2*offsets.len())*4);
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
         let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
-        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,nodes,placements,addresses,status,commands,compacted,feedback,
+        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
-    pub fn install(&mut self,q:&Queue,page:u32,first:u32){
+    /// Publish a page after its vertex and index writes are queued.
+    /// `length` is the number of indices its allocation holds.
+    pub fn install(&mut self,q:&Queue,page:u32,first:u32,length:u32){
         if !self.pages.contains(&page){return}
         self.offsets[page as usize]=[first,1];
+        self.extent[page as usize]=length;
         q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[first,1u32]));
+    }
+    /// Withdraw a page. The address write is queued ahead of the next
+    /// submission, so no later cut can select it, and any later write into
+    /// the freed range lands after every earlier frame finished with it.
+    pub fn evict(&mut self,q:&Queue,page:u32){
+        if page==0||!self.pages.contains(&page){return}
+        self.offsets[page as usize]=[0,0];
+        self.extent[page as usize]=0;
+        q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[0u32,0]));
+    }
+    /// What the readback ring last reported about page use.
+    pub fn need(&self)->crate::residency::Demand{
+        let s=self.readback.lock().unwrap();
+        crate::residency::Demand{seen:s.frame,needed:s.needed.clone()}
     }
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32){
         self.frame+=1;
         self.committed.clone_from(&self.offsets);
+        self.committed_extent.clone_from(&self.extent);
         self.upload.clear();
         debug_assert_eq!(self.elements.len(),jobs.rows.len());
         for (entry,job) in self.elements.iter_mut().zip(&jobs.rows){
@@ -235,6 +262,7 @@ impl Cuts{
         let shared=self.readback.clone();
         let reader=self.ring[slot].clone();
         let frame=self.frame;
+        let count=self.offsets.len();
         encoder.copy_buffer_to_buffer(&self.feedback,0,&reader,0,reader.size());
         encoder.map_buffer_on_submit(&self.ring[slot],w::MapMode::Read,..,move|ok|{
             let result=if ok.is_ok(){
@@ -250,6 +278,11 @@ impl Cuts{
                 s.misses+=u64::from(v[2]);
                 s.samples+=1;
                 s.cumulative+=u64::from(v[7]);
+                // Every sample counts toward page use, not only the newest.
+                if s.needed.len()<count{s.needed.resize(count,0);}
+                for (page,&mark) in v.iter().skip(FIELDS+count).take(count).enumerate(){
+                    if mark!=0{s.needed[page]=s.needed[page].max(frame);}
+                }
                 if frame>s.frame{s.frame=frame;s.latest=v;}
             }else{s.errors+=1}
         });
@@ -277,16 +310,18 @@ impl Cuts{
         if v.len()<FIELDS{return Value::Null}
         let mut pages=BTreeSet::new();
         let mut wanted=0;
+        let mut needed=0;
         for &page in &self.pages{
             if let Some(&key)=v.get(FIELDS+page as usize){
                 if key!=0{pages.insert(page);}
                 if key>=0x80000000{wanted+=1;}
             }
+            needed+=usize::from(v.get(FIELDS+self.offsets.len()+page as usize).is_some_and(|&m|m!=0));
         }
         json!({"selected":v[0],"refined":v[1],"substitutions":v[2],
             "frustum":v[3],"occluded":v[4],"descendants":v[5],"inactive":v[6],"invalidRanges":v[7],
             "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10],
-            "pageMisses":wanted,"requested":pages,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
+            "pageMisses":wanted,"requested":pages,"neededPages":needed,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
             "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>()})
     }
     pub fn report(&self)->Value{
@@ -360,6 +395,7 @@ impl crate::stream::Resources{
     pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32){
         self.instances.prepare_cut(q,pixels);
         if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels);}
+        self.release();
     }
     pub(crate) fn pending_pages(&self)->Vec<u32>{
         let mut requested=self.cuts().flat_map(|(c,_)|c.demand()).collect::<Vec<_>>();
@@ -367,7 +403,10 @@ impl crate::stream::Resources{
         requested.sort_unstable_by_key(|&(priority,page)|(std::cmp::Reverse(priority),page));
         let mut out=Vec::with_capacity(requested.len()+self.requests.len());
         let mut seen=BTreeSet::new();
-        let mut add=|id|if !self.resident.contains(&id)&&seen.insert(id){out.push(id)};
+        // A hierarchy page that cannot find room waits until the cut lets
+        // a resident page go, instead of being fetched and refused.
+        let room=|id|self.visuals.as_ref().is_none_or(|v|v.admissible(&self.manifest,id));
+        let mut add=|id|if !self.resident.contains(&id)&&room(id)&&seen.insert(id){out.push(id)};
         for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id)}
         for &id in &self.requests{add(id)}
         for (_,id) in requested{add(id)}

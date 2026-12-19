@@ -22,6 +22,7 @@ pub fn encode_blocks(format:&str,rgba:&[u8],width:u32,height:u32)->JsResult<Vec<
 pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
 mod instances;
 mod refinement;
+mod residency;
 mod visual;
 mod stream;
 mod levels;

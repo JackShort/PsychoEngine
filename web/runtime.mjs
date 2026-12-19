@@ -471,6 +471,8 @@ function stream() {
       .finally(()=>activeLoads--)
   }
   if(decoder&&!materialRequests.length&&!activeLoads&&!loading.size)stopDecoder()
+  // An evicted hierarchy page, or one refused room, may be fetched again.
+  if (renderer.released) for (const id of renderer.released()) held.delete(id)
   if (activeLoads >= 2) return
   for (const id of renderer.requests()) {
     // At most one staged packet and two additional page jobs.

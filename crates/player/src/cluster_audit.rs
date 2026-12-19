@@ -2,7 +2,7 @@
 //! The three buffers are copied together before mapping. Diagnostics replay
 //! source spans in the same order in which the GPU packed the index list.
 use super::*;
-use crate::refinement::{Cuts, words};
+use crate::refinement::{Cuts, Element, Record, words};
 use std::{collections::BTreeMap,ops::Range};
 
 type Batch=(Range<u32>,Range<u32>);
@@ -13,11 +13,35 @@ struct Snapshot {
     commands: Vec<u32>,
     decisions: Vec<u32>,
 }
+/// The CPU side of one submitted cut: its nodes, commands and the page
+/// table and allocation lengths it was prepared with.
+struct Plan<'a>{
+    records:&'a [Record],
+    elements:&'a [Element],
+    committed:&'a [[u32;2]],
+    committed_extent:&'a [u32],
+}
+impl<'a> From<&'a Cuts> for Plan<'a>{
+    fn from(c:&'a Cuts)->Self{
+        Plan{records:&c.records,elements:&c.elements,committed:&c.committed,committed_extent:&c.committed_extent}
+    }
+}
 impl Snapshot {
     fn selected(&self,cuts:&Cuts)->Result<Vec<Batch>, String>{
+        self.check(Plan::from(cuts))
+    }
+    fn check(&self,cuts:Plan<'_>)->Result<Vec<Batch>, String>{
         let mut result=Vec::with_capacity((self.feedback[0] as usize).min(cuts.records.len()));
         let mut spans=vec![0u32;cuts.elements.len()];
         let mut counts=[0u32;9];
+        // Evicted pages hand their range to later pages. Two live pages may
+        // never share an index, or a cut could draw a stranger's triangles.
+        let mut live=cuts.committed.iter().zip(cuts.committed_extent).enumerate().skip(1)
+            .filter(|(_,(a,_))|a[1]!=0).map(|(page,(a,&n))|(a[0],n,page)).collect::<Vec<_>>();
+        live.sort_unstable();
+        if let Some(w)=live.windows(2).find(|w|w[0].0+w[0].1>w[1].0){
+            return Err(format!("Pages {} and {} share index storage",w[0].2,w[1].2))
+        }
         for (i,(node,choice)) in cuts.records.iter().zip(self.decisions.chunks_exact(4)).enumerate(){
             let [parent,index,extra,packed]=node.tree;
             let draw=&cuts.elements[index as usize];
@@ -40,6 +64,9 @@ impl Snapshot {
             if reason>3{continue}
             let address=cuts.committed[page as usize];
             if address[1]==0{return Err(format!("Selected missing page {page}"))}
+            if first.checked_add(n).is_none_or(|end|end>cuts.committed_extent[page as usize]){
+                return Err(format!("Span at row {i} leaves page {page}'s allocation"))
+            }
             spans[index as usize]+=n;
             let first=address[0]+first;
             let instance=draw.instance.unwrap();
@@ -165,6 +192,7 @@ impl Renderer {
             "frame":self.frames,"valid":errors.is_empty(),"errors":errors,"selected":selected,"pageMisses":misses,
             "residentPageBytes":resident_bytes,"geometryBufferBytes":geo.bytes,"cutBufferBytes":capacity,
             "proxies":{"count":manifest.proxies.len()+models.len(),"digest":fingerprint},
+            "residency":geo.visuals.as_ref().map(|v|v.residency_report()),
             "conventional":manifest.visuals.conventional}))
     }
 }
@@ -174,5 +202,65 @@ impl Renderer {
     #[wasm_bindgen(js_name=clusterSnapshot)]
     pub async fn cluster_snapshot(&self,start:Option<u32>,limit:Option<u32>)->JsResult<String>{
         Ok(self.cluster_summary(start.unwrap_or(0) as usize,limit.unwrap_or(4096).min(8192) as usize).await?.to_string())
+    }
+    /// Pages that left residency, or found no room, since the last call.
+    /// A streaming client drops them from its fetched set so the cut can
+    /// request them again.
+    pub fn released(&mut self)->Vec<u32>{
+        std::mem::take(&mut self.steady.world.released)
+    }
+    /// Lower the clustered page ceiling for a test, or restore the profile
+    /// budget with no argument. Returns the ceiling in bytes. Eviction
+    /// follows at the next frame.
+    #[wasm_bindgen(js_name=geometryBudget)]
+    pub fn geometry_budget(&mut self,bytes:Option<f64>)->f64{
+        let limit=bytes.map(|b|b.clamp(0.,usize::MAX as f64) as usize);
+        self.steady.world.visuals.as_mut().and_then(|v|v.residency.as_mut())
+            .map_or(0.,|r|r.set_limit(limit) as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+
+    /// A root refined into two leaves on page 32, drawn from index 100.
+    fn plan()->(Vec<Record>,Vec<Element>,Vec<[u32;2]>,Vec<u32>,Snapshot){
+        let node=|mesh,tree|Record{lower:[-1.,-1.,-1.,0.],upper:[1.,1.,1.,1.25],mesh,tree};
+        let records=vec![node([0,0,3,32],[u32::MAX,0,0,0]),node([32,0,6,0],[0,0,0,1]),node([32,6,6,0],[0,0,0,1])];
+        let elements=vec![Element{tag:2000,slot:0,piece:0,first:0,capacity:12,nodes:[0,3],instance:Some(0)}];
+        let mut committed=vec![[0u32;2];34];
+        committed[0]=[0,1];
+        committed[32]=[100,1];
+        let mut extent=vec![0u32;34];
+        extent[0]=u32::MAX;
+        extent[32]=12;
+        let mut feedback=vec![0u32;16+2*34];
+        feedback[0]=2;feedback[1]=1;feedback[10]=12;feedback[12]=2;feedback[13]=1;
+        let snapshot=Snapshot{feedback,commands:vec![12,1,0,0,0],decisions:vec![0,0,4,0, 0,0,3,0, 0,0,3,6]};
+        (records,elements,committed,extent,snapshot)
+    }
+    fn audit(records:&[Record],elements:&[Element],committed:&[[u32;2]],extent:&[u32],s:&Snapshot)->Result<Vec<Batch>,String>{
+        s.check(Plan{records,elements,committed,committed_extent:extent})
+    }
+
+    #[test]
+    fn the_audit_rejects_cuts_on_evicted_aliased_or_shrunken_pages(){
+        let (records,elements,mut committed,mut extent,s)=plan();
+        let spans=audit(&records,&elements,&committed,&extent,&s).unwrap();
+        assert_eq!(spans,[(100..106,0..1),(106..112,0..1)]);
+        // The page was evicted before this cut was prepared.
+        committed[32]=[0,0];
+        assert!(audit(&records,&elements,&committed,&extent,&s).unwrap_err().contains("refinement state"));
+        committed[32]=[100,1];
+        // A later page reused part of the range while 32 was still live.
+        committed[33]=[104,1];
+        extent[33]=9;
+        assert!(audit(&records,&elements,&committed,&extent,&s).unwrap_err().contains("share index storage"));
+        committed[33]=[112,1];
+        audit(&records,&elements,&committed,&extent,&s).unwrap();
+        // A stale address whose allocation no longer covers the node.
+        extent[32]=6;
+        assert!(audit(&records,&elements,&committed,&extent,&s).unwrap_err().contains("allocation"));
     }
 }

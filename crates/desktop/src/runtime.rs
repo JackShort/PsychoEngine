@@ -778,6 +778,12 @@ impl Runtime {
             let name = format!("{}background.sky", self.level_prefix);
             self.load(name, Loaded::Background);
         }
+        // An evicted hierarchy page, or one refused room, may be fetched again.
+        if let Some(View::Spatial(r)) = &mut self.view {
+            for id in r.released() {
+                self.held.remove(&id);
+            }
+        }
         if self.active >= 2 {
             return;
         }

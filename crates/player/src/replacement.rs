@@ -58,6 +58,7 @@ impl Renderer {
             &game.project,
             next,
             geometry.visuals,
+            self.tier.geometry_budget(),
         )?;
         let mut materials = Materials::new(&self.device, &next.materials, self.compact)?;
         materials.install(&self.queue, coarse)?;
@@ -274,7 +275,7 @@ impl Renderer {
                 &game.project.game.environment,
             );
             let cast = Cast::new(&game.project);
-            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.compact, &[])?;
+            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.tier, &[])?;
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {

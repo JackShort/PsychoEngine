@@ -534,7 +534,7 @@ impl Renderer{
          }))
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
       let materials=super::materials::Materials::new(&device,&manifest.materials,compact).map_err(err)?;
-      let world=Resources::new(&device,&queue,&game.project,manifest,&base,compact,&actors).map_err(err)?;
+      let world=Resources::new(&device,&queue,&game.project,manifest,&base,tier,&actors).map_err(err)?;
       for actor in actors{cast.install(actor.body).map_err(err)?;}
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
