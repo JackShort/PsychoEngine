@@ -1,7 +1,7 @@
 // Material depth: relief maps (occlusion and parallax), anisotropy and the
-// eye family, each drawn on and with that one feature off, in the shading
-// fixture's detail row, and with the features they meet: virtual tiles,
-// area lights and traced reflections. Readings come from linear debug views. Run by
+// eye family, and a second layer, each drawn on and with that one feature
+// off, in the shading fixture's detail row, and with the features they
+// meet: virtual tiles, area lights and traced reflections. Readings come from linear debug views. Run by
 // tests/shading.mjs after its stages.
 import {strict as check} from 'node:assert'
 import {fixture} from './harness.mjs'
@@ -107,6 +107,22 @@ function detail(shot,name,keep=()=>true){
 function difference(shot,a,b){
   return {w:shot.w,h:shot.h,pixels:{d:shot.pixels[a].map((v,i)=>Math.max(0,v-shot.pixels[b][i]))}}
 }
+// The pixel of a shot where a world point lands, or -1 outside it.
+function pixel(shot,box,camera,point){
+  const [fx,fy]=project(camera,point)
+  const x=Math.floor((fx-box[0])/(box[2]-box[0])*shot.w),y=Math.floor((fy-box[1])/(box[3]-box[1])*shot.h)
+  return x>=0&&y>=0&&x<shot.w&&y<shot.h?y*shot.w+x:-1
+}
+// Pixels of a flat 1.6 m tile centred at `centre` whose texture's u runs
+// from u0 to u1, across most of v.
+function band(shot,box,camera,centre,u0,u1){
+  const out=new Set()
+  for(let i=0;i<=40;i++)for(let j=0;j<=40;j++){
+    const k=pixel(shot,box,camera,[centre[0]-.8+1.6*(u0+(u1-u0)*i/40),centre[1],centre[2]-.7+1.4*j/40])
+    if(k>=0)out.add(k)
+  }
+  return i=>out.has(i)
+}
 // A disc of the frame: the image of a sphere, as a pixel mask of a shot.
 function disc(shot,box,camera,centre,radius,shrink=.92){
   const [cx,cy]=project(camera,centre),[ex]=project(camera,[centre[0]+radius,centre[1],centre[2]])
@@ -156,6 +172,34 @@ export async function material(root,content,compact){
       gi:{on:mean(gi,'on',luma),occlusionOff:mean(gi,'occlusionOff',luma)},
       direct:{on:mean(direct,'on',luma),occlusionOff:mean(direct,'occlusionOff',luma)},
       report:{on:base.report.on.parallax,off:base.report.parallaxOff.parallax,occlusion:base.report.on.occlusionMaps,occlusionOff:base.report.occlusionOff.occlusionMaps},
+    }
+    // A second layer: clear on the left third of the bricks, full on the
+    // right third, reaching into the mortar first in between.
+    {
+      const view={eye:[76,1.25,1.7],target:[76,.3,-.1],fov:40,sun:[.3,.8,.5]}
+      const box=[.3,.25,.7,.75]
+      const both=v=>({on:{...view,...v},off:{...view,...v,shading:{layerBlend:false}}})
+      const color=await grab(page,{},both({debug:7}),box)
+      const response=await grab(page,{},both({debug:15}),box)
+      // The plain relief tile from the same place: the same height map.
+      const shifted={...view,eye:[60,1.25,1.7],target:[60,.3,-.1],debug:7}
+      const plain=await grab(page,{},{on:shifted},box)
+      const centre=[76,.3,0]
+      const [left,middle,right]=[[.05,.25],[.45,.55],[.75,.95]].map(([a,b])=>band(color,box,view,centre,a,b))
+      const green=(px,i)=>Number(px[3*i+1]>1.5*Math.max(px[3*i],px[3*i+2]))
+      // Mortar is grey and brick red, as the draw without the layer shows.
+      const mortar=i=>middle(i)&&color.pixels.off[3*i+2]>.75*color.pixels.off[3*i]
+      const brick=i=>middle(i)&&color.pixels.off[3*i+2]<.5*color.pixels.off[3*i]
+      out.layer={
+        left:{on:mean(color,'on',green,left),off:mean(color,'off',green,left),
+          change:mean(color,'on',(px,i)=>Math.abs(luma(px,i)-luma(color.pixels.off,i)),left)/mean(color,'off',luma,left)},
+        right:{on:mean(color,'on',green,right),off:mean(color,'off',green,right)},
+        mortar:mean(color,'on',green,mortar),brick:mean(color,'on',green,brick),
+        // Share of mortar-grey pixels without the layer and on the plain tile.
+        grey:{off:mean(color,'off',(px,i)=>Number(px[3*i+2]>.75*px[3*i])),plain:mean(plain,'on',(px,i)=>Number(px[3*i+2]>.75*px[3*i]))},
+        roughness:{on:mean(response,'on',(px,i)=>px[3*i],right),off:mean(response,'off',(px,i)=>px[3*i],right)},
+        report:{on:color.report.on.layerBlend,off:color.report.off.layerBlend},
+      }
     }
     // Anisotropy: brushed metal under the sun, under a lamp with the sun
     // out, and reflecting its surroundings with the sun behind it.
@@ -223,9 +267,9 @@ export async function material(root,content,compact){
   },{root,client:content,content,width:960,height:540,compact})
   return out
 }
-function verify({virtual,relief,anisotropy,eye},compact){
+function verify({virtual,relief,layer,anisotropy,eye},compact){
   const ratio=(a,b)=>a/b
-  console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},
+  console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},layer:{...layer,report:undefined},
     anisotropy:{...anisotropy,report:undefined},eye:{...eye,report:undefined,traced:{...eye.traced,report:undefined}}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
   check(virtual.moved>(compact?.03:.07),'Parallax must move a streamed material\'s texture')
   check.equal(virtual.method,compact?'offset':'occlusion')
@@ -244,6 +288,13 @@ function verify({virtual,relief,anisotropy,eye},compact){
   else check(relief.shade.on<.96*relief.shade.parallaxOff,'Relief must shadow itself from a low sun')
   check(ratio(relief.gi.on,relief.gi.occlusionOff)<.85,'The occlusion map must darken indirect light')
   check(Math.abs(ratio(relief.direct.on,relief.direct.occlusionOff)-1)<.005,'The occlusion map must leave direct light alone')
+  check.equal(layer.report.on.enabled,true)
+  check.equal(layer.report.off.enabled,false)
+  check(Math.abs(layer.grey.off-layer.grey.plain)<.03,'A second layer must leave the relief it lies on as it was')
+  check(layer.left.on<.02&&layer.left.change<.02,'Where its mask is clear the second layer must leave the bricks alone')
+  check(layer.right.on>.9&&layer.right.off<.02,'Where its mask is full the second layer must cover the bricks')
+  check(layer.mortar>layer.brick+.3,'The second layer must reach into the mortar before the brick tops')
+  check(layer.roughness.on<.4&&layer.roughness.off>.7,'The second layer must bring its own roughness')
   check.deepEqual(anisotropy.report.on.lights,['sun','local','environment'])
   check.equal(anisotropy.report.off.enabled,false)
   for(const light of ['sun','lamp']){

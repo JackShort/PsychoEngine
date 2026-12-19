@@ -1,6 +1,6 @@
 """Write the small original assets that the shading and lighting-depth
-fixtures import: a relief tile (also streamed as virtual tiles), a brushed
-metal sphere and an eye for
+fixtures import: a relief tile (also streamed as virtual tiles and with a
+second layer), a brushed metal sphere and an eye for
 tests/fixtures/shading.assets, and a decal surface with its glow for
 tests/fixtures/lighting-depth.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
@@ -171,6 +171,25 @@ def relief_tile_virtual():
     return g.glb(quad(1.6), material)
 
 
+def blend_tile():
+    """The bricks with a glossy green second layer the file carries. Its mask
+    is clear on the left third, full on the right third and ramps between,
+    where the layer reaches into the mortar joints before the brick tops."""
+    g = Gltf()
+    color, height, occlusion = bricks(grain=0.05)  # its own colour map: a bundle keys relief by colour
+    c, h, o = g.image(color), g.image(height), g.image(occlusion)
+    rough = g.image(png(4, 4, lambda x, y: (255, 210, 0, 255)))
+    moss = g.image(png(64, 64, lambda x, y: (46 + 8 * ((x * 7 + y * 3) % 5), 128 + 10 * ((x + 2 * y) % 3), 52, 255)))
+    ramp = lambda x, y: (255 * max(0.0, min(1.0, (x / 63 - 0.3) / 0.4)),) * 3 + (255,)
+    mask = g.image(png(64, 64, ramp))
+    layer = dict(color=dict(index=moss), mask=dict(index=mask), roughness=0.25, metallic=0, height=0.6, sharpness=0.75)
+    material = dict(name="bricks-layered", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicRoughnessTexture=dict(index=rough), metallicFactor=0, roughnessFactor=1),
+                    occlusionTexture=dict(index=o),
+                    extras=dict(psychoengine=dict(version=1, height=dict(index=h), heightMm=24, layer=layer)))
+    return g.glb(quad(1.6), material)
+
+
 def brushed():
     g = Gltf()
     material = dict(name="brushed", pbrMetallicRoughness=dict(baseColorFactor=[0.92, 0.92, 0.95, 1],
@@ -251,6 +270,7 @@ def main():
     files = {
         "relief-tile.glb": (relief_tile(), dict(visual=True)),
         "relief-tile-virtual.glb": (relief_tile_virtual(), dict(visual=True, textureEdge=1024, virtual=True)),
+        "blend-tile.glb": (blend_tile(), dict(visual=True)),
         "brushed.glb": (brushed(), dict(visual=True)),
         "eye.glb": (eye(), dict(visual=True, materials=dict(eye=dict(shading=eye_shading)))),
     }
