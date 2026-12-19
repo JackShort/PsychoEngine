@@ -2,11 +2,16 @@
 //! per-shape streams and weight curves used by glTF and authored clips.
 use super::*;
 
-fn channels(mesh: &f::Mesh) -> impl Iterator<Item = &f::BlendChannel> {
+fn channels<'a>(
+    mesh: &'a f::Mesh,
+    keep: Option<&'a BTreeSet<String>>,
+) -> impl Iterator<Item = &'a f::BlendChannel> {
     mesh.blend_deformers
         .iter()
         .flat_map(|d| d.channels.iter())
-        .filter(|ch| !ch.keyframes.is_empty())
+        .filter(move |ch| {
+            !ch.keyframes.is_empty() && keep.is_none_or(|k| k.contains(ch.element.name.as_ref()))
+        })
         .map(|r| &**r)
 }
 
@@ -16,7 +21,9 @@ pub(super) fn register(
     node: usize,
     settings: &Value,
 ) -> Result<()> {
-    let count: usize = channels(mesh).map(|c| c.keyframes.len()).sum();
+    let keep = source.morph_keep.clone();
+    let keep = keep.as_ref();
+    let count: usize = channels(mesh, keep).map(|c| c.keyframes.len()).sum();
     if count == 0 {
         return Ok(());
     }
@@ -28,7 +35,7 @@ pub(super) fn register(
     }
     source.check_morph_budget(count, 0)?;
     let mut records = Vec::with_capacity(count);
-    for c in channels(mesh) {
+    for c in channels(mesh, keep) {
         let mut last = f64::NEG_INFINITY;
         for k in &c.keyframes {
             ensure!(
@@ -53,10 +60,11 @@ pub(super) fn displacements(
     vertices: &[ModelVertex],
     indices: &[u32],
     xf: Mat4,
+    keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Vec<RawDelta>>> {
     let normal = xf.inverse().transpose();
     let mut targets = Vec::new();
-    for key in channels(mesh).flat_map(|c| c.keyframes.iter()) {
+    for key in channels(mesh, keep).flat_map(|c| c.keyframes.iter()) {
         let s = &key.shape;
         ensure!(
             s.num_offsets == s.offset_vertices.len()
@@ -162,7 +170,7 @@ pub(super) fn animate(
         let Some(rest) = source.rig.morphs.get(&node) else {
             continue;
         };
-        let curves = channels(mesh).collect::<Vec<_>>();
+        let curves = channels(mesh, source.morph_keep.as_ref()).collect::<Vec<_>>();
         if !curves.iter().any(|c| props.contains(&c.element.element_id)) {
             continue;
         }
