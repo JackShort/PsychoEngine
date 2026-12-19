@@ -2,6 +2,7 @@
 //! timestamps cues, the device clock plays them, and seeking resets both.
 use super::engine::{BUSES, Clip, Engine, Envelope, Generator, Placement, Source, Voice, Wave};
 use super::graphs::{self, Graphs};
+use super::streamed::{Encoded, Playhead, STREAM_FILE, STREAM_TOTAL, stream_info};
 use super::tables::{self, Layer};
 use crate::bundle::{Bundle, Pin, Reader};
 use serde_json::{Map, Value, json};
@@ -188,6 +189,10 @@ impl Library {
         Self { reader: bundle.reader(), pins }
     }
     pub fn sample(&self, id: &str, remaining: usize) -> Result<Vec<u8>, String> {
+        self.sample_within(id, remaining.min(8388608))
+    }
+    /// A streamed bed has its own ceiling instead of the decode budget.
+    pub fn sample_within(&self, id: &str, limit: usize) -> Result<Vec<u8>, String> {
         if !source_id(id) {
             return Err("Invalid audio asset identity".into());
         }
@@ -195,7 +200,7 @@ impl Library {
         let pin = self
             .pins
             .get(&name)
-            .filter(|p| p.bytes > 0 && p.bytes as usize <= remaining.min(8388608))
+            .filter(|p| p.bytes > 0 && p.bytes as usize <= limit)
             .ok_or("Missing or oversized audio")?;
         self.reader.read(&name, pin)
     }
@@ -262,12 +267,19 @@ impl Prefs {
     }
 }
 
+/// A decoded cue file, or a streamed bed kept encoded.
+pub enum Decoded {
+    Clip(Clip),
+    Stream(Encoded),
+}
+
 pub struct Mixer {
     pub engine: Arc<Mutex<Engine>>,
     pub config: Value,
     pub prefs: Prefs,
     files: HashMap<String, Arc<Clip>>,
-    loading: Option<Receiver<(String, Result<Clip, String>)>>,
+    streams: HashMap<String, Arc<Encoded>>,
+    loading: Option<Receiver<(String, Result<Decoded, String>)>>,
     pub errors: Vec<String>,
     pub active: Vec<Meta>,
     instances: BTreeMap<String, u64>,
@@ -287,6 +299,9 @@ pub struct Mixer {
     graph_load: Option<Receiver<Result<graphs::Prepared, String>>>,
     graph_failure: Option<String>,
     wants_graphs: bool,
+    /// The linked config for a probe beside the game, once, when the
+    /// graphs are ready and the bank places sounds in 3D.
+    occlusion: Option<String>,
     pub running: bool,
     /// False while the device is paused, like a suspended audio context.
     pub live: bool,
@@ -329,6 +344,7 @@ impl Mixer {
             engine,
             prefs: Prefs(prefs),
             files: HashMap::new(),
+            streams: HashMap::new(),
             loading: None,
             errors: vec![],
             active: vec![],
@@ -346,6 +362,7 @@ impl Mixer {
             graph_load: None,
             graph_failure: None,
             wants_graphs,
+            occlusion: None,
             running: false,
             live: true,
             beds: vec![],
@@ -384,17 +401,32 @@ impl Mixer {
             }
         }
         ids.truncate(32);
+        let beds: Vec<bool> = ids.iter().map(|id| self.music["file"] == id.as_str() || self.ambient.iter().any(|a| a["file"] == id.as_str())).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         self.loading = Some(rx);
         let library = self.library.clone();
         std::thread::spawn(move || {
-            let mut remaining = 24 * 1024 * 1024usize;
-            for id in ids {
-                let clip = library.sample(&id, remaining).and_then(|bytes| decode_pcm(&bytes, remaining));
-                if let Ok(clip) = &clip {
-                    remaining = remaining.saturating_sub(clip.frames * clip.channels * 4);
-                }
-                if tx.send((id, clip)).is_err() {
+            let (mut remaining, mut streamed) = (24 * 1024 * 1024usize, STREAM_TOTAL);
+            for (id, bed) in ids.into_iter().zip(beds) {
+                // Only a bed may be a stream. It is charged its window, not its length.
+                let limit = if bed { streamed.min(STREAM_FILE) } else { remaining.min(8388608) };
+                let decoded = library.sample_within(&id, limit).and_then(|mut bytes| {
+                    let size = bytes.len();
+                    match if bed { stream_info(&mut bytes)? } else { None } {
+                        Some(stream) if stream.window > remaining => Err("Stream exceeds the decode budget".into()),
+                        Some(stream) => {
+                            remaining -= stream.window;
+                            streamed -= size;
+                            Ok(Decoded::Stream(stream))
+                        }
+                        None => {
+                            let clip = decode_pcm(&bytes, remaining)?;
+                            remaining = remaining.saturating_sub(clip.frames * clip.channels * 4);
+                            Ok(Decoded::Clip(clip))
+                        }
+                    }
+                });
+                if tx.send((id, decoded)).is_err() {
                     break;
                 }
             }
@@ -405,11 +437,18 @@ impl Mixer {
         let mut restart = false;
         if let Some(rx) = &self.loading {
             let done: Vec<_> = rx.try_iter().collect();
-            for (id, clip) in done {
-                match clip {
-                    Ok(clip) => {
+            for (id, decoded) in done {
+                match decoded {
+                    Ok(decoded) => {
                         restart |= self.running && (self.music["file"] == id.as_str() || self.ambient.iter().any(|a| a["file"] == id.as_str()));
-                        self.files.insert(id, Arc::new(clip));
+                        match decoded {
+                            Decoded::Clip(clip) => {
+                                self.files.insert(id, Arc::new(clip));
+                            }
+                            Decoded::Stream(stream) => {
+                                self.streams.insert(id, Arc::new(stream));
+                            }
+                        }
                     }
                     Err(reason) => self.error(format!("{id} · {reason}")),
                 }
@@ -420,6 +459,7 @@ impl Mixer {
             match result {
                 Ok(prepared) => {
                     let mut graphs = Graphs::new(prepared, e);
+                    self.occlusion = graphs.occlusion.clone();
                     if self.running {
                         graphs.start_loops(self, e, e.now() + 0.009);
                         self.tension = -1.;
@@ -632,6 +672,13 @@ impl Mixer {
     pub fn file(&self, e: &mut Engine, id: u64, clip: &Arc<Clip>, time: f64, pitch: f64, looping: bool) {
         let offset = if looping { (self.tick as f64 / 60. * pitch) % clip.duration() } else { 0. };
         let generator = Generator::Clip { clip: clip.clone(), position: offset * clip.rate, pitch, looping };
+        Self::add(e, id, Source::new(generator, e.at(time)));
+    }
+    /// A streamed bed starts where the simulation clock says, on a whole
+    /// frame, and decodes as it plays.
+    fn stream(&self, e: &mut Engine, id: u64, stream: &Arc<Encoded>, time: f64, pitch: f64) {
+        let frame = (self.tick as f64 / 60. * pitch * stream.rate).floor() as usize % stream.frames;
+        let generator = Generator::Stream { playhead: Playhead::new(stream.clone()), position: frame as f64, pitch };
         Self::add(e, id, Source::new(generator, e.at(time)));
     }
     fn texture(&self, e: &mut Engine, id: u64, parts: &[tables::Bed], t: f64) {
@@ -1015,6 +1062,13 @@ impl Mixer {
             let mut event = data.clone();
             event["tick"] = json!(event_tick);
             event["clockTick"] = json!(tick);
+            // The name a probe beside the game gave this positional sound.
+            match ev.get("voice").filter(|v| !v.is_null()) {
+                Some(voice) => event["voice"] = voice.clone(),
+                None => {
+                    event.as_object_mut().map(|o| o.remove("voice"));
+                }
+            }
             let cue = cue.to_string();
             self.play_at(e, &cue, &event, now + clamp(0.026 + delta, 0.003, 0.26));
         }
@@ -1035,8 +1089,9 @@ impl Mixer {
         let beds: Vec<(Value, bool)> = self.ambient.iter().map(|a| (a.clone(), false)).chain([(self.music.clone(), true)]).collect();
         for (a, music) in beds {
             let clip = a["file"].as_str().and_then(|f| self.files.get(f)).cloned();
+            let stream = a["file"].as_str().and_then(|f| self.streams.get(f)).cloned();
             let texture = if music { None } else { a["preset"].as_str().and_then(tables::texture) };
-            if clip.is_none() && texture.is_none() {
+            if clip.is_none() && stream.is_none() && texture.is_none() {
                 continue;
             }
             let level = clamp(a["gain"].as_f64().unwrap_or(1.), 0., 2.);
@@ -1047,16 +1102,18 @@ impl Mixer {
             let Some(id) = self.voice(e, meta) else {
                 continue;
             };
-            match (&clip, texture) {
-                (Some(clip), _) => self.file(e, id, clip, t, clamp(a["pitch"].as_f64().unwrap_or(1.), 0.4, 2.), true),
-                (None, Some(parts)) => self.texture(e, id, parts, t),
+            let pitch = clamp(a["pitch"].as_f64().unwrap_or(1.), 0.4, 2.);
+            match (&clip, &stream, texture) {
+                (Some(clip), _, _) => self.file(e, id, clip, t, pitch, true),
+                (None, Some(stream), _) => self.stream(e, id, stream, t, pitch),
+                (None, None, Some(parts)) => self.texture(e, id, parts, t),
                 _ => {}
             }
             let rise = clamp(a["rise"].as_f64().unwrap_or(if a["preset"] == "crowd" { 1.6 } else { 0.38 }), -1., 3.);
             self.beds.push((id, level, rise));
         }
         let style = self.music["preset"].as_str().filter(|p| tables::score(p).is_some());
-        let has_file = self.music["file"].as_str().is_some_and(|f| self.files.contains_key(f));
+        let has_file = self.music["file"].as_str().is_some_and(|f| self.files.contains_key(f) || self.streams.contains_key(f));
         self.score = if has_file { None } else { style.map(String::from) };
         if let Some(style) = &self.score {
             let bpm = self.music["bpm"].as_f64().unwrap_or(tables::score(style).map_or(100., |s| s.bpm));
@@ -1125,6 +1182,18 @@ impl Mixer {
             }
         })
     }
+    /// The config to open an `Occlusion` with, handed out once.
+    pub fn take_occlusion(&mut self) -> Option<String> {
+        self.occlusion.take()
+    }
+    /// What that probe measured since the last update.
+    pub fn acoustics(&mut self, rows: &Value) {
+        self.with(|m, e| {
+            if let (true, Some(g)) = (m.running && m.prefs.sound(), &m.graphs) {
+                g.obstruct(e, rows);
+            }
+        })
+    }
     pub fn counters(&mut self) -> &mut Counters {
         &mut self.counters
     }
@@ -1142,12 +1211,13 @@ impl Mixer {
                 })
                 .collect();
             let files: Vec<Value> = m.files.iter().map(|(id, c)| json!({"id":id,"channels":c.channels,"frames":c.frames,"rate":c.rate,"bytes":c.channels*c.frames*4})).collect();
+            let streams: Vec<Value> = m.streams.iter().map(|(id, s)| json!({"id":id,"channels":s.channels,"frames":s.frames,"rate":s.rate,"encodedBytes":s.data.len(),"windowBytes":s.window})).collect();
             let state = if output != "running" { output } else if m.live { "running" } else { "suspended" };
             json!({"state":state,"running":m.running,"events":m.counters.events,"scheduled":m.counters.scheduled,"dropped":m.counters.dropped,
                 "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":e.peak,"loudest":e.loudest,
                 "callbacks":e.callbacks,"reduction":e.reduction(),
                 "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(e.bus[i].value))).collect::<Map<String,Value>>(),
-                "master":e.master.value,"active":active,"files":m.files.keys().collect::<Vec<_>>(),"decodedFiles":files,
+                "master":e.master.value,"active":active,"files":m.files.keys().collect::<Vec<_>>(),"decodedFiles":files,"streams":streams,
                 "voiceLimits":{"tracked":m.budget.0,"active":m.budget.1},"virtual":m.parked.values().collect::<Vec<_>>(),
                 "virtualizations":m.counters.parkings,"promotions":m.counters.promotions,"stolen":m.counters.stolen,"realignments":m.counters.realignments,
                 "instances":m.instances.iter().filter_map(|(id,v)|{let v=m.active.iter().find(|x|x.id==*v)?;let c=v.cursor.as_ref()?;

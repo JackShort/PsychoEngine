@@ -19,6 +19,8 @@ pub struct Prepared {
     clips: Vec<(String, Arc<Clip>, Value)>,
     impulse: Option<Vec<f32>>,
     stream: Option<SoundBank>,
+    /// The linked config, for a probe beside the game when the stream places sounds in 3D.
+    linked: String,
     milliseconds: f64,
 }
 
@@ -80,16 +82,24 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
     if impulse.as_ref().map_or(0, |i| i.len() * 4) != wanted {
         return Err("Incomplete room response".into());
     }
-    let stream = if continuous {
+    // Under graphMix.spatial the stream also plays positional clips, so it
+    // exists without a continuous graph and takes the clips baked here.
+    let spatial = !plan["graphMix"]["spatial"].is_null();
+    let stream = if continuous || spatial {
         let mut bank = SoundBank::new(&linked)?;
         for (id, bytes) in &files {
             bank.bind_sample(id, bytes)?;
+        }
+        if spatial {
+            for (id, clip, _) in &clips {
+                bank.bind_clip(id, &clip.data)?;
+            }
         }
         Some(bank)
     } else {
         None
     };
-    Ok(Prepared { plan, clips, impulse, stream, milliseconds: start.elapsed().as_secs_f64() * 1000. })
+    Ok(Prepared { plan, clips, impulse, stream, linked, milliseconds: start.elapsed().as_secs_f64() * 1000. })
 }
 /// Compile the graph bank once, off the main and output threads.
 pub fn load(config: Value, plugins: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
@@ -148,10 +158,14 @@ pub struct Graphs {
     ids: VecDeque<String>,
     last_send: Option<f64>,
     zone: Option<String>,
+    /// When each stream voice starts, to time the obstruction measured for it.
+    starts: VecDeque<(String, f64)>,
+    /// The linked config when the stream places sounds in 3D.
+    pub occlusion: Option<String>,
 }
 impl Graphs {
     pub fn new(prepared: Prepared, e: &mut Engine) -> Self {
-        let Prepared { plan, clips, impulse, stream, milliseconds } = prepared;
+        let Prepared { plan, clips, impulse, stream, linked, milliseconds } = prepared;
         let live = plan["graphs"]
             .as_array()
             .into_iter()
@@ -187,6 +201,8 @@ impl Graphs {
             ids: VecDeque::new(),
             last_send: None,
             zone: None,
+            starts: VecDeque::new(),
+            occlusion: e.stream.as_ref().filter(|s| s.wide()).map(|_| linked),
         }
     }
     fn policy(&self) -> &Value {
@@ -216,6 +232,7 @@ impl Graphs {
         self.anchor = None;
         self.batch_tick = None;
         self.ids.clear();
+        self.starts.clear();
     }
     /// Commands queued before the bank was ready keep their separation:
     /// move the whole group so its earliest lands just ahead of the device.
@@ -348,17 +365,55 @@ impl Graphs {
         }
         let graph = def["graph"].as_str().unwrap_or_default().to_string();
         let offset = event["offsetSamples"].as_u64().unwrap_or(0);
-        if e.stream.is_some() && self.live.contains(&graph) {
+        let source = self.clips.get(&graph).cloned();
+        // Under graphMix.spatial a clip with a position plays in the stream,
+        // through the same 3D renderer as the offline mixer. When the stream
+        // has failed it keeps the stereo panner below.
+        let placed = source.is_some() && !event["at"].is_null() && e.stream.as_ref().is_some_and(|s| s.wide() && s.error.is_none());
+        if placed || (e.stream.is_some() && self.live.contains(&graph)) {
             let t = self.time(event, now, when);
-            self.submit(e, Some(cue), event, t);
+            // Each placed clip is its own stream voice, named by the probe
+            // beside the game when occlusion is on.
+            let instance = if placed { event["voice"].as_str() } else { Some(event["instance"].as_str().unwrap_or(cue)) }.map(String::from);
+            let renamed;
+            let sent = if placed {
+                let mut copy = event.clone();
+                if let Some(o) = copy.as_object_mut() {
+                    o.remove("instance");
+                }
+                if let Some(name) = &instance {
+                    copy["instance"] = json!(name);
+                }
+                renamed = copy;
+                &renamed
+            } else {
+                event
+            };
+            self.submit(e, Some(cue), sent, t);
+            if let Some(name) = &instance {
+                if self.starts.len() >= 512 {
+                    self.starts.pop_front();
+                }
+                self.starts.retain(|(k, _)| k != name);
+                self.starts.push_back((name.clone(), t));
+            }
             self.scheduled += 1;
             m.counters().scheduled += 1;
-            let bus = if event["bus"].is_null() { &def["bus"] } else { &event["bus"] };
-            m.log(json!({"cue":cue,"bus":bus,"instance":event["instance"],"time":t,"tick":tick,"graph":graph,
-                "continuous":true,"offsetSamples":offset,"clockSample":(t*SOURCE_RATE).round()}));
+            let bus = if bus_index(&event["bus"]).is_some() { &event["bus"] } else { &def["bus"] };
+            let mut row = json!({"cue":cue,"bus":bus,"instance":if placed{json!(instance)}else{event["instance"].clone()},
+                "time":t,"tick":tick,"graph":graph,"continuous":!placed,"offsetSamples":offset,"clockSample":(t*SOURCE_RATE).round()});
+            if let (true, Some((clip, _))) = (placed, &source) {
+                let duration = clip.duration() / clamp(event["pitch"].as_f64().unwrap_or(1.) * def["pitch"].as_f64().unwrap_or(1.), 0.22, 4.);
+                row["placed"] = json!(true);
+                row["duration"] = json!(duration);
+                if *bus == "dialogue" || def["duck"] == true {
+                    Mixer::duck(e, self.duck(), t, t + duration);
+                }
+            }
+            m.log(row);
             return;
         }
-        let Some((clip, info)) = self.clips.get(&graph).cloned() else {
+        let Some((clip, info)) = source else {
             return self.drop_cue(m, cue, "unavailable", tick, true, None);
         };
         let bus = bus_index(&event["bus"]).or(bus_index(&def["bus"])).unwrap_or(2);
@@ -409,6 +464,24 @@ impl Graphs {
             self.recent.pop_front();
         }
         self.recent.push_back(row);
+    }
+    /// Rows a SoundProbe measured beside the game: {voice, obstruction}. A
+    /// voice that has not started yet takes its first row as it starts, so
+    /// it never opens clear and then closes.
+    pub fn obstruct(&self, e: &mut Engine, rows: &Value) {
+        let (Some(rows), true) = (rows.as_array(), e.stream.is_some()) else {
+            return;
+        };
+        let now = e.now() + 0.012;
+        for row in rows {
+            let (Some(voice), Some(obstruction)) = (row["voice"].as_str(), row["obstruction"].as_array().filter(|o| o.len() == 4)) else {
+                continue;
+            };
+            let start = self.starts.iter().find(|(k, _)| k == voice).map_or(0., |s| s.1);
+            if let Some(stream) = &mut e.stream {
+                stream.queue(json!({"sample":(now.max(start)*SOURCE_RATE).round() as u64,"instance":voice,"obstruction":obstruction}));
+            }
+        }
     }
     pub fn start_loops(&mut self, m: &mut Mixer, e: &mut Engine, t: f64) {
         for bed in self.plan["loops"].as_array().cloned().unwrap_or_default() {
