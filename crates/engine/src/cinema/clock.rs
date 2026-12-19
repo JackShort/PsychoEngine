@@ -8,6 +8,8 @@ use timeline::{BUSES, Shot};
 
 #[path="sound.rs"]
 mod sound;
+#[path="occlusion.rs"]
+mod occlusion;
 
 #[derive(Clone, Copy)]
 pub(super) struct Pose {
@@ -119,6 +121,8 @@ pub(super) struct Take {
     pub recording: Recording,
     pub hashes: Vec<String>,
     pub event_hash: String,
+    /// Rules of the take, for a second replay that measures film occlusion.
+    code: Vec<u8>,
     poses: BTreeMap<String, Vec<Option<Pose>>>,
     lenses: Vec<world::Lens>,
     events: Vec<Event>,
@@ -334,6 +338,7 @@ impl Take {
             recording,
             hashes,
             event_hash: world::fingerprint(&run.events),
+            code: code.to_vec(),
             lenses,
             events,
             steps,
@@ -1112,9 +1117,15 @@ impl Director<'_> {
         }
         ensure!(events.len() <= 16384, "mix exceeds offline voice budget");
         events.sort_by_key(|e| e["sample"].as_u64());
-        Ok(
-            json!({"op":"mix","events":events,"listeners":listeners,"audio":self.seq.audio,
-            "footfalls":{"candidates":foot_count,"scheduled":heard},"samples":stop-origin,"offset":origin}),
-        )
+        // Under graphMix.spatial occlusion, name the positional clips and
+        // measure them. Any other bank leaves this input exactly as it was.
+        let acoustics = occlusion::measure(self, &mut events, &windows, &eyes)?;
+        let mut mix = json!({"op":"mix","events":events,"listeners":listeners,"audio":self.seq.audio,
+            "footfalls":{"candidates":foot_count,"scheduled":heard},"samples":stop-origin,"offset":origin});
+        if let Some((rows, report)) = acoustics {
+            mix["acoustics"] = json!(rows);
+            mix["occlusion"] = report;
+        }
+        Ok(mix)
     }
 }
