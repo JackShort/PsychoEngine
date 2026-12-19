@@ -713,6 +713,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
+      // The local shadow atlas changes size only here, before any view of
+      // this frame binds it. Later views rebuild their groups by stamp.
+      if self.steady.local.resize(&self.device,&self.queue){
+          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+          self.invalidate_live_inspector();
+      }
       if !lenses.is_empty()||!self.ports.is_empty(){
           self.arrange(&game.project,&lenses,camera.scale).map_err(err)?;
       }else if (camera.scale-self.frame.lens.w).abs()>0.002{

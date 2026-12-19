@@ -4,7 +4,7 @@
 //! live in a second, cached atlas, from which a tile is restored before the
 //! rigged actors draw over it.
 use super::*;
-use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Plan, book_bytes};
+use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, VIEWS, book_bytes};
 use wgpu as w;
 
 /// Depth copies between the atlas, the static cache and plugin layers.
@@ -12,6 +12,7 @@ struct Blits {
     clear: w::RenderPipeline,
     restore: w::RenderPipeline,
     export: w::RenderPipeline,
+    moved: w::RenderPipeline,
 }
 impl Blits {
     fn new(d: &Device) -> Self {
@@ -38,7 +39,7 @@ impl Blits {
                 cache: None,
             })
         };
-        Self { clear: pipeline("clear_tile"), restore: pipeline("restore_tile"), export: pipeline("export_tile") }
+        Self { clear: pipeline("clear_tile"), restore: pipeline("restore_tile"), export: pipeline("export_tile"), moved: pipeline("move_tile") }
     }
 }
 fn depth_texture(d: &Device, name: &'static str, side: u32, layers: u32, view: w::TextureViewDimension) -> (w::Texture, w::TextureView) {
@@ -61,6 +62,21 @@ struct Cache {
     _texture: w::Texture,
     target: w::TextureView,
     restore: BindGroup,
+}
+impl Cache {
+    fn new(d: &Device, blits: &Blits, side: u32) -> Self {
+        let (texture, sampled) = depth_texture(d, "local static shadow depth", side, 1, w::TextureViewDimension::D2);
+        let target = texture.create_view(&Default::default());
+        let restore = group(d, &blits.restore, &[tex(0, &sampled)]);
+        Self { _texture: texture, target, restore }
+    }
+}
+/// The atlas texture, sampled as a one-layer array and drawn as a 2D target.
+fn atlas_image(d: &Device, side: u32) -> (Image, w::TextureView) {
+    let name = "local shadow depth";
+    let (texture, view) = depth_texture(d, name, side, 1, w::TextureViewDimension::D2Array);
+    let target = texture.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2), ..Default::default() });
+    (Image { name, width: side, height: side, bytes: (side * side * 4) as usize, texture, view }, target)
 }
 pub(super) struct Atlas {
     /// The atlas, viewed as a one-layer array for the existing bindings.
@@ -181,10 +197,7 @@ impl Atlas {
             .map(|(_, l)| if l.spot.is_some() { 1 } else if matches!(l.source, Some(world::illumination::Source::Rect { .. })) { 5 } else { 6 })
             .sum();
         let plan = Plan::with_faces(ids, tier, faces);
-        let side = plan.edge;
-        let name = "local shadow depth";
-        let (texture, view) = depth_texture(d, name, side, 1, w::TextureViewDimension::D2Array);
-        let target = texture.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2), ..Default::default() });
+        let (image, target) = atlas_image(d, plan.edge);
         let (edge, layers) = (plan.budget.legacy.0, plan.legacy.len().max(1) as u32);
         let legacy_name = "local shadow plugin layers";
         let (legacy_texture, legacy_view) = depth_texture(d, legacy_name, edge, layers, w::TextureViewDimension::D2Array);
@@ -204,9 +217,9 @@ impl Atlas {
         let book = empty(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, BOOK_BYTES);
         let legacy_sources = empty(d, "local shadow plugin sources", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16 * crate::shadows::LEGACY);
         let blits = Blits::new(d);
-        let legacy_group = (!plan.legacy.is_empty()).then(|| group(d, &blits.export, &[tex(1, &view), buf(2, &legacy_sources)]));
+        let legacy_group = (!plan.legacy.is_empty()).then(|| group(d, &blits.export, &[tex(1, &image.view), buf(2, &legacy_sources)]));
         Self {
-            image: Image { name, width: side, height: side, bytes: (side * side * 4) as usize, texture, view },
+            image,
             target,
             cache: None,
             legacy: Image { name: legacy_name, width: edge, height: edge, bytes: (edge * edge * 4 * layers) as usize, texture: legacy_texture, view: legacy_view },
@@ -254,10 +267,7 @@ impl Atlas {
         let maps = f.shading[0] & crate::quality::LOCAL_MAPS != 0;
         self.plan.plan(lights, &camera, geometry, actors, wind, overrides, skip, maps, plugins && self.legacy_group.is_some());
         if self.plan.cache && self.cache.is_none() {
-            let (texture, sampled) = depth_texture(d, "local static shadow depth", self.plan.edge, 1, w::TextureViewDimension::D2);
-            let target = texture.create_view(&Default::default());
-            let restore = group(d, &self.blits.restore, &[tex(0, &sampled)]);
-            self.cache = Some(Cache { _texture: texture, target, restore });
+            self.cache = Some(Cache::new(d, &self.blits, self.plan.edge));
         }
         let legacy = self.plan.legacy.iter().flatten().count();
         f.shadow_clip = self.plan.legacy_matrices;
@@ -289,6 +299,53 @@ impl Atlas {
                 sources[*layer] = vec4(tile.x as f32, tile.y as f32, tile.size as f32 / self.legacy.width as f32, 0.);
             }
             q.write_buffer(&self.legacy_sources, 0, bytemuck::cast_slice(&sources));
+        }
+    }
+    /// Take up the edge the last frame's plan asked for, before this frame
+    /// records anything: a new atlas, and static cache if there is one,
+    /// with every tile that fits copied to its new place. The old images
+    /// live on in groups built earlier until those are dropped. True when
+    /// every group that binds the atlas must be built again, which the
+    /// caller does before any view of this frame binds it.
+    pub fn resize(&mut self, d: &Device, q: &Queue) -> bool {
+        let Some(moves) = self.plan.apply_resize() else { return false };
+        let side = self.plan.edge;
+        let (image, target) = atlas_image(d, side);
+        let cache = self.cache.as_ref().map(|_| Cache::new(d, &self.blits, side));
+        if !moves.is_empty() {
+            let mut e = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("local shadow resize") });
+            self.carry(d, &mut e, &moves, &self.target, &target);
+            if let (Some(old), Some(new)) = (&self.cache, &cache) {
+                self.carry(d, &mut e, &moves, &old.target, &new.target);
+            }
+            q.submit([e.finish()]);
+        }
+        self.legacy_group = self.legacy_group.as_ref().map(|_| group(d, &self.blits.export, &[tex(1, &image.view), buf(2, &self.legacy_sources)]));
+        (self.image, self.target, self.cache) = (image, target, cache);
+        true
+    }
+    /// Copy each moved tile from `from` to its new place in `to`.
+    fn carry(&self, d: &Device, e: &mut w::CommandEncoder, moves: &[Move], from: &w::TextureView, to: &w::TextureView) {
+        let mut offsets = vec![Vec4::ZERO; VIEWS];
+        for (k, (a, b)) in moves.iter().enumerate() {
+            let scale = (a.size / b.size) as f32;
+            offsets[k] = vec4(a.x as f32 - b.x as f32 * scale, a.y as f32 - b.y as f32 * scale, scale, 0.);
+        }
+        let table = upload(d, "local shadow moves", w::BufferUsages::UNIFORM, &offsets);
+        let bind = group(d, &self.blits.moved, &[tex(0, from), buf(3, &table)]);
+        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("local shadow move"),
+            color_attachments: &[],
+            depth_stencil_attachment: load(to),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.blits.moved);
+        pass.set_bind_group(0, &bind, &[]);
+        for (k, (_, b)) in moves.iter().enumerate() {
+            let t = *b;
+            pass.set_viewport(t.x as f32, t.y as f32, t.size as f32, t.size as f32, 0., 1.);
+            pass.set_scissor_rect(t.x, t.y, t.size, t.size);
+            pass.draw(0..3, k as u32..k as u32 + 1);
         }
     }
     /// Whether this frame draws or copies any local shadow depth.
