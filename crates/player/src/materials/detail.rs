@@ -139,7 +139,7 @@ impl Materials {
             || slot >= self.count
             || u32::from(self.detail.layout.edges[index]) != edge
             || self.parameters[index][0] <= 0.
-            || (self.parameters[index][2] as u32 & 255) != flags
+            || (self.parameters[index][2] as u32 & 255) != flags & 255
         {
             return Err(format!("unexpected {edge}px detail for material {slot}"));
         }

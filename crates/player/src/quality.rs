@@ -10,6 +10,9 @@ pub const SOFT_SHADOWS: u32 = 4;
 pub const SHADOW_CASCADES: u32 = 8;
 pub const REFRACTION: u32 = 16;
 pub const DECALS: u32 = 32;
+/// Diffuse light on skin spreads under the surface in a screen pass.
+pub const SUBSURFACE: u32 = 64;
+pub const STRANDS: u32 = 128;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -22,6 +25,8 @@ pub struct Overrides {
     pub shadow_cascades: Option<bool>,
     pub refraction: Option<bool>,
     pub decals: Option<bool>,
+    pub subsurface: Option<bool>,
+    pub strands: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +66,13 @@ impl Quality {
         }
         if request.decals.unwrap_or(true) {
             features |= DECALS;
+        }
+        // The compact profile shades all of the scattering on the surface.
+        if request.strands.unwrap_or(true) && !compact {
+            features |= STRANDS;
+        }
+        if request.subsurface.unwrap_or(true) && !compact {
+            features |= SUBSURFACE;
         }
         // One tap bends the image. More taps blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
@@ -109,7 +121,12 @@ impl Quality {
             "resolution":if self.offline{"full"}else{"half"},"appliesTo":"ambient share of each opaque pixel"},
             "refraction":{"enabled":self.has(REFRACTION),"sceneTaps":self.refraction[0],
             "minThicknessM":self.refraction[1],"maxThicknessM":self.refraction[3],
-            "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"}})
+            "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"},
+            "strands":{"enabled":self.has(STRANDS),"minimumPx":crate::visual::STRAND_PIXELS,"fadeFrames":crate::visual::STRAND_FADE,
+                "appliesTo":"hair imported with groom, once it is wide enough on screen"},
+            "subsurface":{"enabled":self.has(SUBSURFACE),"method":"normalized diffusion","taps":art::visual::skin::TAPS,
+            "shapeMm":art::visual::skin::SHAPE.map(|d|d*1e3),"startsAtPx":crate::skin::NEAR[0],"fullAtPx":crate::skin::NEAR[1],
+            "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"}})
     }
 }
 
@@ -131,7 +148,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -148,5 +165,17 @@ mod tests {
         let q = Quality::new(false, false, &straight, 720.);
         assert!(q.has(DECALS) && !Quality::new(true, false, &serde_json::from_value(json!({"decals":false})).unwrap(), 480.).has(DECALS));
         assert!(!q.has(REFRACTION) && q.refraction[0] == 0. && q.report()["refraction"]["enabled"] == false);
+        // Skin scatters on screen except on the compact profile, which
+        // shades all of it on the surface.
+        assert!(standard.has(SUBSURFACE) && film.has(SUBSURFACE) && !compact.has(SUBSURFACE));
+        let surface: Overrides = serde_json::from_value(json!({"subsurface":false})).unwrap();
+        let q = Quality::new(false, false, &surface, 720.);
+        assert!(!q.has(SUBSURFACE) && q.has(REFRACTION) && q.report()["subsurface"]["enabled"] == false);
+        assert_eq!(standard.report()["subsurface"]["taps"], 16);
+        // Strands likewise: cards alone on the compact profile or on request.
+        assert!(standard.has(STRANDS) && film.has(STRANDS) && !compact.has(STRANDS));
+        let cards: Overrides = serde_json::from_value(json!({"strands":false})).unwrap();
+        let q = Quality::new(false, false, &cards, 720.);
+        assert!(!q.has(STRANDS) && q.has(SUBSURFACE) && q.report()["strands"]["enabled"] == false);
     }
 }

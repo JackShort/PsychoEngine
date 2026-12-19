@@ -21,6 +21,7 @@ const PASSES: &[&str] = &[
     "emission",
     "fog",
     "velocity",
+    "skin",
     "wireframe",
     "cost",
 ];
@@ -259,6 +260,6 @@ mod tests {
             assert!(channels(&json!({"passes":v})).is_err());
         }
         let all = json!({"passes":"all"});
-        assert_eq!(channels(&all).unwrap().len(), 20);
+        assert_eq!(channels(&all).unwrap().len(), 21);
     }
 }

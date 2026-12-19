@@ -44,7 +44,13 @@ impl Cursor {
     }
 
     fn next(&mut self, budget: u32) -> Option<Rows> {
-        let count = (budget / (self.side * 4)).min(self.side - self.y);
+        let left = self.side - self.y;
+        let mut count = (budget / (self.side * 4)).min(left);
+        // A block format takes whole blocks, four rows high. Only the strip
+        // that ends a level may be shorter.
+        if count < left {
+            count -= count % 4;
+        }
         if count == 0 || self.map == 2 {
             return None;
         }
@@ -196,6 +202,7 @@ mod tests {
                     assert_eq!((r.map, r.side, r.y), (map, side, y));
                     assert_eq!(r.bytes.start, next);
                     assert!(r.count > 0 && r.count <= side - y);
+                    assert!(r.y % 4 == 0 && (r.count % 4 == 0 || r.y + r.count == side));
                     next += side * 4 * r.count;
                     assert_eq!(r.bytes.end, next);
                     budget -= r.bytes.end - r.bytes.start;

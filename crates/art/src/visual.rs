@@ -13,6 +13,9 @@ const MAX_PROXY_BOXES: usize = 24;
 mod identity;
 mod morph;
 pub use morph::*;
+pub mod flow;
+pub mod groom;
+pub mod skin;
 #[cfg(feature = "cook")]
 mod shape;
 #[cfg(feature = "cook")]
@@ -277,6 +280,10 @@ pub struct Model {
     pub rig: Rig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correction: Option<[f32; 16]>,
+    /// Width on screen, in pixels, of the grown hair at which its strands
+    /// join its cards. Zero when the model holds no strands.
+    #[serde(default, skip_serializing_if = "address::zero_f32")]
+    pub strand_pixels: f32,
 }
 impl Model {
     pub fn validate_detail(&self, stream: &Stream) -> Result<(), String> {
@@ -396,6 +403,14 @@ pub struct Detail {
     pub threshold: f32,
     pub ranges: Vec<[u32; 2]>,
 }
+/// The two parts of one head of grown hair. The cards always draw and
+/// cast its shadow. Up close the strands draw over them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tress {
+    Cards,
+    Strands,
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Piece {
     pub first: u32,
@@ -414,6 +429,8 @@ pub struct Piece {
     pub detail_morph: Option<MorphSpan>,
     #[serde(default, skip_serializing_if = "Finish::is_default")]
     pub material: Finish,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tress: Option<Tress>,
 }
 impl Piece {
     pub fn measure(stream: &Stream, first: usize) -> Result<Self, String> {

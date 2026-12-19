@@ -30,6 +30,7 @@ const CHANNELS: &[(&str, u32)] = &[
     ("velocity", 16),
     ("localRadiance", 17),
     ("airVisibility", 18),
+    ("skin", 19),
 ];
 
 #[derive(Deserialize, Default)]

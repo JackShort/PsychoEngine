@@ -129,7 +129,9 @@ impl Materials{
                     data=next;
                 }
             }
-            self.parameters[slot as usize]=[edge as f32,first as f32,flags as f32,self.dim as f32];
+            // The shader reads the eight semantic bits. A cutout's test
+            // level above them only steers the mip filter.
+            self.parameters[slot as usize]=[edge as f32,first as f32,(flags&255) as f32,self.dim as f32];
             q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));
             return Ok(())
         }
@@ -139,7 +141,7 @@ impl Materials{
             if self.parameters[layer.slot as usize][0]>=layer.edge as f32{continue}
             let tile=layer.decode()?;
             let first=self.dim.ilog2()-tile.edge.ilog2();
-            self.parameters[tile.slot as usize]=[tile.edge as f32,first as f32,tile.flags as f32,self.dim as f32];
+            self.parameters[tile.slot as usize]=[tile.edge as f32,first as f32,(tile.flags&255) as f32,self.dim as f32];
             let slot=tile.slot;
             tile.levels(|n,color,response|{
                 let level=self.dim.ilog2()-n.ilog2();

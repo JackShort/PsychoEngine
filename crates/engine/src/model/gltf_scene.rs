@@ -138,6 +138,75 @@ struct Materials<'a> {
     settings: &'a Value,
     cache: BTreeMap<(Option<usize>, Option<(usize, usize)>), Finish>,
     budget: lightmap::Budget,
+    /// Per image, the triangles that sample it as a base colour.
+    usage: BTreeMap<usize, std::sync::Arc<usage::Usage>>,
+}
+
+/// Gather where each base colour image is sampled before any material is
+/// cooked, with the coordinate set and transform `primitive` will apply.
+fn map_usage(
+    doc: &gl::Document,
+    buffers: &[Vec<u8>],
+    mapping: &BTreeMap<usize, usize>,
+    settings: &Value,
+) -> BTreeMap<usize, std::sync::Arc<usage::Usage>> {
+    let mut all = BTreeMap::<usize, usage::Usage>::new();
+    let mut seen = BTreeSet::new();
+    for n in doc.nodes() {
+        let Some(mesh) = n.mesh() else { continue };
+        if !mapping.contains_key(&n.index())
+            || !include_node(settings, n.name().unwrap_or(""), n.index())
+        {
+            continue;
+        }
+        for p in mesh.primitives() {
+            let mat = p.material();
+            let Some(tex) = mat.pbr_metallic_roughness().base_color_texture() else {
+                continue;
+            };
+            let entry = all.entry(tex.texture().source().index()).or_default();
+            if !seen.insert((mesh.index(), p.index())) {
+                continue;
+            }
+            let transform = tex.texture_transform();
+            let set = transform
+                .as_ref()
+                .and_then(|v| v.tex_coord())
+                .unwrap_or_else(|| tex.tex_coord());
+            let read = p.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+            // A lightmapped material is drawn with its second set, and a
+            // strip or fan with triangles this pass does not rebuild.
+            let baked = lightmap::Layout::selected(&mat, settings, &material_name(&mat))
+                .map_or(true, |layout| layout.is_some());
+            let coordinates = read
+                .read_tex_coords(set)
+                .filter(|_| !baked && p.mode() == gl::mesh::Mode::Triangles);
+            let Some(coordinates) = coordinates else {
+                entry.all();
+                continue;
+            };
+            let mut uv = coordinates
+                .into_f32()
+                .map(Vec2::from_array)
+                .collect::<Vec<_>>();
+            if let Some(t) = transform {
+                let scale = Vec2::from_array(t.scale());
+                let offset = Vec2::from_array(t.offset());
+                let rot = glam::Mat2::from_angle(t.rotation());
+                for p in &mut uv {
+                    *p = offset + rot * (*p * scale)
+                }
+            }
+            let indices = match read.read_indices() {
+                Some(list) => list.into_u32().collect::<Vec<_>>(),
+                None => (0..uv.len() as u32).collect(),
+            };
+            entry.add(&uv, &indices);
+        }
+    }
+    all.into_iter()
+        .map(|(image, usage)| (image, std::sync::Arc::new(usage)))
+        .collect()
 }
 
 fn material(
@@ -148,6 +217,7 @@ fn material(
     atlas: Option<&lightmap::Atlas>,
 ) -> Result<Finish> {
     let (files, file, settings) = (textures.files, textures.file, textures.settings);
+    let usage = &textures.usage;
     let pbr = m.pbr_metallic_roughness();
     let mode = m.alpha_mode();
     let mut finish = Finish {
@@ -235,6 +305,7 @@ fn material(
                     .is_some()
         };
         if let Some(tex) = pbr.base_color_texture().filter(|_| !replaced("color")) {
+            maps.usage = usage.get(&tex.texture().source().index()).cloned();
             maps.data.color = Some(get(tex.texture())?)
         }
         if let Some(tex) = m.normal_texture().filter(|_| !replaced("normal")) {
@@ -285,7 +356,43 @@ fn material(
         }
         Ok(maps)
     })?;
-    maps.cook(source, finish, settings, &name, base)
+    match carried(&m, &name, settings)? {
+        Some(merged) => {
+            source.carried.insert(name.clone());
+            maps.cook(source, finish, &merged, &name, base)
+        }
+        None => maps.cook(source, finish, settings, &name, base),
+    }
+}
+/// The import settings with those a file carries for one material:
+/// `extras.psychoengine` on the glTF material, in version 1 its `shading`
+/// and `groom`. A setting given for the material at import wins, and a
+/// carried one wins over a setting for the whole model.
+fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Value>> {
+    let Some(raw) = m.extras() else { return Ok(None) };
+    let extras: Value = serde_json::from_str(raw.get()).context("Material extras are not JSON")?;
+    let Some(payload) = extras.get("psychoengine") else { return Ok(None) };
+    let fields = payload
+        .as_object()
+        .with_context(|| format!("extras.psychoengine on material {name} must be an object"))?;
+    ensure!(
+        fields.get("version").and_then(Value::as_u64) == Some(CARRIED),
+        "Material {name} carries settings of version {}. This importer reads version {CARRIED}",
+        fields.get("version").unwrap_or(&Value::Null)
+    );
+    let mut merged = settings.clone();
+    for (key, value) in fields {
+        match key.as_str() {
+            "version" => {}
+            "shading" | "groom" => {
+                if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
+                    merged["materials"][name][key] = value.clone();
+                }
+            }
+            _ => bail!("Material {name} carries an unknown setting {key}"),
+        }
+    }
+    Ok(Some(merged))
 }
 fn nodes(
     rig: &mut Rig,
@@ -678,6 +785,45 @@ fn primitive(
         .zip(uv)
         .map(|((p, n), uv)| ModelVertex::new(p, n, uv))
         .collect::<Vec<_>>();
+    // One spare byte per vertex holds what the piece's family reads there:
+    // hair its direction, skin its depth. Another family leaves it clear.
+    let family = material.shading.as_ref().map(|s| s.family);
+    // An authored root to tip direction for hair, in the mesh's own space.
+    // Vertices without one take the direction of V when the piece is stored.
+    if let Some(a) = p.get(&S::Extras("FLOW".into())) {
+        ensure!(
+            a.dimensions() == D::Vec3 && a.data_type() == T::F32,
+            "_FLOW holds three floats per vertex"
+        );
+        let values = gl::accessor::Iter::<[f32; 3]>::new(a, |b| {
+            buffers.get(b.index()).map(Vec::as_slice)
+        })
+        .context("invalid _FLOW accessor")?;
+        for (v, d) in vertices.iter_mut().zip(values) {
+            ensure!(d.iter().all(|x| x.is_finite()), "invalid _FLOW direction");
+            if family == Some(world::shading::Family::Hair) {
+                v.normal[3] = flow::encode(v.normal, Vec3::from_array(d));
+            }
+        }
+    }
+    // An authored depth of body under skin, in metres whatever the node's
+    // scale. Zero leaves a vertex to be measured when the piece is stored.
+    if let Some(a) = p.get(&S::Extras("THICKNESS".into())) {
+        ensure!(
+            a.dimensions() == D::Scalar && a.data_type() == T::F32,
+            "_THICKNESS holds one float per vertex"
+        );
+        let values = gl::accessor::Iter::<f32>::new(a, |b| {
+            buffers.get(b.index()).map(Vec::as_slice)
+        })
+        .context("invalid _THICKNESS accessor")?;
+        for (v, d) in vertices.iter_mut().zip(values) {
+            ensure!(d.is_finite() && d >= 0., "invalid _THICKNESS depth");
+            if family == Some(world::shading::Family::Skin) && d > 0. {
+                v.normal[3] = art::visual::skin::encode(d);
+            }
+        }
+    }
     if let Some(colors) = read.read_colors(0) {
         for (v, c) in vertices.iter_mut().zip(colors.into_rgba_f32()) {
             ensure!(c.iter().all(|x| x.is_finite()), "invalid vertex color");
@@ -770,6 +916,7 @@ fn primitive(
         ensure!(targets.len() == width, "missing blend shape data");
     }
     source.add(RawPiece {
+        tress: None,
         vertices,
         targets,
         indices,
@@ -803,6 +950,7 @@ impl Source {
             settings,
             cache: BTreeMap::new(),
             budget: lightmap::Budget::default(),
+            usage: map_usage(&doc, &buffers, &mapping, settings),
         };
         let mut skins = BTreeMap::new();
         for n in doc.nodes() {

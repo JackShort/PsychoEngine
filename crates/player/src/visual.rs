@@ -47,6 +47,21 @@ struct Joint {
     previous: Mat4,
 }
 const NO_LAYER: u32 = material::MAX_LAYERS as u32;
+/// The least width a strand is drawn at, in pixels. A thinner one keeps
+/// this width and covers that much less of it. The model shader holds the
+/// same number.
+pub const STRAND_PIXELS: f32 = 1.;
+/// Frames over which strands fade in over their cards, or out.
+pub const STRAND_FADE: f32 = 8.;
+/// One frame's step of that fade. A cut in the view lands at once.
+fn strand_fade(now: f32, wanted: bool, cut: bool) -> f32 {
+    let goal = if wanted { 1. } else { 0. };
+    if cut {
+        goal
+    } else {
+        (now + (goal - now).clamp(-1. / STRAND_FADE, 1. / STRAND_FADE)).clamp(0., 1.)
+    }
+}
 fn rows(m: Mat4) -> [Vec4; 3] {
     [m.row(0), m.row(1), m.row(2)]
 }
@@ -258,6 +273,8 @@ struct Part {
     previous: Vec<Mat4>,
     drawn: bool,
     high: bool,
+    /// How far hair that has both forms has turned from cards to strands.
+    tress: f32,
 }
 struct Root {
     id: String,
@@ -344,7 +361,11 @@ impl Root {
                 material.metallic = 1.;
                 material.average = surface.average.unwrap_or([1.; 3]);
                 if surface.flags & material::ALPHA != 0 {
-                    material.cutoff = if surface.flags & material::CUTOUT != 0 { 0.5 } else { 0.4 };
+                    material.cutoff = if surface.flags & material::CUTOUT != 0 {
+                        material::cutoff(surface.flags)
+                    } else {
+                        0.4
+                    };
                 }
             }
             let clip = v
@@ -382,6 +403,7 @@ impl Root {
                 previous: vec![Mat4::IDENTITY; model.pieces.len()],
                 drawn: false,
                 high: false,
+                tress: 0.,
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -399,11 +421,15 @@ struct Pending {
     count: u32,
     distance: f32,
     object: Object,
+    /// Skin or hair, which the forward pass shades with a program of its own.
+    living: bool,
 }
 #[derive(Default)]
 struct Batch {
     pending: Vec<Pending>,
     draws: Vec<Draw>,
+    /// How many of the opaque draws come before the first of skin or hair.
+    plain: usize,
 }
 impl Batch {
     fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
@@ -412,13 +438,20 @@ impl Batch {
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
         } else {
-            self.pending.sort_unstable_by_key(|p| p.start);
+            self.pending.sort_unstable_by_key(|p| (p.living, p.start));
         }
+        self.plain = usize::MAX;
         for item in self.pending.drain(..) {
             let start = instances.len() as u32;
             instances.push(item.object);
+            // The first of skin or hair starts a draw of its own, so no
+            // draw holds pieces of both programs.
+            let first = item.living && !transparent && self.plain == usize::MAX;
+            if first {
+                self.plain = self.draws.len();
+            }
             if let Some(last) = self.draws.last_mut() {
-                if last.indices.start == item.start {
+                if last.indices.start == item.start && !first {
                     last.instances.end += 1;
                     continue;
                 }
@@ -428,10 +461,13 @@ impl Batch {
                 instances: start..start + 1,
             });
         }
+        self.plain = self.plain.min(self.draws.len());
     }
 }
 #[derive(Default)]
 struct Stats {
+    /// Whether skin or hair is among the dense meshes drawn as clusters.
+    living_cuts: bool,
     hidden: usize,
     visible: usize,
     submitted: usize,
@@ -444,6 +480,11 @@ struct Stats {
     refractive: usize,
     /// Those with a rough layer, which read blurred levels of the scene.
     frosted: usize,
+    /// Widest mean scattering radius of visible skin, in pixels.
+    flesh: f32,
+    strand_px: f32,
+    strand_parts: usize,
+    strand_triangles: usize,
     families: [usize;7],
     skinned: usize,
     logical_joints: usize,
@@ -490,6 +531,8 @@ struct Planner {
     planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
     requests: BTreeSet<u32>,
+    /// Whether hair that has strands may draw them.
+    strands: bool,
 }
 impl Planner {
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
@@ -594,6 +637,7 @@ impl Planner {
             focus: Vec3::ZERO,
             reach: [0.; 2],
             pair: 0.,
+            strands: true,
             transparent: Batch::default(),
             instances: vec![],
             joints: vec![],
@@ -796,11 +840,39 @@ impl Planner {
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     part.high=binding.map_or(gpu.loaded.is_some()&&wanted,|s|s.high(gpu.loaded.is_some(),wanted));
                 }
+                // Hair with both forms shows strands once it is wide enough
+                // on screen and cards below that. The limit to leave is
+                // lower than the one to enter, and the change takes a few
+                // frames: strands thin out over cards that are still there.
+                if model.strand_pixels > 0. {
+                    let mut wide = 0f32;
+                    for (i, piece) in model.pieces.iter().enumerate() {
+                        if piece.tress == Some(Tress::Strands) {
+                            let b = current[i].1;
+                            wide = wide.max(2. * b.radius() * view.px / (b.center().distance(view.eye) - 0.3 * b.radius()).max(0.05));
+                        }
+                    }
+                    let limit = model.strand_pixels * if part.tress > 0. { 0.82 } else { 1. };
+                    let wanted = self.strands && part.high && wide >= limit;
+                    part.tress = strand_fade(part.tress, wanted, reset);
+                    self.stats.strand_px = self.stats.strand_px.max(wide);
+                } else {
+                    part.tress = 0.;
+                }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
                 for (i, piece) in model.pieces.iter().enumerate() {
                     let (matrix, b, offset) = current[i];
                     let old = if reset { matrix } else { part.previous[i] };
                     part.previous[i] = matrix;
+                    // Strands draw once they have begun to fade in, over
+                    // their cards. The cards stay as the body of the hair
+                    // and go on casting its shadow, so neither changes
+                    // with the form.
+                    let (show, casts) = match piece.tress {
+                        Some(Tress::Strands) if part.tress <= 0. => continue,
+                        Some(Tress::Strands) => (true, false),
+                        Some(Tress::Cards) | None => (true, true),
+                    };
                     let mut response = if part.imported {
                         piece.material
                     } else {
@@ -838,6 +910,10 @@ impl Planner {
                     if opacity <= 0. || cutoff > 1. {
                         continue;
                     }
+                    // A strand has no test of its own. The slot tells the
+                    // shader what it is and how far it has faded in.
+                    let strand = piece.tress == Some(Tress::Strands);
+                    let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { cutoff };
                     let glow = (tint * Vec3::from_array(response.glow) + color * part.emission)
                         * state.emission;
                     let coverage = if cutoff > 0. || response.blend {
@@ -971,14 +1047,26 @@ impl Planner {
                     } else {
                         (piece.first, piece.count)
                     };
-                    if visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
+                    if show && visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
+                        let living = matches!(shading.family as usize, 3 | 4);
                         let item = Pending {
                             start,
                             count,
                             distance: b.center().distance_squared(view.eye),
                             object,
+                            living,
                         };
                         self.stats.families[shading.family as usize] += 1;
+                        if strand {
+                            self.stats.strand_parts += 1;
+                            self.stats.strand_triangles += count as usize / 3;
+                        }
+                        if shading.family as usize == 3 {
+                            // The nearest the piece can be to the eye bounds
+                            // how far its light spreads on screen.
+                            let nearest = b.center().distance(view.eye) - b.radius();
+                            self.stats.flesh = self.stats.flesh.max(crate::skin::reach(shading.weight, view.px, nearest.max(0.05)));
+                        }
                         if response.blend || opacity < 0.9999 || transmission > 0. {
                             self.transparent.pending.push(item);
                             self.stats.transparent += 1;
@@ -987,6 +1075,7 @@ impl Planner {
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
                             self.jobs.submit(job,self.instances.len(),matrix);
                             self.instances.push(object);
+                            self.stats.living_cuts |= living;
                         } else {
                             self.opaque.pending.push(item);
                         }
@@ -999,7 +1088,7 @@ impl Planner {
                     } else {
                         self.stats.culled += 1;
                     }
-                    if shadow {
+                    if shadow && casts {
                         if let Some(keys)=&mut self.shadow_keys {
                             // Track draw data that can affect depth, including
                             // alpha testing and LOD. A previous matrix never
@@ -1030,12 +1119,13 @@ impl Planner {
                             count,
                             distance,
                             object,
+                            living: false,
                         });
                         self.stats.shadow += 1;
                     }
                     for layer in 0..2 {
-                        if distant[layer] {
-                            self.distant[layer].pending.push(Pending { start, count, distance, object });
+                        if distant[layer] && casts {
+                            self.distant[layer].pending.push(Pending { start, count, distance, object, living: false });
                         }
                     }
                 }
@@ -1375,6 +1465,22 @@ impl Visuals {
     pub fn frosted(&self) -> bool {
         self.planner.stats.frosted > 0
     }
+    /// Widest mean scattering radius of the skin in view, in pixels. Zero
+    /// without skin.
+    pub fn flesh(&self) -> f32 {
+        self.planner.stats.flesh
+    }
+    /// Width on screen of the widest hair that holds strands, then the
+    /// strand pieces and triangles the last update drew.
+    pub fn strands(&self) -> (f32, usize, usize) {
+        let s = &self.planner.stats;
+        (s.strand_px, s.strand_parts, s.strand_triangles)
+    }
+    /// Whether hair that has strands may draw them. Applies from the next
+    /// `update`. Cards draw otherwise, at every range.
+    pub fn allow_strands(&mut self, allowed: bool) {
+        self.planner.strands = allowed;
+    }
     /// Where the distant sun cascades are centred and how far from there
     /// each one collects casters. Applies from the next `update`.
     pub fn shadow_range(&mut self, focus: Vec3, pair: f32, reach: [f32; 2]) {
@@ -1392,6 +1498,32 @@ impl Visuals {
         p.set_vertex_buffer(1, self.instances.slice(..));
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for item in &batch.draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
+    /// Whether any opaque skin or hair is in view.
+    pub fn living(&self) -> bool {
+        let p = &self.planner;
+        p.stats.living_cuts || p.opaque.plain < p.opaque.draws.len()
+    }
+    /// The opaque pieces of one of the two forward programs: skin and hair,
+    /// or everything else. Dense meshes drawn as clusters share one draw
+    /// list, so any skin or hair among them takes them all to its program.
+    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, living: bool) {
+        let planner = &self.planner;
+        if let Some(c) = self.cuts.as_ref().filter(|_| living == planner.stats.living_cuts) {
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64);
+        }
+        let batch = &planner.opaque;
+        let draws = if living { &batch.draws[batch.plain..] } else { &batch.draws[..batch.plain] };
+        if draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
     }
@@ -1423,6 +1555,8 @@ impl Visuals {
         let mut report=json!({"entities":p.roots.len(),"models":p.models.len(),"visible":s.visible,"hidden":s.hidden,
             "materialDemand":p.demand.report(),
             "surfaceFamilies":world::shading::FAMILIES.into_iter().zip(s.families).collect::<std::collections::BTreeMap<_,_>>(),
+            "skinReachPx":s.flesh,
+            "hairStrands":{"allowed":p.strands,"widestPx":s.strand_px,"parts":s.strand_parts,"triangles":s.strand_triangles},
             "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
             "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
             "morphControls":s.morph_controls,"morphParts":s.morph_parts,
@@ -1448,3 +1582,51 @@ impl Visuals {
 #[cfg(test)]
 #[path = "visual_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod strand_tests {
+    use super::*;
+
+    #[test]
+    fn skin_and_hair_draw_after_everything_else_and_never_share_a_draw() {
+        let piece = |start, living| Pending { start, count: 3, distance: 0., object: Object::zeroed(), living };
+        let mut batch = Batch::default();
+        // Two copies of one piece wear different materials: one plain, one skin.
+        batch.pending.extend([piece(30, true), piece(10, false), piece(30, false), piece(30, false), piece(20, true), piece(20, true)]);
+        let mut instances = vec![];
+        batch.compile(&mut instances, false);
+        let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
+        assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
+        assert_eq!(batch.plain, 2);
+        // With no skin or hair, every draw is plain.
+        batch.pending.extend([piece(30, false), piece(10, false)]);
+        batch.compile(&mut instances, false);
+        assert_eq!(batch.plain, batch.draws.len());
+        // The last plain piece and the first of skin can be the same piece.
+        batch.pending.extend([piece(30, true), piece(30, false)]);
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.plain, batch.draws.len()), (1, 2));
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.plain, batch.draws.len()), (0, 0));
+    }
+
+    #[test]
+    fn strands_fade_in_over_a_few_frames_and_land_at_once_on_a_cut() {
+        let mut fade = 0.;
+        let mut frames = 0;
+        while fade < 1. {
+            let next = strand_fade(fade, true, false);
+            assert!(next > fade && next - fade <= 1. / STRAND_FADE + 1e-6);
+            fade = next;
+            frames += 1;
+        }
+        assert_eq!(frames as f32, STRAND_FADE);
+        assert_eq!(strand_fade(fade, true, false), 1.);
+        // Out again at the same pace, and no further than gone.
+        for _ in 0..frames {
+            fade = strand_fade(fade, false, false);
+        }
+        assert_eq!((fade, strand_fade(fade, false, false)), (0., 0.));
+        assert_eq!((strand_fade(0.3, true, true), strand_fade(0.3, false, true)), (1., 0.));
+    }
+}

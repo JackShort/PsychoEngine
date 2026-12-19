@@ -9,8 +9,30 @@ pub const FUR:u32=8;
 pub const ARMOUR:u32=16;
 /// Auto-assigned map, never implicitly bound to terrain or costume roles.
 pub const MODEL:u32=32;
-/// Texture uses a half-opacity test. Blend layers keep mean opacity.
+/// Texture uses an opacity test. Blend layers keep mean opacity.
 pub const CUTOUT:u32=64;
+/// Bits 8 to 15 of a cutout's flags hold the alpha value its test passes at,
+/// 1 to 255. Zero stands for 128, the half-opacity test every earlier stream
+/// used, so those streams keep their bytes and their meaning.
+pub const THRESHOLD_SHIFT:u32=8;
+/// Flags for a cutout whose shader discards texels below `cutoff`, 0 to 1.
+pub fn cutout(cutoff:f32)->u32{
+    // The shader keeps a texel when alpha/255 >= cutoff.
+    let level=(cutoff*255.).ceil().clamp(1.,255.) as u32;
+    CUTOUT|if level==128{0}else{level<<THRESHOLD_SHIFT}
+}
+/// Alpha value a cutout's test passes at.
+pub fn threshold(flags:u32)->u8{
+    match (flags>>THRESHOLD_SHIFT)&255{0=>128,level=>level as u8}
+}
+/// Shader cutoff matching `threshold`.
+pub fn cutoff(flags:u32)->f32{
+    match threshold(flags){128=>0.5,level=>level as f32/255.}
+}
+/// Only a cutout may carry a threshold. Nothing lies above bit 15.
+pub fn valid_flags(flags:u32)->bool{
+    flags<=0xffff&&(flags>>THRESHOLD_SHIFT==0||flags&CUTOUT!=0)
+}
 /// Emissive channel carries baked diffuse indirect light (UV2 lightmap);
 /// suppress redundant live diffuse probe GI on this surface to avoid double-lighting.
 pub const LIGHTMAP:u32=128;
@@ -85,7 +107,7 @@ pub fn parse(mut bytes:&[u8])->Result<Vec<Encoded<'_>>,String>{
         if &header[..4]!=b"MAT1"{return Err("invalid material header".into())}
         let field=|i:usize|u32::from_le_bytes(header[i*4..i*4+4].try_into().unwrap());
         let slot=field(1);let edge=field(2);let flags=field(3);
-        if slot>=MAX_LAYERS as u32||!(EDGES.contains(&edge)||detail::DETAIL_EDGES.contains(&edge))||flags>255{return Err("unsupported material stream".into())}
+        if slot>=MAX_LAYERS as u32||!(EDGES.contains(&edge)||detail::DETAIL_EDGES.contains(&edge))||!valid_flags(flags){return Err("unsupported material stream".into())}
         let base=take(field(4)as usize)?;let response=take(field(5)as usize)?;let extra=take(field(6)as usize)?;
         tiles.push(Encoded{slot,edge,flags,base,response,extra,bytes:&all[..all.len()-bytes.len()]});
     }
@@ -158,7 +180,7 @@ pub fn pyramid_header(raw:&[u8],bytes:usize)->Result<(u32,u32,u32),String>{
     if raw.len()<16||&raw[..4]!=b"MLV1"{return Err("invalid material upload".into())}
     let part=|i:usize|u32::from_le_bytes(raw[i*4..(i+1)*4].try_into().unwrap());
     let (slot,edge,flags)=(part(1),part(2),part(3));
-    if slot>=MAX_LAYERS as u32||!(EDGES.contains(&edge)||detail::DETAIL_EDGES.contains(&edge))||flags>255{return Err("invalid material details".into())}
+    if slot>=MAX_LAYERS as u32||!(EDGES.contains(&edge)||detail::DETAIL_EDGES.contains(&edge))||!valid_flags(flags){return Err("invalid material details".into())}
     let len=(0..=edge.ilog2()).map(|i|8*(edge>>i).pow(2)).sum::<u32>();
     if bytes!=16+len as usize{return Err("bad texture pyramid size".into())}
     Ok((slot,edge,flags))

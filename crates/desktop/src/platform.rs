@@ -1181,7 +1181,8 @@ impl Platform {
                         }
                     }
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
-                        "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick});
+                        "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
+                        "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]}});
                 }
             }
         }
@@ -1250,7 +1251,9 @@ impl Platform {
             time: time * 0.001,
             sequence: self.sequence,
             menu,
-            defer_detail: self.started,
+            // Close-up detail waits until the opening controls are usable,
+            // then streams, as on the page.
+            defer_detail: !self.started,
             interface: Some(json!({"model":model,"viewport":self.viewport(),"timeMs":time,"events":sent.events})),
             stop_at_tick: (self.phase == "replay").then_some(self.replay_until),
             input: playing.then(|| sent.values.clone()),

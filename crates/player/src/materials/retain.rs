@@ -16,7 +16,7 @@ fn transfers(old: &[Layer], current: &Slots, new: &[Layer], base: &Slots) -> Vec
         let Some(next) = base.get(to.slot as usize) else {
             continue;
         };
-        if next[0] <= 0. || next[2] as u32 != to.flags {
+        if next[0] <= 0. || next[2] as u32 != to.flags & 255 {
             continue;
         }
         let mut best = None;
@@ -36,7 +36,7 @@ fn transfers(old: &[Layer], current: &Slots, new: &[Layer], base: &Slots) -> Vec
             } else {
                 prev[3] == next[3]
             };
-            if (prev[2] as u32 & 255) != from.flags || !compatible || prev[0] <= next[0] {
+            if (prev[2] as u32 & 255) != from.flags & 255 || !compatible || prev[0] <= next[0] {
                 continue;
             }
             if best.is_none_or(|(_, n)| edge > n) {

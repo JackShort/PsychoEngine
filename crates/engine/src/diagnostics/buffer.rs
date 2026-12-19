@@ -46,6 +46,7 @@ impl Kind {
             Self::Stroke => ["red", "green", "blue", "alpha"],
             Self::Float => match key {
                 "airVisibility" => ["shadow", "cloud", "clearAir", "coverage"],
+                "skin" => ["thinness", "filterShare", "reach", "coverage"],
                 "normals" => ["x", "y", "z", "coverage"],
                 "material" => ["roughness", "metallic", "ao", "coverage"],
                 "velocity" => ["xPixels", "yPixels", "reserved", "coverage"],
@@ -116,6 +117,9 @@ pub(super) fn source(key: &str) -> &'static str {
         "normals" => "WebGPU shaded world-space unit normal after normal mapping",
         "velocity" => "WebGPU current minus prior projected pixel position, +X right, +Y down",
         "shadow" => "WebGPU scalar direct light visibility replicated in RGB",
+        "skin" => {
+            "WebGPU skin family surfaces, zero elsewhere. Thinness is 1 - log2(mm / 0.5) / 7 of the body under the surface, so 1 is 0.5 mm and 0 is 64 mm or unmeasured. Then the share of scattering the screen filter takes at this distance, and the mean red scattering radius in pixels over 8."
+        }
         "color" => "WebGPU nearest shaded surface, scene-linear RGB before presentation effects",
         "albedo" => "WebGPU surface base color, linear RGB",
         _ if OVERLAYS.contains(&key) => {
