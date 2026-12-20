@@ -236,7 +236,7 @@ for(const compact of [false,true]){
     const staticMs=median(fill.stages.filter(s=>s.stage==='static').map(s=>s.gpu))
     row.many={filledAfterFrames:filled,staticBatchMs:staticMs,staticBatchSamples:fill.stages.filter(s=>s.stage==='static').length,staticBatchFaces:atlas.updateBudget,
       shadowed:{maps:shadowed('maps'),proxy:shadowed('proxy')},kept:{maps:kept('maps'),proxy:kept('proxy')},
-      atlas:{edge:atlas.atlas,requests:atlas.requests,views:atlas.views,culled:atlas.culled,fallback:atlas.fallback,
+      atlas:{edge:atlas.atlas,wanted:atlas.wantedAtlas,wantedTexels:atlas.wantedTexels,resizes:atlas.resizes,requests:atlas.requests,views:atlas.views,culled:atlas.culled,fallback:atlas.fallback,
         cached:atlas.cached,usedTexels:atlas.usedTexels,freeTexels:atlas.freeTexels,bytes:atlas.bytes,depthBytes:atlas.depthBytes,
         staticBytes:atlas.staticBytes,pluginBytes:atlas.pluginBytes,bookBytes:atlas.bookBytes,budgetBytes:atlas.budgetBytes,
         tiles:[...new Set(atlas.assignments.map(a=>a.texels))]},
@@ -250,7 +250,9 @@ for(const compact of [false,true]){
     check.equal(atlas.fallback,0)
     check(filled>0&&filled<=Math.ceil(atlas.requests/atlas.updateBudget)+2,'The atlas must fill at its update budget: '+filled)
     check.equal(atlas.updateBudget,compact?2:4)
-    check.equal(atlas.atlas,compact?2048:4096)
+    // The atlas holds what this view wants, not the project's every face.
+    check.equal(atlas.atlas,atlas.wantedAtlas)
+    check(atlas.atlas<(compact?2048:4096),'A view of small tiles must not take the largest atlas: '+atlas.atlas)
     check.equal(atlas.depthBytes,atlas.atlas**2*4)
     check(atlas.bytes<=atlas.budgetBytes)
     check.equal(atlas.pluginLayers,0)
@@ -259,6 +261,46 @@ for(const compact of [false,true]){
     check.equal(many.report.proxy.localShadowMaps.enabled,false)
     check.equal(many.shadows.proxy.views,0)
     if(clock)check(staticMs>0,'No measured static depth batch')
+
+    // Resizing. Close to the lights the same faces want larger tiles: the
+    // atlas grows on the next frame. Back at the far view it keeps that
+    // size for SHRINK_FRAMES frames, then shrinks, carrying every tile so
+    // no face falls back to proxies. The posts stay shadowed after it.
+    const closeView={eye:[-8,3.5,45],target:[-6,0,38],fov:55}
+    const resize=await page.evaluate(async([near,far])=>{
+      const step=async(camera,n)=>{
+        const out=[]
+        for(let i=0;i<n;i++){
+          await draw({...camera,jitter:false,effects:false,seconds:g.tick()/60},1)
+          const m=JSON.parse(r.report()).localShadows
+          out.push({atlas:m.atlas,wanted:m.wantedAtlas,shrink:m.shrinkAtlas,resizes:m.resizes,views:m.views,requests:m.requests,fallback:m.fallback,
+            updated:m.updated,cached:m.cached,bytes:m.depthBytes,shrinkFrames:m.shrinkFrames})
+        }
+        return out
+      }
+      const shrink=JSON.parse(r.report()).localShadows.shrinkFrames
+      return {near:await step(near,90),far:await step(far,shrink+20)}
+    },[closeView,manyView])
+    const grewAt=resize.near.findIndex(f=>f.atlas>atlas.atlas)
+    const settled=resize.near.at(-1)
+    const shrankAt=resize.far.findIndex(f=>f.atlas<settled.atlas)
+    const around=resize.far.slice(Math.max(0,shrankAt-1),shrankAt+2)
+    row.resize={far:atlas.atlas,near:settled.atlas,grewAtFrame:grewAt+1,nearWanted:settled.wanted,nearFilled:resize.near.findIndex(f=>f.views===f.requests&&f.atlas===settled.atlas)+1,
+      shrankAtFrame:shrankAt+1,shrinkFrames:settled.shrinkFrames,afterShrink:resize.far.at(-1),aroundShrink:around,nearBytes:settled.bytes,farBytes:resize.far.at(-1).bytes}
+    console.log(profile,'resize',tidy(row.resize))
+    check(grewAt>=0&&grewAt<=1,'The atlas must grow on the frame after the view wants more: '+grewAt)
+    check(settled.atlas>atlas.atlas&&settled.atlas===settled.wanted)
+    check.equal(settled.views,settled.requests,'Every close face must hold a tile')
+    check(shrankAt+1>=settled.shrinkFrames&&shrankAt+1<=settled.shrinkFrames+4,'The atlas must shrink after its delay: '+(shrankAt+1))
+    // Back to what the far view wants: a tile one level larger than its
+    // face wants halves as it moves.
+    check.equal(resize.far.at(-1).atlas,atlas.atlas)
+    for(const f of around)check.equal(f.fallback,0,'A shrink must carry the far tiles: '+JSON.stringify(around))
+    const again=await compare(page,{...manyView,debug:1},{maps:{}},{frames:4,tracks:{
+      shadow:lights.map(([x,y,z])=>project(manyView,[x+inward(x),y,z])),
+      open:lights.map(([x,y,z])=>project(manyView,[x-inward(x),y,z]))}})
+    const keptAgain=again.tracks.shadow.maps.map((v,i)=>v/again.tracks.open.maps[i])
+    check.equal(keptAgain.filter(v=>v<.5).length,24,'The posts must stay shadowed through a resize: '+keptAgain.map(round))
 
     // Soft shadows. A spot with a 12 cm sphere source lights a fin 2.5 m
     // tall. Lines across the fin's shadow edge at 0.3, 1.2 and 2.4 m from
@@ -349,11 +391,11 @@ for(const compact of [false,true]){
     check(rough.area.aspect>1.5*rough.point.aspect,'A rectangle must stretch the highlight on a rough floor')
     check(rough.area.widthPx>smooth.area.widthPx,'A rough floor must widen the highlight')
     check(tube.area.aspect>1.5*tube.point.aspect,'A tube must stretch its highlight')
-    // The lobe of the smooth floor is clamped at its peak, so only the rough
-    // floors have a reference total.
-    for(const [name,v] of Object.entries({rect_rough:rough,tube_rough:tube})){
+    // Highlights integrate the engine's lobe over the source, so each total
+    // follows quadrature of that lobe, the smooth floor's capped peak too.
+    for(const [name,v] of Object.entries({rect_smooth:smooth,rect_rough:rough,tube_rough:tube})){
       const ratio=v.area.total/v.point.total
-      check(Math.abs(ratio/v.expectedTotal-1)<.25,`${name}: highlight energy ${ratio} against ${v.expectedTotal}`)
+      check(Math.abs(ratio/v.expectedTotal-1)<.1,`${name}: highlight energy ${ratio} against ${v.expectedTotal}`)
     }
     if(clock)for(const t of [manyTime,softTime,areaTime])for(const v of Object.values(t))check(v.forwardMs>0,'No forward pass timing')
     check.deepEqual(errors,[])

@@ -20,6 +20,9 @@ pub const UPDATES: usize = 3;
 pub const VIEWS: usize = 512;
 /// Face entries of every lamp, two 16-bit view numbers per word.
 pub const FACE_ROWS: usize = MAX_LAMPS * 6 / 8;
+/// Frames in a row that the view must need at most half of the atlas
+/// before it shrinks. Growing waits for no more than the next frame.
+pub const SHRINK_FRAMES: u32 = 120;
 
 /// Atlas and update limits of one graphics profile.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,7 +31,7 @@ pub struct Budget {
     pub edge: u32,
     pub largest: u32,
     pub smallest: u32,
-    /// Tile edge used to size the atlas to the project's mapped faces.
+    /// Tile edge a face at the middle of its range wants.
     pub preferred: u32,
     /// Texels across a face per pixel of the light's projected radius.
     pub detail: f32,
@@ -39,6 +42,8 @@ pub struct Budget {
     /// Edge and layers of the copy that plugins read.
     pub legacy: (u32, usize),
 }
+/// A tile that keeps its depth across a resize, at its old and new place.
+pub type Move = (Tile, Tile);
 impl Budget {
     pub fn new(tier: Tier) -> Self {
         match tier {
@@ -50,12 +55,22 @@ impl Budget {
     pub fn levels(&self) -> usize {
         (self.largest / self.smallest).trailing_zeros() as usize + 1
     }
-    /// Atlas edge for `faces` mapped views: room for half of them at the
-    /// preferred size, as the camera seldom sees every face of a light, at
-    /// least one largest tile and at most the profile's edge.
-    pub fn atlas(&self, faces: usize) -> u32 {
-        let texels = faces as f64 * (self.preferred as f64).powi(2) / 2.;
-        (texels.sqrt().ceil() as u32).next_power_of_two().clamp(self.largest, self.edge)
+    /// Atlas edge for `faces` tiles wanting `texels` in all: the smallest
+    /// power of two they fill to at most three quarters, at least one
+    /// largest tile and at most the profile's edge. A lone face may fill
+    /// all of it, so a single spot is not given four times its tile.
+    pub fn atlas(&self, texels: u64, faces: usize) -> u32 {
+        let side = ((texels as f64 * fill(faces)).sqrt().ceil() as u32).max(1);
+        side.next_power_of_two().clamp(self.largest, self.edge)
+    }
+}
+/// The atlas area per wished texel: a quarter is left over for hysteresis
+/// and fragmentation, which one face alone does not have.
+fn fill(faces: usize) -> f64 {
+    if faces == 1 {
+        1.
+    } else {
+        4. / 3.
     }
 }
 
@@ -138,13 +153,30 @@ pub struct View {
     pub lens: Vec4,
 }
 /// The shader's directory of views. Matches `LampBook` in sources.wgsl.
+/// The area highlight table rides at its end, written once: it adds no
+/// binding to the passes that read local lights.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Book {
     pub faces: [[u32; 4]; FACE_ROWS],
     pub views: [View; VIEWS],
+    pub lobes: [[u32; 4]; LOBE_CELLS],
 }
 pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
+mod lobe {
+    include!("area_lobe_table.rs");
+}
+pub const LOBE_CELLS: usize = lobe::SIZE * lobe::SIZE;
+/// The area highlight table as area.wgsl unpacks it: half floats, in pairs
+/// m00 m20, m02 m22, reflectance and its Schlick part, and the clamped
+/// reflectance.
+pub fn lobe_cells() -> [[u32; 4]; LOBE_CELLS] {
+    let pair = |a: f32, b: f32| half::f16::from_f32(a).to_bits() as u32 | (half::f16::from_f32(b).to_bits() as u32) << 16;
+    std::array::from_fn(|i| {
+        let c = lobe::CELLS[i];
+        [pair(c[0], c[1]), pair(c[2], c[3]), pair(c[4], c[5]), pair(c[6], 0.)]
+    })
+}
 /// Bytes of the book that a frame with `views` views must upload.
 pub fn book_bytes(views: usize) -> usize {
     FACE_ROWS * 16 + views * std::mem::size_of::<View>()
@@ -236,6 +268,20 @@ pub struct Plan {
     /// Lamps and faces skipped for lying outside the view.
     pub culled: usize,
     pub evicted: usize,
+    /// Texels this frame's requests want before pressure shrinks them,
+    /// and the atlas edge that holds them.
+    pub demand: u64,
+    pub wanted: u32,
+    /// Edge a shrink would take: room for the tiles requested faces hold.
+    /// A tile one level larger than its wish halves as it moves.
+    pub shrink: u32,
+    /// Frames in a row the wanted edge has been at most half the atlas.
+    small: u32,
+    /// Edge the next frame's atlas takes, when it changes.
+    pub resize: Option<u32>,
+    pub resizes: u32,
+    /// The atlas grew this frame: tiles that pressure shrank may grow.
+    regrow: bool,
 }
 fn face_axis(k: u32) -> Vec3 {
     [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z][k as usize]
@@ -293,7 +339,8 @@ impl Plan {
     /// which sizes the atlas and the plugin layers.
     pub fn with_faces(ids: Vec<(String, Shadow)>, tier: Tier, faces: usize) -> Self {
         let budget = Budget::new(tier);
-        let edge = if faces == 0 { 1 } else { budget.atlas(faces) };
+        // Start at one largest tile and grow with what the view asks for.
+        let edge = if faces == 0 { 1 } else { budget.atlas(0, 0) };
         let legacy = faces.min(budget.legacy.1);
         Self {
             ids,
@@ -307,7 +354,11 @@ impl Plan {
             slots_used: 0,
             cache: false,
             modes: [0; MAX_LAMPS],
-            book: bytemuck::zeroed_box(),
+            book: {
+                let mut book: Box<Book> = bytemuck::zeroed_box();
+                book.lobes = lobe_cells();
+                book
+            },
             views: 0,
             requested: 0,
             hits: 0,
@@ -318,6 +369,13 @@ impl Plan {
             legacy_slots: [[0; 6]; MAX_LAMPS],
             culled: 0,
             evicted: 0,
+            demand: 0,
+            wanted: edge,
+            shrink: edge,
+            small: 0,
+            resize: None,
+            resizes: 0,
+            regrow: false,
         }
     }
     /// Draw slots that one frame may need.
@@ -372,16 +430,98 @@ impl Plan {
             return;
         }
         let mut requests = self.requests(lamps, camera, casters, actors, wind);
+        requests.sort_by(|l, r| r.importance.total_cmp(&l.importance));
+        // Size the atlas by the view even while maps are off for measurement.
+        self.size_for(&requests);
         if !maps {
             requests.clear();
         }
         self.requested = requests.len();
-        requests.sort_by(|l, r| r.importance.total_cmp(&l.importance));
         self.allocate(requests);
+        self.regrow = false;
         self.schedule();
         if plugins {
             self.export();
         }
+    }
+    /// Ask for a larger atlas as soon as the wishes outgrow this one, and
+    /// a smaller one once the tiles requested faces hold have fitted in it
+    /// for a while.
+    fn size_for(&mut self, requests: &[Request]) {
+        if self.faces == 0 {
+            return;
+        }
+        let largest = self.budget.largest as u64;
+        let area = |level: u8| (largest >> level).pow(2);
+        let held: std::collections::HashMap<_, _> =
+            self.entries.iter().filter_map(|e| Some(((e.key.lamp, e.key.face), e.tile?.level))).collect();
+        let requests = &requests[..requests.len().min(VIEWS)];
+        self.demand = requests.iter().map(|r| area(r.want)).sum();
+        let kept: u64 = requests.iter().map(|r| area(held.get(&(r.key.lamp, r.key.face)).map_or(r.want, |&l| (l + 1).min(r.want)))).sum();
+        self.wanted = self.budget.atlas(self.demand, requests.len());
+        self.shrink = self.budget.atlas(self.demand.max(kept), requests.len());
+        if self.wanted > self.edge {
+            (self.resize, self.small) = (Some(self.wanted), 0);
+        } else if self.shrink < self.edge {
+            self.small += 1;
+            if self.small >= SHRINK_FRAMES {
+                (self.resize, self.small) = (Some(self.shrink), 0);
+            }
+        } else {
+            (self.resize, self.small) = (None, 0);
+        }
+    }
+    /// Take up the edge the last frame asked for. Every tile that fits
+    /// moves to a place in the new atlas, requested faces first, and keeps
+    /// its depth: the caller copies each move on the GPU. When the requested
+    /// tiles outgrow a smaller atlas, those one level larger than their wish
+    /// halve, the least important first. Faces that still do not fit lose
+    /// their tile. None when the edge stays.
+    pub fn apply_resize(&mut self) -> Option<Vec<Move>> {
+        let edge = self.resize.take().filter(|&e| e != self.edge)?;
+        let mut tiles = Tiles::new(edge, self.budget.largest.min(edge), self.budget.levels());
+        let mut moves = vec![];
+        let at = |t: Tile| (t.x as u64) << 32 | t.y as u64;
+        let largest = self.budget.largest.min(edge) as u64;
+        let area = |level: u8| (largest >> level).pow(2);
+        let mut level = self.entries.iter().map(|e| e.tile.map(|t| t.level)).collect::<Vec<_>>();
+        let requested = self.entries.iter().take_while(|e| e.seen == self.generation).count();
+        let mut total: u64 = level[..requested].iter().flatten().map(|&l| area(l)).sum();
+        for i in (0..requested).rev() {
+            if total <= (edge as u64).pow(2) {
+                break;
+            }
+            if let Some(l) = level[i].filter(|&l| l < self.entries[i].want) {
+                total -= area(l) - area(l + 1);
+                level[i] = Some(l + 1);
+            }
+        }
+        // Requested faces first, each group largest tiles first: placed in
+        // that order, square tiles of halving sizes pack a quadtree fully.
+        let mut order = (0..self.entries.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| (i >= requested, level[i]));
+        for i in order {
+            let e = &mut self.entries[i];
+            let (Some(old), Some(fit)) = (e.tile, level[i]) else { continue };
+            let new = (moves.len() < VIEWS).then(|| tiles.take(fit as usize)).flatten();
+            match new {
+                Some(new) => {
+                    // Reuse keys name the tile's place: follow it.
+                    for k in [&mut e.drawn, &mut e.shown].into_iter().flatten() {
+                        k.group ^= at(old) ^ at(new);
+                    }
+                    e.tile = Some(new);
+                    moves.push((old, new));
+                }
+                None => {
+                    (e.tile, e.drawn, e.shown, e.valid) = (None, None, None, false);
+                }
+            }
+        }
+        self.regrow = edge > self.edge;
+        (self.edge, self.tiles) = (edge, tiles);
+        self.resizes += 1;
+        Some(moves)
     }
     fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool) -> Vec<Request> {
         let mut out = vec![];
@@ -462,6 +602,8 @@ impl Plan {
         self.fit(&mut requests);
         let mut old = std::mem::take(&mut self.entries);
         let mut next = Vec::with_capacity(requests.len());
+        // Requests whose tile is too small and found no larger one free.
+        let mut grow = vec![];
         for r in requests {
             let found = old.iter().position(|e| e.key.lamp == r.key.lamp && e.key.face == r.key.face);
             let mut e = found.map(|i| old.swap_remove(i)).unwrap_or(Entry {
@@ -484,17 +626,21 @@ impl Plan {
             });
             // Hysteresis: a tile within one level of the wish stays. A tile
             // two levels too large shrinks. One two levels too small, which
-            // a full atlas handed out, grows only when the space is free.
+            // a full atlas handed out, grows into free space or that of
+            // parked faces, and one level too small grows too when the
+            // atlas just grew.
             if let Some(t) = e.tile {
                 if t.level + 1 < r.want {
                     self.tiles.give(t);
                     e.tile = None;
-                } else if t.level > r.want + 1
-                    && let Some(larger) = self.tiles.take(r.want as usize)
-                {
-                    self.tiles.give(t);
-                    e.tile = Some(larger);
-                    (e.drawn, e.shown) = (None, None);
+                } else if t.level > r.want + 1 || (self.regrow && t.level > r.want) {
+                    if let Some(larger) = self.tiles.take(r.want as usize) {
+                        self.tiles.give(t);
+                        e.tile = Some(larger);
+                        (e.drawn, e.shown) = (None, None);
+                    } else if t.level > r.want + 1 {
+                        grow.push(next.len());
+                    }
                 }
             }
             if e.tile.is_none() {
@@ -506,6 +652,32 @@ impl Plan {
         }
         // Parked faces keep their depth, the least recently seen first out.
         old.sort_by_key(|e| std::cmp::Reverse(e.seen));
+        for i in grow {
+            let e: &mut Entry = &mut next[i];
+            loop {
+                if let Some(larger) = self.tiles.take(e.want as usize) {
+                    self.tiles.give(e.tile.replace(larger).unwrap());
+                    (e.drawn, e.shown) = (None, None);
+                    break;
+                }
+                let Some(parked) = old.pop() else {
+                    // Its own tile may stand where the larger one goes, as
+                    // when a lone face wishes for the whole atlas.
+                    let small = e.tile.take().unwrap();
+                    self.tiles.give(small);
+                    let tile = self.tiles.take(e.want as usize);
+                    if tile.is_some() {
+                        (e.drawn, e.shown) = (None, None);
+                    }
+                    e.tile = tile.or_else(|| self.tiles.take(small.level as usize));
+                    break;
+                };
+                if let Some(t) = parked.tile {
+                    self.tiles.give(t);
+                    self.evicted += 1;
+                }
+            }
+        }
         for i in 0..next.len() {
             if next[i].tile.is_some() {
                 continue;
@@ -539,13 +711,13 @@ impl Plan {
     }
     /// Under pressure, halve the largest wishes first, the least important
     /// of them first, until the wishes fill at most three quarters of the
-    /// atlas. The quarter left over absorbs hysteresis and fragmentation.
+    /// atlas, or all of it for a lone face, as `Budget::atlas` sizes it.
     fn fit(&self, requests: &mut [Request]) {
         let largest = self.budget.largest.min(self.edge);
         let area = |level: u8| ((largest >> level) as u64).pow(2);
-        let limit = (self.edge as u64).pow(2) * 3 / 4;
         let last = self.budget.levels() as u8 - 1;
         let n = requests.len().min(VIEWS);
+        let limit = ((self.edge as u64).pow(2) as f64 / fill(n)) as u64;
         let mut total: u64 = requests[..n].iter().map(|r| area(r.want)).sum();
         while total > limit {
             let Some(level) = requests[..n].iter().map(|r| r.want).filter(|&w| w < last).min() else { break };
@@ -664,7 +836,9 @@ impl Plan {
         }).collect::<Vec<_>>();
         let parked = self.entries.iter().filter(|e| e.seen != self.generation).count();
         let free = self.tiles.free_texels();
-        json!({"atlas":self.edge,"largestTile":self.budget.largest,"smallestTile":self.budget.smallest,
+        json!({"atlas":self.edge,"wantedAtlas":self.wanted,"wantedTexels":self.demand,"resizes":self.resizes,
+            "shrinkAtlas":self.shrink,"pendingAtlas":self.resize,"shrinkFrames":SHRINK_FRAMES,
+            "largestTile":self.budget.largest,"smallestTile":self.budget.smallest,
             "capacity":VIEWS,"updateBudget":self.budget.statics,"compositionBudget":self.budget.composed,
             "requests":self.requested,"views":self.views,"cached":self.hits,"updated":self.updates.len(),
             "composed":self.compositions.len(),"fallback":self.requested-self.views,"parked":parked,
@@ -691,9 +865,16 @@ mod tests {
     fn plan(ids: &[(&str, Shadow)], tier: Tier) -> Plan {
         Plan::new(ids.iter().map(|(a, b)| (a.to_string(), *b)).collect(), tier)
     }
+    /// One frame: take up the edge the last frame asked for, as the
+    /// renderer does before it records, then plan.
     fn run(p: &mut Plan, lights: &[Radiance], casters: &[Caster], actors: &[Caster]) {
-        p.plan(lights, &camera(), casters, actors, false, false, false, true, true);
+        look(p, lights, casters, actors, &camera());
+    }
+    fn look(p: &mut Plan, lights: &[Radiance], casters: &[Caster], actors: &[Caster], view: &Camera) -> Option<Vec<Move>> {
+        let moves = p.apply_resize();
+        p.plan(lights, view, casters, actors, false, false, false, true, true);
         check(p, lights);
+        moves
     }
     /// Tiles never overlap, the book points at valid faces only and every
     /// view projects its own axis to the tile centre.
@@ -728,8 +909,10 @@ mod tests {
     #[test]
     fn tiles_split_and_merge_back_to_whole_roots() {
         let b = Budget::new(Tier::Standard);
-        assert_eq!((b.atlas(1), b.atlas(13), b.atlas(18), b.atlas(240)), (1024, 2048, 2048, 4096));
-        assert_eq!(Budget::new(Tier::Mobile).atlas(240), 1024);
+        // A lone largest tile fills its own edge; several fill three quarters.
+        let (one, full) = (1024 * 1024, 2048 * 2048 * 3 / 4);
+        assert_eq!((b.atlas(0, 0), b.atlas(one, 1), b.atlas(one, 2), b.atlas(full, 9), b.atlas(full + 1, 9)), (1024, 1024, 2048, 2048, 4096));
+        assert_eq!((b.atlas(u64::MAX >> 8, 9), Budget::new(Tier::Mobile).atlas(u64::MAX >> 8, 9)), (4096, 1024));
         let mut t = Tiles::new(2048, 1024, 5);
         let small = (0..20).map(|_| t.take(4).unwrap()).collect::<Vec<_>>();
         let big = t.take(0).unwrap();
@@ -777,7 +960,9 @@ mod tests {
             run(&mut p, &[near, far, behind], &[], &[]);
         }
         let size = |lamp: usize| p.entries.iter().filter(|e| e.key.lamp == lamp).filter_map(|e| e.tile).map(|t| t.size).max().unwrap();
-        assert_eq!((p.edge, size(0)), (2048, 1024));
+        // Every face of the near light wants the largest tile, so the atlas
+        // grew from one largest tile to hold six.
+        assert_eq!((p.edge, size(0), p.resizes), (4096, 1024, 1));
         assert!(size(1) <= 64, "{}", size(1));
         let near = p.entries.iter().filter(|e| e.key.lamp == 0 && e.valid).map(|e| e.tile.unwrap().size).collect::<Vec<_>>();
         assert!(near.iter().all(|&s| s >= 512) && near.len() == p.entries.iter().filter(|e| e.key.lamp == 0).count(), "{near:?}");
@@ -790,7 +975,7 @@ mod tests {
         let n = 40;
         let ids = (0..n).map(|i| (format!("l{i}"), Shadow::Map)).collect::<Vec<_>>();
         let mut p = Plan::new(ids, Tier::Standard);
-        assert_eq!(p.edge, 4096);
+        assert_eq!(p.edge, 1024);
         let lights = (0..n).map(|i| {
             let mut l = lamp(0.);
             l.pos_radius = [(i % 8) as f32 * 4. - 14., 1., -(i / 8) as f32 * 4. - 4., 2.5];
@@ -802,8 +987,70 @@ mod tests {
         assert!(p.views > 150, "{} of {}", p.views, p.requested);
         assert_eq!(p.views, p.requested);
         assert_eq!(p.updates.len(), 0);
+        assert_eq!(p.edge, p.wanted);
         let compact = Plan::new((0..n).map(|i| (format!("l{i}"), Shadow::Map)).collect(), Tier::Compact);
-        assert_eq!((compact.edge, compact.budget.largest), (2048, 512));
+        assert_eq!((compact.edge, compact.budget.largest), (512, 512));
+    }
+    #[test]
+    fn atlas_grows_with_the_view_and_shrinks_after_a_while() {
+        let n = 12;
+        let ids = (0..n).map(|i| (format!("l{i}"), Shadow::Map)).collect::<Vec<_>>();
+        let mut p = Plan::new(ids, Tier::Standard);
+        let lights = (0..n).map(|i| {
+            let mut l = lamp(0.);
+            l.pos_radius = [(i % 4) as f32 * 3. - 4.5, 1., 4. - (i / 4) as f32 * 3., 6.];
+            l
+        }).collect::<Vec<_>>();
+        // The first frame plans in one largest tile and asks for more.
+        assert!(look(&mut p, &lights, &[], &[], &camera()).is_none());
+        let wanted = p.wanted;
+        assert!(wanted > 1024 && p.resize == Some(wanted), "{wanted}");
+        assert!(look(&mut p, &lights, &[], &[], &camera()).is_some());
+        assert_eq!((p.edge, p.resizes), (wanted, 1));
+        for _ in 0..40 {
+            run(&mut p, &lights, &[], &[]);
+        }
+        assert_eq!((p.views, p.hits), (p.requested, p.requested));
+        let held = p.entries.iter().filter(|e| e.tile.is_some()).count();
+        // Seen from far away the same lights want small tiles. The atlas
+        // keeps its edge until the view has asked for half of it for
+        // SHRINK_FRAMES frames in a row, then moves every tile it can.
+        let far = {
+            let eye = vec3(0., 1., 60.);
+            Camera { eye, forward: Vec3::NEG_Z, clip: Mat4::perspective_rh(0.5, 1., 0.1, 300.) * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y), focal: 400. }
+        };
+        // Faces two levels too large take small tiles on the first far
+        // frame; from then the held tiles fit and the count runs.
+        let mut frames = 0;
+        while p.resize.is_none() && frames < SHRINK_FRAMES + 4 {
+            assert!(look(&mut p, &lights, &[], &[], &far).is_none());
+            assert_eq!(p.edge, wanted);
+            frames += 1;
+        }
+        assert!((SHRINK_FRAMES..=SHRINK_FRAMES + 2).contains(&frames), "{frames}");
+        assert!(p.wanted <= wanted / 2);
+        let small = p.resize.unwrap();
+        assert!(small == p.shrink && small >= p.wanted && small < wanted);
+        // The resize carries depth: moved faces stay cached rather than redraw.
+        let moves = look(&mut p, &lights, &[], &[], &far).unwrap();
+        assert_eq!((p.edge, p.resizes), (small, 2));
+        assert!(!moves.is_empty() && moves.iter().all(|(a, b)| a.size == b.size || a.size == 2 * b.size));
+        // Tiles one level larger than their wish halved: it shrank to the wish.
+        assert_eq!(small, p.wanted);
+        let moved = moves.len();
+        assert!(moved <= held);
+        let kept = p.entries.iter().filter(|e| e.valid && e.state == State::Cached).count();
+        assert!(kept > 0, "{moved} moved, none kept");
+        // Close again: it grows on the next frame, and tiles that pressure
+        // shrank in the small atlas take their wanted size.
+        assert!(look(&mut p, &lights, &[], &[], &camera()).is_none());
+        assert_eq!(p.resize, Some(wanted));
+        look(&mut p, &lights, &[], &[], &camera()).unwrap();
+        for _ in 0..40 {
+            run(&mut p, &lights, &[], &[]);
+        }
+        assert!(p.entries.iter().filter(|e| e.valid).all(|e| e.tile.unwrap().level <= e.want + 1));
+        assert_eq!(p.views, p.requested);
     }
     #[test]
     fn actors_compose_over_cached_static_depth() {
@@ -878,6 +1125,29 @@ mod tests {
         assert_eq!((p.hits, p.updates.len()), (1, 0));
     }
     #[test]
+    fn a_lone_spot_fills_an_atlas_of_its_own_tile() {
+        let mut p = plan(&[("a", Shadow::Map)], Tier::Standard);
+        let mut l = lamp(0.);
+        l.pos_radius[3] = 8.;
+        l.direction = [0., 0., -1., 0.7];
+        l.cone[0] = 0.92;
+        let at = |z: f32| {
+            let eye = vec3(0., 1., z);
+            Camera { eye, forward: Vec3::NEG_Z, clip: Mat4::perspective_rh(1.4, 1., 0.1, 300.) * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y), focal: 400. }
+        };
+        // Seen from afar it takes a small tile, which then stands where
+        // the whole-atlas tile goes once the camera comes close.
+        for _ in 0..3 {
+            look(&mut p, &[l], &[], &[], &at(60.));
+        }
+        assert!(p.entries[0].tile.unwrap().size <= 128);
+        for _ in 0..3 {
+            look(&mut p, &[l], &[], &[], &at(2.));
+        }
+        let tile = p.entries[0].tile.unwrap();
+        assert_eq!((p.requested, p.edge, p.wanted, tile.size, p.resizes), (1, 1024, 1024, 1024, 0));
+    }
+    #[test]
     fn rectangles_skip_faces_behind_them_and_plugins_get_stable_layers() {
         let mut p = plan(&[("panel", Shadow::Map)], Tier::Standard);
         let mut l = lamp(0.);
@@ -895,5 +1165,177 @@ mod tests {
         assert_eq!(p.legacy, layers);
         let (lamp, face) = layers[0].unwrap();
         assert_eq!(p.legacy_slots[lamp][face as usize], 1);
+    }
+}
+
+/// The area highlight table against quadrature of the lobe it was fitted
+/// to, through the same lookup, clipping and edge sums as area.wgsl.
+#[cfg(test)]
+mod lobe_tests {
+    use super::*;
+    use glam::{DMat3, DVec3};
+    const PI: f64 = std::f64::consts::PI;
+    fn sat(x: f64) -> f64 {
+        x.clamp(0., 1.)
+    }
+    /// `specular()` of main.wgsl.
+    fn lobe(n: DVec3, v: DVec3, l: DVec3, rough: f64, f0: f64) -> f64 {
+        let h = (v + l) / (v + l).length_squared().max(1e-6).sqrt();
+        let (nh, nv, nl) = (sat(n.dot(h)), sat(n.dot(v)), sat(n.dot(l)));
+        let a = (rough * rough).max(0.034);
+        let distribution = a * a / (PI * (nh * nh * (a * a - 1.) + 1.).powi(2)).max(1e-4);
+        let k = (rough + 1.).powi(2) * 0.125;
+        let geom = 0.25 / ((nv * (1. - k) + k) * (nl * (1. - k) + k)).max(0.001);
+        let fresnel = f0 + (1. - f0) * (1. - sat(v.dot(h))).powi(5);
+        (fresnel * distribution * geom * nl).min(4.)
+    }
+    fn unpack(x: u32) -> [f64; 2] {
+        [half::f16::from_bits(x as u16).to_f64(), half::f16::from_bits((x >> 16) as u16).to_f64()]
+    }
+    /// The inverse matrix, reflectance, its Schlick part and the clamped
+    /// reflectance, as area_lobe reads them.
+    fn table(rough: f64, nv: f64) -> (DMat3, f64, f64, f64) {
+        let cells = lobe_cells();
+        let size = lobe::SIZE;
+        let at = [sat(rough) * (size - 1) as f64, (1. - sat(nv)).sqrt() * (size - 1) as f64];
+        let i = [(at[0] as usize).min(size - 2), (at[1] as usize).min(size - 2)];
+        let t = [at[0] - i[0] as f64, at[1] - i[1] as f64];
+        let (mut m, mut e) = ([0.; 4], [0.; 3]);
+        for k in 0..4 {
+            let o = [k & 1, k >> 1];
+            let w = (if o[0] == 1 { t[0] } else { 1. - t[0] }) * (if o[1] == 1 { t[1] } else { 1. - t[1] });
+            let c = cells[(i[1] + o[1]) * size + i[0] + o[0]];
+            let (a, b) = (unpack(c[0]), unpack(c[1]));
+            for (j, v) in [a[0], a[1], b[0], b[1]].into_iter().enumerate() {
+                m[j] += w * v;
+            }
+            let (r, k) = (unpack(c[2]), unpack(c[3]));
+            e = [e[0] + w * r[0], e[1] + w * r[1], e[2] + w * k[0]];
+        }
+        (DMat3::from_cols(DVec3::new(m[0], 0., m[1]), DVec3::Y, DVec3::new(m[2], 0., m[3])), e[0], e[1], e[2])
+    }
+    fn poly(corners: [DVec3; 4], n: DVec3) -> DVec3 {
+        let mut w = vec![];
+        for i in 0..4 {
+            let (e, g) = (corners[i], corners[(i + 1) % 4]);
+            let (de, dg) = (e.dot(n), g.dot(n));
+            if de >= 0. {
+                w.push(e);
+            }
+            if (de >= 0.) != (dg >= 0.) {
+                w.push(e + (g - e) * (de / (de - dg)));
+            }
+        }
+        let edge = |a: DVec3, b: DVec3| {
+            let c = a.cross(b);
+            let s = c.length();
+            if s > 1e-12 { c * (s.atan2(a.dot(b)) / s) } else { DVec3::ZERO }
+        };
+        (0..w.len()).map(|i| edge(w[i], w[(i + 1) % w.len()])).sum::<DVec3>() * 0.5
+    }
+    /// The lobe over a panel from the table, as area_gloss finds it before
+    /// it divides by the diffuse light.
+    fn transformed(corners: [DVec3; 4], n: DVec3, v: DVec3, rough: f64, f0: f64) -> f64 {
+        let mut t1 = v - n * n.dot(v);
+        if t1.length_squared() < 1e-8 {
+            t1 = n.cross(if n.x.abs() > 0.9 { DVec3::Z } else { DVec3::X });
+        }
+        let t1 = t1.normalize();
+        let t2 = n.cross(t1);
+        let (inv, reflectance, schlick, clamped) = table(rough, n.dot(v));
+        let local = corners.map(|c| inv * DVec3::new(c.dot(t1), c.dot(t2), c.dot(n)));
+        let vector = poly(local, DVec3::Z);
+        let share = vector.z.abs() / PI;
+        let toward = (inv.inverse() * vector * vector.z.signum()).normalize();
+        let view = DVec3::new(v.dot(t1), 0., v.dot(n));
+        let weight = (1. - sat(view.dot((view + toward).normalize()))).powi(5);
+        let weight = weight + (schlick / reflectance - weight) * sat(share);
+        ((f0 + (1. - f0) * weight) * reflectance).min(clamped) * share
+    }
+    /// The lobe over a panel facing the receiver, sampled on a grid.
+    fn quadrature(centre: DVec3, x: DVec3, y: DVec3, n: DVec3, v: DVec3, rough: f64, f0: f64) -> f64 {
+        let (steps, normal) = (600, x.cross(y).normalize());
+        let mut sum = 0.;
+        for j in 0..steps {
+            for i in 0..steps {
+                let q = centre + x * (2. * (i as f64 + 0.5) / steps as f64 - 1.) + y * (2. * (j as f64 + 0.5) / steps as f64 - 1.);
+                let (d2, l) = (q.length_squared(), q.normalize());
+                sum += lobe(n, v, l, rough, f0) * l.dot(normal).abs() / d2;
+            }
+        }
+        sum * 4. * x.length() * y.length() / (steps * steps) as f64
+    }
+    #[test]
+    fn rectangle_highlights_match_quadrature_of_the_lobe() {
+        let n = DVec3::Z;
+        let mut worst: f64 = 0.;
+        for (rough, f0) in [0.3, 0.5, 0.8].into_iter().flat_map(|r| [(r, 1.), (r, 0.04)]) {
+            for degrees in [0., 35., 60.] {
+                let theta = f64::to_radians(degrees);
+                let v = DVec3::new(theta.sin(), 0., theta.cos());
+                let r = DVec3::new(-v.x, 0., v.z);
+                // Panels 2 m away about the mirror direction and beside it,
+                // facing the receiver.
+                for (offset, half) in [(0., [0.4, 0.2]), (0.35, [0.3, 0.6]), (-0.5, [0.8, 0.8])] {
+                    let centre = (r + DVec3::new(0., offset, 0.)).normalize() * 2.;
+                    let x = centre.cross(DVec3::Y).normalize() * half[0];
+                    let y = centre.cross(x).normalize() * half[1];
+                    let corners = [centre + x + y, centre - x + y, centre - x - y, centre + x - y];
+                    let fitted = transformed(corners, n, v, rough, f0);
+                    let exact = quadrature(centre, x, y, n, v, rough, f0);
+                    let error = (fitted / exact - 1.).abs();
+                    worst = worst.max(error);
+                    // A transformed cosine follows GGX's shape to within
+                    // about a tenth: 6 to 13 percent low at roughness 0.3.
+                    // A transformed cosine follows the lobe's shape to within
+                    // about a tenth, 15 percent at 60 degrees on a rough
+                    // surface. A metal's peak at roughness 0.3 is clamped
+                    // flat, which the cosine does not follow: within a quarter.
+                    let limit = if f0 == 1. && rough < 0.4 { 0.25 } else { 0.16 };
+                    assert!(error < limit, "roughness {rough}, f0 {f0} at {degrees} degrees, offset {offset}: {fitted} against {exact}");
+                }
+            }
+        }
+        eprintln!("largest error {worst:.3}");
+    }
+    #[test]
+    fn a_source_wider_than_the_lobe_returns_its_reflectance() {
+        // A panel that fills the upper hemisphere's useful part, against
+        // quadrature over the hemisphere: there the Schlick part of the
+        // table, the lobe's mean, sets the Fresnel factor.
+        let n = DVec3::Z;
+        let corners = [DVec3::new(40., 40., 1.), DVec3::new(-40., 40., 1.), DVec3::new(-40., -40., 1.), DVec3::new(40., -40., 1.)];
+        for (rough, f0) in [(0.3, 0.04), (0.6, 0.04), (1., 0.04), (0.6, 1.)] {
+            for degrees in [0., 45., 70.] {
+                let theta = f64::to_radians(degrees);
+                let v = DVec3::new(theta.sin(), 0., theta.cos());
+                let steps = 1200;
+                let mut exact = 0.;
+                for j in 0..steps {
+                    for i in 0..steps {
+                        let polar = (j as f64 + 0.5) / steps as f64 * PI / 2.;
+                        let azimuth = (i as f64 + 0.5) / steps as f64 * 2. * PI;
+                        let l = DVec3::new(polar.sin() * azimuth.cos(), polar.sin() * azimuth.sin(), polar.cos());
+                        if 40. * l.z >= l.x.abs().max(l.y.abs()) {
+                            exact += lobe(n, v, l, rough, f0) * polar.sin();
+                        }
+                    }
+                }
+                exact *= PI * PI / (steps * steps) as f64;
+                let fitted = transformed(corners, n, v, rough, f0);
+                assert!((fitted / exact - 1.).abs() < 0.1, "roughness {rough}, f0 {f0} at {degrees}: {fitted} against {exact}");
+            }
+        }
+    }
+    #[test]
+    fn the_table_is_whole() {
+        for c in lobe::CELLS {
+            assert!(c.iter().all(|v| v.is_finite()));
+            // Reflectance near or below one, of which the Schlick part is a
+            // share, and the clamp only takes away.
+            assert!(c[4] > 0. && c[4] < 1.3 && c[5] >= 0. && c[5] <= c[4] && c[6] <= c[4] * 1.001, "{c:?}");
+        }
+        assert_eq!(BOOK_BYTES % 16, 0);
+        assert!(BOOK_BYTES <= 65536, "the book must fit one uniform binding");
     }
 }

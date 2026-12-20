@@ -667,10 +667,12 @@ fn gloss_pair(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,tight:f32,broad:f32)->vec3f{
     return mix(specular(n,v,l,f0,broad),specular(n,v,l,f0,tight),.85);
 }
 struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
-// A lamp's highlight. Area and sphere sources move it to their point
-// nearest the reflected ray and widen it by their size (area.wgsl).
+// A lamp's highlight. Rectangles and tubes integrate the lobe over their
+// shape; spheres move it to their point nearest the reflected ray and
+// widen it by their size (area.wgsl).
 fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
    if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
+   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis);}
    let g=area_glint(lights[lamp],p,reflect(-v,n),rough);
    return sample.radiance*gloss_lobe(n,v,g.l,f0,rough)*g.scale;
 }
