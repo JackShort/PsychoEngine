@@ -5,12 +5,13 @@
 //!
 //! | Slice | R | G | B | A |
 //! | --- | --- | --- | --- | --- |
-//! | colour | occlusion | blend mask | 255, or skin's scattering | height, 255 at the top |
-//! | response | anisotropy X | anisotropy Y | anisotropy strength | 255, or skin's cavity |
+//! | colour | occlusion, or skin's region 1 | blend mask, or skin's region 2 | 255, or skin's scattering | height, 255 at the top, or skin's region 3 |
+//! | response | anisotropy X | anisotropy Y | anisotropy strength, or skin's region 4 | 255, or skin's cavity |
 //!
 //! Skin takes no occlusion, height, anisotropy or mask here: its occlusion
-//! stays in its colour. Its relief map holds only the scattering share and
-//! the cavity, which the program for skin and hair reads.
+//! stays in its colour. Its relief map holds the scattering share and the
+//! cavity, and the four regions its wrinkle maps cover, which the program
+//! for skin and hair reads.
 //!
 //! The mask says where a second layer covers the material: none at 0, all at
 //! 1. The material's `Layer` names that layer's slot, and its edge: how far
@@ -60,8 +61,24 @@ pub fn skin(scattering: f32, cavity: f32) -> (u8, u8) {
     (byte(scattering.clamp(0., 1.).sqrt()), byte(cavity))
 }
 
+/// Skin's four wrinkle regions, each 0 to 1, in the channels skin leaves
+/// free: colour red and green as square roots, like occlusion and the mask,
+/// colour alpha and response blue as they are. Match `wrinkled` in main.wgsl.
+pub fn regions(color: &mut [u8; 4], response: &mut [u8; 4], r: [f32; 4]) {
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    (color[0], color[1]) = (byte(r[0].clamp(0., 1.).sqrt()), byte(r[1].clamp(0., 1.).sqrt()));
+    (color[3], response[2]) = (byte(r[2]), byte(r[3]));
+}
+
+/// Skin draws with neither height nor a second layer, so its wrinkle maps,
+/// stretched and compressed, take those two bytes of its word, each a slot
+/// plus one, zero for none.
 pub fn link(layer: &Layer) -> u32 {
     let Some(slot) = layer.relief else { return 0 };
+    if layer.stretched.is_some() || layer.compressed.is_some() {
+        let one = |s: Option<u32>| s.map_or(0, |s| (s + 1).min(255));
+        return (slot + 1).min(255) | one(layer.stretched) << 8 | one(layer.compressed) << 16;
+    }
     let steps = layer.height.map_or(0, |h| (h / HEIGHT_STEP_M).round().clamp(0., 255.) as u32);
     let nibble = |v: f32| (v.clamp(0., 1.) * EDGE_STEPS).round() as u32;
     let second = layer.layer.map_or(0, |l| {
@@ -102,5 +119,17 @@ mod tests {
         assert_eq!(link(&Layer { relief: None, ..second.clone() }), 0);
         // Without its edge the layer follows the mask alone, half sharp.
         assert_eq!(link(&Layer { layer_edge: None, ..second }) >> 24, 8 << 4);
+    }
+    #[test]
+    fn skin_holds_wrinkle_maps_in_its_word_and_regions_in_free_channels() {
+        let skin = Layer { relief: Some(4), stretched: Some(6), ..Default::default() };
+        assert_eq!(link(&skin), 5 | 7 << 8);
+        assert_eq!(link(&Layer { compressed: Some(9), ..skin.clone() }), 5 | 7 << 8 | 10 << 16);
+        assert_eq!(link(&Layer { stretched: None, compressed: Some(9), ..skin.clone() }), 5 | 10 << 16);
+        // Without a relief map there are no regions to lay them in.
+        assert_eq!(link(&Layer { relief: None, ..skin }), 0);
+        let (mut color, mut response) = texel(1., 0., 1., [0., 0.], 0.);
+        regions(&mut color, &mut response, [0.25, 1., 0.5, 2.]);
+        assert_eq!((color, response), ([128, 255, 255, 128], [255, 128, 255, 255]));
     }
 }

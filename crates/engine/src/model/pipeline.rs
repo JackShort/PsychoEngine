@@ -98,6 +98,9 @@ struct Source {
     relief: BTreeMap<String, Value>,
     /// What their cards are painted with, by texture layer.
     pigments: BTreeMap<u32, art::visual::groom::Pigment>,
+    /// How far each named blend shape stretches or compresses skin's four
+    /// wrinkle regions, from the materials' `wrinkles` settings.
+    wrinkles: BTreeMap<String, [f32; 4]>,
     lightmaps: Vec<Value>,
     // FBX blend shape channels to read. None reads every channel.
     morph_keep: Option<BTreeSet<String>>,
@@ -418,6 +421,16 @@ impl Source {
         let mut pack = Imported::default();
         pack.model.correction = Some(matrix.to_cols_array());
         pack.model.strand_pixels = tresses.as_ref().map_or(0., |t| t.pixels);
+        // Blend shapes carry their wrinkle weights, so they keep them
+        // wherever a character takes its parts.
+        for (shape, weights) in &self.wrinkles {
+            let mut found = false;
+            for target in self.rig.morphs.values_mut().flatten().filter(|t| &t.name == shape) {
+                target.wrinkle = *weights;
+                found = true;
+            }
+            ensure!(found, "wrinkles.shapes names {shape:?}, which no blend shape of this model has");
+        }
         if !merge {
             pack.model.rig = self.rig;
             pack.stream.keys = self.keys;

@@ -227,6 +227,8 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 &mut piece.material.emissive_map,
                 &mut piece.material.relief_map,
                 &mut piece.material.layer_map,
+                &mut piece.material.stretched_map,
+                &mut piece.material.compressed_map,
             ]
             .into_iter()
             .flatten()
@@ -257,6 +259,13 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 );
                 layer.layer = second.map(|(l, _)| l);
                 layer.layer_edge = second.map(|(_, e)| e);
+                // So do skin's wrinkle maps, laid by the relief's regions.
+                let wrinkles = (piece.material.stretched_map, piece.material.compressed_map);
+                ensure!(
+                    layer.stretched.is_none() && layer.compressed.is_none() || (layer.stretched, layer.compressed) == wrinkles,
+                    "Visual asset {name:?} lays two sets of wrinkle maps under one colour map. Give the materials distinct colour maps"
+                );
+                (layer.stretched, layer.compressed) = wrinkles;
             }
         }
         asset.model.source = name.clone();

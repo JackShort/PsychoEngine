@@ -285,6 +285,7 @@ impl Baker {
             f.height = 0.;
             f.layer_map = None;
             f.layer_edge = [0.; 2];
+            (f.stretched_map, f.compressed_map) = (None, None);
             f.roughness = 1.;
             f.metallic = 1.;
             f.repeat = 1.;

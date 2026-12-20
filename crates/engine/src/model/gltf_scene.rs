@@ -306,6 +306,7 @@ fn material(
     let height = texture(carried_texture(&m, "height")?);
     let layer = carried_value(&m, "layer")?;
     let (scattering, cavity) = (texture(carried_texture(&m, "scattering")?), texture(carried_texture(&m, "cavity")?));
+    let wrinkles = carried_value(&m, "wrinkles")?;
     let (maps, base) = maps::load(source, settings, &name, |source| {
         let mut maps = maps::Textures::default();
         maps.alpha = !opaque;
@@ -373,6 +374,12 @@ fn material(
         if let Some(value) = layer.as_ref().filter(|_| !replaced("layer")) {
             maps.layer = maps::Second::parse(value, |v| {
                 let index = v["index"].as_u64().context("extras.psychoengine.layer maps must be {\"index\":N}")?;
+                get(texture(Some(index)).with_context(|| format!("missing texture {index}"))?)
+            })?;
+        }
+        if let Some(value) = wrinkles.as_ref().filter(|_| !replaced("wrinkles")) {
+            maps.wrinkles = maps::Wrinkles::parse(value, |v| {
+                let index = v["index"].as_u64().context("extras.psychoengine.wrinkles maps must be {\"index\":N}")?;
                 get(texture(Some(index)).with_context(|| format!("missing texture {index}"))?)
             })?;
         }
@@ -445,7 +452,8 @@ fn carried_value(m: &gl::Material, key: &str) -> Result<Option<Value>> {
 /// The import settings with those a file carries for one material:
 /// `extras.psychoengine` on the glTF material, in version 1 its `shading`,
 /// `groom`, `relief` and `heightMm`, `height`, `scattering` and `cavity`
-/// textures, and a second `layer` whose maps are textures of the file. A setting given
+/// textures, and a second `layer` and skin's `wrinkles`, whose maps are
+/// textures of the file. A setting given
 /// for the material at import wins, and a carried one wins over a setting
 /// for the whole model.
 fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Value>> {
@@ -463,7 +471,7 @@ fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Valu
     let mut merged = settings.clone();
     for (key, value) in fields {
         match key.as_str() {
-            "version" | "height" | "layer" | "scattering" | "cavity" => {}
+            "version" | "height" | "layer" | "scattering" | "cavity" | "wrinkles" => {}
             "shading" | "groom" | "relief" | "heightMm" => {
                 if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
                     merged["materials"][name][key] = value.clone();

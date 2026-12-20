@@ -84,6 +84,12 @@ pub struct Layer{
     pub layer:Option<u32>,
     #[serde(default,rename="layerEdge",skip_serializing_if="Option::is_none")]
     pub layer_edge:Option<[f32;2]>,
+    /// Slots of skin's wrinkle maps, the face stretched and compressed,
+    /// laid over it by the regions in its relief map. See `relief`.
+    #[serde(default,rename="stretchedMap",skip_serializing_if="Option::is_none")]
+    pub stretched:Option<u32>,
+    #[serde(default,rename="compressedMap",skip_serializing_if="Option::is_none")]
+    pub compressed:Option<u32>,
 }
 pub fn mean_coverage(rgba:&[u8])->f32{
     if rgba.len()<4{return 0.}

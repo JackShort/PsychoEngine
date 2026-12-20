@@ -944,7 +944,7 @@ impl Source {
         let used = self
             .pieces
             .iter()
-            .flat_map(|p| [p.material.texture, p.material.emissive_map, p.material.relief_map, p.material.layer_map])
+            .flat_map(|p| [p.material.texture, p.material.emissive_map, p.material.relief_map, p.material.layer_map, p.material.stretched_map, p.material.compressed_map])
             .flatten()
             .collect::<BTreeSet<_>>();
         let mut mapping = BTreeMap::new();
@@ -956,7 +956,7 @@ impl Source {
             }
         }
         for p in &mut self.pieces {
-            for index in [&mut p.material.texture, &mut p.material.emissive_map, &mut p.material.relief_map, &mut p.material.layer_map]
+            for index in [&mut p.material.texture, &mut p.material.emissive_map, &mut p.material.relief_map, &mut p.material.layer_map, &mut p.material.stretched_map, &mut p.material.compressed_map]
                 .into_iter()
                 .flatten()
             {
