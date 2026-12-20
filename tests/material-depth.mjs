@@ -93,6 +93,24 @@ function spread(shot,name,keep=()=>true){
   // the sun's disc in a mirror, low for a lobe that falls off smoothly.
   return {ratio:Math.sqrt(vx/Math.max(vy,1e-6)),peak,area:n,crisp:top/n,centre:[sx/n,sy/n]}
 }
+// Pixels the mask keeps that stand alone: brighter than 0.3 and more than
+// four times the median of their eight neighbours, none of them black, so a
+// silhouette does not count. A single ray that catches a small bright
+// source lights one pixel and not the next.
+function lone(shot,name,keep){
+  const px=shot.pixels[name],out=[]
+  for(let y=1;y<shot.h-1;y++)for(let x=1;x<shot.w-1;x++){
+    const i=y*shot.w+x
+    if(!keep(i))continue
+    const c=luma(px,i)
+    if(c<=.3)continue
+    const around=[]
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)if(dx||dy)around.push(luma(px,i+dy*shot.w+dx))
+    around.sort((a,b)=>a-b)
+    if(around[0]>.001&&c>4*around[4])out.push([x,y])
+  }
+  return out.length
+}
 // Mean absolute step between neighbouring pixels over the mean: the fine
 // detail a texture shows, which a coarser level or a smeared lookup lowers.
 function detail(shot,name,keep=()=>true){
@@ -280,10 +298,23 @@ export async function material(root,content,compact){
     const areaView=sphere(89,{strength:0})
     const areaShot=await grab(page,{},{on:areaView,off:{...areaView,shading:{anisotropy:false}}},sb)
     const energy=(shot,view,x)=>mean(shot,'on',luma,ball(shot,view,x))/mean(shot,'off',luma,ball(shot,view,x))
+    // The lamp alone as a point and as a 20 cm sphere, in place of the
+    // scene's lamps. A sphere widens the lobe by its size along both axes;
+    // along the stretch the lobe is already wide, so the highlight there
+    // must keep its energy, as it does under the point.
+    const key=[72.9,1.9,1.3,3],warm=[1,.888,.745,900*.0159]
+    const pointView=sphere(72,{strength:0,lights:[{pos_radius:key,color_watts:warm}]})
+    const ballView=sphere(72,{strength:0,lights:[{pos_radius:key,color_watts:warm,cone:[0,0,24,.2]}]})
+    const pointShot=await grab(page,{},{on:pointView,off:{...pointView,shading:{anisotropy:false}}},sb)
+    const ballShot=await grab(page,{},{on:ballView,off:{...ballView,shading:{anisotropy:false}}},sb)
     out.anisotropy={
       sun:{on:spread(sunShot,'on',ball(sunShot,sunView,66)),off:spread(sunShot,'off',ball(sunShot,sunView,66))},
       lamp:{on:spread(lampShot,'on',ball(lampShot,lampView,72)),off:spread(lampShot,'off',ball(lampShot,lampView,72)),energy:energy(lampShot,lampView,72)},
       area:{on:spread(areaShot,'on',ball(areaShot,areaView,89)),off:spread(areaShot,'off',ball(areaShot,areaView,89)),energy:energy(areaShot,areaView,89)},
+      point:{on:spread(pointShot,'on',ball(pointShot,pointView,72)),off:spread(pointShot,'off',ball(pointShot,pointView,72)),energy:energy(pointShot,pointView,72)},
+      sphere:{on:spread(ballShot,'on',ball(ballShot,ballView,72)),off:spread(ballShot,'off',ball(ballShot,ballView,72)),energy:energy(ballShot,ballView,72)},
+      lone:{lamp:{on:lone(lampShot,'on',ball(lampShot,lampView,72)),off:lone(lampShot,'off',ball(lampShot,lampView,72))},
+        sun:{on:lone(sunShot,'on',ball(sunShot,sunView,66)),off:lone(sunShot,'off',ball(sunShot,sunView,66))}},
       environment:diff(envShot,lower(envShot,envView,66)),
       report:{on:sunShot.report.on.anisotropy,off:sunShot.report.off.anisotropy,area:areaShot.report.on.areaLights},
     }
@@ -402,6 +433,16 @@ function verify({virtual,relief,layer,skin,anisotropy,tangents,eye},compact){
   check(anisotropy.area.on.ratio>1.5*anisotropy.area.off.ratio,'An anisotropic highlight must stretch under a panel light')
   for(const light of ['lamp','area'])check(anisotropy[light].energy>.8&&anisotropy[light].energy<1.25,
     'Anisotropy must keep the energy of the '+light+'\'s highlight')
+  // A 20 cm sphere widens the lobe across its stretch more than along it.
+  // Treated as round, the stretched highlight kept 54% of its energy.
+  check(anisotropy.sphere.on.ratio>3,'An anisotropic highlight must stretch under a sphere lamp')
+  check(Math.abs(anisotropy.sphere.energy/anisotropy.point.energy-1)<.15,
+    'Under a sphere lamp anisotropy must keep the energy it keeps under a point')
+  // One traced ray per pixel caught a small bright card in scattered
+  // pixels down the brushed sphere: 38 under the lamp where the round lobe
+  // shows the card in 5.
+  for(const light of ['lamp','sun'])check(anisotropy.lone[light].on<=anisotropy.lone[light].off+1,
+    'Anisotropy must not scatter lone bright pixels over the sphere under the '+light)
   check.equal(tangents.report.on.enabled,true)
   check.equal(tangents.report.off.enabled,false)
   check.equal(tangents.report.on.bytesPerVertex,44)
