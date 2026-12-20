@@ -16,6 +16,11 @@
 //! tile: JPEG colour, JPEG normal XY with roughness, and deflated alpha and
 //! metal. The plane count is in the header, so a later layout with more
 //! channels is refused by readers that do not know it.
+//!
+//! A relief map's pages have four planes. The fourth is the height as a
+//! greyscale JPEG and takes the place of the colour map's alpha, so a 4096
+//! height map costs a few megabytes rather than the twenty a lossless one
+//! takes. Its third plane still carries the response alpha.
 use super::{EDGES, block::Format, valid_flags};
 
 /// Texels of content along each edge of a tile.
@@ -31,8 +36,10 @@ pub const GROUP: u32 = 4;
 pub const VIRTUAL_EDGES: [u32; 3] = [1024, 2048, 4096];
 /// Edge of the resident array below the virtual levels.
 pub const BASE: u32 = EDGES[2];
-/// Planes per tile in this version.
+/// Planes per tile of a colour and response pair.
 pub const PLANES: u32 = 3;
+/// Planes per tile of a relief map: the fourth holds height.
+pub const RELIEF_PLANES: u32 = 4;
 const PAGE_HEADER: usize = 32;
 const PREPARED_HEADER: usize = 32;
 
@@ -84,7 +91,9 @@ pub struct Page<'a> {
     pub y: u32,
     pub flags: u32,
     pub side: u32,
-    /// Three planes per tile, tiles in rows.
+    /// Planes per tile: `PLANES`, or `RELIEF_PLANES` with height apart.
+    pub layout: u32,
+    /// The planes of every tile, tiles in rows.
     planes: Vec<&'a [u8]>,
     pub bytes: &'a [u8],
 }
@@ -103,14 +112,14 @@ pub fn page(bytes: &[u8]) -> Result<(Page<'_>, &[u8]), String> {
     if level >= levels(edge) || side != self::side(edge, level) || !valid_flags(flags) {
         return Err("virtual material page does not match its material".into());
     }
-    if planes != PLANES {
-        return Err(format!("virtual material page has {planes} planes, this player reads {PLANES}"));
+    if planes != PLANES && planes != RELIEF_PLANES {
+        return Err(format!("virtual material page has {planes} planes, this player reads {PLANES} or {RELIEF_PLANES}"));
     }
     let span = tiles(edge, level) / side;
     if x >= span || y >= span {
         return Err("virtual material page lies outside its level".into());
     }
-    let count = (side * side * PLANES) as usize;
+    let count = (side * side * planes) as usize;
     let table = PAGE_HEADER + count * 4;
     if bytes.len() < table {
         return Err("truncated virtual material page".into());
@@ -124,7 +133,7 @@ pub fn page(bytes: &[u8]) -> Result<(Page<'_>, &[u8]), String> {
         at = end;
     }
     let (this, rest) = bytes.split_at(at);
-    Ok((Page { edge, level, x, y, flags, side, planes: out, bytes: this }, rest))
+    Ok((Page { edge, level, x, y, flags, side, layout: planes, planes: out, bytes: this }, rest))
 }
 
 /// Every page that follows the `MAT1` tiles of a material stream.
@@ -162,7 +171,9 @@ pub fn check_pages(pages: &[Page<'_>], flags: u32) -> Result<Option<u32>, String
         || pages
             .iter()
             .zip(&expected)
-            .any(|(p, &(l, x, y))| p.edge != edge || p.flags != flags || (p.level, p.x, p.y) != (l, x, y))
+            .any(|(p, &(l, x, y))| {
+                p.edge != edge || p.flags != flags || p.layout != first.layout || (p.level, p.x, p.y) != (l, x, y)
+            })
     {
         return Err("virtual material pages are incomplete or out of order".into());
     }
@@ -170,12 +181,15 @@ pub fn check_pages(pages: &[Page<'_>], flags: u32) -> Result<Option<u32>, String
 }
 
 /// Write one page. `tiles` holds (colour JPEG, response JPEG, deflated
-/// alpha and metal) for each tile, in rows.
-pub fn write_page(edge: u32, level: u32, x: u32, y: u32, flags: u32, tiles: &[[Vec<u8>; 3]]) -> Vec<u8> {
+/// alpha and metal) for each tile, in rows, and for a relief map also its
+/// greyscale height JPEG. Every tile has the same number of planes.
+pub fn write_page(edge: u32, level: u32, x: u32, y: u32, flags: u32, tiles: &[Vec<Vec<u8>>]) -> Vec<u8> {
     let side = side(edge, level);
     debug_assert_eq!(tiles.len() as u32, side * side);
+    let planes = tiles.first().map_or(PLANES, |t| t.len() as u32);
+    debug_assert!(tiles.iter().all(|t| t.len() as u32 == planes) && (planes == PLANES || planes == RELIEF_PLANES));
     let mut out = b"MVP1".to_vec();
-    for v in [edge, level, x, y, flags, side, PLANES] {
+    for v in [edge, level, x, y, flags, side, planes] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     for tile in tiles {
@@ -215,7 +229,7 @@ impl Page<'_> {
         if i >= self.count() {
             return Err("virtual tile outside its page".into());
         }
-        let p = &self.planes[(i * PLANES) as usize..][..PLANES as usize];
+        let p = &self.planes[(i * self.layout) as usize..][..self.layout as usize];
         let n = (SLOT * SLOT) as usize;
         let rgb = super::jpeg(p[0], SLOT)?;
         let nrm = super::jpeg(p[1], SLOT)?;
@@ -224,16 +238,36 @@ impl Page<'_> {
         if extra.len() != 2 * n {
             return Err("invalid virtual tile parameters".into());
         }
+        let height = match p.get(3) {
+            Some(plane) => Some(luma(plane)?),
+            None => None,
+        };
         let mut color = Vec::with_capacity(4 * n);
         let mut response = Vec::with_capacity(4 * n);
         for i in 0..n {
             color.extend_from_slice(&rgb[3 * i..3 * i + 3]);
-            color.push(extra[2 * i]);
+            color.push(height.as_ref().map_or(extra[2 * i], |h| h[i]));
             response.extend_from_slice(&nrm[3 * i..3 * i + 3]);
             response.push(extra[2 * i + 1]);
         }
         Ok((color, response))
     }
+}
+
+/// A greyscale tile plane, `SLOT` square.
+fn luma(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(bytes), options);
+    decoder.decode_headers().map_err(|e| e.to_string())?;
+    if decoder.dimensions() != Some((SLOT as usize, SLOT as usize)) {
+        return Err("virtual tile height does not match its tile".into());
+    }
+    let data = decoder.decode().map_err(|e| e.to_string())?;
+    if data.len() != (SLOT * SLOT) as usize {
+        return Err("expected a greyscale virtual tile height".into());
+    }
+    Ok(data)
 }
 
 pub fn format_code(format: Format) -> u32 {
@@ -345,7 +379,12 @@ mod tests {
 
     fn fake_page(edge: u32, level: u32, x: u32, y: u32) -> Vec<u8> {
         let side = side(edge, level);
-        let tiles: Vec<[Vec<u8>; 3]> = (0..side * side).map(|i| [vec![i as u8; 3], vec![1; 2], vec![]]).collect();
+        let tiles: Vec<Vec<Vec<u8>>> = (0..side * side).map(|i| vec![vec![i as u8; 3], vec![1; 2], vec![]]).collect();
+        write_page(edge, level, x, y, 32, &tiles)
+    }
+    fn relief_page(edge: u32, level: u32, x: u32, y: u32) -> Vec<u8> {
+        let side = side(edge, level);
+        let tiles: Vec<Vec<Vec<u8>>> = (0..side * side).map(|i| vec![vec![i as u8; 3], vec![1; 2], vec![], vec![5; 4]]).collect();
         write_page(edge, level, x, y, 32, &tiles)
     }
 
@@ -411,7 +450,7 @@ mod tests {
         let good = fake_page(2048, 1, 0, 0);
         assert!(page(&good).is_ok());
         let mut planes = good.clone();
-        planes[28..32].copy_from_slice(&4u32.to_le_bytes());
+        planes[28..32].copy_from_slice(&5u32.to_le_bytes());
         assert!(page(&planes).unwrap_err().contains("planes"));
         assert!(page(&good[..good.len() - 1]).is_err());
         let mut outside = good.clone();
@@ -420,5 +459,30 @@ mod tests {
         let mut level = good;
         level[8..12].copy_from_slice(&2u32.to_le_bytes());
         assert!(page(&level).is_err());
+    }
+
+    #[test]
+    fn relief_pages_carry_a_fourth_plane_and_never_mix_with_pairs() {
+        let bytes = relief_page(1024, 0, 1, 0);
+        let (relief, rest) = page(&bytes).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(relief.layout, RELIEF_PLANES);
+        assert_eq!(relief.planes[RELIEF_PLANES as usize + 3], &[5; 4]);
+        let mut mixed = vec![];
+        for (n, (l, x, y)) in pages(1024).enumerate() {
+            mixed.extend(if n == 2 { fake_page(1024, l, x, y) } else { relief_page(1024, l, x, y) });
+        }
+        assert!(check_pages(&stream_pages_raw(&mixed), 32).is_err());
+        let whole: Vec<u8> = pages(1024).flat_map(|(l, x, y)| relief_page(1024, l, x, y)).collect();
+        assert_eq!(check_pages(&stream_pages_raw(&whole), 32).unwrap(), Some(1024));
+    }
+    fn stream_pages_raw(mut bytes: &[u8]) -> Vec<Page<'_>> {
+        let mut out = vec![];
+        while !bytes.is_empty() {
+            let (p, rest) = page(bytes).unwrap();
+            out.push(p);
+            bytes = rest;
+        }
+        out
     }
 }

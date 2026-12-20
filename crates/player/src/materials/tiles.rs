@@ -13,8 +13,9 @@
 //! bits come back through a three-deep ring of asynchronous readbacks, as the
 //! clustered geometry's page requests do. The last four readbacks, one full
 //! rotation, are merged before use. The renderer adds each wanted
-//! tile's ancestors, refreshes residents, orders the missing coarse first and
-//! offers the pages that hold them. Uploads take at most `BUDGET` bytes a
+//! tile's ancestors and the same tile of the layer's relief map, refreshes
+//! residents, orders the missing coarse first and offers the pages that
+//! hold them. Uploads take at most `BUDGET` bytes a
 //! frame. A slot is reclaimed from the tile least recently wanted, never
 //! from one the latest feedback asked for.
 use art::material::{Layer, MAX_LAYERS, block::Format, tiled};
@@ -100,6 +101,12 @@ pub(crate) struct Residency {
     wanted: Vec<u32>,
     /// Every tile of the latest feedback with its ancestors.
     needed: HashSet<u32>,
+    /// Per colour slot, its virtual relief map's slot. Feedback names only
+    /// the colour map; the relief map wants the tile under it.
+    companions: [Option<u32>; MAX_LAYERS],
+    /// Per virtual slot, its relief height in metres, so the coverage test
+    /// can also ask for the far end of the parallax shift.
+    heights: [f32; MAX_LAYERS],
     frame: u64,
     stats: Stats,
 }
@@ -122,6 +129,16 @@ impl Residency {
                 entries[layer.slot as usize] = Some(e);
             }
         }
+        let mut companions = [None; MAX_LAYERS];
+        let mut heights = [0f32; MAX_LAYERS];
+        for layer in layers {
+            let (Some(colour), Some(relief)) = (layer.virtual_edge, layer.relief) else { continue };
+            let Some(e) = entries.get(relief as usize).copied().flatten() else { continue };
+            if e.edge <= colour && entries[layer.slot as usize].is_some() {
+                companions[layer.slot as usize] = Some(relief);
+            }
+            heights[layer.slot as usize] = layer.height.unwrap_or(0.).max(0.);
+        }
         Ok(Self {
             entries,
             side,
@@ -136,16 +153,21 @@ impl Residency {
             dirty: [false; MAX_LAYERS],
             wanted: vec![],
             needed: HashSet::new(),
+            companions,
+            heights,
             frame: 0,
             stats: Stats::default(),
         })
     }
-    fn table(&self) -> [[u32; 4]; MAX_LAYERS] {
-        let mut table = [[0u32; 4]; MAX_LAYERS];
+    /// The shader's `VirtualTable`: per slot its page table row, edge,
+    /// first feedback bit and levels, then every slot's relief height.
+    fn table(&self) -> Vec<u32> {
+        let mut table = vec![0u32; MAX_LAYERS * 5];
         for (slot, e) in self.entries.iter().enumerate() {
             if let Some(e) = e {
-                table[slot] = [e.row, e.edge, e.bit, e.levels];
+                table[slot * 4..slot * 4 + 4].copy_from_slice(&[e.row, e.edge, e.bit, e.levels]);
             }
+            table[MAX_LAYERS * 4 + slot] = self.heights[slot].to_bits();
         }
         table
     }
@@ -164,13 +186,13 @@ impl Residency {
                 for i in 0..count * count {
                     let b = first + i;
                     if bits.get((b >> 5) as usize).is_some_and(|w| w & (1 << (b & 31)) != 0) {
-                        let (mut x, mut y) = (i % count, i / count);
-                        for l in level..e.levels {
-                            if !needed.insert(key(slot as u32, l, x, y)) {
-                                break;
-                            }
-                            x /= 2;
-                            y /= 2;
+                        self.want(&mut needed, slot as u32, level, i % count, i / count);
+                        if let Some(relief) = self.companions[slot] {
+                            // The relief map's grid at the same texel size: as
+                            // many levels finer as its edge is smaller.
+                            let shift = (e.edge / self.entries[relief as usize].map_or(e.edge, |r| r.edge)).ilog2();
+                            let up = shift.saturating_sub(level);
+                            self.want(&mut needed, relief, level.saturating_sub(shift), (i % count) >> up, (i / count) >> up);
                         }
                     }
                 }
@@ -190,6 +212,18 @@ impl Residency {
         self.stats.misses += missing.len() as u64;
         self.wanted = missing;
         self.needed = needed;
+    }
+
+    /// Add tile (x, y) of `level` and every ancestor not already there.
+    fn want(&self, needed: &mut HashSet<u32>, slot: u32, level: u32, mut x: u32, mut y: u32) {
+        let Some(e) = self.entries[slot as usize] else { return };
+        for l in level..e.levels {
+            if !needed.insert(key(slot, l, x, y)) {
+                break;
+            }
+            x /= 2;
+            y /= 2;
+        }
     }
 
     /// Pages to fetch, as slot, level, column, row and tile mask, most
@@ -405,7 +439,7 @@ impl Tiles {
         if !self.active() {
             return 0;
         }
-        (self.state.width * self.state.rows) as usize * 4 + self.state.words as usize * 4 * (1 + DEPTH) + MAX_LAYERS * 16
+        (self.state.width * self.state.rows) as usize * 4 + self.state.words as usize * 4 * (1 + DEPTH) + MAX_LAYERS * 20
     }
     pub fn views(&self) -> (&w::TextureView, &w::TextureView) {
         (&self.pages_view, self.cache.as_ref().map_or(&self.empty, |c| &c.1))
@@ -421,12 +455,16 @@ impl Tiles {
         true
     }
 
-    /// Record the feedback gather and its readback. `feedback` is the
-    /// coverage attachment of the view that just drew.
-    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>) {
+    /// Record the feedback gather of one view. `feedback` is the coverage
+    /// attachment of the view that just drew. Every view of a frame adds
+    /// its requests to the same bits: the first clears them and the last
+    /// starts their readback.
+    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>, first: bool, last: bool) {
         let Some(gather) = &self.gather else { return };
-        q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, STRIDE, self.state.words, 0]));
-        e.clear_buffer(&self.bits, 0, None);
+        if first {
+            q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, STRIDE, self.state.words, 0]));
+            e.clear_buffer(&self.bits, 0, None);
+        }
         let group = crate::gpu::group(d, gather, &[
             crate::gpu::tex(0, feedback),
             crate::gpu::buf(1, &self.bits),
@@ -438,6 +476,9 @@ impl Tiles {
             pass.set_pipeline(gather);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(size[0].div_ceil(8 * STRIDE), size[1].div_ceil(8 * STRIDE), 1);
+        }
+        if !last {
+            return;
         }
         let mut s = self.readback.lock().unwrap();
         let Some(slot) = s.busy.iter().position(|b| !*b) else {
@@ -737,6 +778,35 @@ mod tests {
         r.rebuild_dirty();
         assert_eq!(r.lookup(1, 0, 1, 0), 0);
         assert_ne!(r.lookup(1, 0, 1, 1), 0);
+    }
+
+    #[test]
+    fn a_relief_map_wants_the_tile_under_every_wanted_colour_tile() {
+        let colour = |slot, edge, relief| Layer { relief: Some(relief), height: Some(0.01), ..layer(slot, edge) };
+        // Same edge: the same tile, with its ancestors.
+        let mut r = Residency::new(&[colour(0, 2048, 1), layer(1, 2048)], 8).unwrap();
+        tick(&mut r, &[(0, 0, 3, 2)]);
+        for k in [key(1, 0, 3, 2), key(1, 1, 1, 1), key(0, 0, 3, 2), key(0, 1, 1, 1)] {
+            assert!(r.needed.contains(&k), "{:?}", unkey(k));
+        }
+        assert_eq!(r.needed.len(), 4);
+        // A pending relief page is offered beside the colour page.
+        let offered: Vec<_> = r.requests(|_| false).chunks(5).map(|p| p[0]).collect();
+        assert!(offered.contains(&0) && offered.contains(&1));
+        // The height reaches the shader's table after the 128 layer rows.
+        let table = r.table();
+        assert_eq!(f32::from_bits(table[MAX_LAYERS * 4]), 0.01);
+        assert_eq!(table[MAX_LAYERS * 4 + 1], 0);
+        // A smaller relief map: the tile at the same texel size.
+        let mut r = Residency::new(&[colour(0, 2048, 1), layer(1, 1024)], 8).unwrap();
+        tick(&mut r, &[(0, 0, 3, 2), (0, 1, 6, 5)]);
+        assert!(r.needed.contains(&key(1, 0, 1, 1)) && r.needed.contains(&key(1, 0, 6, 5)));
+        assert_eq!(r.needed.iter().filter(|k| *k >> 24 == 1).count(), 2);
+        // A relief map larger than its colour map, or none streaming, is no companion.
+        let r = Residency::new(&[colour(0, 1024, 1), layer(1, 2048)], 8).unwrap();
+        assert_eq!(r.companions[0], None);
+        let r = Residency::new(&[colour(0, 1024, 1), Layer { slot: 1, ..Default::default() }], 8).unwrap();
+        assert_eq!(r.companions[0], None);
     }
 
     #[test]

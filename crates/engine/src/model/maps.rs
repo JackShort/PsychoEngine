@@ -148,38 +148,54 @@ impl Relief {
     /// One tile per conventional edge, as for a colour map without opacity.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![];
-        let (sin, cos) = self.anisotropy.as_ref().map_or((0., 1.), |a| a.rotation.sin_cos());
         for n in art::material::EDGES {
-            let resize = |img: Option<&RgbaImage>| img.map(|img| image::imageops::resize(img, n, n, FilterType::Triangle));
-            let occlusion = resize(self.occlusion.as_ref());
-            let height = resize(self.height.as_ref());
-            let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
-            let count = (n * n) as usize;
-            let mut rgb = Vec::with_capacity(3 * count);
-            let mut response = Vec::with_capacity(3 * count);
-            let mut extra = Vec::with_capacity(2 * count);
-            for y in 0..n {
-                for x in 0..n {
-                    let red = |img: &Option<RgbaImage>| img.as_ref().map_or(1., |i| i.get_pixel(x, y)[0] as f32 / 255.);
-                    let (along, strength) = match &self.anisotropy {
-                        None => ([1., 0.], 0.),
-                        Some(a) => {
-                            let ([dx, dy], s) = direction.as_ref().map_or(([1., 0.], 1.), |i| {
-                                let p = i.get_pixel(x, y);
-                                ([p[0] as f32 / 127.5 - 1., p[1] as f32 / 127.5 - 1.], p[2] as f32 / 255.)
-                            });
-                            ([dx * cos - dy * sin, dx * sin + dy * cos], a.strength * s)
-                        }
-                    };
-                    let (color, params) = art::material::relief::texel(red(&occlusion), 0., red(&height), along, strength);
-                    rgb.extend_from_slice(&color[..3]);
-                    response.extend_from_slice(&params[..3]);
-                    extra.extend([color[3], params[3]]);
-                }
-            }
+            let (rgb, response, extra) = self.planes(n);
             out.extend(surfaces::encode(n, 0, art::material::MODEL, &rgb, &response, &extra)?);
         }
         Ok(out)
+    }
+    /// The levels above the 512 array as virtual pages, at the edge of the
+    /// colour map the relief lies under, so height and colour agree tile by
+    /// tile. Each level is resampled from the source as the packets are.
+    pub fn encode_virtual(&self, edge: u32) -> Result<Vec<u8>> {
+        surfaces::tile_pages(edge, art::material::MODEL, true, |n| Ok(self.planes(n)))
+    }
+    /// The widest source map.
+    pub fn edge(&self) -> u32 {
+        let maps = [self.occlusion.as_ref(), self.height.as_ref(), self.anisotropy.as_ref().and_then(|a| a.map.as_ref())];
+        maps.into_iter().flatten().map(|m| m.width().max(m.height())).max().unwrap_or(0)
+    }
+    /// Colour, response and extra bytes at `n` square. See relief::texel.
+    fn planes(&self, n: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let (sin, cos) = self.anisotropy.as_ref().map_or((0., 1.), |a| a.rotation.sin_cos());
+        let resize = |img: Option<&RgbaImage>| img.map(|img| image::imageops::resize(img, n, n, FilterType::Triangle));
+        let occlusion = resize(self.occlusion.as_ref());
+        let height = resize(self.height.as_ref());
+        let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
+        let count = (n * n) as usize;
+        let mut rgb = Vec::with_capacity(3 * count);
+        let mut response = Vec::with_capacity(3 * count);
+        let mut extra = Vec::with_capacity(2 * count);
+        for y in 0..n {
+            for x in 0..n {
+                let red = |img: &Option<RgbaImage>| img.as_ref().map_or(1., |i| i.get_pixel(x, y)[0] as f32 / 255.);
+                let (along, strength) = match &self.anisotropy {
+                    None => ([1., 0.], 0.),
+                    Some(a) => {
+                        let ([dx, dy], s) = direction.as_ref().map_or(([1., 0.], 1.), |i| {
+                            let p = i.get_pixel(x, y);
+                            ([p[0] as f32 / 127.5 - 1., p[1] as f32 / 127.5 - 1.], p[2] as f32 / 255.)
+                        });
+                        ([dx * cos - dy * sin, dx * sin + dy * cos], a.strength * s)
+                    }
+                };
+                let (color, params) = art::material::relief::texel(red(&occlusion), 0., red(&height), along, strength);
+                rgb.extend_from_slice(&color[..3]);
+                response.extend_from_slice(&params[..3]);
+                extra.extend([color[3], params[3]]);
+            }
+        }
+        (rgb, response, extra)
     }
 }
 
@@ -361,18 +377,25 @@ impl Textures {
             && !self.atlas
             && (m.ao.is_some() || self.height.is_some() || self.anisotropy.is_some());
         let relief = relief.then(|| {
-            // Relief maps keep the conventional edges, so prefer the reading
-            // made at that size when a larger one was also made.
+            // Relief packets keep the conventional edges, so prefer the
+            // reading made at that size when a larger one was also made. The
+            // larger reading follows a virtual colour map into tiles.
             let (occlusion, height, anisotropy) = (m.ao.take(), self.height.take(), self.anisotropy.take());
             match fallback.as_mut() {
-                Some(f) => Relief {
-                    occlusion: f.data.ao.take().or(occlusion),
-                    height: f.height.take().or(height),
-                    anisotropy: f.anisotropy.take().or(anisotropy),
-                },
-                None => Relief { occlusion, height, anisotropy },
+                Some(f) => {
+                    let small = Relief {
+                        occlusion: f.data.ao.take().or(occlusion.clone()),
+                        height: f.height.take().or(height.clone()),
+                        anisotropy: f.anisotropy.take().or(anisotropy.clone()),
+                    };
+                    (small, Some(Relief { occlusion, height, anisotropy }))
+                }
+                None => (Relief { occlusion, height, anisotropy }, None),
             }
         });
+        // The edge relief and emissive tiles follow, when the colour map
+        // streams as tiles.
+        let mut colour_edge = None;
         if mapped || relief.is_some() {
             prepare_color(m, self.alpha);
             if let Some(base) = &mut fallback {
@@ -429,10 +452,25 @@ impl Textures {
                 .decode()
                 .map_err(anyhow::Error::msg)?;
             finish.average = average(&tile.color, true);
+            colour_edge = art::material::tiled::check_pages(
+                &art::material::tiled::stream_pages(&raw).map_err(anyhow::Error::msg)?,
+                flags,
+            )
+            .map_err(anyhow::Error::msg)?;
             let layer = source.texture(raw)?;
             finish.texture = Some(layer);
-            if let Some(relief) = relief {
-                finish.relief_map = Some(source.texture(relief.encode()?)?);
+            if let Some((relief, large)) = relief {
+                let mut bytes = relief.encode()?;
+                // Under a virtual colour map the relief streams as tiles too,
+                // at the colour's edge or its own if smaller, so parallax
+                // and colour agree tile by tile.
+                if let (Some(colour), Some(large)) = (colour_edge, large.as_ref()) {
+                    let limit = large.edge().min(colour);
+                    if let Some(edge) = art::material::tiled::VIRTUAL_EDGES.into_iter().rev().find(|e| *e <= limit) {
+                        bytes.extend(large.encode_virtual(edge)?);
+                    }
+                }
+                finish.relief_map = Some(source.texture(bytes)?);
                 let height = relief.height.is_some().then_some(height_mm).filter(|mm| *mm > 0.);
                 finish.height = height.map_or(0., |mm| (mm * 1e-3) as f32);
                 let anisotropy = relief
@@ -471,14 +509,18 @@ impl Textures {
                 } else {
                     0
                 };
-            // Emissive maps keep the array path. A virtual request leaves
-            // them at 512; 1024 and 2048 keep their whole-pyramid packets.
-            let limit = if source.image_edge > 2048 { 512 } else { source.image_edge };
+            // An emissive map streams as tiles when its colour map does, and
+            // otherwise keeps the array path: 4096 leaves it at 512, 1024
+            // and 2048 keep their whole-pyramid packets.
+            let (limit, options) = match colour_edge {
+                Some(_) => (source.image_edge, json!({"virtual":true})),
+                None => (if source.image_edge > 2048 { 512 } else { source.image_edge }, Value::Null),
+            };
             finish.emissive_map = Some(source.texture(encode(
                 &maps,
                 legacy.as_ref(),
                 emissive_flags,
-                &Value::Null,
+                &options,
                 limit,
             )?)?);
         }

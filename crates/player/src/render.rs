@@ -204,16 +204,24 @@ impl SteadyBindings{
         }
         material_group(d,p,maps,program,&list)
     };
+    // Tile feedback reads textured decals from the cluster words. The ID
+    // diagnostic's coverage writes no feedback.
+    let decals=p.signals.feedback.then(||buf(29,&t.cluster_words));
     let coverage=std::array::from_fn(|i|{
         let mut bindings=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
         if i%2==1{bindings.push(buf(7,&r.world.poses))}
+        if i<2{bindings.extend(decals.clone())}
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
-        let visibility=|pass:&RenderPipeline|material_group(d,p,maps,pass,&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)]);
+        let visibility=|pass:&RenderPipeline,feedback:bool|{
+            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)];
+            if feedback{list.extend(decals.clone())}
+            material_group(d,p,maps,pass,&list)
+        };
         VisualBindings{
-            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
-            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
+            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i],false)),
+            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i],i==0)),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
             living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
             deep:std::array::from_fn(|i|forward(i,&programs.deep,Some((14,&models.joints)))),
@@ -595,6 +603,20 @@ impl Renderer{
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.extensions.material_change();self.invalidate_live_inspector();
+   }
+   /// A level or model replacement that first brings virtual layers adds
+   /// tile feedback, as `admit_skin` adds skin light, when the forward
+   /// attachments have room. True when it rebuilt the targets.
+   pub(crate) fn admit_tiles(&mut self)->bool{
+      let p=&mut self.program;
+      let held=!self.compact&&self.steady.materials.tiles.active();
+      if p.signals.feedback||!p.signals.with_feedback(held).feedback{return false}
+      p.signals.feedback=true;
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail);
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.tier.lens_effects());
+      self.extensions.targets_changed();
+      true
    }
    fn virtual_report(&self)->Value{
       let mut report=self.steady.materials.tiles.report();
@@ -1196,8 +1218,9 @@ impl Renderer{
         }
     }
     // The coverage test has written every pixel's tile request by now.
-    if observe&&let Some(requests)=v.signals.feedback.as_ref(){
-        r.materials.tiles.encode(&self.device,&self.queue,e,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)));
+    // Every view adds its own; the last one reads them back.
+    if let Some(requests)=v.signals.feedback.as_ref(){
+        r.materials.tiles.encode(&self.device,&self.queue,e,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);

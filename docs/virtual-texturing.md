@@ -1,8 +1,8 @@
 # Virtual material textures
 
-A model material can keep a 4096-pixel source. The importer cuts every level finer than 512 into small tiles. At run time the renderer streams only the tiles the camera needs into one cache of fixed size. Close-ups show the source's detail, and memory stays bounded however many 4K materials a level holds. The 512 array of every material stays resident as the fallback, so a stalled download never shows a hole.
+A material can keep a 4096-pixel source. The importer cuts every level finer than 512 into small tiles. At run time the renderer streams only the tiles the camera needs into one cache of fixed size. Close-ups show the source's detail, and memory stays bounded however many 4K materials a level holds. The 512 array of every material stays resident as the fallback, so a stalled download never shows a hole.
 
-Standard uses this path. Compact and Mobile keep their 256 arrays and compile the same shader as before. Builds cooked before this feature load unchanged.
+Model materials, their relief and emissive maps, cutouts, terrain layers, fixed surfaces and textured decals all stream this way. Standard uses this path. Compact and Mobile keep their 256 arrays and compile the same shader as before. Builds cooked before this feature load unchanged.
 
 ## Authoring
 
@@ -17,34 +17,57 @@ Request `textureEdge: 4096` on a model import, globally or per named material, a
 
 * A pair takes the largest of 1024, 2048 and 4096 that is no greater than the request or its largest source image. A 3000-pixel source streams at 2048.
 * `textureEdge: 4096` always streams tiles. Add `"virtual": true` to a 1024 or 2048 request to stream tiles instead of whole [detail pyramids](material-detail.md).
-* A cutout (alpha-tested) material keeps the whole-pyramid path, at most 2048. Its coverage test reads one alpha level that tiles do not hold.
-* A separate emissive map under a 4096 request stays at 512. Under 1024 and 2048 it keeps its detail packet.
+* A `surface` import takes the same settings. Its tiles stream wherever the surface is drawn: on a terrain layer, a primitive's `material`, or a textured decal.
+* A cutout streams tiles. Each tiled level is cut from the finest level as its mips are, so every level keeps the covered area at the material's cutoff, as [materials](materials.md) describes.
+* A blended material keeps the whole-pyramid path, at most 2048, because transparent surfaces write no feedback.
+* A separate emissive map streams tiles whenever its colour map does, at the colour's edge.
+* A [relief map](materials.md) streams tiles beside its colour map at the same edge, when its height source is at least that large. Each relief tile lies under the colour tile of the same texels. A smaller height source keeps its 512 array.
 * Each level is resampled from the source with the same filter as the 512 and 256 packets.
 
 The import report adds `virtualTexture` with one entry per streamed layer: `layer`, `edge`, `pages` and `bytes`, plus `tile` and `border`. Each layer also appears in `textureDetail.layers` with `virtual: true` and `gpuBytes: 0`, because tiles take no space of their own outside the shared cache. A `surface` import reports `virtualTexture` with `edge`, `pages`, `tiles`, `bytes`, `tile` and `border`.
 
-A cooked model is stored like any source, at most 24 MiB, and its tiles count toward that. Over the limit, the import fails with a message that gives the cooked size and the bytes its tiles take, and suggests 2048 for some materials. Measured tile bytes for one 4096 material:
+A cooked model is stored like any source, at most 24 MiB, and its tiles count toward that. Over the limit, the import fails with a message that gives the cooked size and the bytes its tiles take, and suggests 2048 for some materials. Measured tile bytes:
 
-| Source maps | Tile bytes |
-| --- | ---: |
-| Grid fixture colour, one-texel lines every 16 texels | 15,690,785 |
-| Smooth gradient colour and normal map | 5,091,420 |
-| Synthetic fractal noise, colour only | about 3.7 MB |
-| Synthetic fractal noise, colour and normal map | about 12.3 MB |
+| Source maps | Edge | Tile bytes |
+| --- | ---: | ---: |
+| Grid fixture colour, one-texel lines every 16 texels | 4096 | 15,690,785 |
+| Smooth gradient colour and normal map | 4096 | 5,091,420 |
+| Synthetic fractal noise, colour only | 4096 | about 3.7 MB |
+| Synthetic fractal noise, colour and normal map | 4096 | about 12.3 MB |
+| Noisy brick relief, height only | 4096 | 6.75 MB |
+| Noisy brick relief, height and occlusion | 4096 | 7.9 MB |
+| Fixture bricks, colour | 2048 | 1,431,794 |
+| Fixture bricks, relief with a 20 mm height map | 2048 | 1,392,386 |
+| Fixture leaf card, cutout colour | 2048 | 1,312,704 |
+| Fixture leaf card, emissive map | 2048 | 1,974,784 |
 
-The noise rows come from a cook whose two coarser levels still used a box filter. The finest level is three quarters of the bytes and is unchanged. A photographed 4K colour and normal pair should be closer to the last row than the third, so one or two such materials fit in a model.
+The noise rows come from a cook whose two coarser levels still used a box filter. The finest level is three quarters of the bytes and is unchanged. A photographed 4K colour and normal pair should be closer to the fourth row than the third, so one or two such materials fit in a model. Height stored without loss took 19.2 MB at 4096, and 20.4 MB with occlusion, which left no room under the cap. It is now a greyscale JPEG at quality 90.
 
 ## Cooked format
 
 * A tile holds 128 × 128 texels and a 4-texel border copied from its neighbours. The copy wraps at the edges, as the repeating sampler does. A tile with its border is 136 texels square.
-* Levels finer than 512 are tiled. A 4096 source has three: 32², 16² and 8² tiles, 1,344 in all. The 512 array holds the rest.
-* A page file holds up to 4 × 4 tiles of one level: `materials/<slot>-v<level>-<x>-<y>.mat`. A 4096 source has 84. Every file is sealed by the build manifest's length and SHA-256 like any other asset. Streaming needs no HTTP range requests.
-* A page starts `MVP1` with its edge, level, position, flags, tiles per side and plane count. Each tile has three planes: colour as JPEG, normal XY and roughness as JPEG, and alpha with metalness deflated. A reader refuses a plane count it does not know, so additional maps such as height can be added later as a new layout.
+* Levels finer than 512 are tiled. A 4096 source has three: 32², 16² and 8² tiles, 1,344 in all. A 2048 source has two, 320 tiles. The 512 array holds the rest.
+* A page file holds up to 4 × 4 tiles of one level: `materials/<slot>-v<level>-<x>-<y>.mat`. A 4096 source has 84 and a 2048 source 20. Every file is sealed by the build manifest's length and SHA-256 like any other asset. Streaming needs no HTTP range requests.
+* A page starts `MVP1` with its edge, level, position, flags, tiles per side and plane count. A colour tile has three planes: colour as JPEG, normal XY and roughness as JPEG, and alpha with metalness deflated. A relief tile has a fourth: height as a greyscale JPEG, which takes the place of the colour's alpha. Its third plane then holds only the response map's alpha. The image library's JPEG encoder halves colour resolution horizontally, so height gets a plane of its own at full resolution. A reader refuses a plane count it does not know, and every page of a layer must use the same layout.
 * In the cooked model, pages follow the ordinary `MAT1` tiles. Readers that predate them stop at `MVP1`, and the 64, 256 and 512 packets are byte-identical to a cook without tiles.
 
 ## How tiles stream
 
-**Feedback.** The coverage prepass already writes every pixel once. It also writes the tile each pixel needs, an R32Uint code of slot, level, row and column, to an attachment `virtual.feedback`. The level follows the array's mip rule, shortened by up to eight anisotropic taps. A compute pass reads one pixel of every 2 × 2 block, a different one each frame, and sets one bit per tile. The bits come back through a three-deep ring of asynchronous readbacks, as the [clustered geometry's](clustered-geometry.md) page requests do. The renderer merges the last four readbacks, one full rotation, so a tile seen by any pixel stays wanted.
+**Feedback.** The coverage prepass already writes every pixel once. It also writes one tile request per pixel, an R32Uint code of slot, level, row and column, to an attachment `virtual.feedback`. The level follows the array's mip rule, shortened by up to eight anisotropic taps. A compute pass reads one pixel of every 2 × 2 block, a different one each frame, and sets one bit per tile. The bits come back through a three-deep ring of asynchronous readbacks, as the [clustered geometry's](clustered-geometry.md) page requests do. The renderer merges the last four readbacks, one full rotation, so a tile seen by any pixel stays wanted.
+
+**What each pixel asks for.** A pixel can read several layers, and its request names one. The pixel's place in its 2 × 2 block, its role, picks which, so a full rotation asks for each:
+
+| Surface | Role 0 | Role 1 | Role 2 | Role 3 |
+| --- | --- | --- | --- | --- |
+| Model material | Colour where the pixel lies | Colour at the far end of the parallax shift | A textured decal over the pixel, else as role 1 | Emissive map, else as role 0 |
+| Terrain | Main ground layer | Variation layer | Trail layer | Rock on slopes, else shore |
+| Fixed surface | Its surface | Its surface | A textured decal, else its surface | Its surface |
+
+Parallax moves a relief material's reads by up to the height divided by the cosine of the view angle, at most five times the height. Asking for both ends of that shift covers what the forward pass reads while the shift is shorter than a tile. Every colour tile also brings the relief tile under it, so a material's relief needs no requests of its own. A decal is found as the forward pass finds it: the topmost textured decal whose box holds the pixel and whose surface streams. Terrain layers are asked for where the blend can show them. The forward pass warps the main ground layers by up to a tenth of their repeat, which the requests leave out.
+
+**Several views.** Every view of a frame adds its requests to the same bits: the first view clears them, each view gathers its own pixels with the same rotation, and the last view starts the readback. A split screen therefore asks for what every view sees.
+
+**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session.
 
 **Requests.** Every wanted tile brings its coarser ancestors. The missing ones are ordered coarsest first, since a coarse tile also stands in for every finer one below it. `Renderer.virtualRequests()` lists up to eight pages, each with a mask of the tiles it should deliver.
 
@@ -52,9 +75,9 @@ The noise rows come from a cook whose two coarser levels still used a box filter
 
 **Upload and eviction.** At most 2 MiB of tiles upload per frame, the same allowance as a detail slice, and at most 96 prepared tiles wait. A tile takes a free slot first. Otherwise it takes the least recently wanted tile that the latest feedback does not need. A tile nobody needs now never evicts another, and when every slot holds a needed tile the newcomer waits.
 
-**Sampling.** A page table holds, for every tile of every tiled level, the cache slot of the finest resident tile at or above it. Zero means none is resident and the array answers. The forward shader blends trilinearly between the two levels around its footprint. The coarser can be the array, so the blend continues into the array's mips. Within a level the cache is read with `textureSampleGrad` and an 8× anisotropic sampler. Gradients are clamped so that the longest footprint stays within 6 texels, inside the 4-texel border on each side, so filtering never reaches a neighbouring slot. Opacity reads take one colour level and never the response map.
+**Sampling.** A page table holds, for every tile of every tiled level, the cache slot of the finest resident tile at or above it. Zero means none is resident and the array answers. The forward shader blends trilinearly between the two levels around its footprint. The coarser can be the array, so the blend continues into the array's mips. Within a level the cache is read with `textureSampleGrad` and an 8× anisotropic sampler. Gradients are clamped so that the longest footprint stays within 6 texels, inside the 4-texel border on each side, so filtering never reaches a neighbouring slot. Opacity reads blend two colour levels, as the array's mips do, and never read the response map.
 
-The tiles add four bindings, 40 to 43: the page table, the cache, the layer table and the sampler. The surface shader samples 11 textures, or 13 with 1K and 2K detail, within WebGPU's 16 per stage. A test checks that linking the tiles adds those four bindings and no other to every entry point that reads materials.
+The tiles add four bindings, 40 to 43: the page table, the cache, the layer table and the sampler. The coverage passes that write requests also read the cluster words, binding 29, to find decals. The surface shader samples 11 textures, or 13 with 1K and 2K detail, within WebGPU's 16 per stage. A test checks that linking the tiles adds those bindings and no other to every entry point that reads materials.
 
 ## Profiles and memory
 
@@ -66,6 +89,8 @@ The tiles add four bindings, 40 to 43: the page table, the cache, the layer tabl
 | Feedback attachment | 4 bytes per internal pixel | None | None |
 
 The cache is allocated with the first tile, so a level that never streams one uses no cache. `renderer.report().tier.virtualCacheBytes` gives the profile's budget. The feedback attachment takes a slot in the forward pass's 32-byte colour budget after the plugin signals and skin light. When skin and all three plugin signals leave no room, the attachment is left out and virtual layers draw from their arrays. The report then gives the reason.
+
+**Compact was weighed and left without a cache.** One close-up needs 128 to 272 tiles in the fixture, and a desktop window of 1690 × 950 internal pixels needed 205. The smallest cache that holds that with room to turn is 21 × 21 BC7 slots, 16.3 MB. Compact's whole material set measured 16.8 MB, so that cache would double it and add about 17% to the 98.2 MB the profile measured in [the mobile tiers](mobile.md). On a device with no block format the same bytes give 100 RGBA8 slots, fewer than one close-up needs. Compact already turns down the optional 1K and 2K detail layers. Its arrays stop at 256, so the 512 level a 4096 layer leaves to the array would be missing too, and the shader would need a level offset.
 
 `renderer.report().virtualTexture` reports:
 
@@ -80,15 +105,15 @@ The cache is allocated with the first tile, so a level that never streams one us
 | `layers` | Per layer: `slot`, `edge`, `levels`, `tiles`, `resident` and `residentLevels` |
 | `timing.gatherMs` | GPU time of the feedback pass, from timestamp queries |
 
-The worker's `statistics` message carries the same object, without `layers`, under `virtualTexture`, with the worker's `transfer` counts: pages fetched and their bytes, decodes, cache hits, failures and cached bytes.
+The worker's `statistics` message carries the same object, without `layers`, under `virtualTexture`, with the worker's `transfer` counts: pages fetched and their bytes, decodes, cache hits, failures and cached bytes. The desktop player's inspection carries it under `metrics.graphics.virtualTexture`.
 
 ## Measured behaviour
 
-The fixture builds one GLB with two 4 m walls and a floor. The grid wall and floor share a 4096 grid: one-texel dark lines every 16 texels over a different hue in each 64-texel cell. The other wall has a smooth periodic gradient with a rolling normal map. A second export cooks the same file at 512. All runs used Chromium 147 with WebGPU on Apple Metal, BC7, at 960 × 540 internal pixels unless noted. The cameras stand 0.9 m from a wall, where one texel of the finest level covers about 0.6 pixel.
+The fixture builds three projects. The first holds one GLB with two 4 m walls and a floor, and a second GLB with a brick panel and a leaf card. The grid wall and floor share a 4096 grid: one-texel dark lines every 16 texels over a different hue in each 64-texel cell. The other wall has a smooth periodic gradient with a rolling normal map. The brick panel is 2048 with a 20 mm height map. The leaf card is a 2048 cutout of magenta discs at cutoff 0.5 with a cyan emissive map. The second project cooks the walls at 512 for comparison. The third imports the grid and the gradient as 4096 surfaces and lays the grid on the terrain and the gradient on a fixed plane. Browser runs used Chromium 147 with WebGPU on Apple Metal, BC7, at 960 × 540 internal pixels unless noted. The wall cameras stand 0.9 m from a wall, where one texel of the finest level covers about 0.6 pixel.
 
-**Memory.** The cache took 65,253,888 bytes. Tables, feedback words and readbacks for the two 4096 layers took 17,728 bytes and the feedback attachment 2,073,600. `memoryEstimate` was 155,658,184 bytes against 88,312,968 for the 512 build. The difference, 67,345,216 bytes, is exactly those three. Forcing RGBA8 gives 441 slots in the same 65,253,888 bytes.
+**Memory.** The cache took 65,253,888 bytes. Tables, feedback words and readbacks for the six streamed layers took 33,216 bytes and the feedback attachment 2,073,600. `memoryEstimate` was 158,791,752 bytes against 91,431,048 for the 512 build. The difference, 67,360,704 bytes, is exactly those three. Forcing RGBA8 gives 441 slots in the same 65,253,888 bytes.
 
-**GPU time.** Medians over four alternating sessions, 512 build, tiles, tiles, 512 build. Each session ran 256 frames per view after the tiles settled. Timestamps resolve in steps of about 0.066 ms, so the feedback pass is close to the timer's resolution.
+**GPU time.** Medians over four alternating sessions, 512 build, tiles, tiles, 512 build. Each session ran 256 frames per view after the tiles settled. Timestamps resolve in steps of about 0.066 ms, so the feedback pass is close to the timer's resolution. These sessions ran before the requests for relief, decals, emissive maps and terrain were added. The fixture's single timing pass afterwards measured the feedback pass at 0.13 to 0.20 ms on the grid close-up.
 
 | View | Frame, 512 | Frame, tiles | Forward, 512 | Forward, tiles | Feedback pass |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -98,46 +123,59 @@ The fixture builds one GLB with two 4 m walls and a floor. The grid wall and flo
 
 The forward pass costs 0.2 to 0.3 ms more and the whole frame 0.2 to 0.5 ms more, the feedback pass included.
 
-**Detail.** Contrast is the mean luminance difference between horizontal neighbours divided by the mean, over the centre of the image. On the grid close-up it was 0.0063 from the array alone, 0.109 with only the two coarser tile levels, and 0.146 with every tile. On the floor's near rows it rose from 0.0071 to 0.134. In the distance the floor's luminance spread was 0.0157 with tiles against 0.0152 from the array, and the means were within 1.2%, so the anisotropic filter adds no shimmer.
+**Detail.** Contrast is the mean luminance difference between horizontal neighbours divided by the mean, over the centre of the image. On the grid close-up it was 0.0063 from the array alone, 0.108 with only the two coarser tile levels, and 0.145 with every tile. On the floor's near rows it rose from 0.0071 to 0.134. In the distance the floor's luminance spread was 0.0131 with tiles against 0.0127 from the array, and the means were within 1%, so the anisotropic filter adds no shimmer.
 
 The centre of the grid close-up, from the array alone and with every tile:
 
 ![Grid close-up drawn from the 512 array](evidence/virtual-texturing/grid-array.png) ![The same view with virtual tiles](evidence/virtual-texturing/grid-tiles.png)
 
-**Seams.** At the 18 tile borders crossing the smooth close-up, the second difference across each border line was at most 1.68 times the image's typical value across columns and 2.44 across rows. The array image measured 2.07 and 6.71 at the same lines, so the borders add nothing measurable. Against the array, the tiled image's per-column difference was at most 3.7% of the mean. Its largest single-pixel difference, 18%, comes from 8-bit contour steps in the 4096 gradient that the 512 resample smooths away.
+**Parallax.** A camera 0.5 m from the brick panel looks along it toward its far end, where the view is about 80° from the normal and parallax moves reads by up to 100 mm, two fifths of a finest-level tile. Feedback settled with 272 tiles wanted and 129 resident in each of the colour and relief layers, levels 0 and 1. Serving every tile of both layers, 382 tile deliveries, then changed the wall's image by at most 4.9 to 6.3% of its mean luminance at any pixel and 2.3 to 3.0% in any column, over three runs. Two images of the all-tiles state 120 frames apart differed by up to 6.1 to 6.4% and 2.7 to 3.9%, from lighting that keeps settling. Drawn from the arrays alone the same view differed by 41% and 14%. Whatever the shifted reads sample has been asked for.
 
-**Transfer.** With pages fetched and prepared on the page's own thread, the grid close-up went from its 32 coarser tiles to all 128 in 16 frames, 281 ms. The smooth close-up went from none to 128 in 19 frames, 412 ms. Each tile pair is 36,992 bytes in BC7, and no frame uploaded more than 2 MiB. Preparing a page's masked tiles in BC7 took 14.8 ms on average, about 1.8 ms per tile, and 31.8 ms at most. Through the shipped worker at 640 × 360, from start-up, the same view fetched 16 pages, 2,893,402 bytes, and was complete after 457 ms. It had 4 tiles at 124 ms, 32 at 207 ms, 72 at 290 ms and 104 at 373 ms. Its decoder worker spent 241 ms on the 16 pages, including queueing.
+**Cutouts and emissive maps.** On the leaf card the share of the centre that reads as leaf was 36.12% from the arrays and 36.02% with tiles, while contrast rose from 0.024 to 0.032. The importer test measures the covered share of each tiled level against the finest within 0.5 percentage points. The card's emissive map settled 32 tiles of its own.
+
+**Terrain and fixed surfaces.** Over the terrain the grid's ground layer asked for 108 tiles, which settled in 19 frames, 344 ms, at all three levels. Contrast rose from 0.017 to 0.094. The plane with the gradient settled 246 tiles in 23 frames.
+
+The centre of the terrain view, from the array alone and with every tile:
+
+![Terrain drawn from the 512 array](evidence/virtual-texturing/terrain-array.png) ![The same terrain with virtual tiles](evidence/virtual-texturing/terrain-tiles.png)
+
+**Seams.** At the 18 tile borders crossing the smooth close-up, the second difference across each border line was at most 1.57 times the image's typical value across columns and 2.48 across rows. The array image measured 2.22 and 6.68 at the same lines, so the borders add nothing measurable. Against the array, the tiled image's per-column difference was at most 3.7 to 4.3% of the mean across runs. Its largest single-pixel difference, 15 to 18%, comes from 8-bit contour steps in the 4096 gradient that the 512 resample smooths away.
+
+**Transfer.** With pages fetched and prepared on the page's own thread, the grid close-up went from its 32 coarser tiles to all 128 in 16 frames. Each tile pair is 36,992 bytes in BC7, and no frame uploaded more than 2 MiB. Preparing a page's masked tiles in BC7 took about 1.6 ms per tile and 31.9 ms at most for a page. Through the shipped worker at 640 × 360, from start-up, the same view fetched 16 pages, 2,893,402 bytes, and was complete after 0.5 to 0.7 s across runs. Its decoder worker spent 228 ms on the 16 pages, including queueing.
 
 **A held download.** Without pages the close-up drew from the arrays with no missing pixels while feedback asked for 128 tiles. Serving only the two coarser levels drew those for the finest.
 
-**Eviction.** With RGBA8, 441 slots, the camera swept 48 close-ups over both walls at three heights. That needed 2,048 tile uploads and 1,607 evictions. Residency never exceeded 441, and every view settled with no missing tile, so no tile still needed was evicted. Returning to the first view settled again with contrast 0.14516 against 0.14514 at the start.
+**Eviction.** With RGBA8, 441 slots, the camera swept 48 close-ups over both walls at three heights. That needed 2,048 tile uploads and 1,607 evictions. Residency never exceeded 441, and every view settled with no missing tile, so no tile still needed was evicted. Returning to the first view settled again with contrast 0.14470 against 0.14461 at the start.
+
+**Desktop player.** `tests/virtual_texturing.py --desktop` exports the first project natively and plays it in a 960 × 540 window on an Apple M3 Max with Metal: Standard, BC7, 1690 × 950 internal pixels at a 1920 × 1080 surface. Forty frames into play the starting view, both walls 6 m away, wanted 205 tiles and held all 205, from 16 pages and 7,583,360 uploaded bytes, with no eviction. The feedback pass took 0.094 and 0.118 ms by timestamp query in two runs. Frames held the display's 16.7 ms. The renderer's memory estimate was 266,396,024 bytes.
 
 ## Limits
 
-* Only model materials request tiles. Terrain layers and fixed surfaces draw their 512 arrays even when cooked at 4096. A surface import does cook pages, which only Rust tests have read.
-* Separate emissive maps stay at 512 under a 4096 request, and cutouts stay on the whole-pyramid path at 2048 or below.
+* Blended materials keep whole pyramids at 2048 or below. An opaque streamed material drawn see-through, for example while it fades, writes no feedback either. It samples tiles that other surfaces asked for and otherwise its array.
+* A pixel asks for one tile per frame. A surface that reads several streamed layers at one pixel, such as a decal over a parallax material, gets each over the four-frame rotation, and a layer read only by a small feature can take longer to arrive.
+* A parallax shift longer than a tile asks for its two ends and nothing between. The largest height, 63.75 mm, can move reads by about 320 mm at a grazing view, which crosses two finest tiles of a 4096 map spread over 4 m. Reads between take the nearest coarser resident tile unless neighbouring pixels asked for theirs.
+* Terrain requests leave out the forward pass's warp of the main ground layers, up to a tenth of their repeat. The tiles around a warped read are usually wanted by neighbouring pixels.
 * Compact and Mobile have no cache. Their 256 arrays hold every material whole.
-* Transparent surfaces write no feedback. They sample tiles that opaque surfaces requested and otherwise draw the array.
-* With several views in one frame, the last observed view's feedback is used. Others draw what it requested.
-* The feedback attachment exists only if the first level's program was built with virtual layers. A level or live model replacement that first introduces them later draws their arrays.
+* A level or model replacement that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. No fixture changes level with tiles: that path is covered by the build and review only.
 * When skin light and all three plugin signals fill the forward attachments, feedback is left out and virtual layers draw their arrays.
 * A cooked model, tiles included, must fit in 24 MiB.
-* The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0371 from the array and 0.0429 from the tiles.
+* The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
 * Feedback runs three frames behind and covers the screen in four, so new tiles appear over a few frames. The fallback is always a coarser tile or the array.
-* Decoding is the slowest step: about 1.8 ms per tile for BC7 in WebAssembly on this Mac. Phones were not measured.
+* Decoding is the slowest step: about 1.6 ms per tile for BC7 in WebAssembly on this Mac. Phones were not measured.
 * Offline frames and the film path were not tested with tiles. They draw whatever is resident.
-* Diagnostic views sample tiles but write no feedback.
+* Diagnostic views, including the ID view, sample tiles but write no feedback.
 
 ## Tests
 
 ```sh
 cargo test --locked -p art material::tiled
-cargo test --locked -p engine virtual_pair
+cargo test --locked -p engine virtual_
 cargo test --locked -p player --lib materials::tiles
 cargo test --locked -p player --test material_detail
 cargo test --locked -p player --lib tile_feedback
 node --test tests/virtual-pages.test.mjs
 python3 -B tests/virtual_texturing.py
+python3 -B tests/virtual_texturing.py --desktop
 ```
 
-The Rust tests cover the layout and page validation, wrapped borders, ancestor requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the fixture and its 512 twin with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
+The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.

@@ -129,7 +129,7 @@ impl Renderer {
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.bind = bindings;
-        if !self.admit_skin(&game.project) {
+        if !(self.admit_skin(&game.project) | self.admit_tiles()) {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         }
         self.generation = 0;
@@ -353,7 +353,7 @@ impl Renderer {
             self.bind = bind;
         }
         self.extensions = extensions;
-        if !self.admit_skin(&game.project) {
+        if !(self.admit_skin(&game.project) | self.admit_tiles()) {
             self.targets.select = select;
             self.targets.dust = dust;
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);

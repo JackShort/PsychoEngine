@@ -61,6 +61,13 @@ fn jpg(data:&[u8],n:u32,quality:u8)->Result<Vec<u8>>{
     let mut out=vec![];
     JpegEncoder::new_with_quality(&mut out,quality).encode(data,n,n,image::ExtendedColorType::Rgb8)?;Ok(out)
 }
+/// JPEG quality of a relief tile's height. Height steers parallax, not
+/// shading, which reads the normal map.
+const RELIEF_QUALITY:u8=90;
+fn grey(data:&[u8],n:u32,quality:u8)->Result<Vec<u8>>{
+    let mut out=vec![];
+    JpegEncoder::new_with_quality(&mut out,quality).encode(data,n,n,image::ExtendedColorType::L8)?;Ok(out)
+}
 pub fn encode(edge:u32,slot:u32,flags:u32,rgb:&[u8],response:&[u8],extra:&[u8])->Result<Vec<u8>>{
     let mut out=b"MAT1".to_vec();
     let base=jpg(rgb,edge,89)?;let material=jpg(response,edge,88)?;
@@ -80,10 +87,11 @@ pub(crate) fn texture_edge(settings:&Value)->Result<u32>{
 }
 /// A virtual source is cut into tiles that stream by camera demand. 4096
 /// always streams this way, `virtual:true` also takes 1024 and 2048. A
-/// cutout keeps the whole-pyramid path, at most 2048, because its coverage
-/// test reads one alpha level the tiles do not hold.
+/// blended material keeps the whole-pyramid path, at most 2048, because
+/// transparent surfaces ask for no tiles. A cutout streams.
 pub(crate) fn virtual_edge(settings:&Value,cap:u32,limit:u32,flags:u32)->Option<u32>{
-    if flags&material::ALPHA!=0||!(cap==4096||settings.flag("virtual")){return None}
+    let blended=flags&material::ALPHA!=0&&flags&material::CUTOUT==0;
+    if blended||!(cap==4096||settings.flag("virtual")){return None}
     material::tiled::VIRTUAL_EDGES.into_iter().rev().find(|edge|*edge<=limit.min(cap))
 }
 impl Maps{
@@ -171,37 +179,80 @@ impl Maps{
     /// Every level above the 512 array as bordered tiles in pages. Each
     /// level is resampled from the source as the 512 and 256 packets are, so
     /// tiles and array agree where the trilinear blend crosses between them.
+    /// A cutout's levels come from its finest one as its mips do, so each
+    /// keeps the covered area at the material's cutoff.
     pub(crate) fn encode_virtual(&self,flags:u32,settings:&Value,edge:u32)->Result<Vec<u8>>{
-        use material::tiled::{self,SLOT};
-        tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
+        if flags&material::ALPHA==0{return tile_pages(edge,flags,false,|n|self.planes(n,settings))}
+        material::tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
+        let (rgb,response,extra)=self.planes(edge,settings)?;
+        let (mut color,mut params)=rgba_pair(&rgb,&response,&extra);
+        drop((rgb,response,extra));
+        material::filter::pad(&mut color,&mut params,edge as usize);
         let mut out=vec![];
-        for level in 0..tiled::levels(edge){
-            let n=edge>>level;
-            let (rgb,response,extra)=self.planes(n,settings)?;
-            let mut color=Vec::with_capacity(rgb.len()/3*4);let mut params=Vec::with_capacity(color.capacity());
-            for ((c,r),e) in rgb.chunks_exact(3).zip(response.chunks_exact(3)).zip(extra.chunks_exact(2)){
-                color.extend([c[0],c[1],c[2],e[0]]);
-                params.extend([r[0],r[1],r[2],e[1]]);
+        let mut failed=None;
+        material::Tile{slot:0,edge,flags,color,response:params}.levels(|n,color,params|{
+            if n<=material::tiled::BASE||failed.is_some(){return}
+            match cut_level(edge,(edge/n).ilog2(),flags,false,color,params){
+                Ok(pages)=>out.extend(pages),
+                Err(e)=>failed=Some(e),
             }
-            drop((rgb,response,extra));
-            let side=tiled::side(edge,level);
-            let span=tiled::tiles(edge,level)/side;
-            for gy in 0..span{for gx in 0..span{
-                let mut tiles=Vec::with_capacity((side*side)as usize);
-                for ty in gy*side..(gy+1)*side{for tx in gx*side..(gx+1)*side{
-                    let a=tiled::window(&color,n,tx,ty);let b=tiled::window(&params,n,tx,ty);
-                    let mut c3=Vec::with_capacity((SLOT*SLOT*3)as usize);let mut r3=Vec::with_capacity(c3.capacity());
-                    let mut e2=Vec::with_capacity((SLOT*SLOT*2)as usize);
-                    for (p,q) in a.chunks_exact(4).zip(b.chunks_exact(4)){
-                        c3.extend_from_slice(&p[..3]);r3.extend_from_slice(&q[..3]);e2.extend([p[3],q[3]]);
-                    }
-                    tiles.push([jpg(&c3,SLOT,89)?,jpg(&r3,SLOT,88)?,miniz_oxide::deflate::compress_to_vec(&e2,5)]);
-                }}
-                out.extend(tiled::write_page(edge,level,gx,gy,flags,&tiles));
-            }}
-        }
-        Ok(out)
+        });
+        failed.map_or(Ok(out),Err)
     }
+}
+/// Colour with alpha and response with metal, RGBA each, from the three
+/// planes `encode` takes.
+fn rgba_pair(rgb:&[u8],response:&[u8],extra:&[u8])->(Vec<u8>,Vec<u8>){
+    let mut color=Vec::with_capacity(rgb.len()/3*4);let mut params=Vec::with_capacity(color.capacity());
+    for ((c,r),e) in rgb.chunks_exact(3).zip(response.chunks_exact(3)).zip(extra.chunks_exact(2)){
+        color.extend([c[0],c[1],c[2],e[0]]);
+        params.extend([r[0],r[1],r[2],e[1]]);
+    }
+    (color,params)
+}
+/// Cut the levels of a virtual source into pages. `planes` gives colour,
+/// response and extra bytes of one level at `n` square, as `encode` takes.
+/// A relief map's height, the first extra byte, moves to a greyscale JPEG
+/// plane of its own. See art::material::tiled::RELIEF_PLANES.
+pub(crate) fn tile_pages(edge:u32,flags:u32,relief:bool,mut planes:impl FnMut(u32)->Result<(Vec<u8>,Vec<u8>,Vec<u8>)>)->Result<Vec<u8>>{
+    use material::tiled;
+    tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
+    let mut out=vec![];
+    for level in 0..tiled::levels(edge){
+        let (rgb,response,extra)=planes(edge>>level)?;
+        let (color,params)=rgba_pair(&rgb,&response,&extra);
+        drop((rgb,response,extra));
+        out.extend(cut_level(edge,level,flags,relief,&color,&params)?);
+    }
+    Ok(out)
+}
+/// The pages of one level, given as RGBA colour and response.
+fn cut_level(edge:u32,level:u32,flags:u32,relief:bool,color:&[u8],params:&[u8])->Result<Vec<u8>>{
+    use material::tiled::{self,SLOT};
+    let n=edge>>level;
+    let mut out=vec![];
+    {
+        let side=tiled::side(edge,level);
+        let span=tiled::tiles(edge,level)/side;
+        for gy in 0..span{for gx in 0..span{
+            let mut tiles=Vec::with_capacity((side*side)as usize);
+            for ty in gy*side..(gy+1)*side{for tx in gx*side..(gx+1)*side{
+                let a=tiled::window(&color,n,tx,ty);let b=tiled::window(&params,n,tx,ty);
+                let mut c3=Vec::with_capacity((SLOT*SLOT*3)as usize);let mut r3=Vec::with_capacity(c3.capacity());
+                let mut e2=Vec::with_capacity((SLOT*SLOT*2)as usize);
+                let mut height=Vec::with_capacity(if relief{(SLOT*SLOT)as usize}else{0});
+                for (p,q) in a.chunks_exact(4).zip(b.chunks_exact(4)){
+                    c3.extend_from_slice(&p[..3]);r3.extend_from_slice(&q[..3]);
+                    if relief{height.push(p[3]);e2.extend([255,q[3]])}else{e2.extend([p[3],q[3]])}
+                }
+                let mut tile=vec![jpg(&c3,SLOT,89)?,jpg(&r3,SLOT,88)?,miniz_oxide::deflate::compress_to_vec(&e2,5)];
+                if relief{tile.push(grey(&height,SLOT,RELIEF_QUALITY)?)}
+                tiles.push(tile);
+            }}
+            out.extend(tiled::write_page(edge,level,gx,gy,flags,&tiles));
+        }}
+    }
+    Ok(out)
 }
 fn find(files:&BTreeMap<String,Vec<u8>>,key:&str,choices:&[&str],a:&Value)->Result<Option<RgbaImage>>{
     if let Some(value)=a["maps"].get(key){

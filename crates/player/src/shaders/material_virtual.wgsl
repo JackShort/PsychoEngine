@@ -6,8 +6,9 @@
 @group(0) @binding(40) var vt_pages:texture_2d<u32>;
 @group(0) @binding(41) var vt_cache:texture_2d_array<f32>;
 // Per slot: page table row, source edge (zero for an ordinary layer),
-// first feedback bit, virtual levels.
-struct VirtualTable{ layer:array<vec4u,128> }
+// first feedback bit, virtual levels. Then per slot its relief height in
+// metres, four to a row.
+struct VirtualTable{ layer:array<vec4u,128>, height:array<vec4f,32> }
 @group(0) @binding(42) var<uniform> vt_table:VirtualTable;
 @group(0) @binding(43) var vt_filter:sampler;
 const VT_TILE=128.;
@@ -80,32 +81,148 @@ fn virtual_baked(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
     return SurfaceSample(rgb(pair.color.rgb),pair.color.a,tangent,pair.response.z,pair.response.w);
 }
 // Opacity reads take an array level and read colour alone, so passes that
-// bind no response map never reach one. Virtual layers are opaque, so only
-// a level finer than the array's top reaches the tiles, one level unblended.
+// bind no response map never reach one. A level finer than the array's top
+// reads the tiles, trilinear between two levels as the array's mips are,
+// so a cutout's edge does not jump where levels change.
 fn virtual_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     let config=surfaces.layer[slot];
     if lod>=0.{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),max(config.y,lod)); }
     let info=vt_table.layer[slot];
-    let level=u32(max(f32(info.w)+lod+.5,0.));
+    let fine=max(f32(info.w)+lod,0.);
+    let first=floor(fine);
     let span=exp2(lod+.36)/f32(config.w);
+    let a=virtual_color_level(slot,p,u32(first),span);
+    let b=virtual_color_level(slot,p,u32(first)+1u,span);
+    return mix(a,b,fine-first);
+}
+fn virtual_color_level(slot:u32,p:vec2f,level:u32,span:f32)->vec4f{
+    let info=vt_table.layer[slot];
+    let top=surfaces.layer[slot].y;
+    if level>=info.w{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),max(top,f32(level-info.w))); }
     let v=virtual_at(slot,p,level,vec2f(span,0.),vec2f(0.,span));
-    if !v.held{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),config.y); }
+    if !v.held{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),top); }
     return textureSampleGrad(vt_cache,vt_filter,v.at,0,v.gx,v.gy);
 }
-// The tile the coverage test asks for: slot+1, level, row and column.
-// Zero asks for nothing. The gather pass reads a share of these per frame.
-fn virtual_request(v:Varying)->u32{
-    let ds=dpdx(v.uv);
-    let dt=dpdy(v.uv);
-    let kind=v.props.z;
-    if kind<64u||kind>=192u{ return 0u; }
-    let slot=kind-64u;
+// Where parallax moves the maps' reads when the view reaches the bottom of
+// the relief, as surface_detail in main.wgsl computes it.
+fn virtual_shift(v:Varying,height:f32,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec2f{
+    if height<=0.||(f.shading.x&SHADE_PARALLAX)==0u{ return vec2f(0.); }
+    let gn=normalize(v.n+vec3f(1e-15));
+    let V=normalize(f.eye.xyz-v.p);
+    let nv=dot(V,gn);
+    let det=dot(gn,cross(dx,dy));
+    if nv<=0.||abs(det)<1e-24{ return vec2f(0.); }
+    let a=cross(dy,gn);let b=cross(gn,dx);
+    let gu=(a*ds.x+b*dt.x)/det;
+    let gv=(a*ds.y+b*dt.y)/det;
+    return -vec2f(dot(gu,V),dot(gv,V))*height/max(nv,.2);
+}
+// The tile of the topmost textured decal over `p` whose surface streams
+// tiles, or zero. Decals map their surface once across the box. Match
+// decals() in main.wgsl.
+fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
+    if f.decal.w==0u{ return 0u; }
+    var level=0u;
+    for(;level+1u<f.decal.x;level++){
+        let g=f.decal_grid[level];
+        if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
+    }
+    let g=f.decal_grid[level];
+    let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
+    let cell=clusters[f.decal.y+level*256u+c.y*16u+c.x];
+    let first=f.decal.y+(cell>>8u);
+    var code=0u;
+    for(var k=0u;k<(cell&255u);k++){
+        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let form=decal_row(row+16u);
+        if form.w<=0.{continue;}
+        let slot=u32(form.w)-1u;
+        let info=vt_table.layer[slot&127u];
+        if info.y==0u{continue;}
+        let across=decal_row(row);
+        let along=decal_row(row+4u);
+        let ahead=decal_row(row+8u);
+        let q=vec3f(dot(across,vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(ahead,vec4f(p,1.)));
+        if any(abs(q)>vec3f(1.))||abs(dot(n,normalize(along.xyz)))<.15{continue;}
+        let span=.5*max(length(vec2f(dot(across.xyz,dx),dot(ahead.xyz,dx))),length(vec2f(dot(across.xyz,dy),dot(ahead.xyz,dy))));
+        let lod=virtual_lod(f32(info.y),vec2f(span,0.),vec2f(0.,span));
+        if lod>=f32(info.w){continue;}
+        let at=u32(max(lod,0.));
+        let count=(info.y/128u)>>at;
+        let tile=min(vec2u(sat2(q.xz*.5+.5)*f32(count)),vec2u(count-1u));
+        code=((slot+1u)<<24u)|(at<<20u)|(tile.y<<10u)|tile.x;
+    }
+    return code;
+}
+fn sat2(v:vec2f)->vec2f{ return clamp(v,vec2f(0.),vec2f(1.)); }
+// The request for `slot` read at `uv` with footprint gradients `ds` and
+// `dt`, or zero for an ordinary layer or a footprint the array serves.
+fn virtual_tile(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f)->u32{
+    if slot>=128u{ return 0u; }
     let info=vt_table.layer[slot];
     if info.y==0u{ return 0u; }
     let lod=virtual_lod(f32(info.y),ds,dt);
     if lod>=f32(info.w){ return 0u; }
     let level=u32(max(lod,0.));
     let count=(info.y/128u)>>level;
-    let tile=min(vec2u(fract(v.uv)*f32(count)),vec2u(count-1u));
+    let tile=min(vec2u(fract(uv)*f32(count)),vec2u(count-1u));
     return ((slot+1u)<<24u)|(level<<20u)|(tile.y<<10u)|tile.x;
+}
+// An isotropic footprint, as `baked` reads with one.
+fn virtual_round(slot:u32,uv:vec2f,span:f32)->u32{ return virtual_tile(slot,uv,vec2f(span,0.),vec2f(0.,span)); }
+// Terrain reads up to five layers. Each role asks for one of them, where
+// its blend can show it. The forward pass warps the main layers by up to a
+// tenth of their repeat, which the requests leave out. Match the ground
+// block of shade_surface in main.wgsl.
+fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
+    let layer=f.ground_layers[0];
+    if layer.x==0u{ return 0u; }
+    let scale=f.ground_rates[0];
+    let p=v.p.xz;
+    let footprint=max(length(dx.xz),length(dy.xz));
+    var code=0u;
+    if role==1u&&layer.z>0u{ code=virtual_round(layer.z-1u,vec2f(p.y,-p.x)*scale.z,footprint*scale.z); }
+    if role==2u&&layer.y>0u{ code=virtual_round(layer.y-1u,p*scale.y,footprint*scale.y); }
+    if role==3u{
+        if layer.w>0u&&v.n.y<.92{
+            let projection=select(v.p.xy,v.p.zy,abs(v.n.x)>abs(v.n.z));
+            code=virtual_round(layer.w-1u,projection*scale.w,max(length(dx),length(dy))*scale.w);
+        }else if f.ground_layers[1].x>0u&&v.uv.y>0.{
+            let rate=f.ground_rates[1].x;
+            code=virtual_round(f.ground_layers[1].x-1u,p*rate,footprint*rate);
+        }
+    }
+    if code!=0u{ return code; }
+    return virtual_round(layer.x-1u,p*scale.x,footprint*scale.x);
+}
+// The tile the coverage test asks for: slot+1, level, row and column.
+// Zero asks for nothing. The gather pass reads a share of these per frame.
+// Each 2 by 2 block asks for up to four things, one per pixel, and the
+// gather's rotation reads each in turn. A model surface asks for its tile,
+// the far end of its parallax shift, where the forward pass reads up to,
+// a textured decal's tile and its emissive map's tile, when they apply;
+// terrain asks for its layers, and a fixed surface for its own tile.
+fn virtual_request(v:Varying)->u32{
+    let ds=dpdx(v.uv);
+    let dt=dpdy(v.uv);
+    let dx=dpdx(v.p);
+    let dy=dpdy(v.p);
+    let role=(u32(v.pos.x)&1u)|((u32(v.pos.y)&1u)<<1u);
+    if role==2u{
+        let decal=virtual_decal(v.p,normalize(v.n+vec3f(1e-15)),dx,dy);
+        if decal!=0u{ return decal; }
+    }
+    let kind=v.props.z;
+    let span=max(length(ds),length(dt));
+    if kind==1u{ return virtual_ground(v,role,dx,dy); }
+    if kind>=29u&&kind<64u{ return virtual_round(v.props.w,v.uv,span); }
+    if kind<64u||kind>=192u{ return 0u; }
+    let slot=kind-64u;
+    if role==3u{
+        let glow=virtual_round(v.props.w&255u,v.uv,span);
+        if glow!=0u{ return glow; }
+    }
+    let far=role==1u||role==2u;
+    let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
+    return virtual_tile(slot,uv,ds,dt);
 }

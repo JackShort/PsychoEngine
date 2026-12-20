@@ -1182,7 +1182,7 @@ impl Platform {
                     }
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
                         "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
-                        "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]}});
+                        "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"]});
                 }
             }
         }

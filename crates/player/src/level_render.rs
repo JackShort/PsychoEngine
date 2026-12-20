@@ -187,6 +187,7 @@ impl Renderer {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         }
         self.targets.dust = level.dust;
+        self.admit_tiles();
         self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;
