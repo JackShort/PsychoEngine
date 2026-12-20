@@ -708,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::erasing_op)]
     fn feedback_wants_ancestors_coarse_first_and_offers_pages() {
         let mut r = Residency::new(&[layer(3, 4096), layer(9, 1024)], 4).unwrap();
         assert!(r.active());
