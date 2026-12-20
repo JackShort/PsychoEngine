@@ -431,7 +431,7 @@ impl Arcade{
         if bank.has_parameters(){frame["soundParameters"]=self.sound_timeline.parameters(bank,tick)}
         if let Some(level)=self.level_view(stage){frame["level"]=level}
         if !stage.plugins.as_ref().map_err(Clone::clone)?.is_empty(){frame["plugins"]=json!(self.plugins)}
-        if let Some(npc)=&self.npc{frame["npc"]=npc.frame()?;}
+        if let (Some(npc),Some(plan))=(&self.npc,&stage.npc){frame["npc"]=npc.frame_with(plan,self,stage)?;}
         frame["weather"]=json!(self.weather(stage));
         Ok(frame)
     }

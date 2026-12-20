@@ -165,6 +165,8 @@ pub struct Config {
     pub trace_depth: usize,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub policies: Map<String, policy::Policy>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub spots: Map<String, claims::SpotSpec>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -178,6 +180,7 @@ impl Default for Config {
             sun: None,
             trace_depth: depth(),
             policies: Map::new(),
+            spots: Map::new(),
         }
     }
 }
@@ -196,7 +199,8 @@ fn unit(v: [f32; 3]) -> bool {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        let needs_profile = !self.agents.is_empty() || self.policies.is_empty();
+        let needs_profile =
+            !self.agents.is_empty() || (self.policies.is_empty() && self.spots.is_empty());
         if (needs_profile && self.profiles.is_empty())
             || self.profiles.len() > 64
             || self.agents.len() > MAX_AGENTS
@@ -204,10 +208,11 @@ impl Config {
             || self.facts.len() > 64
             || self.lights.len() > 32
             || self.policies.len() > policy::MAX_POLICIES
+            || self.spots.len() > claims::MAX_SPOTS
             || self.trace_depth > 16
             || !(0.0..=64.).contains(&self.ambient)
         {
-            return Err("NPC capacity is 1–64 profiles, 512 agents, 512 targets, 64 fact keys, 64 policies, 32 lamps and 16 traces per actor. Ambient exposure must be 0–64".into());
+            return Err("NPC capacity is 1–64 profiles, 512 agents, 512 targets, 64 fact keys, 64 policies, 512 spots, 32 lamps and 16 traces per actor. Ambient exposure must be 0–64".into());
         }
         if !self
             .profiles
@@ -217,6 +222,7 @@ impl Config {
             .chain(self.facts.keys())
             .chain(self.lights.keys())
             .chain(self.policies.keys())
+            .chain(self.spots.keys())
             .all(|k| name(k))
         {
             return Err("Invalid NPC identifier".into());
@@ -224,6 +230,9 @@ impl Config {
         for (k, pol) in &self.policies {
             pol.validate()
                 .map_err(|e| format!("npc.policies.{k}: {e}"))?;
+        }
+        for (k, spot) in &self.spots {
+            spot.validate(k)?;
         }
         for (k, p) in &self.profiles {
             if ![p.range, p.hearing, p.proximity]
@@ -336,10 +345,12 @@ impl Config {
     }
 }
 
-/// Validate entity-owned NPC `Policy` components against the scene and `play.npc`.
+/// Validate entity-owned NPC `Policy` and `Spot` components (plus `play.npc.spots`
+/// owner references) against the scene and `play.npc`.
 pub fn validate_project_entities(p: &Project) -> Result<()> {
     let config = p.game.play.as_ref().and_then(|v| v.npc.as_ref());
     let has_levels = p.game.play.as_ref().is_some_and(|v| v.levels.is_some());
+    let nav = p.game.play.as_ref().and_then(|v| v.navigation.as_ref());
     let actors = p
         .scene
         .entities
@@ -347,8 +358,50 @@ pub fn validate_project_entities(p: &Project) -> Result<()> {
         .filter(|e| e.components.driver.is_some() || e.components.body.is_some())
         .map(|e| e.id.as_str())
         .collect::<Set<_>>();
+    let entities = p
+        .scene
+        .entities
+        .iter()
+        .map(|e| e.id.as_str())
+        .collect::<Set<_>>();
+    let mut spot_ids = Set::<String>::new();
+    if let Some(cfg) = config {
+        for (id, spec) in &cfg.spots {
+            spot_ids.insert(id.clone());
+            if let Some(owner) = &spec.owner
+                && !has_levels
+                && !entities.contains(owner.as_str())
+            {
+                return Err(format!("npc.spots.{id}: unknown owner entity {owner}"));
+            }
+            if let Some(prof) = &spec.nav_profile
+                && let Some(nav_cfg) = nav
+                && !nav_cfg.profiles.contains_key(prof)
+            {
+                return Err(format!(
+                    "npc.spots.{id}: unknown navigation profile {prof}"
+                ));
+            }
+        }
+    }
     let mut total_agents = config.map_or(0, |c| c.agents.len());
     for e in &p.scene.entities {
+        if let Some(spot) = &e.components.spot {
+            spot.validate(&e.id)?;
+            let sid = spot.spot_id(&e.id).to_owned();
+            if !spot_ids.insert(sid.clone()) {
+                return Err(format!("Spot.{}: duplicate spot ID {sid}", e.id));
+            }
+            if let Some(prof) = &spot.nav_profile
+                && let Some(nav_cfg) = nav
+                && !nav_cfg.profiles.contains_key(prof)
+            {
+                return Err(format!(
+                    "Spot.{}: unknown navigation profile {prof}",
+                    e.id
+                ));
+            }
+        }
         if let Some(binding) = &e.components.policy {
             if e.parent.is_some() || !actors.contains(e.id.as_str()) {
                 return Err(format!(
@@ -394,6 +447,9 @@ pub fn validate_project_entities(p: &Project) -> Result<()> {
     if total_agents > MAX_AGENTS {
         return Err(format!("NPC agent count exceeds {MAX_AGENTS}"));
     }
+    if spot_ids.len() > claims::MAX_SPOTS {
+        return Err(format!("NPC spot count exceeds {}", claims::MAX_SPOTS));
+    }
     Ok(())
 }
 
@@ -411,6 +467,7 @@ pub struct Plan {
     pub(super) config: Config,
     pub(super) groups: Map<String, Vec<Assignment>>,
     pub(super) policies: Map<String, policy::BoundPolicy>,
+    pub(super) spots: Map<String, claims::CompiledSpot>,
 }
 fn sorted(keys: &[String]) -> Arc<[String]> {
     let mut list = keys.to_vec();
@@ -420,15 +477,16 @@ fn sorted(keys: &[String]) -> Arc<[String]> {
 impl Plan {
     pub fn from_project(p: &Project) -> Option<Self> {
         let authored = p.game.play.as_ref().and_then(|v| v.npc.as_ref());
-        let has_entity_policy = p
+        let has_entity_npc = p
             .scene
             .entities
             .iter()
-            .any(|e| e.components.policy.is_some());
-        if authored.is_none() && !has_entity_policy {
+            .any(|e| e.components.policy.is_some() || e.components.spot.is_some());
+        if authored.is_none() && !has_entity_npc {
             return None;
         }
         let mut config = authored.cloned().unwrap_or_default();
+        let spots = claims::compile_spots(p, &config);
         let mut compiled_policies: Map<String, Arc<policy::Policy>> = config
             .policies
             .iter()
@@ -572,10 +630,18 @@ impl Plan {
             config,
             groups,
             policies: bound_policies,
+            spots,
         })
     }
     pub(super) fn check_actors(&self, game: &Arcade) -> Result<()> {
-        self.config.validate()?;
+        if !(self.config.profiles.is_empty()
+            && self.config.agents.is_empty()
+            && self.config.policies.is_empty()
+            && self.config.spots.is_empty()
+            && !self.spots.is_empty())
+        {
+            self.config.validate()?;
+        }
         for id in self.config.actor_ids() {
             // A level catalog validates all targets before partitioning.
             // Scope::generation rejects unloaded actors during observation.

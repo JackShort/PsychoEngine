@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::sync::Arc;
 
+pub mod claims;
 mod config;
 mod facts;
 mod perception;
 pub mod policy;
 mod trace;
+pub use claims::{Claim, ClaimRequest, ClaimedSpot, ReleaseRequest, ResolvedSpot, Spot, SpotSpec};
 pub use config::{
     Agent, Config, FactKind, FactSpec, Light, Plan, Profile, Sharing, Sun, Target,
     validate_project_entities,
@@ -71,6 +73,8 @@ pub struct Observation {
     pub facts: Map<String, Fact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyCursor>,
+    #[serde(default)]
+    pub claims: Vec<ClaimedSpot>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -126,6 +130,8 @@ pub struct Storage {
     pub tick: u32,
     pub agents: Map<String, AgentState>,
     pub stats: Stats,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub claims: Map<String, Vec<Claim>>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -135,6 +141,8 @@ pub struct Changes {
     pub share: Vec<Share>,
     pub sounds: Vec<Sound>,
     pub decisions: Vec<Decision>,
+    pub claims: Vec<ClaimRequest>,
+    pub releases: Vec<ReleaseRequest>,
 }
 
 /// Handle resolution uses the same generations as runtime SDK pools.
@@ -143,6 +151,7 @@ struct Scope<'a> {
     plan: &'a Plan,
     terrain: &'a Terrain,
     field: Option<crate::climate::field::Field<'a>>,
+    mesh: Option<&'a crate::navigation::walk::Mesh>,
 }
 impl Scope<'_> {
     fn generation(&self, id: &str) -> Option<u32> {
@@ -184,6 +193,7 @@ impl Storage {
             plan,
             terrain,
             field: None,
+            mesh: None,
         });
         Ok(storage)
     }
@@ -237,6 +247,39 @@ impl Storage {
         }
         Ok(json!({"agents":agents,"sense":sense,"decide":decide}))
     }
+    pub(crate) fn frame_with(
+        &self,
+        plan: &Plan,
+        game: &Arcade,
+        stage: &crate::Stage,
+    ) -> Result<Value> {
+        let mut out = self.frame()?;
+        if !plan.spots.is_empty() {
+            let scope = Scope {
+                game,
+                plan,
+                terrain: &stage.terrain,
+                field: None,
+                mesh: game.walk_mesh(stage),
+            };
+            let resolved = self.resolve_spots(
+                plan,
+                &game.poses,
+                |id| scope.pose(id).is_some(),
+                &stage.terrain,
+                scope.mesh,
+            );
+            let spots_val = json!(resolved);
+            let total = out.to_string().len() + spots_val.to_string().len();
+            if total > MAX_BYTES {
+                return Err(
+                    "NPC frame exceeds 1 MiB. Reduce spots, maxSignals or stored facts".into(),
+                );
+            }
+            out["spots"] = spots_val;
+        }
+        Ok(out)
+    }
     pub fn inspect(&self, id: &str) -> Option<Value> {
         Some(self.agents.get(id)?.inspect())
     }
@@ -247,6 +290,7 @@ impl Storage {
         terrain: &Terrain,
         tick: u32,
         field: Option<crate::climate::field::Field<'_>>,
+        mesh: Option<&crate::navigation::walk::Mesh>,
     ) -> Result<()> {
         self.sense_chunks(
             &Scope {
@@ -254,6 +298,7 @@ impl Storage {
                 plan,
                 terrain,
                 field,
+                mesh,
             },
             tick,
             128,
@@ -267,7 +312,9 @@ impl Storage {
         self.stats = Stats::default();
         self.sync(s);
         self.prune(s, tick);
+        self.prune_claims(s, tick);
         self.observe(s, chunk)?;
+        self.refresh_agent_claims(s);
         self.evaluate_policies(s);
         Ok(())
     }
@@ -276,6 +323,7 @@ impl Storage {
         plan: &Plan,
         game: &Arcade,
         terrain: &Terrain,
+        mesh: Option<&crate::navigation::walk::Mesh>,
         changes: Changes,
     ) -> Result<()> {
         let s = Scope {
@@ -283,6 +331,7 @@ impl Storage {
             plan,
             terrain,
             field: None,
+            mesh,
         };
         let Changes {
             write,
@@ -290,8 +339,17 @@ impl Storage {
             share,
             sounds,
             decisions,
+            claims,
+            releases,
         } = changes;
-        if write.len() + forget.len() + share.len() + sounds.len() + decisions.len() > MAX_ACTIONS
+        if write.len()
+            + forget.len()
+            + share.len()
+            + sounds.len()
+            + decisions.len()
+            + claims.len()
+            + releases.len()
+            > MAX_ACTIONS
             || sounds.len() > 64
             || decisions.len() > MAX_AGENTS
         {
@@ -302,9 +360,12 @@ impl Storage {
         // Trace the exact evidence seen by policy, before writes or referrals.
         self.record(plan, decisions)?;
         self.write_facts(&s, write, forget, share)?;
+        self.apply_claims(&s, claims, releases)?;
         self.emit(&s, sounds)?;
         self.sync(&s);
         self.prune(&s, self.tick);
+        self.prune_claims(&s, self.tick);
+        self.refresh_agent_claims(&s);
         Ok(())
     }
 }
@@ -317,7 +378,8 @@ impl Arcade {
         if let Some(plan) = &stage.npc {
             let mut state = self.npc.take().ok_or("Missing NPC state")?;
             let field = self.extensions.atmosphere(stage).and_then(|b| b.field);
-            state.sense(plan, self, &stage.terrain, tick, field)?;
+            let mesh = self.walk_mesh(stage);
+            state.sense(plan, self, &stage.terrain, tick, field, mesh)?;
             self.npc = Some(state);
         }
         Ok(())
@@ -329,10 +391,11 @@ impl Arcade {
     ) -> Result<()> {
         if let Some(plan) = &stage.npc {
             let mut state = self.npc.take().ok_or("Missing NPC state")?;
-            state.commit(plan, self, &stage.terrain, changes.unwrap_or_default())?;
+            let mesh = self.walk_mesh(stage);
+            state.commit(plan, self, &stage.terrain, mesh, changes.unwrap_or_default())?;
             self.npc = Some(state);
         } else if changes.is_some() {
-            return Err("NPC intents require game.play.npc".into());
+            return Err("NPC intents require game.play.npc or entity Policy/Spot components".into());
         }
         Ok(())
     }
@@ -348,7 +411,7 @@ pub(crate) fn append_sdk(owner: &str, command: &Value, out: &mut Value) -> Resul
         .as_str()
         .ok_or("NPC effect needs a field")?;
     let actor = match field {
-        "write" | "forget" | "share" | "decisions" => "agent",
+        "write" | "forget" | "share" | "decisions" | "claims" | "releases" => "agent",
         "sounds" => "source",
         _ => return Err(format!("Unsupported NPC effect {field}")),
     };

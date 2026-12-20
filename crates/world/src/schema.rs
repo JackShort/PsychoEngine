@@ -226,6 +226,8 @@ pub struct Components {
     pub decal:Option<Decal>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub policy:Option<crate::npc::PolicyBinding>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub spot:Option<crate::npc::Spot>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub custom:BTreeMap<String,serde_json::Value>
 }
@@ -485,7 +487,7 @@ impl Project {
         let base=if let Some(host)=&self.game.passive{fingerprint(&(base,"passive.v1",host))}else{base};
         let base=crate::plugins::simulation::bind(self,base);
         let base=if let Some(h)=&self.game.terrain().hydrology{fingerprint(&(base,h))}else{base};
-        let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy)).collect();
+        let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();
         let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }

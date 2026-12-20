@@ -792,10 +792,10 @@ fn sample_bool_sensor(
             .heard
             .iter()
             .any(|h| category.is_none_or(|c| h.category == c)),
-        Sensor::HasClaim => {
-            let _ = (obs, tag);
-            false // Populated when claims are attached in Commit 2 (2C).
-        }
+        Sensor::HasClaim => obs
+            .claims
+            .iter()
+            .any(|c| tag.is_none_or(|t| c.tags.iter().any(|x| x == t))),
         _ => false,
     }
 }
@@ -857,10 +857,12 @@ fn sample_numeric_sensor(
             .filter(|h| category.is_none_or(|c| h.category == c))
             .map(|h| f64::from(h.distance))
             .min_by(f64::total_cmp),
-        Sensor::ClaimCount => {
-            let _ = tag;
-            Some(0.)
-        }
+        Sensor::ClaimCount => Some(
+            obs.claims
+                .iter()
+                .filter(|c| tag.is_none_or(|t| c.tags.iter().any(|x| x == t)))
+                .count() as f64,
+        ),
         Sensor::TicksInMode => Some(f64::from(ticks_in_mode)),
         _ => None,
     }

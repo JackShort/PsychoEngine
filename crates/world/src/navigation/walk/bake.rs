@@ -313,6 +313,65 @@ impl Mesh {
             .get(name)
             .ok_or_else(|| format!("unknown navigation profile {name}"))
     }
+    /// Read-only lookup of the nearest walkable cell centre on `profile` within
+    /// `max_radius` horizontal metres. Ties break by smallest 3D distance, then cell ID.
+    pub(crate) fn snap(&self, profile: &str, point: Point, max_radius: f32) -> Result<Option<Point>> {
+        let layer = self.layer(profile)?;
+        if let Some(cell) = layer.pick(point) {
+            return Ok(Some(layer.spans[cell as usize].at));
+        }
+        let radius = max_radius.clamp(0., 32.);
+        if radius <= 0. {
+            return Ok(None);
+        }
+        let grid = &layer.grid;
+        let [x0, z0, x1, z1] = grid.bounds;
+        let px = f64::from(point[0]);
+        let py = f64::from(point[1]);
+        let pz = f64::from(point[2]);
+        let r = f64::from(radius);
+        if px + r < f64::from(x0)
+            || px - r > f64::from(x1)
+            || pz + r < f64::from(z0)
+            || pz - r > f64::from(z1)
+        {
+            return Ok(None);
+        }
+        let cx = (((point[0] - x0) / grid.spacing[0]).floor() as i32).clamp(0, grid.width as i32 - 1);
+        let cz = (((point[2] - z0) / grid.spacing[1]).floor() as i32).clamp(0, grid.height as i32 - 1);
+        let rx = ((radius / grid.spacing[0]).ceil() as i32 + 1).min(32);
+        let rz = ((radius / grid.spacing[1]).ceil() as i32 + 1).min(32);
+        let min_x = (cx - rx).max(0) as usize;
+        let max_x = (cx + rx).min(grid.width as i32 - 1) as usize;
+        let min_z = (cz - rz).max(0) as usize;
+        let max_z = (cz + rz).min(grid.height as i32 - 1) as usize;
+        let r2 = r * r;
+        let max_dy = f64::from((layer.height_tolerance() + radius).max(2.));
+        let mut best: Option<(f64, Cell, Point)> = None;
+        for row in min_z..=max_z {
+            for col in min_x..=max_x {
+                let idx = row * grid.width + col;
+                for &cell in &layer.columns[idx] {
+                    let span = &layer.spans[cell as usize];
+                    if span.dead() {
+                        continue;
+                    }
+                    let dx = f64::from(span.at[0]) - px;
+                    let dy = f64::from(span.at[1]) - py;
+                    let dz = f64::from(span.at[2]) - pz;
+                    let h2 = dx * dx + dz * dz;
+                    if h2 > r2 || dy.abs() > max_dy {
+                        continue;
+                    }
+                    let d2 = h2 + dy * dy;
+                    if best.is_none_or(|(bd, bc, _)| d2 < bd || (d2 == bd && cell < bc)) {
+                        best = Some((d2, cell, span.at));
+                    }
+                }
+            }
+        }
+        Ok(best.map(|(_, _, p)| p))
+    }
 }
 pub(super) struct Context<'a> {
     pub terrain: &'a Terrain,

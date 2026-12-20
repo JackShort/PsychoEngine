@@ -605,12 +605,14 @@ fn dense_staggered_schedule_is_invariant_to_input_order_and_chunk_size() {
         plan: stage.npc.as_ref().unwrap(),
         terrain: &stage.terrain,
         field: None,
+        mesh: None,
     };
     let right = Scope {
         game: &b,
         plan: other.npc.as_ref().unwrap(),
         terrain: &other.terrain,
         field: None,
+        mesh: None,
     };
     let mut sensed = 0;
     let mut decisions = 0;
@@ -627,10 +629,10 @@ fn dense_staggered_schedule_is_invariant_to_input_order_and_chunk_size() {
             Changes::default()
         };
         first
-            .commit(left.plan, &a, left.terrain, changes.clone())
+            .commit(left.plan, &a, left.terrain, None, changes.clone())
             .unwrap();
         second
-            .commit(right.plan, &b, right.terrain, changes)
+            .commit(right.plan, &b, right.terrain, None, changes)
             .unwrap();
         assert_eq!(first, second);
     }
@@ -1106,4 +1108,251 @@ fn policy_validation_rejects_unknown_fields_and_invalid_specs() {
         }
     })));
     assert!(p.validate().is_err());
+}
+
+#[test]
+fn spot_component_world_transform_inheritance_and_3d_navmesh_squad_slots() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({
+        "navigation": {"bounds": [-6, -6, 6, 6], "cell": 0.5},
+        "npc": {
+            "profiles": {"squad": {"range": 20}},
+            "agents": {
+                "leader": {"profile": "squad", "team": "blue"},
+                "wingman": {"profile": "squad", "team": "blue"}
+            },
+            "spots": {
+                "rally_world": {"position": [2, 0, -2], "facing": [0, 0, 1], "tags": ["rally"], "snapToNav": true}
+            }
+        }
+    })));
+    // 90 deg CCW around Y: [0, sin(pi/4), 0, cos(pi/4)] maps +X -> -Z and -Z -> -X.
+    let rot90 = [0., std::f32::consts::FRAC_1_SQRT_2, 0., std::f32::consts::FRAC_1_SQRT_2];
+    p.scene = read(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0,4,7]}, "Camera": {"target": [0,0,0], "fov": 45}}},
+            {"id": "leader", "name": "Leader", "components": {"Transform": {"translation": [0,0,0]}, "Driver": {}}},
+            {"id": "wingman", "name": "Wingman", "components": {"Transform": {"translation": [-2,0,2]}, "Driver": {}}},
+            // Dynamic squad formation slots parented to moving `leader`!
+            {"id": "slot_left", "name": "Left Slot", "parent": "leader", "components": {
+                "Transform": {"translation": [-2, 0, 1]},
+                "Spot": {"tags": ["formation", "left"], "snapToNav": true, "snapRadius": 1.0, "leaseTicks": 4}
+            }},
+            {"id": "slot_right", "name": "Right Slot", "parent": "leader", "components": {
+                "Transform": {"translation": [2, 0, 1]},
+                "Spot": {"tags": ["formation", "right"], "snapToNav": true, "snapRadius": 1.0}
+            }},
+            // Static rotated cover bunker carrying its own local-space cover spot (nested prefab pattern!)
+            {"id": "bunker", "name": "Bunker", "components": {"Transform": {"translation": [3, 0, 0], "rotation": rot90}}},
+            {"id": "bunker_cover", "name": "Bunker Cover", "parent": "bunker", "components": {
+                "Transform": {"translation": [1, 0, 0]},
+                "Spot": {"id": "cover_a", "offset": [0, 0, 0.5], "facing": [0, 0, -1], "tags": ["cover"]}
+            }}
+        ]
+    }));
+    let script = r#"
+    function step(f) {
+      const npc = {}
+      const actors = {}
+      const s = f.npc.spots
+      // Tick 1: wingman claims slot_left; leader moves to [1,0,-1] and turns 90 deg CCW
+      if (f.tick === 1) {
+        npc.claims = [{agent: "wingman", spot: "slot_left"}]
+        actors.leader = {translation: [1, 0, -1], rotation: [0, 0.70710678, 0, 0.70710678]}
+      }
+      // Tick 2: move leader near far edge [5.5, 0, 5.5] facing identity so slot_right [7.5, 0, 6.5] hangs off-mesh!
+      if (f.tick === 2) {
+        actors.leader = {translation: [5.5, 0, 5.5], rotation: [0, 0, 0, 1]}
+      }
+      const log = (f.state.log || []).concat([{
+        tick: f.tick,
+        leftPos: s.slot_left.position,
+        leftFacing: s.slot_left.facing,
+        leftSnapped: s.slot_left.snapped,
+        rightNavValid: s.slot_right.navValid,
+        coverPos: s.cover_a.position,
+        coverFacing: s.cover_a.facing,
+        wingmanClaims: f.npc.agents.wingman.claims
+      }])
+      return { npc, actors, state: { log } }
+    }
+    return { step }
+    "#;
+    p.scripts.insert(p.game.rules.clone(), script.into());
+    let mut r = run(&p);
+    r.advance(3).unwrap();
+    let log = r.state.play.as_ref().unwrap().state["log"]
+        .as_array()
+        .unwrap();
+
+    // Tick 1: leader at origin -> slot_left near [-2, 0, 1] snapped on navmesh
+    let lp1: [f32; 3] = read(log[0]["leftPos"].clone());
+    assert!((lp1[0] - (-2.)).abs() <= 0.5 && (lp1[2] - 1.).abs() <= 0.5, "{lp1:?}");
+    assert_eq!(log[0]["leftSnapped"], true);
+    assert_eq!(log[0]["rightNavValid"], true);
+
+    // Static bunker at [3,0,0] rotated 90 deg CCW (+X -> -Z, +Z -> +X):
+    // child translation [1,0,0] + spot offset [0,0,0.5] = [1,0,0.5] local -> rotated [0.5, 0, -1] -> world [3.5, 0, -1.0]
+    let cp: [f32; 3] = read(log[0]["coverPos"].clone());
+    assert!((cp[0] - 3.5).abs() < 1e-4 && (cp[2] - (-1.0)).abs() < 1e-4, "{cp:?}");
+    // local facing [0,0,-1] rotated 90 deg CCW -> [-1, 0, 0]
+    let cf: [f32; 3] = read(log[0]["coverFacing"].clone());
+    assert!((cf[0] - (-1.0)).abs() < 1e-4 && cf[2].abs() < 1e-4, "{cf:?}");
+
+    // Tick 2: leader moved to [1,0,-1] and rotated 90 deg CCW!
+    // slot_left local [-2,0,1] rotated -> [1,0,2] -> world [2,0,1]!
+    // And wingman's live `claims[0]` automatically carries the updated world-space position & facing!
+    let lp2: [f32; 3] = read(log[1]["leftPos"].clone());
+    assert!((lp2[0] - 2.).abs() <= 0.5 && (lp2[2] - 1.).abs() <= 0.5, "{lp2:?}");
+    let lf2: [f32; 3] = read(log[1]["leftFacing"].clone());
+    assert!((lf2[0] - (-1.)).abs() < 1e-3, "{lf2:?}");
+    assert_eq!(log[1]["wingmanClaims"][0]["spot"], "slot_left");
+    assert_eq!(log[1]["wingmanClaims"][0]["position"], log[1]["leftPos"]);
+    assert_eq!(log[1]["wingmanClaims"][0]["expires"], 5); // claimed at tick 1 + leaseTicks 4
+
+    // Tick 3: leader at [5.5, 0, 5.5] -> slot_right at [7.5, 0, 6.5] is outside [-6,6] navmesh + snapRadius 1.0 -> navValid = false!
+    assert_eq!(log[2]["rightNavValid"], false);
+
+    // Replay equivalence
+    let digest = r.state.digest();
+    let saved = r.recording();
+    r.seek(1).unwrap();
+    r.advance(2).unwrap();
+    assert_eq!(r.state.digest(), digest);
+    r.restore(&saved).unwrap();
+    assert_eq!(r.state.digest(), digest);
+}
+
+#[test]
+fn spot_claims_priority_tie_breaking_leases_preempt_and_sdk_retirement() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({
+        "sdk": {
+            "version": 1,
+            "behaviors": {
+                "claimer": {
+                    "script": "claimer",
+                    "read": ["Npc"],
+                    "write": ["Npc"],
+                    "hooks": ["onTick", "onDecide"],
+                    "state": {"type": "object", "properties": {"modes": {"type": "array", "items": {"type": "string"}, "default": []}}}
+                }
+            }
+        },
+        "npc": {
+            "profiles": {"guard": {"range": 10}},
+            "policies": {
+                "cover_user": {
+                    "entry": "exposed",
+                    "modes": {"exposed": {}, "in_cover": {}},
+                    "transitions": [
+                        {"from": "exposed", "to": "in_cover", "when": [{"sensor": "hasClaim", "tag": "cover"}]},
+                        {"from": "in_cover", "to": "exposed", "when": [{"sensor": "hasClaim", "tag": "cover", "value": false}]}
+                    ]
+                }
+            },
+            "agents": {
+                "alpha": {"profile": "guard", "policy": "cover_user"},
+                "beta": {"profile": "guard", "policy": "cover_user"},
+                "gamma": {"profile": "guard", "policy": "cover_user"},
+                "temp0": {"profile": "guard", "policy": "cover_user"}
+            },
+            "spots": {
+                "s1": {"position": [1, 0, 0], "tags": ["cover"], "capacity": 1, "leaseTicks": 3}
+            }
+        }
+    })));
+    p.scene = read(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0,4,7]}, "Camera": {"target": [0,0,0], "fov": 45}}},
+            {"id": "alpha", "name": "Alpha", "components": {"Transform": {"translation": [0,0,0]}, "Driver": {"bindings": {"b": {"module": "claimer"}}}}},
+            {"id": "beta", "name": "Beta", "components": {"Transform": {"translation": [0,0,1]}, "Driver": {"bindings": {"b": {"module": "claimer"}}}}},
+            {"id": "gamma", "name": "Gamma", "components": {"Transform": {"translation": [0,0,2]}, "Driver": {"bindings": {"b": {"module": "claimer"}}}}},
+            {"id": "temp0", "name": "Temp", "components": {"Transform": {"translation": [0,0,3]}, "Driver": {"pool": "scout", "bindings": {"b": {"module": "claimer"}}}}}
+        ]
+    }));
+    let behavior = r#"
+    return {
+      onTick(c) {
+        // Tick 1: alpha and beta contend at equal priority -> alpha wins (stable ID tie-break).
+        if (c.tick === 1 && (c.id === "alpha" || c.id === "beta")) c.claimSpot("s1", {priority: 5})
+        // Tick 2: gamma preempts with higher priority 10 (leaseTicks 2 -> expires at tick 4).
+        if (c.tick === 2 && c.id === "gamma") c.claimSpot("s1", {priority: 10, leaseTicks: 2, preempt: true})
+        // Tick 4: lease expired! temp0 (spawned on tick 3) claims s1 with no expiry override (uses spot leaseTicks=3).
+        if (c.tick === 4 && c.id === "temp0") c.claimSpot("s1", {priority: 1})
+      },
+      onDecide(c) {
+        c.state.modes = c.state.modes.concat([c.npc.policy.mode])
+      }
+    }
+    "#;
+    let world_script = r#"
+    return {
+      step(f) {
+        if (f.tick === 3) f.spawn("scout", {translation: [0,0,3]})
+        // Tick 5: destroy temp0 -> its claim must auto-release!
+        if (f.tick === 5) f.destroy("temp0")
+        // Tick 6: respawn temp0 at generation 2 -> must NOT inherit generation 1's claim!
+        if (f.tick === 6) f.spawn("scout", {translation: [0,0,3]})
+        const holder = f.npc.spots.s1.holders[0]?.holder?.id ?? null
+        const gen = f.npc.spots.s1.holders[0]?.holder?.generation ?? null
+        const hist = (f.state.hist || []).concat([{tick: f.tick, holder, gen, available: f.npc.spots.s1.available}])
+        return { state: { hist } }
+      }
+    }
+    "#;
+    p.scripts.insert(p.game.rules.clone(), world_script.into());
+    p.scripts.insert("claimer".into(), behavior.into());
+    let mut r = run(&p);
+    r.advance(7).unwrap();
+
+    let hist = r.state.play.as_ref().unwrap().state["hist"]
+        .as_array()
+        .unwrap();
+    // Tick 1 (before tick 1 commit): unclaimed
+    assert_eq!(hist[0]["holder"], Value::Null);
+    // Tick 2: alpha won equal-priority contention against beta!
+    assert_eq!(hist[1]["holder"], "alpha");
+    assert_eq!(hist[1]["available"], 0);
+    // Tick 3: gamma preempted alpha on tick 2!
+    assert_eq!(hist[2]["holder"], "gamma");
+    // Tick 4: gamma's 2-tick lease expired at tick 4!
+    assert_eq!(hist[3]["holder"], Value::Null);
+    assert_eq!(hist[3]["available"], 1);
+    // Tick 5: temp0 (gen 1) claimed s1 on tick 4!
+    assert_eq!(hist[4]["holder"], "temp0");
+    assert_eq!(hist[4]["gen"], 1);
+    // Tick 6: temp0 destroyed on tick 5 -> claim auto-released!
+    assert_eq!(hist[5]["holder"], Value::Null);
+    // Tick 7: temp0 respawned at gen 2 -> still unclaimed!
+    assert_eq!(hist[6]["holder"], Value::Null);
+
+    // Declarative policy on alpha transitioned exposed -> in_cover on tick 2 (when holding cover claim) -> exposed on tick 3 (after preempt)!
+    let alpha_modes = &r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members["alpha"]
+        .bindings["b"]
+        .state["modes"];
+    assert_eq!(alpha_modes[0], "exposed");
+    assert_eq!(alpha_modes[1], "in_cover");
+    assert_eq!(alpha_modes[2], "exposed");
+
+    // Verify snapshot & seek replay equivalence
+    let digest = r.state.digest();
+    let saved = r.recording();
+    r.seek(2).unwrap();
+    r.advance(5).unwrap();
+    assert_eq!(r.state.digest(), digest);
+    r.restore(&saved).unwrap();
+    assert_eq!(r.state.digest(), digest);
 }
