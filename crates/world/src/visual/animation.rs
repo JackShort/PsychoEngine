@@ -713,6 +713,9 @@ pub struct Animation {
     pub constraints: Vec<Constraint>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub morphs: Vec<MorphControl>,
+    /// Runtime facial expression controls and optional inline corrective rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressions: Option<Box<crate::visual::evaluator::Expressions>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locomotion: Option<Box<Locomotion>>,
     /// An authored state machine that owns the base pose in place of `clip`.
@@ -741,6 +744,7 @@ impl Default for Animation {
             fbik: None,
             constraints: vec![],
             morphs: vec![],
+            expressions: None,
             locomotion: None,
             graph: None,
             ragdoll: None,
@@ -762,6 +766,7 @@ pub struct AnimationChange {
     pub fbik: Option<Fbik>,
     pub constraints: Option<Vec<Constraint>>,
     pub morphs: Option<Vec<MorphControl>>,
+    pub expressions: Option<crate::visual::evaluator::ExpressionsRequest>,
     pub locomotion: Option<LocomotionRequest>,
     pub graph: Option<graph::Request>,
     pub ragdoll: Option<ragdoll::Request>,
@@ -859,6 +864,9 @@ impl Animation {
         }
         if let Some(morphs) = changes.morphs {
             self.morphs = morphs
+        }
+        if let Some(request) = changes.expressions {
+            crate::visual::evaluator::Expressions::apply_request(request, &mut self.expressions)?;
         }
         if let Some(request) = changes.locomotion {
             request.validate()?;
@@ -1023,6 +1031,9 @@ pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option
         b.interpolate(a, t);
     }
     for (a, b) in last.constraints.iter().zip(&mut pose.constraints) {
+        b.interpolate(a, t);
+    }
+    if let (Some(a), Some(b)) = (last.expressions.as_deref(), pose.expressions.as_deref_mut()) {
         b.interpolate(a, t);
     }
     if let (Some(a), Some(b)) = (&last.locomotion, &mut pose.locomotion) {
@@ -1732,6 +1743,54 @@ mod tests {
             json!({"constraints": [{"type": "parentSpace", "node": "a", "parent": "a"}]}),
             json!({"constraints": [{"type": "twist", "node": "a", "source": "b", "factor": 5.0}]}),
             json!({"constraints": [{"type": "clamp", "node": "a", "minTranslation": [2, 0, 0], "maxTranslation": [1, 0, 0]}]}),
+        ] {
+            assert!(pose.animate(None, None, Some(command(bad.clone()))).is_err(), "{bad}");
+            assert_eq!(pose, before);
+        }
+    }
+
+    #[test]
+    fn expressions_validate_interpolate_and_reject_invalid_rules() {
+        let mut pose = Presentation::default();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "expressions": {
+                    "controls": {"smileL": 0.2, "blinkL": 0.4},
+                    "rules": [{
+                        "name": "smile_blink_corr",
+                        "inputs": [{"source": "smileL"}, {"source": "blinkL"}],
+                        "morphs": [{"node": "head", "target": "smileL_blinkL", "weight": 1.0}]
+                    }]
+                }
+            }))),
+        )
+        .unwrap();
+        let old = pose.clone();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "expressions": {
+                    "controls": {"smileL": 0.8}
+                }
+            }))),
+        )
+        .unwrap();
+        let mid = pose.sample(&old, 0.5).animation.unwrap();
+        let expr = mid.expressions.as_ref().unwrap();
+        assert!((expr.controls["smileL"] - 0.5).abs() < 1e-5);
+        assert!((expr.controls["blinkL"] - 0.2).abs() < 1e-5);
+        assert_eq!(expr.rules.len(), 1);
+        pose.animate(None, None, Some(command(json!({"expressions": {"enabled": false}})))).unwrap();
+        assert!(pose.animation.as_ref().unwrap().expressions.is_none());
+        let before = pose.clone();
+        for bad in [
+            json!({"expressions": {"controls": {"bad": 99.0}}}),
+            json!({"expressions": {"rules": [{"name": "empty", "inputs": []}]}}),
+            json!({"expressions": {"rules": [{"name": "bad_q", "inputs": [{"source": "a"}], "joints": [{"node": "jaw", "rotation": [0, 0, 0, 3]}]}]}}),
+            json!({"expressions": {"rules": [{"name": "bad_clamp", "inputs": [{"source": "a"}], "clamp": [1.0, 0.0]}]}}),
         ] {
             assert!(pose.animate(None, None, Some(command(bad.clone()))).is_err(), "{bad}");
             assert_eq!(pose, before);

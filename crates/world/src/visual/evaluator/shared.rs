@@ -37,6 +37,7 @@ impl ClipTime {
                     || !a.constraints.is_empty()
                     || !a.layers.is_empty()
                     || !a.morphs.is_empty()
+                    || a.expressions.is_some()
             })
         {
             return None;

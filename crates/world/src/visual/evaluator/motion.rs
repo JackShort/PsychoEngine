@@ -158,6 +158,8 @@ pub struct Rig {
     pub clips: Vec<Clip>,
     #[serde(default, skip_serializing_if = "MorphGroups::is_empty")]
     pub morphs: MorphGroups,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expressions: Vec<ExpressionRule>,
 }
 #[derive(Default, Debug)]
 pub struct Pose {
@@ -181,6 +183,7 @@ impl Rig {
     }
     pub fn validate(&self, keys: &[Key]) -> Result<(), String> {
         self.validate_morphs()?;
+        self.validate_expressions()?;
         if self.nodes.len() > MAX_NODES
             || self.skins.len() > MAX_NODES
             || self.clips.len() > 256
@@ -389,7 +392,7 @@ impl Rig {
         let fallback;
         let a = if let Some(a) = animation {
             a
-        } else if blend.active() {
+        } else if blend.active() || !self.expressions.is_empty() {
             fallback = crate::visual::Animation::default();
             &fallback
         } else {
@@ -572,6 +575,7 @@ impl Rig {
                 stats.unresolved += 1
             }
         }
+        self.apply_expressions(out, a.expressions.as_deref(), &mut stats);
         blend.apply(&mut out.local, false);
         self.compose(out, 0);
         if blend.base {
@@ -805,6 +809,7 @@ pub struct PoseStats {
     pub plants: usize,
     pub pelvis_drop: f32,
     pub morphs: usize,
+    pub expressions: usize,
     pub fades: usize,
     pub layers: usize,
     pub look: usize,
@@ -825,6 +830,9 @@ impl Rig {
     pub fn compatible_rest(&self, next: &Self) -> Result<(), String> {
         if self.morphs != next.morphs {
             return Err("morph target names, nodes or rest weights changed".into());
+        }
+        if self.expressions != next.expressions {
+            return Err("expression rules changed".into());
         }
         if self.nodes.len() != next.nodes.len() || self.skins.len() != next.skins.len() {
             return Err(format!(

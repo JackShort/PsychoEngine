@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, f32::consts::PI};
 
 mod constraints;
+mod expressions;
 mod fbik;
 mod inertialize;
 mod motion;
 mod shared;
+pub use expressions::*;
 pub use motion::*;
 pub use shared::{ClipSamples,ClipTime};
 
