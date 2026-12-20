@@ -17,6 +17,7 @@ function stream(requests,{pages=0,prepare=decoded}={}){
   const events=[],packets=[],warnings=[]
   const ctx={
     activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
+    virtualPages:{reset(){}},
     decoder:null,complete:[],held:new Set(),failed:new Set(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{
