@@ -112,6 +112,9 @@ pub struct Node {
     pub matrix: Affine2,
     pub panel: Option<Rc<crate::panel::Panel>>,
     pub panel_clip: Box2,
+    pub world_anchor: Option<[f32; 3]>,
+    pub world_root: bool,
+    pub(crate) layout_pos: Vec2,
     pub depth: Option<f32>,
     pub scroll: f32,
     pub scroll_limit: f32,
@@ -151,6 +154,18 @@ impl Node {
         };
         self.local
             .contains(self.matrix.inverse().transform_point2(point))
+    }
+    /// Hit test directly in panel-local coordinates (for 3D laser-pointer ray picking).
+    pub fn hit_local(&self, local: Vec2) -> bool {
+        if !self.visible
+            || !self.picking
+            || !self.panel_clip.contains(local)
+            || self.matrix.matrix2.determinant().abs() <= 1e-8
+        {
+            return false;
+        }
+        self.local
+            .contains(self.matrix.inverse().transform_point2(local))
     }
     pub fn action(&self) -> bool {
         self.focusable
@@ -197,6 +212,19 @@ pub struct Contact {
 fn rest(v: &[f32; 2]) -> bool {
     *v == [0.; 2]
 }
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RayHit {
+    pub panel: String,
+    pub local: [f32; 2],
+    pub uv: [f32; 2],
+    pub point: [f32; 3],
+    pub distance: f32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hand: String,
+}
 #[derive(Default, Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Interaction {
@@ -236,6 +264,9 @@ pub struct Interaction {
     /// The drop target under the dragged or carried item.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub over: String,
+    /// Active 3D laser-pointer hit on a world or diegetic UI surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_hit: Option<RayHit>,
 }
 fn zero(v: &usize) -> bool {
     *v == 0
@@ -243,9 +274,22 @@ fn zero(v: &usize) -> bool {
 fn still(v: &f32) -> bool {
     *v == 0.
 }
+pub struct ViewNode {
+    pub visible: bool,
+    pub matrix: Affine2,
+    pub clip: Box2,
+    pub depth: Option<f32>,
+}
+pub struct ViewProjection {
+    pub panels: Vec<Rc<crate::panel::Panel>>,
+    pub diegetic_bands: Vec<[f32; 2]>,
+    pub nodes: Vec<ViewNode>,
+    pub viewport: [f32; 2],
+}
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub(crate) panels: Vec<Rc<crate::panel::Panel>>,
+    pub(crate) diegetic: Option<crate::panel::DiegeticSurface>,
     pub lookup: Map<String, usize>,
     pub stack: Vec<usize>,
     pub modal: Option<usize>,
@@ -268,6 +312,7 @@ impl Default for Tree {
         Self {
             nodes: vec![],
             panels: vec![],
+            diegetic: None,
             stack: vec![],
             modal: None,
             order: vec![],
@@ -397,6 +442,253 @@ impl Tree {
             }
         }
         None
+    }
+    /// Resolve the topmost interactive or blocking node at `local` on a named
+    /// 3D panel (`surface={...}` or diegetic headset panel).
+    pub fn target_on_panel(&self, panel_id: &str, local: Vec2) -> Option<&Node> {
+        for &i in self.order.iter().rev() {
+            let n = &self.nodes[i];
+            if !self.in_scope(n)
+                || !n.panel.as_ref().is_some_and(|p| p.id == panel_id)
+                || !n.hit_local(local)
+            {
+                continue;
+            }
+            for j in self.ancestors(&n.id) {
+                let a = &self.nodes[j];
+                if a.action() {
+                    return Some(a);
+                }
+            }
+            if n.flag("block")
+                || n.paint.bg[3] > 0.01
+                || n.paint.gradient.is_some_and(|(_, end)| end[3] > 0.01)
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+    /// Find the topmost scrollable node under `local` on a 3D panel.
+    pub fn scrollable_on_panel(&self, panel_id: &str, local: Vec2) -> Option<&Node> {
+        self.order
+            .iter()
+            .rev()
+            .map(|&i| &self.nodes[i])
+            .find(|n| {
+                n.paint.scrollable
+                    && self.in_scope(n)
+                    && n.panel.as_ref().is_some_and(|p| p.id == panel_id)
+                    && n.hit_local(local)
+            })
+    }
+    /// Find the topmost `onWheel` handler under `local` on a 3D panel.
+    pub fn wheel_on_panel(&self, panel_id: &str, local: Vec2) -> Option<&Node> {
+        self.order
+            .iter()
+            .rev()
+            .map(|&i| &self.nodes[i])
+            .find(|n| {
+                n.props.get("onWheel").is_some()
+                    && self.in_scope(n)
+                    && n.panel.as_ref().is_some_and(|p| p.id == panel_id)
+                    && n.hit_local(local)
+            })
+    }
+    /// Resolve an interactive node inside a `world={[x,y,z]}` billboard subtree
+    /// at root-local coordinates `local`.
+    pub fn target_in_world_node(&self, root_id: &str, local: Vec2) -> Option<&Node> {
+        let root_idx = *self.lookup.get(root_id)?;
+        let root = &self.nodes[root_idx];
+        let root_inv = root.matrix.inverse();
+        for &i in self.order.iter().rev() {
+            let n = &self.nodes[i];
+            if !self.in_scope(n) || !n.visible || !n.picking {
+                continue;
+            }
+            if !self.ancestors(&n.id).contains(&root_idx) {
+                continue;
+            }
+            let rel = root_inv * n.matrix;
+            if rel.matrix2.determinant().abs() <= 1e-8 {
+                continue;
+            }
+            if !n.local.contains(rel.inverse().transform_point2(local)) {
+                continue;
+            }
+            for j in self.ancestors(&n.id) {
+                let a = &self.nodes[j];
+                if a.action() {
+                    return Some(a);
+                }
+            }
+            if n.flag("block")
+                || n.paint.bg[3] > 0.01
+                || n.paint.gradient.is_some_and(|(_, end)| end[3] > 0.01)
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+    /// Whether this tree contains any world-space (`world` / `surface`) or diegetic nodes.
+    pub fn has_spatial(&self) -> bool {
+        !self.panels.is_empty() || self.nodes.iter().any(|n| n.world_anchor.is_some())
+    }
+    /// Reproject panels (including curved diegetic strips) and `world={[x,y,z]}`
+    /// subtrees for a specific stereo eye or multi-view camera without mutating
+    /// layout or running scripts.
+    pub fn reproject_for_view(&self, vp: [f32; 16], view_logical: [f32; 2]) -> ViewProjection {
+        let [vw, vh] = view_logical;
+        let outer = Box2 {
+            x: 0.,
+            y: 0.,
+            width: vw,
+            height: vh,
+        };
+        let panels: Vec<Rc<crate::panel::Panel>> = self
+            .panels
+            .iter()
+            .map(|p| Rc::new(p.reproject(view_logical, outer, Some(vp))))
+            .collect();
+        let diegetic_bands = self
+            .diegetic
+            .as_ref()
+            .map(|d| d.bands.clone())
+            .unwrap_or_default();
+        let diegetic_visible = !diegetic_bands.is_empty()
+            && (0..diegetic_bands.len()).any(|k| panels.get(k).is_some_and(|p| p.hidden.is_none()));
+        let mat = Mat4::from_cols_array(&vp);
+        let mut nodes: Vec<ViewNode> = Vec::with_capacity(self.nodes.len());
+        for n in &self.nodes {
+            let parent_view = n.parent.map(|pi| &nodes[pi]);
+            if let Some(panel) = &n.panel {
+                let panel_vis = if panel.diegetic {
+                    diegetic_visible
+                } else {
+                    panels
+                        .get(panel.index)
+                        .is_some_and(|p| p.hidden.is_none())
+                };
+                let visible = panel_vis
+                    && n.paint.visible
+                    && n.alpha > 0.001
+                    && parent_view.is_none_or(|p| p.visible);
+                let depth = panels
+                    .get(panel.index)
+                    .and_then(|p| p.depth);
+                nodes.push(ViewNode {
+                    visible,
+                    matrix: n.matrix,
+                    clip: outer,
+                    depth,
+                });
+            } else if let Some(anchor) = n.world_anchor {
+                let p = mat * Vec3::from_array(anchor).extend(1.);
+                let projected = p.is_finite()
+                    && p.w > f32::EPSILON
+                    && p.z >= 0.
+                    && p.z <= p.w
+                    && p.x.abs() <= p.w * 1024.
+                    && p.y.abs() <= p.w * 1024.;
+                let ndc = if projected {
+                    p.truncate() / p.w
+                } else {
+                    Vec3::ZERO
+                };
+                let depth = if n.attr("depth") != Some("always") {
+                    Some(ndc.z)
+                } else {
+                    None
+                };
+                let size = n.local.size();
+                let base = Vec2::new((0.5 + ndc.x * 0.5) * vw, (0.5 - ndc.y * 0.5) * vh);
+                let scale = if let Some(m) = n.props["meters"].as_f64().filter(|_| projected) {
+                    let dx = (mat.row(0).truncate().length() * vw * 0.5 * m as f32
+                        / p.w.max(0.01))
+                        / size.x.max(1.);
+                    dx.clamp(0.01, 100.)
+                } else {
+                    1.
+                };
+                let tr = n.paint.transform;
+                let pivot = Vec2::from_array(tr.pivot) * size;
+                let mut translate = -size * 0.5;
+                for (j, (v, relative)) in tr.translate.into_iter().enumerate() {
+                    translate[j] += if relative { v * size[j] } else { v }
+                }
+                let parent_matrix =
+                    Affine2::from_scale_angle_translation(Vec2::splat(scale), 0., base);
+                let matrix = parent_matrix
+                    * Affine2::from_scale_angle_translation(
+                        Vec2::from_array(tr.scale),
+                        tr.radians,
+                        translate + pivot,
+                    )
+                    * Affine2::from_translation(-pivot);
+                let bounds = n.local.transformed(matrix);
+                let visible = projected
+                    && n.paint.visible
+                    && n.alpha > 0.001
+                    && parent_view.is_none_or(|pv| pv.visible)
+                    && bounds.intersect(outer).area() > 0.;
+                nodes.push(ViewNode {
+                    visible,
+                    matrix,
+                    clip: outer,
+                    depth,
+                });
+            } else if n.world_root {
+                let p_idx = n.parent.unwrap();
+                let p_node = &self.nodes[p_idx];
+                let pv = &nodes[p_idx];
+                let parent_matrix =
+                    pv.matrix * Affine2::from_translation(Vec2::new(0., -p_node.scroll));
+                let size = n.local.size();
+                let tr = n.paint.transform;
+                let pivot = Vec2::from_array(tr.pivot) * size;
+                let mut translate = n.layout_pos;
+                for (j, (v, relative)) in tr.translate.into_iter().enumerate() {
+                    translate[j] += if relative { v * size[j] } else { v }
+                }
+                let matrix = parent_matrix
+                    * Affine2::from_scale_angle_translation(
+                        Vec2::from_array(tr.scale),
+                        tr.radians,
+                        translate + pivot,
+                    )
+                    * Affine2::from_translation(-pivot);
+                let clip = if p_node.paint.clip {
+                    pv.clip.intersect(p_node.local.transformed(pv.matrix))
+                } else {
+                    pv.clip
+                };
+                let bounds = n.local.transformed(matrix);
+                let visible = pv.visible
+                    && n.paint.visible
+                    && n.alpha > 0.001
+                    && bounds.intersect(clip).area() > 0.;
+                nodes.push(ViewNode {
+                    visible,
+                    matrix,
+                    clip,
+                    depth: pv.depth,
+                });
+            } else {
+                nodes.push(ViewNode {
+                    visible: n.visible,
+                    matrix: n.matrix,
+                    clip: n.clip,
+                    depth: n.depth,
+                });
+            }
+        }
+        ViewProjection {
+            panels,
+            diegetic_bands,
+            nodes,
+            viewport: view_logical,
+        }
     }
     pub fn tabs(&self) -> Vec<&Node> {
         let mut nodes = self
@@ -708,6 +1000,9 @@ impl Tree {
             matrix: Affine2::IDENTITY,
             panel: None,
             panel_clip: Box2::default(),
+            world_anchor: None,
+            world_root: false,
+            layout_pos: Vec2::ZERO,
             depth: None,
             scroll: ctx.input.scroll.get(&id).copied().unwrap_or(0.),
             scroll_limit: 0.,
@@ -750,8 +1045,23 @@ impl Tree {
         time: f32,
         matrix: Option<[f32; 16]>,
     ) -> Result<()> {
+        self.resolve_with_diegetic(package, tree, input, strings, view, time, matrix, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_diegetic(
+        &mut self,
+        package: &mut Package,
+        tree: &Value,
+        input: &Interaction,
+        strings: &Fields,
+        view: Viewport,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+        diegetic: Option<&crate::panel::Diegetic>,
+    ) -> Result<()> {
         self.nodes.clear();
         self.panels.clear();
+        self.diegetic = None;
         self.lookup.clear();
         self.stack.clear();
         self.order.clear();
@@ -869,6 +1179,13 @@ impl Tree {
             width,
             height,
         };
+        if let Some(spec) = diegetic {
+            let surface = spec.build_surface(Vec2::new(width, height), screen, [width, height], matrix)?;
+            for strip in &surface.strips {
+                self.panels.push(strip.clone());
+            }
+            self.diegetic = Some(surface);
+        }
         let root = Affine2::from_translation(Vec2::new(safe[3], safe[0]));
         for i in 0..self.nodes.len() {
             let (before, after) = self.nodes.split_at_mut(i);
@@ -877,6 +1194,7 @@ impl Tree {
             let b = self.layout.layout(n.handle).map_err(failure)?;
             let size = Vec2::new(b.size.width, b.size.height);
             let pos = Vec2::new(b.location.x, b.location.y);
+            n.layout_pos = pos;
             n.local = Box2::from_min(Vec2::ZERO, size);
             let mut parent_matrix = parent.map_or(root, |p| {
                 p.matrix * Affine2::from_translation(Vec2::new(0., -p.scroll))
@@ -901,22 +1219,17 @@ impl Tree {
             }
             let mut projected = true;
             n.depth = parent.and_then(|p| p.depth);
-            if let Some(p) = parent.filter(|p| p.panel.is_some()) {
-                if n.props.get("surface").is_some() || n.props.get("world").is_some() {
-                    return Err(format!(
-                        "{} {} nested world anchors are unavailable on a surface",
-                        n.path, n.id
-                    ));
-                }
-                n.panel = p.panel.clone();
-                n.panel_clip = if popup {
-                    p.panel.as_ref().map_or(p.panel_clip, |s| s.extent())
-                } else if p.paint.clip {
-                    p.panel_clip.intersect(p.local.transformed(p.matrix))
-                } else {
-                    p.panel_clip
-                };
-            } else if n.props.get("surface").is_some() {
+            let parent_authored_surface =
+                parent.is_some_and(|p| p.panel.as_ref().is_some_and(|s| !s.diegetic));
+            if (n.props.get("surface").is_some() || n.props.get("world").is_some())
+                && parent_authored_surface
+            {
+                return Err(format!(
+                    "{} {} nested world anchors are unavailable on a surface",
+                    n.path, n.id
+                ));
+            }
+            if n.props.get("surface").is_some() {
                 let panel = Rc::new(
                     crate::panel::Panel::build(
                         &n.id,
@@ -939,6 +1252,8 @@ impl Tree {
             } else if let Some(world) = n.props.get("world") {
                 let anchor: [f32; 3] = serde_json::from_value(world.clone())
                     .map_err(|_| "world anchors need three coordinates")?;
+                n.world_anchor = Some(anchor);
+                n.world_root = true;
                 if let Some(matrix) = matrix {
                     let vp = Mat4::from_cols_array(&matrix);
                     let p = vp * Vec3::from_array(anchor).extend(1.);
@@ -959,6 +1274,8 @@ impl Tree {
                     };
                     if n.attr("depth") != Some("always") {
                         n.depth = Some(ndc.z)
+                    } else {
+                        n.depth = None
                     }
                     let base = Vec2::new((0.5 + ndc.x * 0.5) * width, (0.5 - ndc.y * 0.5) * height);
                     let scale = if let Some(m) = n.props["meters"].as_f64().filter(|_| projected) {
@@ -975,6 +1292,25 @@ impl Tree {
                 } else {
                     projected = false
                 }
+            } else if let Some(p) = parent.filter(|p| p.panel.is_some()) {
+                n.panel = p.panel.clone();
+                n.panel_clip = if popup {
+                    p.panel.as_ref().map_or(p.panel_clip, |s| s.extent())
+                } else if p.paint.clip {
+                    p.panel_clip.intersect(p.local.transformed(p.matrix))
+                } else {
+                    p.panel_clip
+                };
+            } else if parent.is_none()
+                && let Some(d) = &self.diegetic
+            {
+                let primary = d.primary();
+                projected = d.any_visible() || matrix.is_none();
+                n.depth = primary.depth;
+                n.panel_clip = screen;
+                n.panel = Some(primary);
+            } else if parent.is_some_and(|p| p.world_root) {
+                n.world_root = true;
             }
             if let Some(p) = parent.filter(|_| {
                 popup && n.style.get("top").is_some_and(|v| v == "100%")
@@ -1001,10 +1337,28 @@ impl Tree {
                 n.matrix.translation = (n.matrix.translation * scale).round() / scale;
             }
             n.bounds = if let Some(panel) = &n.panel {
-                n.clip = n
-                    .clip
-                    .intersect(panel.bounds(n.panel_clip, Affine2::IDENTITY));
-                panel.bounds(n.local, n.matrix)
+                if panel.diegetic && matrix.is_none() {
+                    n.local.transformed(n.matrix)
+                } else if panel.diegetic
+                    && let Some(d) = &self.diegetic
+                    && d.strips.len() > 1
+                {
+                    let cx = n.matrix.transform_point2(n.local.center()).x;
+                    let strip = d
+                        .bands
+                        .iter()
+                        .position(|b| cx >= b[0] && cx <= b[1])
+                        .and_then(|k| d.strips.get(k))
+                        .filter(|s| s.hidden.is_none())
+                        .or_else(|| d.strips.iter().find(|s| s.hidden.is_none()))
+                        .unwrap_or(panel);
+                    strip.bounds(n.local, n.matrix)
+                } else {
+                    n.clip = n
+                        .clip
+                        .intersect(panel.bounds(n.panel_clip, Affine2::IDENTITY));
+                    panel.bounds(n.local, n.matrix)
+                }
             } else {
                 n.local.transformed(n.matrix)
             };
@@ -1195,7 +1549,9 @@ impl Tree {
             rows.push(row);
         }
         json!({"backend":"rust-taffy","viewport":self.viewport,"stack":self.stack.iter().filter(|i|self.nodes[**i].visible).map(|i|&self.nodes[*i].id).collect::<Vec<_>>(),
-        "focus":input.focus,"capture":input.capture,"contacts":input.contacts,"hover":input.hover,"drag":input.drag,"total":nodes.len(),"rows":rows,"start":start,
+        "focus":input.focus,"capture":input.capture,"contacts":input.contacts,"hover":input.hover,"drag":input.drag,"rayHit":input.ray_hit,
+        "diegetic":self.diegetic.as_ref().map(|d|json!({"center":d.spec.center,"orientation":d.spec.orientation,"width":d.spec.width,"height":d.spec.height,"curvatureRadius":d.radius,"segments":d.strips.len(),"depth":d.spec.depth})),
+        "total":nodes.len(),"rows":rows,"start":start,
         "next":(nodes.len()>start+limit).then_some(start+limit),"tabOrder":self.tabs().iter().map(|n|&n.id).collect::<Vec<_>>(),
         "readingOrder":semantics.iter().map(|v|&v["id"]).collect::<Vec<_>>(),"changedBoxes":self.updated,"timeMs":self.time})
     }

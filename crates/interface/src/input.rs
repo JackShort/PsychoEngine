@@ -6,6 +6,13 @@ use super::{
     *,
 };
 use glam::Vec2;
+#[derive(Clone, Debug)]
+pub enum RoutePoint {
+    Screen(Vec2),
+    Panel { panel_id: String, local: Vec2 },
+    WorldNode { root_id: String, local: Vec2 },
+    Miss,
+}
 #[derive(Clone, Default)]
 pub struct Router {
     pub input: Interaction,
@@ -52,12 +59,17 @@ impl Router {
         self.input.selections.insert(id.into(), selection);
         self.send(t, id, "selection", e, json!(selection));
     }
-    fn place(&mut self, t: &Tree, e: &Value, n: &Node, p: Vec2, extend: bool) {
+    fn place(&mut self, t: &Tree, e: &Value, n: &Node, p: Vec2, extend: bool, is_local: bool) {
         let Some(field) = &n.field else { return };
         if n.id != self.input.focus || n.flag("draggable") {
             return;
         }
-        if let Some((caret, upstream)) = field.hit(n, p) {
+        let hit = if is_local {
+            field.hit_local(n, p)
+        } else {
+            field.hit(n, p)
+        };
+        if let Some((caret, upstream)) = hit {
             let current = self
                 .input
                 .selections
@@ -503,16 +515,23 @@ impl Router {
         if let Some(change) = n.toggled() {
             self.send(t, id, "change", e, change)
         }
-        self.send(
-            t,
-            id,
-            "press",
-            e,
-            json!({"button":e["button"],"pointer":self.input.pointer,"pointerId":e["id"],"device":e["device"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],"shift":e["shift"],"control":e["control"]}),
-        );
+        let mut detail = json!({"button":e["button"],"pointer":self.input.pointer,"pointerId":e["id"],"device":e["device"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],"shift":e["shift"],"control":e["control"]});
+        if !e["hand"].is_null() {
+            detail["hand"] = e["hand"].clone();
+        }
+        self.send(t, id, "press", e, detail);
         Ok(())
     }
     pub fn route(&mut self, t: &Tree, e: &Value, hot: &Fields) -> Result<bool> {
+        self.route_point(t, e, hot, None)
+    }
+    pub fn route_point(
+        &mut self,
+        t: &Tree,
+        e: &Value,
+        hot: &Fields,
+        point_override: Option<RoutePoint>,
+    ) -> Result<bool> {
         if self.events.len() > 256 {
             return Err("too many pending UI events".into());
         }
@@ -725,22 +744,60 @@ impl Router {
                 let id = if !node.is_empty() {
                     node.to_string()
                 } else {
-                    let p = Vec2::new(coord(e, "x")?, coord(e, "y")?) / t.viewport.scale;
-                    t.order
-                        .iter()
-                        .rev()
-                        .map(|i| &t.nodes[*i])
-                        .find(|n| n.paint.scrollable && n.hit(p) && t.in_scope(n))
-                        .map(|n| n.id.clone())
-                        .unwrap_or_default()
+                    match &point_override {
+                        Some(RoutePoint::Panel { panel_id, local }) => t
+                            .scrollable_on_panel(panel_id, *local)
+                            .map(|n| n.id.clone())
+                            .unwrap_or_default(),
+                        Some(RoutePoint::WorldNode { .. } | RoutePoint::Miss) => String::new(),
+                        Some(RoutePoint::Screen(p)) => t
+                            .order
+                            .iter()
+                            .rev()
+                            .map(|i| &t.nodes[*i])
+                            .find(|n| n.paint.scrollable && n.hit(*p) && t.in_scope(n))
+                            .map(|n| n.id.clone())
+                            .unwrap_or_default(),
+                        None => {
+                            let p = Vec2::new(coord(e, "x")?, coord(e, "y")?) / t.viewport.scale;
+                            t.order
+                                .iter()
+                                .rev()
+                                .map(|i| &t.nodes[*i])
+                                .find(|n| n.paint.scrollable && n.hit(p) && t.in_scope(n))
+                                .map(|n| n.id.clone())
+                                .unwrap_or_default()
+                        }
+                    }
                 };
                 let Some(n) = t.get(&id).filter(|n| n.paint.scrollable && t.in_scope(n)) else {
-                    let p = Vec2::new(coord(e, "x")?, coord(e, "y")?) / t.viewport.scale;
-                    let Some(hit) =
-                        t.order.iter().rev().map(|&i| &t.nodes[i]).find(|n| {
-                            n.props.get("onWheel").is_some() && n.hit(p) && t.in_scope(n)
-                        })
-                    else {
+                    let (p, hit) = match &point_override {
+                        Some(RoutePoint::Panel { panel_id, local }) => {
+                            (*local, t.wheel_on_panel(panel_id, *local))
+                        }
+                        Some(RoutePoint::WorldNode { root_id, local }) => (
+                            *local,
+                            t.target_in_world_node(root_id, *local)
+                                .filter(|n| n.props.get("onWheel").is_some()),
+                        ),
+                        Some(RoutePoint::Miss) => return Ok(false),
+                        Some(RoutePoint::Screen(p)) => (
+                            *p,
+                            t.order.iter().rev().map(|&i| &t.nodes[i]).find(|n| {
+                                n.props.get("onWheel").is_some() && n.hit(*p) && t.in_scope(n)
+                            }),
+                        ),
+                        None => {
+                            let p = Vec2::new(coord(e, "x")?, coord(e, "y")?) / t.viewport.scale;
+                            (
+                                p,
+                                t.order.iter().rev().map(|&i| &t.nodes[i]).find(|n| {
+                                    n.props.get("onWheel").is_some() && n.hit(p) && t.in_scope(n)
+                                }),
+                            )
+                        }
+                    };
+                    let Some(hit) = hit else {
                         return Ok(false);
                     };
                     self.send(t,&hit.id,"wheel",e,json!({"point":p.to_array(),"delta":coord(e,"delta")?,"world":e["world"],"surface":e["surface"],"ray":e["ray"]}));
@@ -757,12 +814,25 @@ impl Router {
             "pointerdown" | "pointerup" | "pointermove" | "touchstart" | "touchend"
             | "touchmove" => {
                 let contact = Self::pointer(e)?;
-                let p = Vec2::new(coord(e, "x")?, coord(e, "y")?) / t.viewport.scale;
+                let (p, resolved_target, is_local) = match &point_override {
+                    Some(RoutePoint::Panel { panel_id, local }) => {
+                        (*local, t.target_on_panel(panel_id, *local), true)
+                    }
+                    Some(RoutePoint::WorldNode { root_id, local }) => {
+                        (*local, t.target_in_world_node(root_id, *local), true)
+                    }
+                    Some(RoutePoint::Miss) => (Vec2::ZERO, None, true),
+                    Some(RoutePoint::Screen(pt)) => (*pt, t.target(*pt), false),
+                    None => {
+                        let pt = Vec2::new(coord(e, "x")?, coord(e, "y")?) / t.viewport.scale;
+                        (pt, t.target(pt), false)
+                    }
+                };
                 self.input.pointer = p.to_array();
                 let target = if e["terrainBlocked"] == true {
                     None
                 } else {
-                    t.target(p)
+                    resolved_target
                 };
                 let id = target.map_or("", |n| n.id.as_str());
                 consumed = target.is_some_and(|n| n.action() || n.flag("block"))
@@ -795,8 +865,11 @@ impl Router {
                         self.choose_hover(n)
                     }
                 }
-                let point = json!({"point":p.to_array(),"hit":id,"button":e["button"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],
+                let mut point = json!({"point":p.to_array(),"hit":id,"button":e["button"],"world":e["world"],"surface":e["surface"],"ray":e["ray"],
                     "shift":e["shift"],"control":e["control"],"device":e["device"],"pointer":e["id"]});
+                if !e["hand"].is_null() {
+                    point["hand"] = e["hand"].clone();
+                }
                 if matches!(kind, "pointerdown" | "touchstart") {
                     // A press takes over from the keyboard: what it carried goes back.
                     self.carry_cancel(t, e);
@@ -810,7 +883,7 @@ impl Router {
                         }
                         if n.focusable {
                             self.focus(t, id, e)?;
-                            self.place(t, e, n, p, e["shift"] == true);
+                            self.place(t, e, n, p, e["shift"] == true, is_local);
                         }
                         self.input.contacts.insert(
                             contact.clone(),
@@ -822,14 +895,19 @@ impl Router {
                             },
                         );
                         self.primary(&contact);
-                        if let Some(change) = n.range_at(p) {
+                        let range = if is_local {
+                            n.range_at_local(p)
+                        } else {
+                            n.range_at(p)
+                        };
+                        if let Some(change) = range {
                             self.send(t, id, "change", e, change)
                         }
                         self.send(t, id, "pointerDown", e, point)
                     }
                 } else if matches!(kind, "pointerup" | "touchend") {
                     // A lift far from the press is a drag even with no move between.
-                    self.drag_move(t, e, &contact, p, id);
+                    self.drag_move(t, e, &contact, p, id, is_local);
                     if let Some(Contact {
                         target: from,
                         drag,
@@ -841,7 +919,7 @@ impl Router {
                         self.send(t, &from, "pointerUp", e, point.clone());
                         if drag && moved {
                             // A drag never also presses what it started on.
-                            self.drag_release(t, e, &from, p, id)
+                            self.drag_release(t, e, &from, p, id, is_local)
                         } else if from == id {
                             self.press(t, id, e)?
                         }
@@ -850,18 +928,28 @@ impl Router {
                     let id = source.target.clone();
                     self.primary(&contact);
                     if let Some(n) = t.get(&id) {
-                        self.place(t, e, n, p, true);
+                        self.place(t, e, n, p, true, is_local);
                     }
-                    if let Some(change) = t.get(&id).and_then(|n| n.range_at(p)) {
+                    let range = t.get(&id).and_then(|n| {
+                        if is_local {
+                            n.range_at_local(p)
+                        } else {
+                            n.range_at(p)
+                        }
+                    });
+                    if let Some(change) = range {
                         self.send(t, &id, "change", e, change)
                     }
                     let hit = point["hit"].as_str().unwrap_or("").to_owned();
-                    self.drag_move(t, e, &contact, p, &hit);
+                    self.drag_move(t, e, &contact, p, &hit, is_local);
                     self.send(t, &id, "drag", e, point)
                 }
             }
             "pointercancel" | "touchcancel" => {
                 let id = Self::pointer(e)?;
+                if e["device"].as_str().is_some_and(|d| d.starts_with("xr-")) {
+                    self.input.ray_hit = None;
+                }
                 if let Some(c) = self.input.contacts.remove(&id) {
                     self.primary("");
                     self.send(t, &c.target, "cancel", e, json!({"pointer":id}));
@@ -876,6 +964,7 @@ impl Router {
         Ok(consumed)
     }
     fn cancel(&mut self, t: &Tree, e: &Value) {
+        self.input.ray_hit = None;
         let contacts = std::mem::take(&mut self.input.contacts);
         self.primary("");
         self.input.composing.clear();

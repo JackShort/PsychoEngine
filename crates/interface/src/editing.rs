@@ -640,6 +640,12 @@ impl Field {
         } else {
             p
         };
+        self.hit_local(node, point)
+    }
+    pub fn hit_local(&self, node: &Node, point: Vec2) -> Option<(usize, bool)> {
+        if self.composing() || node.matrix.matrix2.determinant().abs() <= 1e-8 {
+            return None;
+        }
         let local = node.matrix.inverse().transform_point2(point);
         let k = if self.multiline {
             self.rows.iter().rposition(|r| r.y <= local.y).unwrap_or(0)

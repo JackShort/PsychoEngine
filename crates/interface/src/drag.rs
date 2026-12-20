@@ -24,8 +24,10 @@ impl Node {
         }
     }
     /// A screen point as a 0..1 position inside this element.
-    fn fraction(&self, p: Vec2) -> Option<[f32; 2]> {
-        let point = if let Some(panel) = &self.panel {
+    fn fraction(&self, p: Vec2, is_local: bool) -> Option<[f32; 2]> {
+        let point = if is_local {
+            p
+        } else if let Some(panel) = &self.panel {
             panel.unproject(p)?
         } else {
             p
@@ -73,6 +75,11 @@ impl Tree {
     }
 }
 fn means(e: &Value) -> &'static str {
+    if let Some(dev) = e["device"].as_str()
+        && dev.starts_with("xr-")
+    {
+        return "xr";
+    }
     match e["type"].as_str().unwrap_or("") {
         "gamepad" => "gamepad",
         "key" | "keydown" => "keyboard",
@@ -81,31 +88,31 @@ fn means(e: &Value) -> &'static str {
     }
 }
 impl Router {
-    fn drag_detail(&self, t: &Tree, e: &Value, from: &str, to: Option<&Node>, p: Vec2) -> Value {
+    fn drag_detail(&self, t: &Tree, e: &Value, from: &str, to: Option<&Node>, p: Vec2, is_local: bool) -> Value {
         let source = t.get(from);
         let data = source.map_or(Value::Null, |n| {
             n.props.get("dragData").unwrap_or(&n.props["value"]).clone()
         });
         json!({"from":from,"to":to.map(|n| &n.id),"kind":source.and_then(|n| n.attr("dragKind")),"data":data,
-            "point":p.to_array(),"fraction":to.and_then(|n| n.fraction(p)),"input":means(e),
+            "point":p.to_array(),"fraction":to.and_then(|n| n.fraction(p, is_local)),"input":means(e),
             "pointer":e["id"],"surface":e["surface"],"world":e["world"]})
     }
-    fn hover_drop(&mut self, t: &Tree, e: &Value, from: &str, over: Option<&Node>, p: Vec2) {
+    fn hover_drop(&mut self, t: &Tree, e: &Value, from: &str, over: Option<&Node>, p: Vec2, is_local: bool) {
         let id = over.map_or("", |n| n.id.as_str());
         if self.input.over == id {
             return;
         }
         let old = std::mem::replace(&mut self.input.over, id.to_owned());
         if t.get(&old).is_some() {
-            self.send(t, &old, "dragleave", e, self.drag_detail(t, e, from, None, p))
+            self.send(t, &old, "dragleave", e, self.drag_detail(t, e, from, None, p, is_local))
         }
         if let Some(n) = over {
-            self.send(t, &n.id, "dragenter", e, self.drag_detail(t, e, from, Some(n), p))
+            self.send(t, &n.id, "dragenter", e, self.drag_detail(t, e, from, Some(n), p, is_local))
         }
     }
     /// A contact on a draggable moved or lifted at `p`. Starts the drag once
     /// it has travelled far enough and tracks what lies under it.
-    pub(crate) fn drag_move(&mut self, t: &Tree, e: &Value, contact: &str, p: Vec2, hit: &str) {
+    pub(crate) fn drag_move(&mut self, t: &Tree, e: &Value, contact: &str, p: Vec2, hit: &str, is_local: bool) {
         let Some(c) = self.input.contacts.get_mut(contact).filter(|c| c.drag) else {
             return;
         };
@@ -122,18 +129,18 @@ impl Router {
                 let carried = std::mem::take(&mut self.input.carry);
                 self.send(t, &carried, "dragend", e, json!({"from":carried,"dropped":false,"input":means(e)}));
             }
-            self.send(t, &from, "dragstart", e, self.drag_detail(t, e, &from, None, p));
+            self.send(t, &from, "dragstart", e, self.drag_detail(t, e, &from, None, p, is_local));
         }
-        self.hover_drop(t, e, &from, t.drop_at(&from, hit), p)
+        self.hover_drop(t, e, &from, t.drop_at(&from, hit), p, is_local)
     }
     /// The contact that dragged `from` lifted over `hit`.
-    pub(crate) fn drag_release(&mut self, t: &Tree, e: &Value, from: &str, p: Vec2, hit: &str) {
+    pub(crate) fn drag_release(&mut self, t: &Tree, e: &Value, from: &str, p: Vec2, hit: &str, is_local: bool) {
         let dest = t.drop_at(from, hit);
-        self.finish(t, e, from, dest, p)
+        self.finish(t, e, from, dest, p, is_local)
     }
-    fn finish(&mut self, t: &Tree, e: &Value, from: &str, dest: Option<&Node>, p: Vec2) {
+    fn finish(&mut self, t: &Tree, e: &Value, from: &str, dest: Option<&Node>, p: Vec2, is_local: bool) {
         self.input.over.clear();
-        let detail = self.drag_detail(t, e, from, dest, p);
+        let detail = self.drag_detail(t, e, from, dest, p, is_local);
         if let Some(n) = dest {
             self.send(t, &n.id, "drop", e, detail)
         } else {
@@ -182,7 +189,7 @@ impl Router {
         let p = t
             .get(&self.input.focus)
             .map_or(Vec2::ZERO, |n| n.bounds.intersect(n.clip).center());
-        self.hover_drop(t, e, &from, over, p)
+        self.hover_drop(t, e, &from, over, p, false)
     }
     /// Keys that pick up, drop and cancel. `None` leaves the key alone, so
     /// focus moves as usual while an item is carried.
@@ -202,7 +209,7 @@ impl Router {
                             .map_or(Vec2::ZERO, |n| n.bounds.intersect(n.clip).center());
                         self.input.carry.clear();
                         self.primary("");
-                        self.finish(t, e, &from, dest, p)
+                        self.finish(t, e, &from, dest, p, false)
                     } else if focus == from {
                         // Pressing the item where it came from puts it back.
                         self.carry_cancel(t, e)
@@ -225,7 +232,7 @@ impl Router {
         self.input.carry = from.clone();
         self.primary("");
         let p = n.bounds.intersect(n.clip).center();
-        self.send(t, &from, "dragstart", e, self.drag_detail(t, e, &from, None, p));
+        self.send(t, &from, "dragstart", e, self.drag_detail(t, e, &from, None, p, false));
         Some(true)
     }
     pub(crate) fn drag_reconcile(&mut self, tree: &Tree) {
