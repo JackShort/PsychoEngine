@@ -35,14 +35,18 @@ The eleven domain packages below (part of the [catalog](CATALOG.md)'s fourteen f
 
 The `harbour` group in [compositions.json](compositions.json) exercises multi-package installation, export, seek and restore against the generated archives in a blank project.
 
-## Register the official registry
+## Register the official registry vs. source checkout default
 
-Register the engine-pinned official first-party registry (`github:JackShort/PsychoEngine`, verified against the commit and canonical `index.json` SHA-256 built into the engine) with one flag plus explicit `--online` (or `--mirror DIR` offline):
+When running `./pe` directly from a source checkout, `plugin search`, `plugin inspect`, `plugin install` and `plugin update` automatically prefer the checkout's local `plugins/` directory (registry `checkout`; also explicit via `--local` or `--registry checkout`). First-party manifests declare `"engine": ">=0.1.0, <1.0.0"` (and `plugin create` scaffolds `>=<version>, <1.0.0`) so plugins remain compatible across `0.x` engine releases without hitting a `<0.3.0` cliff. Existing projects remain strictly pinned to their `game.packageLock` SHA-256 and permissions until updated via `plugin.package.update`.
+
+Check local checkout freshness with `./pe doctor` (`checkout.pluginsStale`, `checkout.stalePlugins`, `checkout.officialPinStale`) and rebuild/re-stage stale local plugins with `./scripts/build.sh --plugins`.
+
+To test against or use the engine-pinned official first-party registry (`github:JackShort/PsychoEngine`, verified against the commit and canonical `index.json` SHA-256 built into `catalog::OFFICIAL`), register it with `--official --online` (or `--mirror DIR` offline) and pass `--registry official` when running inside a source checkout (installed releases use `official` by default):
 
 ```sh
 "$ENGINE" registry add --official --online --key official-1
-"$ENGINE" plugin search ocean
-"$ENGINE" plugin inspect ocean
+"$ENGINE" plugin search ocean --registry official
+"$ENGINE" plugin inspect ocean --registry official
 ```
 
 `--official` defaults the registry ID to `official` (or pass a custom ID before `--official`), requires explicit `--online` or `--mirror`, and rejects conflicting `--source`, `--commit`, `--sha256`, `--prefix` or `--layout` overrides. Works without GitHub CLI sign-in via bounded public HTTPS fallback, or uses an authenticated `gh` session when available. In MCP or Psychoscript, pass `{"official": true, "online": true, "requestKey": "official-1"}` to `registry.add`.
@@ -137,13 +141,33 @@ ENGINE_HOME="$PWD" ENGINE_BINARY="$PWD/target/release/engine" ./scripts/verify-p
 
 Each release has a unique tag such as `phase-v1.2.0`. The committed [index](index.json) retains historical release metadata. The current source catalog describes the versions available in this checkout. Historical archives belong to their individual GitHub releases. An offline snapshot needs the corresponding ZIP for every indexed row. A fresh partial CI staging folder contains the tested packages and their complete dependency closures.
 
-The maintainer command below prepares an offline plan from the reviewed archive and the exact index. Supply a real 40-character lowercase commit hash for the reviewed release revision.
+## Publish plugins with the unified release CLI
+
+Use `./scripts/release.sh` to validate, catalog, upload and pin first-party plugins in one verified workflow (always rehearse with `--dry-run` first — dry runs make zero Git commits, zero pushes, zero GitHub uploads and zero edits to tracked files):
 
 ```sh
-python3 -B tools/release.py --folder out --id phase --version 1.2.0 \
+# Dry-run all changed/unpublished plugins or one plugin ID
+./scripts/release.sh plugins --dry-run
+./scripts/release.sh plugin --id ocean --dry-run
+
+# Publish all unpublished plugins (or one plugin), upload archives, and pin catalog::OFFICIAL
+./scripts/release.sh plugins
+./scripts/release.sh plugin --id ocean
+
+# Publish pending plugins + pin catalog::OFFICIAL, then build, sign and publish the engine release
+./scripts/release.sh all --bump minor --dry-run
+./scripts/release.sh all --bump minor
+```
+
+Each plugin release keeps its own immutable `<id>-v<version>` tag and `<id>-<version>.zip` archive (with `--latest=false` so plugin tags never displace engine releases). After `tools/release.py --upload` publishes every missing archive for the pushed catalog commit, `release.sh` updates `OFFICIAL.commit` and `OFFICIAL.sha256` in `crates/engine/src/packages/catalog.rs`, runs `cargo test --locked -p engine --lib packages::tests`, and commits that pin update. See [the distribution guide](docs/distribution.md) for full details.
+
+The lower-level offline plan helper remains available directly as well:
+
+```sh
+python3 -B tools/release.py --folder out --id phase --version 1.2.2 \
   --repository JackShort/PsychoEngine --commit "$COMMIT"
 ```
 
-By default this reads only local files. Publication requires separate authority, repository access, an already committed identical index and explicit `--upload`. The uploader verifies the pinned remote index, rechecks the staged ZIP and uses the GitHub CLI to create one release and its checksum. It has no overwrite, push or deletion operation. CI never calls it. Promote a registry commit for consumers only after all indexed archives are available.
+By default `tools/release.py` reads only local files. Publication requires separate authority, repository access, an already committed identical index and explicit `--upload`. The uploader verifies the pinned remote index, rechecks the staged ZIP and uses the GitHub CLI to create one release and its checksum. It has no overwrite, push or deletion operation. CI never calls it. Promote a registry commit for consumers only after all indexed archives are available.
 
 This source tree was prepared and tested locally. No release or checkout was uploaded by these checks.

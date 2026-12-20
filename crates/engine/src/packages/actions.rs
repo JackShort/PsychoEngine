@@ -53,6 +53,7 @@ pub fn inspect(vault: &Vault, service: &Service, a: &Value, lock: &Lock) -> Resu
             Some(resolve::origin(&b.release, None)?),
         )
     } else if a.opt("registry").is_none()
+        && !a.flag("local")
         && version.is_none()
         && a.opt("sha256").is_none()
         && let Some(pin) = pin
@@ -60,7 +61,7 @@ pub fn inspect(vault: &Vault, service: &Service, a: &Value, lock: &Lock) -> Resu
         fetched = vault.load(&pin.sha256)?;
         (&fetched, pin.registry.clone(), pin.source.clone())
     } else {
-        let pool = Pool::registry(vault, a.opt("registry"))?;
+        let pool = Pool::for_request(vault, service, a, None)?;
         let candidate = pool.find(id, version.unwrap_or("*"), a.opt("sha256"))?;
         fetched = candidate.open(vault)?;
         (
@@ -125,6 +126,7 @@ fn pinned(vault: &Vault, lock: &Lock, root: Option<&str>) -> Result<(Pool, Reque
 }
 fn resolve_target(
     vault: &Vault,
+    service: &Service,
     a: &Value,
     old: &Lock,
     local: Option<&Bundle>,
@@ -133,6 +135,7 @@ fn resolve_target(
     let fresh = matches!(verb, "test" | "publish");
     if verb == "test"
         && local.is_none()
+        && !a.flag("local")
         && a.opt("registry").is_none()
         && a.opt("version").is_none()
         && a.opt("sha256").is_none()
@@ -146,16 +149,24 @@ fn resolve_target(
             _ => {}
         }
     }
+    ensure!(
+        !(local.is_some() && a.flag("local")),
+        "use either path or local:true"
+    );
     let mut req = if fresh {
         Request::default()
     } else {
         Request::installed(old.clone())
     };
-    let mut pool = Pool::registry(vault, a.opt("registry"))?;
-    pool.carry(vault, &req.previous)?;
+    let mut pool = Pool::for_request(vault, service, a, Some(&req.previous))?;
+    let selected_registry = if a.flag("local") {
+        Some(catalog::CHECKOUT_ID)
+    } else {
+        a.opt("registry")
+    };
     if verb == "update" && local.is_none() && a.opt("id").is_none() {
         ensure!(!req.roots.is_empty(), "no installed packages");
-        if let Some(source) = a.opt("registry") {
+        if let Some(source) = selected_registry {
             ensure!(
                 req.roots.keys().all(|id| old[id].registry == source),
                 "specify a direct package from the selected registry"
@@ -170,7 +181,7 @@ fn resolve_target(
     }
     let (id, range) = select(a, local)?;
     if local.is_none()
-        && let Some(registry) = a.opt("registry")
+        && let Some(registry) = selected_registry
     {
         ensure!(
             old.get(id).is_none_or(|p| p.registry == registry) || fresh,
@@ -198,7 +209,7 @@ fn resolve_target(
     }
     if a.flag("fromGlobal") {
         ensure!(
-            local.is_none() && a.get("registry").is_none() && !a.flag("global"),
+            local.is_none() && a.get("registry").is_none() && !a.flag("local") && !a.flag("global"),
             "choose a project and one source"
         );
         let global = resolve::closure(&vault.lock(None)?, id)?;
@@ -242,6 +253,7 @@ pub fn test(
     let local = source(service, a)?;
     let (pool, req) = resolve_target(
         vault,
+        service,
         a,
         lock,
         local.as_ref(),
@@ -305,7 +317,7 @@ pub fn change(
             pinned(vault, lock, None)?
         } else {
             let local = source(service, a)?;
-            resolve_target(vault, a, &old, local.as_ref(), verb)?
+            resolve_target(vault, service, a, &old, local.as_ref(), verb)?
         };
         let plan = pool.solve(&req)?;
         budgets.retain(|id, _| plan.picks.contains_key(id));

@@ -162,9 +162,14 @@ impl Release {
         );
         Ok(())
     }
+    pub fn compatible_with(&self, engine_version: &str) -> bool {
+        Version::parse(engine_version)
+            .ok()
+            .and_then(|v| requirement(&self.engine).ok().map(|req| req.matches(&v)))
+            .unwrap_or(false)
+    }
     pub fn compatible(&self) -> bool {
-        requirement(&self.engine)
-            .is_ok_and(|req| req.matches(&Version::parse(env!("CARGO_PKG_VERSION")).unwrap()))
+        self.compatible_with(crate::VERSION)
     }
 }
 

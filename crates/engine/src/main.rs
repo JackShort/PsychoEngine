@@ -80,7 +80,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         *op="api".to_owned();
         ensure!(raw[1..].iter().all(|s|matches!(s.as_str(),"--pretty"|"--json")),"use pe api [--pretty]");
         *pretty=raw.iter().any(|s|s=="--pretty");
-        return Ok(Some(json!({"schema":&*registry::DIGEST,"engine":env!("CARGO_PKG_VERSION"),
+        return Ok(Some(json!({"schema":&*registry::DIGEST,"engine":engine::VERSION,
             "commands":registry::COMMANDS.iter().map(registry::Command::describe).collect::<Vec<_>>(),
             "declarations":registry::types(),"topics":registry::guide("start")?["sections"],"playerCache":pack::WIRE_FORMAT})))
     }
@@ -124,7 +124,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     let mut client=Client{service:Service::local(),socket:env::var_os("ENGINE_SOCKET").map(PathBuf::from)};
     let parsed=match registry::parse_cli(raw,op,pretty)?{
         registry::CliAction::Help=>{print!("{HELP}");return Ok(None)}
-        registry::CliAction::Version=>return Ok(Some(json!({"engine":env!("CARGO_PKG_VERSION"),"api":world::ENGINE_API,"schema":&*registry::DIGEST}))),
+        registry::CliAction::Version=>return Ok(Some(json!({"engine":engine::VERSION,"api":world::ENGINE_API,"schema":&*registry::DIGEST}))),
         registry::CliAction::Run(run)=>run,
     };
     if let Some(scope)=parsed.scope{client.service.scope=Some(scope);}

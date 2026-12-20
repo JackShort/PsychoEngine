@@ -80,7 +80,7 @@ impl Service{
         let mut out=db.new_session(&self.actor,a,&self.allowed)?;
         let sid=out.text("session")?.to_string();
         let link=project::local(&self.sessions()?,&format!("{sid}.json"))?;
-        project::save_json(link,&json!({"project":root,"actor":self.actor,"engineVersion":env!("CARGO_PKG_VERSION")}))?;
+        project::save_json(link,&json!({"project":root,"actor":self.actor,"engineVersion":crate::VERSION}))?;
         out["project"]=json!(root);out["schemaDigest"]=json!(&*registry::DIGEST);
         Ok(out)
     }
@@ -140,7 +140,7 @@ impl Service{
                 return Ok(out)
             }
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
-            "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":env!("CARGO_PKG_VERSION"),
+            "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
                 "protocol":world::ENGINE_API,"commands":registry::COMMANDS.len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
                 "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"groups":world::MAX_GROUPS,"members":world::MAX_SOLDIERS,"ticks":world::MAX_TICKS,"networkSeats":crate::network::MAX_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
