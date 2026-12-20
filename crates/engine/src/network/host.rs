@@ -23,6 +23,8 @@ pub enum HostRequest {
     },
     Invalid,
 }
+pub(super) const BINARY_DELTA_MIME: &str = "application/x-pe-delta-b1";
+
 pub struct HostReply {
     pub status: u16,
     pub content_type: &'static str,
@@ -34,6 +36,13 @@ impl HostReply {
             status,
             content_type: "application/json",
             body: value.to_string().into_bytes().into(),
+        }
+    }
+    pub(super) fn binary(bytes: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            content_type: BINARY_DELTA_MIME,
+            body: bytes.into(),
         }
     }
     fn invalid() -> Self {
@@ -98,6 +107,8 @@ pub(super) struct Invitation {
     pub(super) synced_clock: Option<Value>,
     #[serde(skip)]
     pub(super) synced_roster_rev: Option<u64>,
+    #[serde(skip)]
+    pub(super) binary_delta: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Startup {
@@ -327,6 +338,7 @@ fn settings(
             synced_tick: None,
             synced_clock: None,
             synced_roster_rev: None,
+            binary_delta: false,
         });
     }
     let init = Startup {
@@ -519,13 +531,29 @@ fn peer_message<T: HostTransport>(
                     "incompatible build handshake"
                 );
             }
+            if let Some(bin) = data.get("binaryDelta").and_then(Value::as_bool) {
+                seat.binary_delta = bin;
+            }
             let after = data
                 .get("after")
                 .map(|_| data.int("after", 0))
                 .transpose()?;
-            let mut result = n
-                .room
-                .sync(&seat.client, generation, after, data.opt("digest"))?;
+            let mut result = if n.room.config.mode == ReplicationMode::Projected {
+                let json = n
+                    .room
+                    .sync_projected(&seat.client, generation, after, data.opt("digest"), None)?
+                    .json;
+                if seat.binary_delta
+                    && let Ok(p) = n.room.peer_mut(&seat.client)
+                {
+                    p.projection.known_names.clear();
+                    p.projection.sent_baselines.clear();
+                }
+                json
+            } else {
+                n.room
+                    .sync(&seat.client, generation, after, data.opt("digest"))?
+            };
             let clock = pace::status(&db.sql, &n.id)?;
             result["clock"] = clock.clone();
             result["network"] = json!(n.id);
@@ -634,13 +662,15 @@ fn clock_phase(clock: &Value) -> [&Value; 4] {
 
 fn push_updates<T: HostTransport>(
     db: &Db,
-    network: &Network,
+    network: &mut Network,
     seats: &mut [Invitation],
     lobby: &mut lobby::Lobby,
     adapter: &mut T,
 ) -> Result<()> {
     lobby.sync_live_state(network, seats, adapter);
     let clock = pace::status(&db.sql, &network.id)?;
+    let projected = network.room.config.mode == ReplicationMode::Projected;
+    let network_id = network.id.clone();
     for seat in seats.iter_mut() {
         let Some(last) = seat.synced_tick else {
             continue;
@@ -648,30 +678,72 @@ fn push_updates<T: HostTransport>(
         if !adapter.has_subscriber(&seat.key) {
             continue;
         }
-        let Ok(peer) = network.room.peer(&seat.client) else {
-            continue;
+        let confirmed = {
+            let Ok(peer) = network.room.peer(&seat.client) else {
+                continue;
+            };
+            if peer.status.is_some() || peer.generation != seat.generation {
+                continue;
+            }
+            if projected {
+                network.room.tick()
+            } else {
+                peer.confirmed_tick()
+            }
         };
-        if peer.status.is_some() || peer.generation != seat.generation {
-            continue;
-        }
-        let confirmed = peer.confirmed.state.tick;
         let clock_changed = seat.synced_clock.as_ref() != Some(&clock);
         if confirmed <= last && !clock_changed {
             continue;
         }
-        let Ok(mut delta) = network
-            .room
-            .sync(&seat.client, seat.generation, Some(last), None)
-        else {
-            continue;
-        };
-        delta["clock"] = clock.clone();
-        delta["network"] = json!(network.id);
         // A delta that also reports a clock starting, stopping or ending
         // goes reliably: it may be the last one for a while, and nothing
         // later would reveal its loss.
-        let reply = HostReply::json(200, delta);
         let turned = seat.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
+        let reply = if projected {
+            let Ok(mut pkt) = network.room.sync_projected(
+                &seat.client,
+                seat.generation,
+                Some(last),
+                None,
+                Some(clock.clone()),
+            ) else {
+                continue;
+            };
+            if seat.binary_delta
+                && let Ok(bytes) = codec::encode_delta(&pkt.binary)
+            {
+                HostReply::binary(bytes)
+            } else {
+                pkt.json["clock"] = clock.clone();
+                pkt.json["network"] = json!(network_id);
+                HostReply::json(200, pkt.json)
+            }
+        } else {
+            let binary_reply = if seat.binary_delta && !turned && confirmed > last {
+                network
+                    .room
+                    .encode_lockstep_binary_delta(&seat.client, seat.generation, last, Some(&clock))
+                    .ok()
+                    .flatten()
+                    .map(HostReply::binary)
+            } else {
+                None
+            };
+            if let Some(bin) = binary_reply {
+                bin
+            } else {
+                let Ok(mut delta) =
+                    network
+                        .room
+                        .sync(&seat.client, seat.generation, Some(last), None)
+                else {
+                    continue;
+                };
+                delta["clock"] = clock.clone();
+                delta["network"] = json!(network_id);
+                HostReply::json(200, delta)
+            }
+        };
         let sent = if turned {
             adapter.push(&seat.key, reply)
         } else {
@@ -694,20 +766,43 @@ fn push_updates<T: HostTransport>(
         if server_tick <= last && !clock_changed {
             continue;
         }
-        let Ok((mut delta, actors)) = network.room.sync_spectator(
-            &spec.id,
-            Some(last),
-            None,
-            &spec.last_actors,
-            spec.last_actors_tick,
-        ) else {
-            continue;
-        };
-        delta["clock"] = clock.clone();
-        delta["network"] = json!(network.id);
-        delta["name"] = json!(spec.name);
-        let reply = HostReply::json(200, delta);
         let turned = spec.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
+        let (reply, next_actors) = if projected {
+            let Ok(mut pkt) = network.room.sync_spectator_projected(
+                &spec.id,
+                Some(last),
+                None,
+                &mut spec.projection,
+                Some(clock.clone()),
+            ) else {
+                continue;
+            };
+            let reply = if spec.binary_delta
+                && let Ok(bytes) = codec::encode_delta(&pkt.binary)
+            {
+                HostReply::binary(bytes)
+            } else {
+                pkt.json["clock"] = clock.clone();
+                pkt.json["network"] = json!(network_id);
+                pkt.json["name"] = json!(spec.name);
+                HostReply::json(200, pkt.json)
+            };
+            (reply, None)
+        } else {
+            let Ok((mut delta, actors)) = network.room.sync_spectator(
+                &spec.id,
+                Some(last),
+                None,
+                &spec.last_actors,
+                spec.last_actors_tick,
+            ) else {
+                continue;
+            };
+            delta["clock"] = clock.clone();
+            delta["network"] = json!(network_id);
+            delta["name"] = json!(spec.name);
+            (HostReply::json(200, delta), Some(actors))
+        };
         let sent = if turned {
             adapter.push(&spec.key, reply)
         } else {
@@ -716,8 +811,10 @@ fn push_updates<T: HostTransport>(
         if sent {
             spec.synced_tick = Some(server_tick);
             spec.synced_clock = Some(clock.clone());
-            spec.last_actors = actors;
-            spec.last_actors_tick = server_tick;
+            if let Some(actors) = next_actors {
+                spec.last_actors = actors;
+                spec.last_actors_tick = server_tick;
+            }
         }
     }
     if lobby.revision != lobby.last_pushed_revision {
@@ -881,13 +978,37 @@ fn dispatch<T: HostTransport>(
                             return (HostReply::invalid(), None);
                         };
                         spec.last_seen = Instant::now();
-                        match n.room.sync_spectator(
-                            &spec.id,
-                            after,
-                            data.opt("digest"),
-                            &spec.last_actors,
-                            spec.last_actors_tick,
-                        ) {
+                        if let Some(bin) = data.get("binaryDelta").and_then(Value::as_bool) {
+                            spec.binary_delta = bin;
+                        }
+                        let sync_res = if n.room.config.mode == ReplicationMode::Projected {
+                            let res = n
+                                .room
+                                .sync_spectator_projected(
+                                    &spec.id,
+                                    after,
+                                    data.opt("digest"),
+                                    &mut spec.projection,
+                                    None,
+                                )
+                                .map(|pkt| (pkt.json, None));
+                            if spec.binary_delta && res.is_ok() {
+                                spec.projection.known_names.clear();
+                                spec.projection.sent_baselines.clear();
+                            }
+                            res
+                        } else {
+                            n.room
+                                .sync_spectator(
+                                    &spec.id,
+                                    after,
+                                    data.opt("digest"),
+                                    &spec.last_actors,
+                                    spec.last_actors_tick,
+                                )
+                                .map(|(json, actors)| (json, Some(actors)))
+                        };
+                        match sync_res {
                             Ok((mut result, actors)) => {
                                 let clock = pace::status(&db.sql, &n.id).unwrap_or(Value::Null);
                                 result["clock"] = clock.clone();
@@ -906,8 +1027,10 @@ fn dispatch<T: HostTransport>(
                                 {
                                     spec.synced_tick = Some(to);
                                     spec.synced_clock = Some(clock);
-                                    spec.last_actors = actors;
-                                    spec.last_actors_tick = to;
+                                    if let Some(actors) = actors {
+                                        spec.last_actors = actors;
+                                        spec.last_actors_tick = to;
+                                    }
                                 }
                                 (HostReply::json(200, result), None)
                             }
@@ -1164,7 +1287,7 @@ pub(super) fn drive<T: HostTransport>(
                     }
                     // Players see the last tick before the room goes.
                     if adapter.supports_push() {
-                        push_updates(&db, &network, &mut seats, &mut lobby, &mut adapter)?;
+                        push_updates(&db, &mut network, &mut seats, &mut lobby, &mut adapter)?;
                     }
                     network.close(&db, &s, reason)?;
                     succession.farewell(&mut adapter);
@@ -1174,7 +1297,7 @@ pub(super) fn drive<T: HostTransport>(
             }
         }
         if adapter.supports_push() {
-            push_updates(&db, &network, &mut seats, &mut lobby, &mut adapter)?;
+            push_updates(&db, &mut network, &mut seats, &mut lobby, &mut adapter)?;
         } else {
             lobby.sync_live_state(&network, &seats, &adapter);
         }

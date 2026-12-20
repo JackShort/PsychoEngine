@@ -259,6 +259,10 @@ pub(super) enum Op {
         damping: f32,
         #[serde(default = "fourth")]
         mix: Control,
+        #[serde(default)]
+        ir: Option<convolve::IrSpec>,
+        #[serde(skip)]
+        compiled: std::sync::OnceLock<std::sync::Arc<convolve::PartitionedIr>>,
     },
     Drive {
         input: String,
@@ -309,6 +313,7 @@ impl Op {
     }
     fn cost(&self) -> u64 {
         match self {
+            Self::Reverb { ir: Some(_), .. } => 12,
             Self::Reverb { .. } => 8,
             Self::Sample { .. } => 6,
             Self::Delay { .. } | Self::Filter { .. } => 3,
@@ -367,8 +372,8 @@ impl Op {
                 ..
             } => {
                 if !valid_id(file)
-                    || *start >= 96_000 * 180
-                    || end.is_some_and(|e| *start >= e || e > 96_000 * 180)
+                    || *start >= 96_000 * codec::MAX_SECONDS as u32
+                    || end.is_some_and(|e| *start >= e || e > 96_000 * codec::MAX_SECONDS as u32)
                 {
                     return Err(
                         "expected a project WAV ID and nonempty sample interval [start,end)".into(),
@@ -417,9 +422,16 @@ impl Op {
                 (1. / HZ..=3.).contains(seconds) && feedback.abs() <= 0.98
             }
             Reverb {
-                room, damping, mix, ..
+                room,
+                damping,
+                mix,
+                ir,
+                ..
             } => {
                 mix.check("mix", 0., 1., len)?;
+                if let Some(spec) = ir {
+                    spec.validate()?;
+                }
                 (0.0..=1.).contains(room) && (0.0..=1.).contains(damping)
             }
             Drive { amount, mix, .. } => {
@@ -518,9 +530,26 @@ impl Plan {
             work += u64::from(samples) * node.op.cost();
             if spec.continuous {
                 live_cost += node.op.cost();
-                if matches!(node.op, Op::Reverb { .. }) {
-                    // Four mono feedback lines, charged in stereo frames.
-                    delay += (1499 + 1747 + 2003 + 2383) / 2;
+                if let Op::Reverb { ir, .. } = &node.op {
+                    delay += if ir.is_some() {
+                        convolve::CONVOLVER_DELAY_CHARGE
+                    } else {
+                        // Four mono feedback lines, charged in stereo frames.
+                        (1499 + 1747 + 2003 + 2383) / 2
+                    };
+                }
+            }
+            if let Op::Reverb {
+                ir: Some(ir_spec),
+                compiled,
+                ..
+            } = &node.op
+            {
+                if let Some(ir) = ir_spec
+                    .compile_procedural()
+                    .map_err(|e| format!("{}: {e}", node.id))?
+                {
+                    let _ = compiled.set(ir);
                 }
             }
             if let Op::Delay { seconds, .. } = node.op {
@@ -530,8 +559,8 @@ impl Plan {
         if live_cost > super::continuous::MAX_STREAM_COST {
             return Err("continuous graph exceeds per-sample processing budget".into());
         }
-        if delay > RATE * 12 {
-            return Err("combined delay memory exceeds 12 seconds".into());
+        if delay > RATE * 24 {
+            return Err("combined delay memory exceeds 24 seconds".into());
         }
         let output = match &spec.output {
             Some(id) => *ids

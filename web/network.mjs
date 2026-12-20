@@ -79,7 +79,13 @@ function wsHref(raw){
 // address comes from the host this client already trusts with the game.
 function successorOf(value){
   if(!value||typeof value.wsUrl!=='string'||value.wsUrl.length>512)return null
-  try{return {url:typeof value.url==='string'?value.url:'',wsUrl:wsHref(value.wsUrl)}}catch{return null}
+  try{
+    return {
+      url:typeof value.url==='string'?value.url:'',
+      wsUrl:wsHref(value.wsUrl),
+      datagram:datagramOf(value.datagram)
+    }
+  }catch{return null}
 }
 // Datagrams. A frame is the same JSON text the WebSocket carries, split over
 // at most eight datagrams: a magic byte, a frame number, this datagram's
@@ -138,6 +144,10 @@ class Reassembly{
 }
 function datagramOf(value){
   if(!value||typeof value.url!=='string'||!value.url.startsWith('https://')||value.url.length>512)return null
+  if(Array.isArray(value.hashes)&&value.hashes.length&&value.hashes.length<=4&&
+     value.hashes.every(h=>h?.algorithm==='sha-256'&&h.value instanceof Uint8Array&&h.value.length===32)){
+    return {url:new URL(value.url).href,hashes:value.hashes,maxFrameBytes:value.maxFrameBytes}
+  }
   if(!Array.isArray(value.certificateHashes)||!value.certificateHashes.length||value.certificateHashes.length>4)return null
   try{
     const hashes=value.certificateHashes.map(text=>{
@@ -145,21 +155,239 @@ function datagramOf(value){
       if(bytes.length!==32)throw Error('hash')
       return {algorithm:'sha-256',value:bytes}
     })
-    return {url:new URL(value.url).href,hashes}
+    return {url:new URL(value.url).href,hashes,maxFrameBytes:value.maxFrameBytes}
   }catch{return null}
 }
+// Compact 0xB1 binary delta wire codec decoder (exact parity with Rust network/codec.rs).
+const BINARY_DELTA_MAGIC=0xB1
+const BINARY_DELTA_VERSION=1
+const FLAG_BASELINE=1<<0
+const FLAG_STATE=1<<1
+const FLAG_EVENTS=1<<2
+const FLAG_CLOCK=1<<3
+const FLAG_COMMITS=1<<4
+const FLAG_REWOUND=1<<5
+const FLAG_PROJECTED=1<<6
+const BIT_POS=1<<0
+const BIT_ROT=1<<1
+const BIT_SCALE=1<<2
+const BIT_VIS=1<<3
+const BIT_ANIM=1<<4
+const BIT_STYLE=1<<5
+const BIT_PARENT=1<<6
+const BIT_COMPONENTS=1<<7
+const BIT_POS_DELTA=1<<8
+
+function unpackQuatSmallestThree(bits){
+  const largest=(bits>>>30)&3
+  const invSqrt2=Math.SQRT1_2
+  const dec=u=>((u/1023)*2-1)*invSqrt2
+  const lanes=[dec((bits>>>20)&0x3FF),dec((bits>>>10)&0x3FF),dec(bits&0x3FF)]
+  const out=[0,0,0,0]
+  let src=0,sumSq=0
+  for(let i=0;i<4;i++){
+    if(i!==largest){
+      const v=lanes[src++]
+      out[i]=v
+      sumSq+=v*v
+    }
+  }
+  out[largest]=Math.sqrt(Math.max(0,1-sumSq))
+  const len=Math.hypot(...out)||1
+  return out.map(v=>v/len)
+}
+
+export function decodeBinaryDelta(input,state){
+  const bytes=input instanceof Uint8Array?input:new Uint8Array(input)
+  if(bytes.length<3||bytes[0]!==BINARY_DELTA_MAGIC||bytes[1]!==BINARY_DELTA_VERSION)
+    throw Error('Unsupported 0xB1 binary delta header')
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  const decoder=new TextDecoder()
+  const names=state?.names??new Map()
+  const baselines=state?.baselines??new Map()
+  let pos=3
+  const readUvarint=()=>{
+    let out=0,mult=1
+    for(let i=0;i<10;i++){
+      if(pos>=bytes.length)throw Error('Truncated varint in 0xB1 delta')
+      const b=bytes[pos++]
+      out+=(b&0x7F)*mult
+      if((b&0x80)===0)return out
+      mult*=128
+    }
+    throw Error('Varint overflow in 0xB1 delta')
+  }
+  const readIvarint=()=>{
+    const u=readUvarint()>>>0
+    return ((u>>>1)^-(u&1))|0
+  }
+  const readBytes=()=>{
+    const len=readUvarint()
+    if(pos+len>bytes.length)throw Error('Truncated slice in 0xB1 delta')
+    const slice=bytes.subarray(pos,pos+len)
+    pos+=len
+    return slice
+  }
+  const readStr=()=>decoder.decode(readBytes())
+  const readDigest=()=>{
+    if(pos>=bytes.length)throw Error('Truncated digest length')
+    const len=bytes[pos++]
+    if(pos+len>bytes.length)throw Error('Truncated digest bytes')
+    const slice=bytes.subarray(pos,pos+len)
+    pos+=len
+    if(len===32){
+      let hex=''
+      for(let i=0;i<32;i++)hex+=slice[i].toString(16).padStart(2,'0')
+      return hex
+    }
+    return decoder.decode(slice)
+  }
+  const flags=bytes[2]
+  const baseline=Boolean(flags&FLAG_BASELINE)
+  const rewound=Boolean(flags&FLAG_REWOUND)
+  const projected=Boolean(flags&FLAG_PROJECTED)
+  const from=readUvarint()
+  const to=readUvarint()
+  const serverTick=readUvarint()
+  const ack=readUvarint()
+  const next=readUvarint()
+  if(pos>=bytes.length)throw Error('Truncated seat byte')
+  const seatByte=bytes[pos++]
+  const seat=seatByte===255?null:seatByte
+  const generation=readUvarint()
+  const digest=readDigest()
+
+  const nameCount=readUvarint()
+  for(let i=0;i<nameCount;i++){
+    const netId=readUvarint()
+    const name=readStr()
+    names.set(netId,name)
+  }
+
+  if(baseline)baselines.clear()
+  const entityCount=readUvarint()
+  const entities=[]
+  for(let i=0;i<entityCount;i++){
+    const netId=readUvarint()
+    const mask=readUvarint()
+    const prev=baselines.get(netId)||{
+      qpos:[0,0,0],at:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1],
+      visible:true,clip:'',seconds:0,tint:[1,1,1],emission:1,opacity:1,parentNetId:0,components:{}
+    }
+    const cur={
+      qpos:[...prev.qpos],at:[...prev.at],rotation:[...prev.rotation],scale:[...prev.scale],
+      visible:prev.visible,clip:prev.clip,seconds:prev.seconds,tint:[...prev.tint],
+      emission:prev.emission,opacity:prev.opacity,parentNetId:prev.parentNetId,
+      components:{...prev.components}
+    }
+    if(mask&BIT_POS){
+      const x=readIvarint(),y=readIvarint(),z=readIvarint()
+      if(mask&BIT_POS_DELTA){
+        cur.qpos=[prev.qpos[0]+x,prev.qpos[1]+y,prev.qpos[2]+z]
+      }else{
+        cur.qpos=[x,y,z]
+      }
+      cur.at=[cur.qpos[0]/1000,cur.qpos[1]/1000,cur.qpos[2]/1000]
+    }
+    if(mask&BIT_ROT){
+      if(pos+4>bytes.length)throw Error('Truncated quaternion')
+      const bits=view.getUint32(pos,true)
+      pos+=4
+      cur.rotation=unpackQuatSmallestThree(bits)
+    }
+    if(mask&BIT_SCALE){
+      cur.scale=[readIvarint()/1000,readIvarint()/1000,readIvarint()/1000]
+    }
+    if(mask&BIT_VIS){
+      if(pos>=bytes.length)throw Error('Truncated visibility')
+      cur.visible=bytes[pos++]!==0
+    }
+    if(mask&BIT_ANIM){
+      cur.clip=readStr()
+      cur.seconds=readUvarint()/1000
+    }
+    if(mask&BIT_STYLE){
+      if(pos+3>bytes.length)throw Error('Truncated tint')
+      cur.tint=[bytes[pos]/255,bytes[pos+1]/255,bytes[pos+2]/255]
+      pos+=3
+      cur.emission=readUvarint()/256
+      if(pos>=bytes.length)throw Error('Truncated opacity')
+      cur.opacity=bytes[pos++]/255
+    }
+    if(mask&BIT_PARENT){
+      cur.parentNetId=readUvarint()
+    }
+    if(mask&BIT_COMPONENTS){
+      cur.components=JSON.parse(readStr())
+    }
+    baselines.set(netId,cur)
+    const id=names.get(netId)||('#'+netId)
+    const parent=cur.parentNetId?(names.get(cur.parentNetId)||null):null
+    entities.push({
+      id,netId,parent,at:cur.at,rotation:cur.rotation,scale:cur.scale,visible:cur.visible,
+      clip:cur.clip||null,seconds:cur.seconds,tint:cur.tint,emission:cur.emission,
+      opacity:cur.opacity,components:cur.components
+    })
+  }
+
+  const removedCount=readUvarint()
+  const removed=[]
+  for(let i=0;i<removedCount;i++){
+    const netId=readUvarint()
+    baselines.delete(netId)
+    const name=names.get(netId)
+    if(name)removed.push(name)
+  }
+
+  const stateJson=(flags&FLAG_STATE)?JSON.parse(readStr()):undefined
+  const events=[]
+  if(flags&FLAG_EVENTS){
+    const count=readUvarint()
+    for(let i=0;i<count;i++){
+      events.push({tick:readUvarint(),id:readStr(),kind:readStr(),detail:readStr()})
+    }
+  }
+  const clock=(flags&FLAG_CLOCK)?JSON.parse(readStr()):undefined
+  const commits=[]
+  if(flags&FLAG_COMMITS){
+    const count=readUvarint()
+    for(let i=0;i<count;i++){
+      const tick=readUvarint()
+      const cDigest=readDigest()
+      const cmdCount=readUvarint()
+      const commands=[]
+      for(let j=0;j<cmdCount;j++)commands.push(readStr())
+      const evCount=readUvarint()
+      const evIds=[]
+      for(let j=0;j<evCount;j++)evIds.push(readStr())
+      commits.push({tick,digest:cDigest,commands,events:evIds})
+    }
+  }
+  return {
+    binary:true,mode:projected?'projected':'lockstep',projected,baseline,rewound,
+    from,to,serverTick,ack,next,seat,generation,digest,entities,removed,
+    ...(stateJson!==undefined?{state:stateJson}:{}),
+    ...(events.length?{events}:{}),
+    ...(clock!==undefined?{clock}:{}),
+    ...(commits.length?{commits}:{})
+  }
+}
+
 const MIGRATION_TIMEOUT_MS=150000
 // Try the standby and the host in turn until one answers as the authority.
 // A standby that has not taken over replies 503, which is retryable. With
 // pinned set the host itself sent this client away, so only `next` is tried.
 async function reach(link,next,pinned,timeout,attempt,stopped){
   const home=link.url
+  const homeDatagram=link.datagramInfo??null
   const until=performance.now()+timeout
   let failure
   for(let turn=0;!stopped()&&performance.now()<until;turn++){
-    const url=pinned||turn%2===0?next.wsUrl:home
+    const useNext=pinned||turn%2===0
+    const url=useNext?next.wsUrl:home
+    const dg=useNext?(next.datagram??null):homeDatagram
     try{
-      if(link.url!==url)link.redirect(url)
+      if(link.url!==url||(link.datagramInfo?.url??null)!==(dg?.url??null))link.redirect(url,dg)
       return {value:await attempt(),moved:url!==home}
     }catch(error){
       failure=error
@@ -167,7 +395,7 @@ async function reach(link,next,pinned,timeout,attempt,stopped){
     }
     await new Promise(resolve=>setTimeout(resolve,400))
   }
-  if(!pinned&&!stopped()&&link.url!==home)link.redirect(home)
+  if(!pinned&&!stopped()&&link.url!==home)link.redirect(home,homeDatagram)
   throw failure??Error('The host did not come back.')
 }
 
@@ -193,22 +421,25 @@ export class WebSocketTransport{
   #wtRetryAt=0
   #wtHello=null
   onpush=null
+  onbinarypush=null
   onroster=null
   // Called when an open connection is lost, not when this side closes it.
   ondown=null
-  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,rosterPushes:0,mediaBytes:0,rttMs:null,redirects:0,
-    datagram:false,datagramsSent:0,datagramsReceived:0,datagramPushes:0,datagramFallbacks:0,datagramRttMs:null}
+  counters={transport:'ws',requests:0,sent:0,received:0,pushes:0,binaryPushes:0,binaryBytes:0,rosterPushes:0,mediaBytes:0,rttMs:null,redirects:0,
+    datagram:false,datagramUrl:null,datagramRebinds:0,datagramsSent:0,datagramsReceived:0,datagramPushes:0,datagramFallbacks:0,datagramRttMs:null}
   constructor(key=null,options={}){
     if(key!==null&&key!=='')this.authorize(key)
     this.#url=wsHref(options.url||defaultWsUrl())
-    if(typeof WebTransport==='function')this.#datagram=datagramOf(options.datagram)
+    this.#datagram=datagramOf(options.datagram)
+    this.counters.datagramUrl=this.#datagram?.url??null
   }
   get url(){return this.#url}
+  get datagramInfo(){return this.#datagram}
   // Open the datagram session and bind it to this invitation. The host
   // binds only an invitation it has already accepted on the socket, so
   // this runs after the first reply. Any failure leaves the socket in use.
   async #startDatagrams(){
-    if(this.#closed||!this.#datagram||!this.#key||this.#wtStarting||this.#wt||performance.now()<this.#wtRetryAt)return
+    if(typeof WebTransport!=='function'||this.#closed||!this.#datagram||!this.#key||this.#wtStarting||this.#wt||performance.now()<this.#wtRetryAt)return
     this.#wtStarting=true
     const epoch=this.#epoch
     let wt
@@ -255,6 +486,15 @@ export class WebSocketTransport{
         if(!frame)continue
         this.#wtHeard=performance.now()
         this.counters.datagramsReceived++
+        if(frame.length>=3&&frame[0]===BINARY_DELTA_MAGIC){
+          this.counters.received+=frame.byteLength
+          this.counters.pushes++
+          this.counters.datagramPushes++
+          this.counters.binaryPushes++
+          this.counters.binaryBytes+=frame.byteLength
+          this.onbinarypush?.(frame)
+          continue
+        }
         const text=decoder.decode(frame)
         let head
         try{head=JSON.parse(text)}catch{continue}
@@ -294,14 +534,19 @@ export class WebSocketTransport{
   }
   // Point this transport at another host. The invitation stays the same.
   // Requests in flight fail as retryable and the next request reconnects.
-  redirect(url){
+  // Optional standby datagram metadata lets browsers seamlessly rebind UDP
+  // WebTransport datagrams to the promoted host instead of degrading to WS.
+  redirect(url,datagram=null){
     if(this.#closed)throw Error('WebSocket transport closed')
     this.#url=wsHref(url)
     this.#epoch++
     this.counters.redirects++
-    // The datagram address belonged to the host this transport is leaving.
-    this.#datagram=null
+    const nextDg=datagramOf(datagram)
     this.#dropDatagrams(null,false)
+    this.#wtRetryAt=0
+    this.#datagram=nextDg
+    this.counters.datagramUrl=nextDg?.url??null
+    if(nextDg)this.counters.datagramRebinds++
     const old=this.#socket
     this.#socket=null
     this.#opening=null
@@ -390,6 +635,13 @@ export class WebSocketTransport{
   #onMessage(data){
     if(data instanceof ArrayBuffer){
       this.counters.received+=data.byteLength
+      if(data.byteLength>=3&&new Uint8Array(data,0,1)[0]===BINARY_DELTA_MAGIC){
+        this.counters.pushes++
+        this.counters.binaryPushes++
+        this.counters.binaryBytes+=data.byteLength
+        this.onbinarypush?.(new Uint8Array(data))
+        return
+      }
       if(data.byteLength<8)return
       const view=new DataView(data)
       const id=view.getUint32(0,false)
@@ -531,9 +783,11 @@ export class WebSocketTransport{
   close(){
     this.#closed=true
     this.onpush=null
+    this.onbinarypush=null
     this.onroster=null
     this.ondown=null
     this.#datagram=null
+    this.counters.datagramUrl=null
     this.#dropDatagrams(null,false)
     this.#failPending('WebSocket transport closed',false)
     if(this.#socket){
@@ -718,6 +972,14 @@ export class NetworkPeer{
   #recovered=new Map()
   #migrating=false
   #rebase=false
+  #binaryDelta=false
+  #binaryState={names:new Map(),baselines:new Map()}
+  #projectedTick=0
+  #projectedDigest=''
+  #projectedEntities=new Map()
+  #projectedState=null
+  #projectedEnded=false
+  mode='lockstep'
   // The room's standby host, if it has one, and how often this peer moved.
   successor=null
   migrations=0
@@ -734,7 +996,8 @@ export class NetworkPeer{
     peer.onupdate=null
     if(Number.isFinite(options?.migrationTimeoutMs)&&options.migrationTimeoutMs>0)
       peer.migrationTimeout=Math.min(options.migrationTimeoutMs,600000)
-    const initial=await peer.#exchange({op:'sync',handshake})
+    const wantBinary=options?.binaryDelta===true||handshake?.mode==='projected'
+    const initial=await peer.#exchange({op:'sync',handshake,...(wantBinary?{binaryDelta:true}:{})})
     const fetchAsset=async(name,text=false)=>{
       if(options?.remoteAssets&&typeof link.asset==='function')return link.asset(name,text)
       try{return await load(name,text)}
@@ -750,6 +1013,9 @@ export class NetworkPeer{
     await init({module_or_path:playerModule})
     peer.module=playerModule
     if(initial.protocol!=='engine-local-v1'||initial.handshake.tickRate!==60)throw Error('Unsupported peer protocol')
+    const isProjected=initial.mode==='projected'||initial.handshake?.mode==='projected'
+    peer.mode=isProjected?'projected':'lockstep'
+    peer.#binaryDelta=options?.binaryDelta!==undefined?Boolean(options.binaryDelta):isProjected
     peer.#verified=new Game(world,code)
     peer.game=new Game(world,code)
     peer.#scene=JSON.parse(world)
@@ -772,9 +1038,12 @@ export class NetworkPeer{
     peer.events=[]
     peer.eventGap=0
     peer.#apply(initial)
-    peer.#previous=peer.#actors
+    peer.#previous={...peer.#actors}
     if(typeof link==='object'&&link&&'onpush' in link){
       link.onpush=snapshot=>peer.#onPush(snapshot)
+    }
+    if(typeof link==='object'&&link&&'onbinarypush' in link){
+      link.onbinarypush=bytes=>peer.#onBinaryPush(bytes)
     }
     if(typeof link==='object'&&link&&'onroster' in link){
       link.onroster=msg=>{
@@ -792,6 +1061,10 @@ export class NetworkPeer{
         peer.sync().then(update=>peer.onupdate?.(update)).catch(()=>{})
       }
     }
+    if(peer.#binaryDelta&&!wantBinary){
+      // Notify host to push compact 0xB1 binary deltas on subsequent ticks.
+      await peer.#exchange(peer.#cursor()).then(u=>peer.#apply(u)).catch(()=>{})
+    }
     return peer
   }
   #updateRoster(roster){
@@ -808,6 +1081,23 @@ export class NetworkPeer{
   }
   get pushEnabled(){return Boolean(this.#transport&&'onpush' in this.#transport)}
   ping(){return typeof this.#transport?.ping==='function'?this.#transport.ping():Promise.resolve(null)}
+  #onBinaryPush(bytes){
+    if(this.#closed||this.#disconnected)return
+    let decoded
+    try{decoded=decodeBinaryDelta(bytes,this.#binaryState)}catch{return}
+    if(decoded.projected){
+      this.#onPush({...decoded,client:this.client,network:this.network,status:this.status,ownership:this.ownership})
+      return
+    }
+    const changed={}
+    for(const ent of decoded.entities||[])changed[ent.id]={at:ent.at,rotation:ent.rotation}
+    this.#onPush({
+      client:this.client,seat:decoded.seat,generation:decoded.generation,network:this.network,
+      from:decoded.from,to:decoded.to,serverTick:decoded.serverTick,ack:decoded.ack,next:decoded.next,
+      digest:decoded.digest,commits:decoded.commits||[],changed,removed:decoded.removed||[],
+      clock:decoded.clock??this.clock,status:this.status,ownership:this.ownership
+    })
+  }
   #onPush(snapshot){
     if(this.#closed)return
     if(snapshot?.kind==='migrate'){
@@ -821,8 +1111,21 @@ export class NetworkPeer{
     if(this.#disconnected)return
     this.#queue(async()=>{
       if(this.#closed||this.#disconnected)return
-      if(snapshot.client!==this.client||snapshot.seat!==this.seat||
-         snapshot.generation!==this.generation||snapshot.network!==this.network)return
+      if((snapshot.client!=null&&snapshot.client!==this.client)||(snapshot.seat??null)!==this.seat||
+         snapshot.generation!==this.generation||(snapshot.network!=null&&snapshot.network!==this.network))return
+      if(this.mode==='projected'||snapshot.mode==='projected'||snapshot.projected){
+        if(!snapshot.baseline&&snapshot.to<this.tick)return
+        if(!snapshot.baseline&&snapshot.to===this.tick){
+          this.serverTick=Math.max(this.serverTick??0,snapshot.serverTick??this.serverTick??0)
+          if(snapshot.clock!==undefined)this.clock=snapshot.clock
+          if(snapshot.status!==undefined)this.status=snapshot.status
+          this.onupdate?.(snapshot)
+          return
+        }
+        this.#apply(snapshot)
+        this.onupdate?.(snapshot)
+        return
+      }
       if(!snapshot.recording&&snapshot.to<=this.tick){
         this.serverTick=Math.max(this.serverTick,snapshot.serverTick??this.serverTick)
         this.clock=snapshot.clock??this.clock
@@ -845,8 +1148,16 @@ export class NetworkPeer{
   }
   get retries(){return this.#retries}
   get disconnected(){return this.#disconnected}
-  get confirmedEnded(){return this.#verified.ended()}
-  get confirmedHUD(){return JSON.parse(this.#verified.hud())}
+  get confirmedEnded(){return this.mode==='projected'?this.#projectedEnded:this.#verified.ended()}
+  get confirmedHUD(){
+    const base=JSON.parse(this.#verified.hud())
+    if(this.mode!=='projected')return base
+    if(!this.#projectedState)return base
+    const projPlay=this.#projectedState.play&&typeof this.#projectedState.play==='object'?this.#projectedState.play:this.#projectedState
+    return {...base,play:{...(base.play||{}),...projPlay,camera:this.#projectedState.camera??projPlay.camera??base.play?.camera}}
+  }
+  get projectedState(){return this.#projectedState}
+  get projectedEntities(){return Array.from(this.#projectedEntities.values())}
   get controller(){return this.#controllers}
   get description(){
     const cameras={}
@@ -878,7 +1189,7 @@ export class NetworkPeer{
   }
   // The confirmed tick and its digest. A host that committed that tick
   // differently, or has not reached it, answers with a baseline.
-  #cursor(){return {op:'sync',after:this.tick,digest:this.digest,handshake:this.handshake}}
+  #cursor(){return {op:'sync',after:this.tick,digest:this.digest,handshake:this.handshake,...(this.#binaryDelta?{binaryDelta:true}:{})}}
   get #movable(){
     return !this.#migrating&&Boolean(this.successor)&&typeof this.#transport.redirect==='function'
   }
@@ -983,8 +1294,8 @@ export class NetworkPeer{
     this.#view=await NetworkView.create(this,canvas,name=>this.#transport.media(name),this.#scene,options)
     return this.#view
   }
-  get tick(){return this.#verified.tick()}
-  get digest(){return this.#verified.digest()}
+  get tick(){return this.mode==='projected'?this.#projectedTick:this.#verified.tick()}
+  get digest(){return this.mode==='projected'?this.#projectedDigest:this.#verified.digest()}
   recordingText(){return this.#verified.save()}
   recording(){return JSON.parse(this.recordingText())}
   get pending(){return this.#pending.length}
@@ -1018,6 +1329,11 @@ export class NetworkPeer{
     return true
   }
   #restore(update,digest){
+    if(this.mode==='projected'){
+      this.#forecast.clear()
+      this.#revision++
+      return
+    }
     let corrected=false
     if(this.#controllers&&!update?.recording){
       try{
@@ -1046,7 +1362,60 @@ export class NetworkPeer{
       this.events.push({id,event:emitted[i],recovered})
     }
   }
+  #applyProjected(snapshot){
+    if((snapshot.client!=null&&snapshot.client!==this.client)||(snapshot.seat??null)!==this.seat||
+       snapshot.generation!==this.generation||(snapshot.network!=null&&snapshot.network!==this.network))
+      throw Error('The host returned a different seat or room.')
+    if(!snapshot.baseline&&!snapshot.rewound&&snapshot.to<this.#projectedTick)return
+    this.#projectedTick=snapshot.to
+    this.#projectedDigest=snapshot.digest||''
+    this.ack=this.#rebase?(snapshot.ack??0):Math.max(this.ack??0,snapshot.ack??0)
+    this.sequence=this.#rebase?(snapshot.next??1):Math.max(this.sequence??0,snapshot.next??0)
+    this.#lastRequested=Math.max(this.#lastRequested,snapshot.lastRequested||0)
+    this.serverTick=snapshot.serverTick??snapshot.to
+    if(snapshot.status!==undefined)this.status=snapshot.status
+    if(snapshot.clock!==undefined)this.clock=snapshot.clock
+    if(snapshot.ownership!==undefined)this.ownership=snapshot.ownership
+    if(snapshot.name)this.name=snapshot.name
+    if(snapshot.roster)this.#updateRoster(snapshot.roster)
+    this.#previous={...this.#actors}
+    if(snapshot.baseline){
+      this.#projectedEntities.clear()
+      this.#actors={}
+      this.#work.baselines++
+    }else{
+      this.#work.commits++
+    }
+    for(const ent of snapshot.entities||[]){
+      const prev=this.#projectedEntities.get(ent.id)
+      const merged=prev?{...prev,...ent,components:ent.components??prev.components}:ent
+      this.#projectedEntities.set(ent.id,merged)
+      if(Array.isArray(merged.at)&&Array.isArray(merged.rotation)){
+        this.#actors[ent.id]={at:merged.at,rotation:merged.rotation}
+      }
+    }
+    for(const id of snapshot.removed||[]){
+      this.#projectedEntities.delete(id)
+      delete this.#actors[id]
+    }
+    if(snapshot.state!==undefined&&snapshot.state!==null){
+      this.#projectedState=snapshot.state
+      if(snapshot.state.ended===true||snapshot.state.result!=null)this.#projectedEnded=true
+    }
+    for(const ev of snapshot.events||[]){
+      const id=ev.id||`${ev.tick}:${ev.kind}:${this.events.length}`
+      if(this.#seen.has(id))continue
+      this.#seen.add(id)
+      this.events.push({id,event:{tick:ev.tick,kind:ev.kind,detail:ev.detail??''},recovered:false})
+    }
+    this.#pending=this.#pending.filter(p=>p.sequence==null||p.sequence>this.ack)
+    this.#revision++
+  }
   #apply(snapshot){
+    if(this.mode==='projected'||snapshot.mode==='projected'||snapshot.projected){
+      this.#applyProjected(snapshot)
+      return
+    }
     if(snapshot.client!==this.client||(snapshot.seat??null)!==this.seat||
        snapshot.generation!==this.generation||snapshot.network!==this.network)throw Error('The host returned a different seat or room.')
     const head=this.game.tick()

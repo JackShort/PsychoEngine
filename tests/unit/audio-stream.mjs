@@ -152,7 +152,7 @@ const pieces=started=>started.filter(n=>n.kind==='BufferSource'&&n.buffer instan
   const report=mixer.inspect()
   assert.deepEqual(report.files,[])
   assert.equal(report.decodedBytes,0)
-  assert.deepEqual(report.streams,[{id:'theme',channels:2,frames,rate,encodedBytes:bytes.byteLength,windowBytes:rate*3*2*4}])
+  assert.deepEqual(report.streams,[{id:'theme',codec:'ima-adpcm',channels:2,frames,rate,encodedBytes:bytes.byteLength,windowBytes:rate*3*2*4}])
   const voice=[...mixer.active].find(v=>v.pump)
   assert.ok(voice&&voice.bus==='music')
   clearTimeout(voice.timer)
@@ -219,16 +219,217 @@ const pieces=started=>started.filter(n=>n.kind==='BufferSource'&&n.buffer instan
   for(let i=1;i<all.length;i++)assert.ok(Math.abs(all[i].time-all[i-1].time-(all[i].buffer.length-64)/rate)<1e-9)
   mixer.stop()
 }
+// Reference RFC 9639 FLAC encoder (2048-frame blocks + SEEKTABLE) to verify
+// lossless FLAC streaming, random seeking, cues, and cursors in web/audio.mjs.
+function crc8(bytes,start,end){
+  let c=0
+  for(let i=start;i<end;i++){c^=bytes[i];for(let b=0;b<8;b++)c=(c&0x80)?((c<<1)^7)&0xff:(c<<1)&0xff}
+  return c
+}
+function crc16(bytes,start,end){
+  let c=0
+  for(let i=start;i<end;i++){c^=bytes[i]<<8;for(let b=0;b<8;b++)c=(c&0x8000)?((c<<1)^0x8005)&0xffff:(c<<1)&0xffff}
+  return c
+}
+function pushUtf8(out,v){
+  if(v<0x80){out.push(v);return}
+  let n=2;while(v>=Math.pow(2,1+5*n+6-n))n++
+  const lead=(0xff<<(8-n))&0xff
+  out.push(lead|Math.floor(v/Math.pow(2,6*(n-1))))
+  for(let i=n-2;i>=0;i--)out.push(0x80|(Math.floor(v/Math.pow(2,6*i))&0x3f))
+}
+function cookFlac(rate,pcm){
+  const n=pcm.length,frames=pcm[0].length,bf=2048,blocks=Math.ceil(frames/bf)
+  const decoded=pcm.map(ch=>Float32Array.from(ch,v=>v/32768))
+  const encodedBlocks=[],seekpoints=[]
+  let relOffset=0
+  for(let b=0;b<blocks;b++){
+    const start=b*bf,count=Math.min(bf,frames-start)
+    seekpoints.push([start,relOffset,count])
+    const bytes=[]
+    let acc=0,bits=0
+    const writeBits=(val,width)=>{
+      for(let k=width-1;k>=0;k--){
+        acc=(acc<<1)|((Math.floor(val/Math.pow(2,k)))&1)
+        if(++bits===8){bytes.push(acc);acc=0;bits=0}
+      }
+    }
+    const writeSigned=(val,width)=>{
+      const u=val<0?val+Math.pow(2,width):val
+      writeBits(u,width)
+    }
+    const writeUnary=q=>{for(let i=0;i<q;i++)writeBits(0,1);writeBits(1,1)}
+    // Frame header: sync 0xFFF8 (fixed blocksize), bsCode, srCode, chAssign, ssCode=4 (16-bit).
+    const bsCode=count===2048?11:(count<=256?6:7)
+    const srCode=rate===8000?4:rate===22050?6:rate===24000?7:rate===44100?9:rate===48000?10:rate===96000?11:13
+    const chAssign=n===1?0:(b%3===0?10:b%3===1?8:1) // exercise mid-side, left-side, and independent stereo
+    bytes.push(0xff,0xf8,(bsCode<<4)|srCode,(chAssign<<4)|(4<<1))
+    pushUtf8(bytes,b)
+    if(bsCode===6)bytes.push(count-1)
+    else if(bsCode===7){bytes.push((count-1)>>8,(count-1)&0xff)}
+    if(srCode===13){bytes.push((rate>>8)&0xff,rate&0xff)}
+    bytes.push(crc8(bytes,0,bytes.length))
+    const subframes=[]
+    if(n===1){
+      subframes.push({bps:16,data:Int32Array.from({length:count},(_,i)=>pcm[0][start+i])})
+    }else if(chAssign===1){
+      subframes.push({bps:16,data:Int32Array.from({length:count},(_,i)=>pcm[0][start+i])})
+      subframes.push({bps:16,data:Int32Array.from({length:count},(_,i)=>pcm[1][start+i])})
+    }else if(chAssign===8){
+      subframes.push({bps:16,data:Int32Array.from({length:count},(_,i)=>pcm[0][start+i])})
+      subframes.push({bps:17,data:Int32Array.from({length:count},(_,i)=>pcm[0][start+i]-pcm[1][start+i])})
+    }else{
+      subframes.push({bps:16,data:Int32Array.from({length:count},(_,i)=>(pcm[0][start+i]+pcm[1][start+i])>>1)})
+      subframes.push({bps:17,data:Int32Array.from({length:count},(_,i)=>pcm[0][start+i]-pcm[1][start+i])})
+    }
+    for(const sf of subframes){
+      const allSame=sf.data.every(v=>v===sf.data[0])
+      if(allSame){
+        writeBits(0,8);writeSigned(sf.data[0],sf.bps)
+      }else if(count>=4){
+        // FIXED order 1 with Rice2 partition order 0.
+        writeBits((9<<1),8)
+        writeSigned(sf.data[0],sf.bps)
+        writeBits(1,2) // RICE2
+        writeBits(0,4) // partition order 0
+        const res=Array.from({length:count-1},(_,i)=>sf.data[i+1]-sf.data[i])
+        const avg=res.reduce((s,v)=>s+Math.abs(v),0)/Math.max(1,res.length)
+        const k=Math.max(0,Math.min(18,Math.ceil(Math.log2(avg+1))))
+        writeBits(k,5)
+        const mult=Math.pow(2,k)
+        for(const r of res){
+          const u=r>=0?r*2:(-r)*2-1
+          writeUnary(Math.floor(u/mult))
+          if(k)writeBits(u%mult,k)
+        }
+      }else{
+        writeBits(1<<1,8) // VERBATIM
+        for(const v of sf.data)writeSigned(v,sf.bps)
+      }
+    }
+    if(bits){bytes.push(acc<<(8-bits));acc=0;bits=0}
+    const c16=crc16(bytes,0,bytes.length)
+    bytes.push((c16>>8)&0xff,c16&0xff)
+    const u8=Uint8Array.from(bytes)
+    encodedBlocks.push(u8)
+    relOffset+=u8.length
+  }
+  // Build container: fLaC + STREAMINFO + SEEKTABLE + frames.
+  const out=[0x66,0x4c,0x61,0x43, 0x00,0,0,34]
+  const si=Buffer.alloc(34)
+  si.writeUInt16BE(bf,0);si.writeUInt16BE(bf,2)
+  const packed=BigInt(rate)<<44n|BigInt(n-1)<<41n|BigInt(15)<<36n|BigInt(frames)
+  si.writeBigUInt64BE(packed,10)
+  out.push(...si)
+  const stLen=seekpoints.length*18
+  out.push(0x83,(stLen>>16)&0xff,(stLen>>8)&0xff,stLen&0xff)
+  const st=Buffer.alloc(stLen)
+  seekpoints.forEach(([s,o,c],i)=>{
+    st.writeBigUInt64BE(BigInt(s),i*18)
+    st.writeBigUInt64BE(BigInt(o),i*18+8)
+    st.writeUInt16BE(c,i*18+16)
+  })
+  out.push(...st)
+  for(const blk of encodedBlocks)out.push(...blk)
+  const buf=Uint8Array.from(out)
+  return {bytes:buf.buffer,decoded}
+}
+
+// FLAC stream decoding: lossless across rates, mono/stereo, mid-side/left-side, wrapping & finite windows.
+for(const [rate,channels,frames] of [[48000,2,6500],[44100,1,2048],[22050,2,2049],[8000,1,1]]){
+  const {bytes,decoded}=cookFlac(rate,song(rate,frames,channels))
+  const info=streamInfo(bytes)
+  assert.equal(info.codec,'flac')
+  assert.deepEqual([info.channels,info.rate,info.frames,info.blockFrames],[channels,rate,frames,2048])
+  assert.deepEqual(streamFrames(info,0,frames),decoded)
+  for(const [start,count] of [[0,1],[2047,5],[frames-1,4],[Math.floor(frames/2),frames+11]]){
+    const out=streamFrames(info,start,count,true)
+    for(let c=0;c<channels;c++)for(let i=0;i<count;i++)assert.equal(out[c][i],decoded[c][(start+i)%frames])
+  }
+  // Finite (non-looping) read stops cleanly with zeros past EOF.
+  const fin=streamFrames(info,Math.max(0,frames-3),10,false)
+  for(let c=0;c<channels;c++){
+    const base=Math.max(0,frames-3)
+    for(let i=0;i<10;i++)assert.equal(fin[c][i],base+i<frames?decoded[c][base+i]:0)
+  }
+  // Corrupted FLAC CRC is rejected.
+  const bad=new Uint8Array(bytes.slice(0));bad[bad.length-1]^=0xff
+  assert.throws(()=>streamInfo(bad.buffer),/FLAC|CRC/)
+}
+
 {
-  // A stream is a bed. As a one-shot cue the file is refused, as the cooker reports.
-  const {bytes}=cook(16000,song(16000,4000,1))
+  // Streamed one-shot cue (FLAC) plays via windowed chunks, reconstructs losslessly, and ends cleanly.
+  const rate=48000,frames=Math.floor(rate*1.35)
+  const {bytes,decoded}=cookFlac(rate,song(rate,frames,2))
   const sha256=createHash('sha256').update(Buffer.from(bytes)).digest('hex')
   globalThis.fetch=async url=>String(url).endsWith('manifest.json')
     ?{ok:true,json:async()=>({build:'test',schema:1,files:{'audio/sting.wav':{bytes:bytes.byteLength,sha256}}})}
     :{ok:true,arrayBuffer:async()=>bytes.slice(0)}
-  const mixer=new Mixer({cues:{sting:{file:'sting'}}},{volume:1,sound:true},'test')
+  const mixer=new Mixer({cues:{sting:{file:'sting',gain:1}}},{volume:1,sound:true},'test')
   await mixer.preload()
-  assert.equal(mixer.streams.size,0)
-  assert.match(mixer.errors[0],/sting · Expected a single PCM16 format/)
+  assert.deepEqual(mixer.errors,[])
+  assert.equal(mixer.streams.size,1)
+  assert.equal(mixer.inspect().streams[0].codec,'flac')
+  const {ctx,started}=device(rate)
+  mixer.install(ctx)
+  mixer.scene('playing',0)
+  mixer.play('sting',{},0.1)
+  const voice=[...mixer.active].find(v=>v.pump)
+  assert.ok(voice&&voice.bus==='effects')
+  clearTimeout(voice.timer)
+  for(let t=0;t<2;t+=.3){ctx.currentTime=t;voice.pump();clearTimeout(voice.timer)}
+  const all=pieces(started)
+  assert.ok(all.length>=2,'one-shot cue should decode in multiple chunks')
+  const first=all[0].time
+  const sum=[new Float64Array(frames),new Float64Array(frames)]
+  for(const n of all){
+    const at=Math.round((n.time-first)*rate)
+    for(let c=0;c<2;c++){
+      const data=n.buffer.getChannelData(c)
+      for(let i=0;i<data.length;i++){
+        assert.ok(at+i<frames,'finite cue must not wrap past EOF')
+        sum[c][at+i]+=data[i]
+      }
+    }
+  }
+  for(let c=0;c<2;c++)for(let i=0;i<frames;i++)
+    assert.ok(Math.abs(sum[c][i]-decoded[c][i])<1e-6,`one-shot channel ${c} frame ${i}`)
+  mixer.stop()
 }
-console.log('Streamed beds decode in windows and match the cooked recording')
+
+{
+  // Streamed sound cursor seeks into a FLAC stream and respects rate & finite end.
+  const rate=48000,frames=rate*4
+  const {bytes,decoded}=cookFlac(rate,song(rate,frames,1))
+  const sha256=createHash('sha256').update(Buffer.from(bytes)).digest('hex')
+  globalThis.fetch=async url=>String(url).endsWith('manifest.json')
+    ?{ok:true,json:async()=>({build:'test',schema:1,files:{'audio/narration.wav':{bytes:bytes.byteLength,sha256}}})}
+    :{ok:true,arrayBuffer:async()=>bytes.slice(0)}
+  const mixer=new Mixer({cues:{line:{file:'narration',bus:'dialogue'}}},{volume:1,sound:true},'test')
+  await mixer.preload()
+  assert.deepEqual(mixer.errors,[])
+  const {ctx,started}=device(rate)
+  mixer.install(ctx)
+  mixer.scene('playing',0)
+  const startSample=25000
+  const row={instance:'narr1',cue:'line',playing:true,generation:1,revision:1,tick:0,
+    sourceSample:startSample,sourceFraction:0,sourceRate:rate,frames,rate:1,loop:false,bus:'dialogue',gain:1}
+  mixer.syncCursors({narr1:row},0)
+  const v=mixer.instances.get('narr1')
+  assert.ok(v&&v.pump)
+  clearTimeout(v.timer)
+  const first=pieces(started)[0]
+  assert.equal(first.buffer.getChannelData(0)[10],decoded[0][startSample+10])
+  // Seeking to a new revision stops the old streamed voice cleanly and starts at the new frame.
+  const before=pieces(started).length
+  const nextRow={...row,revision:2,sourceSample:90000}
+  mixer.syncCursors({narr1:nextRow},0.2)
+  assert.ok(v.ending)
+  const v2=mixer.instances.get('narr1')
+  assert.ok(v2&&v2!==v)
+  clearTimeout(v2.timer)
+  const seeked=pieces(started)[before]
+  assert.equal(seeked.buffer.getChannelData(0)[0],decoded[0][90000])
+  mixer.stop()
+}
+console.log('Streamed beds, cues, cursors, IMA-ADPCM and FLAC decode in windows and match the cooked recording')

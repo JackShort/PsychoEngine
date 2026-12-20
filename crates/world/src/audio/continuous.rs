@@ -8,9 +8,9 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub const MAX_STREAM_COST: u64 = 96;
+pub const MAX_STREAM_COST: u64 = 384;
 pub const MAX_BLOCK: usize = 4096;
-const DELAY_LIMIT: u32 = RATE * 12;
+const DELAY_LIMIT: u32 = RATE * 24;
 const QUEUE: usize = 4096;
 /// Processing units of a one-shot clip voice: a resampler and its renderer.
 const SHOT_COST: u64 = 2;
@@ -46,6 +46,9 @@ pub struct StreamEvent {
     /// then of its path through a portal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub obstruction: Option<[f32; 4]>,
+    /// Optional diffracted path around a blocking obstacle edge for `instance`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diffraction: Option<DiffractionPath>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,7 +102,7 @@ enum Command {
     Set(usize, f32),
     Listener(Key),
     Move(String, Option<Vec3>, Vec3),
-    Obstruct(String, [f32; 4]),
+    Obstruct(String, [f32; 4], Option<DiffractionPath>),
 }
 /// The listener of the 3D renderer, gliding from one report to the next.
 #[derive(Clone, Copy)]
@@ -255,6 +258,7 @@ impl Stream {
                 || e.range.is_some()
                 || e.spatial.is_some()
                 || e.obstruction.is_some()
+                || e.diffraction.is_some()
                 || e.listener.is_some()
                 || !valid_id(id)
                 || e.at.is_some_and(|p| !point(p, 100000.))
@@ -272,12 +276,18 @@ impl Stream {
                 && (0.0..=1.).contains(&row[2])
                 && (20.0..=20000.).contains(&row[1])
                 && (20.0..=20000.).contains(&row[3]);
+            if let Some(diff) = &e.diffraction {
+                diff.validate()?;
+            }
             return match &e.instance {
                 Some(id) if valid && !other && e.listener.is_none() && e.at.is_none() => {
-                    Ok(Command::Obstruct(id.clone(), row))
+                    Ok(Command::Obstruct(id.clone(), row, e.diffraction))
                 }
                 _ => Err("obstruction takes an instance and [transmission 0–1, lowpass Hz, portal transmission, portal lowpass]".into()),
             };
+        }
+        if e.diffraction.is_some() {
+            return Err("diffraction requires an obstruction measurement on the same event".into());
         }
         let attrs = attrs || e.velocity.is_some() || e.spatial.is_some();
         if let Some(listener) = &e.listener {
@@ -569,13 +579,14 @@ impl Stream {
                         }
                     }
                 }
-                Command::Obstruct(instance, row) => {
+                Command::Obstruct(instance, row, diff) => {
                     let now = self.cursor;
                     for v in &mut self.voices {
                         if v.start.instance == instance
                             && let Some(r) = &mut v.spatial
                         {
-                            r.obstruct(now, row)
+                            r.obstruct(now, row);
+                            r.diffract(now, diff);
                         }
                     }
                 }

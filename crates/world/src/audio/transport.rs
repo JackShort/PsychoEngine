@@ -95,9 +95,13 @@ struct Source {
 }
 impl Sources {
     pub fn new(p: &Project) -> Self {
+        let Some(play) = &p.game.play else {
+            return Self::default();
+        };
+        Self::from_parts(&play.audio, &p.assets)
+    }
+    fn from_parts(config: &Value, assets: &BTreeMap<String, crate::Asset>) -> Self {
         let mut out = Self::default();
-        let Some(play) = &p.game.play else { return out };
-        let config = &play.audio;
         let mut graph = |name: &str, id: &str, speed: f64| {
             let Some(duration) = config["graphs"][id]["duration"].as_f64() else {
                 return;
@@ -126,10 +130,16 @@ impl Sources {
                 let Some(id) = v["file"].as_str() else {
                     continue;
                 };
-                let Some(file) = p.assets.get(id).filter(|v| v.format == "wav") else {
+                let Some(file) = assets.get(id).filter(|v| v.format == "wav") else {
                     continue;
                 };
-                let info = &file.settings["pcm"];
+                let (info, max_seconds) = if file.settings["pcm"].is_object() {
+                    (&file.settings["pcm"], 180u64)
+                } else if file.settings["stream"].is_object() {
+                    (&file.settings["stream"], codec::MAX_SECONDS)
+                } else {
+                    continue;
+                };
                 let Some(rate) = info["sampleRate"]
                     .as_u64()
                     .filter(|r| (8000..=96000).contains(r))
@@ -139,7 +149,7 @@ impl Sources {
 
                 let Some(count) = info["frames"]
                     .as_u64()
-                    .filter(|n| (1..=180 * rate).contains(n))
+                    .filter(|n| (1..=max_seconds * rate).contains(n))
                 else {
                     continue;
                 };

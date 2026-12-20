@@ -1,25 +1,61 @@
 //! Immutable PCM shared by voices that name the same project file.
 //! Only the host resolves asset IDs. No path appears in a graph.
+use super::codec::{self, StreamAsset};
 use super::graph::Op;
 use super::*;
 use std::sync::Arc;
 const MAX_FILES: usize = 32;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES: usize = 48 * 1024 * 1024;
 const MAX_TIME: u32 = 180;
+
+#[derive(Debug)]
+enum Backing {
+    Pcm16(Box<[u8]>),
+    Stream(Arc<StreamAsset>),
+}
 
 #[derive(Debug)]
 pub(super) struct Pcm {
     pub hz: u32,
-    channels: u16,
+    pub channels: u16,
     pub frames: u32,
-    encoded: usize,
-    data: Box<[u8]>,
+    pub encoded: usize,
+    backing: Backing,
 }
 impl Pcm {
-    fn decode(src: &[u8]) -> Result<Self> {
+    pub(super) fn is_stream(&self) -> bool {
+        matches!(self.backing, Backing::Stream(_))
+    }
+    pub(super) fn codec_name(&self) -> &'static str {
+        match &self.backing {
+            Backing::Pcm16(_) => "pcm16",
+            Backing::Stream(asset) => asset.info.codec.as_str(),
+        }
+    }
+    pub(super) fn pcm_bytes(&self) -> usize {
+        match &self.backing {
+            Backing::Pcm16(data) => data.len(),
+            Backing::Stream(asset) => {
+                let win = asset.info.frames.min(asset.info.rate * codec::WINDOW);
+                (win * asset.info.channels * 2) as usize
+            }
+        }
+    }
+    pub(super) fn decode(src: &[u8]) -> Result<Self> {
+        if let Some(asset) = codec::parse_stream(src)? {
+            let info = asset.info;
+            return Ok(Self {
+                hz: info.rate as u32,
+                channels: info.channels as u16,
+                frames: info.frames as u32,
+                encoded: src.len(),
+                backing: Backing::Stream(Arc::new(asset)),
+            });
+        }
         if src.len() > MAX_BYTES || src.len() < 12 || &src[..4] != b"RIFF" || &src[8..12] != b"WAVE"
         {
-            return Err("sample needs a PCM16 WAV no larger than 8 MiB".into());
+            return Err("sample needs a PCM16 WAV (<= 8 MiB) or cooked stream (<= 24 MiB)".into());
         }
         let word = |p| u16::from_le_bytes([src[p], src[p + 1]]);
         let num = |p| u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
@@ -71,25 +107,57 @@ impl Pcm {
             channels,
             frames,
             encoded: src.len(),
-            data: data.into(),
+            backing: Backing::Pcm16(data.into()),
         })
     }
-    #[inline]
-    fn at(&self, frame: u32) -> Vec2 {
-        let i = 2 * frame as usize * self.channels as usize;
-        let read = |k: usize| {
-            f32::from(i16::from_le_bytes([self.data[k], self.data[k + 1]])) * (1. / 32768.)
-        };
-        let left = read(i);
-        vec2(
-            left,
-            if self.channels == 1 {
-                left
-            } else {
-                read(i + 2)
-            },
-        )
+    /// Decode all frames into stereo `Vec2` samples (for bounded IR loading).
+    pub(super) fn decode_all(&self, max_frames: usize) -> Result<Vec<Vec2>> {
+        let count = (self.frames as usize).min(max_frames);
+        let mut out = Vec::with_capacity(count);
+        match &self.backing {
+            Backing::Pcm16(data) => {
+                for frame in 0..count {
+                    out.push(read_pcm16(data, self.channels, frame as u32));
+                }
+            }
+            Backing::Stream(asset) => {
+                let n = asset.info.channels as usize;
+                let mut block_buf = Vec::new();
+                let blocks = (count as u64).div_ceil(asset.info.block_frames) as u32;
+                for b in 0..blocks {
+                    asset.decode_block(b, &mut block_buf)?;
+                    for pair in block_buf.chunks_exact(n) {
+                        if out.len() >= count {
+                            break;
+                        }
+                        let l = f32::from(pair[0]) * (1. / 32768.);
+                        let r = if n == 1 {
+                            l
+                        } else {
+                            f32::from(pair[1]) * (1. / 32768.)
+                        };
+                        out.push(vec2(l, r));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
+}
+
+#[inline]
+fn read_pcm16(data: &[u8], channels: u16, frame: u32) -> Vec2 {
+    let i = 2 * frame as usize * channels as usize;
+    let read = |k: usize| f32::from(i16::from_le_bytes([data[k], data[k + 1]])) * (1. / 32768.);
+    let left = read(i);
+    vec2(
+        left,
+        if channels == 1 {
+            left
+        } else {
+            read(i + 2)
+        },
+    )
 }
 
 impl Bank {
@@ -98,17 +166,31 @@ impl Bank {
             .values()
             .flat_map(|p| p.spec.nodes.iter().map(|n| &n.op))
     }
-    /// All required project WAV identities after DSP library expansion.
+    /// All required project WAV identities after DSP library expansion,
+    /// including `sample` nodes and imported convolution `ir.file` references.
     pub fn sample_ids(&self) -> Vec<String> {
-        self.file_ops()
-            .filter_map(|op| match op {
-                Op::Sample { file, .. } => Some(file.as_str()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        let mut ids = BTreeSet::new();
+        for op in self.file_ops() {
+            match op {
+                Op::Sample { file, .. } => {
+                    ids.insert(file.as_str());
+                }
+                Op::Reverb {
+                    ir: Some(spec), ..
+                } => {
+                    if let Some(file) = spec.file() {
+                        ids.insert(file);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for z in &self.routing.zones {
+            if let Some(file) = z.ir.as_ref().and_then(convolve::IrSpec::file) {
+                ids.insert(file);
+            }
+        }
+        ids.into_iter().map(str::to_owned).collect()
     }
     pub(super) fn validate_sample_count(&self) -> Result<()> {
         if self.sample_ids().len() > MAX_FILES {
@@ -116,39 +198,105 @@ impl Bank {
         }
         Ok(())
     }
+    pub(super) fn require_zone_irs(&self) -> Result<()> {
+        for z in &self.routing.zones {
+            if let Some(file) = z.ir.as_ref().and_then(convolve::IrSpec::file)
+                && z.compiled.get().is_none()
+            {
+                return Err(format!(
+                    "missing impulse response binding for zone {} ({file})",
+                    z.id
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Each file is bound once, before a referencing voice can start. The
     /// Stream already created by the player sees the same Arc<Plan>.
     pub fn bind_sample(&mut self, id: &str, data: &[u8]) -> Result<()> {
         let mut files = BTreeMap::new();
-        let mut pending = Vec::new();
+        let mut pending_samples = Vec::new();
+        let mut pending_node_irs = Vec::new();
+        let mut pending_zone_irs = Vec::new();
         for op in self.file_ops() {
-            if let Op::Sample {
-                file,
-                clip,
-                start,
-                end,
-                ..
-            } = op
+            match op {
+                Op::Sample {
+                    file,
+                    clip,
+                    start,
+                    end,
+                    ..
+                } => {
+                    if let Some(pcm) = clip.get() {
+                        if file == id {
+                            return Err(format!("sample {id} is already bound"));
+                        }
+                        files.insert(file.as_str(), (pcm.encoded, pcm.is_stream()));
+                    } else if file == id {
+                        pending_samples.push((clip, *start, *end));
+                    }
+                }
+                Op::Reverb {
+                    ir: Some(spec),
+                    compiled,
+                    ..
+                } => {
+                    if let Some(file) = spec.file() {
+                        if let Some(ir) = compiled.get() {
+                            if file == id {
+                                return Err(format!("sample {id} is already bound"));
+                            }
+                            if let Some(meta) = ir.source {
+                                files.insert(file, (meta.encoded, meta.is_stream));
+                            }
+                        } else if file == id {
+                            pending_node_irs.push((spec, compiled));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for z in &self.routing.zones {
+            if let Some(spec) = &z.ir
+                && let Some(file) = spec.file()
             {
-                if let Some(pcm) = clip.get() {
+                if let Some(ir) = z.compiled.get() {
                     if file == id {
                         return Err(format!("sample {id} is already bound"));
                     }
-                    files.insert(file, pcm.encoded);
+                    if let Some(meta) = ir.source {
+                        files.insert(file, (meta.encoded, meta.is_stream));
+                    }
                 } else if file == id {
-                    pending.push((clip, *start, *end));
+                    pending_zone_irs.push((spec, z.compiled.as_ref()));
                 }
             }
         }
-        if pending.is_empty() {
+        if pending_samples.is_empty() && pending_node_irs.is_empty() && pending_zone_irs.is_empty() {
             return Err(format!("unreferenced sample {id}"));
         }
-        if data.len() > MAX_BYTES - files.values().sum::<usize>() {
-            return Err("sample files exceed 8 MiB per bank".into());
-        }
-
         let pcm = Arc::new(Pcm::decode(data).map_err(|e| format!("sample {id}: {e}"))?);
-        for &(_, start, end) in &pending {
+        if pcm.is_stream() {
+            let used: usize = files
+                .values()
+                .filter(|(_, stream)| *stream)
+                .map(|(n, _)| *n)
+                .sum();
+            if data.len() > MAX_STREAM_BYTES.saturating_sub(used) {
+                return Err("streamed sample files exceed 48 MiB per bank".into());
+            }
+        } else {
+            let used: usize = files
+                .values()
+                .filter(|(_, stream)| !*stream)
+                .map(|(n, _)| *n)
+                .sum();
+            if data.len() > MAX_BYTES.saturating_sub(used) {
+                return Err("sample files exceed 8 MiB per bank".into());
+            }
+        }
+        for &(_, start, end) in &pending_samples {
             let end = end.unwrap_or(pcm.frames);
             if start >= end || end > pcm.frames {
                 return Err(format!(
@@ -157,37 +305,114 @@ impl Bank {
                 ));
             }
         }
-        for (slot, _, _) in pending {
+        // Compile all IR targets before committing any slots so errors leave state intact.
+        let mut compiled_nodes = Vec::with_capacity(pending_node_irs.len());
+        for (spec, slot) in pending_node_irs {
+            let ir = spec
+                .compile_from_pcm(&pcm)
+                .map_err(|e| format!("sample {id}: {e}"))?;
+            compiled_nodes.push((slot, ir));
+        }
+        let mut compiled_zones = Vec::with_capacity(pending_zone_irs.len());
+        for (spec, slot) in pending_zone_irs {
+            let ir = spec
+                .compile_from_pcm(&pcm)
+                .map_err(|e| format!("sample {id}: {e}"))?;
+            compiled_zones.push((slot, ir));
+        }
+        for (slot, _, _) in pending_samples {
             slot.set(pcm.clone())
+                .map_err(|_| format!("sample {id} was already bound"))?
+        }
+        for (slot, ir) in compiled_nodes {
+            slot.set(ir)
+                .map_err(|_| format!("sample {id} was already bound"))?
+        }
+        for (slot, ir) in compiled_zones {
+            slot.set(ir)
                 .map_err(|_| format!("sample {id} was already bound"))?
         }
         Ok(())
     }
     pub(super) fn sample_summary(&self) -> Option<Value> {
+        fn record_ir(
+            files: &mut BTreeMap<String, Value>,
+            ready: &mut bool,
+            bytes: &mut usize,
+            file: &str,
+            compiled: &std::sync::OnceLock<Arc<convolve::PartitionedIr>>,
+        ) {
+            if files.contains_key(file) {
+                return;
+            }
+            let v = if let Some(ir) = compiled.get()
+                && let Some(m) = ir.source
+            {
+                *bytes += m.encoded;
+                let mut entry = json!({"frames":m.frames,"channels":m.channels,"sourceRate":m.hz,
+                    "bytes":m.encoded,"pcmBytes":m.pcm_bytes,"irFrames":ir.len_frames()});
+                if m.is_stream {
+                    entry["stream"] = json!(true);
+                    entry["codec"] = json!(m.codec);
+                }
+                entry
+            } else {
+                *ready = false;
+                Value::Null
+            };
+            files.insert(file.to_string(), v);
+        }
         let mut files = BTreeMap::new();
         let mut ready = true;
         let mut bytes = 0;
         for op in self.file_ops() {
-            if let Op::Sample { file, clip, .. } = op {
-                if files.contains_key(file) {
-                    continue;
+            match op {
+                Op::Sample { file, clip, .. } => {
+                    if files.contains_key(file.as_str()) {
+                        continue;
+                    }
+                    let v = if let Some(p) = clip.get() {
+                        bytes += p.encoded;
+                        let mut entry = json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
+                            "bytes":p.encoded,"pcmBytes":p.pcm_bytes()});
+                        if p.is_stream() {
+                            entry["stream"] = json!(true);
+                            entry["codec"] = json!(p.codec_name());
+                        }
+                        entry
+                    } else {
+                        ready = false;
+                        Value::Null
+                    };
+                    files.insert(file.clone(), v);
                 }
-                let v = if let Some(p) = clip.get() {
-                    bytes += p.encoded;
-                    json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
-                        "bytes":p.encoded,"pcmBytes":p.data.len()})
-                } else {
-                    ready = false;
-                    Value::Null
-                };
-                files.insert(file, v);
+                Op::Reverb {
+                    ir: Some(spec),
+                    compiled,
+                    ..
+                } => {
+                    if let Some(file) = spec.file() {
+                        record_ir(&mut files, &mut ready, &mut bytes, file, compiled);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for z in &self.routing.zones {
+            if let Some(file) = z.ir.as_ref().and_then(convolve::IrSpec::file) {
+                record_ir(&mut files, &mut ready, &mut bytes, file, &z.compiled);
             }
         }
         (!files.is_empty()).then(|| {
             json!({"ready":ready,"files":files,"bytes":bytes,
-            "limits":{"bytes":MAX_BYTES,"files":MAX_FILES,"seconds":MAX_TIME}})
+            "limits":{"bytes":MAX_BYTES,"streamBytes":MAX_STREAM_BYTES,"files":MAX_FILES,"seconds":MAX_TIME,"streamSeconds":codec::MAX_SECONDS}})
         })
     }
+}
+
+struct BlockSlot {
+    block: u32,
+    samples: Vec<i16>,
 }
 
 // Fixed-point cursor with 48,000 × 2²⁰ units per source frame. Integer
@@ -202,10 +427,26 @@ pub(super) struct Head {
     position: u64,
     looping: bool,
     wraps: u64,
+    /// Two-slot decoded block cache for windowed streamed sample readers.
+    /// Avoids thrashing across block boundaries during 4-point interpolation.
+    cache: Option<[BlockSlot; 2]>,
+    next_slot: usize,
 }
 impl Head {
     pub fn new(pcm: Arc<Pcm>, start: u32, end: Option<u32>, looping: bool) -> Self {
         let size = end.unwrap_or(pcm.frames) - start;
+        let cache = pcm.is_stream().then(|| {
+            [
+                BlockSlot {
+                    block: u32::MAX,
+                    samples: Vec::new(),
+                },
+                BlockSlot {
+                    block: u32::MAX,
+                    samples: Vec::new(),
+                },
+            ]
+        });
         Self {
             pcm,
             start,
@@ -214,10 +455,12 @@ impl Head {
             position: 0,
             looping,
             wraps: 0,
+            cache,
+            next_slot: 0,
         }
     }
     #[inline]
-    fn read(&self, i: i32) -> Vec2 {
+    fn read(&mut self, i: i32) -> Vec2 {
         let n = self.size as i32;
         let index = if (0..n).contains(&i) {
             i
@@ -226,7 +469,42 @@ impl Head {
         } else {
             i.clamp(0, n - 1)
         };
-        self.pcm.at(self.start + index as u32)
+        let frame = self.start + index as u32;
+        match &self.pcm.backing {
+            Backing::Pcm16(data) => read_pcm16(data, self.pcm.channels, frame),
+            Backing::Stream(asset) => {
+                let block = (u64::from(frame) / asset.info.block_frames) as u32;
+                let within = (u64::from(frame) % asset.info.block_frames) as usize;
+                let ch = asset.info.channels as usize;
+                let slots = self.cache.as_mut().expect("stream head cache");
+                let slot = if slots[0].block == block {
+                    0
+                } else if slots[1].block == block {
+                    1
+                } else {
+                    let target = self.next_slot;
+                    self.next_slot ^= 1;
+                    if asset.decode_block(block, &mut slots[target].samples).is_ok() {
+                        slots[target].block = block;
+                    } else {
+                        slots[target].block = u32::MAX;
+                        return Vec2::ZERO;
+                    }
+                    target
+                };
+                let samples = &slots[slot].samples;
+                let base = within * ch;
+                let left = f32::from(samples[base]) * (1. / 32768.);
+                vec2(
+                    left,
+                    if ch == 1 {
+                        left
+                    } else {
+                        f32::from(samples[base + 1]) * (1. / 32768.)
+                    },
+                )
+            }
+        }
     }
     pub fn next(&mut self, rate: f32, pitch: f32) -> Vec2 {
         if self.position >= self.span {
@@ -269,10 +547,24 @@ impl Head {
 impl super::graph::Plan {
     pub(super) fn require_samples(&self) -> Result<()> {
         for node in &self.spec.nodes {
-            if let Op::Sample { file, clip, .. } = &node.op {
-                if clip.get().is_none() {
-                    return Err(format!("missing PCM binding for sample {file}"));
+            match &node.op {
+                Op::Sample { file, clip, .. } => {
+                    if clip.get().is_none() {
+                        return Err(format!("missing PCM binding for sample {file}"));
+                    }
                 }
+                Op::Reverb {
+                    ir: Some(spec),
+                    compiled,
+                    ..
+                } => {
+                    if let Some(file) = spec.file()
+                        && compiled.get().is_none()
+                    {
+                        return Err(format!("missing impulse response binding for {file}"));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())

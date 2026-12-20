@@ -184,7 +184,7 @@ impl Proposal {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Commit {
     pub tick: u32,
@@ -199,18 +199,47 @@ pub(super) struct Due {
 pub(super) struct Authority {
     pub run: Run,
     pub commits: Vec<Commit>,
+    /// Tick immediately before `commits[0]` (0 for uncompacted rooms).
+    pub commits_base_tick: u32,
+    /// Total authoritative simulation steps executed by this authority.
+    pub authority_steps: u64,
     pub scheduled: BTreeMap<u32, Vec<Due>>,
     pub processed: BTreeMap<String, u32>,
     pub controllers: Vec<u8>,
 }
 impl Authority {
     pub fn new(run: Run) -> Self {
+        let base = run.state.tick;
         Self {
             run,
             commits: vec![],
+            commits_base_tick: base,
+            authority_steps: 0,
             scheduled: BTreeMap::new(),
             processed: BTreeMap::new(),
             controllers: vec![],
+        }
+    }
+    pub fn commit_at(&self, tick: u32) -> Option<&Commit> {
+        if tick == 0 || tick <= self.commits_base_tick {
+            return None;
+        }
+        self.commits.get((tick - self.commits_base_tick - 1) as usize)
+    }
+    pub fn commits_range(&self, start: u32, end: u32) -> Option<&[Commit]> {
+        if start < self.commits_base_tick || end < start {
+            return None;
+        }
+        let lo = (start - self.commits_base_tick) as usize;
+        let hi = (end - self.commits_base_tick) as usize;
+        self.commits.get(lo..hi)
+    }
+    pub fn trim_commits(&mut self, keep_window: u32) {
+        let keep = keep_window as usize;
+        if self.commits.len() > keep {
+            let drop_n = self.commits.len() - keep;
+            self.commits.drain(0..drop_n);
+            self.commits_base_tick += drop_n as u32;
         }
     }
     pub fn propose(
@@ -311,6 +340,7 @@ impl Authority {
             sim(self.run.enqueue(c.clone()))?;
         }
         sim(self.run.step())?;
+        self.authority_steps += 1;
         for p in proposals {
             let Some(entry) = due.iter().find(|x| x.proposal.command.id == p.command.id) else {
                 continue;
@@ -370,6 +400,101 @@ pub(super) fn compose(
         return Ok(Vec::new());
     }
     if let Some(play) = &state.play {
+        if cfg.compact_inputs {
+            // Versioned v2 per-seat compact input record: lifts the shared 48-axis limit
+            // to 64 seats / 512 axes while allowing per-seat axis namespaces.
+            let mut by_seat: BTreeMap<u8, serde_json::Map<String, Value>> = BTreeMap::new();
+            if !play.seat_controls.is_empty() {
+                for (&seat_idx, axes) in &play.seat_controls {
+                    let mut m = serde_json::Map::new();
+                    for (axis, &v) in axes {
+                        m.insert(axis.clone(), json!(f64::from(v) / 1000.));
+                    }
+                    if !m.is_empty() {
+                        by_seat.insert(seat_idx, m);
+                    }
+                }
+            } else {
+                // Reconstruct per-seat held axes from flat controls when migrating from tick 0.
+                for (seat_idx, seat_cfg) in cfg.seats.iter().enumerate() {
+                    let mut m = serde_json::Map::new();
+                    for axis in &seat_cfg.axes {
+                        if let Some(&v) = play.controls.get(axis) {
+                            m.insert(axis.clone(), json!(f64::from(v) / 1000.));
+                        }
+                    }
+                    if !m.is_empty() {
+                        by_seat.insert(seat_idx as u8, m);
+                    }
+                }
+            }
+            let mut ui_events = Vec::new();
+            let mut ui_bytes = 2usize;
+            for proposal in proposals {
+                let seat_u8 = proposal.seat as u8;
+                let mut next_axes = serde_json::Map::new();
+                let fields = proposal
+                    .command
+                    .input
+                    .as_object()
+                    .context("expected an input record")?;
+                for (key, value) in fields {
+                    if key == "uiEvents" {
+                        let events = value.as_array().context("uiEvents must be a list")?;
+                        for event in events {
+                            if ui_events.len() >= world::MAX_UI_EVENTS {
+                                break;
+                            }
+                            let mut tagged = event
+                                .as_object()
+                                .context("UI event must be an object")?
+                                .clone();
+                            tagged.insert("seat".into(), json!(proposal.seat));
+                            let mut tagged = Value::Object(tagged);
+                            if cfg.portable_inputs {
+                                portable_numbers(&mut tagged);
+                            }
+                            let cost =
+                                tagged.to_string().len() + usize::from(!ui_events.is_empty());
+                            if ui_bytes + cost > world::MAX_UI_EVENTS_BYTES {
+                                break;
+                            }
+                            ui_bytes += cost;
+                            ui_events.push(tagged);
+                        }
+                    } else {
+                        next_axes.insert(key.clone(), value.clone());
+                    }
+                }
+                if next_axes.is_empty() {
+                    by_seat.remove(&seat_u8);
+                } else {
+                    by_seat.insert(seat_u8, next_axes);
+                }
+            }
+            let mut seats_obj = serde_json::Map::new();
+            for (seat_idx, axes) in by_seat {
+                seats_obj.insert(seat_idx.to_string(), Value::Object(axes));
+            }
+            let mut record = serde_json::Map::new();
+            record.insert("v".into(), json!(world::network_view::INPUT_RECORD_V2));
+            record.insert("seats".into(), Value::Object(seats_obj));
+            if !ui_events.is_empty() {
+                record.insert("uiEvents".into(), Value::Array(ui_events));
+            }
+            let mut input = Value::Object(record);
+            if cfg.portable_inputs {
+                portable_numbers(&mut input);
+            }
+            return Ok(vec![Command {
+                action: Action::Input,
+                input,
+                seat: 0,
+                id: format!("net-{tick}"),
+                tick,
+                ..Default::default()
+            }]);
+        }
         // A client can release its own held controls without clearing another
         // player's controls. The authored script sees one canonical axis map,
         // with interface events from all ui-enabled seats merged in seat order
@@ -493,16 +618,19 @@ mod tests {
                 axes: vec!["p1".into()],
                 entities: vec![],
                 ui: true,
+                team: None,
             },
             Seat {
                 axes: vec!["p2".into()],
                 entities: vec![],
                 ui: true,
+                team: None,
             },
             Seat {
                 axes: vec!["p3".into()],
                 entities: vec![],
                 ui: false,
+                team: None,
             },
         ];
         validate_seats(&seats, &run.state).unwrap();
@@ -520,6 +648,15 @@ mod tests {
             grace_ticks: 60,
             lag_ticks: 12,
             link: Impairment::default(),
+            mode: ReplicationMode::Lockstep,
+            diagnostics: DiagnosticsMode::All,
+            diagnostics_sample: DEFAULT_DIAGNOSTICS_SAMPLE,
+            relevancy: None,
+            compact_inputs: false,
+            checkpoint_journal: false,
+            retain_recording: false,
+            checkpoint_bytes: 0,
+            checkpoint_ops: 0,
         };
         let mut room = Room::new(cfg, &source).unwrap();
         let hs = room.config.handshake();
@@ -590,8 +727,8 @@ mod tests {
         );
         let auth_digest = room.server.run.state.digest();
         for peer in room.peers.values() {
-            assert_eq!(peer.confirmed.state.digest(), auth_digest);
-            assert_eq!(peer.predicted.state.digest(), auth_digest);
+            assert_eq!(peer.confirmed_digest(), auth_digest);
+            assert_eq!(peer.predicted_digest(), auth_digest);
             assert_eq!(json!(&peer.errors)["repairs"], 0);
         }
     }

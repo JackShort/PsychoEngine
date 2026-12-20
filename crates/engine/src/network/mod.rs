@@ -16,6 +16,7 @@ use std::{
 use world::{Action, Command, Project, Recording, Run, State};
 
 mod authority;
+mod codec;
 mod config;
 mod host;
 mod http;
@@ -27,9 +28,11 @@ mod package;
 mod peer;
 mod relay;
 mod relay_client;
+mod relevancy;
 mod rfc6455;
 mod room;
 pub mod services;
+mod slab;
 mod datagram;
 mod dedicated;
 mod standby;
@@ -115,6 +118,7 @@ mod wire;
 mod ws;
 use authority::*;
 use config::*;
+pub use config::MAX_SEATS;
 pub use host::{HostReply, HostRequest, HostTransport, run_local_host, serve};
 pub use dedicated::run_host_cli;
 pub use journal::dispatch;

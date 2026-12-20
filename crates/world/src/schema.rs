@@ -716,6 +716,8 @@ pub struct Components {
     pub policy:Option<crate::npc::PolicyBinding>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub spot:Option<crate::npc::Spot>,
+    #[serde(default,skip_serializing_if="Option::is_none",alias="visibility")]
+    pub visibility:Option<crate::network_view::Visibility>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub custom:BTreeMap<String,serde_json::Value>
 }

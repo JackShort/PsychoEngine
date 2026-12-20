@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod bank;
+pub mod codec;
+mod convolve;
+pub use convolve::{IR_PRESETS, IrConfig, IrNormalize, IrSpec};
 mod dsp;
 mod graph;
 mod sample;
@@ -27,8 +30,8 @@ mod zone;
 pub use zone::{Reverb, Zone, zone_impulse};
 mod acoustics;
 pub use acoustics::{
-    Acoustic, Distance, Emitter, Material, Model, Obstruction, Occlusion, Panning, Placed, Portal,
-    Probe, Spatial, Tracer,
+    Acoustic, Diffraction, DiffractionPath, Distance, Emitter, Material, Model, Obstruction,
+    Occlusion, Panning, Placed, Portal, Probe, Spatial, Tracer,
 };
 
 pub use bank::{Bank, Binding, Clip};

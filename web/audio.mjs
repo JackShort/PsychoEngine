@@ -165,18 +165,250 @@ export function decodePcm(bytes,remaining=24*1024*1024){
   return data
 }
 
-// A music-length recording is cooked as IMA ADPCM in 2041-frame blocks that
-// each restart their own predictor. The file stays encoded in memory and
-// only the blocks about to play are decoded, at the original sample rate.
+// A music-length recording is cooked as IMA ADPCM (2041-frame blocks) or
+// lossless RFC 9639 FLAC with a SEEKTABLE (2048-frame blocks). Each block
+// decodes alone, so the file stays encoded in memory and only the active
+// window is decoded at the original sample rate.
 const STREAM_FILE=24*1024*1024,STREAM_TOTAL=48*1024*1024,BLOCK=2041
 const STEPS=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
   157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,
   1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,
   13899,15289,16818,18500,20350,22385,24623,27086,29794,32767]
 const MOVES=[-1,-1,-1,-1,2,4,6,8]
-// Null for PCM. Only the exact layout the cooker writes is a stream.
+function flacCrc8(bytes,start,end){
+  let crc=0
+  for(let i=start;i<end;i++){
+    crc^=bytes[i]
+    for(let b=0;b<8;b++)crc=(crc&0x80)?((crc<<1)^0x07)&0xFF:(crc<<1)&0xFF
+  }
+  return crc
+}
+function flacCrc16(bytes,start,end){
+  let crc=0
+  for(let i=start;i<end;i++){
+    crc^=bytes[i]<<8
+    for(let b=0;b<8;b++)crc=(crc&0x8000)?((crc<<1)^0x8005)&0xFFFF:(crc<<1)&0xFFFF
+  }
+  return crc
+}
+function flacUtf8(bytes,state){
+  if(state.pos>=state.end)throw Error('Truncated FLAC frame number')
+  const first=bytes[state.pos++]
+  if(first<0x80)return first
+  let extra=0
+  for(let mask=0x80;mask&&(first&mask);mask>>=1)extra++
+  if(extra<2||extra>7)throw Error('Invalid FLAC UTF-8 frame number')
+  let val=extra===7?0:(first&((1<<(7-extra))-1))
+  for(let i=1;i<extra;i++){
+    if(state.pos>=state.end)throw Error('Truncated FLAC frame number')
+    const b=bytes[state.pos++]
+    if((b&0xC0)!==0x80)throw Error('Invalid FLAC UTF-8 continuation')
+    val=val*64+(b&0x3F)
+  }
+  return val
+}
+function flacInfo(bytes){
+  const u8=new Uint8Array(bytes),d=new DataView(bytes)
+  if(d.byteLength>STREAM_FILE)throw Error('Invalid stream size')
+  if(d.byteLength<42)throw Error('Truncated FLAC stream header')
+  let pos=4,info=null,seekpoints=null,seen=0
+  while(true){
+    if(pos+4>d.byteLength||++seen>16)throw Error('Invalid FLAC metadata')
+    const h=u8[pos],last=!!(h&0x80),kind=h&0x7F
+    const len=(u8[pos+1]<<16)|(u8[pos+2]<<8)|u8[pos+3]
+    pos+=4
+    if(pos+len>d.byteLength)throw Error('Truncated FLAC metadata')
+    if(kind===0){
+      if(info||len!==34)throw Error('Invalid FLAC STREAMINFO')
+      const minBs=d.getUint16(pos,false),maxBs=d.getUint16(pos+2,false)
+      const hi=d.getUint32(pos+10,false),lo=d.getUint32(pos+14,false)
+      const rate=(hi>>>12)&0xFFFFF
+      const channels=((hi>>>9)&7)+1
+      const bps=((hi>>>4)&31)+1
+      const frames=(hi&0xF)*4294967296+lo
+      if(minBs<16||minBs!==maxBs||maxBs>8192||rate<8000||rate>96000||channels<1||channels>2||bps!==16||frames<1||frames>rate*3600)
+        throw Error('Unsupported FLAC stream layout')
+      info={channels,rate,frames,blockFrames:maxBs}
+    }else if(kind===3){
+      if(seekpoints||len%18!==0)throw Error('Invalid FLAC SEEKTABLE')
+      const count=len/18
+      seekpoints=[]
+      for(let i=0,p=pos;i<count;i++,p+=18){
+        const sample=d.getUint32(p,false)*4294967296+d.getUint32(p+4,false)
+        const offset=d.getUint32(p+8,false)*4294967296+d.getUint32(p+12,false)
+        const samples=d.getUint16(p+16,false)
+        seekpoints.push([sample,offset,samples])
+      }
+    }else if(kind===127)throw Error('Invalid FLAC metadata')
+    pos+=len
+    if(last)break
+  }
+  if(!info||!seekpoints||pos>=d.byteLength)throw Error('Missing FLAC stream data')
+  const blocks=Math.ceil(info.frames/info.blockFrames)
+  if(seekpoints.length!==blocks)throw Error('FLAC seektable length mismatch')
+  const offsets=new Uint32Array(blocks+1)
+  let prevEnd=pos
+  for(let i=0;i<blocks;i++){
+    const [sample,rel,count]=seekpoints[i]
+    const expSample=i*info.blockFrames
+    const expCount=Math.min(info.blockFrames,info.frames-expSample)
+    const abs=pos+rel
+    if(sample!==expSample||count!==expCount||abs<prevEnd||abs>=d.byteLength||(i===0&&rel!==0))
+      throw Error('Invalid FLAC seektable entry')
+    offsets[i]=abs
+    prevEnd=abs+1
+  }
+  offsets[blocks]=d.byteLength
+  for(let i=0;i<blocks;i++){
+    const a=offsets[i],b=offsets[i+1]
+    if(b-a<8||u8[a]!==0xFF||u8[a+1]!==0xF8)throw Error('Invalid FLAC frame sync')
+    const bsCode=u8[a+2]>>4,srCode=u8[a+2]&0xF,chAssign=u8[a+3]>>4,ssCode=(u8[a+3]>>1)&7
+    if((u8[a+3]&1)!==0||ssCode!==4)throw Error('Unsupported FLAC frame format')
+    if(info.channels===1?chAssign!==0:!(chAssign===1||chAssign===8||chAssign===9||chAssign===10))
+      throw Error('Invalid FLAC channel assignment')
+    const st={pos:a+4,end:b}
+    if(flacUtf8(u8,st)!==i)throw Error('FLAC frame number mismatch')
+    if(bsCode===6)st.pos+=1;else if(bsCode===7)st.pos+=2;else if(bsCode===0)throw Error('Invalid FLAC block size')
+    if(srCode===12)st.pos+=1;else if(srCode===13||srCode===14)st.pos+=2;else if(srCode===15)throw Error('Invalid FLAC rate')
+    if(st.pos+3>b||flacCrc8(u8,a,st.pos)!==u8[st.pos])throw Error('FLAC header CRC mismatch')
+    if(flacCrc16(u8,a,b-2)!==((u8[b-2]<<8)|u8[b-1]))throw Error('FLAC frame CRC mismatch')
+  }
+  return {codec:'flac',data:u8,channels:info.channels,rate:info.rate,frames:info.frames,
+    blockFrames:info.blockFrames,offsets,window:Math.min(info.frames,info.rate*3)*info.channels*4}
+}
+function decodeFlacBlock(s,index,out){
+  const u8=s.data,a=s.offsets[index],b=s.offsets[index+1]
+  const bsCode=u8[a+2]>>4,srCode=u8[a+2]&0xF,chAssign=u8[a+3]>>4
+  const st={pos:a+4,end:b}
+  flacUtf8(u8,st)
+  let n
+  if(bsCode===1)n=192
+  else if(bsCode>=2&&bsCode<=5)n=576<<(bsCode-2)
+  else if(bsCode===6)n=u8[st.pos++]+1
+  else if(bsCode===7){n=((u8[st.pos]<<8)|u8[st.pos+1])+1;st.pos+=2}
+  else n=256<<(bsCode-8)
+  if(srCode===12)st.pos+=1;else if(srCode===13||srCode===14)st.pos+=2
+  st.pos+=1 // CRC-8
+  let byte=st.pos,bit=0
+  const end=b-2
+  const readBits=count=>{
+    let val=0
+    while(count>0){
+      const avail=8-bit,take=count<avail?count:avail
+      val=val*(1<<take)+((u8[byte]>>(avail-take))&((1<<take)-1))
+      bit+=take
+      if(bit===8){bit=0;byte++}
+      count-=take
+    }
+    return val
+  }
+  const readSigned=count=>{
+    if(!count)return 0
+    const raw=readBits(count)
+    const sign=1<<(count-1)
+    return raw>=sign?raw-sign*2:raw
+  }
+  const readUnary=()=>{
+    let zeros=0
+    while(byte<end){
+      const avail=8-bit,masked=u8[byte]&((1<<avail)-1)
+      if(masked){
+        let lead=0
+        for(let m=1<<(avail-1);m&&!(masked&m);m>>=1)lead++
+        zeros+=lead
+        bit+=lead+1
+        if(bit===8){bit=0;byte++}
+        return zeros
+      }
+      zeros+=avail;bit=0;byte++
+    }
+    throw Error('Truncated FLAC unary code')
+  }
+  const decodeResidual=(dst,order)=>{
+    const method=readBits(2),paramBits=method?5:4,escape=method?31:15
+    const po=readBits(4),parts=1<<po,partLen=n>>po
+    let cur=order
+    for(let p=0;p<parts;p++){
+      const count=p===0?partLen-order:partLen
+      const param=readBits(paramBits)
+      if(param===escape){
+        const rawBits=readBits(5)
+        for(let i=0;i<count;i++)dst[cur++]=readSigned(rawBits)
+      }else{
+        const mult=Math.pow(2,param)
+        for(let i=0;i<count;i++){
+          const q=readUnary(),rem=param?readBits(param):0
+          const u=q*mult+rem
+          dst[cur++]=(u&1)?-Math.floor(u/2)-1:Math.floor(u/2)
+        }
+      }
+    }
+  }
+  const decodeSubframe=bps=>{
+    const h=readBits(8),kind=(h>>1)&0x3F
+    let wasted=0
+    if(h&1){wasted=readUnary()+1;bps-=wasted}
+    const dst=new Int32Array(n)
+    if(kind===0){
+      dst.fill(readSigned(bps))
+    }else if(kind===1){
+      for(let i=0;i<n;i++)dst[i]=readSigned(bps)
+    }else if(kind>=8&&kind<=12){
+      const order=kind-8
+      for(let i=0;i<order;i++)dst[i]=readSigned(bps)
+      decodeResidual(dst,order)
+      for(let i=order;i<n;i++){
+        let pred=0
+        if(order===1)pred=dst[i-1]
+        else if(order===2)pred=2*dst[i-1]-dst[i-2]
+        else if(order===3)pred=3*dst[i-1]-3*dst[i-2]+dst[i-3]
+        else if(order===4)pred=4*dst[i-1]-6*dst[i-2]+4*dst[i-3]-dst[i-4]
+        dst[i]+=pred
+      }
+    }else if(kind>=32){
+      const order=kind-31
+      for(let i=0;i<order;i++)dst[i]=readSigned(bps)
+      const prec=readBits(4)+1,shift=readSigned(5)
+      const coeffs=new Int32Array(order)
+      for(let j=0;j<order;j++)coeffs[j]=readSigned(prec)
+      decodeResidual(dst,order)
+      const div=Math.pow(2,shift)
+      for(let i=order;i<n;i++){
+        let sum=0
+        for(let j=0;j<order;j++)sum+=coeffs[j]*dst[i-1-j]
+        dst[i]+=Math.floor(sum/div)
+      }
+    }
+    if(wasted)for(let i=0;i<n;i++)dst[i]<<=wasted
+    return dst
+  }
+  const chCount=s.channels,chData=[]
+  for(let c=0;c<chCount;c++){
+    const side=(chAssign===8&&c===1)||(chAssign===9&&c===0)||(chAssign===10&&c===1)
+    chData.push(decodeSubframe(side?17:16))
+  }
+  if(chCount===1){
+    const o=out[0],src=chData[0]
+    for(let i=0;i<n;i++)o[i]=Math.max(-32768,Math.min(32767,src[i]))/32768
+  }else{
+    const o0=out[0],o1=out[1],a0=chData[0],a1=chData[1]
+    for(let i=0;i<n;i++){
+      const x=a0[i],y=a1[i]
+      let l,r
+      if(chAssign===1){l=x;r=y}
+      else if(chAssign===8){l=x;r=x-y}
+      else if(chAssign===9){l=x+y;r=y}
+      else{const mid=x*2+(y&1);l=Math.floor((mid+y)/2);r=Math.floor((mid-y)/2)}
+      o0[i]=Math.max(-32768,Math.min(32767,l))/32768
+      o1[i]=Math.max(-32768,Math.min(32767,r))/32768
+    }
+  }
+  return n
+}
+// Null for PCM. Only the exact IMA-ADPCM or FLAC layout the cooker writes is a stream.
 export function streamInfo(bytes){
   const d=new DataView(bytes),u16=i=>d.getUint16(i,true),u32=i=>d.getUint32(i,true)
+  if(d.byteLength>=4&&d.getUint32(0)===0x664c6143)return flacInfo(bytes)
   if(d.byteLength<24||d.getUint32(0)!==0x52494646||d.getUint32(8)!==0x57415645||
      d.getUint32(12)!==0x666d7420||u16(20)!==0x11)return null
   if(d.byteLength<=60||d.byteLength>STREAM_FILE)throw Error('Invalid stream size')
@@ -186,39 +418,49 @@ export function streamInfo(bytes){
     throw Error('Unsupported stream layout')
   if(frames<1||size!==Math.ceil(frames/BLOCK)*1024*channels||d.byteLength!==60+size||u32(4)+8!==d.byteLength)
     throw Error('Stream length mismatch')
-  return {data:new Uint8Array(bytes),channels,rate,frames,window:Math.min(frames,rate*3)*channels*4}
+  return {codec:'ima-adpcm',data:new Uint8Array(bytes),channels,rate,frames,blockFrames:BLOCK,
+    window:Math.min(frames,rate*3)*channels*4}
 }
-// `count` frames from frame `start` as one Float32Array per channel. The
-// position wraps, so a loop needs no seam handling by the caller.
-export function streamFrames(s,start,count){
-  const n=s.channels,d=s.data,out=Array.from({length:n},()=>new Float32Array(count))
-  const block=Array.from({length:n},()=>new Float32Array(BLOCK))
-  for(let done=0,at=start%s.frames;done<count;){
-    const index=Math.floor(at/BLOCK),base=60+index*1024*n
-    for(let c=0;c<n;c++){
-      const o=block[c],head=base+4*c
-      let p=(d[head]|d[head+1]<<8)<<16>>16,step=Math.min(88,d[head+2]),k=0
-      o[k++]=p/32768
-      for(let i=base+4*n+4*c;k<BLOCK;i+=4*n){
-        for(let j=0;j<4;j++){
-          for(let code=d[i+j],half=0;half<2;half++,code>>=4){
-            const size=STEPS[step]
-            let delta=size>>3
-            if(code&4)delta+=size
-            if(code&2)delta+=size>>1
-            if(code&1)delta+=size>>2
-            p=code&8?Math.max(-32768,p-delta):Math.min(32767,p+delta)
-            step=Math.max(0,Math.min(88,step+MOVES[code&7]))
-            o[k++]=p/32768
+// `count` frames from frame `start` as one Float32Array per channel. When
+// `loop` is true (default), the position wraps across the loop seam.
+export function streamFrames(s,start,count,loop=true){
+  const n=s.channels,d=s.data,bf=s.blockFrames||BLOCK
+  const out=Array.from({length:n},()=>new Float32Array(count))
+  const block=Array.from({length:n},()=>new Float32Array(bf))
+  let at=loop?((start%s.frames)+s.frames)%s.frames:start
+  for(let done=0;done<count;){
+    if(!loop&&at>=s.frames)break
+    const index=Math.floor(at/bf)
+    let blockLen
+    if(s.codec==='flac'){
+      blockLen=decodeFlacBlock(s,index,block)
+    }else{
+      const base=60+index*1024*n
+      for(let c=0;c<n;c++){
+        const o=block[c],head=base+4*c
+        let p=(d[head]|d[head+1]<<8)<<16>>16,step=Math.min(88,d[head+2]),k=0
+        o[k++]=p/32768
+        for(let i=base+4*n+4*c;k<BLOCK;i+=4*n){
+          for(let j=0;j<4;j++){
+            for(let code=d[i+j],half=0;half<2;half++,code>>=4){
+              const size=STEPS[step]
+              let delta=size>>3
+              if(code&4)delta+=size
+              if(code&2)delta+=size>>1
+              if(code&1)delta+=size>>2
+              p=code&8?Math.max(-32768,p-delta):Math.min(32767,p+delta)
+              step=Math.max(0,Math.min(88,step+MOVES[code&7]))
+              o[k++]=p/32768
+            }
           }
         }
       }
+      blockLen=Math.min(BLOCK,s.frames-index*BLOCK)
     }
-    // The last block is padded. Frames past the recording are not played.
-    const from=at-index*BLOCK,take=Math.min(count-done,Math.min(BLOCK,s.frames-index*BLOCK)-from)
+    const from=at-index*bf,take=Math.min(count-done,blockLen-from)
     for(let c=0;c<n;c++)out[c].set(block[c].subarray(from,from+take),done)
     done+=take
-    at=(at+take)%s.frames
+    at=loop?(at+take)%s.frames:at+take
   }
   return out
 }
@@ -282,9 +524,11 @@ export class Mixer {
     for(const id of ids){
       try{
         const bed=this.music.file===id||this.ambient.some(a=>a.file===id)
-        const bytes=await sealedSample(manifest,id,remaining,bed?Math.min(streamed,STREAM_FILE):undefined)
-        const stream=bed?streamInfo(bytes):null
+        const limit=Math.max(Math.min(remaining,8388608),Math.min(streamed,STREAM_FILE))
+        const bytes=await sealedSample(manifest,id,remaining,limit)
+        const stream=streamInfo(bytes)
         if(stream){
+          if(bytes.byteLength>Math.min(streamed,STREAM_FILE))throw Error('Stream exceeds the stream budget')
           if(stream.window>remaining)throw Error('Stream exceeds the decode budget')
           this.streams.set(id,stream)
           remaining-=stream.window
@@ -401,6 +645,7 @@ export class Mixer {
   release(v,at=0){
     if(v.ending)return
     v.ending=true
+    if(v.timer){clearTimeout(v.timer);v.timer=null}
     const t=Math.max(this.ctx.currentTime,at)
     v.out.gain.cancelScheduledValues(t)
     v.out.gain.setTargetAtTime(0,t,.018)
@@ -485,44 +730,83 @@ export class Mixer {
     src.connect(v.out);this.source(v,src)
     src.start(time,v.loop?(this.tick/60*pitch)%buffer.duration:0)
   }
-  // A streamed bed decodes about half a second at a time and keeps a short
+  // A streamed voice decodes about half a second at a time and keeps a short
   // lead scheduled. Neighbouring pieces share 64 frames under complementary
-  // ramps, so a device that resamples hears no edge between them.
-  stream(v,s,time,pitch=1){
-    const c=this.ctx,size=Math.max(1,Math.round(s.rate/2/BLOCK))*BLOCK,lap=64
+  // ramps, so a device that resamples hears no edge between them. Works for
+  // looping beds, finite one-shot cues, and seeking sound cursors.
+  stream(v,s,time,pitch=1,opts={}){
+    const c=this.ctx,bf=s.blockFrames||BLOCK,size=Math.max(1,Math.round(s.rate/2/bf))*bf,lap=64
+    const loop=opts.loop??true,until=opts.until??Infinity,curve=opts.curve||null
     // A silent holder keeps the voice alive when a stalled page lets every
-    // scheduled piece finish. It ends with the voice.
+    // scheduled piece finish. It ends with the voice or when a finite stream ends.
     const hold=c.createConstantSource()
     hold.offset.value=0
     hold.connect(v.out);this.source(v,hold)
     hold.start(time)
-    let frame=Math.floor(this.tick/60*pitch*s.rate)%s.frames,next=time
+    const rawStart=opts.startFrame??(loop?(this.tick/60*pitch*s.rate)%s.frames:0)
+    let frame=loop?((Math.floor(rawStart)%s.frames)+s.frames)%s.frames:Math.max(0,Math.floor(rawStart))
+    let subStart=rawStart-Math.floor(rawStart)
+    let next=time,firstChunk=true,finished=false
     // An offline render has no later moment to decode in, so it takes the
     // whole length it will render at once.
     const offline=typeof c.startRendering==='function',lead=offline?c.length/c.sampleRate:1.5
     v.pump=()=>{
-      if(v.ending||!this.active.has(v)||this.ctx!==c)return
+      if(v.ending||finished||!this.active.has(v)||this.ctx!==c)return
       if(next<c.currentTime)next=c.currentTime+.02
-      while(next-c.currentTime<lead){
-        const data=streamFrames(s,frame,size+lap)
-        const buffer=new AudioBuffer({numberOfChannels:s.channels,length:size+lap,sampleRate:s.rate})
+      const horizon=Math.min(until,c.currentTime+lead)
+      while(next<horizon&&!finished){
+        let chunkLen,advance,fadeIn,fadeOut
+        if(loop){
+          chunkLen=size+lap;advance=size
+          fadeIn=true;fadeOut=true
+        }else{
+          const remain=s.frames-frame
+          if(remain<=0){finished=true;try{hold.stop(next)}catch{};break}
+          if(remain<=size){
+            chunkLen=remain;advance=remain
+            fadeIn=!firstChunk;fadeOut=false;finished=true
+          }else{
+            chunkLen=Math.min(size+lap,remain);advance=size
+            fadeIn=!firstChunk;fadeOut=chunkLen>size
+          }
+        }
+        const data=streamFrames(s,frame,chunkLen,loop)
+        const buffer=new AudioBuffer({numberOfChannels:s.channels,length:chunkLen,sampleRate:s.rate})
+        const inLap=fadeIn?Math.min(lap,chunkLen):0
+        const outLap=fadeOut?chunkLen-advance:0
         for(let ch=0;ch<s.channels;ch++){
           const out=data[ch]
-          for(let i=0;i<lap;i++){
-            const w=(i+.5)/lap
-            out[i]*=w
-            out[size+i]*=1-w
-          }
+          for(let i=0;i<inLap;i++)out[i]*=(i+.5)/inLap
+          for(let i=0;i<outLap;i++)out[advance+i]*=1-(i+.5)/outLap
           buffer.getChannelData(ch).set(out)
         }
         const src=c.createBufferSource()
         src.buffer=buffer;src.playbackRate.value=pitch
+        if(curve){
+          const first=Math.floor(Math.round(time*48000)/128+1)*128
+          const chunkEnd=next+chunkLen/s.rate/pitch
+          for(let i=0;i<curve.length;i++){
+            const at=(first+i*128)/48000
+            if(at>=next&&at<=chunkEnd)src.playbackRate.setValueAtTime(curve[i],at)
+          }
+        }
         src.connect(v.out);this.source(v,src)
-        src.start(next)
-        next+=size/s.rate/pitch
-        frame=(frame+size)%s.frames
+        const offsetSec=firstChunk&&subStart>0?subStart/s.rate:0
+        src.start(next,offsetSec)
+        const endAt=next+(chunkLen-subStart)/s.rate/pitch
+        if(Number.isFinite(until)&&endAt>=until){
+          try{src.stop(until)}catch{}
+          try{hold.stop(until)}catch{}
+          finished=true
+        }else if(finished){
+          try{hold.stop(endAt)}catch{}
+        }
+        next+=(advance-subStart)/s.rate/pitch
+        subStart=0
+        firstChunk=false
+        frame=loop?(frame+advance)%s.frames:frame+advance
       }
-      if(!offline)v.timer=setTimeout(v.pump,250)
+      if(!offline&&!finished)v.timer=setTimeout(v.pump,250)
     }
     v.pump()
   }
@@ -532,14 +816,16 @@ export class Mixer {
     if(!row.playing||!this.ctx||!this.prefs.sound)return
     const id=row.cue,def=this.graphs?.plan.bindings[id]||options(this.config.cues?.[id])
     const graph=def.graph, buffer=graph?this.graphs?.clips.get(graph)?.buffer:this.files.get(def.file)
-    if(!buffer)return // a late decode joins at the next published source frame
+    const stream=!graph&&!buffer?this.streams.get(def.file):null
+    if(!buffer&&!stream)return // a late decode joins at the next published source frame
+    const duration=buffer?buffer.duration:stream.frames/stream.rate
     const offset=(row.sourceSample+row.sourceFraction)/row.sourceRate
-    if(!(offset>=0&&offset<buffer.duration&&row.rate>0&&t<until))return
+    if(!(offset>=0&&offset<duration&&row.rate>0&&t<until))return
     const bus=buses.includes(row.bus)?row.bus:buses.includes(def.bus)?def.bus:'effects'
     const priority=clamp(def.priority??(bus==='dialogue'?3:bus==='ui'?2:1),0,5)
     if(graph&&!this.graphs.reserve(priority,t,id))return
     const gain=clamp(row.gain*(def.gain??1),0,3)*(graph?this.graphs.busGain(bus):1)
-    const end=row.loop||curve?until:Math.min(until,t+(buffer.duration-offset)/row.rate)
+    const end=row.loop||curve?until:Math.min(until,t+(duration-offset)/row.rate)
     const v=this.voice(id,bus,gain,{at:row.at,range:clamp(def.range??20,.1,10000),priority,
       graph,until:end,cursor:row,start:t,offset,pitch:row.rate,order:this.scheduled,drift:0})
     if(!v)return
@@ -547,15 +833,19 @@ export class Mixer {
       v.out.gain.cancelScheduledValues(0)
       v.out.gain.setValueAtTime(gain,t)
     }
-    const src=this.ctx.createBufferSource()
-    src.buffer=buffer;src.loop=!!row.loop;src.playbackRate.value=row.rate
-    if(curve){
-      const first=Math.floor(Math.round(t*48000)/128+1)*128
-      for(let i=0;i<curve.length;i++)src.playbackRate.setValueAtTime(curve[i],(first+i*128)/48000)
+    if(stream){
+      this.stream(v,stream,t,row.rate,{loop:!!row.loop,startFrame:row.sourceSample+row.sourceFraction,until,curve})
+    }else{
+      const src=this.ctx.createBufferSource()
+      src.buffer=buffer;src.loop=!!row.loop;src.playbackRate.value=row.rate
+      if(curve){
+        const first=Math.floor(Math.round(t*48000)/128+1)*128
+        for(let i=0;i<curve.length;i++)src.playbackRate.setValueAtTime(curve[i],(first+i*128)/48000)
+      }
+      src.connect(v.out);this.source(v,src)
+      src.start(t,offset)
+      if(Number.isFinite(until))src.stop(until)
     }
-    src.connect(v.out);this.source(v,src)
-    src.start(t,offset)
-    if(Number.isFinite(until))src.stop(until)
     if(bus==='dialogue'||def.duck){
       v.duck=true
       const duck=this.duck.gain
@@ -573,6 +863,7 @@ export class Mixer {
   stopCursor(v){
     const now=this.ctx.currentTime
     v.ending=true
+    if(v.timer){clearTimeout(v.timer);v.timer=null}
     if(v.duck){
       const duck=this.duck.gain
       duck.cancelScheduledValues(now)
@@ -642,7 +933,8 @@ export class Mixer {
     const preset=def.preset||id
     const layers=(Array.isArray(def.layers)?def.layers:Object.hasOwn(presets,preset)?presets[preset]:[]).filter(a=>a&&typeof a==='object').slice(0,12)
     const buffer=this.files.get(def.file)
-    if(!layers.length&&!buffer){this.dropped++;return}
+    const stream=!buffer&&this.streams.get(def.file)
+    if(!layers.length&&!buffer&&!stream){this.dropped++;return}
     const bus=buses.includes(event.bus)?event.bus:buses.includes(def.bus)?def.bus:'effects'
     const gain=clamp((event.gain??1)*(def.gain??1),0,3)
     const priority=clamp(event.priority??def.priority??(bus==='dialogue'?3:bus==='ui'?2:1),0,5)
@@ -662,18 +954,20 @@ export class Mixer {
     if(!v)return
     const pitch=clamp((event.pitch??1)*(def.pitch??1),.22,4)
     if(buffer)this.file(v,buffer,t,pitch)
+    else if(stream)this.stream(v,stream,t,pitch,{loop:false})
     else for(const a of layers)this.layer(v,a,t,pitch)
     if(bus==='dialogue'||def.duck){
       const duck=this.duck.gain
       duck.cancelScheduledValues(t)
       duck.setTargetAtTime(.34,t,.036)
-      duck.setTargetAtTime(1,t+(buffer?buffer.duration/pitch:.69),.285)
+      const dur=buffer?buffer.duration/pitch:stream?stream.frames/stream.rate/pitch:.69
+      duck.setTargetAtTime(1,t+dur,.285)
     }
     this.scheduled++
     if(this.history.length>=48)this.history.shift()
     this.history.push({cue:id,bus,time:t,tick:event.tick??this.tick,gain,pitch,priority,
       offsetSamples:offset,clockSample:Math.round(t*48000),eventSample:(event.tick??this.tick)*800+offset,
-      pan:spatial(v.at,this.camera,v.range).pan,file:buffer?def.file:null})
+      pan:spatial(v.at,this.camera,v.range).pan,file:(buffer||stream)?def.file:null})
   }
   events(events,tick){
     const now=this.ctx?.currentTime||0
@@ -824,7 +1118,7 @@ export class Mixer {
       outputRate:this.ctx?.sampleRate,history:this.history,errors:this.errors,
       decodedFiles:[...this.files].map(([id,b])=>({id,channels:b.numberOfChannels,
         frames:b.length,rate:b.sampleRate,bytes:b.numberOfChannels*b.length*4})),
-      streams:[...this.streams].map(([id,s])=>({id,channels:s.channels,frames:s.frames,rate:s.rate,
+      streams:[...this.streams].map(([id,s])=>({id,codec:s.codec,channels:s.channels,frames:s.frames,rate:s.rate,
         encodedBytes:s.data.length,windowBytes:s.window}))}
   }
 }

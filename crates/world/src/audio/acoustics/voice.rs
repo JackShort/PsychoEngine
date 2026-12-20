@@ -86,12 +86,16 @@ pub struct Renderer {
     direct: Path,
     bent: Option<Box<Path>>,
     rate: Ramp,
-    send: Ramp,
-    zone: usize,
+    /// Per-zone reverb sends ramped smoothly across boundaries so crossing
+    /// between zones crossfades without resetting or dropping outgoing tails.
+    sends: Vec<Ramp>,
     left: u32,
     keys: Vec<(u64, [f32; 4])>,
     cursor: usize,
     heard: [f32; 4],
+    diff_keys: Vec<(u64, Option<DiffractionPath>)>,
+    diff_cursor: usize,
+    heard_diff: Option<DiffractionPath>,
     time: u64,
     fresh: bool,
     pub placed: Placed,
@@ -109,12 +113,14 @@ impl Renderer {
             direct: Path::new(Aim::new(0., OPEN, 0., None)),
             bent: None,
             rate: Ramp { now: 1., to: 1., ..flat },
-            send: flat,
-            zone: 0,
+            sends: vec![flat; scene.zones.len()],
             left: 0,
             keys: vec![],
             cursor: 0,
             heard: CLEAR,
+            diff_keys: vec![],
+            diff_cursor: 0,
+            heard_diff: None,
             time: 0,
             fresh: true,
             placed: Placed { panning: resolved.panning, transmission: 1., rate: [1.; 2], ..Default::default() },
@@ -144,6 +150,40 @@ impl Renderer {
             self.cursor = 0;
         }
         self.keys.push((sample, row))
+    }
+    /// Measured obstacle-edge diffraction path from `sample` on (`None` clears).
+    pub fn diffract(&mut self, sample: u64, path: Option<DiffractionPath>) {
+        if self.diff_cursor > 0 {
+            self.diff_keys.drain(..self.diff_cursor);
+            self.diff_cursor = 0;
+        }
+        self.diff_keys.push((sample, path));
+    }
+    fn keyed_diff(&mut self, sample: u64) -> Option<DiffractionPath> {
+        while self.diff_cursor + 1 < self.diff_keys.len()
+            && self.diff_keys[self.diff_cursor + 1].0 <= sample
+        {
+            self.diff_cursor += 1;
+        }
+        let &(start, a) = self.diff_keys.get(self.diff_cursor)?;
+        match self.diff_keys.get(self.diff_cursor + 1) {
+            Some(&(end, b)) if sample > start => {
+                let t = (sample - start) as f32 / (end - start) as f32;
+                match (a, b) {
+                    (Some(da), Some(db)) => Some(da.lerp(db, t)),
+                    (Some(da), None) => Some(DiffractionPath {
+                        gain: da.gain * (1. - t),
+                        ..da
+                    }),
+                    (None, Some(db)) => Some(DiffractionPath {
+                        gain: db.gain * t,
+                        ..db
+                    }),
+                    (None, None) => None,
+                }
+            }
+            _ => a,
+        }
     }
     fn keyed(&mut self, sample: u64) -> [f32; 4] {
         while self.cursor + 1 < self.keys.len() && self.keys[self.cursor + 1].0 <= sample {
@@ -181,8 +221,10 @@ impl Renderer {
             o[i] = 1. - k * (1. - o[i]);
             o[i + 1] += (OPEN - o[i + 1]) * (1. - k);
         }
+        let diff_target = self.keyed_diff(due);
         if self.fresh {
-            self.heard = o
+            self.heard = o;
+            self.heard_diff = diff_target;
         } else {
             // Glide toward a new measurement so an edge never switches.
             let elapsed = due.saturating_sub(self.time) as f32;
@@ -190,6 +232,18 @@ impl Renderer {
             for i in 0..4 {
                 self.heard[i] += (o[i] - self.heard[i]) * k
             }
+            self.heard_diff = match (self.heard_diff, diff_target) {
+                (Some(cur), Some(next)) => Some(cur.lerp(next, k)),
+                (Some(cur), None) => {
+                    let g = cur.gain * (1. - k);
+                    (g > 1e-4).then_some(DiffractionPath { gain: g, ..cur })
+                }
+                (None, Some(next)) => Some(DiffractionPath {
+                    gain: next.gain * k,
+                    ..next
+                }),
+                (None, None) => None,
+            };
         }
         self.time = due;
         let o = self.heard;
@@ -199,10 +253,11 @@ impl Renderer {
         let hz = air::series(air::cutoff(d, self.source.air), o[1]);
         self.direct.aim(scene.aim(panning, head, dir, level * o[0], hz), frames);
 
-        // The same source again, bent through the openings toward it. It
-        // takes over as the direct path closes and leaves as it clears.
+        // The same source again, bent through the openings toward it — or
+        // diffracted around a blocking collider's silhouette edge when no
+        // portal connects source and listener. Takes over as direct sight closes.
         let mut routed = 0.;
-        match scene.route(at, head.eye) {
+        let bent_aim = match scene.route(at, head.eye) {
             Some(route) if o[0] < 1. => {
                 let near = route.point - head.eye;
                 let dir = near.try_normalize().unwrap_or(head.forward);
@@ -211,17 +266,31 @@ impl Renderer {
                     * o[2]
                     * (1. - o[0]);
                 let hz = air::series(air::series(air::cutoff(route.length, self.source.air), route.hz), o[3]);
-                let aim = scene.aim(panning, head, dir, routed, hz);
-                match &mut self.bent {
-                    Some(path) => path.aim(aim, frames),
-                    None => {
-                        let mut path = Path::new(aim.muted());
-                        path.aim(aim, frames);
-                        self.bent = Some(Box::new(path))
-                    }
-                }
+                Some(scene.aim(panning, head, dir, routed, hz))
             }
-            _ => {
+            _ => match self.heard_diff {
+                Some(diff) if o[0] < 1. && diff.gain > 1e-4 => {
+                    let near = Vec3::from(diff.edge) - head.eye;
+                    let dir = near.try_normalize().unwrap_or(head.forward);
+                    routed = self.source.distance.gain(diff.length, self.source.range)
+                        * diff.gain
+                        * (1. - o[0]);
+                    let hz = air::series(air::cutoff(diff.length, self.source.air), diff.lowpass);
+                    Some(scene.aim(panning, head, dir, routed, hz))
+                }
+                _ => None,
+            },
+        };
+        match bent_aim {
+            Some(aim) => match &mut self.bent {
+                Some(path) => path.aim(aim, frames),
+                None => {
+                    let mut path = Path::new(aim.muted());
+                    path.aim(aim, frames);
+                    self.bent = Some(Box::new(path))
+                }
+            },
+            None => {
                 if let Some(path) = &mut self.bent {
                     path.aim(path.target().muted(), frames)
                 }
@@ -230,12 +299,12 @@ impl Renderer {
 
         let ratio = doppler::ratio(s.speed_of_sound, self.source.doppler, -dir, velocity, head.velocity, self.bounds);
         self.rate.aim(ratio, frames);
-        let (zone, send) = scene.excites(at).unwrap_or((self.zone, 0.));
-        if zone != self.zone {
-            self.send.now = 0.;
-            self.zone = zone;
+        if !self.sends.is_empty() {
+            let (weights, _) = zone::zone_sends(&scene.zones, at.into());
+            for (z, ramp) in self.sends.iter_mut().enumerate() {
+                ramp.aim(weights[z] * self.source.reverb, frames);
+            }
         }
-        self.send.aim(send * self.source.reverb, frames);
         self.left = frames;
 
         let p = &mut self.placed;
@@ -258,21 +327,27 @@ impl Renderer {
         if let Some(path) = &mut self.bent {
             out += path.frame(x, panning, shadow)
         }
-        let send = self.send.now;
+        if let Some(rooms) = rooms {
+            let mono = (x.x + x.y) * 0.5;
+            for (z, ramp) in self.sends.iter().enumerate() {
+                if ramp.now > 0. {
+                    rooms.feed(z, bus, mono * ramp.now);
+                }
+            }
+        }
         if self.left > 0 {
             self.left -= 1;
             if self.left == 0 {
                 self.rate.now = self.rate.to;
-                self.send.now = self.send.to;
+                for ramp in &mut self.sends {
+                    ramp.now = ramp.to;
+                }
             } else {
                 self.rate.now += self.rate.step;
-                self.send.now += self.send.step;
+                for ramp in &mut self.sends {
+                    ramp.now += ramp.step;
+                }
             }
-        }
-        if let Some(rooms) = rooms
-            && send > 0.
-        {
-            rooms.feed(self.zone, bus, (x.x + x.y) * 0.5 * send)
         }
         out
     }

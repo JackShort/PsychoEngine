@@ -8,6 +8,10 @@ pub(super) struct Room {
     pub trace: Trace,
     pub interventions: u32,
     pub closed: bool,
+    /// Quantize-once shared dirty tick slab (`O(dirty objects)` per tick).
+    pub slab: slab::TickSlab,
+    /// Cached spatial hash grid for `slab.tick` (used in `mode: "projected"`).
+    pub grid: Option<relevancy::SpatialGrid>,
 }
 impl Room {
     pub fn new(config: Config, source: &Source) -> Result<Self> {
@@ -16,6 +20,12 @@ impl Room {
             run.simulation == config.simulation && config.seal == source.seal,
             "network build or simulation changed"
         );
+        let mut slab = slab::TickSlab::new(&source.project);
+        slab.capture(run.state.tick, &run.state, &source.project);
+        let grid = (config.mode == ReplicationMode::Projected).then(|| {
+            let cell = Self::cell_size(&config, &source.project);
+            relevancy::SpatialGrid::build(&slab, cell)
+        });
         Ok(Self {
             config,
             server: Authority::new(run),
@@ -24,7 +34,32 @@ impl Room {
             trace: Trace::default(),
             interventions: 0,
             closed: false,
+            slab,
+            grid,
         })
+    }
+    fn cell_size(config: &Config, project: &Project) -> f32 {
+        config
+            .relevancy
+            .as_ref()
+            .or_else(|| {
+                project
+                    .game
+                    .play
+                    .as_ref()
+                    .and_then(|p| p.network.as_ref())
+                    .and_then(|n| n.relevancy.as_ref())
+            })
+            .map_or(32.0, |r| r.cell_size)
+    }
+    pub fn recapture_slab(&mut self) {
+        let project = self.server.run.template();
+        self.slab
+            .capture(self.server.run.state.tick, &self.server.run.state, project);
+        if self.config.mode == ReplicationMode::Projected {
+            let cell = Self::cell_size(&self.config, project);
+            self.grid = Some(relevancy::SpatialGrid::build(&self.slab, cell));
+        }
     }
     pub fn tick(&self) -> u32 {
         self.server.run.state.tick
@@ -39,6 +74,12 @@ impl Room {
             .filter(|&i| self.peers_at(i).is_some())
             .map(|i| i as u8)
             .collect()
+    }
+    fn active_replica_count(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|p| p.status.is_none() && p.has_replicas())
+            .count()
     }
     fn join(&mut self, source: &Source, a: &Value, reconnect: bool) -> Result<Value> {
         let id = error::id(a.text("client")?)?;
@@ -91,6 +132,9 @@ impl Room {
             .unwrap_or_else(|| old.map(|p| p.interest.clone()).unwrap_or_default());
         link.validate()?;
         interest.validate(&self.server.run.state)?;
+        let with_replicas = self
+            .config
+            .has_diagnostic_replica(seat, self.active_replica_count());
         let mut peer = Peer::attach(
             id,
             seat,
@@ -100,6 +144,7 @@ impl Room {
             source,
             &self.config,
             &self.server,
+            with_replicas,
             &mut self.trace,
         )?;
         if let Some(prev) = old {
@@ -142,6 +187,8 @@ impl Room {
             let active = self.owner_list();
             self.server
                 .advance(&self.config, &active, &mut self.trace)?;
+            // Quantize dirty entities ONCE per tick into the shared tick slab.
+            self.recapture_slab();
             for p in self.peers.values_mut().filter(|p| p.status.is_none()) {
                 if tick % self.config.snapshot_ticks == 0 {
                     p.send_delta(&self.config, &self.server, self.clock, &mut self.trace)?;
@@ -198,9 +245,20 @@ impl Room {
                                 && tick < self.server.run.state.limit,
                             "match ended"
                         );
-                        p.submit(&self.config, tick, self.clock, a, &mut self.trace)
+                        p.submit(
+                            &self.config,
+                            &self.server.run.state,
+                            tick,
+                            self.clock,
+                            a,
+                            &mut self.trace,
+                        )
                     }
                     "network.inject" => {
+                        ensure!(
+                            p.has_replicas(),
+                            "diagnostic fault injection requires diagnostics: all or sampled for this seat"
+                        );
                         ensure!(
                             self.interventions < 128,
                             "diagnostic intervention limit reached"
@@ -239,9 +297,45 @@ impl Room {
     fn ownership(&self) -> Value {
         json!(self.config.seats.iter().enumerate().map(|(i,seat)|{
             let owner=self.peers_at(i);
-            json!({"seat":i,"client":owner.map(|p|&p.id),"reservedUntil":owner.and_then(|p|p.status),
-                "axes":seat.axes,"entities":seat.entities,"ui":seat.ui})
+            let mut row = json!({"seat":i,"client":owner.map(|p|&p.id),"reservedUntil":owner.and_then(|p|p.status),
+                "axes":seat.axes,"entities":seat.entities,"ui":seat.ui});
+            if let Some(team) = &seat.team {
+                row["team"] = json!(team);
+            }
+            row
         }).collect::<Vec<_>>())
+    }
+    /// Projected-mode ownership view: redacts entity IDs that the viewer is not
+    /// allowed to see (`serverOnly`, another seat's `owner`, opposing `team`).
+    fn ownership_for_viewer(&self, viewer_seat: Option<usize>, viewer_team: Option<&str>) -> Value {
+        let project = self.server.run.template();
+        json!(self.config.seats.iter().enumerate().map(|(i, seat)| {
+            let owner = self.peers_at(i);
+            let visible_entities: Vec<&String> = seat
+                .entities
+                .iter()
+                .filter(|eid| {
+                    let vis = world::network_view::effective_entity_visibility(project, eid);
+                    let ent_team = world::network_view::entity_team(project, eid, seat.team.as_deref());
+                    world::network_view::can_see(vis, Some(i), ent_team, viewer_seat, viewer_team)
+                })
+                .collect();
+            let mut row = json!({
+                "seat": i,
+                "client": owner.map(|p| &p.id),
+                "reservedUntil": owner.and_then(|p| p.status),
+                "axes": seat.axes,
+                "entities": visible_entities,
+                "ui": seat.ui
+            });
+            if let Some(team) = &seat.team {
+                row["team"] = json!(team);
+            }
+            row
+        }).collect::<Vec<_>>())
+    }
+    pub fn total_replica_steps(&self) -> u64 {
+        self.peers.values().map(|p| p.replica_steps).sum()
     }
     pub fn overview(&self) -> Value {
         let digest = self.server.run.state.digest();
@@ -252,14 +346,14 @@ impl Room {
             .collect::<Vec<_>>();
         let confirmed = active
             .iter()
-            .map(|p| p.confirmed.state.tick)
+            .map(|p| p.confirmed_tick())
             .min()
             .unwrap_or(self.tick());
         let synced = !active.is_empty()
             && active.iter().all(|p| {
-                p.confirmed.state.tick == self.tick()
-                    && p.confirmed.state.digest() == digest
-                    && p.predicted.state.digest() == digest
+                p.confirmed_tick() == self.tick()
+                    && p.confirmed_digest() == digest
+                    && p.predicted_digest() == digest
             });
         let clients = self
             .peers
@@ -269,12 +363,20 @@ impl Room {
         json!({"server":{"digest":digest,"tick":self.tick(),"inputs":self.server.run.inputs.values().map(Vec::len).sum::<usize>(),
             "events":self.server.run.events.len(),"pending":self.server.scheduled.values().map(Vec::len).sum::<usize>(),
             "ended":self.server.run.state.result.is_some()||self.tick()>=self.server.run.state.limit},
+            "mode":self.config.mode.as_str(),"diagnostics":self.config.diagnostics.as_str(),
+            "compactInputs":self.config.compact_inputs,
+            "simSteps":{"authority":self.server.authority_steps,"replicas":self.total_replica_steps()},
+            "slab":self.slab.summary(),
             "clients":clients,"ownership":self.ownership(),"converged":synced,"confirmedTick":confirmed,
             "wireTick":self.clock,"snapshotTicks":self.config.snapshot_ticks,"maxPrediction":self.config.max_prediction,
             "diagnostic":self.interventions>0,"closed":self.closed,"handshake":self.config.handshake()})
     }
     pub fn peer(&self, id: &str) -> Result<&Peer> {
         self.peers.get(id).context("unknown client")
+    }
+    #[allow(dead_code)]
+    pub fn peer_mut(&mut self, id: &str) -> Result<&mut Peer> {
+        self.peers.get_mut(id).context("unknown client")
     }
     pub fn read(&self, op: &str, key: &str, a: &Value) -> Result<Value> {
         match op {
@@ -318,9 +420,28 @@ impl Room {
         } else {
             "server"
         });
-        let run = match (peer, view) {
-            (Some(p), "predicted") => &p.predicted,
-            (Some(p), "confirmed" | "replicated") => &p.confirmed,
+        let branched: Option<Run>;
+        let run: &Run = match (peer, view) {
+            (Some(p), "predicted") => {
+                let rep = p
+                    .replicas
+                    .as_ref()
+                    .context("diagnostic replicas are disabled for this seat (diagnostics: off)")?;
+                &rep.predicted
+            }
+            (Some(p), "confirmed" | "replicated") => {
+                if let Some(rep) = &p.replicas {
+                    &rep.confirmed
+                } else {
+                    let t = p.confirmed_tick();
+                    if t == self.tick() {
+                        &self.server.run
+                    } else {
+                        branched = Some(sim(self.server.run.branch(t))?);
+                        branched.as_ref().unwrap()
+                    }
+                }
+            }
             (None, "server") => &self.server.run,
             _ => bail!("use server, or choose client with confirmed, predicted or replicated"),
         };
@@ -401,10 +522,7 @@ impl Room {
     /// The digest this authority committed at a tick, if it has that tick.
     /// Tick zero is the pinned build and seed, which the handshake checks.
     fn committed(&self, tick: u32) -> Option<&str> {
-        (tick > 0)
-            .then(|| self.server.commits.get(tick as usize - 1))
-            .flatten()
-            .map(|c| c.digest.as_str())
+        self.server.commit_at(tick).map(|c| c.digest.as_str())
     }
     /// A client that names the digest of its confirmed tick may hold history
     /// this authority never committed: after host migration it can be ahead
@@ -413,12 +531,225 @@ impl Room {
     fn cursor(&self, after: Option<u32>, known: Option<&str>, end: u32) -> (Option<u32>, bool) {
         match (after, known) {
             (Some(tick), Some(digest))
-                if tick > end || (tick > 0 && self.committed(tick) != Some(digest)) =>
+                if tick > end
+                    || (tick > 0
+                        && self.config.mode == ReplicationMode::Lockstep
+                        && self.committed(tick) != Some(digest)) =>
             {
                 (None, true)
             }
             _ => (after, false),
         }
+    }
+
+    fn visible_events_in_range(&self, start_tick: u32, end_tick: u32) -> Vec<codec::BinaryEvent> {
+        let mut by_tick: BTreeMap<u32, Vec<&world::Event>> = BTreeMap::new();
+        for ev in &self.server.run.events {
+            if ev.tick > start_tick && ev.tick <= end_tick {
+                by_tick.entry(ev.tick).or_default().push(ev);
+            }
+        }
+        let mut out = Vec::new();
+        for (tick, list) in by_tick {
+            let owned: Vec<world::Event> = list.iter().map(|e| (*e).clone()).collect();
+            let ids = event_ids(&owned);
+            for (ev, id) in owned.into_iter().zip(ids) {
+                out.push(codec::BinaryEvent {
+                    tick,
+                    id,
+                    kind: ev.kind,
+                    detail: ev.detail,
+                });
+            }
+        }
+        out
+    }
+
+    /// Server-Projected sync (`mode: "projected"`): updates per-seat prioritizer
+    /// & baseline state and returns BOTH the JSON projected view AND the `0xB1` binary delta.
+    pub fn sync_projected(
+        &mut self,
+        id: &str,
+        generation: u32,
+        after: Option<u32>,
+        known: Option<&str>,
+        clock_json: Option<Value>,
+    ) -> Result<relevancy::ProjectedPacket> {
+        ensure!(
+            self.config.mode == ReplicationMode::Projected,
+            "sync_projected requires mode: projected"
+        );
+        let (seat_idx, ack, next_seq, last_req, status_str, interest, end, team) = {
+            let p = self.peer(id)?;
+            ensure!(
+                !self.closed && p.status.is_none() && p.generation == generation,
+                "client disconnected or replaced"
+            );
+            let status_str = p.summary(&self.config, self.tick())["status"]
+                .as_str()
+                .unwrap_or("connected")
+                .to_owned();
+            let team = self.config.seats[p.seat].team.clone();
+            (
+                p.seat,
+                p.ack,
+                p.next,
+                p.last_requested,
+                status_str,
+                p.interest.clone(),
+                self.tick(),
+                team,
+            )
+        };
+        if self.slab.tick != end || self.grid.is_none() {
+            self.recapture_slab();
+        }
+        let (after, rewound) = self.cursor(after, known, end);
+        let start = after.unwrap_or(0);
+        let is_baseline = after.is_none() || end.saturating_sub(start) > 180 || rewound;
+        let visible_events = if is_baseline && after.is_none() {
+            vec![]
+        } else {
+            self.visible_events_in_range(start, end)
+        };
+        let viewer = relevancy::ViewerContext {
+            client_id: id,
+            seat: Some(seat_idx),
+            generation,
+            team: team.as_deref(),
+            interest: &interest,
+            ack,
+            next_seq,
+            last_requested: last_req,
+            status: &status_str,
+        };
+        let mut seat_state = std::mem::take(&mut self.peers.get_mut(id).unwrap().projection);
+        let project = self.server.run.template();
+        let grid = self.grid.as_ref().unwrap();
+        let pkt = relevancy::project_for_seat(
+            &self.config,
+            project,
+            &self.server.run,
+            &self.slab,
+            grid,
+            &viewer,
+            &mut seat_state,
+            start,
+            is_baseline,
+            rewound,
+            visible_events,
+            clock_json,
+        );
+        self.peers.get_mut(id).unwrap().projection = seat_state;
+        let mut pkt = pkt?;
+        pkt.json["ownership"] = self.ownership_for_viewer(Some(seat_idx), team.as_deref());
+        Ok(pkt)
+    }
+
+    /// Spectator projection in `mode: "projected"` (`viewer.seat = None` -> sees ONLY `Visibility::All`).
+    pub fn sync_spectator_projected(
+        &mut self,
+        id: &str,
+        after: Option<u32>,
+        known: Option<&str>,
+        seat_state: &mut relevancy::SeatProjectionState,
+        clock_json: Option<Value>,
+    ) -> Result<relevancy::ProjectedPacket> {
+        ensure!(!self.closed, "network is closed");
+        let end = self.tick();
+        if self.slab.tick != end || self.grid.is_none() {
+            self.recapture_slab();
+        }
+        let (after, rewound) = self.cursor(after, known, end);
+        let start = after.unwrap_or(0);
+        let is_baseline = after.is_none() || end.saturating_sub(start) > 180 || rewound;
+        let visible_events = if is_baseline && after.is_none() {
+            vec![]
+        } else {
+            self.visible_events_in_range(start, end)
+        };
+        let interest = Interest::default();
+        let viewer = relevancy::ViewerContext {
+            client_id: id,
+            seat: None,
+            generation: 1,
+            team: None,
+            interest: &interest,
+            ack: 0,
+            next_seq: 1,
+            last_requested: 0,
+            status: "spectating",
+        };
+        let project = self.server.run.template();
+        let grid = self.grid.as_ref().unwrap();
+        let mut pkt = relevancy::project_for_seat(
+            &self.config,
+            project,
+            &self.server.run,
+            &self.slab,
+            grid,
+            &viewer,
+            seat_state,
+            start,
+            is_baseline,
+            rewound,
+            visible_events,
+            clock_json,
+        )?;
+        pkt.json["ownership"] = self.ownership_for_viewer(None, None);
+        Ok(pkt)
+    }
+
+    /// Encode an incremental lockstep tick delta as a `0xB1` binary frame for capable peers.
+    pub fn encode_lockstep_binary_delta(
+        &self,
+        id: &str,
+        generation: u32,
+        after: u32,
+        clock: Option<&Value>,
+    ) -> Result<Option<Vec<u8>>> {
+        let p = self.peer(id)?;
+        ensure!(
+            !self.closed && p.status.is_none() && p.generation == generation,
+            "client disconnected or replaced"
+        );
+        let end = p.confirmed_tick();
+        if after > end || end - after > 180 {
+            return Ok(None);
+        }
+        let Some(commits) = self.server.commits_range(after, end) else {
+            return Ok(None);
+        };
+        let mut names = Vec::new();
+        let mut entities = Vec::new();
+        for (&net_id, ent) in &self.slab.current {
+            if ent.last_changed_tick <= after {
+                continue;
+            }
+            if let Some(delta) = codec::BinaryEntityDelta::from_quantized(ent, None, None, None) {
+                names.push((net_id, ent.id.clone()));
+                entities.push(delta);
+            }
+        }
+        let frame = codec::BinaryDeltaFrame {
+            flags: 0,
+            from_tick: after,
+            to_tick: end,
+            server_tick: self.tick(),
+            ack: p.ack,
+            next_seq: p.next,
+            seat: p.seat as u8,
+            generation,
+            digest: p.confirmed_digest(),
+            names,
+            entities,
+            removed: self.slab.removed.clone(),
+            state_json: None,
+            events: vec![],
+            clock_json: clock.and_then(|c| serde_json::to_vec(c).ok()),
+            commits: commits.to_vec(),
+        };
+        Ok(Some(codec::encode_delta(&frame)?))
     }
 
     // A browser receives the state of its own reliable channel only. It can
@@ -435,16 +766,72 @@ impl Room {
             !self.closed && p.status.is_none() && p.generation == generation,
             "client disconnected or replaced"
         );
-        let end = p.confirmed.state.tick;
+        if self.config.mode == ReplicationMode::Projected {
+            // Read-only projected snapshot (used when caller has `&Room`).
+            let end = self.tick();
+            let (after, rewound) = self.cursor(after, known, end);
+            let start = after.unwrap_or(0);
+            let is_baseline = after.is_none() || end.saturating_sub(start) > 180 || rewound;
+            let status_str = p.summary(&self.config, end)["status"]
+                .as_str()
+                .unwrap_or("connected")
+                .to_owned();
+            let viewer = relevancy::ViewerContext {
+                client_id: id,
+                seat: Some(p.seat),
+                generation,
+                team: self.config.seats[p.seat].team.as_deref(),
+                interest: &p.interest,
+                ack: p.ack,
+                next_seq: p.next,
+                last_requested: p.last_requested,
+                status: &status_str,
+            };
+            let project = self.server.run.template();
+            let cell = Self::cell_size(&self.config, project);
+            let grid_owned;
+            let grid = match &self.grid {
+                Some(g) => g,
+                None => {
+                    grid_owned = relevancy::SpatialGrid::build(&self.slab, cell);
+                    &grid_owned
+                }
+            };
+            let mut temp = p.projection.clone();
+            let visible_events = if is_baseline && after.is_none() {
+                vec![]
+            } else {
+                self.visible_events_in_range(start, end)
+            };
+            let mut pkt = relevancy::project_for_seat(
+                &self.config,
+                project,
+                &self.server.run,
+                &self.slab,
+                grid,
+                &viewer,
+                &mut temp,
+                start,
+                is_baseline,
+                rewound,
+                visible_events,
+                None,
+            )?;
+            pkt.json["ownership"] =
+                self.ownership_for_viewer(Some(p.seat), self.config.seats[p.seat].team.as_deref());
+            return Ok(pkt.json);
+        }
+        let end = p.confirmed_tick();
         let (after, rewound) = self.cursor(after, known, end);
         let start = after.unwrap_or(0);
         ensure!(start <= end, "cursor beyond last confirmed tick");
-        let baseline = after.is_none() || end - start > 180;
+        let commits_slice = self.server.commits_range(start, end);
+        let baseline = after.is_none() || end - start > 180 || commits_slice.is_none();
         let settings = &self.config.seats[p.seat];
         let mut response = json!({"protocol":PROTOCOL,"role":"player","spectator":false,"client":id,"generation":generation,"seat":p.seat,
             "handshake":self.config.handshake(),"slot":settings,"ownership":self.ownership(),"serverTick":self.tick(),
             "status":p.summary(&self.config,self.tick())["status"],"from":start,"to":end,"ack":p.ack,"next":p.next,
-            "maxPrediction":self.config.max_prediction,"lastRequested":p.last_requested,"digest":p.confirmed.state.digest()});
+            "maxPrediction":self.config.max_prediction,"lastRequested":p.last_requested,"digest":p.confirmed_digest()});
         if rewound {
             response["rewound"] = json!(true);
         }
@@ -473,12 +860,17 @@ impl Room {
         if baseline {
             // A JS value round trip changes numeric tokens such as 1.0 to 1.
             // The replay digest covers command bytes, not just field values.
-            response["recording"] = json!(serde_json::to_string(&p.confirmed.recording())?);
-            // Late joins begin at the current state. A client that was
-            // previously in sync may have missed committed sound and goal
-            // IDs while outside the ordinary 180-tick window.
-            if after.is_some() {
-                let commits = &self.server.commits[start as usize..end as usize];
+            let rec = if let Some(rep) = &p.replicas {
+                rep.confirmed.recording()
+            } else if end == self.tick() {
+                self.server.run.recording()
+            } else {
+                sim(self.server.run.branch(end))?.recording()
+            };
+            response["recording"] = json!(serde_json::to_string(&rec)?);
+            if after.is_some()
+                && let Some(commits) = commits_slice
+            {
                 let total = commits.iter().map(|c| c.events.len()).sum::<usize>();
                 let keep = total.min(4096);
                 let events = commits
@@ -491,7 +883,7 @@ impl Room {
             }
         } else {
             let mut commits = Vec::new();
-            for c in &self.server.commits[start as usize..end as usize] {
+            for c in commits_slice.unwrap() {
                 let commands = c
                     .commands
                     .iter()
@@ -519,10 +911,65 @@ impl Room {
     ) -> Result<(Value, Actors)> {
         ensure!(!self.closed, "network is closed");
         let end = self.tick();
+        if self.config.mode == ReplicationMode::Projected {
+            let (after, rewound) = self.cursor(after, known, end);
+            let start = after.unwrap_or(0);
+            let is_baseline = after.is_none() || end.saturating_sub(start) > 180 || rewound;
+            let interest = Interest::default();
+            let viewer = relevancy::ViewerContext {
+                client_id: id,
+                seat: None,
+                generation: 1,
+                team: None,
+                interest: &interest,
+                ack: 0,
+                next_seq: 1,
+                last_requested: 0,
+                status: "spectating",
+            };
+            let project = self.server.run.template();
+            let cell = Self::cell_size(&self.config, project);
+            let grid_owned;
+            let grid = match &self.grid {
+                Some(g) => g,
+                None => {
+                    grid_owned = relevancy::SpatialGrid::build(&self.slab, cell);
+                    &grid_owned
+                }
+            };
+            let mut temp = relevancy::SeatProjectionState::default();
+            let visible_events = if is_baseline && after.is_none() {
+                vec![]
+            } else {
+                self.visible_events_in_range(start, end)
+            };
+            let mut pkt = relevancy::project_for_seat(
+                &self.config,
+                project,
+                &self.server.run,
+                &self.slab,
+                grid,
+                &viewer,
+                &mut temp,
+                start,
+                is_baseline,
+                rewound,
+                visible_events,
+                None,
+            )?;
+            pkt.json["ownership"] = self.ownership_for_viewer(None, None);
+            let actors: Actors = temp
+                .sent_baselines
+                .values()
+                .map(|e| (e.id.clone(), e.actor()))
+                .collect();
+            return Ok((pkt.json, actors));
+        }
         let (after, rewound) = self.cursor(after, known, end);
         let start = after.unwrap_or(0);
         ensure!(start <= end, "cursor beyond last confirmed tick");
-        let baseline = after.is_none() || end - start > 180;
+        let commits_slice = self.server.commits_range(start, end);
+        let baseline = after.is_none() || end - start > 180 || commits_slice.is_none();
         let actors = Interest::default().collect(&self.server.run.state, &Seat::default());
         let mut response = json!({
             "protocol": PROTOCOL,
@@ -571,8 +1018,9 @@ impl Room {
         }
         if baseline {
             response["recording"] = json!(serde_json::to_string(&self.server.run.recording())?);
-            if after.is_some() {
-                let commits = &self.server.commits[start as usize..end as usize];
+            if after.is_some()
+                && let Some(commits) = commits_slice
+            {
                 let total = commits.iter().map(|c| c.events.len()).sum::<usize>();
                 let keep = total.min(4096);
                 let events = commits
@@ -585,7 +1033,7 @@ impl Room {
             }
         } else {
             let mut commits = Vec::new();
-            for c in &self.server.commits[start as usize..end as usize] {
+            for c in commits_slice.unwrap() {
                 let commands = c
                     .commands
                     .iter()
@@ -611,14 +1059,14 @@ mod tests {
     fn sixteen_seats_commit_simultaneous_input_and_converge() {
         let source = scripted_source(AXIS_SCRIPT);
         let state = source.run(7).unwrap().state;
-        assert!(validate_seats(&axis_seats(MAX_SEATS), &state).is_ok());
+        assert!(validate_seats(&axis_seats(16), &state).is_ok());
         for count in [0, MAX_SEATS + 1] {
             let error = validate_seats(&axis_seats(count), &state).unwrap_err();
-            assert_eq!(error.to_string(), "assign one to 16 seats");
+            assert_eq!(error.to_string(), format!("assign one to {MAX_SEATS} seats"));
         }
 
-        let mut room = scripted_room(&source, MAX_SEATS);
-        for seat in 0..MAX_SEATS {
+        let mut room = scripted_room(&source, 16);
+        for seat in 0..16 {
             join(&mut room, &source, &format!("player-{seat}"), seat).unwrap();
         }
         // The seat count does not loosen ownership: seat 15 cannot move seat 0.
@@ -632,7 +1080,7 @@ mod tests {
         );
         // Submit in reverse so the commit order comes from the seat index.
         // Controls are fixed point in thousandths, so use exact hundredths.
-        for seat in (0..MAX_SEATS).rev() {
+        for seat in (0..16).rev() {
             room.apply(
                 &source,
                 "network.input",
@@ -645,29 +1093,99 @@ mod tests {
             .apply(&source, "network.advance", &json!({"ticks":3,"settle":true}))
             .unwrap();
         assert_eq!(step["converged"], true);
-        assert_eq!(step["ownership"].as_array().unwrap().len(), MAX_SEATS);
+        assert_eq!(step["ownership"].as_array().unwrap().len(), 16);
 
         let play = room.server.run.state.play.as_ref().unwrap();
-        for seat in 0..MAX_SEATS {
+        for seat in 0..16 {
             assert_eq!(play.state[format!("p{seat}")], (seat as f64 + 1.) / 100.);
         }
         // All sixteen proposals for tick 1 became one canonical control record.
         assert_eq!(room.server.commits[0].commands.len(), 1);
         let digest = room.server.run.state.digest();
-        assert_eq!(room.peers.len(), MAX_SEATS);
+        assert_eq!(room.peers.len(), 16);
         for peer in room.peers.values() {
-            assert_eq!(peer.confirmed.state.digest(), digest);
-            assert_eq!(peer.predicted.state.digest(), digest);
+            assert_eq!(peer.confirmed_digest(), digest);
+            assert_eq!(peer.predicted_digest(), digest);
             assert_eq!(peer.ack, 1);
         }
     }
 
     #[test]
+    fn sixty_four_seat_room_steps_once_per_tick_with_compact_inputs_and_quantize_once_slab() {
+        let script = r#"return {step(f){
+            const state = {ticks: (f.state.ticks || 0) + 1};
+            for (const name of Object.keys(f.input)) { state[name] = f.input[name]; }
+            return {state, actors: {mover: {translation: [f.tick * 0.25, 0, 0]}}};
+        }}"#;
+        let mut project = project::template("blank").unwrap();
+        project.game.play.as_mut().unwrap().sdk = None;
+        project.scene.entities.push(serde_json::from_value(json!({
+            "id": "mover", "name": "Mover",
+            "components": {"Transform": {"translation": [0, 0, 0]}, "Driver": {}}
+        })).unwrap());
+        project.scripts.insert(project.game.rules.clone(), script.into());
+        let code = world::cook_rules(script).unwrap();
+        let source = Source { project, code, seal: "test-seal".into() };
+
+        let mut cfg = scripted_config(&source, axis_seats(64));
+        cfg.diagnostics = DiagnosticsMode::Off;
+        cfg.compact_inputs = true;
+        let mut room = Room::new(cfg, &source).unwrap();
+
+        for seat in 0..64 {
+            join(&mut room, &source, &format!("player-{seat}"), seat).unwrap();
+        }
+        assert_eq!(room.peers.len(), 64);
+        assert!(room.peers.values().all(|p| !p.has_replicas()));
+
+        // Every one of the 64 seats submits input for tick 1 (past the old 48-axis limit!).
+        for seat in (0..64).rev() {
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client": format!("player-{seat}"), "sequence": 1, "tick": 1,
+                    "input": {format!("p{seat}"): (seat as f64 + 1.) / 100.}}),
+            )
+            .unwrap();
+        }
+        let step = room
+            .apply(&source, "network.advance", &json!({"ticks": 5, "settle": true}))
+            .unwrap();
+        assert_eq!(step["converged"], true);
+        // Proves 1 sim/tick instead of 2*64 + 1 = 129 sims/tick!
+        assert_eq!(step["simSteps"]["authority"], 5);
+        assert_eq!(step["simSteps"]["replicas"], 0);
+        // Proves quantize-once slab: 1 dirty actor per tick -> 5 quantizations after initial capture, NOT 5 * 64 = 320!
+        assert_eq!(room.slab.last_tick_dirty, 1);
+        assert_eq!(room.slab.total_quantizations, 1 + 5);
+
+        let play = room.server.run.state.play.as_ref().unwrap();
+        for seat in 0..64 {
+            let expected = (seat as f64 + 1.) / 100.;
+            let actual = play.state[format!("p{seat}")].as_f64().unwrap();
+            assert!((actual - expected).abs() < 1e-6, "seat {seat}: {actual} != {expected}");
+        }
+        // Sampled diagnostics allocates replicas only for the configured sample count.
+        let mut sampled_cfg = scripted_config(&source, axis_seats(20));
+        sampled_cfg.diagnostics = DiagnosticsMode::Sampled;
+        sampled_cfg.diagnostics_sample = 3;
+        let mut sampled = Room::new(sampled_cfg, &source).unwrap();
+        for seat in 0..20 {
+            join(&mut sampled, &source, &format!("s-{seat}"), seat).unwrap();
+        }
+        assert_eq!(sampled.peers.values().filter(|p| p.has_replicas()).count(), 3);
+    }
+
+    #[test]
     fn client_history_and_journal_budgets_grow_only_past_eight_seats() {
         let source = scripted_source(AXIS_SCRIPT);
-        for (seats, history, operations) in
-            [(1, 32, 10_000), (8, 32, 10_000), (9, 36, 20_000), (16, 64, 20_000)]
-        {
+        for (seats, history, operations) in [
+            (1, 32, 10_000),
+            (8, 32, 10_000),
+            (9, 36, 20_000),
+            (16, 64, 20_000),
+            (64, 256, 80_000),
+        ] {
             let config = scripted_config(&source, axis_seats(seats));
             assert_eq!(config.client_history(), history, "{seats} seats");
             assert_eq!(config.journal_operations(), operations, "{seats} seats");

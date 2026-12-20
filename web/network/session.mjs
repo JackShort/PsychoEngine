@@ -831,7 +831,7 @@ export function inspect(){
   const report=peer&&view&&!view.closed?view.report():null
   return structuredClone({phase,build:manifest?.build,game:description?.id,title:manifest?.title,
     lobby:Boolean(lobby||transportInfo?.lobby||activeJoinCode),
-    network:peer?.network??lobby?.network,client:peer?.client,name:peer?.name,
+    network:peer?.network??lobby?.network,mode:peer?.mode??'lockstep',client:peer?.client,name:peer?.name,
     role:peer?.role??null,spectator:peer?.spectator??false,ready:peer?.ready??false,
     roster:peer?.roster??lobby?.roster??null,
     seat:peer?.seat??null,generation:peer?.generation,

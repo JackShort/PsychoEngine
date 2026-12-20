@@ -275,6 +275,7 @@ impl Trigger {
             spatial: self.spatial.clone(),
             moved: self.moved.clone(),
             obstruction: None,
+            diffraction: None,
         }))
     }
 }
@@ -291,8 +292,9 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     if request.loop_origin > crate::MAX_TICKS * TICK {
         return Err("loopOrigin exceeds the simulation clock".into());
     }
+    bank.require_zone_irs()?;
     let keys = Key::keys(&request.listeners, &bank.routing.zones)?;
-    let mut room = (!bank.routing.zones.is_empty()).then(zone::Return::new);
+    let mut room = (!bank.routing.zones.is_empty()).then(|| zone::Return::new(&bank.routing.zones));
     let scene = Scene::new(&bank.routing);
     let mut rooms = scene.as_ref().and_then(Rooms::new);
     if request.acoustics.len() > 65_536 || (scene.is_none() && !request.acoustics.is_empty()) {
@@ -322,6 +324,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
                 sample: when(row.sample, row.tick)?.into(),
                 instance: Some(row.voice.clone()),
                 obstruction: Some(row.row()?),
+                diffraction: row.diffraction,
                 ..Default::default()
             })
         }
@@ -424,11 +427,16 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
                     placed[bus as usize] *= level;
                 }
                 if let Some(room) = &mut room {
+                    let mut zone_sends = [0.0f32; zone::MAX_ZONES];
+                    for z in 0..bank.routing.zones.len() {
+                        zone_sends[z] = lerp(left.zone_sends[z], right.zone_sends[z], a);
+                    }
                     room.process(
                         i,
                         request.offset,
                         &mut buses,
                         lerp(left.send, right.send, a),
+                        &zone_sends[..bank.routing.zones.len()],
                     );
                 }
                 if scene.is_some() {

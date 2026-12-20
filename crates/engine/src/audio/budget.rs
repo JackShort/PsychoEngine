@@ -17,8 +17,8 @@ struct Format {
     rate: u64,
     frames: u64,
     bytes: u64,
-    /// Block ADPCM that the player decodes a few seconds at a time.
-    stream: bool,
+    /// Block-streamed audio (IMA-ADPCM or FLAC) decoded in small windows.
+    stream: Option<stream::StreamCodec>,
 }
 impl Format {
     fn parse(data: &[u8]) -> Result<Self> {
@@ -28,7 +28,7 @@ impl Format {
                 rate: v.rate,
                 frames: v.frames,
                 bytes: data.len() as u64,
-                stream: true,
+                stream: Some(v.codec),
             });
         }
         let first = data.get(..12).context("truncated WAV header")?;
@@ -78,11 +78,11 @@ impl Format {
             rate,
             frames: n / (2 * channels),
             bytes: data.len() as u64,
-            stream: false,
+            stream: None,
         })
     }
     fn decoded(self) -> u64 {
-        let frames = if self.stream {
+        let frames = if self.stream.is_some() {
             self.frames.min(self.rate * stream::WINDOW)
         } else {
             self.frames
@@ -96,8 +96,8 @@ impl Format {
 pub(crate) fn pcm(data: &[u8]) -> Result<Value> {
     let v = Format::parse(data)?;
     ensure!(
-        !v.stream,
-        "this WAV holds streamed ADPCM audio: import the original recording with settings.stream"
+        v.stream.is_none(),
+        "this file holds streamed audio: import the original recording with settings.stream"
     );
     ensure!(
         v.frames <= v.rate * MAX_SECONDS && v.bytes <= SINGLE && v.decoded() <= DECODED,
@@ -151,6 +151,20 @@ pub(super) fn users(audio: &Value, id: &str) -> Vec<String> {
                     node.opt("id").unwrap_or("?")
                 ));
             }
+            if node["type"] == "reverb" && node["ir"].opt("file") == Some(id) {
+                refs.push(format!(
+                    "audio:graphs.{name}.{}",
+                    node.opt("id").unwrap_or("?")
+                ));
+            }
+        }
+    }
+    for zone in audio["graphMix"]["zones"].as_array().into_iter().flatten() {
+        if zone["ir"].opt("file") == Some(id) {
+            refs.push(format!(
+                "audio:graphMix.zones.{}",
+                zone.opt("id").unwrap_or("?")
+            ));
         }
     }
     refs
@@ -226,18 +240,24 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
                     .min((remaining / (4 * v.channels)) as f64 / v.rate as f64)
                     .min(MAX_SECONDS as f64);
                 row["maxSecondsAtThisPosition"] = json!(upper);
-                if v.stream {
+                if let Some(codec) = v.stream {
                     // Only the window is decoded. The encoded file has its
-                    // own ceiling and plays as a looping bed.
+                    // own ceiling and plays as beds, one-shot cues, cursors
+                    // or graph sample readers.
                     row["stream"] = json!(true);
-                    row["maxSecondsAtThisPosition"] = json!(
-                        ((stream::MAX_BYTES.min(STREAMS.saturating_sub(streamed)) / (1024 * v.channels)
-                            * stream::PER_BLOCK) as f64
-                            / v.rate as f64)
-                    );
-                    if users[id].iter().any(|path| path.starts_with("cues.")) {
-                        failures.push("a streamed file plays only as music or an ambient bed".into())
-                    }
+                    row["codec"] = json!(codec.as_str());
+                    let budget_bytes = stream::MAX_BYTES.min(STREAMS.saturating_sub(streamed));
+                    let max_seconds = match codec {
+                        stream::StreamCodec::ImaAdpcm => {
+                            (budget_bytes / (1024 * v.channels) * stream::PER_BLOCK) as f64
+                                / v.rate as f64
+                        }
+                        stream::StreamCodec::Flac => {
+                            let bytes_per_sec = (v.bytes as f64 * v.rate as f64 / v.frames as f64).max(1.);
+                            (budget_bytes as f64 / bytes_per_sec).min(world::audio::codec::MAX_SECONDS as f64)
+                        }
+                    };
+                    row["maxSecondsAtThisPosition"] = json!(max_seconds);
                     if v.bytes > stream::MAX_BYTES {
                         failures.push("streamed file exceeds 24 MiB".into())
                     } else if streamed + v.bytes > STREAMS {
@@ -257,14 +277,14 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
                         bytes - remaining
                     ))
                 }
-                if !v.stream && v.frames > v.rate * MAX_SECONDS {
+                if v.stream.is_none() && v.frames > v.rate * MAX_SECONDS {
                     failures.push("duration exceeds 180 seconds".into())
                 }
                 if failures.is_empty() {
                     rates.insert(v.rate);
                     loaded += 1;
                     remaining -= bytes;
-                    if v.stream {
+                    if v.stream.is_some() {
                         streamed += v.bytes
                     }
                 }
@@ -319,7 +339,7 @@ mod tests {
                 rate: 48000,
                 frames: 48001,
                 bytes: 96046,
-                stream: false,
+                stream: None,
             })
         });
         assert_eq!(ordered, ["intro", "two", "ten", "string"]);
@@ -341,21 +361,21 @@ mod tests {
                     rate: 48000,
                     frames: 48_000 * 26,
                     bytes: 4_992_044,
-                    stream: false,
+                    stream: None,
                 },
                 "wind" => Format {
                     channels: 2,
                     rate: 44100,
                     frames: 44_100 * 36,
                     bytes: 6_350_444,
-                    stream: false,
+                    stream: None,
                 },
                 _ => Format {
                     channels: 1,
                     rate: 16000,
                     frames: 16_000 * 2,
                     bytes: 64044,
-                    stream: false,
+                    stream: None,
                 },
             })
         });
@@ -372,7 +392,7 @@ mod tests {
                 rate: 44100,
                 frames: 44_100 * 37,
                 bytes: 6_526_844,
-                stream: false,
+                stream: None,
             })
         });
         assert_eq!(too_big["verdict"], "fail");
@@ -384,7 +404,7 @@ mod tests {
                 rate: 96000,
                 frames: 96_000 * 24,
                 bytes: 9_216_044,
-                stream: false,
+                stream: None,
             })
         });
         assert_eq!(raw["verdict"], "fail");

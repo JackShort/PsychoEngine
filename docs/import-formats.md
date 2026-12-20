@@ -118,41 +118,40 @@ cargo test --locked -p engine --lib ktx
 
 ## Streamed long audio
 
-A sound imported whole must fit 180 seconds and 8 MiB, because the player decodes it into memory before it plays. For music, import the recording with `settings.stream:true`. The file is then decoded in pieces at import and again at playback, and is never held as whole PCM on either side.
+A sound imported whole must fit 180 seconds and 8 MiB, because the player decodes it into memory before it plays. For long music, dialogue, ambience or high-fidelity recordings, import with `settings.stream:true` on `asset.import`, `media.import` or `fab.import` (lifting the 90-second whole-sound trim cap on `media.import` and `fab.import`). The file is decoded in independent blocks at import and again at playback, and is never held as whole PCM on either side.
 
 ```js
 const result = await call("asset.import", {
   base:ctx.revision, id:"theme", path:"assets/theme.flac",
   author:"Composer", license:"Commissioned work", distribute:true,
-  settings:{stream:true}
+  settings:{stream:true, codec:"flac"}
 })
 return result.result.report
 ```
 
-Then name it as a bed in `play.audio`, exactly like a whole file: `"music":{"file":"theme","gain":0.8}` or an entry of `ambient`. `gain`, `pitch` and `rise` apply as usual and the bed loops.
+A streamed asset works uniformly across `play.audio`: as looping `music` / `ambient` beds, one-shot `cues`, [sound cursors](sound-cursors.md), procedural graph `sample` nodes (finite or continuous), and imported convolution `reverb` impulse responses.
 
 | Stage | What happens |
 |---|---|
-| Import | The source is a WAV, FLAC, Ogg Vorbis or MP3 file of up to 1 GiB, with one or two channels at 8 to 96 kHz. It is hashed and then decoded one packet at a time from disk. `settings.start` and `settings.seconds` select a span, `settings.gain` (0 to 8) scales it and `settings.mono` folds two channels into one. |
-| Storage | The cooked asset is a standard WAV file holding IMA ADPCM, four bits per sample, at the source sampling rate. Every block of 2,041 frames restarts its own predictor, so any block decodes alone. The asset keeps format `wav` and records `settings.stream`, and the export carries it as `audio/<id>.wav` like any other sound. |
-| Playback | The player fetches the file once, checks its length and SHA-256 against the build manifest and keeps the encoded bytes. It decodes about half a second at a time and keeps 1.5 to 2 seconds scheduled ahead of the device clock. Neighbouring pieces overlap by 64 frames under complementary ramps, so the pieces add up to the cooked recording exactly, across the loop point too. An offline film mix schedules its whole length up front. |
+| Import | The source is a WAV, FLAC, Ogg Vorbis or MP3 file of up to 1 GiB, with 1 to 8 channels at 8 to 96 kHz. Sources with more than two channels (such as quad, 5.1 or 7.1) fold deterministically to stereo (or mono with `settings.mono:true`) using ITU-R BS.775 speaker weights normalized by the largest channel sum to prevent clipping. `settings.start` and `settings.seconds` (up to 3,600 s) select a span, `settings.gain` (0 to 8) scales it and `settings.codec` selects `"adpcm"` (default, alias `"ima-adpcm"`) or lossless `"flac"`. |
+| Storage | Both codecs keep asset format `wav` and export as `audio/<id>.wav` with sealed `settings.stream` metadata. `"adpcm"` stores 4-bit IMA ADPCM in 2,041-frame independent blocks (~4:1 compression, 30–46 dB SNR). `"flac"` stores standard RFC 9639 lossless 16-bit FLAC with a `SEEKTABLE` and 2,048-frame independent blocks (~1.6–3× compression, bit-exact 16-bit lossless / >96 dB SNR). |
+| Playback | The player fetches the file once, checks its length and SHA-256 against the build manifest and keeps only the encoded bytes resident. In `web/audio.mjs`, looping beds, finite one-shot cues and seeking sound cursors decode half-second windows ahead of the device clock with 64-frame complementary overlap ramps. In `crates/world/src/audio` (native and Wasm `SoundBank`), graph `sample` nodes use a bounded 2-block LRU cache (`<= 16 KiB` decoded) for sample-identical interpolation across block boundaries. |
 
-The report gives `rate`, `channels`, `frames`, `seconds`, `blocks`, `encodedBytes`, `sourceBytes` and `peakBeforeClipping`. `audio.inspect.files` marks the row with `stream:true` and adds `streamBytes` and the stream limits.
+The report gives `codec`, `rate`, `channels`, `frames`, `seconds`, `blocks`, `encodedBytes`, `sourceBytes`, `peakBeforeClipping`, and `sourceChannels` / `folded:true` when a multi-channel source was folded down. `audio.inspect.files` marks the row with `stream:true`, reports `codec`, and adds `streamBytes` and the stream limits.
 
-Limits: a cooked stream is at most 24 MiB, the size of any stored asset. That is about 8 minutes 42 seconds of 48 kHz stereo, 9 minutes 28 seconds at 44.1 kHz, and twice as long in mono. A source that would exceed it fails with the duration that fits. All streams of one game share 48 MiB, and each counts three seconds of decoded samples against the 24 MiB decode budget.
+Limits: a cooked stream is at most 24 MiB, the size of any stored asset. In IMA ADPCM that is about 8 minutes 42 seconds of 48 kHz stereo (9 minutes 28 seconds at 44.1 kHz, twice as long in mono); in lossless FLAC capacity depends on signal compressibility (typically 3–5 minutes of 48 kHz stereo). A source that exceeds 24 MiB fails with an actionable error. All streams of one game share 48 MiB, and each counts three seconds of decoded samples against the 24 MiB decode budget.
 
 Before decoding, every `RIFF....WAVE` header in the source is walked the way the decoder will walk it. The decoder picks a container by its content, not by the file's name, so this happens whatever the source is called, and `media.import` and `fab.import` do the same for their sounds. A header is refused if it states a sample rate of 0, holds ADPCM samples, has more than 4,096 chunks before its samples, has chunk sizes adding up to more than 4 GiB, or has an INFO entry that runs past the end of the file. A source with more than 16 such headers is also refused.
 
 The decoding itself runs in a child process. `media.import`, `fab.import` and a streamed import start the running engine binary again with the internal argument `__audio`, pass it the sound or its path on standard input and read the result back. The decoders come from symphonia 0.5.5, which panics on some damaged Ogg Vorbis setup headers and packets, and a release build aborts on any panic, so in the child a panic ends only the child. The import then fails with `the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read`. Errors the decoder reports itself, such as an unreadable or unsupported file, come back unchanged.
 
-Not supported: a stream as a one-shot cue, a sound cursor or a graph `sample` node, which all need whole PCM. `audio.inspect` reports such a binding as an issue and the player refuses the file. ADPCM is lossy: the synthetic signals in the tests keep 30 to 46 dB of signal over noise, which suits full mixes and ambience better than exposed solo tones. There is no lossless or perceptual stream codec yet, sources with more than two channels are rejected rather than folded down, and `media.import` and `fab.import` still trim to a whole sound of at most 90 seconds.
-
-What this touches in playback: `web/audio.mjs` gains `streamInfo`, `streamFrames` and `Mixer.stream`, a size argument on `sealedSample`, a branch in `loadFiles` and `startLoops`, and a `streams` list in `inspect()`. The graph, bus, voice and cue code is unchanged, and so are `crates/world/src/audio` and the export.
+Remaining limits: sources with more than 8 channels are refused, lossless FLAC streams are stored at 16-bit depth, and live browser `AudioWorklet` graphs transfer up to 8 MiB per continuous `sample` file through `web/audio-graphs.mjs`.
 
 ```sh
 cargo test --locked -p engine --lib audio::stream
 cargo test --locked -p engine --lib audio::isolated
 cargo test --locked -p engine --lib audio::budget
+cargo test --locked -p world --features compiler --lib audio::sample
 node tests/unit/audio-stream.mjs
 node tests/unit/pcm-source.mjs
 ```

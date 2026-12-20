@@ -151,11 +151,24 @@ struct Doppler {
     #[serde(default = "shift_ms")]
     smooth_ms: f32,
 }
+const IR_PRESETS: &[&str] = &[
+    "room",
+    "chamber",
+    "hall",
+    "cathedral",
+    "plate",
+    "vault",
+    "cavern",
+];
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Room {
-    size: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<f32>,
     send: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ir: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -474,8 +487,8 @@ impl Doppler {
 
 impl Music {
     fn compile(&self, ns: &str, b: &mut Builder, files: &Files) -> Result<Value> {
-        count(&self.stems, 1, 6, "stems")?;
-        count(&self.sections, 1, 16, "sections")?;
+        count(&self.stems, 1, 16, "stems")?;
+        count(&self.sections, 1, 32, "sections")?;
         require(
             self.sections.contains_key(&self.initial),
             "unknown initial score section",
@@ -560,7 +573,7 @@ fn paths(
         )?;
         list.push(path.clone())
     }
-    if path.len() >= 3 {
+    if path.len() >= 4 {
         return Ok(());
     }
     for (key, link) in &ac.portals {
@@ -582,10 +595,10 @@ fn paths(
     Ok(())
 }
 impl Acoustics {
-    fn compile(&self, ns: &str, b: &mut Builder, files: &Files) -> Result<Value> {
-        count(&self.rooms, 1, 8, "rooms")?;
-        count(&self.portals, 0, 8, "portals")?;
-        count(&self.emitters, 1, 3, "emitters")?;
+    fn compile(&self, ns: &str, b: &mut Builder, files: &Files) -> Result<(Value, usize)> {
+        count(&self.rooms, 1, 16, "rooms")?;
+        count(&self.portals, 0, 32, "portals")?;
+        count(&self.emitters, 1, 16, "emitters")?;
         require(self.barriers.len() <= 64, "more than 64 barrier materials")?;
         require(
             matches!(self.rays, 1 | 3 | 5) && (1..=60).contains(&self.every_ticks),
@@ -599,14 +612,48 @@ impl Acoustics {
         let mut portals = Map::new();
         let mut barriers = Map::new();
         let mut routes = Routes::new();
-        for (key, room) in &self.rooms {
+        let mut ir_set = BTreeSet::new();
+        let mut has_algo = false;
+        for room in self.rooms.values() {
             in_range(room.send, 0., 1., "room send")?;
-            in_range(room.size, 0., 1., "room size")?;
-            let (a, b) = libm::sincosf(room.size * std::f32::consts::FRAC_PI_2);
-            rooms.insert(
-                key.clone(),
-                json!({"tight":room.send*b.max(0.),"wide":room.send*a.max(0.)}),
-            );
+            if let Some(ir) = &room.ir {
+                require(
+                    IR_PRESETS.contains(&ir.as_str()),
+                    "room ir must be room, chamber, hall, cathedral, plate, vault or cavern",
+                )?;
+                if let Some(size) = room.size {
+                    in_range(size, 0., 1., "room size")?;
+                }
+                ir_set.insert(ir.clone());
+            } else {
+                let size = room.size.ok_or("room requires size or ir")?;
+                in_range(size, 0., 1., "room size")?;
+                has_algo = true;
+            }
+        }
+        let ir_presets: Vec<String> = ir_set.into_iter().collect();
+        for (key, room) in &self.rooms {
+            let mut entry = if room.ir.is_some() {
+                json!({"tight":0.,"wide":0.})
+            } else {
+                let size = room.size.unwrap_or(0.5);
+                let (a, b) = libm::sincosf(size * std::f32::consts::FRAC_PI_2);
+                json!({"tight":room.send*b.max(0.),"wide":room.send*a.max(0.)})
+            };
+            if !ir_presets.is_empty() {
+                let weights: Vec<f32> = ir_presets
+                    .iter()
+                    .map(|p| {
+                        if room.ir.as_deref() == Some(p.as_str()) {
+                            room.send
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect();
+                entry["ir"] = json!(weights);
+            }
+            rooms.insert(key.clone(), entry);
         }
         for (key, p) in &self.portals {
             require(
@@ -683,27 +730,72 @@ impl Acoustics {
             )?;
             let gain = b.parameter(&format!("{voice}_amp"), 0., 2., 0., self.motion_ms)?;
             let pan = b.parameter(&format!("{voice}_pan"), -1., 1., 0., self.motion_ms)?;
-            let tight = b.parameter(&format!("{voice}_tight"), 0., 1., 0., self.room_ms)?;
-            let wide = b.parameter(&format!("{voice}_wide"), 0., 1., 0., self.room_ms)?;
-            let graph = json!({"continuous":true,"bus":"effects","fade":0.003,"nodes":[
-                raw,
-                {"id":"color","type":"filter","mode":"lowpass","input":"raw","hz":hz},
-                {"id":"main","type":"gain","input":"color","gain":gain,"pan":pan},
-                {"id":"small","type":"reverb","input":"main","mix":1,"room":0.22,"damping":0.68},
-                {"id":"large","type":"reverb","input":"main","mix":1,"room":0.88,"damping":0.24},
-                {"id":"near","type":"gain","input":"small","gain":tight},
-                {"id":"far","type":"gain","input":"large","gain":wide},
-                {"id":"out","type":"mix","inputs":["main","near","far"]}
-            ]});
-            b.cost += 23;
+            let graph = if ir_presets.is_empty() {
+                let tight = b.parameter(&format!("{voice}_tight"), 0., 1., 0., self.room_ms)?;
+                let wide = b.parameter(&format!("{voice}_wide"), 0., 1., 0., self.room_ms)?;
+                b.cost += 23;
+                json!({"continuous":true,"bus":"effects","fade":0.003,"nodes":[
+                    raw,
+                    {"id":"color","type":"filter","mode":"lowpass","input":"raw","hz":hz},
+                    {"id":"main","type":"gain","input":"color","gain":gain,"pan":pan},
+                    {"id":"small","type":"reverb","input":"main","mix":1,"room":0.22,"damping":0.68},
+                    {"id":"large","type":"reverb","input":"main","mix":1,"room":0.88,"damping":0.24},
+                    {"id":"near","type":"gain","input":"small","gain":tight},
+                    {"id":"far","type":"gain","input":"large","gain":wide},
+                    {"id":"out","type":"mix","inputs":["main","near","far"]}
+                ]})
+            } else {
+                let mut nodes = vec![
+                    raw,
+                    json!({"id":"color","type":"filter","mode":"lowpass","input":"raw","hz":hz}),
+                    json!({"id":"main","type":"gain","input":"color","gain":gain,"pan":pan}),
+                ];
+                let mut mix_inputs = vec!["main".to_string()];
+                b.cost += 4;
+                if has_algo {
+                    let tight = b.parameter(&format!("{voice}_tight"), 0., 1., 0., self.room_ms)?;
+                    let wide = b.parameter(&format!("{voice}_wide"), 0., 1., 0., self.room_ms)?;
+                    nodes.push(json!({"id":"small","type":"reverb","input":"main","mix":1,"room":0.22,"damping":0.68}));
+                    nodes.push(json!({"id":"large","type":"reverb","input":"main","mix":1,"room":0.88,"damping":0.24}));
+                    nodes.push(json!({"id":"near","type":"gain","input":"small","gain":tight}));
+                    nodes.push(json!({"id":"far","type":"gain","input":"large","gain":wide}));
+                    mix_inputs.push("near".into());
+                    mix_inputs.push("far".into());
+                    b.cost += 18;
+                }
+                for (k, preset) in ir_presets.iter().enumerate() {
+                    let wet_param =
+                        b.parameter(&format!("{voice}_ir_{k}"), 0., 1., 0., self.room_ms)?;
+                    let conv_id = format!("conv_{k}");
+                    let wet_id = format!("wet_{k}");
+                    nodes.push(json!({"id":conv_id,"type":"reverb","input":"main","mix":1,"ir":preset}));
+                    nodes.push(json!({"id":wet_id,"type":"gain","input":conv_id,"gain":wet_param}));
+                    mix_inputs.push(wet_id);
+                    b.cost += 13;
+                }
+                b.cost += mix_inputs.len().div_ceil(3);
+                nodes.push(json!({"id":"out","type":"mix","inputs":mix_inputs}));
+                json!({"continuous":true,"bus":"effects","fade":0.003,"nodes":nodes})
+            };
             b.graphs.insert(voice.clone(), graph);
             emitters.push(row)
         }
-        Ok(
-            json!({"rooms":rooms,"portals":portals,"routes":routes,"emitters":emitters,
+        let max_hops = routes
+            .values()
+            .flat_map(|m| m.values())
+            .flatten()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .max(3);
+        let mut out = json!({"rooms":rooms,"portals":portals,"routes":routes,"emitters":emitters,
             "barriers":barriers,"unknown":unknown,"mask":self.mask,"terrain":self.terrain,
-            "speed":self.speed_mps,"every":self.every_ticks,"rays":self.rays}),
-        )
+            "speed":self.speed_mps,"every":self.every_ticks,"rays":self.rays});
+        if !ir_presets.is_empty() {
+            out["irCount"] = json!(ir_presets.len());
+            out["hasAlgo"] = json!(has_algo);
+        }
+        Ok((out, max_hops))
     }
 }
 
@@ -768,11 +860,13 @@ pub(super) fn arrange(args: &Value, files: &Files) -> Reply {
         .as_ref()
         .map(|m| m.compile(&doc.name, &mut b, files))
         .transpose()?;
-    let acoustics = doc
+    let compiled_acoustics = doc
         .acoustics
         .as_ref()
         .map(|a| a.compile(&doc.name, &mut b, files))
         .transpose()?;
+    let max_hops = compiled_acoustics.as_ref().map_or(3, |(_, h)| *h);
+    let acoustics = compiled_acoustics.map(|(v, _)| v);
     let dependency_bytes = b.pins.values().map(|p| p.bytes).sum::<usize>();
     require(
         dependency_bytes <= 8 * 1024 * 1024,
@@ -795,8 +889,8 @@ pub(super) fn arrange(args: &Value, files: &Files) -> Reply {
     }
     doc.samples = b.pins;
     require(
-        b.cost <= 96,
-        "arrangement exceeds 96 continuous processor units",
+        b.cost <= 384,
+        "arrangement exceeds 384 continuous processor units",
     )?;
     let raw = serde_json::to_vec(&json!(doc)).map_err(|e| e.to_string())?;
     require(
@@ -806,11 +900,11 @@ pub(super) fn arrange(args: &Value, files: &Files) -> Reply {
     let digest = hash(&raw);
     let runtime = json!({"music":music,"acoustics":acoustics,"revision":digest});
     let code = format!("const C={}\n{}", runtime, include_str!("runtime.psy"));
-    require(code.len() <= 40 * 1024, "generated library exceeds 40 KiB")?;
+    require(code.len() <= 128 * 1024, "generated library exceeds 128 KiB")?;
     let max_scene = doc
         .acoustics
         .as_ref()
-        .map_or(0, |s| s.emitters.len() * (12 + s.rays as usize));
+        .map_or(0, |s| s.emitters.len() * ((max_hops + 1) * 3 + s.rays as usize));
     let voice_count = b.graphs.len();
     let audio = json!({"parameters":b.params,"graphs":b.graphs});
     let script = format!("{}_control", doc.name);

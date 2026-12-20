@@ -7,6 +7,7 @@
 use super::*;
 
 mod air;
+mod diffraction;
 mod distance;
 mod doppler;
 mod head;
@@ -14,10 +15,12 @@ mod path;
 mod portal;
 mod probe;
 mod voice;
+pub use diffraction::{Diffraction, DiffractionPath};
 pub use distance::{Distance, Model};
 pub use portal::Portal;
 pub use probe::{Acoustic, Material, Obstruction, Occlusion, Probe, Tracer};
 pub use voice::Placed;
+use portal::MAX_HOPS;
 pub(super) use portal::{Rooms, Route};
 pub(super) use voice::{Renderer, Scene};
 

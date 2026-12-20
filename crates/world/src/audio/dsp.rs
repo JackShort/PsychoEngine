@@ -276,6 +276,55 @@ impl Room {
         input + (wet - input) * self.mix.at(i, params)
     }
 }
+enum ReverbKind {
+    Algorithmic(Room),
+    Convolution {
+        conv: Box<convolve::Convolver>,
+        mix: Lane,
+    },
+}
+
+/// Unified reverb backend: either the built-in 4-line algorithmic feedback
+/// network or a deterministic zero-latency partitioned stereo convolver.
+pub(super) struct ReverbEngine(ReverbKind);
+impl ReverbEngine {
+    pub(super) fn zone(z: &Zone) -> Self {
+        if let Some(ir) = z.compiled.get() {
+            Self(ReverbKind::Convolution {
+                conv: Box::new(convolve::Convolver::new(ir.clone())),
+                mix: Lane::Fixed(1.),
+            })
+        } else {
+            Self(ReverbKind::Algorithmic(Room::sized(
+                z.room.unwrap_or(zone::ROOM),
+                z.damping.unwrap_or(zone::DAMPING),
+            )))
+        }
+    }
+    pub(super) fn tail_frames(&self) -> u32 {
+        match &self.0 {
+            ReverbKind::Algorithmic(_) => 0,
+            ReverbKind::Convolution { conv, .. } => conv.tail_frames(),
+        }
+    }
+    pub(super) fn process(&mut self, i: u32, input: Vec2) -> Vec2 {
+        self.process_params(i, input, &[])
+    }
+    fn process_params(&mut self, i: u32, input: Vec2, params: &[f32]) -> Vec2 {
+        match &mut self.0 {
+            ReverbKind::Algorithmic(room) => room.process_params(i, input, params),
+            ReverbKind::Convolution { conv, mix } => {
+                let wet = conv.process_sample(input);
+                let m = mix.at(i, params);
+                if m == 1. {
+                    wet
+                } else {
+                    input + (wet - input) * m
+                }
+            }
+        }
+    }
+}
 /// Equal-power source balance. At centre, stereo channels pass unchanged.
 fn balance(v: Vec2, pan: f32) -> Vec2 {
     if pan == 0. {
@@ -295,7 +344,7 @@ enum Processor {
     Envelope(Sustain),
     Filter(Filter, Lane),
     Delay(Delay),
-    Reverb(Box<Room>),
+    Reverb(Box<ReverbEngine>),
     Drive(Lane, Lane),
 }
 impl Processor {
@@ -361,8 +410,29 @@ impl Processor {
                 ping_pong: *ping_pong,
             }),
             Op::Reverb {
-                room, damping, mix, ..
-            } => Self::Reverb(Box::new(Room::new(*room, *damping, Lane::new(mix)))),
+                room,
+                damping,
+                mix,
+                ir,
+                compiled,
+                ..
+            } => {
+                let engine = if ir.is_some()
+                    && let Some(compiled_ir) = compiled.get()
+                {
+                    ReverbEngine(ReverbKind::Convolution {
+                        conv: Box::new(convolve::Convolver::new(compiled_ir.clone())),
+                        mix: Lane::new(mix),
+                    })
+                } else {
+                    ReverbEngine(ReverbKind::Algorithmic(Room::new(
+                        *room,
+                        *damping,
+                        Lane::new(mix),
+                    )))
+                };
+                Self::Reverb(Box::new(engine))
+            }
             Op::Drive { amount, mix, .. } => Self::Drive(Lane::new(amount), Lane::new(mix)),
         }
     }

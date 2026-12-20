@@ -4,11 +4,11 @@
 //! room's own reverb radiates from its opening toward a listener outside.
 use super::path::{Aim, Path};
 use super::*;
-use crate::audio::dsp::Room;
+use crate::audio::dsp::ReverbEngine;
 use std::sync::Arc;
 
 const MAX_PORTALS: usize = 32;
-const MAX_HOPS: usize = 4;
+pub(super) const MAX_HOPS: usize = 4;
 /// Metres over which a wall crossing next to an opening fades to the wall.
 const SOFT: f32 = 0.5;
 /// A room lane is released after this many silent input samples.
@@ -93,6 +93,10 @@ pub struct Route {
     /// Centres of the first and last openings. Obstruction is measured to
     /// these, clear of the jambs the bent path itself grazes.
     pub probe: [Vec3; 2],
+    /// Centres of every opening along the chain (`0..hops`) so multi-hop
+    /// intermediate legs between openings are measured against obstacles too.
+    pub legs: [Vec3; MAX_HOPS],
+    pub hops: usize,
 }
 
 impl Scene {
@@ -113,17 +117,6 @@ impl Scene {
             .iter()
             .position(|z| outside(z.center.into(), z.half_extents.into(), p) == 0.)
             .unwrap_or(self.zones.len())
-    }
-    /// The zone a source excites and its send, strongest first.
-    pub fn excites(&self, p: Vec3) -> Option<(usize, f32)> {
-        let mut best = None;
-        for (i, z) in self.zones.iter().enumerate() {
-            let level = z.amount(p.into());
-            if level > best.map_or(0., |(_, v)| v) {
-                best = Some((i, level))
-            }
-        }
-        best
     }
     fn opening(&self, zone: usize, p: Vec3) -> f32 {
         let mut open = 0f32;
@@ -212,6 +205,11 @@ impl Scene {
         let mut previous = source.unwrap_or(listener);
         let (mut gain, mut radius) = (1., 0.1);
         let probe = [chain[0], chain[chain.len() - 1]].map(|j| Vec3::from(self.spatial.portals[j].center));
+        let mut legs = [Vec3::ZERO; MAX_HOPS];
+        let hops = chain.len().min(MAX_HOPS);
+        for (slot, &j) in legs.iter_mut().zip(chain.iter().take(hops)) {
+            *slot = Vec3::from(self.spatial.portals[j].center);
+        }
         for &j in chain {
             let portal = &self.spatial.portals[j];
             let (center, half) = (Vec3::from(portal.center), Vec3::from(portal.half_extents));
@@ -251,6 +249,8 @@ impl Scene {
             hz,
             radius,
             probe,
+            legs,
+            hops,
         }
     }
     /// The bent path of a source in another zone.
@@ -266,10 +266,11 @@ impl Scene {
 }
 
 struct Lane {
-    room: Room,
+    room: ReverbEngine,
     path: Path,
     input: Vec2,
     idle: u32,
+    max_idle: u32,
 }
 struct Return {
     lanes: [Option<Box<Lane>>; 5],
@@ -310,11 +311,14 @@ impl Rooms {
         let entry = &mut self.zones[zone];
         let lane = entry.lanes[bus as usize].get_or_insert_with(|| {
             let z = &scene.zones[zone];
+            let room = ReverbEngine::zone(z);
+            let max_idle = IDLE.max(room.tail_frames());
             Box::new(Lane {
-                room: Room::sized(z.room.unwrap_or(zone::ROOM), z.damping.unwrap_or(zone::DAMPING)),
+                room,
                 path: Path::new(entry.aim),
                 input: Vec2::ZERO,
                 idle: 0,
+                max_idle,
             })
         });
         lane.input += Vec2::splat(x);
@@ -371,7 +375,7 @@ impl Rooms {
                 let Some(lane) = slot else { continue };
                 let input = std::mem::take(&mut lane.input);
                 lane.idle = if input == Vec2::ZERO { lane.idle + 1 } else { 0 };
-                if lane.idle > IDLE {
+                if lane.idle > lane.max_idle {
                     *slot = None;
                     continue;
                 }

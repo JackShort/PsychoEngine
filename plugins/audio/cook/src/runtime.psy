@@ -205,6 +205,11 @@ function probe(f,e,position,room,listener,open) {
     tone:Math.max(80,Math.min(20000,Math.round(cutoff))),
     tight:Math.round(zone.tight*100000)/100000,
     wide:Math.round(zone.wide*100000)/100000}
+  if(A.irCount&&zone.ir){
+    for(let k=0;k<A.irCount;k++){
+      facts.controls["ir_"+k]=Math.round((zone.ir[k]||0)*100000)/100000
+    }
+  }
   return facts
 }
 
@@ -234,12 +239,13 @@ function motion(f,e,s,listener,cut,audible){
   }
 }
 
-// Keep every authored start, stop and beat on time. Six newly started
-// stems changing section plus three moving emitters can otherwise issue
-// 33 events. Only pitch targets can wait, always using the newest pose.
+// Keep every authored start, stop and beat on time while bounding per-tick
+// command bursts across up to 16 stems and 16 emitters. Only pitch targets
+// wait, always using the newest pose.
 const moving=A&&A.emitters.some(e=>!!e.doppler)
+const CMD_LIMIT=128
 function transport(f){
-  let left=32
+  let left=CMD_LIMIT
   return {
     tick:f.tick,scene:q=>f.scene(q),remaining:()=>left,
     sound(cue,options){left-=1;f.sound(cue,options)},
@@ -258,7 +264,7 @@ function applyMotion(bus,state){
     bus.soundParameter(e.voice+"_rate",d.ratio)
     s.controls.rate=d.ratio
   }
-  state.commands=32-bus.remaining()
+  state.commands=CMD_LIMIT-bus.remaining()
 }
 
 function queueGate(s,on,now,transit){
@@ -300,7 +306,9 @@ function source(f,s,e,request,listener,open,changed,now,state){
     if(fire||s.enabled!==on)queueGate(s,fire||on,now+offset,s.facts.delaySamples)
     s.enabled=on
     if(monitor||s.queue.length){
-      for(const name of ["tone","amp","pan","tight","wide"]){
+      const params=A.hasAlgo===false?["tone","amp","pan"]:["tone","amp","pan","tight","wide"]
+      if(A.irCount)for(let k=0;k<A.irCount;k++)params.push("ir_"+k)
+      for(const name of params){
         const value=s.facts.controls[name]
         // Snapshot serialization rounds game numbers. A constant target
         // must not restart its smoothing ramp after each scene probe.

@@ -58,8 +58,63 @@ const STOPPED: u8 = 3;
 pub(super) struct Successor {
     pub url: String,
     pub ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datagram: Option<Value>,
 }
 impl Successor {
+    fn validate_datagram(raw: &Value) -> Result<Value> {
+        use base64::Engine as _;
+        let obj = raw
+            .as_object()
+            .context("datagram metadata must be an object")?;
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .context("datagram metadata missing url")?;
+        ensure!(
+            url.starts_with("https://")
+                && url.len() <= 512
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "invalid standby datagram url"
+        );
+        let hashes_raw = obj
+            .get("certificateHashes")
+            .and_then(Value::as_array)
+            .context("datagram metadata missing certificateHashes")?;
+        ensure!(
+            (1..=4).contains(&hashes_raw.len()),
+            "datagram certificateHashes must contain 1 to 4 entries"
+        );
+        let mut hashes = Vec::with_capacity(hashes_raw.len());
+        for entry in hashes_raw {
+            let s = entry
+                .as_str()
+                .context("datagram certificateHash must be a string")?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .context("invalid base64 in datagram certificateHash")?;
+            ensure!(
+                decoded.len() == 32,
+                "datagram certificateHash must decode to 32 bytes"
+            );
+            hashes.push(s.to_owned());
+        }
+        let mut out = json!({
+            "url": url,
+            "certificateHashes": hashes,
+        });
+        if let Some(max_frame) = obj.get("maxFrameBytes") {
+            let n = max_frame
+                .as_u64()
+                .context("datagram maxFrameBytes must be an integer")?;
+            ensure!(
+                (1..=datagram::MAX_FRAME as u64).contains(&n),
+                "datagram maxFrameBytes out of range"
+            );
+            out["maxFrameBytes"] = json!(n);
+        }
+        Ok(out)
+    }
     fn read(data: &Value) -> Result<Option<Self>> {
         let (Some(url), Some(ws_url)) = (data.opt("url"), data.opt("wsUrl")) else {
             return Ok(None);
@@ -72,9 +127,14 @@ impl Successor {
                 && rfc6455::WsUrl::parse(ws_url).is_ok(),
             "invalid standby listener address"
         );
+        let datagram = match data.get("datagram") {
+            Some(v) if !v.is_null() => Some(Self::validate_datagram(v)?),
+            _ => None,
+        };
         Ok(Some(Self {
             url: url.into(),
             ws_url: ws_url.into(),
+            datagram,
         }))
     }
 }
@@ -108,6 +168,8 @@ pub(super) struct Adoption {
     clock_target: Option<u32>,
     ttl: u32,
     previous: Option<Follow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_datagram: Option<Value>,
     #[serde(skip)]
     verdict: Arc<AtomicU8>,
     #[serde(skip)]
@@ -144,6 +206,7 @@ impl Adoption {
             let me = Successor {
                 url: adapter.address(),
                 ws_url,
+                datagram: adapter.datagram_address(),
             };
             let verdict = Arc::clone(&self.verdict);
             let serving = Arc::clone(&self.serving);
@@ -165,6 +228,7 @@ impl Adoption {
         Some(Successor {
             url: host.replacen("ws", "http", 1),
             ws_url: host.clone(),
+            datagram: self.previous_datagram.clone(),
         })
     }
     pub fn stop(&self) {
@@ -183,8 +247,11 @@ fn fence(previous: Follow, me: Successor, verdict: Arc<AtomicU8>, serving: Arc<A
     };
     let resolved = || matches!(verdict.load(Ordering::Relaxed), YIELDED | STOPPED);
     while Instant::now() < deadline && !resolved() {
-        let message = json!({"op":"promoted","url":me.url,"wsUrl":me.ws_url,
+        let mut message = json!({"op":"promoted","url":me.url,"wsUrl":me.ws_url,
             "serving":serving.load(Ordering::Relaxed)});
+        if let Some(dg) = &me.datagram {
+            message["datagram"] = dg.clone();
+        }
         let answer = Link::connect(&previous.host)
             .and_then(|mut link| link.call(&previous.token, &message));
         match answer {
@@ -291,6 +358,9 @@ impl Succession {
                     out["lobby"] = json!({"config":lobby.config,"names":lobby.names,
                         "ready":lobby.ready,"autoStarted":lobby.auto_started});
                     out["clock"] = pace::status(&db.sql, &n.id)?;
+                    if let Some(dg) = adapter.datagram_address() {
+                        out["datagram"] = dg;
+                    }
                     Ok(out)
                 }
                 Some("promoted") => {
@@ -388,6 +458,7 @@ struct Snapshot {
     auto_started: bool,
     clock_target: Option<u32>,
     closed: bool,
+    datagram: Option<Value>,
 }
 impl Snapshot {
     fn read(update: &Value, config: &Config) -> Result<Self> {
@@ -433,6 +504,10 @@ impl Snapshot {
                 .then(|| clock["targetTick"].as_u64().map(|t| t as u32))
                 .flatten(),
             closed: update["closed"] == true,
+            datagram: update
+                .get("datagram")
+                .filter(|v| !v.is_null())
+                .and_then(|v| Successor::validate_datagram(v).ok()),
         })
     }
 }
@@ -552,9 +627,15 @@ pub(super) fn run<T: HostTransport>(
         ws_url: adapter
             .ws_address()
             .context("a standby needs a WebSocket listener")?,
+        datagram: adapter.datagram_address(),
     };
-    let request =
-        |after: usize| json!({"op":"standby","after":after,"url":me.url,"wsUrl":me.ws_url});
+    let request = |after: usize| {
+        let mut req = json!({"op":"standby","after":after,"url":me.url,"wsUrl":me.ws_url});
+        if let Some(dg) = &me.datagram {
+            req["datagram"] = dg.clone();
+        }
+        req
+    };
 
     let mut link = Link::connect(&follow.host).context("cannot reach the host to follow")?;
     // The first request names no address. The host advertises this standby
@@ -690,6 +771,7 @@ fn promote<T: HostTransport>(
             synced_tick: None,
             synced_clock: None,
             synced_roster_rev: None,
+            binary_delta: false,
         });
     }
     let mut spectators = Vec::new();
@@ -713,6 +795,7 @@ fn promote<T: HostTransport>(
         clock_target: state.clock_target,
         ttl: remaining,
         previous: Some(follow),
+        previous_datagram: state.datagram,
         ..Default::default()
     });
     let listener = init.listener.clone();
@@ -787,6 +870,7 @@ mod tests {
             synced_tick: None,
             synced_clock: None,
             synced_roster_rev: None,
+            binary_delta: false,
         }
     }
     fn room(seats: usize) -> Network {
@@ -1064,5 +1148,65 @@ mod tests {
         assert!(poll(&mut link, replica.operations()).is_err());
         assert!(link.closed);
         host.join().unwrap();
+    }
+
+    #[test]
+    fn successor_carries_and_validates_datagram_endpoint_across_roster_and_migration() {
+        use base64::Engine as _;
+        let db = memory();
+        let network = room(2);
+        let seats = vec![invitation("player-0", ALICE), invitation("player-1", BOB)];
+        let mut lobby = lobby::Lobby::new(lobby::LobbyConfig::default(), &network);
+        let mut succession = Succession::new(Some(STANDBY.into()));
+        let mut wire = Wire::default();
+        wire.online.insert(lobby::LOBBY_SUBSCRIPTION.into());
+
+        let cert = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        let datagram = json!({
+            "url": "https://10.0.0.2:7801/next/wt",
+            "certificateHashes": [cert],
+            "maxFrameBytes": datagram::MAX_FRAME,
+        });
+        let hello = json!({
+            "op": "standby",
+            "after": 0,
+            "url": "http://10.0.0.2:7800/next/",
+            "wsUrl": "ws://10.0.0.2:7800/next/ws",
+            "datagram": datagram,
+        });
+        let reply = succession.reply(&hello, &db, &network, &seats, &mut lobby, &wire);
+        assert_eq!(reply.status, 200);
+        let roster = lobby.roster_json(&network, &seats, &wire);
+        assert_eq!(roster["successor"]["datagram"], datagram);
+
+        // Migration redirect pushes carry the standby's datagram descriptor.
+        let promoted = json!({
+            "op": "promoted",
+            "url": "http://10.0.0.2:7800/next/",
+            "wsUrl": "ws://10.0.0.2:7800/next/ws",
+            "datagram": datagram,
+            "serving": 2,
+        });
+        let reply = succession.reply(&promoted, &db, &network, &seats, &mut lobby, &wire);
+        assert_eq!(reply.status, 200);
+        assert_eq!(body(&reply)["yielded"], true);
+        let next = succession.fenced.clone().unwrap();
+        assert_eq!(next.datagram.as_ref(), Some(&datagram));
+        redirect(&network, &seats, &lobby, &mut wire, &next);
+        assert_eq!(wire.pushed[0].1["kind"], "migrate");
+        assert_eq!(wire.pushed[0].1["successor"]["datagram"], datagram);
+
+        // Malformed datagram descriptors are rejected cleanly.
+        for bad_dg in [
+            json!({"url": "http://insecure:7801/wt", "certificateHashes": [cert]}),
+            json!({"url": "https://10.0.0.2:7801/wt", "certificateHashes": []}),
+            json!({"url": "https://10.0.0.2:7801/wt", "certificateHashes": ["not-32-bytes"]}),
+            json!({"url": "https://10.0.0.2:7801/wt", "certificateHashes": [cert], "maxFrameBytes": 999999}),
+        ] {
+            let mut bad = hello.clone();
+            bad["datagram"] = bad_dg;
+            let reply = succession.reply(&bad, &db, &network, &seats, &mut lobby, &wire);
+            assert_eq!(reply.status, 400);
+        }
     }
 }

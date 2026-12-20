@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PEERS_PER_ROOM: usize = 32;
+const MAX_PEERS_PER_ROOM: usize = 128;
 /// Live connections allowed beyond one host and a full set of peers per room:
 /// handshakes in progress and short HTTP requests.
 const TRANSIENT_CONNECTIONS: usize = 256;
@@ -374,7 +374,7 @@ fn handle_host_ws(mut stream: TcpStream, leftover: Vec<u8>, state: Arc<RelayStat
                     }
                 }
                 Opcode::Binary => {
-                    if frame.payload.len() < 12 {
+                    if frame.payload.len() < 5 {
                         continue;
                     }
                     let cid = u32::from_be_bytes([
@@ -385,6 +385,9 @@ fn handle_host_ws(mut stream: TcpStream, leftover: Vec<u8>, state: Arc<RelayStat
                     ]);
                     let inner = &frame.payload[4..];
                     if cid == 0 {
+                        if inner.len() < 8 {
+                            continue;
+                        }
                         if let Some((req_id, status, mime, body)) =
                             rfc6455::decode_binary_media(inner)
                             && let Some(waiter) = room.http_waiters.lock().unwrap().remove(&req_id)

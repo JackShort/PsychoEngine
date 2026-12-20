@@ -47,6 +47,8 @@ pub struct Driver{
     #[serde(skip_serializing_if="Option::is_none")]pub pool:Option<String>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]pub components:BTreeMap<String,Value>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]pub bindings:BTreeMap<String,crate::sdk::Binding>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub visibility:Option<crate::network_view::Visibility>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub component_visibility:BTreeMap<String,crate::network_view::Visibility>,
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Default)]
 #[serde(rename_all="camelCase",deny_unknown_fields,default)]
@@ -67,6 +69,7 @@ pub struct Play{
     /// Authored animation graphs that an actor binds with `animation.graph`.
     #[serde(skip_serializing_if="crate::visual::graph::Library::is_empty")]pub animation:crate::visual::graph::Library,
     pub physics:PhysicsConfig,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub network:Option<crate::network_view::NetworkConfig>,
     /// Runtime-only projection from the checked cell directory.
     #[serde(skip)] pub cell_solids:crate::levels::window::Solids,
 }
@@ -78,6 +81,7 @@ impl Play {
         crate::audio::EventBank::compile(&self.audio)?;
         self.animation.validate()?;
         if let Some(npc)=&self.npc{npc.validate()?}
+        if let Some(net)=&self.network{net.validate()?}
         crate::params::validate_specs(&self.params,&self.triggers)?;
         for (k,v) in [("state",&self.state),("ui",&self.ui),("controls",&self.controls),("audio",&self.audio)]{
             let kib=if k=="audio"&&v.get("graphs").is_some(){128}else{32};
@@ -326,6 +330,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
     pub controls:BTreeMap<String,i16>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub seat_controls:BTreeMap<u8,BTreeMap<String,i16>>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
     pub poses:BTreeMap<String,Presentation>,
@@ -533,11 +538,11 @@ impl Arcade{
                 let c=&e.components;
                 let Some(actor)=stage.actors.get(&e.id)else{continue};
                 let (t,rotation,scale)=if e.parent.is_some(){
-                    if c.driver.is_some()||c.body.as_ref().is_none_or(|b|b.kind!=BodyKind::Static){
-                        return Err(format!("{}: Body and Driver belong on scene roots",e.id))
+                    if c.body.as_ref().is_some_and(|b|b.kind!=BodyKind::Static){
+                        return Err(format!("{}: Body belongs on scene roots",e.id))
                     }
-                    // Static child colliders (e.g. geometry.interior or nested Scene Graph prefabs in step(f)/streamed worlds)
-                    // compose their authoritative world pose along their ancestor chain.
+                    // Static child colliders (e.g. geometry.interior / streamed prefabs) and parented
+                    // Driver entities compose their authoritative world pose along their ancestor chain.
                     let mut chain=vec![e];
                     let mut cur=e.parent.as_deref();
                     while let Some(pid)=cur{
@@ -577,7 +582,7 @@ impl Arcade{
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
         let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
-            ui:json!({}),controls:Default::default(),xr:None,hits:json!({}),params,debug:Default::default()};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,debug:Default::default()};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -649,6 +654,7 @@ impl Arcade{
         if contacts.len()>1024||receiving>512{return Err("gameplay input exceeds 512 active actors or 1024 contacts, filter layers or disable Driver.receive".into())}
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
             "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
+        if !self.seat_controls.is_empty(){frame["seatInputs"]=crate::network_view::seat_inputs_json(&self.seat_controls)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["actors"]=Value::Object(actors);
         let joints=self.physics.named_joints();
@@ -997,36 +1003,7 @@ impl Arcade{
 pub const MAX_UI_EVENTS:usize=128;
 pub const MAX_UI_EVENTS_BYTES:usize=64*1024;
 pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
-    let fields=input.as_object().ok_or("input needs a record of normalized axes")?;
-    if fields.len()>48{return Err("at most 48 axes in an input record".into())}
-    let mut axes=BTreeMap::new();
-    for (name,v) in fields{
-        if name=="uiEvents"{
-            let events=v.as_array().ok_or("uiEvents must be a list")?;
-            if events.len()>MAX_UI_EVENTS||events.iter().any(|v|!v.is_object())||v.to_string().len()>MAX_UI_EVENTS_BYTES{return Err("invalid UI event list".into())}
-            continue
-        }
-        if name=="params"{
-            let map=v.as_object().ok_or("params must be an object")?;
-            if map.len()>crate::params::MAX_PARAMS||v.to_string().len()>8192{return Err("invalid params map".into())}
-            continue
-        }
-        if name=="triggers"{
-            let list=v.as_array().ok_or("triggers must be a list")?;
-            if list.len()>crate::params::MAX_TRIGGERS_PER_TICK||v.to_string().len()>8192{return Err("invalid triggers list".into())}
-            for item in list{crate::params::parse_trigger_item(item)?;}
-            continue
-        }
-        if name=="xr"{
-            xr::parse_opt(v)?;
-            continue
-        }
-        let value=v.as_f64().ok_or("input action must be a number")?;
-        if !valid_id(name)||!(-1.0..=1.).contains(&value){return Err("invalid control or range, expected -1..1".into())}
-        let n=(value*1000.).round()as i16;
-        if n!=0{axes.insert(name.clone(),n);}
-    }
-    Ok(axes)
+    crate::network_view::parse_controls(input).map(|p|p.flat)
 }
 impl State{
     pub(crate) fn script_tick(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
@@ -1043,9 +1020,12 @@ impl State{
             let accepted=cmd.seat==self.player&&cmd.action==Action::Input;
             let reason=if cmd.seat!=self.player{"foreign"}else if !accepted{"invalid_action"}else{"accept"};
             if accepted{
-                let axes=controls(&cmd.input)?;
+                let parsed=crate::network_view::parse_controls(&cmd.input)?;
                 let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")));
-                if !params_only{game.controls=axes;}
+                if !params_only{
+                    game.controls=parsed.flat;
+                    if parsed.version==crate::network_view::INPUT_RECORD_V2{game.seat_controls=parsed.by_seat;}
+                }
                 if let Some(xr_val)=cmd.input.get("xr"){game.xr=xr::parse_opt(xr_val)?;}
                 if let Some(map)=cmd.input.get("params").and_then(Value::as_object){
                     for (k,v) in map{game.params.set(&stage.param_specs,k,v,crate::params::ParamSource::Host,tick)?;}

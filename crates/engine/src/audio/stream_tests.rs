@@ -97,7 +97,13 @@ fn blocks_restart_independently_and_keep_the_exact_length() {
         let info = parse(&cooked).unwrap().unwrap();
         assert_eq!(
             info,
-            Info { channels: u64::from(channels), rate: u64::from(rate), frames: frames as u64 }
+            Info {
+                channels: u64::from(channels),
+                rate: u64::from(rate),
+                frames: frames as u64,
+                codec: StreamCodec::ImaAdpcm,
+                block_frames: PER_BLOCK,
+            }
         );
         let blocks = frames.div_ceil(2041);
         assert_eq!(cooked.len(), 60 + blocks * 1024 * usize::from(channels));
@@ -213,15 +219,18 @@ fn asset_import_stores_a_stream_and_the_budget_counts_its_window() {
         &std::collections::BTreeMap::from([("audio/theme.wav".to_string(), cooked.clone())]),
     );
     assert_eq!(packed["verdict"], "pass");
-    // A one-shot cue has no streamed voice.
+    // A one-shot cue and a graph sample reader both use the streamed file via windowed decoding.
     let cue = budget::inspect(&folder.0, &p, &json!({"cues":{"sting":{"file":"theme"}}}));
-    assert_eq!(cue["verdict"], "fail");
-    assert!(cue["issues"][0]["reasons"][0].as_str().unwrap().contains("only as music or an ambient bed"));
-    // A graph sample reader needs whole PCM.
+    assert_eq!(cue["verdict"], "pass", "{cue}");
+    assert_eq!(cue["files"][0]["stream"], true);
+    assert_eq!(cue["files"][0]["codec"], "ima-adpcm");
+    assert_eq!(cue["files"][0]["decodedBytes"], 22050 * 3 * 2 * 4);
     let mut bank = Bank::compile(&json!({"graphs":{"tape":{"duration":0.1,
         "nodes":[{"id":"read","type":"sample","file":"theme"}]}}}))
     .unwrap();
-    assert!(budget::bind(&folder.0, &p, &mut bank).is_err());
+    budget::bind(&folder.0, &p, &mut bank).unwrap();
+    let clip = bank.clip("tape").unwrap();
+    assert!(clip.levels.peak > 0.05, "streamed graph sample should render audio");
 
     // A changed blob no longer matches the sealed stream description.
     let mut other = asset.clone();
@@ -298,6 +307,8 @@ fn malformed_sources_settings_and_cooked_files_are_rejected() {
         (json!({"gain":9}), "settings.gain must be within"),
         (json!({"mono":1}), "settings.mono must be true or false"),
         (json!({"start":5}), "audio selection is empty"),
+        (json!({"codec":"mp3"}), "settings.codec"),
+        (json!({"codec":123}), "settings.codec"),
     ] {
         let text = message(import(&path, "wav", &settings));
         assert!(text.contains(expected), "{expected}: {text}");
@@ -305,8 +316,8 @@ fn malformed_sources_settings_and_cooked_files_are_rejected() {
     assert!(message(import(&path, "aiff", &json!({}))).contains("WAV, FLAC, Ogg Vorbis or MP3"));
     assert!(import(&folder.0.join("assets/missing.wav"), "wav", &json!({})).is_err());
     assert!(message(import(&folder.0.join("assets"), "wav", &json!({}))).contains("regular file"));
-    let surround = folder.write("surround.wav", &wav(48000, 6, 16, 4800, |_, _| 0.1));
-    assert!(message(import(&surround, "wav", &json!({}))).contains("one or two channels"));
+    let nine_ch = folder.write("nine.wav", &wav(48000, 9, 16, 4800, |_, _| 0.1));
+    assert!(message(import(&nine_ch, "wav", &json!({}))).contains("1 to 8 channels"));
     let slow = folder.write("slow.wav", &wav(4000, 1, 16, 4000, |_, _| 0.1));
     assert!(message(import(&slow, "wav", &json!({}))).contains("8,000 to 96,000 Hz"));
     for (name, bytes) in [
@@ -398,4 +409,294 @@ fn malformed_sources_settings_and_cooked_files_are_rejected() {
 }
 fn path_of(folder: &Folder, bytes: &[u8]) -> PathBuf {
     folder.write("again.wav", bytes)
+}
+
+/// Decode a cooked FLAC stream with symphonia's independent FLAC decoder to
+/// prove strict RFC 9639 compliance.
+fn symphonia_decode_flac(bytes: &[u8]) -> (u32, usize, Vec<i16>) {
+    use symphonia::core::{audio::SampleBuffer, errors::Error, io::MediaSourceStream, probe::Hint};
+    let mut hint = Hint::new();
+    hint.with_extension("flac");
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .format(&hint, mss, &Default::default(), &Default::default())
+        .expect("symphonia should probe cooked FLAC")
+        .format;
+    let track = format.default_track().expect("FLAC track");
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &Default::default())
+        .expect("symphonia FLAC decoder");
+    let mut rate = 0u32;
+    let mut ch = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => panic!("symphonia FLAC packet error: {e}"),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = decoder.decode(&packet).expect("symphonia FLAC decode");
+        let spec = *decoded.spec();
+        rate = spec.rate;
+        ch = spec.channels.count();
+        let mut buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        out.extend_from_slice(buf.samples());
+    }
+    (rate, ch, out)
+}
+
+#[test]
+fn flac_stream_is_lossless_seekable_and_standard_compliant() {
+    let folder = Folder::new("flac");
+    for (rate, channels, frames) in [
+        (48000, 2, 60_000),
+        (44100, 1, 2048),
+        (8000, 2, 1),
+        (22050, 1, 2049),
+        (96000, 2, 4100),
+    ] {
+        let source = wav(rate, channels, 16, frames, music(rate));
+        let path = folder.write(&format!("song-{rate}-{channels}-{frames}.wav"), &source);
+        let (cooked, report, digest) =
+            import(&path, "wav", &json!({"stream":true,"codec":"flac"})).unwrap();
+        assert_eq!(digest, world::digest(&source));
+        assert_eq!(report["codec"], "flac");
+        assert_eq!(report["frames"], frames);
+        assert_eq!(report["channels"], channels);
+        let info = parse(&cooked).unwrap().unwrap();
+        assert_eq!(
+            info,
+            Info {
+                channels: u64::from(channels),
+                rate: u64::from(rate),
+                frames: frames as u64,
+                codec: StreamCodec::Flac,
+                block_frames: FLAC_BLOCK,
+            }
+        );
+        let expected = pcm(&source);
+        let (_, decoded) = decode(&cooked).unwrap();
+        assert_eq!(decoded, expected, "FLAC must be bit-exact 16-bit lossless");
+        // Verify with symphonia's independent RFC 9639 FLAC decoder.
+        let (s_rate, s_ch, s_pcm) = symphonia_decode_flac(&cooked);
+        assert_eq!((s_rate, s_ch), (rate, usize::from(channels)));
+        assert_eq!(s_pcm, expected, "symphonia FLAC decode must match source");
+        if frames > 4096 {
+            // Confirm compression & far higher SNR than IMA-ADPCM.
+            assert!(cooked.len() < source.len(), "FLAC should compress music");
+            let (adpcm, ..) = import(&path, "wav", &json!({"stream":true,"codec":"adpcm"})).unwrap();
+            let (_, adpcm_pcm) = decode(&adpcm).unwrap();
+            let adpcm_snr = fidelity(&expected, &adpcm_pcm);
+            let flac_snr = fidelity(&expected, &decoded);
+            assert!(adpcm_snr < 60., "ADPCM SNR expected < 60 dB, got {adpcm_snr}");
+            assert!(flac_snr > 96., "FLAC SNR expected > 96 dB, got {flac_snr}");
+            // Single-block random seek decodes identically to the full stream.
+            let asset = world::audio::codec::parse_stream(&cooked).unwrap().unwrap();
+            let mut blk = Vec::new();
+            let n = usize::from(channels);
+            for idx in [0u32, 1, 7, 15] {
+                if u64::from(idx) >= asset.info.blocks() {
+                    continue;
+                }
+                asset.decode_block(idx, &mut blk).unwrap();
+                let start = idx as usize * FLAC_BLOCK as usize * n;
+                assert_eq!(&blk[..], &expected[start..start + blk.len()]);
+            }
+        }
+    }
+    // Edge signals: silence (CONSTANT), full-scale extremes, and correlated stereo (mid-side).
+    let edge = wav(48000, 2, 16, 4096, |i, c| {
+        if i < 2048 {
+            0.0
+        } else if i % 16 == 0 {
+            if (i / 16) % 2 == 0 { 1.0 } else { -1.0 }
+        } else {
+            let base = ((i as f64) * 0.03).sin() * 0.8;
+            if c == 0 { base } else { base * 0.99 }
+        }
+    });
+    let path = folder.write("edge.wav", &edge);
+    let (cooked, ..) = import(&path, "wav", &json!({"stream":true,"codec":"flac"})).unwrap();
+    let expected = pcm(&edge);
+    let (_, decoded) = decode(&cooked).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(symphonia_decode_flac(&cooked).2, expected);
+
+    // Corrupted FLAC CRC / metadata is rejected before playback.
+    let mut bad_crc = cooked.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0x55;
+    assert!(parse(&bad_crc).is_err());
+    assert!(parse(&cooked[..20]).is_err());
+}
+
+#[test]
+fn multichannel_sources_fold_deterministically_without_clipping() {
+    let folder = Folder::new("surround");
+    // 6-channel 5.1 layout: FL=0, FR=1, C=2, LFE=3, RL=4, RR=5.
+    // Put energy on FL + C (so left > right, both positive, deterministic ratio).
+    let left_heavy = wav(48000, 6, 16, 4800, |_, c| match c {
+        0 => 0.8,
+        2 => 0.4,
+        _ => 0.0,
+    });
+    let p_left = folder.write("51-left.wav", &left_heavy);
+    let (cooked_flac, report, _) =
+        import(&p_left, "wav", &json!({"stream":true,"codec":"flac"})).unwrap();
+    assert_eq!(report["channels"], 2);
+    assert_eq!(report["sourceChannels"], 6);
+    assert_eq!(report["folded"], true);
+    let (_, stereo) = decode(&cooked_flac).unwrap();
+    let l0 = stereo[200];
+    let r0 = stereo[201];
+    assert!(l0 > r0 && r0 > 0, "expected FL+C to be stronger on left than right: L={l0} R={r0}");
+    // Deterministic fold-down must be identical across repeated imports and codecs.
+    let (cooked_flac2, ..) =
+        import(&p_left, "wav", &json!({"stream":true,"codec":"flac"})).unwrap();
+    assert_eq!(cooked_flac, cooked_flac2);
+
+    // Mono fold of 5.1 produces 1 channel equal to (L+R)/2.
+    let (cooked_mono, m_rep, _) =
+        import(&p_left, "wav", &json!({"stream":true,"codec":"flac","mono":true})).unwrap();
+    assert_eq!(m_rep["channels"], 1);
+    assert_eq!(m_rep["sourceChannels"], 6);
+    let (_, mono) = decode(&cooked_mono).unwrap();
+    assert!((i32::from(mono[100]) - (i32::from(l0) + i32::from(r0)) / 2).abs() <= 2);
+
+    // Full-scale on all 6 or 8 channels must never clip after normalization.
+    for ch in [4u16, 6, 8] {
+        let hot = wav(24000, ch, 16, 2400, |_, _| 1.0);
+        let p_hot = folder.write(&format!("hot-{ch}.wav"), &hot);
+        let (_, rep, _) = import(&p_hot, "wav", &json!({"stream":true,"codec":"flac"})).unwrap();
+        let peak = rep["peakBeforeClipping"].as_f64().unwrap();
+        assert!(peak > 0.5 && peak <= 1.001, "{ch}ch peak={peak}");
+        // Whole-sound media import also folds >2ch cleanly without clipping.
+        let (media_wav, media_rep) = crate::media::audio(hot, "hot.wav", &json!({"fade":0})).unwrap();
+        assert_eq!(media_rep["channels"], 2);
+        assert_eq!(media_rep["sourceChannels"], ch);
+        assert_eq!(media_rep["folded"], true);
+        let m_peak = media_rep["peakBeforeClipping"].as_f64().unwrap();
+        assert!(m_peak > 0.5 && m_peak <= 1.001, "media {ch}ch peak={m_peak}");
+        assert!(budget::pcm(&media_wav).is_ok());
+    }
+}
+
+#[test]
+fn media_import_lifts_ninety_second_cap_when_streaming() {
+    // 120 seconds at 8 kHz mono exceeds the 90-second whole-sound trim cap.
+    let long_wav = wav(8000, 1, 16, 8000 * 120, music(8000));
+    // Without settings.stream:true, requesting >90 seconds is still refused.
+    assert!(crate::media::audio(long_wav.clone(), "long.wav", &json!({"seconds":120})).is_err());
+    // With settings.stream:true, both ADPCM and FLAC import the full 120 seconds.
+    let (adpcm, rep_a) =
+        crate::media::audio(long_wav.clone(), "long.wav", &json!({"stream":true})).unwrap();
+    assert_eq!(rep_a["frames"], 8000 * 120);
+    assert_eq!(rep_a["seconds"], 120.);
+    assert_eq!(rep_a["codec"], "ima-adpcm");
+    assert_eq!(parse(&adpcm).unwrap().unwrap().frames, 8000 * 120);
+
+    let (flac, rep_f) = crate::media::audio(
+        long_wav.clone(),
+        "long.wav",
+        &json!({"stream":true,"codec":"flac"}),
+    )
+    .unwrap();
+    assert_eq!(rep_f["frames"], 8000 * 120);
+    assert_eq!(rep_f["seconds"], 120.);
+    assert_eq!(rep_f["codec"], "flac");
+    let (_, decoded) = decode(&flac).unwrap();
+    assert_eq!(decoded, pcm(&long_wav));
+}
+
+#[test]
+fn streamed_assets_drive_graph_samples_and_sound_cursors() {
+    let folder = Folder::new("unified");
+    let rate = 48000u32;
+    let frames = 5000usize; // spans 3 FLAC blocks (2048 + 2048 + 904)
+    let source = wav(rate, 2, 16, frames, music(rate));
+    folder.write("loop.wav", &source);
+    let mut p = project::template("blank").unwrap();
+    assets::import(
+        &folder.0,
+        &mut p,
+        &json!({"id":"loop_flac","path":"assets/loop.wav","author":"Test","license":"Test",
+            "distribute":true,"settings":{"stream":true,"codec":"flac"}}),
+    )
+    .unwrap();
+    assert_eq!(p.assets["loop_flac"].settings["stream"]["codec"], "flac");
+
+    // 1. Graph `sample` node reads lossless FLAC frames across block boundaries and wraps cleanly.
+    let mut bank = Bank::compile(&json!({
+        "graphs":{
+            "finite":{"duration":0.15,"gain":1,"fade":0,"nodes":[
+                {"id":"r","type":"sample","file":"loop_flac","loop":true}
+            ]},
+            "live":{"continuous":true,"gain":1,"fade":0,"nodes":[
+                {"id":"r","type":"sample","file":"loop_flac","loop":true}
+            ]}
+        }
+    }))
+    .unwrap();
+    budget::bind(&folder.0, &p, &mut bank).unwrap();
+    let inspected = bank.inspect();
+    assert_eq!(inspected["samples"]["files"]["loop_flac"]["stream"], true);
+    assert_eq!(inspected["samples"]["files"]["loop_flac"]["codec"], "flac");
+    let clip = bank.clip("finite").unwrap();
+    let expected = pcm(&source);
+    // At unity rate (48 kHz -> 48 kHz), every frame must match the lossless source bit-for-bit across blocks & wrap!
+    for i in 0..clip.samples.len() {
+        let src_idx = (i % frames) * 2;
+        let el = f32::from(expected[src_idx]) / 32768.;
+        let er = f32::from(expected[src_idx + 1]) / 32768.;
+        assert!(
+            (clip.samples[i].x - el).abs() < 1e-6 && (clip.samples[i].y - er).abs() < 1e-6,
+            "mismatch at frame {i}"
+        );
+    }
+    // Continuous stream also plays the streamed FLAC graph identically (with gain=1, fade=0 for exact compare).
+    let mut bank_live = Bank::compile(&json!({
+        "graphs":{
+            "live":{"continuous":true,"gain":1,"fade":0,"nodes":[
+                {"id":"r","type":"sample","file":"loop_flac","loop":true}
+            ]}
+        }
+    }))
+    .unwrap();
+    budget::bind(&folder.0, &p, &mut bank_live).unwrap();
+    let mut stream = world::audio::Stream::new(&bank_live);
+    stream
+        .schedule(&[world::audio::StreamEvent {
+            sample: 0,
+            cue: Some("live".into()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let mut rendered = stream.render(3000, false).unwrap();
+    rendered.extend(stream.render(3000, false).unwrap());
+    for i in 0..6000 {
+        let src_idx = (i % frames) * 2;
+        let el = f32::from(expected[src_idx]) / 32768.;
+        let er = f32::from(expected[src_idx + 1]) / 32768.;
+        assert!(
+            (rendered[2 * i] - el).abs() < 1e-6 && (rendered[2 * i + 1] - er).abs() < 1e-6,
+            "stream mismatch at frame {i}"
+        );
+    }
+
+    // 2. Sound cursor (`Sources::new`) discovers streamed assets from project metadata.
+    let mut play = world::Play::default();
+    play.audio = json!({"cues":{"voice":{"file":"loop_flac"}}});
+    p.game.play = Some(play);
+    let sources = world::audio::Sources::new(&p);
+    // Sound cursor catalog has an entry for `voice` sourced from `loop_flac`'s stream metadata.
+    let debug = format!("{sources:?}");
+    assert!(
+        debug.contains("\"voice\"") && debug.contains("frames: 5000") && debug.contains("rate: 48000"),
+        "streamed source missing from cursor catalog: {debug}"
+    );
 }
