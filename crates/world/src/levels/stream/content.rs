@@ -36,14 +36,28 @@ impl World {
                     continue;
                 }
                 let content = self.content(n)?;
-                for id in &content.actors {
-                    let e = content.root(id).unwrap();
-                    let Some(body) = e.components.body.as_ref().filter(|b| b.kind == crate::BodyKind::Static) else { continue };
-                    let local = e.components.transform.translation;
-                    let mut at = place(n, local, c, size);
-                    at[1] += content.ground.height(local[0], local[2]);
-                    let q = glam::Quat::from_array(e.components.transform.rotation).normalize().to_array();
-                    physics.insert(id, body, at, q)?;
+                for &(start, end) in &content.trees {
+                    let root = &content.entities[start];
+                    let root_local = root.components.transform.translation;
+                    let mut root_at = place(n, root_local, c, size);
+                    root_at[1] += content.ground.height(root_local[0], root_local[2]);
+                    let root_q = glam::Quat::from_array(root.components.transform.rotation).normalize();
+                    let mut poses: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
+                    poses.insert(root.id.as_str(), (glam::Vec3::from_array(root_at), root_q, glam::Vec3::from_array(root.components.transform.scale)));
+                    if let Some(body) = root.components.body.as_ref().filter(|b| b.kind == crate::BodyKind::Static) {
+                        physics.insert(&root.id, body, root_at, root_q.to_array())?;
+                    }
+                    for child in &content.entities[start + 1..end] {
+                        let tr = &child.components.transform;
+                        let (pt, pq, ps) = child.parent.as_deref().and_then(|pid| poses.get(pid).copied()).unwrap_or((glam::Vec3::from_array(root_at), root_q, glam::Vec3::ONE));
+                        let wt = pt + pq * (ps * glam::Vec3::from_array(tr.translation));
+                        let wq = (pq * glam::Quat::from_array(tr.rotation).normalize()).normalize();
+                        let ws = ps * glam::Vec3::from_array(tr.scale);
+                        poses.insert(child.id.as_str(), (wt, wq, ws));
+                        if let Some(body) = child.components.body.as_ref().filter(|b| b.kind == crate::BodyKind::Static) {
+                            physics.insert(&child.id, body, wt.to_array(), wq.to_array())?;
+                        }
+                    }
                 }
             }
         }

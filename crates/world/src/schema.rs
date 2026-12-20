@@ -172,20 +172,507 @@ impl Default for Environment {
     fn default()->Self { Self{sun:[-0.64,0.59,-0.49],sun_strength:3.6,fog:0.7,exposure:1.05,wind:1.,clouds:0.45,rain:0.,water_y:-0.6,vegetation:1.,day_cycle:0.,terrain_seed:83,sky:None,grade:None,reflection_probes:vec![],atmosphere:None}}
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Scene {
-    pub schema:u32,pub scene:String, pub entities:Vec<Entity>,
-    #[serde(default)] pub prefabs:BTreeMap<String,Components>,
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub recipes:BTreeMap<String,serde_json::Value>,
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub instances:BTreeMap<String,Instance>,
+pub const MAX_PREFAB_DEPTH: usize = 8;
+pub const MAX_PREFAB_NODES: usize = 256;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct PrefabNode {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub components: Option<Components>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub children: BTreeMap<String, PrefabNode>,
+}
+pub type PrefabTree = PrefabNode;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpandedPrefabNode {
+    pub path: String,
+    pub parent: Option<String>,
+    pub name: String,
+    pub tags: Vec<String>,
+    pub components: Components,
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PrefabNodeOriginal {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub components: Components,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    pub schema: u32,
+    pub scene: String,
+    pub entities: Vec<Entity>,
+    pub prefabs: BTreeMap<String, Components>,
+    pub prefab_trees: BTreeMap<String, PrefabTree>,
+    pub recipes: BTreeMap<String, serde_json::Value>,
+    pub instances: BTreeMap<String, Instance>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PrefabWire {
+    Tree { tree: PrefabTree },
+    Flat(Components),
+}
+impl<'de> Deserialize<'de> for PrefabWire {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.as_object().is_some_and(|o| o.contains_key("tree")) {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TreeWrap {
+                tree: PrefabTree,
+            }
+            let wrap: TreeWrap = serde_json::from_value(v).map_err(serde::de::Error::custom)?;
+            Ok(PrefabWire::Tree { tree: wrap.tree })
+        } else {
+            let comps: Components = serde_json::from_value(v).map_err(serde::de::Error::custom)?;
+            Ok(PrefabWire::Flat(comps))
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Instance{
-    pub prefab:String,
-    pub original:Components,
+struct SceneWire {
+    schema: u32,
+    scene: String,
+    entities: Vec<Entity>,
+    #[serde(default)]
+    prefabs: BTreeMap<String, PrefabWire>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recipes: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    instances: BTreeMap<String, Instance>,
+}
+impl Serialize for Scene {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut prefabs = BTreeMap::new();
+        for (k, root_comps) in &self.prefabs {
+            if let Some(tree) = self.prefab_trees.get(k) {
+                let mut synced = tree.clone();
+                if synced.prefab.is_none()
+                    && (synced.components.is_some() || *root_comps != Components::default())
+                {
+                    let mut root = root_comps.clone();
+                    if let Some(at) = synced.at {
+                        root.transform.translation = at;
+                    }
+                    if let Some(rot) = synced.rotation {
+                        root.transform.rotation = rot;
+                    }
+                    if let Some(scale) = synced.scale {
+                        root.transform.scale = scale;
+                    }
+                    synced.components = Some(root);
+                }
+                prefabs.insert(k.clone(), PrefabWire::Tree { tree: synced });
+            } else {
+                prefabs.insert(k.clone(), PrefabWire::Flat(root_comps.clone()));
+            }
+        }
+        SceneWire {
+            schema: self.schema,
+            scene: self.scene.clone(),
+            entities: self.entities.clone(),
+            prefabs,
+            recipes: self.recipes.clone(),
+            instances: self.instances.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Scene {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let wire = SceneWire::deserialize(d)?;
+        let mut prefabs = BTreeMap::new();
+        let mut prefab_trees = BTreeMap::new();
+        for (k, entry) in wire.prefabs {
+            match entry {
+                PrefabWire::Flat(c) => {
+                    prefabs.insert(k, c);
+                }
+                PrefabWire::Tree { tree } => {
+                    prefabs.insert(k.clone(), tree.local_root_components());
+                    prefab_trees.insert(k, tree);
+                }
+            }
+        }
+        Ok(Scene {
+            schema: wire.schema,
+            scene: wire.scene,
+            entities: wire.entities,
+            prefabs,
+            prefab_trees,
+            recipes: wire.recipes,
+            instances: wire.instances,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Instance {
+    pub prefab: String,
+    pub original: Components,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nodes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub originals: BTreeMap<String, PrefabNodeOriginal>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed: BTreeSet<String>,
+}
+
+impl PrefabNode {
+    pub fn local_root_components(&self) -> Components {
+        let mut c = self.components.clone().unwrap_or_default();
+        if let Some(at) = self.at {
+            c.transform.translation = at;
+        }
+        if let Some(rot) = self.rotation {
+            c.transform.rotation = rot;
+        }
+        if let Some(scale) = self.scale {
+            c.transform.scale = scale;
+        }
+        c
+    }
+    pub fn references_prefab(&self, target: &str) -> bool {
+        self.prefab.as_deref() == Some(target)
+            || self.children.values().any(|child| child.references_prefab(target))
+    }
+}
+
+fn overlay_json(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    if let (Some(a), Some(b)) = (dst.as_object_mut(), src.as_object()) {
+        for (k, v) in b {
+            if let Some(d) = a.get_mut(k) {
+                overlay_json(d, v);
+            } else {
+                a.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *dst = src.clone();
+    }
+}
+
+pub fn apply_component_override(dst: &mut Components, patch: &serde_json::Value) -> Result<()> {
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| "prefab node override must be a JSON object".to_string())?;
+    let mut val = serde_json::to_value(&*dst).map_err(|e| e.to_string())?;
+    for (k, v) in obj {
+        if matches!(k.as_str(), "at" | "rotation" | "scale") {
+            let tr = val
+                .get_mut("Transform")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| "missing Transform".to_string())?;
+            let field = if k == "at" { "translation" } else { k.as_str() };
+            tr.insert(field.into(), v.clone());
+        } else {
+            let map = val.as_object_mut().unwrap();
+            if let Some(existing) = map.get_mut(k) {
+                overlay_json(existing, v);
+            } else {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    *dst = serde_json::from_value(val).map_err(|e| format!("invalid prefab override: {e}"))?;
+    Ok(())
+}
+
+fn join_prefab_path(base: &str, child: &str) -> String {
+    if base.is_empty() {
+        child.to_string()
+    } else if child.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{child}")
+    }
+}
+
+fn merge_components_onto(base: &mut Components, overlay: &Components) {
+    if overlay.transform != Transform::default() {
+        base.transform = overlay.transform.clone();
+    }
+    for (k, v) in &overlay.extensions {
+        base.extensions.insert(k.clone(), v.clone());
+    }
+    if overlay.visual.is_some() { base.visual = overlay.visual.clone(); }
+    if overlay.body.is_some() { base.body = overlay.body.clone(); }
+    if overlay.driver.is_some() { base.driver = overlay.driver.clone(); }
+    if overlay.formation.is_some() { base.formation = overlay.formation.clone(); }
+    if overlay.player.is_some() { base.player = overlay.player.clone(); }
+    if overlay.walkable.is_some() { base.walkable = overlay.walkable.clone(); }
+    if overlay.goal.is_some() { base.goal = overlay.goal.clone(); }
+    if overlay.interaction.is_some() { base.interaction = overlay.interaction.clone(); }
+    if overlay.prop.is_some() { base.prop = overlay.prop.clone(); }
+    if overlay.collider.is_some() { base.collider = overlay.collider.clone(); }
+    if overlay.light.is_some() { base.light = overlay.light.clone(); }
+    if overlay.camera.is_some() { base.camera = overlay.camera.clone(); }
+    if overlay.emitter.is_some() { base.emitter = overlay.emitter.clone(); }
+    if overlay.decal.is_some() { base.decal = overlay.decal.clone(); }
+    for (k, v) in &overlay.custom {
+        base.custom.insert(k.clone(), v.clone());
+    }
+}
+
+impl Scene {
+    pub fn is_tree_prefab(&self, name: &str) -> bool {
+        self.prefab_trees.contains_key(name)
+    }
+
+    pub fn prefab_references(&self, root_prefab: &str, target: &str) -> bool {
+        if root_prefab == target {
+            return true;
+        }
+        let mut stack = vec![root_prefab.to_string()];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(tree) = self.prefab_trees.get(&cur) {
+                fn collect(node: &PrefabNode, out: &mut Vec<String>) {
+                    if let Some(r) = &node.prefab {
+                        out.push(r.clone());
+                    }
+                    for child in node.children.values() {
+                        collect(child, out);
+                    }
+                }
+                let mut refs = Vec::new();
+                collect(tree, &mut refs);
+                for r in refs {
+                    if r == target {
+                        return true;
+                    }
+                    stack.push(r);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn expand_prefab(&self, name: &str) -> Result<Vec<ExpandedPrefabNode>> {
+        if let Some(tree) = self.prefab_trees.get(name) {
+            let mut out = Vec::new();
+            let mut visiting = vec![name.to_string()];
+            self.expand_node(tree, "", None, name, 0, 0, &mut visiting, &mut out)?;
+            if out.len() > MAX_PREFAB_NODES {
+                return Err(format!("prefab {name} exceeds {MAX_PREFAB_NODES} nodes"));
+            }
+            let parents: BTreeSet<&str> = out.iter().filter_map(|n| n.parent.as_deref()).collect();
+            for node in &out {
+                if parents.contains(node.path.as_str()) && node.components.transform.scale != [1.; 3] {
+                    return Err(format!(
+                        "prefab {name} node {:?}: parent node must have unit scale [1,1,1]",
+                        node.path
+                    ));
+                }
+            }
+            Ok(out)
+        } else if let Some(flat) = self.prefabs.get(name) {
+            Ok(vec![ExpandedPrefabNode {
+                path: String::new(),
+                parent: None,
+                name: name.to_string(),
+                tags: vec![],
+                components: flat.clone(),
+            }])
+        } else {
+            Err(format!("unknown prefab {name}"))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_node(
+        &self,
+        node: &PrefabNode,
+        path: &str,
+        parent: Option<String>,
+        default_name: &str,
+        prefab_depth: usize,
+        tree_depth: usize,
+        visiting: &mut Vec<String>,
+        out: &mut Vec<ExpandedPrefabNode>,
+    ) -> Result<()> {
+        if prefab_depth > MAX_PREFAB_DEPTH || tree_depth > MAX_PREFAB_DEPTH {
+            return Err(format!(
+                "prefab nesting or hierarchy depth exceeds maximum {MAX_PREFAB_DEPTH}"
+            ));
+        }
+        let start_idx = out.len();
+        if let Some(ref_name) = &node.prefab {
+            if !valid_id(ref_name) {
+                return Err(format!("invalid nested prefab name {ref_name}"));
+            }
+            if visiting.iter().any(|v| v == ref_name) {
+                return Err(format!(
+                    "prefab cycle detected: {} -> {ref_name}",
+                    visiting.join(" -> ")
+                ));
+            }
+            if prefab_depth + 1 > MAX_PREFAB_DEPTH {
+                return Err(format!(
+                    "prefab nesting depth exceeds maximum {MAX_PREFAB_DEPTH}"
+                ));
+            }
+            if let Some(sub_tree) = self.prefab_trees.get(ref_name) {
+                visiting.push(ref_name.clone());
+                self.expand_node(
+                    sub_tree,
+                    path,
+                    parent.clone(),
+                    default_name,
+                    prefab_depth + 1,
+                    tree_depth,
+                    visiting,
+                    out,
+                )?;
+                visiting.pop();
+            } else if let Some(flat) = self.prefabs.get(ref_name) {
+                out.push(ExpandedPrefabNode {
+                    path: path.to_string(),
+                    parent: parent.clone(),
+                    name: default_name.to_string(),
+                    tags: vec![],
+                    components: flat.clone(),
+                });
+            } else {
+                return Err(format!("unknown prefab {ref_name}"));
+            }
+            let root = &mut out[start_idx];
+            if let Some(n) = &node.name {
+                root.name = n.clone();
+            }
+            if let Some(c) = &node.components {
+                merge_components_onto(&mut root.components, c);
+            }
+            if let Some(at) = node.at {
+                root.components.transform.translation = at;
+            }
+            if let Some(rot) = node.rotation {
+                root.components.transform.rotation = rot;
+            }
+            if let Some(scale) = node.scale {
+                root.components.transform.scale = scale;
+            }
+            for tag in &node.tags {
+                if !root.tags.contains(tag) {
+                    root.tags.push(tag.clone());
+                }
+            }
+        } else {
+            let comps = node.local_root_components();
+            out.push(ExpandedPrefabNode {
+                path: path.to_string(),
+                parent,
+                name: node.name.clone().unwrap_or_else(|| default_name.to_string()),
+                tags: node.tags.clone(),
+                components: comps,
+            });
+        }
+
+        if out.len() > MAX_PREFAB_NODES {
+            return Err(format!("prefab exceeds {MAX_PREFAB_NODES} nodes"));
+        }
+
+        for (child_key, child_node) in &node.children {
+            if !valid_id(child_key) {
+                return Err(format!("invalid prefab child node name {child_key}"));
+            }
+            let child_path = join_prefab_path(path, child_key);
+            if let Some(existing_pos) = out[start_idx..].iter().position(|n| n.path == child_path) {
+                let mut sub = Vec::new();
+                self.expand_node(
+                    child_node,
+                    &child_path,
+                    Some(path.to_string()),
+                    child_key,
+                    prefab_depth,
+                    tree_depth + 1,
+                    visiting,
+                    &mut sub,
+                )?;
+                let idx = start_idx + existing_pos;
+                if let Some(first) = sub.first() {
+                    merge_components_onto(&mut out[idx].components, &first.components);
+                    if child_node.name.is_some() {
+                        out[idx].name = first.name.clone();
+                    }
+                    for tag in &first.tags {
+                        if !out[idx].tags.contains(tag) {
+                            out[idx].tags.push(tag.clone());
+                        }
+                    }
+                }
+                for extra in sub.into_iter().skip(1) {
+                    if let Some(pos) = out[start_idx..].iter().position(|n| n.path == extra.path) {
+                        out[start_idx + pos] = extra;
+                    } else {
+                        out.push(extra);
+                    }
+                }
+            } else {
+                self.expand_node(
+                    child_node,
+                    &child_path,
+                    Some(path.to_string()),
+                    child_key,
+                    prefab_depth,
+                    tree_depth + 1,
+                    visiting,
+                    out,
+                )?;
+            }
+        }
+
+        for (ov_path, patch) in &node.overrides {
+            let full = if ov_path.is_empty()
+                || (ov_path == "root"
+                    && !out[start_idx..]
+                        .iter()
+                        .any(|n| n.path == join_prefab_path(path, "root")))
+            {
+                path.to_string()
+            } else {
+                join_prefab_path(path, ov_path)
+            };
+            let target = out[start_idx..]
+                .iter_mut()
+                .find(|n| n.path == full)
+                .ok_or_else(|| format!("unknown prefab override target {ov_path}"))?;
+            apply_component_override(&mut target.components, patch)?;
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
@@ -480,8 +967,41 @@ impl Project {
         check(lights<=256||crate::levels::config(self).is_some(),"light.capacity","scene","Scene has more than 256 local lights");
         for (id,instance) in &self.scene.instances{
             check(self.by_id(id).is_some()&&self.scene.prefabs.contains_key(&instance.prefab),"prefab.binding",id,"Missing prefab or instance");
+            for (node_path, child_id) in &instance.nodes {
+                check(self.by_id(child_id).is_some(), "prefab.binding", &format!("{id}/{node_path}"), "Missing prefab instance child entity");
+            }
         }
         for k in self.scene.prefabs.keys(){check(valid_id(k),"prefab.name",k,"Invalid prefab name");}
+        for k in self.scene.prefab_trees.keys(){
+            check(valid_id(k)&&self.scene.prefabs.contains_key(k),"prefab.name",k,"Invalid or unindexed prefab tree");
+            match self.scene.expand_prefab(k) {
+                Ok(nodes) => {
+                    for node in &nodes {
+                        let tr = &node.components.transform;
+                        check(
+                            tr.translation.iter().all(|t| t.abs() <= 2000.)
+                                && tr.scale.iter().all(|v| *v > 0. && *v <= 200.)
+                                && (tr.rotation.iter().map(|v| v * v).sum::<f32>() - 1.).abs() < 0.001,
+                            "transform.bounds",
+                            &format!("{k}/{}", node.path),
+                            "Invalid prefab node position, scale or rotation quaternion",
+                        );
+                    }
+                }
+                Err(msg) => {
+                    let rule = if msg.contains("cycle") {
+                        "prefab.cycle"
+                    } else if msg.contains("depth") {
+                        "prefab.depth"
+                    } else if msg.contains("unknown prefab") {
+                        "prefab.missing"
+                    } else {
+                        "prefab.tree"
+                    };
+                    check(false, rule, k, &msg);
+                }
+            }
+        }
         let c=self.counts();
         check(c.groups<=MAX_GROUPS&&c.soldiers<=MAX_SOLDIERS,"scene.capacity","scene","Expected at most 96 groups and 1024 people");
         check(c.sides.iter().all(|v|*v>0),"army.empty","game.armies","All armies need members");
@@ -501,6 +1021,9 @@ impl Project {
         }
         v.to_array()
     }
+    pub fn uses_scene_graph(&self)->bool{
+        self.game.play.as_ref().and_then(|p|p.sdk.as_ref()).is_some_and(crate::sdk::Config::uses_scene_graph)
+    }
     pub fn simulation_id(&self)->String{
         let items=self.scene.entities.iter().filter(|e| e.components.formation.is_some()||e.components.collider.is_some())
         .map(|e|(&e.id,e.components.formation.as_ref().map(|_|&e.name),self.position(e),&e.components.formation,&e.components.collider,&e.components.custom)).collect::<Vec<_>>();
@@ -508,6 +1031,10 @@ impl Project {
         let actors=self.scene.entities.iter().filter(|e|e.components.driver.is_some()||e.components.body.is_some()).map(|e|(&e.id,&e.components.transform,&e.components.driver,&e.components.body,crate::visual::signature(self,e.components.visual.as_ref()))).collect::<Vec<_>>();
         let ground=self.game.terrain.as_ref().map(|t|(&t.form,&t.water,t.seed,t.elevation,t.relief,t.wavelength,t.center,t.radius,t.shore,t.max_grade,t.wade_depth,&t.brushes,&t.field,self.game.environment.water_y));
         let base=fingerprint(&(ENGINE_API,(&self.game.play,actors),ground,gameplay,self.game.seed,self.game.tick_limit,&self.game.armies.iter().map(|a|&a.id).collect::<Vec<_>>(),items,&self.game.rules,self.battle_settings().ok()));
+        let base=if self.uses_scene_graph(){
+            let graph=self.scene.entities.iter().map(|e|(&e.id,&e.name,&e.parent,&e.tags,&e.components.transform,&e.components.light,&e.components.emitter)).collect::<Vec<_>>();
+            fingerprint(&(base,"sceneGraph.v1",graph))
+        }else{base};
         let base=if let Some(host)=&self.game.passive{fingerprint(&(base,"passive.v1",host))}else{base};
         let base=crate::plugins::simulation::bind(self,base);
         let base=if let Some(h)=&self.game.terrain().hydrology{fingerprint(&(base,h))}else{base};

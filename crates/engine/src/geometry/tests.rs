@@ -366,3 +366,303 @@ fn ragdoll_rows_assemble_bodies_and_joints_from_bones() -> Result<()> {
     assert!(inspect(&p, "r", "geometry.ragdoll", &bad).is_err());
     Ok(())
 }
+
+#[test]
+fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> Result<()> {
+    let mut p = crate::project::template("blank")?;
+    patch(
+        &mut p,
+        "scene.patch",
+        &json!({"ops":[
+            {"op":"prefab.define","prefab":"streetLamp","tree":{
+                "tags":["lamp_root"],
+                "children":{
+                    "pole":{"at":[0,1.5,0],"components":{
+                        "Visual":{"kind":"box","size":[0.2,3.0,0.2],"color":"#444444"},
+                        "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.1,1.5,0.1]}}
+                    }},
+                    "bulb":{"at":[0,3.1,0],"components":{
+                        "Visual":{"kind":"sphere","size":[0.3,0.3,0.3],"color":"#ffffff"},
+                        "Light":{"color":"#ffffff","lumens":120,"radius":7}
+                    }}
+                }
+            }},
+            {"op":"create","id":"monument","at":[0,0,0],"tags":["keepout"],
+                "components":{"Visual":{"kind":"box","size":[2,2,2],"color":"#999999"}}}
+        ]}),
+    )?;
+    let make_recipe = |bulb_color: &str| {
+        json!({
+            "seed": 77,
+            "nodes": [
+                {"type":"sample","id":"grid","mode":"grid","bounds":[-12,-12,12,12],"spacing":3.0},
+                {"type":"filter","id":"clean","input":"grid",
+                    "excludeRegions":[{"outer":[[-12,-12],[-4,-12],[-4,-4],[-12,-4]]}],
+                    "excludeTags":["keepout"],"excludeRadius":3.5,"spacing":2.5},
+                {"type":"transform","id":"orient","input":"clean",
+                    "yawDegrees":[0,360],"snapTerrain":true,"addTags":["pcg_lamp"]},
+                {"type":"spawnPrefab","id":"lamps","input":"orient","prefab":"streetLamp",
+                    "overrides":{"bulb":{"Light":{"color":bulb_color}}},
+                    "tags":["street"],"maxInstances":10}
+            ]
+        })
+    };
+    let out = patch(
+        &mut p,
+        "geometry.pcg",
+        &json!({"id":"boulevard","recipe":make_recipe("#ffdd88")}),
+    )?;
+    let spawned = out["info"]["instances"].as_u64().unwrap() as usize;
+    assert!(spawned >= 4 && spawned <= 10, "{out}");
+    // Determinism: re-running the identical PCG graph produces exact same entities.
+    let snap = p.scene.entities.clone();
+    patch(&mut p, "geometry.pcg", &json!({"id":"boulevard"}))?;
+    assert_eq!(p.scene.entities, snap);
+    // Verify nested children, parent wiring, overrides, and spatial exclusions.
+    let roots: Vec<String> = p
+        .scene
+        .entities
+        .iter()
+        .filter(|e| e.parent.is_none() && e.id.starts_with("boulevard--"))
+        .map(|e| e.id.clone())
+        .collect();
+    assert_eq!(roots.len(), spawned);
+    for root_id in &roots {
+        let root = p.by_id(root_id).unwrap();
+        let [x, _, z] = root.components.transform.translation;
+        assert!(!(x >= -12.0 && x <= -4.0 && z >= -12.0 && z <= -4.0), "in excluded region: {x},{z}");
+        assert!(x.hypot(z) >= 3.49, "too close to keepout monument: {x},{z}");
+        let bulb = p.by_id(&format!("{root_id}--bulb")).expect("nested bulb child");
+        assert_eq!(bulb.parent.as_deref(), Some(root_id.as_str()));
+        assert_eq!(bulb.components.light.as_ref().unwrap().color, "#ffdd88");
+        let pole = p.by_id(&format!("{root_id}--pole")).expect("nested pole child");
+        assert_eq!(pole.parent.as_deref(), Some(root_id.as_str()));
+    }
+    // Hand-edit one bulb's lumens and remove a second root (tombstone).
+    let keep_root = roots[0].clone();
+    let keep_bulb = format!("{keep_root}--bulb");
+    let drop_root = roots[1].clone();
+    patch(
+        &mut p,
+        "scene.patch",
+        &json!({"ops":[
+            {"op":"set","entity":keep_bulb,"component":"Light","field":"lumens","value":333},
+            {"op":"remove","entity":drop_root,"recursive":true}
+        ]}),
+    )?;
+    // Re-run PCG with a new bulb color: hand-edited lumens survive, tombstone stays suppressed, others update.
+    let regen = patch(
+        &mut p,
+        "geometry.pcg",
+        &json!({"id":"boulevard","recipe":make_recipe("#aaccff")}),
+    )?;
+    assert!(p.by_id(&drop_root).is_none(), "deleted PCG root should stay suppressed: {regen}");
+    let edited_light = p.by_id(&keep_bulb).unwrap().components.light.as_ref().unwrap();
+    assert_eq!(edited_light.lumens, 333.0);
+    assert_eq!(edited_light.color, "#aaccff");
+    let other_bulb = p.by_id(&format!("{}--bulb", roots[2])).unwrap();
+    assert_eq!(other_bulb.components.light.as_ref().unwrap().color, "#aaccff");
+    // Inspect and restoreRemoved.
+    let info = inspect(&p, "r1", "geometry.inspect", &json!({"id":"boulevard","source":true}))?;
+    assert_eq!(info["kind"], "pcg");
+    patch(&mut p, "geometry.pcg", &json!({"id":"boulevard","restoreRemoved":true}))?;
+    assert!(p.by_id(&drop_root).is_some());
+    // Removing the PCG recipe cleans unmodified outputs and retains the hand-edited bulb as orphan.
+    let removed = patch(&mut p, "geometry.remove", &json!({"id":"boulevard"}))?;
+    assert!(removed["orphans"]["ids"].as_array().unwrap().iter().any(|v| v == &keep_bulb), "{removed}");
+    assert!(p.by_id(&keep_bulb).is_some());
+    assert!(p.by_id(&keep_bulb).unwrap().parent.is_none());
+    checked(p.validate())?;
+    Ok(())
+}
+
+#[test]
+fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()> {
+    let mut p = crate::project::template("blank")?;
+    let blueprint = json!({
+        "storeyHeight": 3.0,
+        "wallThickness": 0.2,
+        "slabThickness": 0.2,
+        "roof": true,
+        "floors": [
+            {
+                "level": 0,
+                "rooms": [
+                    {"id": "hall", "bounds": [-5, -4, 0, 4]},
+                    {"id": "stairHall", "bounds": [0, -4, 8, 4]}
+                ],
+                "walls": [
+                    {"id": "west", "from": [-5, -4], "to": [-5, 4],
+                        "openings": [{"kind": "window", "at": 4.0, "width": 1.6, "height": 1.2, "sillHeight": 1.0}]},
+                    {"id": "north", "from": [-5, -4], "to": [8, -4]},
+                    {"id": "east", "from": [8, -4], "to": [8, 4]},
+                    {"id": "south", "from": [-5, 4], "to": [8, 4],
+                        "openings": [{"kind": "door", "at": 2.5, "width": 1.6, "height": 2.3}]},
+                    {"id": "divider", "from": [0, -4], "to": [0, 4],
+                        "openings": [{"kind": "door", "at": 4.0, "width": 2.0, "height": 2.4}]}
+                ],
+                "autoWalls": false
+            },
+            {
+                "level": 1,
+                "rooms": [
+                    {"id": "upperWest", "bounds": [-5, -4, 0, 4]},
+                    {"id": "upperEast", "bounds": [0, -4, 8, 4]}
+                ],
+                "walls": [
+                    {"id": "west", "from": [-5, -4], "to": [-5, 4]},
+                    {"id": "north", "from": [-5, -4], "to": [8, -4]},
+                    {"id": "east", "from": [8, -4], "to": [8, 4]},
+                    {"id": "south", "from": [-5, 4], "to": [8, 4]},
+                    {"id": "divider", "from": [0, -4], "to": [0, 4],
+                        "openings": [{"kind": "door", "at": 5.5, "width": 2.0, "height": 2.4}]}
+                ],
+                "autoWalls": false
+            }
+        ],
+        "stairs": [
+            {
+                "id": "main",
+                "fromFloor": 0,
+                "toFloor": 1,
+                "from": [1.0, -1.5],
+                "to": [6.0, -1.5],
+                "width": 1.8,
+                "stepHeight": 0.2,
+                "collider": "ramp",
+                "railings": true
+            }
+        ],
+        "fixtures": [
+            {"id": "upperLamp", "floor": 1, "at": [-2.5, 2.5, 0.0], "kind": "light", "color": "#ffeecc", "lumens": 150, "radius": 8}
+        ]
+    });
+    let report = patch(
+        &mut p,
+        "geometry.interior",
+        &json!({
+            "id": "manor",
+            "prefab": "manorPrefab",
+            "blueprint": blueprint,
+            "instantiate": {
+                "id": "manor_a",
+                "at": [0, 0, 0],
+                "overrides": {
+                    "fixture_upperLamp": { "Light": { "color": "#ffaa00" } }
+                }
+            }
+        }),
+    )?;
+    assert_eq!(report["stats"]["storeys"], 2);
+    assert_eq!(report["stats"]["stairs"], 1);
+    assert_eq!(report["stats"]["doorways"], 3);
+    assert_eq!(report["stats"]["windows"], 1);
+    assert!(p.scene.prefab_trees.contains_key("manorPrefab"));
+    let lamp = p.by_id("manor_a--fixture_upperLamp").expect("instantiated fixture");
+    assert_eq!(lamp.components.light.as_ref().unwrap().color, "#ffaa00");
+    assert_eq!(lamp.parent.as_deref(), Some("manor_a"));
+
+    // Configure 3D navigation with terrain disabled to prove walkability 100% on generated slabs & stairs.
+    patch(
+        &mut p,
+        "scene.patch",
+        &json!({"ops":[
+            {"op":"navigation.configure","value":{
+                "bounds":[-7,-6,10,6],
+                "cell":0.35,
+                "profiles":{
+                    "walk":{
+                        "radius":0.35,
+                        "height":1.7,
+                        "stepHeight":0.4,
+                        "maxSlopeDegrees":45,
+                        "terrain":false
+                    }
+                }
+            }},
+            {"op":"create","id":"walker","at":[-3.0,0.9,0.0],"components":{
+                "Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.35,"halfHeight":0.5},"terrain":false}
+            }}
+        ]}),
+    )?;
+    checked(p.validate())?;
+    let proof = crate::navigation::authored(
+        &p,
+        "r1",
+        "navigation.prove",
+        &json!({
+            "actor": "walker",
+            "goal": { "profile": "walk", "to": [-2.5, 3.0, 1.5], "speed": 4.0, "acceptance": 0.45 },
+            "ticks": 600,
+            "stride": 20
+        }),
+    )?;
+    assert_eq!(proof["controllerVerified"], true, "proof failed: {proof}");
+    assert_eq!(proof["arrived"], true, "did not arrive on floor 2: {proof}");
+    let start_y = proof["start"][1].as_f64().unwrap();
+    let end_y = proof["end"][1].as_f64().unwrap();
+    assert!(start_y < 0.25, "expected floor 0 start, got {start_y}");
+    assert!(end_y >= 2.85, "expected floor 1 destination (~3.0 m), got {end_y}");
+    assert_eq!(proof["unsupportedTicks"], 0);
+    assert!(
+        proof["supports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "manor_a--stair_main_ramp"),
+        "expected staircase support in proof: {}",
+        proof["supports"]
+    );
+
+    // Inspect recipe and instantiate a second rotated copy from the reusable prefab.
+    let info = inspect(&p, "r2", "geometry.inspect", &json!({"id":"manor","source":true}))?;
+    assert_eq!(info["kind"], "interior");
+    assert_eq!(info["prefab"], "manorPrefab");
+    patch(
+        &mut p,
+        "prefab.instantiate",
+        &json!({
+            "prefab": "manorPrefab",
+            "id": "manor_b",
+            "at": [20, 0, 0],
+            "rotation": [0, 0.70710678, 0, 0.70710678]
+        }),
+    )?;
+    checked(p.validate())?;
+    Ok(())
+}
+
+#[test]
+fn registry_and_sdk_types_expose_scene_graph_pcg_and_interior() -> Result<()> {
+    for name in [
+        "geometry.pcg",
+        "geometry.interior",
+        "prefab.define",
+        "prefab.instantiate",
+        "prefab.pool",
+    ] {
+        let cmd = crate::registry::COMMANDS
+            .iter()
+            .find(|c| c.name == name)
+            .with_context(|| format!("missing command {name}"))?;
+        let desc = cmd.describe();
+        assert_eq!(desc["name"], name);
+    }
+    let found_pcg = crate::registry::search(&json!({"query": "pcg"}))?;
+    assert!(found_pcg["matches"].as_array().unwrap().iter().any(|m| m["name"] == "geometry.pcg"));
+    let found_interior = crate::registry::search(&json!({"query": "staircase"}))?;
+    assert!(found_interior["matches"].as_array().unwrap().iter().any(|m| m["name"] == "geometry.interior"));
+    let dts = crate::registry::types();
+    for symbol in [
+        "parent(",
+        "children(",
+        "ancestors(",
+        "descendants(",
+        "findChild(",
+        "sendUp(",
+        "sendDown(",
+    ] {
+        assert!(dts.contains(symbol), "sdk.types missing {symbol}");
+    }
+    Ok(())
+}

@@ -30,6 +30,20 @@ pub use space::{
 mod random;
 pub use random::{Distribution, Draws, RandomRequest, RandomState, RandomStream};
 #[cfg(feature = "compiler")]
+mod interior;
+#[cfg(feature = "compiler")]
+pub use interior::{
+    FixtureSpec, FloorPlan, InteriorBlueprint, InteriorOutput, InteriorStats, OpeningSpec,
+    RoomSpec, StairSpec, SurfaceStyle, WallSpec,
+};
+#[cfg(feature = "compiler")]
+mod pcg;
+#[cfg(feature = "compiler")]
+pub use pcg::{
+    MAX_PCG_NODES, MAX_PCG_POINTS, MAX_PCG_SPAWNS, PcgGraph, PcgNode, PcgNodeStats, PcgPoint,
+    PcgResult, PcgSpawn, SampleMode,
+};
+#[cfg(feature = "compiler")]
 mod scatter;
 #[cfg(feature = "compiler")]
 pub use scatter::{Placement, Rejections, Scatter, ScatterResult};

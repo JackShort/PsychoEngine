@@ -259,9 +259,16 @@ impl Content {
             }
             s.entities(p, c, w.grid.size, &mut stamped);
         }
-        for e in stamped {
-            trees.push((entities.len(), entities.len() + 1));
-            entities.push(e);
+        let mut idx = 0;
+        while idx < stamped.len() {
+            let start = entities.len();
+            entities.push(stamped[idx].clone());
+            idx += 1;
+            while idx < stamped.len() && stamped[idx].parent.is_some() {
+                entities.push(stamped[idx].clone());
+                idx += 1;
+            }
+            trees.push((start, entities.len()));
         }
         let actors = trees.iter().map(|&(i, _)| &entities[i]).filter(|e| actor(e)).map(|e| e.id.clone()).collect();
         let ground = w.ground(c, 1)?;

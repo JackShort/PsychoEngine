@@ -140,6 +140,28 @@ Each requested slot gets an independent branch with up to `attempts` candidates.
 
 `geometry.instance` accepts `visual` or `prefab` plus one of `scatter`, `transforms` or `path:{curve,count,scaleWidth}`. Templates may include a Body with uniform per-instance scaling. Outputs have stable IDs such as `grove--7` and use the renderer's shared model slots. The upper bounds are 8,192 placements per call, 16,384 scene entities, 8,192 physics bodies and 16 MiB of expanded templates per recipe. Use shared model assets for detailed scenery.
 
+## Composable PCG graphs (`geometry.pcg`)
+
+`geometry.pcg` executes a flat, declarative, deterministic PCG pipeline over authored bounds, planar polygon regions, splines, and terrain, emitting flat or nested [Scene Graph prefab](scene-graph.md) instances with full 3-way override preservation and deletion tombstones (`geometry.inspect`, `restoreRemoved:true`, `geometry.remove`).
+
+A graph declares `{ seed, nodes: [...] }` evaluated in topological order (up to 64 nodes, 4,096 points per node, and 1,024 spawned prefab instances):
+
+| Node `type` | Purpose |
+| --- | --- |
+| `sample` | Generate deterministic candidate points (`mode`: `random`, `grid`, `terrain`, or `spline`) across `bounds`, planar `regions`, or a `spline` (`count` or `spacing`, with `conformTerrain` and `alignNormal`). |
+| `filter` | Prune points by `heightRange`, `minSlopeDegrees` / `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, `includeRegions`, `excludeRegions`, `excludeTags` + `excludeRadius`, `requireTags`, `clearance`, `spacing`, and `density`. |
+| `transform` | Apply deterministic seeded `offset`, `jitterTranslation`, `yawDegrees` / `pitchDegrees` / `rollDegrees`, uniform `scale` range, `alignNormal`, `snapTerrain`, and `addTags`. |
+| `merge` | Union multiple point streams in stable node order. |
+| `spawnPrefab` | Instantiate a declared flat or nested `prefab` (with optional per-node `overrides`, `tags`, and `maxInstances`) at each surviving point. |
+
+## 2D floorplans to 1:1 walkable 3D interiors (`geometry.interior`)
+
+`geometry.interior` compiles a declarative 2D multi-storey floorplan into a reusable nested [Scene Graph prefab](scene-graph.md) containing walkable floors, exterior and interior walls with doorway and window cutouts, automatic stairwell floor cutouts, connected walkable staircases between storeys, optional roof plates, static physics colliders, and nested fixture/prefab slots (doors, lamps, props).
+
+* **Floors & rooms:** Define `floors` (`level`, `rooms`, `walls`, `autoWalls`) plus top-level `storeyHeight`, `wallThickness`, `slabThickness`, `roof`, `materials`, and `fixtures`. Rooms specify `[minX, minZ, maxX, maxZ]` `bounds` on XZ; explicit walls accept `openings` (`kind: "door" | "window"`, `at`, `width`, `height`, `sillHeight`, optional nested `prefab` + `prefabOverrides`).
+* **Connected staircases:** Declare `stairs` connecting `fromFloor` to `toFloor` with `from`, `to`, `width`, `stepHeight`, optional `railings`, and `collider` (`"ramp"` for smooth capsule traversal or `"steps"`). The generator automatically cuts the matching stairwell opening out of the destination floor's slab so characters walk continuously from floor 0 up through doorways to upper storeys (verifiable via `navigation.prove`).
+* **Packaging & live propagation:** `geometry.interior` stores the compiled hierarchy as a named `PrefabTree` (`prefab`) and can optionally `instantiate` it immediately with per-instance `overrides`. Editing the floorplan refreshes all instances live via 3-way inheritance while preserving artist tweaks to doors, lights, and materials.
+
 ## Collision fitting
 
 Read `geometry.collision` with one source per item. Choose a `mesh`, `visual`, project `asset` or scene `entity` with a Visual. Entity sources include the whole parent transform. Other inputs accept an optional world `transform`. Models use the bind pose, including node transforms, skin weights and import correction. Set `coarse:true` for the base model level. The source remains immutable.

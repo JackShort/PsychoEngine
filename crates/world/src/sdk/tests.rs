@@ -415,3 +415,342 @@ fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
     let error=run(&p).advance(1).unwrap_err();
     assert!(error.contains("missing write capability for Body"),"{error}");
 }
+
+#[test]
+fn scene_graph_sliding_door_end_to_end_and_replay() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.kits.clear();
+    p.game.requirements.clear();
+    let config = json!({
+        "version": 1,
+        "sceneGraph": true,
+        "events": {
+            "proximity": { "type": "object", "properties": { "open": { "type": "boolean" } } },
+            "slide": { "type": "object", "properties": { "offsetX": { "type": "number" } } }
+        },
+        "behaviors": {
+            "sensorMod": {
+                "script": "sensorMod",
+                "read": ["Transform"],
+                "publish": ["proximity"],
+                "state": { "type": "object", "properties": { "parentId": { "type": "string", "default": "" }, "ancestors": { "type": "integer", "default": 0 } } }
+            },
+            "doorCtrl": {
+                "script": "doorCtrl",
+                "read": ["Transform", "Light"],
+                "write": ["Light"],
+                "subscribe": ["proximity"],
+                "publish": ["slide"],
+                "state": { "type": "object", "properties": {
+                    "open": { "type": "boolean", "default": false },
+                    "lampId": { "type": "string", "default": "" },
+                    "children": { "type": "integer", "default": 0 },
+                    "descendants": { "type": "integer", "default": 0 }
+                }}
+            },
+            "panelMod": {
+                "script": "panelMod",
+                "read": ["Transform", "Body"],
+                "write": ["Transform"],
+                "subscribe": ["slide"],
+                "params": { "type": "object", "properties": { "sign": { "type": "number", "default": 1 } } },
+                "state": { "type": "object", "properties": { "offsetX": { "type": "number", "default": 0 }, "sawLocal": { "type": "boolean", "default": false } } }
+            }
+        }
+    });
+    p.game.play = Some(serde_json::from_value(json!({
+        "physics": { "gravity": [0, 0, 0] },
+        "sdk": config
+    })).unwrap());
+    let rot90 = [0.0f32, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+    let panel_body = json!({"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,1.0,0.1]},"terrain":false});
+    let sensor_body = json!({"kind":"static","sensor":true,"shape":{"type":"box","halfExtents":[0.6,1.0,0.4]},"terrain":false});
+    p.scene = serde_json::from_value(json!({
+        "schema": 1, "scene": p.game.scene,
+        "entities": [
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[4,1,2],"fov":50}}},
+            {"id":"vaultDoor","name":"slidingDoor","tags":["door"],"components":{
+                "Transform":{"translation":[4,0,2],"rotation":rot90},
+                "Driver":{"bindings":{"ctrl":{"module":"doorCtrl"}}}
+            }},
+            {"id":"vaultDoor--leftPanel","name":"leftPanel","parent":"vaultDoor","tags":["panel","left"],"components":{
+                "Transform":{"translation":[-0.5,1,0]},
+                "Body":panel_body,
+                "Driver":{"bindings":{"slide":{"module":"panelMod","params":{"sign":-1}}}}
+            }},
+            {"id":"vaultDoor--rightPanel","name":"rightPanel","parent":"vaultDoor","tags":["panel","right"],"components":{
+                "Transform":{"translation":[0.5,1,0]},
+                "Body":panel_body,
+                "Driver":{"bindings":{"slide":{"module":"panelMod","params":{"sign":1}}}}
+            }},
+            {"id":"vaultDoor--lamp","name":"lamp","parent":"vaultDoor","tags":["lamp"],"components":{
+                "Transform":{"translation":[0,2.3,0.2]},
+                "Light":{"color":"#ff4400","lumens":60,"radius":5}
+            }},
+            {"id":"vaultDoor--sensor","name":"sensor","parent":"vaultDoor","tags":["sensor"],"components":{
+                "Transform":{"translation":[0,1,1.0]},
+                "Body":sensor_body,
+                "Driver":{"bindings":{"watch":{"module":"sensorMod"}}}
+            }}
+        ]
+    })).unwrap();
+    p.scripts.insert(p.game.rules.clone(), "return {step(f){return {}}}".into());
+    p.scripts.insert("sensorMod".into(), r#"
+        return {
+            onTick(c) {
+                const par = c.parent()
+                c.state.parentId = par ? par.id : ""
+                c.state.ancestors = c.ancestors().length
+                if (c.tick === 1) c.sendUp("proximity", { open: true })
+                if (c.tick === 5) c.sendUp("proximity", { open: false })
+            }
+        }
+    "#.into());
+    p.scripts.insert("doorCtrl".into(), r##"
+        return {
+            onMessage(c, e) {
+                if (e.name !== "proximity") return
+                c.state.open = !!e.data.open
+                c.state.children = c.children().length
+                c.state.descendants = c.descendants().length
+                const lamp = c.findChild("lamp")
+                c.state.lampId = lamp ? lamp.id : ""
+                if (lamp) {
+                    c.write(lamp, "Light", {
+                        color: e.data.open ? "#00ff88" : "#ff4400",
+                        lumens: e.data.open ? 240 : 60,
+                        radius: 5
+                    })
+                }
+                c.sendDown("slide", { offsetX: e.data.open ? 1.5 : 0 }, { tags: ["panel"], maxDepth: 1 })
+            }
+        }
+    "##.into());
+    p.scripts.insert("panelMod".into(), r#"
+        return {
+            onMessage(c, e) {
+                if (e.name === "slide") c.state.offsetX = e.data.offsetX
+            },
+            onTick(c) {
+                const tr = c.read(c.me, "Transform")
+                if (tr && tr.local && Array.isArray(tr.local.translation)) c.state.sawLocal = true
+                const x = c.params.sign * (0.5 + c.state.offsetX)
+                c.write(c.me, "Transform", { translation: [x, 1, 0] })
+            }
+        }
+    "#.into());
+    assert!(p.validate().is_ok(), "{:?}", p.issues());
+    let mut r = run(&p);
+    let ray_door = |r: &Run| -> Option<String> {
+        let g = r.state.play.as_ref().unwrap();
+        let q = physics::PhysicsQuery::Ray {
+            origin: [1.0, 1.0, 2.0],
+            direction: [1.0, 0.0, 0.0],
+            distance: 6.0,
+            filter: physics::QueryFilter::default(),
+        };
+        let res = g.physics.query(&Terrain::default(), &q).unwrap();
+        res.into_iter().next().map(|h| h.id)
+    };
+    // Tick 0: door is closed, rotated 90 deg around Y -> ray along +X through [4,1,2] hits a closed panel.
+    let closed_hit = ray_door(&r).expect("closed door blocks ray");
+    assert!(closed_hit == "vaultDoor--leftPanel" || closed_hit == "vaultDoor--rightPanel", "{closed_hit}");
+    r.advance(3).unwrap();
+    let saved = r.recording();
+    // Tick 4: door panels have slid along rotated local X -> world Z (+/- 2.0 m from z=2 -> z=4.0 and z=0.0).
+    r.advance(1).unwrap();
+    assert_eq!(ray_door(&r), None, "open door gap should let ray pass cleanly");
+    let g = r.state.play.as_ref().unwrap();
+    let left_pos = g.poses["vaultDoor--leftPanel"].translation;
+    let right_pos = g.poses["vaultDoor--rightPanel"].translation;
+    assert!((left_pos[0] - 4.0).abs() < 1e-3 && (left_pos[2] - 4.0).abs() < 1e-3, "{left_pos:?}");
+    assert!((right_pos[0] - 4.0).abs() < 1e-3 && (right_pos[2] - 0.0).abs() < 1e-3, "{right_pos:?}");
+    let lamp_light = r.state.presentation("vaultDoor--lamp", 1.0).unwrap().light.unwrap();
+    assert_eq!(lamp_light.color, "#00ff88");
+    assert_eq!(lamp_light.lumens, 240.0);
+    let ctrl_state = &g.sdk.as_ref().unwrap().members["vaultDoor"].bindings["ctrl"].state;
+    assert_eq!(ctrl_state["lampId"], "vaultDoor--lamp");
+    assert_eq!(ctrl_state["children"], 4);
+    assert_eq!(ctrl_state["descendants"], 4);
+    assert_eq!(g.sdk.as_ref().unwrap().members["vaultDoor--sensor"].bindings["watch"].state["parentId"], "vaultDoor");
+    assert_eq!(g.sdk.as_ref().unwrap().members["vaultDoor--leftPanel"].bindings["slide"].state["sawLocal"], true);
+    // Advance to tick 9: sensor closed the door at tick 5 -> panels back to closed, ray hits again, lamp orange.
+    r.advance(5).unwrap();
+    let closed_again = ray_door(&r).expect("re-closed door blocks ray again");
+    assert!(closed_again == "vaultDoor--leftPanel" || closed_again == "vaultDoor--rightPanel", "{closed_again}");
+    let lamp_closed = r.state.presentation("vaultDoor--lamp", 1.0).unwrap().light.unwrap();
+    assert_eq!(lamp_closed.color, "#ff4400");
+    assert_eq!(lamp_closed.lumens, 60.0);
+    // Snapshot, seek and replay determinism.
+    let end = r.state.digest();
+    r.seek(2).unwrap();
+    r.advance(7).unwrap();
+    assert_eq!(r.state.digest(), end);
+    r.restore(&saved).unwrap();
+    r.advance(6).unwrap();
+    assert_eq!(r.state.digest(), end);
+}
+
+#[test]
+fn scene_graph_atomic_subtree_spawn_destroy_and_cooked_parity() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.kits.clear();
+    p.game.requirements.clear();
+    let config = json!({
+        "version": 1,
+        "sceneGraph": true,
+        "behaviors": {
+            "rootMod": { "script": "rootMod", "read": ["Transform"] },
+            "panelMod": { "script": "panelMod", "read": ["Transform"] }
+        }
+    });
+    p.game.play = Some(serde_json::from_value(json!({
+        "physics": { "gravity": [0, 0, 0] },
+        "sdk": config
+    })).unwrap());
+    let panel_body = json!({"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,1.0,0.15]},"terrain":false});
+    p.scene = serde_json::from_value(json!({
+        "schema": 1, "scene": p.game.scene,
+        "entities": [
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"doorPool--000","name":"slidingDoor","tags":["door"],"components":{
+                "Driver":{"pool":"slidingDoor","bindings":{"ctrl":{"module":"rootMod"}}}
+            }},
+            {"id":"doorPool--000--panel","name":"panel","parent":"doorPool--000","tags":["panel"],"components":{
+                "Transform":{"translation":[-0.5,1,0]},
+                "Body":panel_body,
+                "Driver":{"bindings":{"watch":{"module":"panelMod"}}}
+            }},
+            {"id":"doorPool--000--lamp","name":"lamp","parent":"doorPool--000","tags":["lamp"],"components":{
+                "Transform":{"translation":[0,2.2,0]},
+                "Light":{"color":"#ff4400","lumens":50,"radius":4}
+            }}
+        ]
+    })).unwrap();
+    let rot90 = [0.0f32, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+    p.scripts.insert(p.game.rules.clone(), format!(r##"
+        return {{
+            step(f) {{
+                const s = f.state
+                if (f.tick === 1) {{
+                    s.door = f.spawn("slidingDoor",
+                        {{ translation: [6, 0, 2], rotation: {rot90:?} }},
+                        {{ lamp: {{ Light: {{ color: "#00ff88", lumens: 180, radius: 6 }} }} }})
+                }}
+                if (f.tick === 2) {{
+                    const kids = f.children(s.door)
+                    const lamp = f.findChild("lamp", s.door)
+                    const panel = f.findChild("panel", s.door)
+                    s.childCount = kids.length
+                    s.lampId = lamp ? lamp.id : ""
+                    s.lampColor = lamp ? f.read(lamp, "Light").color : ""
+                    s.panelWorld = panel ? f.read(panel, "Transform").translation : null
+                }}
+                if (f.tick === 4) {{
+                    f.destroy(s.door)
+                }}
+                if (f.tick === 5) {{
+                    s.validAfterDestroy = f.valid(s.door)
+                    s.panelValidAfterDestroy = f.valid("doorPool--000--panel")
+                }}
+                if (f.tick === 6) {{
+                    s.respawn = f.spawn("slidingDoor", {{ translation: [0, 0, 0] }})
+                }}
+                return {{}}
+            }}
+        }}
+    "##));
+    p.scripts.insert("rootMod".into(), "return {onDestroy(c){c.event('rootRetired',{id:c.id})}}".into());
+    p.scripts.insert("panelMod".into(), "return {onDestroy(c){c.event('childRetired',{id:c.id})}}".into());
+    assert!(p.validate().is_ok(), "{:?}", p.issues());
+    let mut r = run(&p);
+    let ray_spawned = |r: &Run| -> Option<String> {
+        let g = r.state.play.as_ref().unwrap();
+        let q = physics::PhysicsQuery::Ray {
+            origin: [3.0, 1.0, 2.5],
+            direction: [1.0, 0.0, 0.0],
+            distance: 6.0,
+            filter: physics::QueryFilter::default(),
+        };
+        let res = g.physics.query(&Terrain::default(), &q).unwrap();
+        res.into_iter().next().map(|h| h.id)
+    };
+    // Tick 0: pooled subtree starts inactive.
+    assert_eq!(ray_spawned(&r), None);
+    assert!(!r.state.play.as_ref().unwrap().poses["doorPool--000--panel"].visible);
+    // Tick 2: subtree is active with rotated child collider and overridden lamp light.
+    r.advance(2).unwrap();
+    let saved = r.recording();
+    assert_eq!(ray_spawned(&r).as_deref(), Some("doorPool--000--panel"));
+    let st = &r.state.play.as_ref().unwrap().state;
+    assert_eq!(st["childCount"], 2);
+    assert_eq!(st["lampId"], "doorPool--000--lamp");
+    assert_eq!(st["lampColor"], "#00ff88");
+    let pw = st["panelWorld"].as_array().unwrap();
+    assert!((pw[0].as_f64().unwrap() - 6.0).abs() < 1e-3 && (pw[2].as_f64().unwrap() - 2.5).abs() < 1e-3, "{pw:?}");
+    // Tick 5: destroy retired whole subtree and fired both root and child onDestroy hooks.
+    r.advance(3).unwrap();
+    assert_eq!(ray_spawned(&r), None);
+    assert_eq!(r.state.play.as_ref().unwrap().state["validAfterDestroy"], false);
+    assert_eq!(r.state.play.as_ref().unwrap().state["panelValidAfterDestroy"], false);
+    assert_eq!(r.events.iter().filter(|e| e.kind == "game.rootRetired").count(), 1);
+    assert_eq!(r.events.iter().filter(|e| e.kind == "game.childRetired").count(), 1);
+    // Tick 6: re-spawn increments generation and resets lamp back to prefab defaults.
+    r.advance(1).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["respawn"]["generation"], 2);
+    let lamp_reset = r.state.presentation("doorPool--000--lamp", 1.0).unwrap().light.unwrap();
+    assert_eq!(lamp_reset.color, "#ff4400");
+    assert_eq!(lamp_reset.lumens, 50.0);
+    // Seek & restore determinism + cooked build parity (instances & prefabs stripped).
+    let end = r.state.digest();
+    r.seek(2).unwrap();
+    r.advance(4).unwrap();
+    assert_eq!(r.state.digest(), end);
+    r.restore(&saved).unwrap();
+    r.advance(4).unwrap();
+    assert_eq!(r.state.digest(), end);
+    let mut cooked = p.clone();
+    cooked.scene.instances.clear();
+    cooked.scene.prefabs.clear();
+    cooked.scene.prefab_trees.clear();
+    let mut r_cooked = run(&cooked);
+    r_cooked.advance(6).unwrap();
+    assert_eq!(r_cooked.state.digest(), end);
+}
+
+#[test]
+fn v1_games_keep_exact_fingerprint_and_reject_scene_graph_calls() {
+    let p = build("return {step(f){return {}}}", "return {onTick(c){}}", false);
+    assert!(!p.uses_scene_graph());
+    let sdk_json = serde_json::to_value(p.game.play.as_ref().unwrap().sdk.as_ref().unwrap()).unwrap();
+    assert!(sdk_json.get("sceneGraph").is_none());
+    let mut r = run(&p);
+    r.advance(3).unwrap();
+    let play_json = serde_json::to_value(r.state.play.as_ref().unwrap()).unwrap();
+    assert!(play_json.get("locals").is_none());
+    // Every Scene Graph call on a v1 project fails transactionally with scene_graph_disabled.
+    for call in [
+        "c.parent()",
+        "c.children()",
+        "c.ancestors()",
+        "c.descendants()",
+        "c.findChild('b')",
+        "c.sendUp('ping', 1)",
+        "c.sendDown('ping', 1)",
+    ] {
+        let proj = build(
+            "return {step(f){return {}}}",
+            &format!("return {{onTick(c){{c.state.n++; {call}}}}}"),
+            false,
+        );
+        let mut run_v1 = run(&proj);
+        let before = run_v1.state.digest();
+        let err = run_v1.step().unwrap_err();
+        assert!(err.contains("scene_graph_disabled"), "{call}: {err}");
+        assert_eq!(run_v1.state.digest(), before);
+    }
+}
