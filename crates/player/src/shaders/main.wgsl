@@ -1778,6 +1778,14 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
       case 21u:{c=local.diffuse;}
       case 22u:{c=f0;}
       case 23u:{c=vec3f(spec_rough,metal,0.);}
+      // One where the reference's surface model holds: no coat, glass,
+      // skin, hair, sheen, foliage, bake or scaled reflection. Then the
+      // share of the reflection that traced hits and box probes replace.
+      case 24u:{
+         let layered=coat.family==1u||layer.family==2u||layer.family==5u||flesh||hair;
+         let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||kind==15u);
+         c=vec3f(select(0.,1.,modelled),local_env.a,0.);
+      }
       default:{}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
