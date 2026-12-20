@@ -30,6 +30,7 @@ const brushed={eye:[66,1,2.6],target:[66,1,0],fov:35,sun:[0,.45,1]}
 const eye={eye:[80.5,1.1,1.6],target:[80,1,0],fov:30,sun:[-.3,.17,.94]}
 const blend={eye:[76,1.25,1.7],target:[76,.3,-.1],fov:40,sun:[.3,.8,.5]}
 const skin={eye:[92,.8,.45],target:[92,.3,0],fov:30,sun:[0,.74,-.67]}
+const coarse={eye:[69,1,2.6],target:[69,1,0],fov:35,sun:[0,.45,1]}
 const decal={eye:[-3.5,2.4,124.4],target:[-3.5,.04,122.2],fov:45}
 const off=shading=>({shading})
 const shots={
@@ -41,6 +42,7 @@ const shots={
     ['eye',eye],['eye-off',{...eye,...off({eyes:false})}],
     ['blend',blend],['blend-off',{...blend,...off({layerBlend:false})}],
     ['skin',skin],['skin-maps-off',{...skin,...off({skinMaps:false})}],
+    ['tangents',coarse],['tangents-off',{...coarse,...off({vertexTangents:false})}],
   ],
   decals:[['decal-textured',decal],['decal-flat',{...decal,...off({decalMaps:false})}],['decal-off',{...decal,...off({decals:false})}]],
 }[set]
@@ -54,7 +56,7 @@ const paired=args.includes('--paired')
 const pairs={
   stage:[],
   detail:[['relief','relief-depth-off'],['relief','relief-parallax-off'],['relief','relief-occlusion-off'],
-    ['brushed','brushed-anisotropy-off'],['eye','eye-off'],['blend','blend-off'],['skin','skin-maps-off']],
+    ['brushed','brushed-anisotropy-off'],['eye','eye-off'],['blend','blend-off'],['skin','skin-maps-off'],['tangents','tangents-off']],
   decals:[['decal-textured','decal-flat'],['decal-flat','decal-off']],
 }[set]
 
