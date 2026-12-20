@@ -92,7 +92,7 @@ Options for the model pipelines, from least to most change:
 
 ## Results
 
-Before is the merged base 990c039 and after is this branch, on an Apple M3 Max in Chromium with Metal. The fixtures for shadows, local depth, local actors, light profiles, the detail sun cascade, illumination, lighting depth, shading, mesh tracing and virtual texturing pass in both profiles on both builds.
+Before is the merged base 990c039 and after is this branch, on an Apple M3 Max in Chromium with Metal. The fixtures for shadows, local depth, local actors, light profiles, the detail sun cascade, illumination, lighting depth, shading, mesh tracing and virtual texturing pass in both profiles on both builds, and again on this branch after merging fd718dc, which changes no code.
 
 `cargo test --locked --workspace` passes: 1,402 tests, 8 ignored. The web player grows from 12,842,692 to 12,845,326 bytes and the native player from 23,471,616 to 23,488,160.
 
@@ -102,7 +102,7 @@ Every reading the fixtures write is the same before and after, apart from timing
 
 Two fixtures take readings that move between runs of the same build, and both moved here:
 
-- **The virtual floor.** `settle` stops once page fetches go quiet, so the capture can land a frame later, and auto exposure has then adapted one frame further. The branch's run stopped at feedback frame 107 against 106 before, which brightened its floor by 0.07 %. Drawn for a fixed 240 frames with every tile served first, the floor's linear pixels hash the same in both builds.
+- **The virtual floor.** `settle` stops once page fetches go quiet, so the capture can land a frame later, and auto exposure has then adapted one frame further. The branch's run stopped at feedback frame 107 against 106 before, which brightened its floor by 0.07 %. Drawn for a fixed 240 frames with every tile served first, the floor's linear pixels hash the same in both builds. The browser route's streaming readings move between runs of one player in general: two runs of the identical branch player differ in 92 of its 864 readings, as many as base and branch do.
 - **The shading proof.** Its captures follow dynamic resolution and frame pacing. Two base runs at the same resolution scale differ by more than base and branch do: the standard family's mean reads 0.883 and 0.973. Drawn for a fixed 90 frames at the scene camera, the scene's linear pixels hash the same in both builds and both profiles.
 
 ### Memory
