@@ -622,6 +622,7 @@ impl Arcade{
     }
     pub(crate) fn frame_with_xr(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<Value>{
         let mut actors=serde_json::Map::new();
+        let sdk_managed=stage.plan.is_some();
         let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
         let view=projection.filter(|v|v.pose_only());
         let mut receiving=0;
@@ -629,6 +630,7 @@ impl Arcade{
             if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(key)){continue}
             if !spec.receive.unwrap_or_else(||!self.physics.body(key).is_some_and(|b|b.kind==BodyKind::Static)){continue}
             receiving+=1;
+            if sdk_managed{continue}
             if projection.is_some_and(|v|!v.includes(key)){continue}
             if let Some(view)=view{
                 let pose=self.poses.get(key).ok_or("missing scripted actor")?;

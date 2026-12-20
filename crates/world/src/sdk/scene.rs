@@ -77,22 +77,36 @@ struct Invocation {
     before: ScanStats,
     meter: Meter,
 }
-struct Scene {
-    tick: u32,
-    physics: Physics,
-    poses: Map<String, Presentation>,
+pub(super) struct Scene {
+    pub(super) tick: u32,
+    pub(super) physics: Physics,
+    pub(super) poses: Map<String, Presentation>,
     owns_poses: bool,
-    npc: Option<crate::npc::Storage>,
+    previous: Map<String, Presentation>,
+    owns_previous: bool,
+    pub(super) locals: Map<String, crate::Transform>,
+    pub(super) members: Map<String, world_view::MemberMeta>,
+    pub(super) npc: Option<crate::npc::Storage>,
     generations: Map<String, u32>,
     extensions: Option<Barrier>,
     weather: crate::climate::Weather,
-    navigation: Option<Agents>,
-    stage: Arc<Stage>,
+    pub(super) navigation: Option<Agents>,
+    pub(super) stage: Arc<Stage>,
     access: Invocation,
+    pub(super) world: world_view::WorldScope,
     reservation: Reservation,
     hits: usize,
     previews: usize,
     traffic: usize,
+}
+impl Scene {
+    pub(super) fn previous_poses(&self) -> &Map<String, Presentation> {
+        if let Some(ext) = &self.extensions {
+            ext.previous()
+        } else {
+            &self.previous
+        }
+    }
 }
 
 pub(super) struct Guard<'a>(Option<&'a mut Arcade>);
@@ -110,18 +124,37 @@ impl<'a> Guard<'a> {
             .iter()
             .map(|(id, m)| (id.clone(), m.handle.generation))
             .collect();
+        let members = store
+            .members
+            .iter()
+            .map(|(id, m)| {
+                (
+                    id.clone(),
+                    world_view::MemberMeta {
+                        handle: m.handle.clone(),
+                        components: m.components.clone(),
+                    },
+                )
+            })
+            .collect();
         CURRENT.with(|cell| -> Result<()> {
             let mut slot = cell.borrow_mut();
             if slot.is_some() {
                 return Err("nested SDK scene dispatch".into());
             }
             let has_extensions = !game.extensions.is_empty();
-            let (poses, owns_poses, extensions) = if has_extensions {
+            let (poses, owns_poses, previous, owns_previous, extensions) = if has_extensions {
                 let snapshot = game.poses.clone();
                 let ext = Barrier::take(game, &stage, seed);
-                (snapshot, false, ext)
+                (snapshot, false, Map::new(), false, ext)
             } else {
-                (std::mem::take(&mut game.poses), true, None)
+                (
+                    std::mem::take(&mut game.poses),
+                    true,
+                    std::mem::take(&mut game.previous),
+                    true,
+                    None,
+                )
             };
             *slot = Some(Scene {
                 tick,
@@ -131,10 +164,15 @@ impl<'a> Guard<'a> {
                 physics: std::mem::take(&mut game.physics),
                 poses,
                 owns_poses,
+                previous,
+                owns_previous,
+                locals: std::mem::take(&mut game.locals),
+                members,
                 npc: game.npc.take(),
                 generations,
                 navigation: game.navigation.take(),
                 access: Invocation::default(),
+                world: world_view::WorldScope::default(),
                 reservation: Reservation::default(),
                 hits: 0,
                 previews: 0,
@@ -153,6 +191,10 @@ impl<'a> Guard<'a> {
         if scene.owns_poses {
             game.poses = scene.poses;
         }
+        if scene.owns_previous {
+            game.previous = scene.previous;
+        }
+        game.locals = scene.locals;
         game.physics = scene.physics;
         game.npc = scene.npc;
         game.navigation = scene.navigation;
@@ -166,6 +208,10 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+pub(super) fn with_current<T>(f: impl FnOnce(&mut Scene) -> Result<T>) -> Result<T> {
+    current(f)
 }
 
 fn current<T>(f: impl FnOnce(&mut Scene) -> Result<T>) -> Result<T> {
@@ -187,7 +233,12 @@ pub(crate) fn preserve_f32() -> bool {
 
 /// Permissions are assigned by the Rust scheduler. Script arguments never
 /// choose a module, caller, component read set or owner.
-pub(super) fn begin(spec: Option<&Behavior>, mode: &str, preserve_f32: bool) -> Result<()> {
+pub(super) fn begin(
+    spec: Option<&Behavior>,
+    mode: &str,
+    preserve_f32: bool,
+    world: world_view::WorldScope,
+) -> Result<()> {
     current(|s| {
         s.access = Invocation {
             preserve_f32,
@@ -198,12 +249,14 @@ pub(super) fn begin(spec: Option<&Behavior>, mode: &str, preserve_f32: bool) -> 
             before: s.reservation.cache.stats(),
             ..Default::default()
         };
+        s.world = world;
         Ok(())
     })
 }
-pub(super) fn end(result: Result<Value>) -> (Result<Value>, Meter) {
+pub(super) fn end(result: Result<Value>) -> (Result<Value>, Meter, world_view::ReadReport) {
     current(|s| {
         let mut call = std::mem::take(&mut s.access);
+        let world = std::mem::take(&mut s.world);
         let now = s.reservation.cache.stats();
         let m = &mut call.meter;
         m.scans = now.scans - call.before.scans;
@@ -212,15 +265,19 @@ pub(super) fn end(result: Result<Value>) -> (Result<Value>, Meter) {
         m.candidates = now.candidates - call.before.candidates;
         m.full_scan = now.full_scan - call.before.full_scan;
         // A caught VM exception cannot be used to exceed a host budget.
+        let outcome = match call.fault.or(world.fault) {
+            Some(e) => Err(e),
+            None => result,
+        };
         Ok((
-            match call.fault {
-                Some(e) => Err(e),
-                None => result,
-            },
+            outcome,
             call.meter,
+            world_view::ReadReport {
+                read_bytes: world.read_bytes,
+            },
         ))
     })
-    .unwrap_or_else(|e| (Err(e), Meter::default()))
+    .unwrap_or_else(|e| (Err(e), Meter::default(), world_view::ReadReport::default()))
 }
 
 #[derive(Deserialize)]

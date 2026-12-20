@@ -144,6 +144,13 @@ impl ActorView {
         }
     }
 
+    pub(crate) fn readable_set(&self) -> Set<String> {
+        match self {
+            Self::Fields(spec) => spec.components.clone(),
+            _ => Set::new(),
+        }
+    }
+
     /// Avoid building physics and animation data for common pose-only reads.
     /// More involved projections reuse the complete actor extraction path.
     pub fn pose_only(&self) -> bool {
@@ -222,8 +229,5 @@ impl Plan {
             .actor_view
             .as_ref()
             .filter(|_| self.config.behaviors.is_empty())
-    }
-    pub(crate) fn pose_view(&self) -> Option<&ActorView> {
-        self.root_only_view().filter(|v| v.pose_only())
     }
 }

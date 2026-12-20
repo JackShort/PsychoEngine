@@ -13,6 +13,7 @@ mod instrumentation;
 pub(crate) use instrumentation::Cut;
 pub(crate) mod metrics;
 pub(crate) mod scene;
+pub(crate) mod world_view;
 pub use profile::Profiler;
 use crate::{Arcade,BodyAction,Driver,Navigation,Presentation,Project,OrderPolicy,Result,Stage,Step,Event,valid_id};
 use serde::{Deserialize,Serialize};

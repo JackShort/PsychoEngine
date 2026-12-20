@@ -28,7 +28,7 @@ fn error(d:psychoscript::Diagnostic)->String{
 pub const MAX_USER_GAMEPLAY_BYTES:usize=256*1024;
 pub const MAX_COOKED_GAMEPLAY_BYTES:usize=288*1024;
 fn limits()->Limits {Limits{max_output_bytes:Some(4096),max_result_bytes:Some(256*1024),max_heap_bytes:Some(8*1024*1024),max_steps:Some(100_000),max_source_bytes:Some(MAX_COOKED_GAMEPLAY_BYTES+16*1024),max_value_depth:Some(64),..Default::default()}}
-fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
+fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
 
 #[cfg(any(feature="compiler",test))]
 pub fn cook_rules(text:&str)->Result<Vec<u8>>{

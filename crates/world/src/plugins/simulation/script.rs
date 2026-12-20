@@ -54,6 +54,9 @@ impl Barrier {
             storage: std::mem::take(&mut game.extensions),
         })
     }
+    pub(crate) fn previous(&self) -> &Map<String, crate::arcade::Presentation> {
+        &self.previous
+    }
     pub(crate) fn restore(self, game: &mut crate::Arcade) {
         game.extensions = self.storage;
         game.sounds = self.sounds;

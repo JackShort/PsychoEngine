@@ -1,0 +1,1539 @@
+//! Pull-on-demand read-only world bridge for Psychoscript SDK invocations.
+//! Shares the scoped thread-local frozen snapshot guard in `sdk::scene` so
+//! scripts pull only the actors, components, queries and hierarchy nodes they
+//! actually inspect, converting hot Rust structs straight into `HostCtx` values.
+use super::*;
+use crate::physics::Pose;
+use psychoscript::{Args, HostCtx, HostFunction, Val};
+
+const MAX_VISITS: u32 = 16_384;
+const MAX_QUERY_INPUT: usize = 16 * 1024;
+const MAX_AGGREGATES: usize = 8;
+const MAX_COLUMNS: usize = 32;
+
+#[derive(Clone)]
+pub(super) struct MemberMeta {
+    pub handle: Handle,
+    pub components: Map<String, Value>,
+}
+
+#[derive(Clone)]
+pub(super) enum ActorMode {
+    Full,
+    Projected(ActorView),
+    Behavior,
+}
+
+pub(super) struct WorldScope {
+    pub active: bool,
+    pub is_world: bool,
+    pub scene_graph: bool,
+    pub mode: ActorMode,
+    pub readable: Set<String>,
+    pub visible: Vec<String>,
+    pub visible_set: Set<String>,
+    pub visits: u32,
+    pub matched: u32,
+    pub read_bytes: usize,
+    pub byte_budget: usize,
+    pub busy: bool,
+    pub fault: Option<String>,
+}
+
+impl Default for WorldScope {
+    fn default() -> Self {
+        Self {
+            active: false,
+            is_world: false,
+            scene_graph: false,
+            mode: ActorMode::Behavior,
+            readable: Set::new(),
+            visible: Vec::new(),
+            visible_set: Set::new(),
+            visits: 0,
+            matched: 0,
+            read_bytes: 0,
+            byte_budget: 0,
+            busy: false,
+            fault: None,
+        }
+    }
+}
+
+#[derive(Default, Copy, Clone)]
+pub(super) struct ReadReport {
+    pub read_bytes: usize,
+}
+
+fn set<'a>(cx: &mut HostCtx<'a>, obj: Val<'a>, key: &str, val: Val<'a>) -> Result<()> {
+    cx.set(obj, key, val).map_err(|e| cx.format_val(e))
+}
+
+#[inline]
+fn vec3_val<'a>(cx: &mut HostCtx<'a>, v: [f32; 3]) -> Val<'a> {
+    let items = [
+        Val::num(f64::from(v[0])),
+        Val::num(f64::from(v[1])),
+        Val::num(f64::from(v[2])),
+    ];
+    cx.array(&items)
+}
+
+#[inline]
+fn quat_val<'a>(cx: &mut HostCtx<'a>, v: [f32; 4]) -> Val<'a> {
+    let items = [
+        Val::num(f64::from(v[0])),
+        Val::num(f64::from(v[1])),
+        Val::num(f64::from(v[2])),
+        Val::num(f64::from(v[3])),
+    ];
+    cx.array(&items)
+}
+
+fn handle_val<'a>(cx: &mut HostCtx<'a>, h: &Handle) -> Result<Val<'a>> {
+    let o = cx.object_with_capacity(3);
+    let world = cx.string(&h.world);
+    let id = cx.string(&h.id);
+    set(cx, o, "world", world)?;
+    set(cx, o, "id", id)?;
+    set(cx, o, "generation", Val::num(f64::from(h.generation)))?;
+    Ok(o)
+}
+
+fn str_array_val<'a>(cx: &mut HostCtx<'a>, items: &[String]) -> Result<Val<'a>> {
+    if items.len() <= 8 {
+        let mut stack = [Val::undefined(); 8];
+        for (dst, s) in stack.iter_mut().zip(items) {
+            *dst = cx.string(s);
+        }
+        Ok(cx.array(&stack[..items.len()]))
+    } else {
+        let arr = cx.array_with_capacity(items.len());
+        for s in items {
+            let v = cx.string(s);
+            cx.array_push(arr, v).map_err(|e| cx.format_val(e))?;
+        }
+        Ok(arr)
+    }
+}
+
+fn transform_struct_val<'a>(cx: &mut HostCtx<'a>, t: &crate::Transform) -> Result<Val<'a>> {
+    let o = cx.object_with_capacity(3);
+    let tr = vec3_val(cx, t.translation);
+    let rot = quat_val(cx, t.rotation);
+    let sc = vec3_val(cx, t.scale);
+    set(cx, o, "translation", tr)?;
+    set(cx, o, "rotation", rot)?;
+    set(cx, o, "scale", sc)?;
+    Ok(o)
+}
+
+fn opt_str_val<'a>(cx: &mut HostCtx<'a>, s: Option<&str>) -> Val<'a> {
+    match s {
+        Some(text) => cx.string(text),
+        None => Val::null(),
+    }
+}
+
+fn json_val<'a>(cx: &mut HostCtx<'a>, v: &Value) -> Result<Val<'a>> {
+    crate::rules::component(cx, v, 0)
+}
+
+fn actor_translation(scene: &scene::Scene, id: &str) -> [f32; 3] {
+    if let Some(body) = scene.physics.pose(id) {
+        body.translation
+    } else if let Some(pose) = scene.poses.get(id) {
+        pose.translation
+    } else {
+        [0.; 3]
+    }
+}
+
+fn actor_rotation(scene: &scene::Scene, id: &str) -> [f32; 4] {
+    if let Some(body) = scene.physics.pose(id) {
+        body.rotation
+    } else if let Some(pose) = scene.poses.get(id) {
+        pose.rotation
+    } else {
+        [0., 0., 0., 1.]
+    }
+}
+
+fn decorated_animation_json(scene: &scene::Scene, id: &str, pose: &Presentation) -> Result<Value> {
+    let mut anim = json!({});
+    if let Some(a) = &pose.animation {
+        anim["animation"] = json!(a);
+    }
+    scene
+        .stage
+        .timelines
+        .decorate(id, &mut anim, scene.previous_poses().get(id), pose)?;
+    Ok(anim)
+}
+
+pub(super) fn actor_markers(
+    stage: &Stage,
+    poses: &Map<String, Presentation>,
+    previous: &Map<String, Presentation>,
+    id: &str,
+) -> Result<Value> {
+    if !stage.timelines.has_actor(id) {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let Some(pose) = poses.get(id) else {
+        return Ok(Value::Array(Vec::new()));
+    };
+    let mut tmp = json!({});
+    if let Some(a) = &pose.animation {
+        tmp["animation"] = json!(a);
+    }
+    stage.timelines.decorate(id, &mut tmp, previous.get(id), pose)?;
+    Ok(tmp
+        .get("markers")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new())))
+}
+
+fn write_body_fields<'a>(
+    cx: &mut HostCtx<'a>,
+    obj: Val<'a>,
+    scene: &scene::Scene,
+    id: &str,
+    body: &Pose,
+    include_world_pos_nav: bool,
+) -> Result<()> {
+    let vel = vec3_val(cx, body.velocity);
+    let ang = vec3_val(cx, body.angular_velocity);
+    let support = opt_str_val(cx, body.support.as_deref());
+    set(cx, obj, "velocity", vel)?;
+    set(cx, obj, "angularVelocity", ang)?;
+    set(cx, obj, "enabled", Val::bool(body.enabled))?;
+    set(cx, obj, "sleeping", Val::bool(body.sleeping))?;
+    set(cx, obj, "grounded", Val::bool(body.grounded))?;
+    set(cx, obj, "support", support)?;
+    if let Some(mv) = &body.movement {
+        let v = json_val(cx, &json!(mv))?;
+        set(cx, obj, "movement", v)?;
+    }
+    if !body.wheels.is_empty() {
+        let v = json_val(cx, &json!(&body.wheels))?;
+        set(cx, obj, "wheels", v)?;
+    }
+    if let Some(def) = scene.physics.body(id) {
+        set(cx, obj, "mass", Val::num(f64::from(def.mass)))?;
+        if let Some(inertia) = scene.physics.principal_inertia(id) {
+            let v = vec3_val(cx, inertia);
+            set(cx, obj, "inertia", v)?;
+        }
+        if let Some(ori) = scene.physics.principal_orientation(id) {
+            let v = quat_val(cx, ori);
+            set(cx, obj, "inertiaOrientation", v)?;
+        }
+        let com = vec3_val(cx, def.center_of_mass);
+        set(cx, obj, "centerOfMass", com)?;
+        if include_world_pos_nav
+            && let Some(wcom) = scene.physics.center_of_mass(id)
+        {
+            let v = vec3_val(cx, wcom);
+            set(cx, obj, "worldCenterOfMass", v)?;
+        }
+        set(cx, obj, "autoInertia", Val::bool(def.inertia.is_none()))?;
+    }
+    if include_world_pos_nav
+        && let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id))
+    {
+        let v = json_val(cx, &nav)?;
+        set(cx, obj, "navigation", v)?;
+    }
+    Ok(())
+}
+
+fn write_scene_graph_fields<'a>(
+    cx: &mut HostCtx<'a>,
+    obj: Val<'a>,
+    scene: &scene::Scene,
+    id: &str,
+    include_local: bool,
+) -> Result<()> {
+    let name = scene
+        .stage
+        .hierarchy
+        .names
+        .get(id)
+        .map(String::as_str)
+        .unwrap_or(id);
+    let name_v = cx.string(name);
+    set(cx, obj, "name", name_v)?;
+    let parent = scene
+        .stage
+        .hierarchy
+        .parents
+        .get(id)
+        .filter(|pid| scene.members.contains_key(*pid))
+        .map(String::as_str);
+    let parent_v = opt_str_val(cx, parent);
+    set(cx, obj, "parent", parent_v)?;
+    let kids: Vec<String> = scene
+        .stage
+        .hierarchy
+        .children
+        .get(id)
+        .into_iter()
+        .flatten()
+        .filter(|k| scene.members.contains_key(*k))
+        .cloned()
+        .collect();
+    let kids_v = str_array_val(cx, &kids)?;
+    set(cx, obj, "children", kids_v)?;
+    if include_local && let Some(local) = scene.locals.get(id) {
+        let local_v = transform_struct_val(cx, local)?;
+        set(cx, obj, "local", local_v)?;
+    }
+    Ok(())
+}
+
+fn component_val<'a>(
+    cx: &mut HostCtx<'a>,
+    scene: &scene::Scene,
+    id: &str,
+    key: &str,
+) -> Result<Val<'a>> {
+    let scope = &scene.world;
+    if !scope.readable.contains(key) {
+        return Ok(Val::null());
+    }
+    let Some(pose) = scene.poses.get(id) else {
+        return Ok(Val::null());
+    };
+    let Some(member) = scene.members.get(id) else {
+        return Ok(Val::null());
+    };
+    match key {
+        "Transform" => {
+            let local = if scope.scene_graph {
+                scene.locals.get(id)
+            } else {
+                None
+            };
+            let o = cx.object_with_capacity(if local.is_some() { 4 } else { 3 });
+            let tr = vec3_val(cx, actor_translation(scene, id));
+            let rot = quat_val(cx, actor_rotation(scene, id));
+            let sc = vec3_val(cx, pose.scale);
+            set(cx, o, "translation", tr)?;
+            set(cx, o, "rotation", rot)?;
+            set(cx, o, "scale", sc)?;
+            if let Some(l) = local {
+                let lv = transform_struct_val(cx, l)?;
+                set(cx, o, "local", lv)?;
+            }
+            Ok(o)
+        }
+        "Visual" => {
+            let o = cx.object_with_capacity(6);
+            let clip = opt_str_val(cx, pose.clip.as_deref());
+            let tint = vec3_val(cx, pose.tint);
+            set(cx, o, "clip", clip)?;
+            set(cx, o, "seconds", Val::num(f64::from(pose.seconds)))?;
+            set(cx, o, "tint", tint)?;
+            set(cx, o, "visible", Val::bool(pose.visible))?;
+            set(cx, o, "emission", Val::num(f64::from(pose.emission)))?;
+            set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?;
+            Ok(o)
+        }
+        "Driver" => {
+            let o = cx.object_with_capacity(1);
+            let data = scene
+                .stage
+                .actors
+                .get(id)
+                .map(|d| json_val(cx, &d.data))
+                .transpose()?
+                .unwrap_or_else(Val::null);
+            set(cx, o, "data", data)?;
+            Ok(o)
+        }
+        "Light" => match &pose.light {
+            Some(l) => json_val(cx, &json!(l)),
+            None => Ok(Val::null()),
+        },
+        "Emitter" => match &pose.emitter {
+            Some(e) => json_val(cx, &json!(e)),
+            None => Ok(Val::null()),
+        },
+        "Body" => {
+            if scene.physics.body(id).is_none() {
+                return Ok(Val::null());
+            }
+            let Some(body) = scene.physics.pose(id) else {
+                return Ok(Val::null());
+            };
+            let include_world_pos_nav = scope.is_world || scope.readable.contains("Transform");
+            let o = cx.object_with_capacity(14);
+            write_body_fields(cx, o, scene, id, body, include_world_pos_nav)?;
+            Ok(o)
+        }
+        "Animation" => {
+            if pose.animation.is_none() && !scene.stage.timelines.has_actor(id) {
+                return Ok(cx.object());
+            }
+            let anim = decorated_animation_json(scene, id, pose)?;
+            let o = cx.object_with_capacity(3);
+            for k in ["animation", "markers", "rootDelta"] {
+                if let Some(v) = anim.get(k) {
+                    let jv = json_val(cx, v)?;
+                    set(cx, o, k, jv)?;
+                }
+            }
+            Ok(o)
+        }
+        _ => match member.components.get(key) {
+            Some(v) => json_val(cx, v),
+            None => Ok(Val::null()),
+        },
+    }
+}
+
+fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result<Val<'a>> {
+    let scope = &scene.world;
+    let Some(pose) = scene.poses.get(id) else {
+        return Ok(Val::undefined());
+    };
+    let Some(member) = scene.members.get(id) else {
+        return Ok(Val::undefined());
+    };
+    let plan = scene
+        .stage
+        .plan
+        .as_ref()
+        .ok_or("missing SDK plan for world view")?;
+    let tags = plan.tags.get(id).map_or(&[][..], Vec::as_slice);
+    let layer = scene.physics.body(id).map_or(0, |b| b.layer);
+
+    match &scope.mode {
+        ActorMode::Full => {
+            let has_body = scene.physics.pose(id).is_some();
+            let o = cx.object_with_capacity(if has_body { 28 } else { 14 });
+            let tr = vec3_val(cx, actor_translation(scene, id));
+            let rot = quat_val(cx, actor_rotation(scene, id));
+            let sc = vec3_val(cx, pose.scale);
+            let clip = opt_str_val(cx, pose.clip.as_deref());
+            let tint = vec3_val(cx, pose.tint);
+            set(cx, o, "translation", tr)?;
+            set(cx, o, "rotation", rot)?;
+            set(cx, o, "scale", sc)?;
+            set(cx, o, "visible", Val::bool(pose.visible))?;
+            set(cx, o, "clip", clip)?;
+            set(cx, o, "seconds", Val::num(f64::from(pose.seconds)))?;
+            set(cx, o, "tint", tint)?;
+            set(cx, o, "emission", Val::num(f64::from(pose.emission)))?;
+            set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?;
+            if let Some(l) = &pose.light {
+                let v = json_val(cx, &json!(l))?;
+                set(cx, o, "light", v)?;
+            }
+            if let Some(e) = &pose.emitter {
+                let v = json_val(cx, &json!(e))?;
+                set(cx, o, "emitter", v)?;
+            }
+            if pose.animation.is_some() || scene.stage.timelines.has_actor(id) {
+                let anim = decorated_animation_json(scene, id, pose)?;
+                if let Some(map) = anim.as_object() {
+                    for (k, v) in map {
+                        let jv = json_val(cx, v)?;
+                        set(cx, o, k, jv)?;
+                    }
+                }
+            }
+            if let Some(body) = scene.physics.pose(id) {
+                write_body_fields(cx, o, scene, id, body, true)?;
+            } else if let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id)) {
+                let v = json_val(cx, &nav)?;
+                set(cx, o, "navigation", v)?;
+            }
+            if let Some(spec) = scene.stage.actors.get(id) {
+                let data = json_val(cx, &spec.data)?;
+                set(cx, o, "data", data)?;
+            }
+            let h = handle_val(cx, &member.handle)?;
+            let tv = str_array_val(cx, tags)?;
+            set(cx, o, "handle", h)?;
+            set(cx, o, "tags", tv)?;
+            set(cx, o, "layer", Val::num(f64::from(layer)))?;
+            if scope.scene_graph {
+                write_scene_graph_fields(cx, o, scene, id, true)?;
+            }
+            Ok(o)
+        }
+        ActorMode::Projected(view) => {
+            let extra_sg = scope.scene_graph && view.pose_only();
+            let o = cx.object_with_capacity(8);
+            let h = handle_val(cx, &member.handle)?;
+            let tv = str_array_val(cx, tags)?;
+            set(cx, o, "handle", h)?;
+            set(cx, o, "tags", tv)?;
+            set(cx, o, "layer", Val::num(f64::from(layer)))?;
+            if extra_sg {
+                write_scene_graph_fields(cx, o, scene, id, true)?;
+            }
+            if let ActorView::Fields(proj) = view {
+                let mut anim_cache: Option<Value> = None;
+                let mut wrote_translation = false;
+                for field in &proj.fields {
+                    match field.as_str() {
+                        "translation" => {
+                            let v = vec3_val(cx, actor_translation(scene, id));
+                            set(cx, o, "translation", v)?;
+                            wrote_translation = true;
+                        }
+                        "rotation" => {
+                            let v = quat_val(cx, actor_rotation(scene, id));
+                            set(cx, o, "rotation", v)?;
+                        }
+                        "scale" => {
+                            let v = vec3_val(cx, pose.scale);
+                            set(cx, o, "scale", v)?;
+                        }
+                        "visible" => set(cx, o, "visible", Val::bool(pose.visible))?,
+                        "clip" => {
+                            let v = opt_str_val(cx, pose.clip.as_deref());
+                            set(cx, o, "clip", v)?;
+                        }
+                        "seconds" => set(cx, o, "seconds", Val::num(f64::from(pose.seconds)))?,
+                        "tint" => {
+                            let v = vec3_val(cx, pose.tint);
+                            set(cx, o, "tint", v)?;
+                        }
+                        "emission" => set(cx, o, "emission", Val::num(f64::from(pose.emission)))?,
+                        "opacity" => set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?,
+                        "data" => {
+                            if let Some(spec) = scene.stage.actors.get(id) {
+                                let v = json_val(cx, &spec.data)?;
+                                set(cx, o, "data", v)?;
+                            }
+                        }
+                        "light" => {
+                            if let Some(l) = &pose.light {
+                                let v = json_val(cx, &json!(l))?;
+                                set(cx, o, "light", v)?;
+                            }
+                        }
+                        "emitter" => {
+                            if let Some(e) = &pose.emitter {
+                                let v = json_val(cx, &json!(e))?;
+                                set(cx, o, "emitter", v)?;
+                            }
+                        }
+                        "navigation" => {
+                            if let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id)) {
+                                let v = json_val(cx, &nav)?;
+                                set(cx, o, "navigation", v)?;
+                            }
+                        }
+                        "velocity" | "angularVelocity" | "enabled" | "sleeping" | "grounded"
+                        | "support" | "movement" | "wheels" | "mass" | "inertia"
+                        | "inertiaOrientation" | "centerOfMass" | "worldCenterOfMass"
+                        | "autoInertia" => {
+                            if let Some(body) = scene.physics.pose(id) {
+                                write_single_body_field(cx, o, scene, id, body, field)?;
+                            }
+                        }
+                        "animation" | "clipDuration" | "clipTime" | "clipEnded" | "markers"
+                        | "rootDelta" => {
+                            if anim_cache.is_none()
+                                && (pose.animation.is_some() || scene.stage.timelines.has_actor(id))
+                            {
+                                anim_cache = Some(decorated_animation_json(scene, id, pose)?);
+                            }
+                            if let Some(v) = anim_cache.as_ref().and_then(|a| a.get(field)) {
+                                let jv = json_val(cx, v)?;
+                                set(cx, o, field, jv)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !wrote_translation && proj.components.contains("Transform") {
+                    let v = vec3_val(cx, actor_translation(scene, id));
+                    set(cx, o, "translation", v)?;
+                }
+            }
+            Ok(o)
+        }
+        ActorMode::Behavior => {
+            let o = cx.object_with_capacity(8);
+            let h = handle_val(cx, &member.handle)?;
+            let tv = str_array_val(cx, tags)?;
+            set(cx, o, "handle", h)?;
+            set(cx, o, "tags", tv)?;
+            set(cx, o, "layer", Val::num(f64::from(layer)))?;
+            if scope.scene_graph {
+                write_scene_graph_fields(cx, o, scene, id, false)?;
+            }
+            if scope.readable.contains("Transform") {
+                let v = vec3_val(cx, actor_translation(scene, id));
+                set(cx, o, "translation", v)?;
+                if scope.scene_graph && let Some(l) = scene.locals.get(id) {
+                    let lv = transform_struct_val(cx, l)?;
+                    set(cx, o, "local", lv)?;
+                }
+            }
+            let comps = cx.object_with_capacity(scope.readable.len());
+            for key in &scope.readable {
+                if has_component(scene, id, key) {
+                    let cv = component_val(cx, scene, id, key)?;
+                    set(cx, comps, key, cv)?;
+                }
+            }
+            set(cx, o, "components", comps)?;
+            Ok(o)
+        }
+    }
+}
+
+fn write_single_body_field<'a>(
+    cx: &mut HostCtx<'a>,
+    obj: Val<'a>,
+    scene: &scene::Scene,
+    id: &str,
+    body: &Pose,
+    field: &str,
+) -> Result<()> {
+    match field {
+        "velocity" => {
+            let v = vec3_val(cx, body.velocity);
+            set(cx, obj, "velocity", v)?;
+        }
+        "angularVelocity" => {
+            let v = vec3_val(cx, body.angular_velocity);
+            set(cx, obj, "angularVelocity", v)?;
+        }
+        "enabled" => set(cx, obj, "enabled", Val::bool(body.enabled))?,
+        "sleeping" => set(cx, obj, "sleeping", Val::bool(body.sleeping))?,
+        "grounded" => set(cx, obj, "grounded", Val::bool(body.grounded))?,
+        "support" => {
+            let v = opt_str_val(cx, body.support.as_deref());
+            set(cx, obj, "support", v)?;
+        }
+        "movement" => {
+            if let Some(mv) = &body.movement {
+                let v = json_val(cx, &json!(mv))?;
+                set(cx, obj, "movement", v)?;
+            }
+        }
+        "wheels" => {
+            if !body.wheels.is_empty() {
+                let v = json_val(cx, &json!(&body.wheels))?;
+                set(cx, obj, "wheels", v)?;
+            }
+        }
+        "mass" => {
+            if let Some(def) = scene.physics.body(id) {
+                set(cx, obj, "mass", Val::num(f64::from(def.mass)))?;
+            }
+        }
+        "inertia" => {
+            if let Some(inertia) = scene.physics.principal_inertia(id) {
+                let v = vec3_val(cx, inertia);
+                set(cx, obj, "inertia", v)?;
+            }
+        }
+        "inertiaOrientation" => {
+            if let Some(ori) = scene.physics.principal_orientation(id) {
+                let v = quat_val(cx, ori);
+                set(cx, obj, "inertiaOrientation", v)?;
+            }
+        }
+        "centerOfMass" => {
+            if let Some(def) = scene.physics.body(id) {
+                let v = vec3_val(cx, def.center_of_mass);
+                set(cx, obj, "centerOfMass", v)?;
+            }
+        }
+        "worldCenterOfMass" => {
+            if let Some(wcom) = scene.physics.center_of_mass(id) {
+                let v = vec3_val(cx, wcom);
+                set(cx, obj, "worldCenterOfMass", v)?;
+            }
+        }
+        "autoInertia" => {
+            if let Some(def) = scene.physics.body(id) {
+                set(cx, obj, "autoInertia", Val::bool(def.inertia.is_none()))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn has_component(scene: &scene::Scene, id: &str, key: &str) -> bool {
+    if !scene.world.readable.contains(key) {
+        return false;
+    }
+    match key {
+        "Transform" | "Visual" | "Driver" | "Animation" => scene.poses.contains_key(id),
+        "Body" => scene.physics.body(id).is_some(),
+        "Light" => scene.poses.get(id).is_some_and(|p| p.light.is_some()),
+        "Emitter" => scene.poses.get(id).is_some_and(|p| p.emitter.is_some()),
+        _ => scene
+            .members
+            .get(id)
+            .is_some_and(|m| m.components.contains_key(key)),
+    }
+}
+
+enum AggSeg {
+    Key(String),
+    Index(usize),
+}
+
+struct AggMetric {
+    name: String,
+    component: String,
+    path: Vec<AggSeg>,
+    samples: u64,
+    missing: u64,
+    sum: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+enum AggRead {
+    Missing,
+    Number(f64),
+    Invalid,
+}
+
+fn read_agg_value(scene: &scene::Scene, id: &str, comp: &str, path: &[AggSeg]) -> Result<AggRead> {
+    if !has_component(scene, id, comp) {
+        return Ok(AggRead::Missing);
+    }
+    let Some(pose) = scene.poses.get(id) else {
+        return Ok(AggRead::Missing);
+    };
+    // Fast direct paths for hot numeric fields without JSON serialization.
+    match comp {
+        "Transform" => {
+            if path.len() == 2
+                && let (AggSeg::Key(field), AggSeg::Index(idx)) = (&path[0], &path[1])
+            {
+                return Ok(match field.as_str() {
+                    "translation" if *idx < 3 => {
+                        AggRead::Number(f64::from(actor_translation(scene, id)[*idx]))
+                    }
+                    "rotation" if *idx < 4 => {
+                        AggRead::Number(f64::from(actor_rotation(scene, id)[*idx]))
+                    }
+                    "scale" if *idx < 3 => AggRead::Number(f64::from(pose.scale[*idx])),
+                    _ => AggRead::Missing,
+                });
+            }
+            let mut val = json!({
+                "translation": actor_translation(scene, id),
+                "rotation": actor_rotation(scene, id),
+                "scale": pose.scale,
+            });
+            if scene.world.scene_graph
+                && let Some(l) = scene.locals.get(id)
+            {
+                val["local"] = json!(l);
+            }
+            return Ok(walk_json_agg(&val, path));
+        }
+        "Body" => {
+            let Some(body) = scene.physics.pose(id) else {
+                return Ok(AggRead::Missing);
+            };
+            if path.len() == 2
+                && let (AggSeg::Key(field), AggSeg::Index(idx)) = (&path[0], &path[1])
+            {
+                match field.as_str() {
+                    "velocity" if *idx < 3 => return Ok(AggRead::Number(f64::from(body.velocity[*idx]))),
+                    "angularVelocity" if *idx < 3 => {
+                        return Ok(AggRead::Number(f64::from(body.angular_velocity[*idx])));
+                    }
+                    _ => {}
+                }
+            }
+            if path.len() == 1
+                && let AggSeg::Key(field) = &path[0]
+                && field == "mass"
+                && let Some(def) = scene.physics.body(id)
+            {
+                return Ok(AggRead::Number(f64::from(def.mass)));
+            }
+            let mut val = json!(body);
+            if let Some(def) = scene.physics.body(id) {
+                val["mass"] = json!(def.mass);
+                if let Some(inertia) = scene.physics.principal_inertia(id) {
+                    val["inertia"] = json!(inertia);
+                }
+                if let Some(ori) = scene.physics.principal_orientation(id) {
+                    val["inertiaOrientation"] = json!(ori);
+                }
+                val["centerOfMass"] = json!(def.center_of_mass);
+                let include_nav = scene.world.is_world || scene.world.readable.contains("Transform");
+                if include_nav && let Some(wcom) = scene.physics.center_of_mass(id) {
+                    val["worldCenterOfMass"] = json!(wcom);
+                }
+                val["autoInertia"] = json!(def.inertia.is_none());
+                if include_nav
+                    && let Some(nav) = scene.navigation.as_ref().and_then(|s| s.report(id))
+                {
+                    val["navigation"] = nav;
+                }
+            }
+            return Ok(walk_json_agg(&val, path));
+        }
+        "Visual" => {
+            if path.len() == 1
+                && let AggSeg::Key(field) = &path[0]
+            {
+                match field.as_str() {
+                    "seconds" => return Ok(AggRead::Number(f64::from(pose.seconds))),
+                    "emission" => return Ok(AggRead::Number(f64::from(pose.emission))),
+                    "opacity" => return Ok(AggRead::Number(f64::from(pose.opacity))),
+                    _ => {}
+                }
+            }
+            let val = json!({
+                "clip": pose.clip, "seconds": pose.seconds, "tint": pose.tint,
+                "visible": pose.visible, "emission": pose.emission, "opacity": pose.opacity,
+            });
+            return Ok(walk_json_agg(&val, path));
+        }
+        "Driver" => {
+            let val = json!({"data": scene.stage.actors.get(id).map_or(Value::Null, |d| d.data.clone())});
+            return Ok(walk_json_agg(&val, path));
+        }
+        "Light" => {
+            return Ok(pose
+                .light
+                .as_ref()
+                .map_or(AggRead::Missing, |l| walk_json_agg(&json!(l), path)));
+        }
+        "Emitter" => {
+            return Ok(pose
+                .emitter
+                .as_ref()
+                .map_or(AggRead::Missing, |e| walk_json_agg(&json!(e), path)));
+        }
+        "Animation" => {
+            let anim = decorated_animation_json(scene, id, pose)?;
+            let mut val = serde_json::Map::new();
+            for k in ["animation", "markers", "rootDelta"] {
+                if let Some(v) = anim.get(k) {
+                    val.insert(k.into(), v.clone());
+                }
+            }
+            return Ok(walk_json_agg(&Value::Object(val), path));
+        }
+        _ => {}
+    }
+    let Some(val) = scene.members.get(id).and_then(|m| m.components.get(comp)) else {
+        return Ok(AggRead::Missing);
+    };
+    Ok(walk_json_agg(val, path))
+}
+
+fn walk_json_agg(root: &Value, path: &[AggSeg]) -> AggRead {
+    let mut cur = root;
+    for seg in path {
+        cur = match (cur, seg) {
+            (Value::Object(map), AggSeg::Key(k)) => match map.get(k) {
+                Some(v) => v,
+                None => return AggRead::Missing,
+            },
+            (Value::Array(arr), AggSeg::Index(i)) => match arr.get(*i) {
+                Some(v) => v,
+                None => return AggRead::Missing,
+            },
+            _ => return AggRead::Missing,
+        };
+    }
+    match cur {
+        Value::Null => AggRead::Missing,
+        Value::Number(n) => match n.as_f64() {
+            Some(x) if x.is_finite() => AggRead::Number(x),
+            _ => AggRead::Invalid,
+        },
+        _ => AggRead::Invalid,
+    }
+}
+
+fn bad_query(why: impl std::fmt::Display) -> String {
+    format!("invalid_query {why}")
+}
+
+fn parse_vec3(v: &Value) -> Result<[f64; 3]> {
+    let arr = v
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| bad_query("expected a finite three-vector"))?;
+    let mut out = [0.0; 3];
+    for (i, item) in arr.iter().enumerate() {
+        let Some(x) = item.as_f64().filter(|x| x.is_finite()) else {
+            return Err(bad_query("expected a finite three-vector"));
+        };
+        out[i] = x;
+    }
+    Ok(out)
+}
+
+fn run_query<'a>(cx: &mut HostCtx<'a>, scene: &mut scene::Scene, filter: &Value) -> Result<Val<'a>> {
+    let map = filter
+        .as_object()
+        .ok_or_else(|| bad_query("expected a filter object"))?;
+    const KEYS: &[&str] = &[
+        "limit",
+        "tag",
+        "near",
+        "min",
+        "max",
+        "layer",
+        "has",
+        "columns",
+        "radius",
+        "aggregate",
+    ];
+    for k in map.keys() {
+        if !KEYS.contains(&k.as_str()) {
+            return Err(bad_query(format!("unknown filter {k}")));
+        }
+    }
+    let limit = match map.get("limit") {
+        None | Some(Value::Null) => 64usize,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .filter(|&n| (0..=256).contains(&n))
+                .ok_or_else(|| bad_query("limit must be 0..256"))?;
+            n as usize
+        }
+    };
+    let layer = match map.get("layer") {
+        None => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|&n| n <= u64::from(u32::MAX))
+                .ok_or_else(|| bad_query("layer mask"))?;
+            Some(n as u32)
+        }
+    };
+    let tag = match map.get("tag") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad_query("tag"))?;
+            Some(s)
+        }
+    };
+    let readable = |k: &str| -> Result<()> {
+        if !scene.world.readable.contains(k) {
+            return Err(bad_query(format!("undeclared read {k}")));
+        }
+        Ok(())
+    };
+    let mut has = Vec::new();
+    if let Some(v) = map.get("has") {
+        let arr = v
+            .as_array()
+            .filter(|a| a.len() <= MAX_COLUMNS)
+            .ok_or_else(|| bad_query("has expects up to 32 component IDs"))?;
+        for item in arr {
+            let field = item
+                .as_str()
+                .ok_or_else(|| bad_query("undeclared read "))?;
+            readable(field)?;
+            has.push(field);
+        }
+    }
+    let mut columns = Vec::new();
+    let has_columns = map.contains_key("columns");
+    if let Some(v) = map.get("columns") {
+        let arr = v
+            .as_array()
+            .filter(|a| a.len() <= MAX_COLUMNS)
+            .ok_or_else(|| bad_query("columns expects up to 32 component IDs"))?;
+        for item in arr {
+            let field = item
+                .as_str()
+                .ok_or_else(|| bad_query("undeclared read "))?;
+            readable(field)?;
+            if matches!(field, "ref" | "id" | "distance") {
+                return Err(bad_query(format!("reserved column {field}")));
+            }
+            columns.push(field);
+        }
+    }
+    let near = match map.get("near") {
+        None => None,
+        Some(v) => {
+            readable("Transform")?;
+            Some(parse_vec3(v)?)
+        }
+    };
+    let min = match map.get("min") {
+        None => None,
+        Some(v) => {
+            readable("Transform")?;
+            Some(parse_vec3(v)?)
+        }
+    };
+    let max = match map.get("max") {
+        None => None,
+        Some(v) => {
+            readable("Transform")?;
+            Some(parse_vec3(v)?)
+        }
+    };
+    if let (Some(lo), Some(hi)) = (min, max)
+        && (0..3).any(|i| lo[i] > hi[i])
+    {
+        return Err(bad_query("empty bounds"));
+    }
+    let radius = match map.get("radius") {
+        None => None,
+        Some(v) => {
+            if near.is_none() {
+                return Err(bad_query("radius needs a center and nonnegative distance"));
+            }
+            let r = v
+                .as_f64()
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .ok_or_else(|| bad_query("radius needs a center and nonnegative distance"))?;
+            Some(r)
+        }
+    };
+    let mut metrics: Vec<AggMetric> = Vec::new();
+    if let Some(agg) = map.get("aggregate")
+        && !agg.is_null()
+    {
+        let agg_map = agg
+            .as_object()
+            .ok_or_else(|| bad_query("aggregate expects a map"))?;
+        if agg_map.len() > MAX_AGGREGATES {
+            return Err(bad_query("at most eight numeric aggregates"));
+        }
+        for (name, path_val) in agg_map {
+            if name.is_empty() || name.len() > 64 || name.starts_with('_') {
+                return Err(bad_query("aggregate name"));
+            }
+            let arr = path_val
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 8)
+                .ok_or_else(|| bad_query("aggregate needs a component path"))?;
+            let comp = arr[0]
+                .as_str()
+                .ok_or_else(|| bad_query("undeclared read "))?;
+            readable(comp)?;
+            let mut segs = Vec::with_capacity(arr.len() - 1);
+            for item in arr {
+                let ok = item
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 96)
+                    || item.as_u64().is_some();
+                if !ok {
+                    return Err(bad_query("aggregate path"));
+                }
+            }
+            for item in &arr[1..] {
+                if let Some(s) = item.as_str() {
+                    segs.push(AggSeg::Key(s.to_owned()));
+                } else if let Some(n) = item.as_u64() {
+                    segs.push(AggSeg::Index(n as usize));
+                }
+            }
+            metrics.push(AggMetric {
+                name: name.clone(),
+                component: comp.to_owned(),
+                path: segs,
+                samples: 0,
+                missing: 0,
+                sum: 0.0,
+                min: None,
+                max: None,
+            });
+        }
+    }
+
+    let plan = scene
+        .stage
+        .plan
+        .as_ref()
+        .ok_or("missing SDK plan for query")?;
+    let mut found: Vec<(usize, f64)> = Vec::new();
+    for (idx, id) in scene.world.visible.iter().enumerate() {
+        scene.world.visits = scene.world.visits.saturating_add(1);
+        if scene.world.visits > MAX_VISITS {
+            return Err("query visit budget".into());
+        }
+        if let Some(want_tag) = tag {
+            let tags = plan.tags.get(id).map_or(&[][..], Vec::as_slice);
+            if !tags.iter().any(|t| t == want_tag) {
+                continue;
+            }
+        }
+        if let Some(mask) = layer {
+            let actor_layer = scene.physics.body(id).map_or(0, |b| b.layer);
+            if (mask & actor_layer) == 0 {
+                continue;
+            }
+        }
+        if !has.is_empty() && !has.iter().all(|k| has_component(scene, id, k)) {
+            continue;
+        }
+        let mut distance = 0.0f64;
+        if min.is_some() || max.is_some() || near.is_some() {
+            let p = actor_translation(scene, id);
+            let p64 = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+            if let Some(lo) = min
+                && (0..3).any(|i| p64[i] < lo[i])
+            {
+                continue;
+            }
+            if let Some(hi) = max
+                && (0..3).any(|i| p64[i] > hi[i])
+            {
+                continue;
+            }
+            if let Some(c) = near {
+                let dx = p64[0] - c[0];
+                let dy = p64[1] - c[1];
+                let dz = p64[2] - c[2];
+                distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                if let Some(r) = radius
+                    && distance > r
+                {
+                    continue;
+                }
+            }
+        }
+        for m in &mut metrics {
+            match read_agg_value(scene, id, &m.component, &m.path)? {
+                AggRead::Missing => m.missing += 1,
+                AggRead::Invalid => {
+                    return Err(bad_query(format!("{} requires finite numbers", m.name)));
+                }
+                AggRead::Number(x) => {
+                    if !x.is_finite() || !(m.sum + x).is_finite() {
+                        return Err(bad_query(format!("{} requires finite numbers", m.name)));
+                    }
+                    if m.samples == 0 || x < m.min.unwrap_or(x) {
+                        m.min = Some(x);
+                    }
+                    if m.samples == 0 || x > m.max.unwrap_or(x) {
+                        m.max = Some(x);
+                    }
+                    m.samples += 1;
+                    m.sum += x;
+                }
+            }
+        }
+        found.push((idx, distance));
+    }
+    if near.is_some() {
+        found.sort_by(|&(ai, ad), &(bi, bd)| {
+            ad.total_cmp(&bd)
+                .then_with(|| scene.world.visible[ai].cmp(&scene.world.visible[bi]))
+        });
+    }
+    let total = found.len();
+    scene.world.matched = scene.world.matched.saturating_add(total as u32);
+    let take = total.min(limit);
+    charge_read_bytes(scene, 64 + take * (96 + columns.len() * 64))?;
+
+    let rows = cx.array_with_capacity(take);
+    for &(idx, dist) in &found[..take] {
+        let id = &scene.world.visible[idx];
+        let member = &scene.members[id];
+        let entry = cx.object_with_capacity(3 + columns.len());
+        let id_v = cx.string(id);
+        let ref_v = handle_val(cx, &member.handle)?;
+        set(cx, entry, "id", id_v)?;
+        set(cx, entry, "ref", ref_v)?;
+        set(cx, entry, "distance", Val::num(dist))?;
+        if has_columns {
+            for &col in &columns {
+                let cv = component_val(cx, scene, id, col)?;
+                set(cx, entry, col, cv)?;
+            }
+        }
+        cx.array_push(rows, entry).map_err(|e| cx.format_val(e))?;
+    }
+
+    let out = cx.object_with_capacity(if metrics.is_empty() { 3 } else { 4 });
+    set(cx, out, "count", Val::num(total as f64))?;
+    set(cx, out, "truncated", Val::bool(total > limit))?;
+    set(cx, out, "rows", rows)?;
+    if !metrics.is_empty() {
+        let agg_obj = cx.object_with_capacity(metrics.len());
+        for m in &metrics {
+            let mo = cx.object_with_capacity(6);
+            set(cx, mo, "samples", Val::num(m.samples as f64))?;
+            set(cx, mo, "missing", Val::num(m.missing as f64))?;
+            if m.samples > 0 {
+                set(cx, mo, "sum", Val::num(m.sum))?;
+                set(cx, mo, "min", Val::num(m.min.unwrap()))?;
+                set(cx, mo, "max", Val::num(m.max.unwrap()))?;
+                set(cx, mo, "mean", Val::num(m.sum / m.samples as f64))?;
+            } else {
+                set(cx, mo, "sum", Val::null())?;
+                set(cx, mo, "min", Val::null())?;
+                set(cx, mo, "max", Val::null())?;
+                set(cx, mo, "mean", Val::null())?;
+            }
+            set(cx, agg_obj, &m.name, mo)?;
+        }
+        set(cx, out, "aggregate", agg_obj)?;
+    }
+    Ok(out)
+}
+
+fn charge_read_bytes(scene: &mut scene::Scene, bytes: usize) -> Result<()> {
+    let next = scene
+        .world
+        .read_bytes
+        .checked_add(bytes)
+        .ok_or("SDK per-tick data budget exceeded")?;
+    if next > scene.world.byte_budget {
+        let msg = "SDK per-tick data budget exceeded".to_string();
+        scene.world.fault.get_or_insert_with(|| msg.clone());
+        return Err(msg);
+    }
+    scene.world.read_bytes = next;
+    Ok(())
+}
+
+fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
+    let op = cx
+        .text(args.get(0))
+        .ok_or("world view requires an operation name")?
+        .into_owned();
+
+    if op == "query" {
+        scene::with_current(|s| {
+            if let Some(e) = &s.world.fault {
+                return Err(e.clone());
+            }
+            if !s.world.active {
+                return Err("world view requires an active Gameplay SDK invocation".into());
+            }
+            if s.world.busy {
+                return Err("recursive world view request".into());
+            }
+            s.world.busy = true;
+            Ok(())
+        })?;
+        let raw_arg = args.get(1);
+        let filter = if raw_arg.is_undefined() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            let mut left = MAX_QUERY_INPUT;
+            crate::rules::detached(cx, raw_arg, &mut left, 0, "invalid_query filter too large")
+                .map_err(|e| {
+                    if e.contains("invalid_query") {
+                        e
+                    } else {
+                        bad_query("expected a filter object")
+                    }
+                })?
+        };
+        let res = scene::with_current(|s| run_query(cx, s, &filter));
+        let _ = scene::with_current(|s| {
+            s.world.busy = false;
+            Ok(())
+        });
+        return res;
+    }
+
+    scene::with_current(|s| {
+        if let Some(e) = &s.world.fault {
+            return Err(e.clone());
+        }
+        if !s.world.active {
+            return Err("world view requires an active Gameplay SDK invocation".into());
+        }
+        if s.world.busy {
+            return Err("recursive world view request".into());
+        }
+        match op.as_str() {
+            "stats" => {
+                let arr = [Val::num(f64::from(s.world.visits)), Val::num(f64::from(s.world.matched))];
+                Ok(cx.array(&arr))
+            }
+            "handle" => {
+                let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(Val::null());
+                };
+                if !s.world.visible_set.contains(&id) {
+                    return Ok(Val::null());
+                }
+                let Some(member) = s.members.get(&id) else {
+                    return Ok(Val::null());
+                };
+                handle_val(cx, &member.handle)
+            }
+            "actor" => {
+                if !s.world.is_world {
+                    return Ok(Val::undefined());
+                }
+                let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(Val::undefined());
+                };
+                if !s.world.visible_set.contains(&id) {
+                    return Ok(Val::undefined());
+                }
+                charge_read_bytes(s, 512)?;
+                actor_val(cx, s, &id)
+            }
+            "read" => {
+                let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(Val::null());
+                };
+                if !s.world.visible_set.contains(&id) {
+                    return Ok(Val::null());
+                }
+                let key_arg = args.get(2);
+                if key_arg.is_undefined() || key_arg.is_null() {
+                    charge_read_bytes(s, 512)?;
+                    let v = actor_val(cx, s, &id)?;
+                    return Ok(if v.is_undefined() { Val::null() } else { v });
+                }
+                let Some(key) = cx.text(key_arg).map(|c| c.into_owned()) else {
+                    return Ok(Val::null());
+                };
+                if key.is_empty() {
+                    charge_read_bytes(s, 512)?;
+                    let v = actor_val(cx, s, &id)?;
+                    return Ok(if v.is_undefined() { Val::null() } else { v });
+                }
+                charge_read_bytes(s, 128)?;
+                component_val(cx, s, &id, &key)
+            }
+            "parent" => {
+                if !s.world.scene_graph {
+                    return Err("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2".into());
+                }
+                let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(Val::null());
+                };
+                if !s.world.visible_set.contains(&id) {
+                    return Ok(Val::null());
+                }
+                let Some(pid) = s
+                    .stage
+                    .hierarchy
+                    .parents
+                    .get(&id)
+                    .filter(|p| s.world.visible_set.contains(*p))
+                else {
+                    return Ok(Val::null());
+                };
+                let Some(member) = s.members.get(pid) else {
+                    return Ok(Val::null());
+                };
+                handle_val(cx, &member.handle)
+            }
+            "children" => {
+                if !s.world.scene_graph {
+                    return Err("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2".into());
+                }
+                let Some(id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(cx.array(&[]));
+                };
+                if !s.world.visible_set.contains(&id) {
+                    return Ok(cx.array(&[]));
+                }
+                let Some(kids) = s.stage.hierarchy.children.get(&id) else {
+                    return Ok(cx.array(&[]));
+                };
+                let out = cx.array_with_capacity(kids.len());
+                for k in kids {
+                    if s.world.visible_set.contains(k)
+                        && let Some(member) = s.members.get(k)
+                    {
+                        let h = handle_val(cx, &member.handle)?;
+                        cx.array_push(out, h).map_err(|e| cx.format_val(e))?;
+                    }
+                }
+                Ok(out)
+            }
+            "ancestors" => {
+                if !s.world.scene_graph {
+                    return Err("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2".into());
+                }
+                let Some(mut cur) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(cx.array(&[]));
+                };
+                let out = cx.array_with_capacity(8);
+                for _ in 0..32 {
+                    if !s.world.visible_set.contains(&cur) {
+                        break;
+                    }
+                    let Some(pid) = s
+                        .stage
+                        .hierarchy
+                        .parents
+                        .get(&cur)
+                        .filter(|p| s.world.visible_set.contains(*p))
+                        .cloned()
+                    else {
+                        break;
+                    };
+                    let Some(member) = s.members.get(&pid) else {
+                        break;
+                    };
+                    let h = handle_val(cx, &member.handle)?;
+                    cx.array_push(out, h).map_err(|e| cx.format_val(e))?;
+                    cur = pid;
+                }
+                Ok(out)
+            }
+            "descendants" => {
+                if !s.world.scene_graph {
+                    return Err("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2".into());
+                }
+                let Some(root_id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(cx.array(&[]));
+                };
+                let max_depth = args.get(2).as_f64().unwrap_or(32.0) as usize;
+                let mut filter_tags: Option<Vec<String>> = None;
+                let tags_arg = args.get(3);
+                if let Some(n) = cx.array_len(tags_arg) {
+                    let mut list = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let v = cx.get_index(tags_arg, i as u32).map_err(|e| cx.format_val(e))?;
+                        if let Some(t) = cx.text(v) {
+                            list.push(t.into_owned());
+                        }
+                    }
+                    filter_tags = Some(list);
+                }
+                let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
+                let mut matched_ids: Vec<&str> = Vec::new();
+                fn walk<'m>(
+                    s: &'m scene::Scene,
+                    plan: &Plan,
+                    id: &str,
+                    depth: usize,
+                    max_depth: usize,
+                    tags: Option<&[String]>,
+                    out: &mut Vec<&'m str>,
+                ) {
+                    if depth >= max_depth || !s.world.visible_set.contains(id) {
+                        return;
+                    }
+                    let Some(kids) = s.stage.hierarchy.children.get(id) else {
+                        return;
+                    };
+                    for k in kids {
+                        if !s.world.visible_set.contains(k) {
+                            continue;
+                        }
+                        let ok = match tags {
+                            None | Some([]) => true,
+                            Some(want) => {
+                                let at = plan.tags.get(k).map_or(&[][..], Vec::as_slice);
+                                want.iter().any(|w| at.iter().any(|t| t == w))
+                            }
+                        };
+                        if ok {
+                            out.push(k.as_str());
+                        }
+                        walk(s, plan, k, depth + 1, max_depth, tags, out);
+                    }
+                }
+                walk(
+                    s,
+                    plan,
+                    &root_id,
+                    0,
+                    max_depth,
+                    filter_tags.as_deref(),
+                    &mut matched_ids,
+                );
+                let out = cx.array_with_capacity(matched_ids.len());
+                for id in matched_ids {
+                    if let Some(member) = s.members.get(id) {
+                        let h = handle_val(cx, &member.handle)?;
+                        cx.array_push(out, h).map_err(|e| cx.format_val(e))?;
+                    }
+                }
+                Ok(out)
+            }
+            "findChild" => {
+                if !s.world.scene_graph {
+                    return Err("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2".into());
+                }
+                let Some(root_id) = cx.text(args.get(1)).map(|c| c.into_owned()) else {
+                    return Ok(Val::null());
+                };
+                let Some(needle) = cx.text(args.get(2)).map(|c| c.into_owned()) else {
+                    return Ok(Val::null());
+                };
+                if !s.world.visible_set.contains(&root_id) {
+                    return Ok(Val::null());
+                }
+                let plan = s.stage.plan.as_ref().ok_or("missing SDK plan")?;
+                let exact_prefixed = format!("{root_id}--{needle}");
+                let suffix = format!("--{needle}");
+                let mut level: Vec<&str> = s
+                    .stage
+                    .hierarchy
+                    .children
+                    .get(&root_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|k| s.world.visible_set.contains(*k))
+                    .map(String::as_str)
+                    .collect();
+                for _ in 0..32 {
+                    if level.is_empty() {
+                        break;
+                    }
+                    for &k in &level {
+                        let name = s
+                            .stage
+                            .hierarchy
+                            .names
+                            .get(k)
+                            .map(String::as_str)
+                            .unwrap_or(k);
+                        if name == needle || k == exact_prefixed || k.ends_with(&suffix) {
+                            let member = &s.members[k];
+                            return handle_val(cx, &member.handle);
+                        }
+                    }
+                    for &k in &level {
+                        let tags = plan.tags.get(k).map_or(&[][..], Vec::as_slice);
+                        if tags.iter().any(|t| t == &needle) {
+                            let member = &s.members[k];
+                            return handle_val(cx, &member.handle);
+                        }
+                    }
+                    let mut next = Vec::new();
+                    for &k in &level {
+                        if let Some(kids) = s.stage.hierarchy.children.get(k) {
+                            for c in kids {
+                                if s.world.visible_set.contains(c) {
+                                    next.push(c.as_str());
+                                }
+                            }
+                        }
+                    }
+                    level = next;
+                }
+                Ok(Val::null())
+            }
+            _ => Err(format!("unknown world view operation {op}")),
+        }
+    })
+}
+
+pub(crate) fn host() -> HostFunction {
+    HostFunction::direct(|cx, args| invoke(cx, args).map_err(|e| cx.error(&e)))
+}

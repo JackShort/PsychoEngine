@@ -6,6 +6,7 @@ struct Turn<'a>{
     plan:&'a Plan,stage:&'a Stage,tick:u32,seed:u32,
     messages:Map<String,Vec<Envelope>>,due:Map<String,Vec<Timer>>,
     contacts:Map<String,Vec<Value>>,frozen:Value,free:Map<String,Vec<Handle>>,
+    all_visible:Vec<String>,markers:Map<String,Value>,
     remaining:u32,bytes:usize,
 }
 #[derive(Deserialize)]
@@ -18,21 +19,9 @@ pub(super) struct Reply{
 pub(super) struct Row{
     pub owner:String,pub state:Value,pub commands:Vec<Value>,pub streams:Map<String,u32>,
 }
-fn selected(actor:&Value,key:&str)->Value{
-    let fields=match key{
-        "Transform"=>&["translation","rotation","scale"][..],
-        "Body"=>&["mass","inertia","inertiaOrientation","centerOfMass","worldCenterOfMass","autoInertia","velocity","angularVelocity","grounded","enabled","support","sleeping","movement","wheels","navigation"],
-        "Visual"=>&["clip","seconds","tint","visible","emission","opacity"],
-        "Driver"=>&["data"],
-        "Animation"=>&["animation","markers","rootDelta"],
-        _=>return actor["components"][key].clone(),
-    };
-    let mut value=json!({});
-    for name in fields{if let Some(v)=actor.get(*name){value[*name]=v.clone()}}
-    value
-}
 impl<'a> Turn<'a>{
     fn new(game:&Arcade,stage:&'a Stage,plan:&'a Plan,store:&mut Storage,mut f:Value,tick:u32,seed:u32,reload:bool)->Result<Self>{
+        stage.timelines.check()?;
         let mut messages=Map::<String,Vec<Envelope>>::new();
         let mut due=Map::<String,Vec<Timer>>::new();
         if !reload{
@@ -65,63 +54,25 @@ impl<'a> Turn<'a>{
                 free.entry(pool.clone()).or_default().push(Handle{world:plan.world.clone(),id:id.clone(),generation:store.generations[id]+1})
             }
         }
-        let actors=f["actors"].as_object_mut().ok_or("missing actors")?;
-        let projection=plan.root_only_view();
-        let pose_view=plan.pose_view();
         let sg=plan.config.uses_scene_graph();
+        let mut all_visible=Vec::with_capacity(store.members.len());
+        let mut markers=Map::<String,Value>::new();
         for(id,member)in &store.members{
-            if projection.is_some_and(ActorView::empty){break}
-            if projection.is_some_and(|v|!v.includes(id)){continue}
-            if !actors.contains_key(id)&&stage.actors[id].receive==Some(false)&&member.bindings.is_empty(){continue}
-            if let Some(projection)=pose_view{
-                // The SDK also includes static actors unless explicitly filtered.
-                let a=actors.entry(id).or_insert_with(||projection.pose(&game.poses[id],&stage.actors[id]));
-                a["handle"]=json!(member.handle);
-                a["tags"]=json!(plan.tags[id]);
-                a["layer"]=json!(game.physics.body(id).map(|b|b.layer).unwrap_or(0));
-                a["components"]=json!({});
-                if sg{
-                    a["name"]=json!(stage.hierarchy.names.get(id).map(String::as_str).unwrap_or(id));
-                    a["parent"]=json!(stage.hierarchy.parents.get(id).filter(|pid|store.members.contains_key(*pid)));
-                    let kids:Vec<&String>=stage.hierarchy.children.get(id).into_iter().flatten().filter(|k|store.members.contains_key(*k)).collect();
-                    a["children"]=json!(kids);
-                    if let Some(local)=game.locals.get(id){a["local"]=json!(local);}
-                }
-                continue
-            }
-            if !actors.contains_key(id){
-                let mut v=game.raw_actor(id).ok_or("missing actor")?;
-                v["data"]=stage.actors[id].data.clone();
-                actors.insert(id.clone(),v);
-            }
-            let a=actors.get_mut(id).unwrap();
-            a["handle"]=json!(member.handle);
-            a["tags"]=json!(plan.tags[id]);
-            a["layer"]=json!(game.physics.body(id).map(|b|b.layer).unwrap_or(0));
-            a["components"]=json!(member.components);
-            for (key,name) in [("Light","light"),("Emitter","emitter")]{
-                if let Some(info)=a.get(name).cloned(){a["components"][key]=info}
-            }
-            for k in ["Transform","Driver","Visual","Body","Animation"]{
-                if k=="Body"&&game.physics.body(id).is_none(){continue}
-                a["components"][k]=selected(a,k)
-            }
-            if sg{
-                a["name"]=json!(stage.hierarchy.names.get(id).map(String::as_str).unwrap_or(id));
-                a["parent"]=json!(stage.hierarchy.parents.get(id).filter(|pid|store.members.contains_key(*pid)));
-                let kids:Vec<&String>=stage.hierarchy.children.get(id).into_iter().flatten().filter(|k|store.members.contains_key(*k)).collect();
-                a["children"]=json!(kids);
-                if let Some(local)=game.locals.get(id){
-                    a["local"]=json!(local);
-                    if let Some(tr)=a["components"].get_mut("Transform"){tr["local"]=json!(local);}
+            if stage.actors[id].receive==Some(false)&&member.bindings.is_empty(){continue}
+            all_visible.push(id.clone());
+            if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
+                let m=world_view::actor_markers(stage,&game.poses,&game.previous,id)?;
+                if m.as_array().is_some_and(|a|!a.is_empty()){
+                    markers.insert(id.clone(),m);
                 }
             }
         }
+        if let Some(obj)=f.as_object_mut(){obj.remove("actors");}
         if sg{f["sceneGraph"]=json!(true);}
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         if crate::json_byte_len(&f)>1_048_576{return Err("SDK actor view exceeds 1 MiB. Filter unobserved drivers".into())}
-        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,remaining:4_000_000,bytes:8*1024*1024})
+        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,all_visible,markers,remaining:4_000_000,bytes:8*1024*1024})
     }
     fn row(&self,store:&Storage,owner:&str)->Result<Value>{
         let timers=store.timers.values().filter(|t|t.owner==owner).collect::<Vec<_>>();
@@ -147,7 +98,7 @@ impl<'a> Turn<'a>{
             row["started"]=json!(inst.started);row["active"]=json!(inst.active);
             row["enabled"]=json!(inst.enabled);row["scheduled"]=json!(self.tick.saturating_sub(1)%module.interval==0);
             row["contacts"]=json!(self.contacts.get(id).map_or(&[][..],Vec::as_slice));
-            row["markers"]=self.frozen["actors"][id].get("markers").filter(|v|v.is_array()).cloned().unwrap_or_else(||json!([]));
+            row["markers"]=self.markers.get(id).cloned().unwrap_or_else(||json!([]));
             row["streams"]=json!(inst.streams);
         }else{
             row["state"]=self.frozen["state"].clone();
@@ -156,53 +107,61 @@ impl<'a> Turn<'a>{
         }
         Ok(row)
     }
-    fn frame(&mut self,store:&Storage,module:&str,owners:&[String],mode:&str)->Result<Value>{
+    fn scope(&self,module:&str)->(world_view::WorldScope,Option<Vec<String>>){
+        let sg=self.plan.config.uses_scene_graph();
+        if module=="world"{
+            let view=self.plan.config.actor_view.as_ref();
+            let visible:Vec<String>=if view.is_some_and(ActorView::empty){
+                Vec::new()
+            }else if let Some(v)=view{
+                self.all_visible.iter().filter(|id|v.includes(id)).cloned().collect()
+            }else{
+                self.all_visible.clone()
+            };
+            let visible_set:Set<String>=visible.iter().cloned().collect();
+            let readable=match view{
+                Some(v)=>v.readable_set(),
+                None=>BUILTINS.iter().map(|s|(*s).to_owned()).chain(self.plan.config.components.keys().cloned()).collect(),
+            };
+            let mode=match view{
+                Some(v)=>world_view::ActorMode::Projected(v.clone()),
+                None=>world_view::ActorMode::Full,
+            };
+            let ids=visible.clone();
+            let scope=world_view::WorldScope{
+                active:true,is_world:true,scene_graph:sg,mode,readable,
+                visible,visible_set,visits:0,matched:0,read_bytes:0,byte_budget:self.bytes,busy:false,fault:None,
+            };
+            (scope,Some(ids))
+        }else{
+            let spec=&self.plan.config.behaviors[module];
+            let visible=self.all_visible.clone();
+            let visible_set:Set<String>=visible.iter().cloned().collect();
+            let scope=world_view::WorldScope{
+                active:true,is_world:false,scene_graph:sg,mode:world_view::ActorMode::Behavior,
+                readable:spec.read.clone(),visible,visible_set,visits:0,matched:0,read_bytes:0,
+                byte_budget:self.bytes,busy:false,fault:None,
+            };
+            (scope,None)
+        }
+    }
+    fn frame(&mut self,store:&Storage,module:&str,owners:&[String],mode:&str,actor_ids:Option<&[String]>)->Result<Value>{
         let rows=owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?;
         let mut frame=if module=="world"{
-            let view=self.plan.config.actor_view.as_ref();
-            if let Some(view)=view.filter(|_|self.plan.pose_view().is_none()){
-                let mut base=self.frozen.as_object().ok_or("invalid world frame")?.iter()
-                    .filter(|(k,_)|k.as_str()!="actors").map(|(k,v)|(k.clone(),v.clone()))
-                    .collect::<serde_json::Map<_,_>>();
-                let mut actors=serde_json::Map::new();
-                if !view.empty(){
-                    for (id,a) in self.frozen["actors"].as_object().ok_or("missing actors")?{
-                        if view.includes(id){actors.insert(id.clone(),view.project(a));}
-                    }
-                }
-                base.insert("actors".into(),Value::Object(actors));
-                Value::Object(base)
-            }else if self.plan.config.behaviors.is_empty(){
+            let mut f=if self.plan.config.behaviors.is_empty(){
                 // Only the root runs, so the prepared view can be moved intact.
                 self.frozen.take()
-            }else{self.frozen.clone()}
+            }else{self.frozen.clone()};
+            if let Some(ids)=actor_ids && !ids.is_empty(){
+                f["__actorIds"]=json!(ids);
+            }
+            f
         }else{
             let spec=&self.plan.config.behaviors[module];
             let sg=self.plan.config.uses_scene_graph();
-            let mut actors=serde_json::Map::new();
-            for(id,a)in self.frozen["actors"].as_object().unwrap(){
-                let mut view=json!({"handle":a["handle"],"tags":a["tags"],"layer":a["layer"],"components":{}});
-                if sg{
-                    view["name"]=a["name"].clone();
-                    view["parent"]=a["parent"].clone();
-                    view["children"]=a["children"].clone();
-                }
-                for k in &spec.read{
-                    if let Some(data)=a["components"].get(k){
-                        view["components"][k]=data.clone();
-                        if k=="Body"&&!spec.read.contains("Transform")&&let Some(body)=view["components"][k].as_object_mut(){body.remove("navigation");body.remove("worldCenterOfMass");}
-                        if k=="Transform"{
-                            view["translation"]=a["translation"].clone();
-                            if sg && let Some(local)=a.get("local"){view["local"]=local.clone();}
-                        }
-                    }
-                }
-                actors.insert(id.clone(),view);
-            }
             let mut frame=json!({"module":module,"batch":spec.batch,"hooks":spec.hooks,"free":{}});
             if sg{frame["sceneGraph"]=json!(true);}
             for pool in &spec.spawn{frame["free"][pool]=json!(self.free.get(pool).map_or(&[][..],Vec::as_slice))}
-            frame["actors"]=Value::Object(actors);
             for name in ["tick","seat","seed","dt","input","pressed","released","weather"]{frame[name]=self.frozen[name].clone()}
             if let Some(values)=self.frozen.get("soundParameters"){frame["soundParameters"]=values.clone()}
             if let Some(rows)=self.frozen.get("soundCursors"){frame["soundCursors"]=rows.clone()}
@@ -234,30 +193,34 @@ impl<'a> Turn<'a>{
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
         let before=time();
-        let view=self.frame(store,module,owners,mode)?;
+        let (mut world_scope,actor_ids)=self.scope(module);
+        let view=self.frame(store,module,owners,mode,actor_ids.as_deref())?;
         let bytes=crate::json_byte_len(&view);
         self.bytes=self.bytes.checked_sub(bytes).ok_or("SDK per-tick data budget exceeded")?;
+        world_scope.byte_budget=self.bytes;
         // A retained-byte reading walks the entire reachable graph. Keep it
         // off both the normal play and the browser marker-only paths.
         let heap=temp.profile.capture.then(||rules.retained());
         let start=time();
-        scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32)?;
+        scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32,world_scope)?;
         let mut timings=None;
         let result=temp.profile.metrics.measure(module,&view,temp.clock,||match clock{
             Some(now)=>rules.timed_frame(&view,budget,now,&mut timings),
             None=>rules.bounded(&view,budget)
         });
-        let (result,queries)=scene::end(result);
+        let (result,queries,reads)=scene::end(result);
+        self.bytes=self.bytes.saturating_sub(reads.read_bytes);
+        let total_in_bytes=bytes+reads.read_bytes;
         let stop=time();
         if let Some(before_heap)=heap{
             temp.profile.call(profile::Invocation{
                 module,budget,elapsed:clock.map(|_|stop-start),host:start-before,timings,
-                heap:[before_heap,rules.retained()],bytes,frame:&view,reply:&result,scene:queries,
+                heap:[before_heap,rules.retained()],bytes:total_in_bytes,frame:&view,reply:&result,scene:queries,
             });
         }
         else if temp.profile.metrics.enabled&&clock.is_some(){
             temp.profile.metrics.costs(json!({"hostPrepareMs":start-before,"dispatchMs":stop-start,
-                "inputBytes":bytes,"instructionBudget":budget,"vm":timings,"scene":queries}));
+                "inputBytes":total_in_bytes,"instructionBudget":budget,"vm":timings,"scene":queries}));
         }
         let value=result.map_err(|e|{
             let script=self.plan.config.behaviors.get(module).map_or(self.plan.game_script.as_str(),|b|b.script.as_str());
@@ -301,7 +264,7 @@ impl<'a> Turn<'a>{
                     (spec.hooks.is_empty()||spec.hooks.contains("onDecide")||spec.hooks.contains("onDecideBatch"));
                 if mode=="step"&&b.started&&b.enabled==b.active&&
                     (!b.enabled||(!decision&&self.tick.saturating_sub(1)%spec.interval!=0&&!self.messages.contains_key(&owner)&&!self.due.contains_key(&owner)&&
-                     !self.contacts.contains_key(id)&&self.frozen["actors"][id]["markers"].as_array().is_none_or(Vec::is_empty))){continue}
+                     !self.contacts.contains_key(id)&&!self.markers.contains_key(id))){continue}
                 by_module.entry((spec.priority,&b.module)).or_default().push(owner);
             }
         }

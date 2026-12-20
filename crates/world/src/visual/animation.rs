@@ -1250,6 +1250,15 @@ impl Timelines {
         }
         result
     }
+    pub fn has_actor(&self, id: &str) -> bool {
+        self.actors.contains_key(id)
+    }
+    pub fn check(&self) -> Result<()> {
+        if let Some(error) = &self.invalid {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
     pub fn decorate(
         &self,
         id: &str,

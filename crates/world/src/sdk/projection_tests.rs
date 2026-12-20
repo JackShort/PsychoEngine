@@ -196,3 +196,35 @@ fn actor_ids_validate_and_omission_preserves_old_project_shape() {
     r.advance(2).unwrap();
     assert_eq!(r.state.play.as_ref().unwrap().poses["b"].translation[0], 9.);
 }
+
+#[test]
+fn lazy_world_view_caches_per_tick_and_enforces_scope_in_rust() {
+    let p = projected(
+        r#"return {step(f){
+            if(Object.keys(f.actors).join()!=="a")throw Error("keys")
+            const first=f.actors.a, second=f.actors.a
+            if(first!==second)throw Error("actor getter did not cache")
+            if(f.actors.b!==undefined)throw Error("hidden actor visible")
+            if(__engineWorld("actor","b")!==undefined)throw Error("bypassed hidden actor")
+            if(__engineWorld("handle","b")!==null)throw Error("bypassed hidden handle")
+            if(__engineWorld("read","a","Visual")!==null)throw Error("bypassed component scope")
+            first.translation[0]=999
+            return {state:{x:f.read("a","Transform").translation[0]}}
+        }}"#,
+        json!({"ids":["a"],"components":["Transform"]}),
+        Some(
+            r#"return {onTick(c){
+                if(__engineWorld("actor","a")!==undefined)throw Error("behavior read root actor")
+                if(__engineWorld("read","a","Visual")!==null)throw Error("behavior bypassed read set")
+                c.write(c.me,"counter",{n:c.tick})
+            }}"#,
+        ),
+    );
+    let mut r = run(&p);
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["x"], 0);
+    assert_eq!(
+        r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members["a"].components["counter"]["n"],
+        2
+    );
+}
