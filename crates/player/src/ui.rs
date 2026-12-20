@@ -26,6 +26,10 @@ pub struct Overlay {
     sampler: w::Sampler,
     quads: w::Buffer,
     screen: w::Buffer,
+    /// Per-view `(quads, screen)` buffers lazily allocated only for multi-view/stereo
+    /// frames (`views.len() > 1`) so single-view builds pay zero extra memory.
+    view_buffers: Vec<(w::Buffer, w::Buffer)>,
+    diegetic: Option<interface::Diegetic>,
     viewport: Viewport,
     model: Value,
     time: f32,
@@ -130,6 +134,8 @@ impl Overlay {
             sampler,
             quads,
             screen,
+            view_buffers: vec![],
+            diegetic: None,
             viewport: Viewport::default(),
             model: json!({}),
             time: 0.,
@@ -267,23 +273,7 @@ impl Overlay {
         self.result = packet.to_string();
         Ok(())
     }
-    pub fn record(
-        &mut self,
-        game: &Game,
-        d: &w::Device,
-        q: &w::Queue,
-        enc: &mut w::CommandEncoder,
-        display: &w::TextureView,
-        depth: &w::TextureView,
-        projection: [f32; 16],
-        alpha: f32,
-        timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
-    ) -> JsResult<()> {
-        if !self.has_input {
-            return Ok(());
-        }
-        let start = crate::timestamp();
-        self.prepare(game, projection, alpha)?;
+    fn upload_patches(&mut self, q: &w::Queue) {
         for update in self.atlas.patches.drain(..) {
             let [width, height] = update.size;
             q.write_texture(
@@ -310,60 +300,266 @@ impl Overlay {
                 },
             );
         }
-        if !self.atlas.quads.is_empty() && !self.hidden {
-            let pipeline = if self.atlas.panels.is_empty() {
-                &self.pipeline
-            } else {
-                let offset = (MAX_QUADS - self.atlas.panels.len()) * std::mem::size_of::<Quad>();
-                q.write_buffer(
-                    &self.quads,
-                    offset as u64,
-                    bytemuck::cast_slice(&self.atlas.panels),
-                );
-                let format = self.format;
-                &*self
-                    .surface_pipeline
-                    .get_or_insert_with(|| Self::ui_pipeline(d, format, true))
-            };
-            q.write_buffer(&self.quads, 0, bytemuck::cast_slice(&self.atlas.quads));
-            let [w, h] = self.viewport.logical();
-            q.write_buffer(
-                &self.screen,
-                0,
-                bytemuck::cast_slice(&[
-                    1. / w,
-                    1. / h,
-                    self.srgb as u32 as f32,
-                    self.plane.is_some() as u32 as f32,
-                    self.depth_offset[0],
-                    self.depth_offset[1],
-                    0.,
-                    0.,
-                ]),
-            );
-            let set = group(
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_batch(
+        &mut self,
+        d: &w::Device,
+        q: &w::Queue,
+        enc: &mut w::CommandEncoder,
+        display: &w::TextureView,
+        depth: &w::TextureView,
+        view_logical: [f32; 2],
+        depth_offset: [f32; 2],
+        port: Option<[u32; 4]>,
+        slot: usize,
+        timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+    ) {
+        if self.atlas.quads.is_empty() {
+            return;
+        }
+        while slot > self.view_buffers.len() {
+            let qb = empty(
                 d,
-                pipeline,
-                &[
-                    buf(0, &self.quads),
-                    tex(1, &self.view),
-                    sample(2, &self.sampler),
-                    buf(3, &self.screen),
-                    tex(4, depth),
-                ],
+                "UI view draw list",
+                B::COPY_DST | B::STORAGE,
+                MAX_QUADS * std::mem::size_of::<Quad>(),
             );
-            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("interface"),
+            let sb = empty(d, "UI view display", B::COPY_DST | B::UNIFORM, DISPLAY_BYTES);
+            self.view_buffers.push((qb, sb));
+        }
+        let (quads_buf, screen_buf) = if slot == 0 {
+            (&self.quads, &self.screen)
+        } else {
+            let (qb, sb) = &self.view_buffers[slot - 1];
+            (qb, sb)
+        };
+        let pipeline = if self.atlas.panels.is_empty() {
+            &self.pipeline
+        } else {
+            let offset = (MAX_QUADS - self.atlas.panels.len()) * std::mem::size_of::<Quad>();
+            q.write_buffer(
+                quads_buf,
+                offset as u64,
+                bytemuck::cast_slice(&self.atlas.panels),
+            );
+            let format = self.format;
+            &*self
+                .surface_pipeline
+                .get_or_insert_with(|| Self::ui_pipeline(d, format, true))
+        };
+        q.write_buffer(quads_buf, 0, bytemuck::cast_slice(&self.atlas.quads));
+        let [w, h] = view_logical;
+        q.write_buffer(
+            screen_buf,
+            0,
+            bytemuck::cast_slice(&[
+                1. / w,
+                1. / h,
+                self.srgb as u32 as f32,
+                self.plane.is_some() as u32 as f32,
+                depth_offset[0],
+                depth_offset[1],
+                0.,
+                0.,
+            ]),
+        );
+        let set = group(
+            d,
+            pipeline,
+            &[
+                buf(0, quads_buf),
+                tex(1, &self.view),
+                sample(2, &self.sampler),
+                buf(3, screen_buf),
+                tex(4, depth),
+            ],
+        );
+        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("interface"),
+            timestamp_writes,
+            color_attachments: &[attach(display, self.plane.is_none())],
+            ..Default::default()
+        });
+        if let Some([x, y, pw, ph]) = port {
+            pass.set_viewport(x as f32, y as f32, pw as f32, ph as f32, 0., 1.);
+            pass.set_scissor_rect(x, y, pw, ph);
+        }
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &set, &[]);
+        pass.draw(0..6, 0..self.atlas.quads.len() as u32);
+    }
+    pub fn record(
+        &mut self,
+        game: &Game,
+        d: &w::Device,
+        q: &w::Queue,
+        enc: &mut w::CommandEncoder,
+        display: &w::TextureView,
+        depth: &w::TextureView,
+        projection: [f32; 16],
+        alpha: f32,
+        timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+    ) -> JsResult<()> {
+        if !self.has_input {
+            return Ok(());
+        }
+        let start = crate::timestamp();
+        let world_diegetic = self
+            .diegetic
+            .as_ref()
+            .filter(|spec| spec.space == "world")
+            .cloned();
+        self.surface.set_diegetic(world_diegetic).map_err(err)?;
+        self.prepare(game, projection, alpha)?;
+        self.upload_patches(q);
+        if !self.atlas.quads.is_empty() && !self.hidden {
+            let logical = self.viewport.logical();
+            let offset = self.depth_offset;
+            self.draw_batch(
+                d,
+                q,
+                enc,
+                display,
+                depth,
+                logical,
+                offset,
+                None,
+                0,
                 timestamp_writes,
-                color_attachments: &[attach(display, self.plane.is_none())],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &set, &[]);
-            pass.draw(0..6, 0..self.atlas.quads.len() as u32);
+            );
         }
         self.elapsed = crate::timestamp() - start;
         Ok(())
+    }
+    /// Render world-anchored (`world={[x,y,z]}`), world-surface (`surface={...}`),
+    /// and diegetic 3D headset UI into every stereo eye or multi-view camera using
+    /// each view's exact projection matrix, viewport, and depth buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_views(
+        &mut self,
+        game: &Game,
+        d: &w::Device,
+        q: &w::Queue,
+        enc: &mut w::CommandEncoder,
+        display: &w::TextureView,
+        full_depth: &w::TextureView,
+        views: &[OverlayView<'_>],
+        stereo: bool,
+        xr_rig: Option<&crate::stereo::Rig>,
+        alpha: f32,
+        mut timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+    ) -> JsResult<()> {
+        if !self.has_input || views.is_empty() {
+            return Ok(());
+        }
+        let start = crate::timestamp();
+        let world_diegetic = self.diegetic.as_ref().and_then(|spec| {
+            if spec.space == "xr" {
+                xr_rig.map(|rig| rig.place_diegetic(spec))
+            } else {
+                Some(spec.clone())
+            }
+        });
+        self.surface.set_diegetic(world_diegetic).map_err(err)?;
+        if let Some(rig) = xr_rig {
+            transform_xr_events(&mut self.events, rig);
+        }
+        self.prepare(game, views[0].vp, alpha)?;
+        self.upload_patches(q);
+        let density = (self.viewport.pixel_ratio * self.viewport.scale).max(0.25);
+        let mut next_slot = 0usize;
+        if stereo || self.surface.tree.has_spatial() {
+            for v in views {
+                let view_logical = [
+                    (v.port[2] as f32 / density).max(1.),
+                    (v.port[3] as f32 / density).max(1.),
+                ];
+                self.atlas
+                    .prepare_for_view(
+                        &self.surface,
+                        v.vp,
+                        view_logical,
+                        interface::DrawFilter::WorldOnly,
+                    )
+                    .map_err(err)?;
+                self.upload_patches(q);
+                if !self.atlas.quads.is_empty() {
+                    let ts = timestamp_writes.take();
+                    self.draw_batch(
+                        d,
+                        q,
+                        enc,
+                        display,
+                        v.depth,
+                        view_logical,
+                        v.depth_offset,
+                        Some(v.port),
+                        next_slot,
+                        ts,
+                    );
+                    next_slot += 1;
+                }
+            }
+        }
+        if !stereo {
+            self.atlas
+                .prepare_filtered(&self.surface, interface::DrawFilter::ScreenOnly)
+                .map_err(err)?;
+            self.upload_patches(q);
+            if !self.atlas.quads.is_empty() {
+                let logical = self.viewport.logical();
+                let offset = self.depth_offset;
+                let ts = timestamp_writes.take();
+                self.draw_batch(
+                    d,
+                    q,
+                    enc,
+                    display,
+                    full_depth,
+                    logical,
+                    offset,
+                    None,
+                    next_slot,
+                    ts,
+                );
+            }
+        }
+        self.elapsed = crate::timestamp() - start;
+        Ok(())
+    }
+}
+pub struct OverlayView<'a> {
+    pub vp: [f32; 16],
+    pub port: [u32; 4],
+    pub depth: &'a w::TextureView,
+    pub depth_offset: [f32; 2],
+}
+fn transform_xr_events(events: &mut [Value], rig: &crate::stereo::Rig) {
+    for event in events {
+        let Some(ray) = event.get_mut("xrRay").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if ray.get("space").and_then(Value::as_str) != Some("xr") {
+            continue;
+        }
+        let read3 = |v: Option<&Value>| -> Option<[f32; 3]> {
+            let a = v?.as_array()?;
+            if a.len() != 3 {
+                return None;
+            }
+            Some([
+                a[0].as_f64()? as f32,
+                a[1].as_f64()? as f32,
+                a[2].as_f64()? as f32,
+            ])
+        };
+        if let (Some(o), Some(d)) = (read3(ray.get("origin")), read3(ray.get("direction"))) {
+            let (wo, wd) = rig.place_ray(o, d);
+            ray.insert("origin".into(), json!(wo));
+            ray.insert("direction".into(), json!(wd));
+            ray.insert("space".into(), json!("world"));
+        }
     }
 }
 #[derive(serde::Deserialize)]
@@ -374,6 +570,8 @@ struct Frame {
     time_ms: f32,
     #[serde(default)]
     events: Vec<Value>,
+    #[serde(default)]
+    diegetic: Option<interface::Diegetic>,
 }
 macro_rules! interface_api {
     ($renderer:ident,$planar:expr) => {
@@ -404,6 +602,7 @@ macro_rules! interface_api {
                 layer.time = f.time_ms;
                 layer.viewport = f.viewport;
                 layer.model = f.model;
+                layer.diegetic = f.diegetic;
                 layer.has_input = true;
                 Ok(())
             }
@@ -447,3 +646,39 @@ macro_rules! interface_api {
 }
 interface_api!(Renderer, false);
 interface_api!(PlanarRenderer, true);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn xr_space_rays_transform_through_stereo_rig_to_world_space() {
+        let rig = crate::stereo::Rig::from_camera([5.0, 2.0, 1.0], [5.0, 2.0, -4.0], 1.6).unwrap();
+        let mut events = vec![
+            json!({"type":"pointermove","xrRay":{"space":"xr","origin":[0.2,1.6,-0.3],"direction":[0.0,0.0,-1.0]}}),
+            json!({"type":"pointerdown","xrRay":{"space":"world","origin":[1.0,1.0,1.0],"direction":[0.0,0.0,-1.0]}}),
+        ];
+        transform_xr_events(&mut events, &rig);
+        assert_eq!(events[0]["xrRay"]["space"], "world");
+        let o0 = events[0]["xrRay"]["origin"].as_array().unwrap();
+        assert!((o0[0].as_f64().unwrap() - 5.2).abs() < 1e-4);
+        assert!((o0[1].as_f64().unwrap() - 2.0).abs() < 1e-4);
+        assert!((o0[2].as_f64().unwrap() - 0.7).abs() < 1e-4);
+        // World-space rays are left untouched.
+        assert_eq!(events[1]["xrRay"]["origin"], json!([1.0, 1.0, 1.0]));
+    }
+    #[test]
+    fn frame_parses_optional_diegetic_panel() {
+        let raw = json!({
+            "model": {"phase": "paused"},
+            "viewport": {"size": [1280, 720]},
+            "timeMs": 120.0,
+            "diegetic": {"space": "xr", "center": [0.0, 1.6, -1.5], "orientation": [0.0, 0.0, 0.0, 1.0],
+                         "width": 1.6, "height": 0.9, "curvatureRadius": 2.0, "segments": 8}
+        });
+        let f: Frame = serde_json::from_value(raw).unwrap();
+        let d = f.diegetic.unwrap();
+        assert_eq!(d.space, "xr");
+        assert_eq!(d.segments, 8);
+        assert!(d.validate().is_ok());
+    }
+}
