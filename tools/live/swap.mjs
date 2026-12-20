@@ -6,7 +6,8 @@ import path from 'node:path'
 import {createHash,randomBytes} from 'node:crypto'
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
-const accepted=/^(world\.json|world\.sky|scenery\.json|scenery\/[A-Za-z0-9_-]+\.mesh|materials\/(coarse|\d+-(256|512|1024|2048))\.mat)$/
+// Virtual material pages (<slot>-v<level>-<x>-<y>) stream on demand after a swap.
+const accepted=/^(world\.json|world\.sky|scenery\.json|scenery\/[A-Za-z0-9_-]+\.mesh|materials\/(coarse|\d+-(256|512|1024|2048)|\d+-v\d+-\d+-\d+)\.mat)$/
 const currentRoutes=new WeakMap()
 
 async function mountBuildRoute(page,origin,root,targetBuild,manifestSha256){
@@ -106,11 +107,12 @@ export function installModelHooks(){
   const generations=new Map()
   const original=asset
   const current=()=>active?.modelBuild??active?.sceneBuild??active?.materialBuild??manifest.build
-  const read=async (descriptor,name)=>{
+  const read=async (descriptor,name,signal)=>{
     const file=descriptor.files[name]
     const url=new URL(name,descriptor.prefix)
     if(!file||url.origin!==self.location.origin||!url.href.startsWith(descriptor.prefix))throw Error('Unknown model stream '+name)
-    const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(12000)})
+    const timeout=AbortSignal.timeout(12000)
+    const response=await fetch(url,{cache:'no-store',signal:signal?AbortSignal.any([signal,timeout]):timeout})
     if(!response.ok)throw Error('Replacement resource unavailable '+name)
     const bytes=await response.arrayBuffer()
     const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
@@ -118,10 +120,13 @@ export function installModelHooks(){
     if(bytes.byteLength!==file.bytes||hash!==file.sha256)throw Error('Replacement checksum mismatch '+name)
     return new Uint8Array(bytes)
   }
-  asset=function(name,module=false){
-    if(active&&!module&&(name.startsWith('materials/')||name.startsWith('scenery/')))return read(active,name)
-    return original(name,module)
+  asset=function(name,module=false,signal){
+    if(active&&!module&&(name.startsWith('materials/')||name.startsWith('scenery/')))return read(active,name,signal)
+    return original(name,module,signal)
   }
+  // Pages cached or refused under the old build may share a name with the
+  // new build's pages: a slot number can be reused for another material.
+  const forgetPages=()=>{if(typeof virtualPages!=='undefined')virtualPages.reset()}
   const observe=globalThis.__observeFrame
   if(observe)globalThis.__observeFrame=async function(args){
     // An observation can await GPU readback while a new model is published.
@@ -158,6 +163,7 @@ export function installModelHooks(){
       // All old completion callbacks check loadGeneration. Keep terrain
       // already resident on the GPU and request the new higher mip levels.
       ++loadGeneration
+      forgetPages()
       active=candidate
       generations.set(answer.modelGeneration,{modelBuild:candidate.modelBuild,modelRevision:candidate.modelRevision})
       if(generations.size>32)generations.delete(generations.keys().next().value)
@@ -208,6 +214,7 @@ export function installModelHooks(){
         throw gpuErr
       }
       ++loadGeneration
+      forgetPages()
       active={...candidate,modelBuild:candidate.sceneBuild,modelRevision:candidate.sceneRevision}
       generations.set(gpuAnswer.modelGeneration,{modelBuild:candidate.sceneBuild,modelRevision:candidate.sceneRevision})
       if(generations.size>32)generations.delete(generations.keys().next().value)
@@ -253,6 +260,7 @@ export function installModelHooks(){
       if(candidate.expectedTick!=null&&candidate.expectedTick!==tick)throw Error('Material replacement tick mismatch. Current tick is '+tick)
       const answer=JSON.parse(await renderer.replaceMaterials(g,tick,description,maps??new Uint8Array()))
       ++loadGeneration
+      forgetPages()
       active={...candidate,modelBuild:candidate.materialBuild,modelRevision:candidate.materialRevision}
       generations.set(answer.modelGeneration,{modelBuild:candidate.materialBuild,modelRevision:candidate.materialRevision})
       if(generations.size>32)generations.delete(generations.keys().next().value)
