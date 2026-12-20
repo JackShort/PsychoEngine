@@ -2,7 +2,7 @@
 // travels through the same recorded commands as the headless replay runner.
 import {Sound} from './sound.mjs'
 import {CameraRig} from './camera.mjs'
-import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
+import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
 const $=id=>document.getElementById(id)
 const camera=new CameraRig()
 const build=document.querySelector('meta[name=build]').content
@@ -331,6 +331,6 @@ try{
    const surface=canvas.transferControlToOffscreen()
    worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
    worker.onmessage=onMessage;worker.onerror=e=>fail(e.message)
-   post('init',{canvas:surface,build,width,height,scale:renderScale,quality},[surface])
+   post('init',{canvas:surface,build,width,height,scale:renderScale,quality,renderer:outputOptions()},[surface])
    requestAnimationFrame(frame)
 }catch(e){fail(e)}

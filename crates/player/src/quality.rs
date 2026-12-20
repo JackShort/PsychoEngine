@@ -23,6 +23,11 @@ pub const LOCAL_SOFT: u32 = 256;
 pub const AREA_LIGHTS: u32 = 512;
 /// Mapped local lights read the shadow atlas instead of proxies.
 pub const LOCAL_MAPS: u32 = 1024;
+/// Spot lights with a profile shape their light by it. See docs/light-profiles.md.
+pub const LIGHT_PROFILES: u32 = 2048;
+/// A detail sun cascade, finer than the near one, holds the near part of
+/// the view. See docs/sun-detail.md.
+pub const SUN_DETAIL: u32 = 1 << 13;
 /// Occlusion held in a material's relief map darkens the light that
 /// reaches it indirectly and the environment it reflects.
 pub const OCCLUSION_MAPS: u32 = 1 << 16;
@@ -39,9 +44,12 @@ pub const EYES: u32 = 1 << 20;
 pub const LAYER_BLEND: u32 = 1 << 21;
 /// Skin reads its scattering share and cavity from a relief map.
 pub const SKIN_MAPS: u32 = 1 << 22;
+/// Normal maps and anisotropy turn in the tangent frame a model's vertices
+/// carry, where they carry one, instead of one built from screen gradients.
+pub const VERTEX_TANGENTS: u32 = 1 << 23;
 /// Material features the forward program reads from `shading.x`.
 #[cfg(test)]
-pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES | LAYER_BLEND | SKIN_MAPS;
+pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES | LAYER_BLEND | SKIN_MAPS | VERTEX_TANGENTS;
 /// Parallax search steps, fewest (seen head on) and most (at a grazing
 /// angle), then steps towards the sun for self-shadowing. Match main.wgsl.
 pub const PARALLAX_STEPS: [u32; 3] = [8, 32, 8];
@@ -65,6 +73,8 @@ pub struct Overrides {
     pub local_soft_shadows: Option<bool>,
     pub area_lights: Option<bool>,
     pub local_shadow_maps: Option<bool>,
+    pub light_profiles: Option<bool>,
+    pub sun_detail: Option<bool>,
     pub occlusion_maps: Option<bool>,
     pub parallax: Option<bool>,
     pub anisotropy: Option<bool>,
@@ -72,6 +82,7 @@ pub struct Overrides {
     pub eyes: Option<bool>,
     pub layer_blend: Option<bool>,
     pub skin_maps: Option<bool>,
+    pub vertex_tangents: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +158,12 @@ impl Quality {
         if request.local_shadow_maps.unwrap_or(true) {
             features |= LOCAL_MAPS;
         }
+        if request.light_profiles.unwrap_or(true) {
+            features |= LIGHT_PROFILES;
+        }
+        if request.sun_detail.unwrap_or(true) {
+            features |= SUN_DETAIL;
+        }
         for (asked, feature) in [
             (request.occlusion_maps, OCCLUSION_MAPS),
             (request.parallax, PARALLAX),
@@ -155,6 +172,7 @@ impl Quality {
             (request.eyes, EYES),
             (request.layer_blend, LAYER_BLEND),
             (request.skin_maps, SKIN_MAPS),
+            (request.vertex_tangents, VERTEX_TANGENTS),
         ] {
             if asked.unwrap_or(true) {
                 features |= feature;
@@ -178,7 +196,8 @@ impl Quality {
             (3., 4., 0.18)
         };
         let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
-        let cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        let mut cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        cascades.detail = features & SUN_DETAIL != 0;
         Self {
             cascades,
             features,
@@ -228,8 +247,12 @@ impl Quality {
                 "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},
                 "maxSearchTexels":16,"appliesTo":"mapped local lights with a source"},
             "areaLights":{"enabled":self.has(AREA_LIGHTS),"diffuse":"exact polygon and line irradiance clipped to the surface's horizon",
-                "specular":"representative point with energy normalization","appliesTo":"rect and tube sources; points at their centre when off"},
+                "specular":"linearly transformed cosines fitted to the engine's lobe; spheres keep a representative point","appliesTo":"rect and tube sources; points at their centre when off"},
             "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
+            "lightProfiles":{"enabled":self.has(LIGHT_PROFILES),"taps":if self.has(LIGHT_PROFILES){1}else{0},
+                "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
+            "sunDetail":{"enabled":self.has(SUN_DETAIL),"widthM":crate::cascades::DETAIL_WIDTH,
+                "appliesTo":"sunlit surfaces near the camera, inside the detail cascade; the near cascade when off"},
             "occlusionMaps":{"enabled":self.has(OCCLUSION_MAPS),"appliesTo":"indirect light and environment reflections of materials with a relief map"},
             "parallax":self.parallax(),
             "anisotropy":{"enabled":self.has(ANISOTROPY),"lights":["sun","local","environment"],
@@ -239,7 +262,9 @@ impl Quality {
             "eyes":{"enabled":self.has(EYES),"appliesTo":"eye family surfaces: cornea refraction, iris depth, limbus and cornea highlight"},
             "layerBlend":{"enabled":self.has(LAYER_BLEND),"channels":["color","normal","roughness","metalness"],
                 "appliesTo":"materials with a second layer, placed by their relief map's mask and height"},
-            "skinMaps":{"enabled":self.has(SKIN_MAPS),"channels":["scattering","cavity"],"appliesTo":"skin with a relief map"}})
+            "skinMaps":{"enabled":self.has(SKIN_MAPS),"channels":["scattering","cavity"],"appliesTo":"skin with a relief map"},
+            "vertexTangents":{"enabled":self.has(VERTEX_TANGENTS),"bytesPerVertex":std::mem::size_of::<art::visual::ModelVertex>(),
+                "appliesTo":"normal maps and anisotropy of models whose vertices carry a tangent; screen gradients elsewhere"}})
     }
     fn parallax(&self) -> Value {
         let compact = self.compact;
@@ -273,7 +298,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | MATERIAL_DEPTH, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | MATERIAL_DEPTH, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -317,12 +342,18 @@ mod tests {
         // Local soft shadows follow the sun: standard and film only.
         assert!(standard.has(LOCAL_SOFT) && film.has(LOCAL_SOFT) && !compact.has(LOCAL_SOFT));
         assert_eq!((standard.local_taps(), film.local_taps()), ([8, 12], [16, 24]));
-        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false})).unwrap();
+        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false,"lightProfiles":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && q.has(SOFT_SHADOWS));
+        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && !q.has(LIGHT_PROFILES) && q.has(SOFT_SHADOWS));
+        assert_eq!(q.report()["lightProfiles"]["taps"], 0);
         assert_eq!(q.report()["localSoftShadows"]["comparisonTaps"], 4);
         assert_eq!(compact.report()["localSoftShadows"]["comparisonTaps"], 1);
-        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS));
+        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS) && compact.has(LIGHT_PROFILES));
+        // The detail cascade is on in every profile and follows its switch.
+        assert!(standard.cascades.detail && compact.cascades.detail && film.cascades.detail);
+        let coarse: Overrides = serde_json::from_value(json!({"sunDetail":false})).unwrap();
+        let q = Quality::new(true, false, &coarse, 480.);
+        assert!(!q.has(SUN_DETAIL) && !q.cascades.detail && q.report()["sunDetail"]["enabled"] == false);
     }
     #[test]
     fn material_depth_is_on_in_every_profile_and_each_part_switches_off_alone() {
@@ -333,7 +364,7 @@ mod tests {
         assert_eq!(standard.report()["parallax"]["method"], "occlusion");
         assert_eq!(standard.report()["parallax"]["steps"], json!([8, 32]));
         assert_eq!((compact.report()["parallax"]["method"].as_str(), compact.report()["parallax"]["shadowSteps"].as_u64()), (Some("offset"), Some(0)));
-        for (key, feature) in [("occlusionMaps", OCCLUSION_MAPS), ("parallax", PARALLAX), ("anisotropy", ANISOTROPY), ("decalMaps", DECAL_MAPS), ("eyes", EYES), ("layerBlend", LAYER_BLEND), ("skinMaps", SKIN_MAPS)] {
+        for (key, feature) in [("occlusionMaps", OCCLUSION_MAPS), ("parallax", PARALLAX), ("anisotropy", ANISOTROPY), ("decalMaps", DECAL_MAPS), ("eyes", EYES), ("layerBlend", LAYER_BLEND), ("skinMaps", SKIN_MAPS), ("vertexTangents", VERTEX_TANGENTS)] {
             let off: Overrides = serde_json::from_value(json!({key:false})).unwrap();
             let q = Quality::new(false, false, &off, 720.);
             assert_eq!(q.features, standard.features & !feature, "{key}");
@@ -341,7 +372,7 @@ mod tests {
         }
         // The forward program reads the same bits and steps.
         let shader = include_str!("shaders/main.wgsl");
-        for (name, bit) in [("OCCLUSION_MAPS", OCCLUSION_MAPS), ("PARALLAX", PARALLAX), ("ANISOTROPY", ANISOTROPY), ("EYES", EYES), ("LAYER_BLEND", LAYER_BLEND), ("SKIN_MAPS", SKIN_MAPS)] {
+        for (name, bit) in [("OCCLUSION_MAPS", OCCLUSION_MAPS), ("PARALLAX", PARALLAX), ("ANISOTROPY", ANISOTROPY), ("EYES", EYES), ("LAYER_BLEND", LAYER_BLEND), ("SKIN_MAPS", SKIN_MAPS), ("VERTEX_TANGENTS", VERTEX_TANGENTS)] {
             assert!(shader.contains(&format!("const SHADE_{name}={bit}u;")), "{name}");
         }
         let [few, many, shadow] = PARALLAX_STEPS;

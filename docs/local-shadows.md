@@ -26,6 +26,8 @@ The [complete project](../tests/fixtures/shadows.psy) uses the `scene` helper, a
 
 A rectangle faces along the entity's local −Z, with its width along local X and its height along local Y. Only its front lights anything. Its lit side carries the flux of a point light of the same lumens, so straight below it the floor receives about four times what a point gives there, and nothing behind it. A tube lies along local X and sends the light of a point of the same lumens evenly from its length. The light's `radius` must exceed the source's reach (a sphere's radius, half a rectangle's diagonal, or half a tube's length plus its radius), and a rectangle or tube cannot also be a `spot`. Validation reports a `light.source` issue. In an edit, `source: null` removes the source. Interpolation blends two sources of the same kind and steps between kinds.
 
+A spot can also take its distribution from an IES file or project an image: see [light profiles](light-profiles.md).
+
 Every lamp, area lights included, is found through the same [light clusters](lighting-depth.md#light-clusters) and shades in the same walk, so area shapes reach plain surfaces, skin, hair, clear coats and glass alike. A mapped rectangle draws the five faces in front of it and skips the one behind its back.
 
 ## Shadow atlas

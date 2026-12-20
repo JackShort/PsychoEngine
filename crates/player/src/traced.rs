@@ -95,6 +95,18 @@ pub struct Mesh {
     pub millis: f64,
     pub cooked: usize,
     pub covered: BTreeSet<u32>,
+    /// Each model's rows within `rows`, and each placement in the order of
+    /// the instance tree's input: what hardware ray queries rebuild the
+    /// same scene from (ray_query.rs).
+    pub shapes: Vec<(usize, usize)>,
+    pub placed: Vec<Placed>,
+}
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct Placed {
+    pub shape: usize,
+    pub world: Mat4,
+    pub tint: Vec3,
+    pub emission: f32,
 }
 /// Lay out `parts` from absolute row `base`: the instance tree, then
 /// every model tree with its escapes rebased.
@@ -121,7 +133,8 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
         for m in &part.models {
             let mut rows = m.rows.clone();
             trace::rebase(&mut rows, at);
-            first.push((at, at + rows.len() as u32, m.bounds()));
+            first.push((at, at + rows.len() as u32, m.bounds(), mesh.shapes.len()));
+            mesh.shapes.push(((at - base) as usize, (at - base) as usize + rows.len()));
             at += rows.len() as u32;
             body.extend(rows);
             mesh.models += 1;
@@ -134,10 +147,15 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
         .zip(&models)
         .flat_map(|(part, first)| {
             part.instances.iter().map(move |i| {
-                let (model, end, bounds) = first[i.model];
+                let (model, end, bounds, _) = first[i.model];
                 Placement { world: i.world, bounds: bounds.transform(i.world), model, end, tint: i.tint, emission: i.emission, tag: i.tag }
             })
         })
+        .collect();
+    mesh.placed = parts
+        .iter()
+        .zip(&models)
+        .flat_map(|(part, first)| part.instances.iter().map(move |i| Placed { shape: first[i.model].3, world: i.world, tint: i.tint, emission: i.emission }))
         .collect();
     let top = trace::instances(&placements, base);
     debug_assert_eq!(top.len(), tree);
@@ -231,6 +249,37 @@ mod tests {
         assert!(side.tag == 2002 && side.emission == 2. && (side.albedo.x - 0.4).abs() < 2e-3);
         assert!(trace::trace(&rows, first, end, vec3(0., 0.5, 0.), Vec3::Y, 1e-3, 50.).is_none());
         assert_eq!(summary(&mesh, mesh.rows.len(), mesh.rows.len(), false, None)["bytes"], mesh.rows.len() * 48);
+    }
+
+    #[test]
+    fn shapes_and_placements_rebuild_the_same_scene() {
+        // What ray_query.rs reads: each model's rows hold its triangles in
+        // whole leaves, and each placement names its model and transform.
+        let mut a = Library::new(1000);
+        let red = a.model(&cube(vec3(0.8, 0.1, 0.1)), None).unwrap();
+        assert!(a.place(red, Mat4::from_translation(vec3(0., 0.5, -4.)), Vec3::ONE, 0., 1));
+        let mut b = Library::new(1000);
+        let blue = b.model(&cube(vec3(0.1, 0.1, 0.8)), None).unwrap();
+        let world = Mat4::from_scale_rotation_translation(vec3(2., 1., 2.), art::Quat::from_rotation_y(0.4), vec3(6., 0.5, 0.));
+        assert!(b.place(blue, world, vec3(0.5, 1., 1.), 2., 2));
+        assert!(b.place(blue, Mat4::IDENTITY, Vec3::ONE, 0., 3));
+        let mesh = assemble(&[&a, &b], 8192);
+        assert_eq!(mesh.shapes.len(), 2);
+        let mut triangles = 0;
+        for &(start, end) in &mesh.shapes {
+            let mut j = start;
+            while j < end {
+                let count = mesh.rows[j][7] as usize;
+                triangles += count;
+                j += 1 + count;
+            }
+            assert_eq!(j, end);
+        }
+        assert_eq!(triangles, mesh.triangles);
+        let placed: Vec<_> = mesh.placed.iter().map(|p| (p.shape, p.emission)).collect();
+        assert_eq!(placed, vec![(0, 0.), (1, 2.), (1, 0.)]);
+        assert_eq!(mesh.placed[1].world, world);
+        assert_eq!(mesh.placed[1].tint, vec3(0.5, 1., 1.));
     }
 
     #[test]

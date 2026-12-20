@@ -204,6 +204,59 @@ fn a_virtual_colour_map_carries_its_relief_map_into_tiles_of_the_same_grid() {
 }
 
 #[test]
+fn a_second_layers_mask_streams_under_a_virtual_colour_map_in_the_colours_tiles() {
+    let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));
+        let mut out = vec![];
+        image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    };
+    let colour = png(1024, &|x, y| [(x / 4) as u8, (y / 4) as u8, 90, 255]);
+    // Moss bands across y, a different phase in each 128-texel column, so a
+    // tile read from the wrong place shows.
+    let cover = |x: u32, y: u32| 0.5 + 0.5 * (std::f32::consts::TAU * (y as f32 + (x / 128) as f32 * 9.) / 64.).sin();
+    let mask = RgbaImage::from_fn(1024, 1024, |x, y| Rgba([(cover(x, y) * 255.).round() as u8, 0, 0, 255]));
+    let mut source = Source::default();
+    let settings = json!({"textureEdge":1024,"virtual":true});
+    let (map, fallback) = maps::load(&mut source, &settings, "wall", |s| {
+        let data = surfaces::Maps { color: Some(s.decode(&colour)?), ..Default::default() };
+        let moss = surfaces::Maps { color: Some(RgbaImage::from_pixel(64, 64, Rgba([40, 120, 30, 255]))), ..Default::default() };
+        let layer = maps::Second { maps: moss, roughness: 0.9, metallic: 0., mask: mask.clone(), height: None, sharpness: 0.5 };
+        Ok(maps::Textures { data, layer: Some(layer), ..Default::default() })
+    })
+    .unwrap();
+    map.cook(&mut source, Finish::default(), &settings, "wall", fallback).unwrap();
+    // Colour, relief and the second layer. The layer keeps its arrays.
+    let maps = source.maps;
+    assert_eq!(maps.len(), 3);
+    assert!(material::tiled::stream_pages(&maps[2]).unwrap().is_empty());
+    let relief = material::tiled::stream_pages(&maps[1]).unwrap();
+    let colours = material::tiled::stream_pages(&maps[0]).unwrap();
+    assert_eq!(colours.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>(), relief.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>());
+    // Each finest tile's green holds the square root of the mask at its own
+    // texels, as relief::texel stores it, within JPEG error.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let mut checked = 0;
+    for page in relief.iter().filter(|p| p.level == 0) {
+        for i in [0, page.count() - 1] {
+            let (color, _) = page.decode(i).unwrap();
+            let (tx, ty) = (page.x * page.side + i % page.side, page.y * page.side + i / page.side);
+            let mut worst = 0f32;
+            for y in BORDER..BORDER + TILE {
+                for x in BORDER..BORDER + TILE {
+                    let want = cover(tx * TILE + x - BORDER, ty * TILE + y - BORDER).sqrt() * 255.;
+                    let got = color[((y * SLOT + x) * 4 + 1) as usize] as f32;
+                    worst = worst.max((got - want).abs());
+                }
+            }
+            assert!(worst <= 14., "tile {tx},{ty}: mask differs by {worst}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 8);
+}
+
+#[test]
 fn virtual_cutouts_keep_their_covered_area_and_emissive_maps_follow_their_colour() {
     let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
         let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));

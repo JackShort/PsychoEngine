@@ -1,7 +1,8 @@
 // Material depth: relief maps (occlusion and parallax), anisotropy and the
-// eye family, and a second layer, each drawn on and with that one feature
-// off, in the shading fixture's detail row, and with the features they
-// meet: virtual tiles, area lights and traced reflections. Readings come from linear debug views. Run by
+// eye family, a second layer, skin maps and vertex tangents, each drawn on
+// and with that one feature off, in the shading fixture's detail row, and
+// with the features they meet: virtual tiles, area lights and traced
+// reflections. Readings come from linear debug views. Run by
 // tests/shading.mjs after its stages.
 import {strict as check} from 'node:assert'
 import {fixture} from './harness.mjs'
@@ -128,6 +129,49 @@ function disc(shot,box,camera,centre,radius,shrink=.92){
   const [cx,cy]=project(camera,centre),[ex]=project(camera,[centre[0]+radius,centre[1],centre[2]])
   return circle(shot,box,cx,cy,Math.abs(ex-cx)*shrink)
 }
+// Mean absolute step to the right and downward neighbours, over the mean,
+// for pixels whose neighbours the mask also keeps: how much a picture
+// changes from pixel to pixel, which edges between flat-shaded faces raise.
+function steps(shot,name,keep){
+  const px=shot.pixels[name]
+  let step=0,sum=0
+  for(let i=0;i<shot.w*shot.h;i++){
+    if(!keep(i)||i%shot.w===shot.w-1||!keep(i+1)||!keep(i+shot.w))continue
+    step+=Math.abs(luma(px,i+1)-luma(px,i))+Math.abs(luma(px,i+shot.w)-luma(px,i));sum+=2*luma(px,i)
+  }
+  return step/sum
+}
+// Where the ray through a pixel of a shot meets a sphere, as the unit
+// normal there, or null if it misses.
+function sphereNormal(shot,box,camera,centre,radius,i){
+  const sub=(a,b)=>a.map((v,k)=>v-b[k]),dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+  const unit=a=>a.map(v=>v/Math.hypot(...a))
+  const dir=unit(sub(camera.target,camera.eye)),right=unit(cross(dir,[0,1,0])),up=cross(right,dir)
+  const t=Math.tan(camera.fov*Math.PI/360)
+  const fx=box[0]+((i%shot.w)+.5)/shot.w*(box[2]-box[0]),fy=box[1]+(Math.floor(i/shot.w)+.5)/shot.h*(box[3]-box[1])
+  const ray=unit(dir.map((d,k)=>d+right[k]*(fx-.5)*2*t*aspect+up[k]*(.5-fy)*2*t))
+  const o=sub(camera.eye,centre),b=dot(o,ray),c=dot(o,o)-radius*radius
+  if(b*b-c<0)return null
+  const hit=-b-Math.sqrt(b*b-c)
+  return unit(o.map((v,k)=>v+ray[k]*hit))
+}
+// Angles in degrees between the shading normal a debug view 5 shot holds
+// and `expect(normal)` of the true sphere under each pixel the mask keeps:
+// their mean and the 95th percentile.
+function normalError(shot,name,box,camera,centre,keep,expect){
+  const px=shot.pixels[name],angles=[]
+  for(let i=0;i<shot.w*shot.h;i++){
+    if(!keep(i))continue
+    const n=sphereNormal(shot,box,camera,centre,.6,i)
+    if(!n)continue
+    const m=[0,1,2].map(k=>2*px[3*i+k]-1),e=expect(n)
+    const c=(m[0]*e[0]+m[1]*e[1]+m[2]*e[2])/(Math.hypot(...m)*Math.hypot(...e))
+    angles.push(Math.acos(Math.max(-1,Math.min(1,c)))*180/Math.PI)
+  }
+  angles.sort((a,b)=>a-b)
+  return {mean:angles.reduce((a,b)=>a+b,0)/angles.length,p95:angles[Math.floor(.95*(angles.length-1))]}
+}
 // A circle of the frame, centre and radius in fractions of its width.
 function circle(shot,box,cx,cy,r){
   return i=>{
@@ -243,6 +287,37 @@ export async function material(root,content,compact){
       environment:diff(envShot,lower(envShot,envView,66)),
       report:{on:sunShot.report.on.anisotropy,off:sunShot.report.off.anisotropy,area:areaShot.report.on.areaLights},
     }
+    // Vertex tangents, on spheres of 8 rings and 16 spokes. Screen gradients
+    // give each triangle a frame of its own, which steps at its edges. The
+    // brushed one is compared with the dense sphere in the same view, and
+    // the tilted ones with where the true sphere's normal would tilt.
+    {
+      const flat={shading:{vertexTangents:false}}
+      const coarseView=sphere(69,{sun:[0,.45,1]})
+      const coarse=await grab(page,{},{on:coarseView,off:{...coarseView,...flat}},sb)
+      const inner=disc(coarse,sb,coarseView,[69,1,0],.6,.85)
+      const dense=sunShot.pixels.on,scale=mean(sunShot,'on',luma,inner)
+      const fromDense=name=>mean(coarse,name,(px,i)=>Math.abs(luma(px,i)-luma(dense,i)),inner)/scale
+      const tiltView=x=>({eye:[x,1,2.6],target:[x,1,0],fov:35,debug:5})
+      const [uView,vView]=[tiltView(95),tiltView(98)]
+      const u=await grab(page,{},{on:uView,off:{...uView,...flat}},sb)
+      const v=await grab(page,{},{on:vView,off:{...vView,...flat}},sb)
+      const d=(Math.round(128+127*.35)-128)/127,lift=Math.sqrt(1-d*d)
+      const tilt=(n,a)=>{const l=Math.hypot(...a);return n.map((x,k)=>x*lift+a[k]/l*d)}
+      // The sphere's +U runs east around +Y, and its +V south from the pole.
+      // A map's green tilts up the image, north, as glTF has it.
+      const east=n=>tilt(n,[n[2],0,-n[0]]),south=n=>tilt(n,[n[0]*n[1],n[1]*n[1]-1,n[2]*n[1]])
+      const north=n=>tilt(n,[-n[0]*n[1],1-n[1]*n[1],-n[2]*n[1]])
+      const uBall=disc(u,sb,uView,[95,1,0],.6,.85),vBall=disc(v,sb,vView,[98,1,0],.6,.85)
+      out.tangents={
+        brushed:{fromDense:{on:fromDense('on'),off:fromDense('off')},
+          steps:{on:steps(coarse,'on',inner),off:steps(coarse,'off',inner),dense:steps(sunShot,'on',inner)}},
+        tilt:{on:normalError(u,'on',sb,uView,[95,1,0],uBall,east),off:normalError(u,'off',sb,uView,[95,1,0],uBall,east)},
+        green:{south:{on:normalError(v,'on',sb,vView,[98,1,0],vBall,south).mean,off:normalError(v,'off',sb,vView,[98,1,0],vBall,south).mean},
+          north:{on:normalError(v,'on',sb,vView,[98,1,0],vBall,north).mean,off:normalError(v,'off',sb,vView,[98,1,0],vBall,north).mean}},
+        report:{on:coarse.report.on.vertexTangents,off:coarse.report.off.vertexTangents},
+      }
+    }
     // Eye: the iris through the cornea, and the cornea's own highlight.
     const eyeView={eye:[80.5,1.1,1.6],target:[80,1,0],fov:30,sun:[-.3,.17,.94]}
     const eb=[.3,.15,.7,.85]
@@ -284,10 +359,10 @@ export async function material(root,content,compact){
   },{root,client:content,content,width:960,height:540,compact})
   return out
 }
-function verify({virtual,relief,layer,skin,anisotropy,eye},compact){
+function verify({virtual,relief,layer,skin,anisotropy,tangents,eye},compact){
   const ratio=(a,b)=>a/b
   console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},layer:{...layer,report:undefined},skin:{...skin,report:undefined},
-    anisotropy:{...anisotropy,report:undefined},eye:{...eye,report:undefined,traced:{...eye.traced,report:undefined}}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
+    anisotropy:{...anisotropy,report:undefined},tangents:{...tangents,report:undefined},eye:{...eye,report:undefined,traced:{...eye.traced,report:undefined}}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
   check(virtual.moved>(compact?.03:.07),'Parallax must move a streamed material\'s texture')
   check.equal(virtual.method,compact?'offset':'occlusion')
   if(!compact){
@@ -327,6 +402,14 @@ function verify({virtual,relief,layer,skin,anisotropy,eye},compact){
   check(anisotropy.area.on.ratio>1.5*anisotropy.area.off.ratio,'An anisotropic highlight must stretch under a panel light')
   for(const light of ['lamp','area'])check(anisotropy[light].energy>.8&&anisotropy[light].energy<1.25,
     'Anisotropy must keep the energy of the '+light+'\'s highlight')
+  check.equal(tangents.report.on.enabled,true)
+  check.equal(tangents.report.off.enabled,false)
+  check.equal(tangents.report.on.bytesPerVertex,44)
+  check(tangents.tilt.on.mean<3&&tangents.tilt.on.p95<5,'A normal map must turn in the vertex tangent frame, smooth across faces')
+  check(tangents.tilt.on.mean<.5*tangents.tilt.off.mean,'The vertex frame must follow a coarse sphere closer than screen gradients')
+  check(tangents.green.north.on<3&&tangents.green.north.off<3,'A normal map\'s green must tilt up the image in either frame')
+  check(tangents.brushed.fromDense.on<.7*tangents.brushed.fromDense.off,'A coarse brushed sphere must look more like a dense one with vertex tangents')
+  check(tangents.brushed.steps.on<tangents.brushed.steps.off,'Vertex tangents must smooth the steps between a coarse sphere\'s faces')
   check.equal(eye.report.on.enabled,true)
   check.equal(eye.report.off.enabled,false)
   check(ratio(eye.pupil.on,eye.pupil.off)>1.02,'The cornea must magnify the iris and its pupil')

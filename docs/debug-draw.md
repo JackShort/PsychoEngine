@@ -62,7 +62,7 @@ pe export . --output dist/web --debug-draw
 
 or, for a session, `export.web` with `"debugDraw": true`. This writes `"debugDraw": true` into the export's manifest, and the web runtime reads that flag when it creates the renderer. Only the two manifest copies differ from an export without the flag. The game files and the build ID are the same. Exporting again to the same directory without the flag removes it.
 
-**Previews.** `render.capture` accepts `"debugDraw": true` for a single still. It is off by default, so existing captures and evidence are unchanged.
+**Previews.** `render.capture` accepts `"debugDraw": true` for a single still. It is off by default, so existing captures and records are unchanged.
 
 ## What it cannot affect
 

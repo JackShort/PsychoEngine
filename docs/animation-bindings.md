@@ -200,7 +200,7 @@ python3 -B tests/plugin_joints.py --engine target/release/engine --client target
 python3 -B tests/plugin_ensemble.py --engine target/release/engine --client target/client --browser
 ```
 
-The test prepares a local skinned character and a socket using public operations, binds two placements under a moving body, compiles the SDK in C11 and a Rust Wasm guest, then exercises step, seek and snapshot restore. The guest also checks a missing entity, primitive, unbound model, mismatched mesh, unknown part and absent index. A required-joint error halts at the prior digest. Browser diagnostics read submitted joint transforms before and after detail pages arrive. Evidence defaults to `target/bones-proof`. Set `POSE_PROOF` to choose another path.
+The test prepares a local skinned character and a socket using public operations, binds two placements under a moving body, compiles the SDK in C11 and a Rust Wasm guest, then exercises step, seek and snapshot restore. The guest also checks a missing entity, primitive, unbound model, mismatched mesh, unknown part and absent index. A required-joint error halts at the prior digest. Browser diagnostics read submitted joint transforms before and after detail pages arrive. Reports default to `target/bones-proof`. Set `POSE_PROOF` to choose another path.
 
 The December 16 read-only trial matched 129 recorded native/Wasm states. Each of Standard and Compact captured thirteen ticks. On the local GPU, measured joint translations and all sixteen entries of both socket matrices agreed exactly with the guest. The acceptance threshold is 0.00002 in world matrix components.
 
@@ -226,7 +226,7 @@ On December 16 the build 175 export and optimized build 176 matched the same tic
 
 An ACT1 registration retains four ground contact points per controller slot. A cached prior pose supplies those points when available. On a miss the host samples just the eight walking leg keys or the four hoof transforms. It uses the same terrain, contact correction and clip interpolation as a full pose. A rider uses the mount's ground support. The next read can request any joint. There is no read count threshold, visibility filter or lower detail pose in the simulation.
 
-[Paired development-build evidence](evidence/act1-passive.json) covers 200 humanoids and 40 mounts on Apple M2 Max. The Node 24.24 test alternated four players in process, rotating the first player at each tick and reversing the order after a reset. Each player warmed for 45 ticks, then measured 300 single-step calls per order. Each cell below is the median of 600 paired costs for registering the same two animation assets, in milliseconds. Each guest and behavior remained fixed within a pair. The machine was running concurrent workloads. Both runs are included to show timing variation.
+Paired development-build measurements cover 200 humanoids and 40 mounts on Apple M2 Max. The Node 24.24 test alternated four players in process, rotating the first player at each tick and reversing the order after a reset. Each player warmed for 45 ticks, then measured 300 single-step calls per order. Each cell below is the median of 600 paired costs for registering the same two animation assets, in milliseconds. Each guest and behavior remained fixed within a pair. The machine was running concurrent workloads. Both runs are included to show timing variation.
 
 | Guest workload | Before | After | Repeat before | Repeat after |
 | --- | ---: | ---: | ---: | ---: |

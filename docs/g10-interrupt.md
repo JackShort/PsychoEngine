@@ -4,7 +4,7 @@ This test follows a rider while detail is unavailable, including a delayed page 
 
 ## Run the checks
 
-Use Node 24, Playwright and the same WebGPU setup as [the original motion sweep](motion-sweep.md). Set `APP` to the exported `app-<build>` directory alongside `index.html`. Use fresh output directories outside the app. The first command checks the mask calculation, two synthetic temporal cases and a moving sentinel on the CPU. The last one reads only local evidence.
+Use Node 24, Playwright and the same WebGPU setup as [the original motion sweep](motion-sweep.md). Set `APP` to the exported `app-<build>` directory alongside `index.html`. Use fresh output directories outside the app. The first command checks the mask calculation, two synthetic temporal cases and a moving sentinel on the CPU. The last one reads only the local results.
 
 ```sh
 node tests/g10-raster-test.mjs
@@ -36,7 +36,7 @@ node tests/g10-evidence.mjs --repeat --worker --controls --motion --handoff \
   target/g10-compact-1 target/g10-compact-2 target/g10-compact-regions target/g10-compact-worker \
   target/g10-standard-control target/g10-standard-motion \
   target/g10-compact-control target/g10-compact-motion \
-  target/g10-standard-handoff target/g10-compact-handoff > target/g10-evidence.json
+  target/g10-standard-handoff target/g10-compact-handoff > target/g10-report.json
 ```
 
 The sweep and region tests instantiate the exported `Game` and `Renderer` on an otherwise empty page. The fixture loads the profile's material maps and rigs before drawing. Every file digest in the manifest, including declared compressed variants, is checked before and after the run. The Node reference executes the exported simulation without a renderer. Agreement here compares separate headless and presented runs of the same WebAssembly. Use the worker test below to cover the public entry point and its own streaming schedule.
@@ -98,7 +98,7 @@ No pass is a frame-rate benchmark. The explicit waits, audits, image readbacks, 
 
 ## Measured route on the sealed export
 
-[The combined record](evidence/g10-interrupt.json) covers Four Banners build `5571c7aadb0b7690e9a5` in Chromium 147.0.7727.15 on WebGPU with the Apple Metal backend. Each profile ran twice in separate browser launches. The 195 file representations passed verification. The non-temporal records, including every draw audit, projected masks as counts, pair measurements, cameras and recording receipts, hashed identically across repeats of each profile. The HDR readbacks had small changes in some input samples. Peak changes and the number of output samples over threshold were the same on both runs.
+The measurements cover Four Banners build `5571c7aadb0b7690e9a5` in Chromium 147.0.7727.15 on WebGPU with the Apple Metal backend. Each profile ran twice in separate browser launches. The 195 file representations passed verification. The non-temporal records, including every draw audit, projected masks as counts, pair measurements, cameras and recording receipts, hashed identically across repeats of each profile. The HDR readbacks had small changes in some input samples. Peak changes and the number of output samples over threshold were the same on both runs.
 
 | Measurement per sweep | Standard | Compact |
 |---|---:|---:|
@@ -133,7 +133,7 @@ A separate no-jitter replay retained zero input residuals on both profiles. The 
 
 The continuous camera tests compared 112 consecutive history links per profile, 146,800,640 bytes each. All matched the previous output exactly. The longest candidate following a motion vector was three frames for a cast pixel, two for the arcade and four for other geometry on both profiles. No projected candidate lasted five frames. At fixed screen addresses one Standard candidate lasted five frames. Compact had none. The Standard candidate at (238, 49) began when ID 2029 disappeared at tick 246.
 
-The resident control reproduced that address exactly on ticks 246–250 on both profiles. Its current input, output and foreground ID agreed with the interrupted run on every sample. The actual motion-compensated history coordinate lay 2.55 to 3.12 pixels away. The fixed-address screen test remains a recorded residual, but it gives no evidence of a ghost caused by the delayed page.
+The resident control reproduced that address exactly on ticks 246–250 on both profiles. Its current input, output and foreground ID agreed with the interrupted run on every sample. The actual motion-compensated history coordinate lay 2.55 to 3.12 pixels away. The fixed-address screen test remains a recorded residual, but it does not indicate a ghost caused by the delayed page.
 
 | Paired uninterrupted flights | Standard | Compact |
 |---|---:|---:|
@@ -162,4 +162,4 @@ The static five-pixel tree misses include 35 centers on bark per profile. All th
 
 In the public 960 × 600 observer tests the worker made one arcade request per profile. The last waiting observation reported 26 Standard or 22 Compact substitutions. A later observation showed the page resident and no substitutions. Public HUD snapshots matched the headless observer at ticks 92 and 110 on Standard and 53 and 117 on Compact. These are observed snapshot ticks, independent of the statistics frame cadence.
 
-The structural, attachment, history and simulation gates passed. The stricter silhouette, current-input and fixed-address five-frame tests retained differences. The evidence supports coverage of every required region and stable output in the sampled holds. It does not support pixel-identical fallback geometry or a general absence of artifacts.
+The structural, attachment, history and simulation gates passed. The stricter silhouette, current-input and fixed-address five-frame tests retained differences. The measurements support coverage of every required region and stable output in the sampled holds. They do not support pixel-identical fallback geometry or a general absence of artifacts.

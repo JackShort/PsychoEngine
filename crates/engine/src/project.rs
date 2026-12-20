@@ -145,6 +145,8 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
             if let Some(pcm)=asset.settings.get("pcm"){meta["pcm"]=pcm.clone()}
             meta
         }else if poses && asset.format=="actor"{serde_json::json!({"actor":asset.settings["actor"]})}
+        // The player builds its light profile texture from the raster.
+        else if asset.format=="profile"{serde_json::json!({"profile":asset.settings["profile"]})}
         else if let Some(m)=asset.settings.get("motion"){serde_json::json!({"motion":m})}else{Value::Null};
         if let Some(data)=binding{asset.settings[world::plugins::simulation::bones::asset::FIELD]=data;}
     }

@@ -108,13 +108,74 @@ The standard and clearcoat families take it. Following the extension, roughness 
 
 ### Limits
 
-Meshes carry no tangents. The direction follows the texture's U and V as they change across each triangle, so on a coarse curved mesh a strongly anisotropic highlight steps at triangle edges. A UV sphere of 48 rings by 96 segments shows faint steps at strength 0.9; denser meshes and lower strengths show fewer. Skin, hair, glass, fabric and foliage ignore anisotropy.
+A model draws the direction in its vertex tangent frame (see [Vertex tangents](#vertex-tangents)), so it turns smoothly across triangles. A model without tangents, such as a package written before them, takes the direction from how U and V change across each triangle, and on a coarse curved mesh a strongly anisotropic highlight steps at triangle edges. Skin, hair, glass, fabric and foliage ignore anisotropy.
 
-A smooth direction needs a tangent per vertex; no derivative of the existing vertex data gives one, because the texture's U and V change at a constant rate across each triangle. What it needs:
+## Vertex tangents
 
-- **Data.** A unit tangent in the plane of the normal and a handedness sign, in the MikkTSpace convention: glTF `TANGENT` where the file has it, otherwise generated from the UVs at import, before welding and simplification.
-- **Room.** The 40-byte vertex has 12 bytes a rigid piece never reads (`joints` and `weights`: a rigid instance skips skinning), enough for an octahedral tangent as two 16-bit values and a sign. Grooms already reuse `joints` on hair cards, and a skinned piece needs both fields, so a tangent for every piece needs the vertex to grow to 44 bytes with one packed 32-bit tangent. Either is a change to the vertex format and to every cooker that writes it.
-- **Shader.** The vertex stage turns the tangent by the instance's matrix, or the skin's, and passes it on in one more varying. The detailed program then builds the direction from the tangent and `sign × cross(normal, tangent)` in place of the per-triangle U and V. The plain and living programs need not read it.
+Normal maps and anisotropy turn in a tangent frame: the unit tangent along the texture's +U and the bitangent up the image, toward −V, as glTF has them. A map's red tilts the normal along the tangent and its green along the bitangent, and an anisotropy direction or `anisotropyRotation` is read in the same frame, counter-clockwise from the tangent. Every model vertex carries the tangent and a handedness that turns `cross(normal, tangent)` into that bitangent, so the frame turns smoothly from triangle to triangle.
+
+Where the tangent comes from:
+
+- glTF `TANGENT` is kept as authored. A primitive drawn with a lightmap layout or a `KHR_texture_transform` has its tangents generated instead, because the authored ones describe other coordinates.
+- Everything else is generated when the model is stored, from its final texture coordinates: after any atlas or topology rebuild, before levels are reduced. As in MikkTSpace, each triangle's +U, laid into the plane of the vertex normal, is summed over the triangles around a corner, weighted by the angle each makes there. Corners with the same position, normal and coordinates share one sum, so a seam in colour or joints does not show. Triangles that mirror the texture sum apart, and the side with more angle sets the handedness. A vertex whose triangles have no extent in the texture gets no tangent.
+- Procedural `shape` primitives generate theirs when built.
+- Static merges and skinned rest-pose bakes turn tangents with the node, and a mirroring node turns the handedness over. Coarse levels and clustered pages keep whole vertices, so they keep the tangent; clustering needed no change.
+
+The vertex stage turns the tangent with the instance or its skin and passes it on, and the surface keeps it in the plane of the final normal, which morphs and deformation may have moved. Parallax still steps along screen gradients. Where a vertex has no tangent, a model falls back to a frame built from screen gradients, which is constant across each triangle and stretches with the texture. Scenery and terrain always use that frame. `shading.vertexTangents` in the report gives `enabled` and `bytesPerVertex`, and `shading: {vertexTangents: false}` draws models with the gradient frame.
+
+Before vertex tangents, a model's normal maps turned in a gradient frame that ran along −U and −V, because WebGPU's `dpdy` points down the screen, so a map's red tilted the normal the wrong way. Anisotropy read its direction along +U and +V, so a non-zero `anisotropyRotation` turned clockwise on the image. Models now read both as glTF defines, in either frame. Scenery's own tiles keep the old frame.
+
+### Measured
+
+The shading fixture's tangent row holds spheres of 8 rings and 16 segments. `tests/material-depth.mjs` draws each with the vertex frame and with the gradient frame, in both profiles at 960 by 540:
+
+| Reading | Vertex frame | Gradient frame |
+| --- | --- | --- |
+| Normal map tilting every normal 20° along +U: mean angle from the true sphere's tilted normal | 1.38° (95th percentile 2.99°) | 8.73° (10.96°) |
+| The same tilt along green: mean angle from a tilt up the image | 1.49° | 1.47° |
+| Brushed metal (strength 0.9, roughness 0.3): mean difference from the dense sphere's highlight in the same view, over its mean, standard | 0.063 | 0.128 |
+| The same, compact | 0.046 | 0.114 |
+| Pixel-to-pixel change across the brushed sphere, standard (dense sphere 0.029) | 0.036 | 0.044 |
+| The same, compact (dense sphere 0.023) | 0.024 | 0.031 |
+
+The vertex frame follows a coarse sphere within the 8-bit tangent's precision. The gradient frame's error is its constant frame per face and its stretch with the texture: this sphere's U spans twice the distance its V does.
+
+### Cost
+
+A vertex grows from 40 to 44 bytes: four signed bytes, the tangent's direction and its handedness. Weights and tangent share one vertex attribute as two words, because the instance takes locations 6 to 15 and a pipeline reads at most 16. The forward programs pass one more four-component varying.
+
+Measured before and after on two fixtures. Before is `main` at 1c7a6b6, its engine and client; after is this build. The shading rows author the scene as it was before its tangent row, so both builds hold the same models:
+
+| Fixture | Reading | Before | After |
+| --- | --- | --- | --- |
+| Shading | Brushed sphere package, 5,994 vertices over its two levels | 425,032 bytes | 449,008 bytes (+5.6%) |
+| Shading | Eye package | 246,930 bytes | 260,494 bytes (+5.5%) |
+| Shading | Exported model pages, raw and gzip | 766,960 and 233,985 bytes | 822,200 and 262,060 bytes |
+| Shading | GPU geometry: vertices, indices, instances, joints, morphs and cluster pool | 1,183,268 bytes | 1,238,516 bytes (+4.7%) |
+| Clustered relief | Cooked pages, raw and gzip | 3,632,368 and 1,124,910 bytes in 59 pages | 3,882,012 and 1,231,310 bytes in 61 pages |
+| Clustered relief | Resident before the eviction phase, Standard | 3,260,376 bytes in 58 pages | 3,490,216 bytes in 60 pages (+7.0%) |
+| Clustered relief | Peak geometry buffers, Standard | 14,372,336 bytes | 14,621,988 bytes (+1.7%) |
+
+A package grows by 4 bytes a vertex and keeps its indices, textures and manifest. Clustered pages fill their byte budget sooner, so the relief splits into two more pages and repeats the vertices they share, which is why it grows by a little more than its vertices do. A textured quad grows by 16 bytes.
+
+Forward pass time in milliseconds, median of the frames in each run, Apple M3 Max, Chrome 147 on Metal, 1280 by 720, the same two builds drawing the shading fixture's stages, whose spheres are models without maps. Runs alternate between the builds:
+
+| Stage | Profile | Before | After |
+| --- | --- | --- | --- |
+| Seven families | standard | 2.228 in all three runs | 2.294 to 2.359 |
+| Standard surfaces | standard | 1.638 to 1.704 | 1.704 to 1.769 |
+| Seven families | compact | 1.049 to 1.442 | 1.245 to 1.376 |
+| Standard surfaces | compact | 1.245 to 1.638 | 1.245 to 1.835 |
+
+In the standard profile every model pays 0.07 to 0.13 ms on this frame for the larger vertex and the extra varying: each run measured the after build one or two of the timer's 0.066 ms steps slower. The compact rows come from four alternating pairs; three earlier pairs changed GPU clock between runs and are left out. Their differences scatter from −0.13 to +0.33 ms, medians +0.10 and +0.03, so no compact cost stands out from the scatter. The frame itself costs nothing: the coarse brushed sphere drew 0.24 ms faster with the vertex frame than with the gradient frame in the standard profile, and 0.02 ms slower in the compact one (see [Profiles and cost](#profiles-and-cost)).
+
+### Limits
+
+- The tangent is stored in signed bytes, steps of about half a degree.
+- The atlas bake turns normal maps between flat per-triangle frames, and a model draws with the smooth vertex frame. On a strongly curved chart a baked normal map leans by the difference, at most half the angle between neighbouring faces.
+- Morph targets carry no tangent. The tangent is kept in the plane of the morphed normal, which holds where a morph bends the surface and not where it shears the texture across it.
+- Hair strands and fibres follow their flow direction, not the tangent.
+- Scenery and terrain keep the gradient frame, with a normal map's red along −U.
 
 ## Eyes
 
@@ -134,7 +195,7 @@ The texture must be centred on the iris and laid out so that U and V turn the no
 
 ## Profiles and cost
 
-Relief maps, anisotropy, eyes, the two-layer blend and skin's own maps are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
+Relief maps, anisotropy, eyes, the two-layer blend, skin's own maps and vertex tangents are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
 
 A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map in its skin branch. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p player --test material_detail` checks.
 
@@ -172,8 +233,9 @@ What each feature adds to the forward pass, as the median of twelve differences 
 | Eye, combined build | The same, its cornea now traced | +0.30 | 0.00 |
 | Two-layer blend | Layered brick tile over about half the frame | +0.11 | −0.03 |
 | Skin maps | Skin tile over about a third of the frame | +0.09 | +0.09 |
+| Vertex tangent frame, against the gradient frame | Coarse brushed sphere over about a quarter of the frame | −0.24 | +0.02 |
 
-Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export, and [the record](evidence/material-depth.json) holds every run.
+Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export.
 
 ## Skin
 
@@ -292,7 +354,7 @@ Memory for the same four characters goes from 307 to 368 MiB at 2560 by 1440, fr
 
 Twelve runs do not separate nine from six, and the portrait is the view to watch. The player also sizes its frame to the time it measures, and that was held here so the builds drew the same pixels. Memory there goes from 228 to 276 MiB.
 
-[The record](evidence/skin-hair.json) holds every view, percentile and run. Run `tests/character-timing.mjs` on a stage before and after a change to these shaders to see whether the figures still hold.
+Run `tests/character-timing.mjs` on a stage before and after a change to these shaders to see whether the figures still hold.
 
 ## Character exports
 
@@ -347,4 +409,4 @@ REPORT=target/light-stage FRAMES=target/light-stage-view W=1280 H=720 node tests
 
 The script compares the seven families with a second row of standard surfaces under matching lights. The camera switches with Space. It checks the actual family counts, samples 14,071 pixels per surface at this resolution and verifies that all six specialised layers alter the image. Indirect light and spatial variation can affect even the control surface. The measurement detects a missing response and cannot certify an exact BRDF.
 
-It then opens the same build in the test harness, in both profiles, and draws the fixture's detail row, out of view of both stages, with each material depth feature on and with it off. The models come from `tests/fixtures/shading.assets`, written by `tests/fixtures/material_depth_assets.py`, which `scripts/author.py` imports before the scene. A brick tile with a 24 mm height map must move its texture under parallax, shadow its own joints from a low sun in the standard profile and not in the compact one, and lose at least 15% of its indirect light to its occlusion map while its direct light changes by less than 0.5%. A brushed metal sphere's highlight must be more than three times as wide as it is tall under the sun and under a lamp, and round within 30% without anisotropy, and its reflection of the surroundings must change. Through an eye's cornea the pupil must look larger, the limbus must darken the iris, the cornea's highlight must be crisp and lie over the iris, and the iris must keep less than 70% of the specular light it shows as a standard surface. The readings go to `material-depth.json` in `FRAMES`.
+It then opens the same build in the test harness, in both profiles, and draws the fixture's detail row, out of view of both stages, with each material depth feature on and with it off. The models come from `tests/fixtures/shading.assets`, written by `tests/fixtures/material_depth_assets.py`, which `scripts/author.py` imports before the scene. A brick tile with a 24 mm height map must move its texture under parallax, shadow its own joints from a low sun in the standard profile and not in the compact one, and lose at least 15% of its indirect light to its occlusion map while its direct light changes by less than 0.5%. A brushed metal sphere's highlight must be more than three times as wide as it is tall under the sun and under a lamp, and round within 30% without anisotropy, and its reflection of the surroundings must change. Through an eye's cornea the pupil must look larger, the limbus must darken the iris, the cornea's highlight must be crisp and lie over the iris, and the iris must keep less than 70% of the specular light it shows as a standard surface. On the tangent row, a coarse sphere's normal map must tilt within 3° of the true sphere's on average, and within 5° at the 95th percentile, and less than half as far off as with the gradient frame; its green must tilt up the image in either frame; and the coarse brushed sphere must differ from the dense one by less than 70% of what the gradient frame leaves, with smaller steps between faces. The readings go to `material-depth.json` in `FRAMES`.

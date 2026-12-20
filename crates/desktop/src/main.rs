@@ -37,6 +37,8 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
                        Defaults to the content beside this executable.
   --data DIR           Keep saves and preferences in DIR.
   --profile NAME       compact or standard.
+  --output MODE        auto (default), sdr or hdr. auto presents HDR where
+                       the display has it. A --script run defaults to sdr.
   --size WxH           Window size in logical pixels. Default 1280x720.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
@@ -49,6 +51,7 @@ struct Cli {
     content: Option<PathBuf>,
     data: Option<PathBuf>,
     profile: Option<String>,
+    output: Option<String>,
     size: (f64, f64),
     audio: audio::Mode,
     script: Option<PathBuf>,
@@ -56,7 +59,7 @@ struct Cli {
     report: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
+    let mut cli = Cli { content: None, data: None, profile: None, output: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -71,6 +74,7 @@ fn arguments() -> Res<Option<Cli>> {
             }
             "--data" => cli.data = Some(value()?.into()),
             "--profile" => cli.profile = Some(value()?).filter(|p| p == "compact" || p == "standard").ok_or("--profile is compact or standard")?.into(),
+            "--output" => cli.output = Some(value()?).filter(|m| matches!(m.as_str(), "auto" | "sdr" | "hdr")).ok_or("--output is auto, sdr or hdr")?.into(),
             "--size" => {
                 let text = value()?;
                 let size = text.split_once('x').and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
@@ -346,7 +350,13 @@ impl Host {
         attributes = icon.attributes(attributes);
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
         icon.show();
-        let options = Options { data: self.cli.data.clone(), audio: self.cli.audio.clone(), profile: self.cli.profile.clone() };
+        let options = Options {
+            data: self.cli.data.clone(),
+            audio: self.cli.audio.clone(),
+            profile: self.cli.profile.clone(),
+            output: self.cli.output.clone(),
+            scripted: self.cli.script.is_some(),
+        };
         let shell = Shell::open(bundle, window.clone(), options)?;
         Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
     }
@@ -361,7 +371,17 @@ impl Host {
                 let view = live.shell.runtime().view.as_mut().ok_or("no renderer")?;
                 view.pump();
                 match view.take_capture()? {
-                    Some(image) => png(&path, &image)?,
+                    Some(image) => {
+                        png(&path, &image)?;
+                        // An extended frame clips at white in the PNG. Its
+                        // highlights go beside it.
+                        if !image.extended.is_empty() {
+                            let mut report = player::highlights(&image.extended);
+                            report["output"] = view.output_report();
+                            let side = path.with_extension("hdr.json");
+                            std::fs::write(&side, report.to_string()).map_err(|e| format!("{}: {e}", side.display()))?;
+                        }
+                    }
                     None => script.capture = Some(path),
                 }
             }

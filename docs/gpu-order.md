@@ -68,9 +68,9 @@ python3 -B tests/gpu-order.py target/order-test --browser
 
 The fixture makes a blank game and exercises 11 rejected requests, dry run, reverse installation, removal and agreement among CLI, MCP and Psychoscript. It verifies each build before loading its sealed player. The GPU check changes channel order and intensity with two noncommuting shaders. It checks actual HDR bytes, submitted stages and their copy order on the first, repeated, advanced, restored and rewound tick, with a resize in real time.
 
-### Recorded result
+### Measured result
 
-Release 170 passed on Chromium 147 with an Apple Metal WebGPU adapter. Standard, Compact and offline film gave the same center sample to the four decimal places shown. These results are specific to the [verified host, client and manifests](evidence/gpu-order/order.json) and [measured frames](evidence/gpu-order/order-browser.json).
+Release 170 passed on Chromium 147 with an Apple Metal WebGPU adapter. Standard, Compact and offline film gave the same center sample to the four decimal places shown.
 
 | Case | Build | Raster order | Measured scene-linear RGB |
 |---|---|---|---|
@@ -80,10 +80,10 @@ Release 170 passed on Chromium 147 with an Apple Metal WebGPU adapter. Standard,
 
 This is a generic two-graph integration test. A separately authored plugin should repeat the check with its own peer identifiers, stages and output measurements.
 
-With the 171 development host, [the live query and capture](evidence/gpu-order/order-live.json) confirmed the interleaved WebGPU stages and matching HDR at frames 25 and 43 of the ordered 170 build. The [live test](../tests/gpu-live.py) checks agreement among the resolved plan, timing names, frame graph, gameplay tick and readback frame through Psychoscript and MCP.
+With the 171 development host, the live query and capture confirmed the interleaved WebGPU stages and matching HDR at frames 25 and 43 of the ordered 170 build. The [live test](../tests/gpu-live.py) checks agreement among the resolved plan, timing names, frame graph, gameplay tick and readback frame through Psychoscript and MCP.
 
 ```sh
 python3 -B tests/gpu-live.py target/order-test
 ```
 
-The [managed package test](../tests/gpu-package-order.py) uses two local GPU template packages. Each example can compile alone without its peer. The real install still resolves ordering against the whole dependency set. The [development-host receipt](evidence/gpu-order/packages.json) records both examples, both installed graphs and rejected attempts to omit a required peer, reference the wrong pass, introduce a cycle or remove the dependency. Run `python3 -B tests/gpu-package-order.py` with a current engine to repeat it. Managed package identifiers use lowercase characters without dots. The direct plugin interface still supports dotted identifiers.
+The [managed package test](../tests/gpu-package-order.py) uses two local GPU template packages. Each example can compile alone without its peer. The real install still resolves ordering against the whole dependency set. The test covers both examples, both installed graphs and rejected attempts to omit a required peer, reference the wrong pass, introduce a cycle or remove the dependency. Run it with `python3 -B tests/gpu-package-order.py` and a current engine. Managed package identifiers use lowercase characters without dots. The direct plugin interface still supports dotted identifiers.

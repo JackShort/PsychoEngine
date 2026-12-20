@@ -176,6 +176,7 @@ psychoengine-player [content] [options]
   --data DIR           Keep saves and preferences in DIR.
   --profile NAME       compact or standard.
   --size WxH           Window size in logical pixels. Default 1280x720.
+  --output MODE        auto, sdr or hdr. Default auto, or sdr with --script.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --script FILE        Play scripted input, captures and inspections, then exit.
@@ -185,6 +186,8 @@ psychoengine-player [content] [options]
 ```
 
 The exit status is zero after a normal close and non-zero with a message on standard error otherwise.
+
+`--output` chooses between an SDR window and one with [HDR output](hdr-output.md). Without it the player uses the stored preference `game.renderer.output`, else `auto`, which presents HDR where the display reports a high range. A `--script` run uses `sdr` unless `--output` is given. A scripted capture of an HDR frame clips at white in its PNG and writes `<name>.hdr.json` beside it.
 
 ## Checking parity
 

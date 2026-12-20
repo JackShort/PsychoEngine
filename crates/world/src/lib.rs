@@ -20,6 +20,7 @@ pub mod graphics;
 pub mod extension_gpu;
 pub mod particles;
 pub mod illumination;
+pub mod light_profile;
 pub mod reflections;
 pub mod grading;
 pub use arcade::*;

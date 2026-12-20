@@ -290,6 +290,12 @@ impl Source {
             "no triangle geometry matched the selected scene or nodes"
         );
         self.rig.validate(&self.keys).map_err(anyhow::Error::msg)?;
+        // Tangents follow the final texture coordinates, so they are made
+        // after any atlas and before reduction, which keeps vertices whole.
+        let pieces = self.pieces.iter_mut().chain(self.atlas_coarse.iter_mut().flatten());
+        for p in pieces {
+            art::visual::tangent::generate(&mut p.vertices, &p.indices);
+        }
         let (matrix, lo, hi) = self.fits(settings)?;
         let mut motion = self.motion(settings, matrix)?;
         let locomotion = self.index_motion(settings, matrix, lo, &mut motion, inherited)?;
@@ -563,6 +569,7 @@ impl RawPiece {
                 d.normal = (normal * (before / 127. + d.normal)).normalize_or(n) - n;
             }
             vertex.normal = n.extend(0.).to_array().map(|x| (x * 127.).round() as i8);
+            art::visual::tangent::transform(vertex, glam::Mat3::from_mat4(m));
             if depth {
                 vertex.normal[3] = spare;
             } else if let Some(along) = along {

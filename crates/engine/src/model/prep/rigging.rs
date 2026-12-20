@@ -242,6 +242,7 @@ fn freeze(source: &mut Source, replace: bool) -> Result<Rig> {
                     .extend(0.)
                     .to_array()
                     .map(|x| (x * 127.).round() as i8);
+                art::visual::tangent::transform(v, Mat3::from_mat4(xf));
             }
         } else {
             p.bake(m * p.node.map_or(Mat4::IDENTITY, |i| pose.world[i]))?;

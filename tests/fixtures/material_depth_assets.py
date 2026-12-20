@@ -1,6 +1,7 @@
 """Write the small original assets that the shading and lighting-depth
 fixtures import: a relief tile (also streamed as virtual tiles and with a
-second layer), a brushed metal sphere, an eye and a skin sample for
+second layer), a brushed metal sphere (also coarse), coarse spheres whose
+normal map tilts every normal one way, an eye and a skin sample for
 tests/fixtures/shading.assets, and a decal surface with its glow for
 tests/fixtures/lighting-depth.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
@@ -206,12 +207,25 @@ def skin_tile():
     return g.glb(quad(0.5), material)
 
 
-def brushed():
+def brushed(rings=48, spokes=96):
     g = Gltf()
     material = dict(name="brushed", pbrMetallicRoughness=dict(baseColorFactor=[0.92, 0.92, 0.95, 1],
                     metallicFactor=1, roughnessFactor=0.3),
                     extensions=dict(KHR_materials_anisotropy=dict(anisotropyStrength=0.9, anisotropyRotation=0)))
-    return g.glb(sphere(0.6, rings=48, spokes=96), material, used=["KHR_materials_anisotropy"])
+    return g.glb(sphere(0.6, rings=rings, spokes=spokes), material, used=["KHR_materials_anisotropy"])
+
+
+def tilted(x, y):
+    """A coarse sphere whose normal map tilts every normal by x along the
+    texture's +U and y along its green axis, so the frame it turns in shows
+    across each face."""
+    g = Gltf()
+    z = math.sqrt(1 - x * x - y * y)
+    normal = g.image(png(4, 4, lambda *_: (round(128 + 127 * x), round(128 + 127 * y), round(128 + 127 * z), 255)))
+    white = g.image(png(4, 4, lambda *_: (255, 255, 255, 255)))
+    material = dict(name="tilted", pbrMetallicRoughness=dict(baseColorTexture=dict(index=white), metallicFactor=0,
+                    roughnessFactor=0.6), normalTexture=dict(index=normal))
+    return g.glb(sphere(0.6, rings=8, spokes=16), material)
 
 
 def eye(n=256, iris=0.16, pupil=0.06):
@@ -288,6 +302,9 @@ def main():
         "relief-tile-virtual.glb": (relief_tile_virtual(), dict(visual=True, textureEdge=1024, virtual=True)),
         "blend-tile.glb": (blend_tile(), dict(visual=True)),
         "brushed.glb": (brushed(), dict(visual=True)),
+        "brushed-coarse.glb": (brushed(8, 16), dict(visual=True)),
+        "tilted-u.glb": (tilted(0.35, 0), dict(visual=True)),
+        "tilted-v.glb": (tilted(0, 0.35), dict(visual=True)),
         "skin-tile.glb": (skin_tile(), dict(visual=True)),
         "eye.glb": (eye(), dict(visual=True, materials=dict(eye=dict(shading=eye_shading)))),
     }
