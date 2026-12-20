@@ -195,13 +195,16 @@ struct Glint { l:vec3f, scale:f32 }
 // the sphere's point nearest the ray and the normalization of a lobe of
 // roughness `rough` widened by the sphere's angular size. The light sent
 // along that direction is the sphere's whole radiance times solid angle,
-// which lamp_sample already holds.
-fn area_glint(light:OESceneLamp,p:vec3f,r:vec3f,rough:f32)->Glint{
+// which lamp_sample already holds. An anisotropic lobe passes its width
+// along its stretch in `stretch`, and the sphere widens that axis from
+// there; zero keeps the round lobe.
+fn area_glint(light:OESceneLamp,p:vec3f,r:vec3f,rough:f32,stretch:f32)->Glint{
     let alpha=max(.034,rough*rough);
     let c=light.pos_radius.xyz-p;
     let radius=light.cone.w;
     let toward=dot(c,r)*r-c;
     let point=c+toward*sat(radius/max(length(toward),1e-6));
-    let k=alpha/min(1.,alpha+radius/(2.*max(length(point),1e-4)));
-    return Glint(normalize(point),k*k);
+    let wide=radius/(2.*max(length(point),1e-4));
+    let along=max(alpha,stretch);
+    return Glint(normalize(point),alpha/min(1.,alpha+wide)*along/min(1.,along+wide));
 }

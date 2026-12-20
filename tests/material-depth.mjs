@@ -1,6 +1,7 @@
 // Material depth: relief maps (occlusion and parallax), anisotropy and the
-// eye family, each drawn on and with that one feature off, in the shading
-// fixture's detail row. Readings come from linear debug views. Run by
+// eye family, and a second layer, each drawn on and with that one feature
+// off, in the shading fixture's detail row, and with the features they
+// meet: virtual tiles, area lights and traced reflections. Readings come from linear debug views. Run by
 // tests/shading.mjs after its stages.
 import {strict as check} from 'node:assert'
 import {fixture} from './harness.mjs'
@@ -15,14 +16,45 @@ export function project(camera,point){
   const v=sub(point,camera.eye),z=dot(v,dir),t=Math.tan(camera.fov*Math.PI/360)
   return [.5+dot(v,right)/(2*z*t*aspect),.5-dot(v,up)/(2*z*t)]
 }
+// Installed once per page: hands the renderer the virtual tiles it asks
+// for, prepared as the decoder worker prepares them, and draws until it
+// asks for nothing more. See tests/virtual-texturing.mjs.
+function install(content){
+  let prepare
+  window.feed=async(limit=8)=>{
+    prepare??=(await import('./'+content+'/player.js')).prepare_virtual_page
+    const wanted=r.virtualRequests()
+    let n=0
+    for(let i=0;i+4<wanted.length&&n<limit;i+=5){
+      const [slot,level,x,y,mask]=wanted.subarray(i,i+5)
+      const name=content+'/materials/'+slot+'-v'+level+'-'+x+'-'+y+'.mat'
+      const res=await fetch(name)
+      if(!res.ok)throw Error('missing '+name)
+      r.virtualTiles(slot,prepare(new Uint8Array(await res.arrayBuffer()),mask,r.virtualFormat()));n++
+    }
+    return n
+  }
+  window.settle=async(c,max=600)=>{
+    let calm=0,frames=0
+    while(frames<max&&calm<12){
+      await draw(c);frames++
+      const served=await feed()
+      const v=JSON.parse(r.report()).virtualTexture
+      calm=served===0&&(!v||v.staged===0&&v.missingTiles===0)?calm+1:0
+    }
+    return frames
+  }
+}
 // Draws each variant and returns the linear pixels of a box of the frame,
-// given as fractions [x0,y0,x1,y1], with the renderer's shading report.
-async function grab(page,camera,variants,box,frames=16){
-  return page.evaluate(async({camera,variants,box,frames})=>{
-    const out={pixels:{},report:{}}
+// given as fractions [x0,y0,x1,y1], with the renderer's shading and virtual
+// texture reports. `stream` feeds virtual tiles until none are missing.
+async function grab(page,camera,variants,box,frames=16,stream=false){
+  return page.evaluate(async({camera,variants,box,frames,stream})=>{
+    const out={pixels:{},report:{},virtual:{}}
     for(const [name,extra] of Object.entries(variants)){
       const c={...camera,jitter:false,effects:false,seconds:g.tick()/60,...extra}
       await draw({...c,cut:true,clearGi:true},1)
+      if(stream)await settle(c)
       await draw(c,frames)
       const report=JSON.parse(r.report())
       const [w,h]=report.internal.slice(2)
@@ -31,9 +63,10 @@ async function grab(page,camera,variants,box,frames=16){
       Object.assign(out,{w:x1-x0,h:y1-y0})
       out.pixels[name]=Array.from(px)
       out.report[name]=report.shading
+      out.virtual[name]=report.virtualTexture
     }
     return out
-  },{camera,variants,box,frames})
+  },{camera,variants,box,frames,stream})
 }
 const luma=(px,i)=>(px[3*i]+px[3*i+1]+px[3*i+2])/3
 // Mean of f over the pixels a mask keeps.
@@ -59,6 +92,37 @@ function spread(shot,name,keep=()=>true){
   // the sun's disc in a mirror, low for a lobe that falls off smoothly.
   return {ratio:Math.sqrt(vx/Math.max(vy,1e-6)),peak,area:n,crisp:top/n,centre:[sx/n,sy/n]}
 }
+// Mean absolute step between neighbouring pixels over the mean: the fine
+// detail a texture shows, which a coarser level or a smeared lookup lowers.
+function detail(shot,name,keep=()=>true){
+  const px=shot.pixels[name]
+  let step=0,sum=0
+  for(let i=0;i<shot.w*shot.h;i++){
+    if(!keep(i)||i%shot.w===shot.w-1)continue
+    step+=Math.abs(luma(px,i+1)-luma(px,i));sum+=luma(px,i)
+  }
+  return step/sum
+}
+// The part of a positive difference of two variants, as a shot of its own.
+function difference(shot,a,b){
+  return {w:shot.w,h:shot.h,pixels:{d:shot.pixels[a].map((v,i)=>Math.max(0,v-shot.pixels[b][i]))}}
+}
+// The pixel of a shot where a world point lands, or -1 outside it.
+function pixel(shot,box,camera,point){
+  const [fx,fy]=project(camera,point)
+  const x=Math.floor((fx-box[0])/(box[2]-box[0])*shot.w),y=Math.floor((fy-box[1])/(box[3]-box[1])*shot.h)
+  return x>=0&&y>=0&&x<shot.w&&y<shot.h?y*shot.w+x:-1
+}
+// Pixels of a flat tile `size` metres wide centred at `centre` whose
+// texture's u runs from u0 to u1, across most of v.
+function band(shot,box,camera,centre,u0,u1,size=1.6){
+  const out=new Set()
+  for(let i=0;i<=40;i++)for(let j=0;j<=40;j++){
+    const k=pixel(shot,box,camera,[centre[0]+size*(u0-.5+(u1-u0)*i/40),centre[1],centre[2]+size*(.4375*j/20-.4375)])
+    if(k>=0)out.add(k)
+  }
+  return i=>out.has(i)
+}
 // A disc of the frame: the image of a sphere, as a pixel mask of a shot.
 function disc(shot,box,camera,centre,radius,shrink=.92){
   const [cx,cy]=project(camera,centre),[ex]=project(camera,[centre[0]+radius,centre[1],centre[2]])
@@ -75,6 +139,24 @@ export async function material(root,content,compact){
   const out={}
   await fixture(async(page)=>{
     await page.evaluate(async()=>{for(const p of meta.pages.slice(1))await load(p.id);g.advance(10)})
+    await page.evaluate(install,content)
+    // Parallax on the bricks streamed as virtual tiles, on the standard
+    // profile; the compact profile draws the same material from its array.
+    // First with no tile served, then with every tile the view asks for.
+    {
+      const tile={eye:[63,.85,.75],target:[63,.3,-.05],fov:40,sun:[.85,.2,-.48],debug:7}
+      const box=[.3,.25,.7,.75]
+      const held=await grab(page,{},{on:tile},box)
+      const shot=await grab(page,{},{on:tile,off:{...tile,shading:{parallax:false}}},box,16,!compact)
+      const v=shot.virtual.on
+      out.virtual={
+        moved:mean(shot,'on',(px,i)=>Math.abs(luma(px,i)-luma(shot.pixels.off,i)))/mean(shot,'off',luma),
+        detail:{held:detail(held,'on'),on:detail(shot,'on'),off:detail(shot,'off')},
+        tiles:v&&{enabled:v.enabled,resident:v.residentTiles,missing:v.missingTiles,
+          layers:v.layers.map(l=>({edge:l.edge,resident:l.resident}))},
+        method:shot.report.on.parallax.method,
+      }
+    }
     // Relief: a brick tile seen at a slant under a low sun.
     const tile={eye:[60,1.25,1.7],target:[60,.3,-.1],fov:40,sun:[.85,.2,-.48]}
     const box=[.3,.25,.7,.75]
@@ -91,6 +173,51 @@ export async function material(root,content,compact){
       direct:{on:mean(direct,'on',luma),occlusionOff:mean(direct,'occlusionOff',luma)},
       report:{on:base.report.on.parallax,off:base.report.parallaxOff.parallax,occlusion:base.report.on.occlusionMaps,occlusionOff:base.report.occlusionOff.occlusionMaps},
     }
+    // A second layer: clear on the left third of the bricks, full on the
+    // right third, reaching into the mortar first in between.
+    {
+      const view={eye:[76,1.25,1.7],target:[76,.3,-.1],fov:40,sun:[.3,.8,.5]}
+      const box=[.3,.25,.7,.75]
+      const both=v=>({on:{...view,...v},off:{...view,...v,shading:{layerBlend:false}}})
+      const color=await grab(page,{},both({debug:7}),box)
+      const response=await grab(page,{},both({debug:15}),box)
+      // The plain relief tile from the same place: the same height map.
+      const shifted={...view,eye:[60,1.25,1.7],target:[60,.3,-.1],debug:7}
+      const plain=await grab(page,{},{on:shifted},box)
+      const centre=[76,.3,0]
+      const [left,middle,right]=[[.05,.25],[.45,.55],[.75,.95]].map(([a,b])=>band(color,box,view,centre,a,b))
+      const green=(px,i)=>Number(px[3*i+1]>1.5*Math.max(px[3*i],px[3*i+2]))
+      // Mortar is grey and brick red, as the draw without the layer shows.
+      const mortar=i=>middle(i)&&color.pixels.off[3*i+2]>.75*color.pixels.off[3*i]
+      const brick=i=>middle(i)&&color.pixels.off[3*i+2]<.5*color.pixels.off[3*i]
+      out.layer={
+        left:{on:mean(color,'on',green,left),off:mean(color,'off',green,left),
+          change:mean(color,'on',(px,i)=>Math.abs(luma(px,i)-luma(color.pixels.off,i)),left)/mean(color,'off',luma,left)},
+        right:{on:mean(color,'on',green,right),off:mean(color,'off',green,right)},
+        mortar:mean(color,'on',green,mortar),brick:mean(color,'on',green,brick),
+        // Share of mortar-grey pixels without the layer and on the plain tile.
+        grey:{off:mean(color,'off',(px,i)=>Number(px[3*i+2]>.75*px[3*i])),plain:mean(plain,'on',(px,i)=>Number(px[3*i+2]>.75*px[3*i]))},
+        roughness:{on:mean(response,'on',(px,i)=>px[3*i],right),off:mean(response,'off',(px,i)=>px[3*i],right)},
+        report:{on:color.report.on.layerBlend,off:color.report.off.layerBlend},
+      }
+    }
+    // Skin's own maps: the left half scatters a seventh as far as the right
+    // and keeps four times its highlight.
+    {
+      const view={eye:[92,.8,.45],target:[92,.3,0],fov:30,sun:[0,.74,-.67]}
+      const box=[.25,.2,.75,.8]
+      const both=v=>({on:{...view,...v},off:{...view,...v,shading:{skinMaps:false}}})
+      const reach=await grab(page,{},both({debug:19}),box)
+      const spec=await grab(page,{},both({debug:3}),box)
+      const [left,right]=[[.06,.4],[.6,.94]].map(([a,b])=>band(reach,box,view,[92,.3,0],a,b,.5))
+      const blue=(px,i)=>px[3*i+2]
+      const ratio=(shot,name,f)=>mean(shot,name,f,left)/mean(shot,name,f,right)
+      out.skin={
+        reach:{on:ratio(reach,'on',blue),off:ratio(reach,'off',blue),right:mean(reach,'on',blue,right)},
+        highlight:{on:ratio(spec,'on',luma),off:ratio(spec,'off',luma),left:mean(spec,'on',luma,left)},
+        report:{on:reach.report.on.skinMaps,off:reach.report.off.skinMaps},
+      }
+    }
     // Anisotropy: brushed metal under the sun, under a lamp with the sun
     // out, and reflecting its surroundings with the sun behind it.
     const sphere=(x,extra)=>({eye:[x,1,2.6],target:[x,1,0],fov:35,debug:3,...extra})
@@ -104,11 +231,17 @@ export async function material(root,content,compact){
     const ball=(shot,view,x)=>disc(shot,sb,view,[x,1,0],.6)
     const lower=(shot,view,x)=>{const d=ball(shot,view,x);return i=>d(i)&&Math.floor(i/shot.w)>.55*shot.h}
     const diff=(shot,keep)=>mean(shot,'on',(px,i)=>Math.abs(luma(px,i)-luma(shot.pixels.off,i)),keep)/mean(shot,'off',luma,keep)
+    // A square panel light over a third sphere. The highlight's whole
+    // energy must stay as it is without anisotropy, as under the lamp.
+    const areaView=sphere(89,{strength:0})
+    const areaShot=await grab(page,{},{on:areaView,off:{...areaView,shading:{anisotropy:false}}},sb)
+    const energy=(shot,view,x)=>mean(shot,'on',luma,ball(shot,view,x))/mean(shot,'off',luma,ball(shot,view,x))
     out.anisotropy={
       sun:{on:spread(sunShot,'on',ball(sunShot,sunView,66)),off:spread(sunShot,'off',ball(sunShot,sunView,66))},
-      lamp:{on:spread(lampShot,'on',ball(lampShot,lampView,72)),off:spread(lampShot,'off',ball(lampShot,lampView,72))},
+      lamp:{on:spread(lampShot,'on',ball(lampShot,lampView,72)),off:spread(lampShot,'off',ball(lampShot,lampView,72)),energy:energy(lampShot,lampView,72)},
+      area:{on:spread(areaShot,'on',ball(areaShot,areaView,89)),off:spread(areaShot,'off',ball(areaShot,areaView,89)),energy:energy(areaShot,areaView,89)},
       environment:diff(envShot,lower(envShot,envView,66)),
-      report:{on:sunShot.report.on.anisotropy,off:sunShot.report.off.anisotropy},
+      report:{on:sunShot.report.on.anisotropy,off:sunShot.report.off.anisotropy,area:areaShot.report.on.areaLights},
     }
     // Eye: the iris through the cornea, and the cornea's own highlight.
     const eyeView={eye:[80.5,1.1,1.6],target:[80,1,0],fov:30,sun:[-.3,.17,.94]}
@@ -131,14 +264,38 @@ export async function material(root,content,compact){
       glint,glintFromIris:toIris(glint.on.centre),irisSpecular:{on:dull('on'),off:dull('off')},
       report:{on:eyeBase.report.on.eyes,off:eyeBase.report.off.eyes},
     }
+    // A second eye mirrors a glowing card behind the camera. With traced
+    // reflections the cornea shows it as one sharp catchlight over the iris;
+    // the iris beneath must not add a second.
+    {
+      const view={eye:[84.5,1.1,1.6],target:[84,1,0],fov:30,sun:[-.3,.17,.94],debug:3}
+      const shot=await grab(page,{},{on:view,off:{...view,shading:{meshTracing:false}}},eb)
+      const d=difference(shot,'on','off')
+      const ball=disc(d,eb,view,[84,1,0],.5)
+      const [cx,cy]=project(view,[84,1,.5]),[kx]=project(view,[84.16,1,.5])
+      const spot=spread(d,'d',ball)
+      const inSpot=i=>ball(i)&&luma(d.pixels.d,i)>=.5*spot.peak
+      const centre=([x,y])=>{const fx=eb[0]+(x+.5)/d.w*(eb[2]-eb[0]),fy=eb[1]+(y+.5)/d.h*(eb[3]-eb[1]);return Math.hypot((fx-cx)*aspect,fy-cy)/(Math.abs(kx-cx)*aspect)}
+      const sum=keep=>{let s=0;for(let i=0;i<d.w*d.h;i++)if(keep(i))s+=luma(d.pixels.d,i);return s}
+      out.eye.traced={peak:spot.peak,crisp:spot.crisp,fromIris:centre(spot.centre),share:sum(inSpot)/Math.max(1e-9,sum(ball)),
+        report:{on:shot.report.on.meshTracing.enabled,off:shot.report.off.meshTracing.enabled}}
+    }
     verify(out,compact)
   },{root,client:content,content,width:960,height:540,compact})
   return out
 }
-function verify({relief,anisotropy,eye},compact){
+function verify({virtual,relief,layer,skin,anisotropy,eye},compact){
   const ratio=(a,b)=>a/b
-  console.log(compact?'compact':'standard','material depth',JSON.stringify({relief:{...relief,report:undefined},
-    anisotropy:{...anisotropy,report:undefined},eye:{...eye,report:undefined}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
+  console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},layer:{...layer,report:undefined},skin:{...skin,report:undefined},
+    anisotropy:{...anisotropy,report:undefined},eye:{...eye,report:undefined,traced:{...eye.traced,report:undefined}}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
+  check(virtual.moved>(compact?.03:.07),'Parallax must move a streamed material\'s texture')
+  check.equal(virtual.method,compact?'offset':'occlusion')
+  if(!compact){
+    check(virtual.tiles?.enabled&&virtual.tiles.layers.some(l=>l.edge===1024&&l.resident>0),'The fine bricks must stream as virtual tiles')
+    check.equal(virtual.tiles.missing,0)
+    check(virtual.detail.on>1.1*virtual.detail.held,'Streamed tiles must sharpen the parallax-shifted texture beyond its array')
+    check(Math.abs(ratio(virtual.detail.on,virtual.detail.off)-1)<.1,'Parallax must not blur streamed tiles')
+  }
   check.equal(relief.report.on.method,compact?'offset':'occlusion')
   check.equal(relief.report.off.method,'off')
   check.equal(relief.report.occlusion.enabled,true)
@@ -148,6 +305,17 @@ function verify({relief,anisotropy,eye},compact){
   else check(relief.shade.on<.96*relief.shade.parallaxOff,'Relief must shadow itself from a low sun')
   check(ratio(relief.gi.on,relief.gi.occlusionOff)<.85,'The occlusion map must darken indirect light')
   check(Math.abs(ratio(relief.direct.on,relief.direct.occlusionOff)-1)<.005,'The occlusion map must leave direct light alone')
+  check.equal(layer.report.on.enabled,true)
+  check.equal(layer.report.off.enabled,false)
+  check(Math.abs(layer.grey.off-layer.grey.plain)<.03,'A second layer must leave the relief it lies on as it was')
+  check(layer.left.on<.02&&layer.left.change<.02,'Where its mask is clear the second layer must leave the bricks alone')
+  check(layer.right.on>.9&&layer.right.off<.02,'Where its mask is full the second layer must cover the bricks')
+  check(layer.mortar>layer.brick+.3,'The second layer must reach into the mortar before the brick tops')
+  check(layer.roughness.on<.4&&layer.roughness.off>.7,'The second layer must bring its own roughness')
+  check.equal(skin.report.on.enabled,true)
+  check.equal(skin.report.off.enabled,false)
+  check(skin.reach.right>.05&&Math.abs(skin.reach.on-1/7)<.04&&Math.abs(skin.reach.off-1)<.05,'Skin must scatter as far as its scattering map says')
+  check(skin.highlight.left>.01&&Math.abs(skin.highlight.on-4)<.6&&Math.abs(skin.highlight.off-1)<.1,'Skin must keep as much highlight as its cavity map says')
   check.deepEqual(anisotropy.report.on.lights,['sun','local','environment'])
   check.equal(anisotropy.report.off.enabled,false)
   for(const light of ['sun','lamp']){
@@ -155,6 +323,10 @@ function verify({relief,anisotropy,eye},compact){
     check(anisotropy[light].off.ratio>.7&&anisotropy[light].off.ratio<1.4,'Without anisotropy the '+light+'\'s highlight must be round')
   }
   check(anisotropy.environment>.08,'Anisotropy must change what the surface reflects of its surroundings')
+  check.equal(anisotropy.report.area.enabled,true)
+  check(anisotropy.area.on.ratio>1.5*anisotropy.area.off.ratio,'An anisotropic highlight must stretch under a panel light')
+  for(const light of ['lamp','area'])check(anisotropy[light].energy>.8&&anisotropy[light].energy<1.25,
+    'Anisotropy must keep the energy of the '+light+'\'s highlight')
   check.equal(eye.report.on.enabled,true)
   check.equal(eye.report.off.enabled,false)
   check(ratio(eye.pupil.on,eye.pupil.off)>1.02,'The cornea must magnify the iris and its pupil')
@@ -162,4 +334,12 @@ function verify({relief,anisotropy,eye},compact){
   check(eye.glint.on.crisp>.4&&eye.glint.off.crisp<.3,'The cornea\'s highlight must be sharp')
   check(eye.glintFromIris<1,'The cornea\'s highlight must lie over the iris')
   check(eye.irisSpecular.on<.7*eye.irisSpecular.off,'The iris under the cornea must not repeat the sclera\'s highlight')
+  if(compact)check.equal(eye.traced.report.on,false)
+  else{
+    check.equal(eye.traced.report.on,true)
+    check.equal(eye.traced.report.off,false)
+    check(eye.traced.peak>.05,'Traced reflections must reach the cornea')
+    check(eye.traced.crisp>.6&&eye.traced.fromIris<1,'The cornea must mirror the card as a sharp catchlight over the iris')
+    check(eye.traced.share>.8,'Only the cornea may mirror the card, once')
+  }
 }

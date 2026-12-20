@@ -673,7 +673,10 @@ struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
 fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
    if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
    if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis);}
-   let g=area_glint(lights[lamp],p,reflect(-v,n),rough);
+   // A stretched lobe gathers more of a sphere along its stretch.
+   var stretch=0.;
+   if lobe_axis.w>0.{stretch=mix(max(.034,rough*rough),1.,lobe_axis.w*lobe_axis.w);}
+   let g=area_glint(lights[lamp],p,reflect(-v,n),rough,stretch);
    return sample.radiance*gloss_lobe(n,v,g.l,f0,rough)*g.scale;
 }
 // Light from the lamps around a point, for every family in one walk. The
@@ -890,13 +893,16 @@ const SHADE_OCCLUSION_MAPS=65536u;
 const SHADE_PARALLAX=131072u;
 const SHADE_ANISOTROPY=262144u;
 const SHADE_EYES=1048576u;
+const SHADE_LAYER_BLEND=2097152u;
+const SHADE_SKIN_MAPS=4194304u;
 // Parallax search steps, fewest and most, then steps towards the sun, and
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
 const PARALLAX_PIXELS=.5;
 // A slot's relief map and its height range, in words after the decal rows:
-// the relief slot plus one, then quarter millimetres. See decals.rs and
-// art::material::relief::link.
+// the relief slot plus one, then quarter millimetres, then a second layer's
+// slot plus one and its edge's height and sharpness in fifteenths. See
+// decals.rs and art::material::relief::link.
 const HEIGHT_STEP_M=.00025;
 fn relief_link(slot:u32)->u32{return clusters[f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+slot];}
 // What a detailed surface changes before it is shaded.
@@ -909,6 +915,8 @@ struct Detail{
     cornea:f32,     // eye: weight of the cornea's coat
     limbus:f32,     // eye: darkening at the rim of the iris
     forward:vec3f,  // eye: the iris plane's normal
+    blend:f32,      // share of the second layer over the first
+    layer:u32,      // the second layer's slot
 }
 // Height is 1 at the top of the relief. Step down the view until the ray
 // passes under it, then interpolate the last step.
@@ -942,7 +950,7 @@ fn parallax_shadow(slot:u32,uv:vec2f,rise:vec2f,depth:f32,lod:f32)->f32{
 // `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
 // across the pixel, and `px` the reciprocal clip W.
 fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32)->Detail{
-    var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn);
+    var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
     let features=f.shading.x;
     // How u and v change along the surface, in units per metre.
     let det=dot(gn,cross(dx,dy));
@@ -993,7 +1001,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let config=surfaces.layer[relief];
     if config.x<=0.{return out;}
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
-    let height=f32(link>>8u)*HEIGHT_STEP_M;
+    let height=f32((link>>8u)&255u)*HEIGHT_STEP_M;
     let nv=dot(V,gn);
     if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
         // The texture moves by `shift` where the ray reaches the bottom of
@@ -1023,6 +1031,17 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         // The direction is in the texture's frame, as a normal map's is.
         let t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x+normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
         out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
+    }
+    let second=(link>>16u)&255u;
+    if second>0u&&(features&SHADE_LAYER_BLEND)!=0u&&surfaces.layer[second-1u].x>0.{
+        // The mask places the second layer. Its edge reaches into hollows
+        // before it covers what stands above them, as far as `follow` says.
+        let follow=f32((link>>24u)&15u)/15.;
+        let edge=1.-.98*f32(link>>28u)/15.;
+        let mask=held.base.g;
+        out.blend=sat((mask+follow*(mask-held.alpha)-.5)/edge+.5);
+        out.layer=second-1u;
+        out.axis.w*=1.-out.blend;
     }
     return out;
 }
@@ -1247,7 +1266,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        }
    }
    var veil=1.;
-   var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n);
+   var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
    if deep&&model_slot&&kind<192u{
        detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w);
        ao*=detail.occlusion;
@@ -1259,9 +1278,19 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            let sample=baked_grad(slot,uv,ds,dt);
            veil=sample.alpha;
            base*=sample.base;
-           n=cotangent(n,sample.detail,dx,dy,ds,dt);
+           var bump=sample.detail;
            rough*=sample.roughness;
            metal*=sample.metal;
+           if detail.blend>0.{
+               // The second layer keeps its own colour and response; the
+               // piece's colour factor and tint stay with the first.
+               let over=baked_grad(detail.layer,uv,ds,dt);
+               base=mix(base,over.base,detail.blend);
+               bump=mix(bump,over.detail,detail.blend);
+               rough=mix(rough,over.roughness,detail.blend);
+               metal=mix(metal,over.metal,detail.blend);
+           }
+           n=cotangent(n,bump,dx,dy,ds,dt);
            if (u32(surfaces.layer[slot].z)&2u)!=0u{
                // Thin foliage cards use the same two-sided diffuse and
                // transmission as terrain foliage. Face the visible side.
@@ -1378,11 +1407,24 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    let macro_n=n;
    var cavity=1.;
    var relief=0.;
+   var skin_reach=1.;
    if flesh{
        let pores=skin_pores(v.uv,dx,dy,ds,dt);
        n=cotangent(n,pores.xy,dx,dy,ds,dt);
        cavity=pores.z;
        relief=pores.w;
+       // A relief map on skin holds how far light scatters under the texel,
+       // as a share of the family's distance, and the cavity of pores and
+       // creases, which dims the highlight further.
+       // Only a textured piece has a link: select() would read past the
+       // table for an untextured one.
+       var link=0u;
+       if model_slot&&kind<192u&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{link=relief_link(kind-64u);}
+       if (link&255u)>0u{
+           let held=baked((link&255u)-1u,v.uv,max(length(ds),length(dt)));
+           skin_reach=held.base.b;
+           cavity*=held.metal;
+       }
    }
    let dndu=dpdx(n);
    let dndv=dpdy(n);
@@ -1436,7 +1478,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    var skin_level=0.;
    var skin_px=0.;
    if flesh{
-       skin_level=max(1.,round(layer.weight*7.));
+       skin_level=max(1.,round(layer.weight*skin_reach*7.));
        let shape=SKIN_SHAPE*(skin_level/7.);
        skin_px=shape.x*f.lens.x*v.pos.w;
        near=skin_near(skin_px);
@@ -1531,7 +1573,8 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        split=environment_brdf(nv,spec_rough,f0);
    }
    // A traced hit replaces the box-projected probes. A miss keeps them.
-   let traced_env=traced_environment(v.p,gn,reflected,spec_rough,v.pos.xy,max(split.x,max(split.y,split.z)));
+   // An iris drops this reflection for its cornea's, so it traces no ray.
+   let traced_env=traced_environment(v.p,gn,reflected,spec_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
    let local_env=traced_env+local_environment(v.p,reflected,spec_rough)*(1.-traced_env.a);
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
@@ -1569,7 +1612,10 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        let beneath=1.-coat.weight*coat_f;
        var sky_coat=far_env;
        if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
-       let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,coat_f*coat.weight);
+       // A cornea mirrors windows and lights as the catchlights that make an
+       // eye look alive. Its Fresnel weight is too small for the faint
+       // reflection cut, so it always traces; eyes cover few pixels.
+       let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,select(coat_f*coat.weight,1.,detail.cornea>0.));
        let coat_env=coat_traced+local_environment(v.p,coat_mirror,coat_r)*(1.-coat_traced.a);
        sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
        var coat_weight=vec3f(coat_f*(1.-coat_r*.72));

@@ -643,7 +643,7 @@ impl Planner {
                 }
             }
             for piece in &m.pieces {
-                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map]
+                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map, piece.material.layer_map]
                     .into_iter()
                     .flatten()
                 {

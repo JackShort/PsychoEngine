@@ -35,9 +35,13 @@ pub const ANISOTROPY: u32 = 1 << 18;
 pub const DECAL_MAPS: u32 = 1 << 19;
 /// The eye family refracts through its cornea onto a deeper iris.
 pub const EYES: u32 = 1 << 20;
+/// A second layer covers a material where its relief map's mask lets it.
+pub const LAYER_BLEND: u32 = 1 << 21;
+/// Skin reads its scattering share and cavity from a relief map.
+pub const SKIN_MAPS: u32 = 1 << 22;
 /// Material features the forward program reads from `shading.x`.
 #[cfg(test)]
-pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES;
+pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES | LAYER_BLEND | SKIN_MAPS;
 /// Parallax search steps, fewest (seen head on) and most (at a grazing
 /// angle), then steps towards the sun for self-shadowing. Match main.wgsl.
 pub const PARALLAX_STEPS: [u32; 3] = [8, 32, 8];
@@ -66,6 +70,8 @@ pub struct Overrides {
     pub anisotropy: Option<bool>,
     pub decal_maps: Option<bool>,
     pub eyes: Option<bool>,
+    pub layer_blend: Option<bool>,
+    pub skin_maps: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +153,8 @@ impl Quality {
             (request.anisotropy, ANISOTROPY),
             (request.decal_maps, DECAL_MAPS),
             (request.eyes, EYES),
+            (request.layer_blend, LAYER_BLEND),
+            (request.skin_maps, SKIN_MAPS),
         ] {
             if asked.unwrap_or(true) {
                 features |= feature;
@@ -228,7 +236,10 @@ impl Quality {
                 "appliesTo":"standard and clearcoat base layers with anisotropy in their relief map"},
             "decalMaps":{"enabled":self.has(DECAL_MAPS)&&self.has(DECALS),"channels":["color","opacity","normal","roughness","metalness","emission"],
                 "appliesTo":"decals that name an imported surface"},
-            "eyes":{"enabled":self.has(EYES),"appliesTo":"eye family surfaces: cornea refraction, iris depth, limbus and cornea highlight"}})
+            "eyes":{"enabled":self.has(EYES),"appliesTo":"eye family surfaces: cornea refraction, iris depth, limbus and cornea highlight"},
+            "layerBlend":{"enabled":self.has(LAYER_BLEND),"channels":["color","normal","roughness","metalness"],
+                "appliesTo":"materials with a second layer, placed by their relief map's mask and height"},
+            "skinMaps":{"enabled":self.has(SKIN_MAPS),"channels":["scattering","cavity"],"appliesTo":"skin with a relief map"}})
     }
     fn parallax(&self) -> Value {
         let compact = self.compact;
@@ -322,7 +333,7 @@ mod tests {
         assert_eq!(standard.report()["parallax"]["method"], "occlusion");
         assert_eq!(standard.report()["parallax"]["steps"], json!([8, 32]));
         assert_eq!((compact.report()["parallax"]["method"].as_str(), compact.report()["parallax"]["shadowSteps"].as_u64()), (Some("offset"), Some(0)));
-        for (key, feature) in [("occlusionMaps", OCCLUSION_MAPS), ("parallax", PARALLAX), ("anisotropy", ANISOTROPY), ("decalMaps", DECAL_MAPS), ("eyes", EYES)] {
+        for (key, feature) in [("occlusionMaps", OCCLUSION_MAPS), ("parallax", PARALLAX), ("anisotropy", ANISOTROPY), ("decalMaps", DECAL_MAPS), ("eyes", EYES), ("layerBlend", LAYER_BLEND), ("skinMaps", SKIN_MAPS)] {
             let off: Overrides = serde_json::from_value(json!({key:false})).unwrap();
             let q = Quality::new(false, false, &off, 720.);
             assert_eq!(q.features, standard.features & !feature, "{key}");
@@ -330,7 +341,7 @@ mod tests {
         }
         // The forward program reads the same bits and steps.
         let shader = include_str!("shaders/main.wgsl");
-        for (name, bit) in [("OCCLUSION_MAPS", OCCLUSION_MAPS), ("PARALLAX", PARALLAX), ("ANISOTROPY", ANISOTROPY), ("EYES", EYES)] {
+        for (name, bit) in [("OCCLUSION_MAPS", OCCLUSION_MAPS), ("PARALLAX", PARALLAX), ("ANISOTROPY", ANISOTROPY), ("EYES", EYES), ("LAYER_BLEND", LAYER_BLEND), ("SKIN_MAPS", SKIN_MAPS)] {
             assert!(shader.contains(&format!("const SHADE_{name}={bit}u;")), "{name}");
         }
         let [few, many, shadow] = PARALLAX_STEPS;

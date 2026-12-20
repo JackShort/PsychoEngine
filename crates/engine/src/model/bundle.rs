@@ -226,6 +226,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 &mut piece.material.texture,
                 &mut piece.material.emissive_map,
                 &mut piece.material.relief_map,
+                &mut piece.material.layer_map,
             ]
             .into_iter()
             .flatten()
@@ -248,6 +249,14 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 );
                 layer.relief = Some(relief);
                 layer.height = height;
+                // A second layer belongs to the colour layer as its mask does.
+                let second = piece.material.layer_map.map(|l| (l, piece.material.layer_edge));
+                ensure!(
+                    layer.layer.is_none() || layer.layer.zip(layer.layer_edge) == second,
+                    "Visual asset {name:?} lays two second layers under one colour map. Give the materials distinct colour maps"
+                );
+                layer.layer = second.map(|(l, _)| l);
+                layer.layer_edge = second.map(|(_, e)| e);
             }
         }
         asset.model.source = name.clone();

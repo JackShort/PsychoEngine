@@ -282,6 +282,8 @@ impl Baker {
             // the source materials, so atlased pieces lie flat.
             f.relief_map = None;
             f.height = 0.;
+            f.layer_map = None;
+            f.layer_edge = [0.; 2];
             f.roughness = 1.;
             f.metallic = 1.;
             f.repeat = 1.;

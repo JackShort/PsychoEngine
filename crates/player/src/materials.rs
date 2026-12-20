@@ -92,6 +92,8 @@ impl Materials{
         let bytes=bytes+tiles.table_bytes();
         let mut links=[0;MAX_LAYERS];
         for layer in layers{
+            // A second layer that is not loaded leaves the first uncovered.
+            let layer=&material::Layer{layer:layer.layer.filter(|l|*l<count),..layer.clone()};
             if layer.relief.is_some_and(|r|r<count){links[layer.slot as usize]=material::relief::link(layer)}
         }
         Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,tiles,inherited:Vec::new(),links})

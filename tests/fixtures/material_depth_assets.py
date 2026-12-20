@@ -1,5 +1,6 @@
 """Write the small original assets that the shading and lighting-depth
-fixtures import: a relief tile, a brushed metal sphere and an eye for
+fixtures import: a relief tile (also streamed as virtual tiles and with a
+second layer), a brushed metal sphere, an eye and a skin sample for
 tests/fixtures/shading.assets, and a decal surface with its glow for
 tests/fixtures/lighting-depth.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
@@ -113,17 +114,18 @@ def sphere(radius, rings=24, spokes=48, planar=False):
     return positions, normals, uvs, indices
 
 
-def bricks(n=256):
+def bricks(n=256, grain=0.0):
     """Height, occlusion and colour of a running bond: four courses of four
-    bricks, 10 texel mortar joints, 7 texel bevels."""
+    bricks, mortar joints and bevels in proportion to `n`. `grain` is a
+    one-texel checker of that depth, detail a smaller copy averages away."""
     def at(x, y):
         course = y * 4 // n
         shift = (n // 8) if course % 2 else 0
         u = (x + shift) % (n // 4)
         v = y % (n // 4)
-        joint = 5
+        joint = 5 * n // 256
         edge = min(u, n // 4 - 1 - u, v, n // 4 - 1 - v) - joint
-        h = max(0.0, min(1.0, edge / 7))
+        h = max(0.0, min(1.0, edge / (7 * n / 256)))
         brick = ((x + shift) // (n // 4)) % 4 + 4 * course
         return h, brick
     def color(x, y):
@@ -131,7 +133,8 @@ def bricks(n=256):
         tone = 0.9 + 0.2 * ((brick * 37) % 11) / 10
         top = (152 * tone, 108 * tone, 88 * tone)
         mortar = (176, 170, 160)
-        return [m + (t - m) * min(1, h * 3) for t, m in zip(top, mortar)] + [255]
+        speck = 1 + grain * (1 if (x + y) % 2 else -1)
+        return [(m + (t - m) * min(1, h * 3)) * speck for t, m in zip(top, mortar)] + [255]
     def height(x, y):
         h, _ = at(x, y)
         return (255 * h,) * 3 + (255,)
@@ -151,6 +154,56 @@ def relief_tile():
                     occlusionTexture=dict(index=o),
                     extras=dict(psychoengine=dict(version=1, height=dict(index=h), heightMm=24)))
     return g.glb(quad(1.6), material)
+
+
+def relief_tile_virtual():
+    """The same bricks with a 1024 colour map, imported to stream as virtual
+    tiles. The relief map keeps the 256 height and occlusion."""
+    g = Gltf()
+    color, _, _ = bricks(1024, grain=0.3)
+    _, height, occlusion = bricks()
+    c, h, o = g.image(color), g.image(height), g.image(occlusion)
+    rough = g.image(png(4, 4, lambda x, y: (255, 210, 0, 255)))
+    material = dict(name="bricks-fine", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicRoughnessTexture=dict(index=rough), metallicFactor=0, roughnessFactor=1),
+                    occlusionTexture=dict(index=o),
+                    extras=dict(psychoengine=dict(version=1, height=dict(index=h), heightMm=24)))
+    return g.glb(quad(1.6), material)
+
+
+def blend_tile():
+    """The bricks with a glossy green second layer the file carries. Its mask
+    is clear on the left third, full on the right third and ramps between,
+    where the layer reaches into the mortar joints before the brick tops."""
+    g = Gltf()
+    color, height, occlusion = bricks(grain=0.05)  # its own colour map: a bundle keys relief by colour
+    c, h, o = g.image(color), g.image(height), g.image(occlusion)
+    rough = g.image(png(4, 4, lambda x, y: (255, 210, 0, 255)))
+    moss = g.image(png(64, 64, lambda x, y: (46 + 8 * ((x * 7 + y * 3) % 5), 128 + 10 * ((x + 2 * y) % 3), 52, 255)))
+    ramp = lambda x, y: (255 * max(0.0, min(1.0, (x / 63 - 0.3) / 0.4)),) * 3 + (255,)
+    mask = g.image(png(64, 64, ramp))
+    layer = dict(color=dict(index=moss), mask=dict(index=mask), roughness=0.25, metallic=0, height=0.6, sharpness=0.75)
+    material = dict(name="bricks-layered", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicRoughnessTexture=dict(index=rough), metallicFactor=0, roughnessFactor=1),
+                    occlusionTexture=dict(index=o),
+                    extras=dict(psychoengine=dict(version=1, height=dict(index=h), heightMm=24, layer=layer)))
+    return g.glb(quad(1.6), material)
+
+
+def skin_tile():
+    """Skin carrying its own scattering and cavity maps: the left half
+    scatters least and keeps its whole highlight, the right half scatters
+    the family's full distance and keeps a quarter of it."""
+    g = Gltf()
+    c = g.image(png(4, 4, lambda x, y: (200, 150, 130, 255)))
+    rough = g.image(png(4, 4, lambda x, y: (255, 115, 0, 255)))
+    reach = g.image(png(64, 64, lambda x, y: (0 if x < 32 else 255,) * 3 + (255,)))
+    cavity = g.image(png(64, 64, lambda x, y: (255 if x < 32 else 64,) * 3 + (255,)))
+    skin = dict(family="skin", weight=1, roughness=0.45, ior=1.4)
+    material = dict(name="skin-sample", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicRoughnessTexture=dict(index=rough), metallicFactor=0, roughnessFactor=1),
+                    extras=dict(psychoengine=dict(version=1, shading=skin, scattering=dict(index=reach), cavity=dict(index=cavity))))
+    return g.glb(quad(0.5), material)
 
 
 def brushed():
@@ -232,7 +285,10 @@ def main():
     eye_shading = dict(family="eye", weight=1, roughness=0.5, ior=1.376, iris=0.16, depth=0.45)
     files = {
         "relief-tile.glb": (relief_tile(), dict(visual=True)),
+        "relief-tile-virtual.glb": (relief_tile_virtual(), dict(visual=True, textureEdge=1024, virtual=True)),
+        "blend-tile.glb": (blend_tile(), dict(visual=True)),
         "brushed.glb": (brushed(), dict(visual=True)),
+        "skin-tile.glb": (skin_tile(), dict(visual=True)),
         "eye.glb": (eye(), dict(visual=True, materials=dict(eye=dict(shading=eye_shading)))),
     }
     entries = []

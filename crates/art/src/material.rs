@@ -77,6 +77,13 @@ pub struct Layer{
     /// Metres from the lowest to the highest point of the relief map's height.
     #[serde(default,rename="heightM",skip_serializing_if="Option::is_none")]
     pub height:Option<f32>,
+    /// Slot of a second layer laid over this one where the relief map's
+    /// mask lets it, and how its edge follows the height and how sharp it
+    /// is, each 0 to 1. See `relief`.
+    #[serde(default,rename="layerMap",skip_serializing_if="Option::is_none")]
+    pub layer:Option<u32>,
+    #[serde(default,rename="layerEdge",skip_serializing_if="Option::is_none")]
+    pub layer_edge:Option<[f32;2]>,
 }
 pub fn mean_coverage(rgba:&[u8])->f32{
     if rgba.len()<4{return 0.}
