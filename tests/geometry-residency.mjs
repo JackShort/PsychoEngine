@@ -28,6 +28,8 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
         supportIndices:domains.reduce((n,d)=>n+(d.supportIndices??0),0),
         refined:sum(domains,'refined'),substitutions:sum(domains,'substitutions'),frustum:sum(domains,'frustum'),
         occluded:sum(domains,'occluded'),leaves:sum(domains,'leafDraws'),misses:s.pageMisses,
+        apexDraws:sum(domains,'apexDraws'),shedDraws:sum(domains,'shedDraws'),demand:sum(domains,'demand'),
+        outputLimit:domains.reduce((n,d)=>n+d.gpu.outputLimit,0),errorScale:Math.max(...domains.map(d=>d.gpu.errorScale)),
         levels:[...new Set(domains.flatMap(d=>d.levels))].sort((a,b)=>a-b),
         projectedError:Math.max(0,...domains.map(d=>d.projectedError)),
         missingError:Math.max(0,...domains.map(d=>d.missingError)),
@@ -177,6 +179,80 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
     return {rows:t.rows,depth,albedo,repeated,digest:g.digest()}
   })
   await snap('return')
+  // Bounded residency. Lower the model page ceiling below the resident set,
+  // keep the full cut, look away, return and restore the profile budget.
+  const eviction=await page.evaluate(async()=>{
+    const t=cutTest
+    const state=()=>JSON.parse(r.report()).geometry.residency
+    const before=state()
+    if(!r.geometryBudget||!before||!before.residentPages)return {skipped:'no clustered model pages'}
+    const leaves=t.rows.find(v=>v.name==='leaves')
+    const mark=t.rows.length
+    let limit=r.geometryBudget(Math.floor(before.residentBytes*0.6))
+    r.released()
+    const trace=[]
+    const watch=async(name,camera,count)=>{
+      for(let i=0;i<count;i++){
+        const row=await t.sample(name,camera)
+        const now=state()
+        trace.push({name,indices:row.indices,substitutions:row.substitutions,residentBytes:now.residentBytes,
+          evictions:now.evictions,protectedPages:now.protectedPages})
+      }
+      return state()
+    }
+    // Pages the full cut never opens leave first. The ceiling then drops
+    // below what the full cut itself holds. Every page that cut draws from
+    // or opens stays, whatever the ceiling.
+    await watch('evict-held',t.full,12)
+    limit=r.geometryBudget(Math.floor(state().residentBytes*0.6))
+    const held=await watch('evict-held',t.full,8)
+    const away=await watch('evict-away',t.far,24)
+    const released=[...r.released()]
+    // Return with the ceiling still low. The cut asks again for what it
+    // misses as far as room allows, then settles on parents for the rest.
+    const asked=new Set()
+    let quiet=0
+    for(let round=0;round<24&&quiet<3;round++){
+      await t.sample('evict-return',t.full)
+      const wanted=[...r.requests()].filter(id=>t.pages.includes(id))
+      for(const id of r.released())released.push(id)
+      quiet=wanted.length?0:quiet+1
+      for(const id of wanted){asked.add(id);await load(id)}
+    }
+    const back=await watch('evict-settled',t.full,4)
+    r.geometryBudget()
+    const resident=new Set(JSON.parse(r.report()).geometry.resident)
+    for(const id of t.pages)if(!resident.has(id))await load(id)
+    for(let i=0;i<10;i++)await t.sample('evict-restored',t.full)
+    const restored=t.rows.at(-1)
+    return {limit,before,held,away,back,restored:state(),released,asked:[...asked],trace,
+      leaves:{indices:leaves.indices},final:{indices:restored.indices,substitutions:restored.substitutions,misses:restored.misses},
+      rows:t.rows.slice(mark),digest:g.digest()}
+  })
+  // Shared output. Lower every domain's limit to its floors plus its
+  // largest cut: the full cut no longer fits, so the farthest placements
+  // draw their floor. Without an explicit pixel limit the error scale then
+  // widens until the cut fits; restoring the limit brings back the same cut.
+  const output=await page.evaluate(async()=>{
+    const t=cutTest
+    const mark=t.rows.length
+    const near=t.rows.findLast(v=>v.name==='near')
+    const limits=r.cutBudget(0)
+    const shed=await t.sample('budget-shed',t.full)
+    const trace=[]
+    for(let i=0;i<40;i++){
+      const row=await t.sample('budget-adapt',t.near)
+      trace.push({indices:row.indices,demand:row.demand,shed:row.shedDraws,scale:row.errorScale,limit:row.outputLimit})
+      if(i>=8&&!row.shedDraws&&row.errorScale>1)break
+    }
+    const adapted=t.rows.at(-1)
+    r.cutBudget()
+    let relaxed=adapted
+    for(let i=0;i<80&&relaxed.errorScale>1;i++)relaxed=await t.sample('budget-relax',t.near)
+    await t.sample('budget-reset',{...t.near,clusterError:1e6})
+    const back=await t.sample('budget-near',t.near)
+    return {limits,shed,adapted,relaxed,back,near,trace,rows:t.rows.slice(mark),digest:g.digest()}
+  })
   const outcomes=post.rows
   const peak=field=>Math.max(...outcomes.map(r=>r[field]))
   const total=field=>outcomes.reduce((s,r)=>s+r[field],0)
@@ -195,14 +271,43 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
   check('proxy.stability',sameProxies,held.proxies)
   check('authoritative',outcomes.every(v=>v.digest===ready.digest)&&post.digest===ready.digest,post.digest)
   if(extra)check('corruption',partial.corruptionRejected,partial.corruptionRejected)
+  if(!eviction.skipped){
+    const e=eviction,steady=e.trace.filter(v=>v.name==='evict-held')
+    check('eviction.held',steady.every(v=>v.indices===e.leaves.indices&&v.substitutions===0),steady)
+    check('eviction.bounded',e.away.residentBytes<=e.limit&&e.away.evictions>e.held.evictions,
+      {limit:e.limit,away:e.away.residentBytes,evictions:e.away.evictions})
+    check('eviction.released',e.away.evictedPages.every(id=>e.released.includes(id)),e.released)
+    check('eviction.return',e.asked.length>0&&e.back.returns>0&&e.back.residentBytes<=e.limit,
+      {asked:e.asked,returns:e.back.returns,resident:e.back.residentBytes})
+    check('eviction.partition',e.rows.every(v=>v.cutValid),e.rows.length)
+    check('eviction.authoritative',e.rows.every(v=>v.digest===ready.digest&&v.proxies.digest===held.proxies.digest)&&
+      e.digest===ready.digest,e.digest)
+    // Restoring after evictions usually compacts the pool first, so this
+    // also covers relocated pages and their rebased indices.
+    check('eviction.restored',e.final.indices===e.leaves.indices&&!e.final.substitutions&&!e.final.misses,
+      {...e.final,compactions:e.restored.compactions,movedBytes:e.restored.movedBytes})
+  }
+  {
+    const o=output
+    check('output.shed',o.shed.cutValid&&o.shed.shedDraws>0&&o.shed.demand>o.shed.outputLimit&&o.shed.indices<=o.shed.outputLimit,
+      {indices:o.shed.indices,demand:o.shed.demand,limit:o.shed.outputLimit,shed:o.shed.shedDraws})
+    check('output.adapt',o.adapted.errorScale>1&&(o.adapted.shedDraws===0||o.adapted.errorScale>=16)&&o.adapted.indices<=o.adapted.outputLimit,o.trace)
+    check('output.restored',o.relaxed.errorScale===1&&o.back.shedDraws===0&&o.back.indices===o.near.indices,
+      {scale:o.relaxed.errorScale,indices:o.back.indices,near:o.near.indices})
+    check('output.partition',o.rows.every(v=>v.cutValid),o.rows.length)
+    check('output.authoritative',o.rows.every(v=>v.digest===ready.digest&&v.proxies.digest===held.proxies.digest)&&o.digest===ready.digest,o.digest)
+  }
   const summary={
     entity,tag:ready.tag,pages:ready.pages,peakProjectedError:peak('projectedError'),peakMissingError:peak('missingError'),
     pageMisses:total('misses'),peakPageMisses:peak('misses'),substitutions:total('substitutions'),peakSubstitutions:peak('substitutions'),
     peakResidentPageBytes:peak('residentBytes'),peakGeometryBufferBytes:peak('geometryBufferBytes'),
     peakCutBufferBytes:peak('cutBufferBytes'),peakRendererBytes:peak('rendererBytes'),peakWasmBytes:peak('wasmBytes'),
-    digest:post.digest,coverage,depth:post.depth,albedo:post.albedo,repeated:post.repeated
+    digest:post.digest,coverage,depth:post.depth,albedo:post.albedo,repeated:post.repeated,
+    residency:eviction.skipped?eviction:{limit:eviction.limit,before:eviction.before,held:eviction.held,away:eviction.away,
+      settled:eviction.back,restored:eviction.restored,asked:eviction.asked,released:eviction.released,trace:eviction.trace},
+    output:{limits:output.limits,shed:output.shed,adapted:output.adapted,trace:output.trace}
   }
-  return {checks,geometry:summary,samples:outcomes,verdict:checks.every(c=>c.pass)?'pass':'fail'}
+  return {checks,geometry:summary,samples:outcomes.concat(eviction.rows??[],output.rows),verdict:checks.every(c=>c.pass)?'pass':'fail'}
 }
 
 export async function inspectResidency(ctx){

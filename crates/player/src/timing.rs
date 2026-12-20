@@ -1,7 +1,6 @@
 //! Non-blocking optional pass timestamps. Query results are drained in short batches.
 //! Every resolve slot has a 256-byte aligned offset. No image copy or CPU wait is required.
-use crate::gpu::empty;
-use std::{cell::RefCell, rc::Rc};
+use crate::{gpu::empty, shared::Shared};
 use wgpu::{self as w, Buffer, BufferUsages as B, Device, QuerySet};
 const BATCH: u32 = 32;
 const PAIRS: u32 = 10;
@@ -13,8 +12,10 @@ const TIMELINE_QUERIES: u32 = 34;
 // Slot 17 is the opaque depth prepass. 18..20 measure local map writes.
 const LOCAL_QUERIES: u32 = TIMELINE_QUERIES + 2 + 2 * crate::shadows::UPDATES as u32;
 // Lighting passes added after the public trace rows keep their own pairs:
-// the occlusion trace and its filter. Read them with `lighting`.
-pub(crate) const LIGHTING_PAIRS: usize = 5;
+// the occlusion trace and its filter, two distant sun cascades, the
+// transparent pass when it stands alone, the skin filter and the virtual
+// tile feedback gather. Read them with `lighting`.
+pub(crate) const LIGHTING_PAIRS: usize = 8;
 const QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
 pub(crate) struct Timer {
@@ -23,11 +24,11 @@ pub(crate) struct Timer {
     count: u32,
     frames: Vec<u32>,
     period: f32,
-    overlay: Rc<RefCell<Option<(u32, f32)>>>,
-    extensions: Rc<RefCell<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>>,
-    lighting: Rc<RefCell<[Option<(u32, f32)>; LIGHTING_PAIRS]>>,
-    ready: Rc<RefCell<Vec<f32>>>,
-    detail: Option<Rc<RefCell<Vec<f64>>>>,
+    overlay: Shared<Option<(u32, f32)>>,
+    extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
+    lighting: Shared<[Option<(u32, f32)>; LIGHTING_PAIRS]>,
+    ready: Shared<Vec<f32>>,
+    detail: Option<Shared<Vec<f64>>>,
 }
 impl Timer {
     pub fn new(d: &Device, q: &w::Queue) -> Option<Self> {
@@ -51,11 +52,11 @@ impl Timer {
             count: 0,
             frames: vec![],
             period: q.get_timestamp_period(),
-            ready: Rc::default(),
+            ready: Shared::default(),
             detail: None,
-            overlay: Rc::default(),
-            extensions: Rc::default(),
-            lighting: Rc::default(),
+            overlay: Shared::default(),
+            extensions: Shared::default(),
+            lighting: Shared::default(),
         })
     }
     pub fn compute(&self, i: u32) -> w::ComputePassTimestampWrites<'_> {
@@ -195,7 +196,7 @@ impl Timer {
     }
     pub fn instrument(&mut self, enabled: bool) {
         if self.detail.is_some() != enabled {
-            self.detail = enabled.then(Rc::default);
+            self.detail = enabled.then(Shared::default);
         }
     }
     pub const fn span_width()->u32{TIMELINE_QUERIES+2}

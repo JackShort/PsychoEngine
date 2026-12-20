@@ -22,6 +22,8 @@ mod samples;
 mod morph;
 #[path="visual_stream.rs"]
 mod deformation;
+#[path="visual_traced.rs"]
+mod traced;
 use morph::{MorphRows, Shapes};
 #[cfg(any(test, target_arch = "wasm32"))]
 #[path = "diagnostics/visual.rs"]
@@ -47,6 +49,21 @@ struct Joint {
     previous: Mat4,
 }
 const NO_LAYER: u32 = material::MAX_LAYERS as u32;
+/// The least width a strand is drawn at, in pixels. A thinner one keeps
+/// this width and covers that much less of it. The model shader holds the
+/// same number.
+pub const STRAND_PIXELS: f32 = 1.;
+/// Frames over which strands fade in over their cards, or out.
+pub const STRAND_FADE: f32 = 8.;
+/// One frame's step of that fade. A cut in the view lands at once.
+fn strand_fade(now: f32, wanted: bool, cut: bool) -> f32 {
+    let goal = if wanted { 1. } else { 0. };
+    if cut {
+        goal
+    } else {
+        (now + (goal - now).clamp(-1. / STRAND_FADE, 1. / STRAND_FADE)).clamp(0., 1.)
+    }
+}
 fn rows(m: Mat4) -> [Vec4; 3] {
     [m.row(0), m.row(1), m.row(2)]
 }
@@ -258,6 +275,10 @@ struct Part {
     previous: Vec<Mat4>,
     drawn: bool,
     high: bool,
+    /// How far hair that has both forms has turned from cards to strands.
+    tress: f32,
+    /// Pieces whose triangles the traced scene holds.
+    traced: Vec<bool>,
 }
 struct Root {
     id: String,
@@ -344,7 +365,11 @@ impl Root {
                 material.metallic = 1.;
                 material.average = surface.average.unwrap_or([1.; 3]);
                 if surface.flags & material::ALPHA != 0 {
-                    material.cutoff = if surface.flags & material::CUTOUT != 0 { 0.5 } else { 0.4 };
+                    material.cutoff = if surface.flags & material::CUTOUT != 0 {
+                        material::cutoff(surface.flags)
+                    } else {
+                        0.4
+                    };
                 }
             }
             let clip = v
@@ -382,6 +407,8 @@ impl Root {
                 previous: vec![Mat4::IDENTITY; model.pieces.len()],
                 drawn: false,
                 high: false,
+                tress: 0.,
+                traced: vec![],
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -394,16 +421,45 @@ struct Draw {
     indices: Range<u32>,
     instances: Range<u32>,
 }
+/// The forward programs that draw opaque model pieces, in drawing order.
+/// Each holds only the shading its pieces need: one that held all of it
+/// would run slower on every surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Program {
+    /// Every family but skin, hair and eyes, without a relief map.
+    #[default]
+    Plain = 0,
+    /// Pieces with a relief map, and eyes.
+    Deep = 1,
+    /// Skin and hair.
+    Living = 2,
+}
+impl Program {
+    /// The program for a family and whether its colour map has a relief map.
+    pub fn of(family: usize, relief: bool) -> Self {
+        match family {
+            3 | 4 => Self::Living,
+            7 => Self::Deep,
+            _ if relief => Self::Deep,
+            _ => Self::Plain,
+        }
+    }
+}
 struct Pending {
     start: u32,
     count: u32,
     distance: f32,
     object: Object,
+    /// The forward program that shades the piece when it is opaque.
+    program: Program,
 }
 #[derive(Default)]
 struct Batch {
     pending: Vec<Pending>,
     draws: Vec<Draw>,
+    /// Where the opaque draws of each program begin. Each program's draws
+    /// end where the next one's begin; the last end with the list.
+    starts: [usize; 3],
 }
 impl Batch {
     fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
@@ -412,13 +468,24 @@ impl Batch {
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
         } else {
-            self.pending.sort_unstable_by_key(|p| p.start);
+            self.pending.sort_unstable_by_key(|p| (p.program, p.start));
         }
+        let mut program = Program::Plain;
+        self.starts = [0; 3];
         for item in self.pending.drain(..) {
             let start = instances.len() as u32;
             instances.push(item.object);
+            // The first piece of each program starts a draw of its own, so
+            // no draw holds pieces of two programs.
+            let first = !transparent && item.program != program;
+            if first {
+                for p in program as usize + 1..=item.program as usize {
+                    self.starts[p] = self.draws.len();
+                }
+                program = item.program;
+            }
             if let Some(last) = self.draws.last_mut() {
-                if last.indices.start == item.start {
+                if last.indices.start == item.start && !first {
                     last.instances.end += 1;
                     continue;
                 }
@@ -428,10 +495,24 @@ impl Batch {
                 instances: start..start + 1,
             });
         }
+        for p in program as usize + 1..3 {
+            self.starts[p] = self.draws.len();
+        }
+    }
+    /// The opaque draws of one program.
+    fn of(&self, program: Program) -> &[Draw] {
+        let i = program as usize;
+        let end = if i + 1 < 3 { self.starts[i + 1] } else { self.draws.len() };
+        &self.draws[self.starts[i]..end]
     }
 }
 #[derive(Default)]
 struct Stats {
+    /// Placements drawn as clusters, by the forward program each needs.
+    /// Each program draws only its own placements from the shared cut.
+    cut_programs: [usize; 3],
+    /// Opaque pieces shaded by each program, those drawn as clusters included.
+    programs: [usize; 3],
     hidden: usize,
     visible: usize,
     submitted: usize,
@@ -444,7 +525,12 @@ struct Stats {
     refractive: usize,
     /// Those with a rough layer, which read blurred levels of the scene.
     frosted: usize,
-    families: [usize;7],
+    /// Widest mean scattering radius of visible skin, in pixels.
+    flesh: f32,
+    strand_px: f32,
+    strand_parts: usize,
+    strand_triangles: usize,
+    families: [usize;8],
     skinned: usize,
     logical_joints: usize,
     sampled: usize,
@@ -490,6 +576,10 @@ struct Planner {
     planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
     requests: BTreeSet<u32>,
+    /// Whether hair that has strands may draw them.
+    strands: bool,
+    /// Per colour map slot, the slot of its relief map.
+    relief: [Option<u32>; material::MAX_LAYERS],
 }
 impl Planner {
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
@@ -553,7 +643,7 @@ impl Planner {
                 }
             }
             for piece in &m.pieces {
-                for layer in [piece.material.texture, piece.material.emissive_map]
+                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map, piece.material.layer_map]
                     .into_iter()
                     .flatten()
                 {
@@ -574,7 +664,14 @@ impl Planner {
             });
         }
         let mut coverage = [1.; material::MAX_LAYERS];
+        let mut relief = [None; material::MAX_LAYERS];
         for layer in &manifest.materials {
+            if let Some(r) = layer.relief {
+                if !manifest.materials.iter().any(|m| m.slot == r) {
+                    return Err(format!("missing relief layer {r}"));
+                }
+                *relief.get_mut(layer.slot as usize).ok_or("invalid material slot")? = Some(r);
+            }
             if let Some(mean) = layer.coverage {
                 if !(0.0..=1.).contains(&mean) { return Err("invalid material coverage".into()); }
                 *coverage.get_mut(layer.slot as usize).ok_or("invalid material slot")? = mean;
@@ -594,6 +691,7 @@ impl Planner {
             focus: Vec3::ZERO,
             reach: [0.; 2],
             pair: 0.,
+            strands: true,
             transparent: Batch::default(),
             instances: vec![],
             joints: vec![],
@@ -607,6 +705,7 @@ impl Planner {
             shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
+            relief,
         })
     }
 
@@ -796,11 +895,39 @@ impl Planner {
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     part.high=binding.map_or(gpu.loaded.is_some()&&wanted,|s|s.high(gpu.loaded.is_some(),wanted));
                 }
+                // Hair with both forms shows strands once it is wide enough
+                // on screen and cards below that. The limit to leave is
+                // lower than the one to enter, and the change takes a few
+                // frames: strands thin out over cards that are still there.
+                if model.strand_pixels > 0. {
+                    let mut wide = 0f32;
+                    for (i, piece) in model.pieces.iter().enumerate() {
+                        if piece.tress == Some(Tress::Strands) {
+                            let b = current[i].1;
+                            wide = wide.max(2. * b.radius() * view.px / (b.center().distance(view.eye) - 0.3 * b.radius()).max(0.05));
+                        }
+                    }
+                    let limit = model.strand_pixels * if part.tress > 0. { 0.82 } else { 1. };
+                    let wanted = self.strands && part.high && wide >= limit;
+                    part.tress = strand_fade(part.tress, wanted, reset);
+                    self.stats.strand_px = self.stats.strand_px.max(wide);
+                } else {
+                    part.tress = 0.;
+                }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
                 for (i, piece) in model.pieces.iter().enumerate() {
                     let (matrix, b, offset) = current[i];
                     let old = if reset { matrix } else { part.previous[i] };
                     part.previous[i] = matrix;
+                    // Strands draw once they have begun to fade in, over
+                    // their cards. The cards stay as the body of the hair
+                    // and go on casting its shadow, so neither changes
+                    // with the form.
+                    let (show, casts) = match piece.tress {
+                        Some(Tress::Strands) if part.tress <= 0. => continue,
+                        Some(Tress::Strands) => (true, false),
+                        Some(Tress::Cards) | None => (true, true),
+                    };
                     let mut response = if part.imported {
                         piece.material
                     } else {
@@ -838,6 +965,10 @@ impl Planner {
                     if opacity <= 0. || cutoff > 1. {
                         continue;
                     }
+                    // A strand has no test of its own. The slot tells the
+                    // shader what it is and how far it has faded in.
+                    let strand = piece.tress == Some(Tress::Strands);
+                    let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { cutoff };
                     let glow = (tint * Vec3::from_array(response.glow) + color * part.emission)
                         * state.emission;
                     let coverage = if cutoff > 0. || response.blend {
@@ -868,6 +999,8 @@ impl Planner {
                             && self.proxies.len() + proxies <= proxy_limit;
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
                             && offset.is_none() && binding.is_none();
+                        // Traced probe rays skip these boxes. See traced.rs.
+                        let covered = part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
@@ -885,6 +1018,9 @@ impl Planner {
                             // Negative values flag fractional coverage before
                             // flattening. max.w retains the original radiance.
                             proxy.albedo[3] = if coverage < 1. { -coverage } else { power };
+                            if covered {
+                                proxy.max[3] = -1. - proxy.max[3];
+                            }
                             if rigid && coverage>=1. && let Some(local)=local {
                                 self.planes.consider(self.proxies.len(),local,matrix,&mut proxy);
                             }
@@ -913,9 +1049,12 @@ impl Planner {
                         self.stats.culled += 1;
                         continue;
                     }
+                    let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     if visible {
                         self.demand.include(b, travel, opacity, response.texture,
                             response.emissive_map.filter(|_| glow.max_element() > 0.));
+                        // A relief map is read where its colour map is.
+                        self.demand.include(b, travel, opacity, relief, None);
                     }
                     let joints = piece
                         .skin
@@ -971,23 +1110,46 @@ impl Planner {
                     } else {
                         (piece.first, piece.count)
                     };
-                    if visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
+                    if show && visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
+                        let program = Program::of(shading.family as usize, relief.is_some());
                         let item = Pending {
                             start,
                             count,
                             distance: b.center().distance_squared(view.eye),
                             object,
+                            program,
                         };
                         self.stats.families[shading.family as usize] += 1;
+                        if strand {
+                            self.stats.strand_parts += 1;
+                            self.stats.strand_triangles += count as usize / 3;
+                        }
+                        if shading.family as usize == 3 {
+                            // The nearest the piece can be to the eye bounds
+                            // how far its light spreads on screen.
+                            let nearest = b.center().distance(view.eye) - b.radius();
+                            self.stats.flesh = self.stats.flesh.max(crate::skin::reach(shading.weight, view.px, nearest.max(0.05)));
+                        }
                         if response.blend || opacity < 0.9999 || transmission > 0. {
                             self.transparent.pending.push(item);
                             self.stats.transparent += 1;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            self.jobs.submit(job,self.instances.len(),matrix);
+                            // A skinned cluster poses its node bounds from the
+                            // same matrices the vertex shader skins with.
+                            if let Some(skin)=piece.skin {
+                                let a=part.pose.starts[skin];
+                                let n=model.rig.skins[skin].joints.len();
+                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,&part.pose.joints[a..a+n]);
+                            } else {
+                                self.jobs.submit_with(job,self.instances.len(),matrix,program as u32);
+                            }
                             self.instances.push(object);
+                            self.stats.cut_programs[program as usize] += 1;
+                            self.stats.programs[program as usize] += 1;
                         } else {
+                            self.stats.programs[program as usize] += 1;
                             self.opaque.pending.push(item);
                         }
                         self.stats.submitted += 1;
@@ -999,7 +1161,7 @@ impl Planner {
                     } else {
                         self.stats.culled += 1;
                     }
-                    if shadow {
+                    if shadow && casts {
                         if let Some(keys)=&mut self.shadow_keys {
                             // Track draw data that can affect depth, including
                             // alpha testing and LOD. A previous matrix never
@@ -1030,12 +1192,13 @@ impl Planner {
                             count,
                             distance,
                             object,
+                            program: Program::Plain,
                         });
                         self.stats.shadow += 1;
                     }
                     for layer in 0..2 {
-                        if distant[layer] {
-                            self.distant[layer].pending.push(Pending { start, count, distance, object });
+                        if distant[layer] && casts {
+                            self.distant[layer].pending.push(Pending { start, count, distance, object, program: Program::Plain });
                         }
                     }
                 }
@@ -1070,7 +1233,8 @@ impl Planner {
                 .map(|(i, p)| {
                     let lo = Vec3::from_slice(&p.min);
                     let hi = Vec3::from_slice(&p.max);
-                    let power = 1. + p.max[3].min(100.);
+                    // Covered proxies keep their glow as -1 - glow.
+                    let power = 1. + p.max[3].max(-1. - p.max[3]).min(100.);
                     (
                         i,
                         power * (hi - lo).length_squared()
@@ -1096,8 +1260,84 @@ impl Planner {
         }
     }
 }
+/// Scratch space and a rebase pass to slide resident cluster pages together.
+/// WebGPU forbids a copy within one buffer, so each range goes through
+/// scratch. Indices hold absolute vertex numbers and shift with them.
+struct Relocation {
+    vertices: Buffer,
+    indices: Buffer,
+    pipeline: wgpu::ComputePipeline,
+}
+impl Relocation {
+    fn new(d: &Device, (v, i): (u32, u32)) -> Self {
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cluster page relocation"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/relocate.wgsl").into()),
+        });
+        Self {
+            vertices: empty(d, "relocated cluster vertices", B::COPY_SRC | B::COPY_DST, (v as usize * std::mem::size_of::<ModelVertex>()).max(4)),
+            indices: empty(d, "relocated cluster indices", B::COPY_SRC | B::COPY_DST | B::STORAGE, (i as usize * 4).max(4)),
+            pipeline: crate::gpu::cs(d, &module, "rebase"),
+        }
+    }
+    /// Submit the moves before any later write to the pools, then publish
+    /// the new addresses. Earlier frames finished with the old ranges, and
+    /// the next frame's cut reads only the new ones.
+    #[allow(clippy::too_many_arguments)]
+    fn apply(&self, d: &Device, q: &Queue, vertices: &Buffer, indices: &Buffer, (fv, fi): (usize, usize), cuts: &mut Cuts, moves: &[crate::residency::Move]) {
+        let stride = std::mem::size_of::<ModelVertex>() as u64;
+        let mut e = d.create_command_encoder(&Default::default());
+        let mut order = moves.to_vec();
+        order.sort_unstable_by_key(|m| m.vertex[1]);
+        for m in order.iter().filter(|m| m.vertex[0] != m.vertex[1] && m.vertices > 0) {
+            let bytes = u64::from(m.vertices) * stride;
+            e.copy_buffer_to_buffer(vertices, (fv as u64 + u64::from(m.vertex[0])) * stride, &self.vertices, 0, bytes);
+            e.copy_buffer_to_buffer(&self.vertices, 0, vertices, (fv as u64 + u64::from(m.vertex[1])) * stride, bytes);
+        }
+        order.sort_unstable_by_key(|m| m.index[1]);
+        let align = u64::from(d.limits().min_storage_buffer_offset_alignment);
+        for m in order.iter().filter(|m| m.indices > 0) {
+            let bytes = u64::from(m.indices) * 4;
+            e.copy_buffer_to_buffer(indices, (fi as u64 + u64::from(m.index[0])) * 4, &self.indices, 0, bytes);
+            let at = (fi as u64 + u64::from(m.index[1])) * 4;
+            let start = at / align * align;
+            let shift = m.vertex[1].wrapping_sub(m.vertex[0]);
+            let job = crate::gpu::upload(d, "relocation job", B::UNIFORM, &[m.indices, shift, ((at - start) / 4) as u32, 0]);
+            let window = wgpu::BufferBinding { buffer: indices, offset: start, size: std::num::NonZeroU64::new(at - start + bytes) };
+            let group = crate::gpu::group(d, &self.pipeline, &[
+                crate::gpu::buf(0, &self.indices),
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(window) },
+                crate::gpu::buf(2, &job),
+            ]);
+            let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("rebase relocated cluster page"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(m.indices.div_ceil(64), 1, 1);
+        }
+        q.submit([e.finish()]);
+        for m in moves {
+            cuts.install(q, m.page, (fi + m.index[1] as usize) as u32, m.indices);
+        }
+    }
+}
+
 pub struct Visuals {
     pub cuts:Option<Cuts>,
+    /// Model trees of the parts that the traced scene holds.
+    pub traced: crate::traced::Library,
+    /// Bounded pool for hierarchy pages behind the fixed region.
+    pub residency:Option<crate::residency::Residency>,
+    /// Pages evicted, or refused for lack of room, since the last drain.
+    /// The streaming client may request them again.
+    pub released:Vec<u32>,
+    /// Elements reserved at the front of the model buffers for the
+    /// foundation and conventional detail pages, which never move.
+    fixed_vertices: usize,
+    fixed_indices: usize,
+    /// Created on the first compaction of the pool.
+    relocation: Option<Relocation>,
+    largest_page: (u32, u32),
+    device: Device,
     planner: Planner,
     pub(crate) vertices: Buffer,
     pub(crate) indices: Buffer,
@@ -1116,6 +1356,8 @@ impl Visuals {
         p: &Project,
         manifest: &Manifest,
         mut stream: Stream,
+        trace_rows: usize,
+        tier: crate::tier::Tier,
     ) -> Result<Option<Self>, String> {
         if manifest.visuals.is_empty() {
             if !stream.vertices.is_empty()
@@ -1128,8 +1370,9 @@ impl Visuals {
             }
             return Ok(None);
         }
-        let planner = Planner::new(p, manifest, &mut stream)?;
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false)?;
+        let mut planner = Planner::new(p, manifest, &mut stream)?;
+        let traced = planner.trace(&manifest.visuals, &manifest.traced, &stream, trace_rows);
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,tier.cut_indices())?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest
@@ -1145,6 +1388,18 @@ impl Visuals {
         if max_v > scene::MAX_VERTICES || max_i > scene::MAX_INDICES {
             return Err("scene exceeds model capacity".into());
         }
+        // Hierarchy pages move to a pool sized by the profile budget. Every
+        // other model page keeps its permanent place in the fixed region.
+        let stride = std::mem::size_of::<ModelVertex>();
+        let clustered = cuts.as_ref().map(|c| manifest.pages.iter().filter(|p| c.pages.contains(&p.id))
+            .map(|p| (p.visual_vertices, p.visual_indices)).collect::<Vec<_>>()).unwrap_or_default();
+        let fixed_vertices = max_v - clustered.iter().map(|p| p.0 as usize).sum::<usize>();
+        let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
+        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(tier.geometry_budget(), stride, &clustered));
+        let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+        let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
+        let max_v = fixed_vertices + pool_v as usize;
+        let max_i = fixed_indices + pool_i as usize;
         let mut pieces = 0;
         let mut bones = 0;
         for &slot in &manifest.visuals.slots {
@@ -1207,6 +1462,14 @@ impl Visuals {
         q.write_buffer(&indices, 0, bytemuck::cast_slice(&stream.indices));
         Ok(Some(Self {
             cuts,
+            traced,
+            residency,
+            released: vec![],
+            fixed_vertices,
+            fixed_indices,
+            relocation: None,
+            largest_page,
+            device: d.clone(),
             planner,
             vertices,
             indices,
@@ -1225,23 +1488,38 @@ impl Visuals {
         id: u32,
         catalog: &Catalog,
         mut stream: Stream,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if let Some(cuts)=self.cuts.as_mut().filter(|c|c.pages.contains(&id)){
             let stride=std::mem::size_of::<ModelVertex>();
+            let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
+            let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||
-                (self.vertex_count+stream.vertices.len())*stride>self.vertices.size()as usize||
-                (self.index_count+stream.indices.len())*4>self.indices.size()as usize{
+                stream.vertices.len()>pool_v as usize||stream.indices.len()>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
+            if cuts.offsets[id as usize][1]!=0{return Err("duplicate cluster page".into())}
             art::refinement::verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
-            for index in &mut stream.indices{*index+=self.vertex_count as u32;}
-            q.write_buffer(&self.vertices,(self.vertex_count*stride)as u64,bytemuck::cast_slice(&stream.vertices));
-            q.write_buffer(&self.indices,(self.index_count*4)as u64,bytemuck::cast_slice(&stream.indices));
+            let demand=cuts.need();
+            let Some(room)=residency.admit(id,stream.vertices.len()as u32,stream.indices.len()as u32,cuts.frame,&demand)else{
+                // Every resident page is still in use. Keep the parent and
+                // let the client ask again once the cut lets one go.
+                self.released.push(id);
+                return Ok(false)
+            };
+            for &page in &room.evicted{cuts.evict(q,page);}
+            self.released.extend_from_slice(&room.evicted);
+            if !room.moves.is_empty(){
+                let relocation=self.relocation.get_or_insert_with(||Relocation::new(&self.device,self.largest_page));
+                relocation.apply(&self.device,q,&self.vertices,&self.indices,(self.fixed_vertices,self.fixed_indices),cuts,&room.moves);
+            }
+            let vertex=(self.fixed_vertices+room.vertex as usize) as u32;
+            let first=(self.fixed_indices+room.index as usize) as u32;
+            for index in &mut stream.indices{*index+=vertex;}
+            q.write_buffer(&self.vertices,u64::from(vertex)*stride as u64,bytemuck::cast_slice(&stream.vertices));
+            q.write_buffer(&self.indices,u64::from(first)*4,bytemuck::cast_slice(&stream.indices));
             // The page table becomes visible only after both payload writes.
-            cuts.install(q,id,self.index_count as u32);
-            self.vertex_count+=stream.vertices.len();
-            self.index_count+=stream.indices.len();
-            return Ok(())
+            cuts.install(q,id,first,stream.indices.len()as u32);
+            return Ok(true)
         }
         let (slot, m) = catalog
             .models
@@ -1253,9 +1531,8 @@ impl Visuals {
         if self.planner.models[slot].loaded.is_some() {
             return Err("duplicate visual detail page".into());
         }
-        let stride = std::mem::size_of::<ModelVertex>();
-        if (self.vertex_count + stream.vertices.len()) * stride > self.vertices.size() as usize
-            || (self.index_count + stream.indices.len()) * 4 > self.indices.size() as usize
+        if self.vertex_count + stream.vertices.len() > self.fixed_vertices
+            || self.index_count + stream.indices.len() > self.fixed_indices
             || self
                 .planner
                 .morphs
@@ -1296,7 +1573,7 @@ impl Visuals {
         }
         q.write_buffer(
             &self.vertices,
-            (self.vertex_count * stride) as u64,
+            (self.vertex_count * std::mem::size_of::<ModelVertex>()) as u64,
             bytemuck::cast_slice(&stream.vertices),
         );
         q.write_buffer(
@@ -1308,7 +1585,7 @@ impl Visuals {
         self.planner.models[slot].loaded = Some(self.index_count as u32);
         self.vertex_count += stream.vertices.len();
         self.index_count += stream.indices.len();
-        Ok(())
+        Ok(true)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -1348,7 +1625,27 @@ impl Visuals {
         self.planner.requests.iter().copied()
     }
     pub fn prepare_cut(&mut self,q:&Queue,pixels:f32){
-        if let Some(c)=&mut self.cuts{c.prepare(q,&self.planner.jobs,pixels)}
+        if let Some(c)=&mut self.cuts{
+            // A lowered ceiling takes effect before the page table snapshot.
+            if let Some(r)=&mut self.residency{
+                for page in r.trim(&c.need()){c.evict(q,page);self.released.push(page);}
+            }
+            c.prepare(q,&self.planner.jobs,pixels)
+        }
+    }
+    /// Whether a missing hierarchy page has room to land now. Other pages
+    /// always do.
+    pub fn admissible(&self,manifest:&Manifest,page:u32)->bool{
+        let (Some(c),Some(r))=(&self.cuts,&self.residency)else{return true};
+        if !c.pages.contains(&page){return true}
+        manifest.pages.iter().find(|p|p.id==page)
+            .is_some_and(|p|r.admissible(p.visual_vertices,p.visual_indices,&c.need()))
+    }
+    pub fn residency_report(&self)->Value{
+        match (&self.cuts,&self.residency){
+            (Some(c),Some(r))=>r.report(&c.need()),
+            _=>Value::Null,
+        }
     }
     pub(crate) fn submitted(&self) -> impl Iterator<Item = (Range<u32>, Range<u32>)> + '_ {
         self.planner
@@ -1358,8 +1655,13 @@ impl Visuals {
             .chain(&self.planner.transparent.draws)
             .map(|entry| (entry.indices.clone(), entry.instances.clone()))
     }
+    /// Indices to cover when replaying any submitted span: the fixed
+    /// region's fill, or through the last pooled page.
     pub(crate) fn index_count(&self) -> u32 {
-        self.index_count as u32
+        match self.residency.as_ref().map(|r| r.index_end()) {
+            Some(end) if end > 0 => (self.fixed_indices + end as usize) as u32,
+            _ => self.index_count as u32,
+        }
     }
     pub fn shadow_keys(&self)->&[crate::shadows::Caster]{self.planner.shadow_keys.as_deref().unwrap_or_default()}
     pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
@@ -1374,6 +1676,22 @@ impl Visuals {
     /// Whether any of that glass is rough.
     pub fn frosted(&self) -> bool {
         self.planner.stats.frosted > 0
+    }
+    /// Widest mean scattering radius of the skin in view, in pixels. Zero
+    /// without skin.
+    pub fn flesh(&self) -> f32 {
+        self.planner.stats.flesh
+    }
+    /// Width on screen of the widest hair that holds strands, then the
+    /// strand pieces and triangles the last update drew.
+    pub fn strands(&self) -> (f32, usize, usize) {
+        let s = &self.planner.stats;
+        (s.strand_px, s.strand_parts, s.strand_triangles)
+    }
+    /// Whether hair that has strands may draw them. Applies from the next
+    /// `update`. Cards draw otherwise, at every range.
+    pub fn allow_strands(&mut self, allowed: bool) {
+        self.planner.strands = allowed;
     }
     /// Where the distant sun cascades are centred and how far from there
     /// each one collects casters. Applies from the next `update`.
@@ -1395,10 +1713,35 @@ impl Visuals {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
     }
+    /// Whether a forward program has opaque pieces in view. Plain is always
+    /// drawn, since it also takes the dense meshes when nothing else does.
+    pub fn uses(&self, program: Program) -> bool {
+        let p = &self.planner;
+        program == Program::Plain || p.stats.cut_programs[program as usize] > 0 || !p.opaque.of(program).is_empty()
+    }
+    /// The opaque pieces of one forward program, clustered placements
+    /// included. The cut is shared; each program draws its own commands.
+    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
+        let planner = &self.planner;
+        if let Some(c) = self.cuts.as_ref().filter(|_| planner.stats.cut_programs[program as usize] > 0) {
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64, Some(program as u32));
+        }
+        let draws = planner.opaque.of(program);
+        if draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
     pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
         if !shadow&&!transparent&&let Some(c)=&self.cuts{
             p.set_vertex_buffer(0,self.vertices.slice(..));
-            c.draw(p,&self.instances,std::mem::size_of::<Object>()as u64);
+            c.draw(p,&self.instances,std::mem::size_of::<Object>()as u64,None);
         }
         let batch = if shadow {
             &self.planner.shadow
@@ -1423,6 +1766,8 @@ impl Visuals {
         let mut report=json!({"entities":p.roots.len(),"models":p.models.len(),"visible":s.visible,"hidden":s.hidden,
             "materialDemand":p.demand.report(),
             "surfaceFamilies":world::shading::FAMILIES.into_iter().zip(s.families).collect::<std::collections::BTreeMap<_,_>>(),
+                        "skinReachPx":s.flesh,
+            "hairStrands":{"allowed":p.strands,"widestPx":s.strand_px,"parts":s.strand_parts,"triangles":s.strand_triangles},
             "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
             "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
             "morphControls":s.morph_controls,"morphParts":s.morph_parts,
@@ -1436,6 +1781,11 @@ impl Visuals {
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
+        report["residency"]=self.residency_report();
+        // Opaque pieces by forward program, and those that draw clusters.
+        let names = ["plain", "deep", "living"];
+        report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],
+            "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);
         report["sharedPalettes"]=json!(s.shared_palettes);
@@ -1448,3 +1798,84 @@ impl Visuals {
 #[cfg(test)]
 #[path = "visual_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod strand_tests {
+    use super::*;
+
+    #[test]
+    fn skin_and_hair_draw_after_everything_else_and_never_share_a_draw() {
+        let piece = |start, living: bool| Pending {
+            start,
+            count: 3,
+            distance: 0.,
+            object: Object::zeroed(),
+            program: if living { Program::Living } else { Program::Plain },
+        };
+        let mut batch = Batch::default();
+        // Two copies of one piece wear different materials: one plain, one skin.
+        batch.pending.extend([piece(30, true), piece(10, false), piece(30, false), piece(30, false), piece(20, true), piece(20, true)]);
+        let mut instances = vec![];
+        batch.compile(&mut instances, false);
+        let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
+        assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
+        assert_eq!(batch.starts, [0, 2, 2]);
+        // With no skin or hair, every draw is plain.
+        batch.pending.extend([piece(30, false), piece(10, false)]);
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.starts[2], batch.of(Program::Plain).len()), (batch.draws.len(), 2));
+        // The last plain piece and the first of skin can be the same piece.
+        batch.pending.extend([piece(30, true), piece(30, false)]);
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.starts, batch.draws.len()), ([0; 3], 0));
+    }
+    #[test]
+    fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program };
+        let mut batch = Batch::default();
+        batch.pending.extend([
+            piece(30, Program::Living),
+            piece(20, Program::Deep),
+            piece(10, Program::Plain),
+            piece(20, Program::Plain),
+            piece(20, Program::Deep),
+        ]);
+        let mut instances = vec![];
+        batch.compile(&mut instances, false);
+        let starts = |d: &[Draw]| d.iter().map(|d| (d.indices.start, d.instances.len())).collect::<Vec<_>>();
+        assert_eq!(starts(batch.of(Program::Plain)), [(10, 1), (20, 1)]);
+        assert_eq!(starts(batch.of(Program::Deep)), [(20, 2)]);
+        assert_eq!(starts(batch.of(Program::Living)), [(30, 1)]);
+        // Without deep pieces, skin starts where plain ends.
+        batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
+        batch.compile(&mut instances, false);
+        assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1], 0));
+        // Families: skin and hair live, eyes are deep with or without relief.
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [
+            Program::Plain, Program::Plain, Program::Plain, Program::Living,
+            Program::Living, Program::Plain, Program::Plain, Program::Deep]);
+        assert_eq!((Program::of(0, true), Program::of(3, true)), (Program::Deep, Program::Living));
+    }
+
+    #[test]
+    fn strands_fade_in_over_a_few_frames_and_land_at_once_on_a_cut() {
+        let mut fade = 0.;
+        let mut frames = 0;
+        while fade < 1. {
+            let next = strand_fade(fade, true, false);
+            assert!(next > fade && next - fade <= 1. / STRAND_FADE + 1e-6);
+            fade = next;
+            frames += 1;
+        }
+        assert_eq!(frames as f32, STRAND_FADE);
+        assert_eq!(strand_fade(fade, true, false), 1.);
+        // Out again at the same pace, and no further than gone.
+        for _ in 0..frames {
+            fade = strand_fade(fade, false, false);
+        }
+        assert_eq!((fade, strand_fade(fade, false, false)), (0., 0.));
+        assert_eq!((strand_fade(0.3, true, true), strand_fade(0.3, false, true)), (1., 0.));
+    }
+}

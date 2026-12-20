@@ -22,7 +22,7 @@ return sample.rows
 
 The input is scene-linear sRGB with D65 white. One scene unit is one metre. `uv` ranges from the upper left `[0,0]` to the lower right `[1,1]`. Depth is positive along the optical axis. Supply a camera ID to inherit its settings. Use `level` to select another scene. Supply `exposure` when comparing a time-varying environment. Omitting samples returns a four-point gray ramp.
 
-Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlights before final clamping. The API predicts a single sample after spatial filters. Bloom, sharpening, depth gathering, noise and UI need more information than one pixel contains. For a strict comparison set `bloom`, `sharpen` and `grain` to zero, omit lens blur and use a post-reconstruction HDR sample from the same frame. The [measurement test](../tests/grading.mjs) uses `resolvedPixels` to read that history.
+Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlights before final clamping. Pass `headroom`, from 1 to 64, to predict an [HDR display](hdr-output.md) that reaches that multiple of SDR white. Each row then adds `encoded`, the extended sRGB values the surface receives with SDR white at 1, and `atPeak`, which channels reach the headroom. The default, 1, is the SDR picture. The API predicts a single sample after spatial filters. Bloom, sharpening, depth gathering, noise and UI need more information than one pixel contains. For a strict comparison set `bloom`, `sharpen` and `grain` to zero, omit lens blur and use a post-reconstruction HDR sample from the same frame. The [measurement test](../tests/grading.mjs) uses `resolvedPixels` to read that history.
 
 ## Controls
 
@@ -60,6 +60,10 @@ The circle of confusion uses vertical field of view, output resolution, sensor h
 Use `grade` on the shot or author tracks like `"grade.stops":{keys:[{frame:0,value:-0.25},{frame:48,value:0.5}]}`. Each numeric control can be keyed. Use a three-component track for `gain`, `lift` or `whiteBalance`. Curve changes use separate shots. Exposure stays independent of the grade. Offline motion and depth of field use shutter and pupil samples. Lens blur from the player is disabled. A dissolve integrates scene lighting first, then blends the two display transforms in linear space. The view receipt retains both settings.
 
 Beauty EXR is scene-linear before display processing. PNG and the viewing copies use the display transform. Film and play share grade arithmetic. Bloom filtering, aperture sampling, dither and reconstruction can differ. Read [film delivery and recovery](cinema.md) before resuming an older version.
+
+## HDR displays
+
+On a display with headroom above SDR white, the player can present highlights brighter than white. The grade keeps its meaning: midtones, exposure and eye adaptation are unchanged, and only the highlights above each curve's knee rise. Read [HDR output](hdr-output.md) for the setting, the report and measurements.
 
 ## Reproduce
 

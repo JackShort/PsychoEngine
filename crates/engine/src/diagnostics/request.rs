@@ -150,7 +150,7 @@ fn validate(a: &mut Value) -> Result<()> {
             "cost" => 16,
             _ if FLOATS.contains(&name) => 8,
             _ => bail!(
-                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, bounce, emission, fog, velocity, wireframe or cost"
+                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, bounce, emission, fog, velocity, skin, wireframe or cost"
             ),
         }
     }

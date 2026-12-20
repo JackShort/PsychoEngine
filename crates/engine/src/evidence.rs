@@ -347,6 +347,35 @@ pub fn validate_workload(a:&Value)->Result<()>{
     }
     Ok(())
 }
+/// Play a route in the desktop player's own process, on the sealed build.
+fn desktop(db:&Db,build:&str,route:&Value)->Result<Value>{
+    let dir=jobs::locate(db,build)?;
+    let seal=pack::verify(&dir)?;
+    let path=project::local(&db.root,&format!(".engine/work/{}",store::token(&db.sql,"probe")?))?;
+    fs::create_dir_all(&path)?;
+    let outcome=(||->Result<Value>{
+        fs::write(path.join("route.json"),serde_json::to_vec(route)?)?;
+        let mut child=std::process::Command::new(pack::native_player()?).arg(&dir)
+            .arg("--route").arg(path.join("route.json")).arg("--report").arg(path.join("report.json"))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            .context("the desktop runner needs the native player, run scripts/native.sh")?;
+        let deadline=Instant::now()+Duration::from_secs(180);
+        loop{
+            if let Some(status)=child.try_wait()?{
+                ensure!(status.success(),"the desktop player could not play the route");
+                break
+            }
+            if Instant::now()>=deadline{let _=child.kill();let _=child.wait();bail!("desktop route timed out")}
+            thread::sleep(Duration::from_millis(30))
+        }
+        let mut out:Value=project::json_file(project::local(&path,"report.json")?)?;
+        ensure!(out.is_object()&&matches!(out.opt("verdict"),Some("pass"|"fail")),"invalid desktop report");
+        out["seal"]=seal["manifestSha256"].clone();
+        Ok(out)
+    })();
+    let _=fs::remove_dir_all(path);
+    outcome
+}
 fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let key=store::request(a)?;
     if let Some(response)=store::receipt(&db.sql,&s.actor,op,key,a)?{return Ok(response)}
@@ -373,9 +402,9 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         }else{project::play(&p,&project::compile(&p)?,&route)?};
         match a.opt("runner").unwrap_or("native"){
             "native"=>{native["routeInput"]=route;native}
-            "browser"=>{
+            other@("browser"|"desktop")=>{
                 input["route"]=route.clone();
-                let mut out=browser(db,a.text("build")?,&input,&mut blobs)?;
+                let mut out=if other=="desktop"{desktop(db,a.text("build")?,&route)?}else{browser(db,a.text("build")?,&input,&mut blobs)?};
                 if out["verdict"]=="pass"{
                     let mut checks=native["checks"].take();
                     let items=checks.as_array_mut().unwrap();
@@ -393,7 +422,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 }
                 out
             }
-            _=>bail!("runner must be native or browser")
+            _=>bail!("runner must be native, browser or desktop")
         }
     }else{
         browser(db,a.text("build")?,&input,&mut blobs)?

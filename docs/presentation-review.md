@@ -17,7 +17,7 @@ Choose a new output directory. The collector builds and checks a temporary direc
 
 ## Input plan
 
-Paths resolve relative to the plan. Absolute local paths also work. Use trusted evidence directories and explicit file names. Identifiers begin with an ASCII letter or digit and may also contain dots, underscores and hyphens. Titles and prompts are plain text. This example requests an optional case on one particular build. Replace the IDs and paths with your own records.
+Paths resolve relative to the plan. Absolute local paths also work. Use trusted source directories and explicit file names. Identifiers begin with an ASCII letter or digit and may also contain dots, underscores and hyphens. Titles and prompts are plain text. This example requests an optional case on one particular build. Replace the IDs and paths with your own records.
 
 ```json
 {
@@ -29,9 +29,9 @@ Paths resolve relative to the plan. Absolute local paths also work. Use trusted 
   ],
   "collections": [{
     "label":"Candidate",
-    "verification":"evidence/verification.json",
-    "playtests":"evidence/playtests.json",
-    "devices":{"example":"evidence/device"},
+    "verification":"records/verification.json",
+    "playtests":"records/playtests.json",
+    "devices":{"example":"records/device"},
     "cues":{"example":{"export":"example/dist/BUILD","names":["confirm"]}}
   }],
   "requirements": [
@@ -40,7 +40,7 @@ Paths resolve relative to the plan. Absolute local paths also work. Use trusted 
 }
 ```
 
-All input groups are optional. Supply at least one game or evidence source. The collector rejects unknown fields on plan entries, duplicate case keys and duplicate JSON keys. A case key consists of the game, build, profile, source and case identifier. Supported profiles are `standard`, `compact` and `unspecified`.
+All input groups are optional. Supply at least one game or source of records. The collector rejects unknown fields on plan entries, duplicate case keys and duplicate JSON keys. A case key consists of the game, build, profile, source and case identifier. Supported profiles are `standard`, `compact` and `unspecified`.
 
 - `games` controls order, display names, initial shots and a human review prompt. A collection can also supply display names.
 - `collections` links the collection verification report, schema 1 playtest report and per-game device directories. Use multiple entries to compare different builds. The collector cross-checks collection, file counts, game IDs, build and manifest hashes, launch identity, revision and device proofs. The route results come from the recorded assertions, with native status, receipts and recording digests checked for equality. The collector does not execute the routes. Each device directory supplies `proof.json`, `CASE.png` and `CASE.json`. Both files must match the hashes in the proof. A missing file is reported as a gap. A present file with conflicting identity or hash aborts assembly. Frame and tick ranges bracket the screenshot. Device frame p95 summarizes the associated snapshot and cannot qualify a release benchmark.
@@ -69,7 +69,7 @@ A motion study uses the output of `tests/motion-sweep.mjs` and optional `tests/m
 {
   "schema": 1,
   "motions": [
-    {"game":"example","build":"BUILD","root":"evidence/motion",
+    {"game":"example","build":"BUILD","root":"records/motion",
      "label":"Roster comparison","export":"example/dist/BUILD","profiles":["standard","compact"]}
   ]
 }
@@ -87,10 +87,10 @@ The collector prints JSON to standard output after assembly or integrity checkin
 |---|---|
 | 0 | All supplied records were collected, requested cases are present and selected machine checks have no reported failures. |
 | 2 | Invalid input, identity conflict, changed file or integrity error. An assembly error leaves no new pack. |
-| 3 | A usable pack has missing evidence. |
-| 4 | A usable pack includes failed machine checks. This takes precedence over missing evidence. |
+| 3 | A usable pack has gaps. |
+| 4 | A usable pack includes failed machine checks. This takes precedence over gaps. |
 
-The machine-readable `review.json` contains `schema`, `games`, `collections`, `items`, `failed`, `missing`, `machine` and `human`. Each item has a relative content-addressed media path, SHA-256, length, format, provenance and available measurements. `--check` uses the matching version of the collector and HTML template to verify the viewer against this record and the media against their hashes. This detects stale or damaged copies. Authenticating the original evidence still depends on trusted source reports. The output contains no approval field or signing workflow. Human status always remains `pending`.
+The machine-readable `review.json` contains `schema`, `games`, `collections`, `items`, `failed`, `missing`, `machine` and `human`. Each item has a relative content-addressed media path, SHA-256, length, format, provenance and available measurements. `--check` uses the matching version of the collector and HTML template to verify the viewer against this record and the media against their hashes. This detects stale or damaged copies. Authenticating the original records still depends on trusted source reports. The output contains no approval field or signing workflow. Human status always remains `pending`.
 
 ## Tests
 

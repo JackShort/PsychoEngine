@@ -376,9 +376,43 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     const framed = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
     assert.ok(Math.hypot(framed.camera.target[0], framed.camera.target[1] - 1.0, framed.camera.target[2]) < 1.2,
       `F should frame centroid of 3 boxes near [0,1,0], got ${JSON.stringify(framed.camera.target)}`)
-    // Restore exact test camera for deterministic UV pixel checks.
+
+    // Test agent-driven selection by entity ID (even while camera looks away) + append + error preservation.
+    const byId = await pe(['runtime.edit', JSON.stringify({
+      attachment: att,
+      camera: { eye: [-20, 12, -20], target: [-30, 12, -30], fov: 48 },
+      select: ['box_left', 'box_right'],
+      frameSelection: true,
+      requestKey: 'k-select-by-id',
+    })], sid)
+    assert.deepEqual(byId.selection.map(s => s.entity).sort(), ['box_left', 'box_right'])
+    assert.ok(byId.selection.every(s => Number.isInteger(s.tag) && s.tag >= 2000))
+    assert.ok(Math.hypot(byId.camera.target[0], byId.camera.target[1] - 1.0, byId.camera.target[2]) < 1.0,
+      `select+frameSelection should snap camera from off-screen back to selection centroid, got ${JSON.stringify(byId.camera.target)}`)
+
+    const appended = await pe(['runtime.edit', JSON.stringify({
+      attachment: att,
+      select: ['runner'],
+      append: true,
+      requestKey: 'k-select-append',
+    })], sid)
+    assert.deepEqual(appended.selection.map(s => s.entity).sort(), ['box_left', 'box_right', 'runner'])
+    const runnerSel = appended.selection.find(s => s.entity === 'runner')
+    assert.ok(runnerSel?.worldPos?.length === 3 && Math.abs(runnerSel.worldPos[2] - (-2.5)) < 0.01,
+      'appended moving actor should resolve live worldPos: ' + JSON.stringify(runnerSel))
+
+    await assert.rejects(
+      pe(['runtime.edit', JSON.stringify({ attachment: att, select: ['nonexistent_entity'], requestKey: 'k-select-bad' })], sid),
+      /Unknown entity ID/i,
+      'unknown entity IDs should be rejected cleanly without clobbering selection'
+    )
+    const afterBad = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
+    assert.deepEqual(afterBad.selection.map(s => s.entity).sort(), ['box_left', 'box_right', 'runner'])
+
+    // Restore 3-box selection & exact test camera for deterministic UV pixel checks.
     await pe(['runtime.edit', JSON.stringify({
       attachment: att,
+      select: ['box_left', 'box_mid', 'box_right'],
       camera: { eye: [0, 3.2, 8.2], target: [0, 1.0, 0], fov: 48 },
       requestKey: 'k-cam-restore',
     })], sid)

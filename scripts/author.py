@@ -144,6 +144,24 @@ def author(args):
                 client("asset.import", path=str(path), settings={"interface":True},
                        base=client("session.attach")["revision"], **asset,
                        requestKey=key+"/ui/"+asset["id"])
+    stock = source.with_suffix(".assets")
+    if (stock/"assets.json").is_file():
+        # Scene assets: models and surfaces the program places by ID.
+        for asset in json.loads((stock/"assets.json").read_text()):
+            name = asset.pop("file")
+            if Path(name).name != name:
+                raise ValueError("Scene asset names must be local")
+            content = (stock/name).read_bytes()
+            path = project/"assets"/name
+            if opened["branch"] != "main" and (not path.is_file() or path.read_bytes()!=content):
+                path = path.parent/"imports"/hashlib.sha256(content).hexdigest()/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.read_bytes()!=content:
+                raise ValueError("Choose a new source name to replace " + name)
+            if not path.exists():
+                path.write_bytes(content)
+            client("asset.import", path=str(path), base=client("session.attach")["revision"], **asset,
+                   requestKey=key+"/asset/"+asset["id"])
     program = with_libraries(source)
     gameplay = source.with_suffix(".game.psy")
     parameters = {"gameplay": with_libraries(gameplay) if gameplay.exists() else ""}

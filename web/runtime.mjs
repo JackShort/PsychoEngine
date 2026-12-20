@@ -9,7 +9,7 @@ let rendererOptions
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, viewCutTick=-1, interfacePack=null,layout=null,remap={}
-let levelCatalog=null,levelTerrain=null,levels=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
+let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
 let SoundProbe,occlusion=null
@@ -86,7 +86,9 @@ function stopDecoder(){
    decoder=null
    decoderBytes=0
 }
-function prepare(bytes,background=false){
+// `virtual` asks for the tiles of a virtual page named by its mask, in the
+// renderer's block format. Background and virtual work need the decoder.
+function prepare(bytes,background=false,virtual=null){
    if(!decoder){
       try{
          decoder=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
@@ -103,14 +105,94 @@ function prepare(bytes,background=false){
            event.preventDefault()
          }
          decoder.postMessage({module:program})
-      }catch(e){stopDecoder();if(background)throw e;return bytes}
+      }catch(e){stopDecoder();if(background||virtual)throw e;return bytes}
    }
    return new Promise((resolve,reject)=>{
       const id=++nextTile
       loading.set(id,{resolve,reject})
-      decoder.postMessage({id,bytes,background},[bytes.buffer])
+      decoder.postMessage({id,bytes,background,virtual},[bytes.buffer])
    })
 }
+// Virtual material pages. The renderer names the pages its tile feedback
+// wants, most urgent first, each with a mask of the tiles it lacks. Fetch at
+// most two pages at once and decode one, only the masked tiles. Recent
+// compressed pages stay for a camera that turns back, up to `limit` bytes.
+// A request that disappears before its turn is simply not served.
+class VirtualPages{
+  constructor({fetch,decode,limit=32*1024*1024,fetches=2,idle=120}){
+    Object.assign(this,{fetch,decode,limit,fetches,idleFrames:idle})
+    this.cache=new Map();this.cached=0
+    this.generation=0
+    this.reset()
+    this.stats={requested:0,fetched:0,fetchedBytes:0,decoded:0,decodeMs:0,hits:0,failed:0,applied:0,peakCached:0}
+  }
+  reset(){
+    this.generation++
+    this.pending=new Set();this.failed=new Set();this.ready=[]
+    this.loading=0;this.decoding=0;this.idle=this.idleFrames
+    this.cache.clear();this.cached=0
+  }
+  static file(slot,level,x,y){return 'materials/'+slot+'-v'+level+'-'+x+'-'+y+'.mat'}
+  // Whether work is under way or was asked for recently.
+  get busy(){return this.loading>0||this.decoding>0||this.ready.length>0||this.idle<this.idleFrames}
+  pump(requests,format){
+    this.idle=requests?.length?0:this.idle+1
+    if(!requests)return
+    const generation=this.generation
+    for(let i=0;i+4<requests.length;i+=5){
+      const [slot,level,x,y,mask]=requests.subarray?requests.subarray(i,i+5):requests.slice(i,i+5)
+      const name=VirtualPages.file(slot,level,x,y)
+      if(this.pending.has(name)||this.failed.has(name))continue
+      const bytes=this.cache.get(name)
+      if(bytes){
+        if(this.decoding)continue
+        // Most recently used last.
+        this.cache.delete(name);this.cache.set(name,bytes)
+        this.stats.hits++
+        this.pending.add(name);this.decoding++
+        const start=performance.now()
+        this.decode(bytes.slice(),mask,format).then(packet=>{
+          if(generation!==this.generation)return
+          this.stats.decoded++;this.stats.decodeMs+=performance.now()-start
+          this.ready.push({slot,name,packet})
+        },()=>{if(generation===this.generation){this.failed.add(name);this.pending.delete(name);this.stats.failed++}})
+          .finally(()=>{if(generation===this.generation)this.decoding--})
+      }else if(this.loading<this.fetches){
+        this.pending.add(name);this.loading++;this.stats.requested++
+        this.fetch(name).then(data=>{
+          if(generation!==this.generation)return
+          this.stats.fetched++;this.stats.fetchedBytes+=data.byteLength
+          this.store(name,data)
+        },()=>{if(generation===this.generation){this.failed.add(name);this.stats.failed++}})
+          .finally(()=>{if(generation===this.generation){this.loading--;this.pending.delete(name)}})
+      }
+    }
+  }
+  store(name,data){
+    this.cache.set(name,data);this.cached+=data.byteLength
+    for(const [old,bytes] of this.cache){
+      if(this.cached<=this.limit)break
+      this.cache.delete(old);this.cached-=bytes.byteLength
+    }
+    this.stats.peakCached=Math.max(this.stats.peakCached,this.cached)
+  }
+  // The next decoded page, or null. Its name may be asked for again.
+  take(){
+    const item=this.ready.shift()
+    if(!item)return null
+    this.pending.delete(item.name)
+    this.stats.applied++
+    return item
+  }
+  report(){return {...this.stats,cachedBytes:this.cached,cachedPages:this.cache.size,limit:this.limit,
+    loading:this.loading,decoding:this.decoding,ready:this.ready.length,failedPages:this.failed.size}}
+}
+// End of VirtualPages.
+const virtualPages=new VirtualPages({
+  fetch:name=>asset(levelPrefix+name,false,streamAbort.signal),
+  // A decoder that cannot start rejects rather than throwing into the frame.
+  decode:(bytes,mask,format)=>Promise.resolve().then(()=>prepare(bytes,false,{mask,format})),
+})
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
 const held = new Set(), failed = new Set(), complete = []
@@ -215,12 +297,14 @@ function nextGeneration(){
   // belongs to the previous material set and is never inherited.
   complete.length=0
   backgroundRequest=false
+  virtualPages.reset()
   return ++loadGeneration
 }
 function selectLevel(game){
   const header=JSON.parse(game.levelHeader())
   source.scene={...source.scene,scene:header.scene,entities:header.ids.map(id=>levelCatalog.get(id))}
-  const terrain=source.game.play.levels.scenes[header.scene].terrain??levelTerrain
+  // A streamed world's shell has no ground. The cell renderer draws it.
+  const terrain=levels?.index.stream?{...levelTerrain,form:'void'}:source.game.play.levels.scenes[header.scene]?.terrain??levelTerrain
   source.game={...source.game,scene:header.scene,terrain,environment:header.environment}
 }
 function publishLevel(bundle,game){
@@ -346,7 +430,7 @@ async function start(data) {
   // Verify its bytes against this build just like every other asset.
   const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
-  const [res, bindings, {LevelStream}] = await Promise.all([
+  const [res, bindings, {LevelStream,CellFeed}] = await Promise.all([
     fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs')
   ])
   const {initSync,Game}=bindings
@@ -394,10 +478,12 @@ async function start(data) {
     if(!levelIndex)throw Error('Missing level index')
     levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{asset,send,publish:publishLevel,now})
     const catalog=source.game.play.levels,entries=Object.keys(catalog.scenes)
+    const streamed=!!levels.index.stream
     if(levels.index.initial!==JSON.parse(g.levelStatus()).id ||
        (levels.index.cancelInput??null)!==(catalog.cancelInput??null) ||
-       entries.length!==Object.keys(levels.index.scenes).length ||
-       entries.some(id=>!Object.hasOwn(levels.index.scenes,id)))throw Error('Level index mismatch')
+       !streamed&&(entries.length!==Object.keys(levels.index.scenes).length ||
+       entries.some(id=>!Object.hasOwn(levels.index.scenes,id))))throw Error('Level index mismatch')
+    if(streamed)cellFeed=new CellFeed(manifest.files,asset)
     levelCatalog=new Map(source.scene.entities.map(e=>[e.id,e]))
     levelTerrain=source.game.terrain
     selectLevel(g)
@@ -467,7 +553,17 @@ function stream() {
       .catch(e=>{if(job===loadGeneration)backgroundError(e)})
       .finally(()=>activeLoads--)
   }
-  if(decoder&&!materialRequests.length&&!activeLoads&&!loading.size)stopDecoder()
+  // Virtual tiles follow the base maps, which stand in for them meanwhile.
+  if(renderer.virtualRequests&&!materialRequests.some(m=>!m.extra)){
+    const page=virtualPages.take()
+    if(page)try{renderer.virtualTiles(page.slot,page.packet)}catch(e){
+      send('notice',{text:'Virtual material tiles unavailable. Keeping the resident maps.',reason:message(e)})
+    }
+    virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())
+  }
+  if(decoder&&!materialRequests.length&&!activeLoads&&!loading.size&&!virtualPages.busy)stopDecoder()
+  // An evicted hierarchy page, or one refused room, may be fetched again.
+  if (renderer.released) for (const id of renderer.released()) held.delete(id)
   if (activeLoads >= 2) return
   for (const id of renderer.requests()) {
     // At most one staged packet and two additional page jobs.
@@ -590,6 +686,10 @@ async function render(data) {
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
   const image=stereo?copyEyes():null
+  if(cellFeed){
+    cellFeed.tick(renderer,g)
+    if(cellFeed.frame%240===1)send('level',{phase:'cells',...cellFeed.report()})
+  }
   if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
   const submitted=now()
   // The complete coarse scene is already present. Wait for the opening
@@ -608,11 +708,13 @@ async function render(data) {
   // geometry and memory figures. A skipped surface must retain the cut.
   if(rebuildLevel||(data.sequence&31)===0){
      rebuildLevel=false
-     const cpu=g.timings(),gpu=renderer.timings()
+     // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
+     const cpu=g.timings(),gpu=renderer.timings()
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,probes:snapshot.lighting,
         internal:snapshot.internal,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
-        profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick()},[gpu.buffer,cpu.buffer])
+        profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
+        ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])
   }
   const feedback=interfacePack?renderer.interface_feedback():null
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
@@ -707,6 +809,14 @@ async function handle(data) {
     case 'seek':
       try {await navigate(next=>next.seek(data.tick));send('seeked',{id,tick:g.tick()})}
       catch(e){send('invalid',{id,reason:message(e)})}
+      return
+    case 'output':
+      // Another output mode or display range: a new surface configuration.
+      rendererOptions={...rendererOptions,...data.output}
+      suspended=true
+      await connect()
+      suspended=false
+      send('recovered',{id,quality,tick:g.tick()})
       return
     case 'quality':
       if (quality===data.quality) return send('recovered',{id,quality,tick:g.tick()})

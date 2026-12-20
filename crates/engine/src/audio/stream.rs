@@ -506,8 +506,15 @@ fn wave(reader: &mut (impl Read + Seek), start: u64, end: u64, budget: &mut usiz
 }
 
 /// Returns the cooked file, its report and the digest of the source file.
-/// The source is hashed and decoded from disk in bounded pieces.
+/// The decode runs in a child process, so a decoder that panics on a damaged
+/// file fails the import only.
 pub(crate) fn import(path: &Path, extension: &str, settings: &Value) -> Result<(Vec<u8>, Value, String)> {
+    isolated::file(path, extension, settings)
+}
+
+/// The decode itself. Only the audio child process calls it. The source is
+/// hashed and decoded from disk in bounded pieces.
+pub(crate) fn cook(path: &Path, extension: &str, settings: &Value) -> Result<(Vec<u8>, Value, String)> {
     use symphonia::core::{
         audio::SampleBuffer, errors::Error, io::MediaSourceStream, probe::Hint,
     };

@@ -92,7 +92,9 @@ pub fn cs(d:&Device,shader:&ShaderModule,entry:&str)->w::ComputePipeline{
 }
 const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint8x4,4=>Unorm16x2,5=>Uint32];
 const OBJECT:[w::VertexAttribute;5]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
-const MODEL_VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Unorm8x4];
+// Weights and tangent share location 5: the instance takes 6 to 15, and a
+// pipeline reads at most 16 attributes.
+const MODEL_VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
 const MODEL_OBJECT:[w::VertexAttribute;10]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4,11=>Float32x4,12=>Float32x4,13=>Float32x4,14=>Float32x4,15=>Uint32x4];
 pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->w::RenderPipeline{
  raster_with_constants(d,module,vs,fs,formats,depth,&[])
@@ -103,7 +105,7 @@ pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[
 fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
  let shadow=fs.is_none()||fs==Some("cutout")||fs==Some("visual_cutout");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
- let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"));let transparent=fs==Some("transparent");
+ let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];

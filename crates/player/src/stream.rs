@@ -24,23 +24,31 @@ pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
 pub struct Resources{
  pub fixed_signature:String,pub model_generation:u32,
  pub manifest:Manifest,pub visuals:Option<crate::visual::Visuals>,pub instances:crate::instances::Instances,
+ /// Legacy scenery for the traced scene. Model parts keep theirs in `visuals`.
+ pub scenery_trace:crate::traced::Library,
  pub fixed:Buffer,pub source:Buffer,pub shadow:Buffer,pub shadow_count:u32,
  pub sorted:Buffer,pub commands:Buffer,pub clusters:Buffer,
  pub rig_vertices:Buffer,pub rig_indices:Buffer,pub parts:[Range<u32>;BATCHES],pub poses:Buffer,
  pub part_vertices:[usize;BATCHES],
  pub ranges:Vec<Cluster>,pub resident:BTreeSet<u32>,pub requests:Vec<u32>,
+ /// Pages that left residency, or were refused room, since the client
+ /// last asked. The client forgets it fetched them.
+ pub released:Vec<u32>,
  pub vertex_count:usize,pub index_count:usize,pub bytes:usize,pub pending:usize,pub max_extent:f32,
  pub checks:u32,pub misses:u32,pub peak_error:f32,
 }
 impl Resources{
- pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],compact:bool,actors:&[ensemble::Outfit])->Result<Self,String>{
+ pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],tier:crate::tier::Tier,actors:&[ensemble::Outfit])->Result<Self,String>{
+    let compact=tier.compact();
     check_manifest(&manifest)?;
     let mut g=Geometry::decode(&manifest.pages[0],base)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
-    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals))?;
+    // Traced geometry comes from the same resident pages. The compact profile has none.
+    let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
+    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},tier)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
-    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy)?;
+    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,tier.cut_indices())?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
     let max_vertices=manifest.pages.iter().skip(1).try_fold(vertex_count,|s,t|s.checked_add(t.vertex_count as usize)).ok_or("vertex capacity")?;
     let max_indices=manifest.pages.iter().skip(1).try_fold(index_count,|s,t|s.checked_add(t.index_count as usize)).ok_or("index capacity")?;
@@ -89,16 +97,24 @@ impl Resources{
     let poses=empty(d,"rig palettes",B::STORAGE|B::COPY_DST,(c.soldiers+c.horses+c.siege+c.groups+c.players).max(1)*std::mem::size_of::<Skin>());
     let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&rig_vertices,&rig_indices,&poses,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()+visuals.as_ref().map_or(0,|v|v.bytes)
         +instances.cuts.as_ref().map_or(0,|v|v.bytes);
-    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,fixed,source,shadow,shadow_count,sorted,commands,clusters,rig_vertices,rig_indices,parts,poses,
-       ranges:g.clusters,part_vertices,resident:BTreeSet::from([0]),requests:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
+    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,sorted,commands,clusters,rig_vertices,rig_indices,parts,poses,
+       ranges:g.clusters,part_vertices,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
+ }
+ /// Rows of the traced scene from absolute row `base` of the occluder buffer.
+ pub fn trace(&self,base:u32)->crate::traced::Mesh{
+    let empty=crate::traced::Library::default();
+    let visuals=self.visuals.as_ref().map_or(&empty,|v|&v.traced);
+    crate::traced::assemble(&[&self.scenery_trace,visuals],base)
  }
  pub fn install(&mut self,q:&w::Queue,id:u32,blob:&[u8])->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}
     let page=self.manifest.pages.iter().find(|p|p.id==id).ok_or("unknown page")?;
     let mut data=Geometry::decode(page,blob)?;
     if id>=32{
-        self.visuals.as_mut().ok_or("no visual library")?.install(q,id,&self.manifest.visuals,data.visuals)?;
-        self.resident.insert(id);return Ok(())
+        let installed=self.visuals.as_mut().ok_or("no visual library")?.install(q,id,&self.manifest.visuals,data.visuals)?;
+        self.release();
+        if installed{self.resident.insert(id);}
+        return Ok(())
     }
     art::refinement::verify_prototype_page(&self.manifest.prototype_hierarchy,id,&data)?;
     let mut next=self.ranges.clone();
@@ -115,11 +131,16 @@ impl Resources{
     q.write_buffer(&self.source,(self.index_count*4)as u64,bytemuck::cast_slice(&data.mesh.indices));
     // Publish only once both ranges are queued. The parent remains valid on any earlier error.
     q.write_buffer(&self.clusters,0,bytemuck::cast_slice(&next));
-    if let Some(c)=&mut self.instances.cuts{c.install(q,id,self.index_count as u32)}
+    if let Some(c)=&mut self.instances.cuts{c.install(q,id,self.index_count as u32,data.mesh.indices.len() as u32)}
     self.ranges=next;
     self.vertex_count+=data.mesh.verts.len();self.index_count+=data.mesh.indices.len();
     self.resident.insert(id);
     Ok(())
+ }
+ /// Forget pages the model pool let go, right after each change to it.
+ pub(crate) fn release(&mut self){
+    let Some(v)=&mut self.visuals else{return};
+    for id in v.released.drain(..){self.resident.remove(&id);self.released.push(id);}
  }
  /// Clear the indirect draw and its counters before a view culls into them.
  pub fn rewind(&self,q:&w::Queue){
@@ -156,6 +177,7 @@ impl Resources{
  pub fn report(&self)->Value{
      json!({"modelGeneration":self.model_generation,"visuals":self.visuals.as_ref().map(|v|v.report()),"pages":self.manifest.pages.len(),"resident":self.resident,"requested":self.pending_pages(),"clusters":self.ranges.len(),
        "prototypeRefinement":self.instances.cuts.as_ref().map(|v|v.report()),
+       "residency":self.visuals.as_ref().map(|v|v.residency_report()),
        "residentPageBytes":self.manifest.pages.iter().filter(|p|self.resident.contains(&p.id)).map(|p|p.bytes).sum::<usize>(),
        "instances":self.instances.count,"visibleInstances":self.instances.draws,"fineInstances":self.instances.fine,
        "instancedTriangles":self.instances.triangles+self.instances.cuts.as_ref().map_or(0,|c|c.triangles()),

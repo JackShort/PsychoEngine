@@ -143,7 +143,7 @@ impl Terrain{
     }
     if let Some(f)=&self.field{
         let origin_ok=if let Some(p)=&self.cell_patch{
-            f.columns==p.segments as usize*3+3&&f.rows==f.columns&&p.spacing==f.spacing&&f.origin==[-((f.columns/2)as f32)*f.spacing;2]
+            f.columns==(p.segments*p.span) as usize+3&&f.rows==f.columns&&p.spacing==f.spacing&&f.origin==[-((f.columns/2)as f32)*f.spacing;2]
         }else{point(&f.origin)};
         if !origin_ok||!(0.25..=128.).contains(&f.spacing)||!(2..=513).contains(&f.rows)||!(2..=513).contains(&f.columns)||f.rows*f.columns!=f.cm.len()||f.cm.iter().any(|cm|!(-8000..=8000).contains(cm)){
             return Err("Expected 2–513 rows and columns of signed centimetres (±8000), spacing 0.25–128 m".into())

@@ -193,6 +193,8 @@ pub(super) fn generate(source: &mut Source, settings: &Value) -> Result<Value> {
                     let index = vertices.len();
                     let mut v = p.vertices[original[k] as usize];
                     v.uv = (target[k] / EDGE as f32).to_array();
+                    // Its tangent follows the atlas, and is made when stored.
+                    v.tangent = [0; 4];
                     vertices.push(v);
                     if !p.targets.is_empty() {
                         origins.push(original[k] as usize);

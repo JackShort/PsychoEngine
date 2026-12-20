@@ -12,6 +12,7 @@ use world::{
 };
 
 mod cells;
+mod stream;
 
 pub const GUIDE: &str = "Use level.configure with value {version:1,initial:'shore',shared:['camera','hero'],references:['hero','gate'],scenes:{shore:{},vault:{tags:['vault']}}}. Unassigned roots belong to the opening level. Children follow their root. Use level.inspect and level.members. In step(f), read f.level.id, f.level.pending and f.level.refs.gate.status. Return {level:{to:'vault',carry:{entities:['hero'],state:['key']}}} once the script unlocks entry. Sending the active ID restarts that level. SDK behavior c.request('travel',{type:'transition',value:{to:'shore'}}) needs write Level. For large worlds add cells:{size:64,origins:{shore:[0,0,0],vault:[1,0,0]},focus:'hero',prefetch:{},terrain:{segments:32},visibility:{tags:['landmark']}} and optional distant tracks. To keep elevated decks or walls collidable before handoff, select immutable static Body roots with cells.collision {tags:['bridge'],margin:3,limit:64}. Check collisionWindow in each level.inspect scene and f.level.refs.gate.collision independently of handle status. Use level.inspect with id and segment:{from:[0,1,0],to:[80,1,0]} to trace a route through the grid. Inspect level.members addresses and f.level.distant. See docs/levels.md, docs/cells.md and docs/cell-collision.md.";
 
@@ -82,6 +83,9 @@ pub fn inspect(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
         );
         return Ok(json!({"revision":rev,"enabled":false,"scenes":[]}));
     };
+    if levels::stream::enabled(p) {
+        return stream::inspect(p, c, rev, op, a);
+    }
     let layout = Layout::new(p, c).map_err(anyhow::Error::msg)?;
     if op == "level.members" {
         let name = a.text("id")?;
@@ -169,6 +173,9 @@ pub(super) fn cook(p: &Project, root: &Path, dir: &Path) -> Result<()> {
     let Some(c) = levels::config(p) else {
         return project::cook_scope(p, root, dir);
     };
+    if levels::stream::enabled(p) {
+        return stream::cook(p, c, root, dir);
+    }
     let layout = Layout::new(p, c).map_err(anyhow::Error::msg)?;
     for name in c.scenes.keys() {
         let scene = layout.presentation(p, c, name).map_err(anyhow::Error::msg)?;
@@ -196,6 +203,12 @@ pub(super) fn collect(
         Ok(())
     };
     add("levels.json".into())?;
+    if levels::stream::enabled(p) {
+        for key in stream::files(p)? {
+            add(key)?;
+        }
+        return Ok(());
+    }
     for name in c.scenes.keys().filter(|name| **name != c.initial) {
         let dir_name = prefix(c, name);
         let manifest = format!("{dir_name}scenery.json");
@@ -209,8 +222,8 @@ pub(super) fn collect(
         if !index.materials.is_empty() {
             add(format!("{dir_name}materials/coarse.mat"))?;
             for layer in &index.materials {
-                for edge in layer.streamed_edges() {
-                    add(format!("{dir_name}materials/{}-{edge}.mat", layer.slot))?;
+                for file in layer.streamed_files() {
+                    add(format!("{dir_name}{file}"))?;
                 }
             }
         }
@@ -245,7 +258,7 @@ fn verify_background(
 pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> Result<()> {
     if !entries.contains_key("levels.json") {
         ensure!(
-            !entries.keys().any(|k| k.starts_with("levels/")),
+            !entries.keys().any(|k| k.starts_with("levels/") || k.starts_with("stream/")),
             "missing level index"
         );
         if entries.contains_key("world.sky") || entries.contains_key("background.sky") {
@@ -265,6 +278,9 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
         entries["levels.json"]["startup"] == true && entries.contains_key("levels.mjs"),
         "level builds need the startup index and the player level loader"
     );
+    if levels::stream::enabled(&p) {
+        return stream::verify(root, entries, &p, c);
+    }
     let layout = Layout::new(&p, c).map_err(anyhow::Error::msg)?;
     let actual: Value = serde_json::from_slice(&crate::pack::read_logical(root, "levels.json", entries.get("levels.json"))?)?;
     let mut expected=catalog(c);
@@ -303,8 +319,8 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
         if !index.materials.is_empty() {
             required.push(format!("{base}materials/coarse.mat"));
             for layer in &index.materials {
-                for edge in layer.streamed_edges() {
-                    required.push(format!("{base}materials/{}-{edge}.mat", layer.slot));
+                for file in layer.streamed_files() {
+                    required.push(format!("{base}{file}"));
                 }
             }
         }

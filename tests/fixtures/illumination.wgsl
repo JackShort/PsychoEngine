@@ -28,8 +28,16 @@
     var total=vec3f(0.);
     var selected:OELightSample;
     var last:OELightSample;
+    // Readout columns 5, 6, 10 and 11 put their own question to the last
+    // slot: another slot, the reversed normal or a point 100 m up. Nine
+    // queries would exceed the statement budget, so the draw asks eight.
+    let ask=probe&&(column==5u||column==6u||column>=10u);
+    let slot=select(select(0u,8u,column==5u),0xffffffffu,column==10u);
+    let at=select(p,p+vec3f(0.,100.,0.),column==11u);
+    let facing=select(n,-n,column==6u);
     // oe:repeat 8 k
-    let lamp=oe_local_light(p,n,k);
+    let mine=ask&&k==7u;
+    let lamp=oe_local_light(select(p,at,mine),select(n,facing,mine),select(k,slot,mine));
     total+=lamp.radiance*lamp.cosine;
     if k==0u{selected=lamp;}
     if k==7u{last=lamp;}
@@ -40,11 +48,7 @@
         if column==2u{value=selected.position;}
         if column==3u{value=vec3f(f32(selected.source),selected.range,select(0.,1.,selected.complete));}
         if column==4u{value=last.radiance;}
-        if column==5u||column==6u||column>=10u {
-            let i=select(select(0u,8u,column==5u),0xffffffffu,column==10u);
-            let a=select(p,p+vec3f(0.,100.,0.),column==11u);
-            value=oe_local_light(a,select(n,-n,column==6u),i).radiance;
-        }
+        if ask{value=last.radiance;}
         if column==7u{value=selected.radiance;}
         if column==8u{value=selected.wi;}
         if column==9u{value=vec3f(oe_shadow_visibility(vec3f(500.,10.,900.),n));}

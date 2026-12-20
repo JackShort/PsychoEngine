@@ -14,7 +14,8 @@ fn edges_are_opt_in_and_addressable_per_named_material() {
     assert_eq!(maps::edge(&settings, "skin").unwrap(), 2048);
     assert_eq!(maps::edge(&settings, "strap").unwrap(), 1024);
     assert_eq!(maps::edge(&settings, "other").unwrap(), 1024);
-    for n in [256, 500, 960, 1536, 4096] {
+    assert_eq!(maps::edge(&json!({"textureEdge":4096}), "stone").unwrap(), 4096);
+    for n in [256, 500, 960, 1536, 8192] {
         assert!(maps::edge(&json!({"textureEdge":n}), "stone").is_err());
     }
     assert!(maps::edge(&json!({"materials":{"skin":{"textureEdge":"1K"}}}), "skin").is_err());
@@ -78,4 +79,235 @@ fn masked_pair_preserves_legacy_packets_and_prepares_one_complete_stream() {
     let mut report = Value::Null;
     maps::report_detail(&[raw], &mut report).unwrap();
     assert_eq!(report["textureDetail"]["gpuBytes"], 11184808);
+}
+
+/// A virtual map keeps the conventional packets byte for byte and adds
+/// bordered tiles for every level above 512, cut from the same planes.
+#[test]
+fn virtual_pair_keeps_legacy_packets_and_cuts_bordered_tiles() {
+    let n = 1024;
+    let image = RgbaImage::from_fn(n, n, |x, y| Rgba([(x / 4) as u8, (y / 4) as u8, ((x ^ y) & 255) as u8, 255]));
+    let mut png = vec![];
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let make = |settings: Value| {
+        let mut source = Source::default();
+        let (map, fallback) = maps::load(&mut source, &settings, "rock", |s| {
+            let data = surfaces::Maps { color: Some(s.decode(&png)?), ..Default::default() };
+            Ok(maps::Textures { data, ..Default::default() })
+        })
+        .unwrap();
+        map.cook(&mut source, Finish::default(), &settings, "rock", fallback).unwrap();
+        source.maps.remove(0)
+    };
+    let old = make(json!({}));
+    let raw = make(json!({"textureEdge":1024,"materials":{"rock":{"virtual":true}}}));
+    assert!(raw.starts_with(&old));
+    let tiles = material::parse(&raw).unwrap();
+    assert_eq!(tiles.len(), 3);
+    assert_eq!(material::detail::stack(&tiles).unwrap(), None);
+    let pages = material::tiled::stream_pages(&raw).unwrap();
+    assert_eq!(material::tiled::check_pages(&pages, tiles[0].flags).unwrap(), Some(1024));
+    assert_eq!(pages.len(), 4);
+    // Decode two neighbouring tiles. The right border of one is the first
+    // content column of the next, within JPEG error, and both match the source.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let (left, _) = pages[0].decode(0).unwrap();
+    let (right, response) = pages[0].decode(1).unwrap();
+    let texel = |m: &[u8], x: u32, y: u32| m[((y * SLOT + x) * 4) as usize] as i32;
+    let mut worst = 0;
+    for y in BORDER..BORDER + TILE {
+        for k in 0..BORDER {
+            worst = worst.max((texel(&left, BORDER + TILE + k, y) - texel(&right, BORDER + k, y)).abs());
+            worst = worst.max((texel(&right, k, y) - texel(&left, TILE + k, y)).abs());
+        }
+        // Tile 1 starts at source column 128: red is x / 4.
+        worst = worst.max((texel(&right, BORDER + 8, y) - (TILE + 8) as i32 / 4).abs());
+    }
+    assert!(worst <= 6, "border differs by {worst}");
+    // Opaque, flat normal and the model's unit roughness factor.
+    assert!(left.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(response.chunks_exact(4).all(|p| p[0].abs_diff(128) <= 2 && p[1].abs_diff(128) <= 2));
+    // Prepared for the GPU: two tiles in BC7 and the whole mask in RGBA8.
+    use art::material::block::Format;
+    let packet = material::tiled::prepare(pages[3].bytes, 0b1000_0001, Format::Bc7).unwrap();
+    let ready = material::tiled::prepared(&packet).unwrap();
+    let placed: Vec<_> = ready.tiles().map(|(x, y, c, r)| (x, y, c.len(), r.len())).collect();
+    assert_eq!(placed, [(4, 4, 18496, 18496), (7, 5, 18496, 18496)]);
+    assert!(material::tiled::prepared(&packet[..packet.len() - 1]).is_err());
+    let all = material::tiled::prepare(pages[0].bytes, u32::MAX, Format::Rgba8).unwrap();
+    assert_eq!(material::tiled::prepared(&all).unwrap().tiles().count(), 16);
+    let mut report = Value::Null;
+    maps::report_detail(&[raw], &mut report).unwrap();
+    assert_eq!(report["virtualTexture"]["layers"][0]["edge"], 1024);
+    assert_eq!(report["textureDetail"]["layers"][0]["virtual"], true);
+    assert_eq!(report["textureDetail"]["gpuBytes"], 0);
+    // A cutout keeps the whole-pyramid path.
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), None);
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 3000, 0), Some(2048));
+    assert_eq!(surfaces::virtual_edge(&json!({}), 2048, 4096, 0), None);
+    assert_eq!(surfaces::virtual_edge(&json!({"virtual":true}), 2048, 4096, 0), Some(2048));
+}
+
+#[test]
+fn a_virtual_colour_map_carries_its_relief_map_into_tiles_of_the_same_grid() {
+    let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));
+        let mut out = vec![];
+        image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    };
+    let colour = png(1024, &|x, y| [(x / 4) as u8, (y / 4) as u8, 90, 255]);
+    // A slope across x with a ridge every 64 texels.
+    let ridge = |x: u32, y: u32| ((x % 256) as f32 * 0.6 + if x % 64 < 3 { 90. } else { 0. } + (y % 7) as f32) as u8;
+    let make = |height: &[u8]| {
+        let mut source = Source::default();
+        let settings = json!({"textureEdge":1024,"virtual":true});
+        let (map, fallback) = maps::load(&mut source, &settings, "rock", |s| {
+            let data = surfaces::Maps { color: Some(s.decode(&colour)?), ..Default::default() };
+            Ok(maps::Textures { data, height: Some(s.decode(height)?), ..Default::default() })
+        })
+        .unwrap();
+        map.cook(&mut source, Finish::default(), &settings, "rock", fallback).unwrap();
+        source.maps
+    };
+    let maps = make(&png(1024, &|x, y| [ridge(x, y), 0, 0, 255]));
+    assert_eq!(maps.len(), 2);
+    let relief = material::tiled::stream_pages(&maps[1]).unwrap();
+    let flags = material::parse(&maps[1]).unwrap()[0].flags;
+    assert_eq!(material::tiled::check_pages(&relief, flags).unwrap(), Some(1024));
+    assert!(relief.iter().all(|p| p.layout == material::tiled::RELIEF_PLANES));
+    // Height comes back from its own plane within JPEG error, in the same
+    // place on the same grid as the colour map's tiles.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let colours = material::tiled::stream_pages(&maps[0]).unwrap();
+    assert_eq!(colours.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>(), relief.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>());
+    let (color, response) = relief[1].decode(5).unwrap();
+    let (tx, ty) = (relief[1].x * relief[1].side + 1, relief[1].y * relief[1].side + 1);
+    let mut worst = 0;
+    for y in BORDER..BORDER + TILE {
+        for x in BORDER..BORDER + TILE {
+            let source = ridge(tx * TILE + x - BORDER, ty * TILE + y - BORDER) as i32;
+            worst = worst.max((color[((y * SLOT + x) * 4 + 3) as usize] as i32 - source).abs());
+        }
+    }
+    assert!(worst <= 12, "height differs by {worst}");
+    assert!(response.chunks_exact(4).all(|p| p[3] == 255));
+    let mut report = Value::Null;
+    maps::report_detail(&maps, &mut report).unwrap();
+    assert_eq!(report["virtualTexture"]["layers"].as_array().unwrap().len(), 2);
+    // A relief map no larger than the array keeps the array alone.
+    let small = make(&png(512, &|x, y| [ridge(x, y), 0, 0, 255]));
+    assert!(material::tiled::stream_pages(&small[1]).unwrap().is_empty());
+    assert_eq!(material::parse(&small[1]).unwrap().len(), material::EDGES.len());
+}
+
+#[test]
+fn a_second_layers_mask_streams_under_a_virtual_colour_map_in_the_colours_tiles() {
+    let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));
+        let mut out = vec![];
+        image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    };
+    let colour = png(1024, &|x, y| [(x / 4) as u8, (y / 4) as u8, 90, 255]);
+    // Moss bands across y, a different phase in each 128-texel column, so a
+    // tile read from the wrong place shows.
+    let cover = |x: u32, y: u32| 0.5 + 0.5 * (std::f32::consts::TAU * (y as f32 + (x / 128) as f32 * 9.) / 64.).sin();
+    let mask = RgbaImage::from_fn(1024, 1024, |x, y| Rgba([(cover(x, y) * 255.).round() as u8, 0, 0, 255]));
+    let mut source = Source::default();
+    let settings = json!({"textureEdge":1024,"virtual":true});
+    let (map, fallback) = maps::load(&mut source, &settings, "wall", |s| {
+        let data = surfaces::Maps { color: Some(s.decode(&colour)?), ..Default::default() };
+        let moss = surfaces::Maps { color: Some(RgbaImage::from_pixel(64, 64, Rgba([40, 120, 30, 255]))), ..Default::default() };
+        let layer = maps::Second { maps: moss, roughness: 0.9, metallic: 0., mask: mask.clone(), height: None, sharpness: 0.5 };
+        Ok(maps::Textures { data, layer: Some(layer), ..Default::default() })
+    })
+    .unwrap();
+    map.cook(&mut source, Finish::default(), &settings, "wall", fallback).unwrap();
+    // Colour, relief and the second layer. The layer keeps its arrays.
+    let maps = source.maps;
+    assert_eq!(maps.len(), 3);
+    assert!(material::tiled::stream_pages(&maps[2]).unwrap().is_empty());
+    let relief = material::tiled::stream_pages(&maps[1]).unwrap();
+    let colours = material::tiled::stream_pages(&maps[0]).unwrap();
+    assert_eq!(colours.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>(), relief.iter().map(|p| (p.level, p.x, p.y)).collect::<Vec<_>>());
+    // Each finest tile's green holds the square root of the mask at its own
+    // texels, as relief::texel stores it, within JPEG error.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let mut checked = 0;
+    for page in relief.iter().filter(|p| p.level == 0) {
+        for i in [0, page.count() - 1] {
+            let (color, _) = page.decode(i).unwrap();
+            let (tx, ty) = (page.x * page.side + i % page.side, page.y * page.side + i / page.side);
+            let mut worst = 0f32;
+            for y in BORDER..BORDER + TILE {
+                for x in BORDER..BORDER + TILE {
+                    let want = cover(tx * TILE + x - BORDER, ty * TILE + y - BORDER).sqrt() * 255.;
+                    let got = color[((y * SLOT + x) * 4 + 1) as usize] as f32;
+                    worst = worst.max((got - want).abs());
+                }
+            }
+            assert!(worst <= 14., "tile {tx},{ty}: mask differs by {worst}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 8);
+}
+
+#[test]
+fn virtual_cutouts_keep_their_covered_area_and_emissive_maps_follow_their_colour() {
+    let png = |n: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let image = RgbaImage::from_fn(n, n, |x, y| Rgba(f(x, y)));
+        let mut out = vec![];
+        image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(), n, n, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    };
+    // Leaves: discs with thin stalks, opaque inside, soft at the rim.
+    let n = 2048;
+    let card = png(n, &|x, y| {
+        let (cx, cy) = ((x % 256) as f32 - 128., (y % 256) as f32 - 128.);
+        let disc = (90. - (cx * cx + cy * cy).sqrt()).clamp(0., 6.) / 6.;
+        let stalk = if cx.abs() < 1.5 && cy > 0. { 1. } else { 0. };
+        [60, 140, 40, (disc.max(stalk) * 255.) as u8]
+    });
+    let glow = png(n, &|x, y| [((x ^ y) & 255) as u8, 30, 200, 255]);
+    let mut source = Source::default();
+    let settings = json!({"textureEdge":2048,"virtual":true});
+    let (map, fallback) = maps::load(&mut source, &settings, "leaves", |s| {
+        let data = surfaces::Maps { color: Some(s.decode(&card)?), ..Default::default() };
+        Ok(maps::Textures { data, alpha: true, emissive: Some(s.decode(&glow)?), ..Default::default() })
+    })
+    .unwrap();
+    map.cook(&mut source, Finish::default(), &settings, "leaves", fallback).unwrap();
+    let tiles = material::parse(&source.maps[0]).unwrap();
+    assert_ne!(tiles[0].flags & material::CUTOUT, 0);
+    let pages = material::tiled::stream_pages(&source.maps[0]).unwrap();
+    assert_eq!(material::tiled::check_pages(&pages, tiles[0].flags).unwrap(), Some(2048));
+    // The share of texel centres at or over half opacity, per level, over
+    // the tiles' own texels.
+    use material::tiled::{BORDER, SLOT, TILE};
+    let mut share = [(0u64, 0u64); 2];
+    for page in &pages {
+        for i in 0..page.count() {
+            let (color, _) = page.decode(i).unwrap();
+            for y in BORDER..BORDER + TILE {
+                for x in BORDER..BORDER + TILE {
+                    let s = &mut share[page.level as usize];
+                    s.0 += (color[((y * SLOT + x) * 4 + 3) as usize] >= 128) as u64;
+                    s.1 += 1;
+                }
+            }
+        }
+    }
+    let [fine, coarse] = share.map(|(k, n)| k as f64 / n as f64);
+    assert!(fine > 0.3 && (fine - coarse).abs() < 0.005, "covered {fine} then {coarse}");
+    // The emissive map streams beside its colour map at the same edge.
+    let emissive = material::tiled::stream_pages(&source.maps[1]).unwrap();
+    let flags = material::parse(&source.maps[1]).unwrap()[0].flags;
+    assert_eq!(material::tiled::check_pages(&emissive, flags).unwrap(), Some(2048));
+    // A blended material keeps the whole-pyramid path.
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::MODEL), None);
+    assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::CUTOUT | material::MODEL), Some(4096));
 }

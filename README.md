@@ -18,7 +18,7 @@ No visual editor, no cloud service, no arbitrary host code: agents get a confine
 
 Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
-[Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)) and [verification records](docs/evidence/).
+[Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)).
 
 Psycho Engine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
@@ -128,9 +128,9 @@ Run [Echo](tests/fixtures/echo.psy) in a fresh directory to exercise the full pi
 ./pe serve target/my-echo/echo/dist/web --port 4181
 ```
 
-`target/my-echo/author.json` records the session, revision, build, export path, input hashes, checks, and evidence. Pass `ENGINE_STATE="$PWD/target/my-echo/state"` to continue that session, omit `--browser` for native routes alone, or pass `--preview` to keep builds in the project store.
+`target/my-echo/author.json` records the session, revision, build, export path, input hashes, and checks with their results. Pass `ENGINE_STATE="$PWD/target/my-echo/state"` to continue that session, omit `--browser` for native routes alone, or pass `--preview` to keep builds in the project store.
 
-To defer browser testing, omit `--browser`, then run `./scripts/with-env python3 scripts/replay-routes.py --engine target/release/engine target/my-echo` with the original session and build. The script verifies both copies of the build, compares recorded commands, checks and final digests, and updates `author.json` only after every route agrees. Repeat the command to check the evidence again without replaying completed routes.
+To defer browser testing, omit `--browser`, then run `./scripts/with-env python3 scripts/replay-routes.py --engine target/release/engine target/my-echo` with the original session and build. The script verifies both copies of the build, compares recorded commands, checks and final digests, and updates `author.json` only after every route agrees. Repeat the command to check the recorded results again without replaying completed routes.
 
 For direct CLI authoring:
 
@@ -158,7 +158,7 @@ const r = await call("scene.query", {component: "Light", limit: 4})
 return {revision: ctx.revision, lights: r}
 ```
 
-For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private.
+For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private. To ship a desktop program instead of a page, build the player once with `scripts/native.sh` and run `pe export PROJECT --target native --output dist/native`, or call `export.native` in a session. See the [native player](docs/native-player.md).
 
 ### Direct offline film
 
@@ -248,7 +248,7 @@ Use fresh output directories for independent runs. The default Rust suite exclud
 | Gameplay | [SDK](docs/sdk.md) · [Shared rules](docs/libraries.md) · [Save slots](docs/saves.md) · [Inventory](docs/inventory.md) · [Quests](docs/quests.md) · [Dialogue](docs/dialogue.md) · [NPC perception](docs/npc.md) · [Physics](docs/physics.md) · [Navigation](docs/navigation.md) · [Gameplay queries](docs/scene-queries.md) |
 | Presentation | [Portable JSX UI](docs/portable-ui.md) · [Audio](docs/audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) · [Gameplay capture](docs/gameplay-recording.md) · [Offline review](docs/presentation-review.md) · [Contact comparisons](docs/locomotion.md#checking-two-movement-policies) |
 | Extensions | [Pinned development SDK](docs/plugin-sdk.md) · [Plugin registry](PLUGINS.md) · [Catalog](CATALOG.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
-| Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Streaming](docs/cells.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
+| Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Cells](docs/cells.md) · [Streamed worlds](docs/streaming.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
 | Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Animation graphs](docs/animation-graph.md) · [Characters](docs/characters.md) · [MetaHuman](docs/metahuman.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
-| Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Lighting depth](docs/lighting-depth.md) · [Color & focus](docs/grading.md) · [Mobile](docs/mobile.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Debug draw](docs/debug-draw.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
-| Production | [Film](docs/cinema.md) · [Audio](docs/audio.md) · [VFX](plugins/vfx/README.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) · [Evidence](docs/evidence/) |
+| Rendering | [WebGPU](docs/graphics.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Light profiles](docs/light-profiles.md) · [Lighting depth](docs/lighting-depth.md) · [Sun detail](docs/sun-detail.md) · [Color & focus](docs/grading.md) · [HDR output](docs/hdr-output.md) · [Mobile](docs/mobile.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Debug draw](docs/debug-draw.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |
+| Production | [Film](docs/cinema.md) · [Audio](docs/audio.md) · [VFX](plugins/vfx/README.md) · [Networking](docs/network.md) · [Local services](docs/network-services.md) · [Kits](docs/kits.md) · [Wasm plugins](docs/plugins.md) · [Delivery](docs/delivery.md) |

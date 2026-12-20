@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
 
 const root=fs.realpathSync(fileURLToPath(new URL('../',import.meta.url)))
-const report=JSON.parse(fs.readFileSync(path.join(root,'docs/evidence/network.json'),'utf8'))
+const report=JSON.parse(fs.readFileSync(path.join(root,'tests/records/network.json'),'utf8'))
 const {check,diagnostics:d,browser,traffic,battlePeers:armies,exhibits}=report
 const {first,beforeInjection:before,afterRepair:after}=check
 assert.equal(check.speculative['/play/controls/moveX'].value,900)

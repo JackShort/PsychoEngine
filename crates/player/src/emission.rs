@@ -5,7 +5,7 @@ use crate::{gpu, timing::Timer};
 use art::*;
 use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
-use std::{cell::RefCell, rc::Rc};
+use crate::shared::Shared;
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 use world::particles::Window;
 #[repr(C)]
@@ -39,7 +39,7 @@ pub(super) struct Simulation {
     pub capacity: u32,
     pub count: u32,
     seconds: f32,
-    observed: Rc<RefCell<Option<Value>>>,
+    observed: Shared<Option<Value>>,
 }
 impl Simulation {
     pub fn new(d: &Device, p: &world::Project) -> Self {
@@ -92,7 +92,7 @@ impl Simulation {
             capacity,
             count: 0,
             seconds: 0.,
-            observed: Rc::default(),
+            observed: Shared::default(),
         }
     }
     pub fn bytes(&self) -> usize {

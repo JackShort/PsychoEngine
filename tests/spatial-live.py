@@ -83,7 +83,25 @@ def check(project, browser):
             ref = project.temp/"spatial-live.json"
             ref.write_text(json.dumps({"build": project.build, "ticks": TICKS, "eye": eye, "target": target, **spots}))
             report["browser"] = json.loads(project.node("spatial-live.mjs", project.base, ref, project.dist).splitlines()[-1])
+            report["network"] = network(project)
     print(json.dumps(report))
+
+
+def network(project):
+    """The same game in a local room, joined from the browser's network page."""
+    call = project.call
+    room = call("network.open", build=project.build, seats=[{}], requestKey="room")
+    net = room["network"]
+    try:
+        call("network.join", network=net, client="ear", seat=0, handshake=room["handshake"], requestKey="join")
+        call("network.export", network=net, path="dist/room", requestKey="room-export")
+        host = call("network.listen", network=net, clients=["ear"], package="dist/room", ttlSeconds=180, requestKey="listen")
+        ref = project.temp/"spatial-network.json"
+        ref.write_text(json.dumps({"url": host["url"], "invitation": host["invitations"]["ear"], "engine": str(project.binary),
+                                   "session": project.session, "network": net, "listener": host["listener"], "ticks": TICKS}))
+        return json.loads(project.node("spatial-network.mjs", ref).splitlines()[-1])
+    finally:
+        call("network.close", network=net, requestKey="close")
 
 
 if __name__ == "__main__":

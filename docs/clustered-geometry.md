@@ -1,6 +1,6 @@
-# Clustered static geometry
+# Clustered geometry
 
-A large, rigid model can draw several resolutions at once. A foreground wall may need leaf triangles at its nearest corner, an intermediate mesh farther away and no geometry behind an occluder. The browser chooses these regions every frame. Each site has a resident parent even when the network stalls. Geometry choices belong to presentation and never enter the game state, collision scene or replay.
+A large model can draw several resolutions at once. A foreground wall may need leaf triangles at its nearest corner, an intermediate mesh farther away and no geometry behind an occluder. The browser chooses these regions every frame. Each site has a resident parent even when the network stalls. The model may stand still, move with the simulation, such as a door, a vehicle or debris, or bend with a skin and its clips. Detail pages live in a fixed budget per profile and leave it least recently needed first. Geometry choices belong to presentation and never enter the game state, collision scene or replay.
 
 ## Author a model
 
@@ -14,11 +14,13 @@ Use the [model importer](models.md) through `asset.import` or a licensed `fab.im
 }
 ```
 
-* With no `clustered` key, the cooker tries a hierarchy on rigid models with at least 2,048 triangles. It keeps ordinary levels if the foundation needs more than half the source indices or when an explicit coarse budget already leaves a single level. Explicit `true` or an object bypasses these size heuristics. Use `false` to keep conventional levels.
+* With no `clustered` key, the cooker tries a hierarchy on models with at least 2,048 triangles. It keeps ordinary levels if the foundation needs more than half the source indices or when an explicit coarse budget already leaves a single level. Explicit `true` or an object bypasses these size heuristics. Use `false` to keep conventional levels.
 * `leafTriangles` ranges from 64 to 512 and controls the partition target. `pageKiB` ranges from 32 to 2,048 and controls the packing target for model data. A sibling set is atomic and may exceed the target. Scenery prototypes share the original named page.
 * `pixelError` ranges from 0.05 to 64. The default is 1.25 at Standard. Compact multiplies this value by 1.65. This controls the projected simplification estimate, without promising an exact pixel difference on textured or perforated surfaces.
 * [`nearSupportKiB`](near-support.md) requests an extra 0 to 32 KiB of source faces per asset to reduce gaps on close approaches. It defaults to zero. The scene budget may reduce the allocation.
-* A moving placement, active skin or morph, clip, translucent surface or transmissive material keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies of static models share the source buffers and pages, with independent cuts per instance.
+* A placement whose transform the simulation drives keeps the hierarchy. This covers a `Driver`, a body that is not static and any child of either. See [Moving placements](#moving-placements).
+* A skinned model and a model playing clips keep the hierarchy. See [Skinned models](#skinned-models). A bound deformation on any placement (`animated`), a blend shape (`deformed`), or a translucent surface or transmissive material (`transparent`) keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies share the source buffers and pages, with independent cuts per instance, whether they move or not.
+* An alpha-tested surface keeps its covered area at every level. See [Cutout coverage](#cutout-coverage).
 * Input triangle limits still apply. Leaf triangles recover the imported fine mesh after any preparation and reduction. A conventional `threshold` controls whole-model transitions where a hierarchy is absent.
 
 ### Change a prepared model
@@ -79,7 +81,7 @@ Choose a subject whose projected interior exceeds the five-pixel coverage margin
 | Observation | How to use it |
 |---|---|
 | `view.records` table `pages` | Page ID and digest, bytes, residency, participating nodes, selected nodes, substitutions and the request state `missing`, `prefetch` or `none`. |
-| Table `clusters` | Entity tag, instance, slot, piece, bounds, parent, level, pages, source range and packed destination. Selected nodes report `parent` within budget, `fallback` while waiting or `leaf` at the finest level. A refined parent opens its children. A closed branch reports `descendant`. Rejected nodes report `frustum`, `occluded` or `inactive`. `indices` describes ordinary geometry, `supportFirst` and `supportIndices` locate optional source faces and `drawnIndices` counts the actual submission. |
+| Table `clusters` | Entity tag, instance, slot, piece, bounds, parent, level, pages, source range and packed destination. Selected nodes report `parent` within budget, `fallback` while waiting or `leaf` at the finest level. A refined parent opens its children. A closed branch reports `descendant`. Rejected nodes report `frustum`, `occluded` or `inactive`. `indices` describes ordinary geometry, `supportFirst` and `supportIndices` locate optional source faces and `drawnIndices` counts the actual submission. When a placement draws only its floor, `floor` is `apex` or `roots` on each of its rows, and its first node carries the floor's indices. |
 | Table `bounds` | Posed bounds and submitted triangles from the selected spans, including parent substitutions. |
 | `renderer.geometry` | `visuals.refinement` and `prototypeRefinement` are asynchronous summaries. Compare the observed frame and feedback frame. Inspect latest and peak counts, error, page misses, selected triangles, failed transfers and allocation. The published worker emits the corresponding `game-passes` performance marks. |
 | `await renderer.clusterSnapshot(offset,limit)` | Parse the JSON for an exact readback of the last frame, with 4,096 node rows by default and 8,192 maximum per call. Check `omitted` before assuming all rows were returned. Validation walks the complete buffers on every read. This observation waits for GPU work and belongs outside frame timing. |
@@ -91,10 +93,10 @@ The residency route holds detail, installs a partial set and then delivers the r
 1. The cooker partitions by material and triangle-centroid extent. It welds duplicate corners with identical attributes, locks exposed edges across child boundaries, preserves disconnected components and simplifies with normals and UVs. Bounds enclose descendants. Parent errors accumulate in object units. Every root is in the foundation. All direct children of a node share one verified page. Children of another node can arrive first.
 2. The CPU submits placement matrices and coarse visibility. WebGPU transforms each node bound, intersects the frustum and projects the accumulated error using focal length, nearest depth, obliqueness and a scale bound that includes shear. The previous detailed choice persists to 80% of the target. Prefetch begins at 62%. A camera cut removes that history.
 3. The GPU opens a node when the children are wanted and available. Otherwise it keeps the node or rejects its whole branch. A depth prepass supplies current-frame maximum depths in 8 × 8 and 64 × 64 tiles. The occlusion test considers all touched tiles, expands the footprint and skips ambiguous near-plane cases. A strict front-depth comparison keeps a candidate from rejecting itself. Static shadow and indirect-light proxies stay independent of the visible cut.
-4. A deterministic prefix pass packs selected index spans in tree order. Indexed indirect commands use the placement's own instance-buffer offset and a zero first instance. Counts and decisions are written in the same submission. Diagnostic replay follows the actual destination order. The audit rejects missing or double-covered branches, selected nonresident pages, gaps, overlaps and discrepancies between commands and reductions.
+4. One allocation pass shares the domain's output budget between placements, nearest first, and gives a placement that does not fit its floor. See [Shared output](#shared-output). A deterministic prefix pass then packs selected index spans in tree order. Indexed indirect commands use the placement's own instance-buffer offset and a zero first instance. Counts and decisions are written in the same submission. Diagnostic replay follows the actual destination order. The audit rejects missing or double-covered branches, selected nonresident pages, gaps, overlaps and discrepancies between commands and reductions.
 5. A ring of asynchronous GPU readbacks prioritizes missing pages by projected error, then conventional detail and prefetch. The worker limits concurrent fetches. The player verifies page bytes, ownership and ranges before upload. Vertex and index uploads precede publication of the address table. A failed page leaves its parent drawable. Independent static and animated geometry retains its usual residency logic.
 
-Hierarchy depth is bounded at 12. Each domain admits up to 65,535 placed nodes, 4,096 placed groups and six million output indices. Source and output buffers reserve upper bounds. Compare `residentPageBytes`, `geometryBufferBytes` and `cutBufferBytes` when budgeting. Residency grows until scene replacement. There is no automatic page eviction, dynamic subdivision of animated meshes or guarantee of identical silhouettes for approximate parents.
+Hierarchy depth is bounded at 12. Each domain admits up to 1,048,576 placed nodes, 16,384 placed groups and an output of 16,777,216 indices. The output holds the profile's cut budget or every floor plus the largest placement, whichever is larger, and never more than the whole terminal cut. Model pages live in a pool bounded by the profile budget. Prototype pages reserve an upper bound. Compare `residentPageBytes`, `geometryBufferBytes`, `cutBufferBytes` and `residency` when budgeting. See [Bounded residency](#bounded-residency) and [Limits](#limits).
 
 ### Protecting opaque surfaces during a stall
 
@@ -131,6 +133,72 @@ Large offline jobs split their views and quotas into three fixed sequences. At m
 
 This pass improves held close views. It cannot restore all shading, interiors, inter-object occlusion or texture alpha. A coarse triangle spanning a tent opening may still show through the recovered canvas. Intermediate hierarchy levels keep their ordinary bounded simplification. Keep genuine openings and inspect multiple bearings before accepting a particular substitute.
 
+## Bounded residency
+
+Model hierarchy pages live in a pool with a fixed budget per profile: 128 MiB at Standard, 48 MiB at Compact and 24 MiB at Mobile. `renderer.report().tier.geometryBudget` gives the active value. The foundation, conventional detail levels and prototype hierarchy pages keep a fixed region of their own and never leave it. When every hierarchy page of a build fits the budget, the pool is exactly their total and nothing is evicted unless a diagnostic lowers the ceiling. Otherwise each of the vertex and index pools holds the budget plus the largest page.
+
+1. The pack pass marks every page that a node of the current cut drew from or opened. A selected node whose children were prefetched also marks its children's page. The readback ring folds these marks into a last-needed frame per page.
+2. A page may leave only after it has been resident for 8 observed cut frames and no cut has marked it for 8 more. The foundation is never a candidate.
+3. When a requested page does not fit, the player evicts the least recently needed candidates first, then the earliest installed, until the page fits. If it would also have to evict a protected page, it evicts nothing and defers the request. The parent keeps drawing. A missing page is not fetched while there is no room for it.
+4. If the free space is large enough but scattered, the player compacts the pool. Resident pages slide to the start through scratch buffers, because WebGPU cannot copy within one buffer. A compute pass rebases each moved page's indices to its new vertex range. The moves are submitted before the new page is written, and the new addresses are published before the next cut.
+5. An evicted page's address is cleared before the next submission, so no later cut can select it. `renderer.released()` returns the evicted IDs once. The browser worker and the desktop host then forget them and request them again when a cut misses them.
+
+The cut audit in `clusterSnapshot` checks residency on every read. A selected or substituted span must lie inside its page's committed allocation, and no two resident pages may share index storage. An evicted page counts as nonresident, so a cut that selects it fails. Geometry choices stay out of the simulation, collision and static proxies.
+
+`renderer.geometry.residency` and `visuals.residency` report `budget`, the ceiling `limit`, `poolBytes`, `residentBytes`, `peakResidentBytes`, `residentPages`, `evictablePages`, `protectedPages`, `evictions`, `returns`, `deferred`, `evictedPages`, `lastEvicted`, the largest free vertex and index runs, `compactions`, `movedBytes`, `hold` and `observedFrame`. `visuals.refinement.neededPages` counts the pages the last observed cut marked. A diagnostic may lower the ceiling with `await renderer.geometryBudget(bytes)` and restore it with `renderer.geometryBudget()`. Lowering it evicts candidates at once.
+
+The relief route's eviction phase first lowers the ceiling to 60% of the resident bytes, so the pages that the full view never opens leave. It then lowers the ceiling to 60% of what remains. At Standard, 58 pages held 3,260,376 bytes. The 27 pages outside the full view left, and the remaining 31 held 1,981,424 bytes, so the ceiling became 1,188,854. For 20 frames on the full cut nothing else left, and every frame drew all 201,390 indices without a substitution. Looking away for 24 frames evicted 12 more pages and left 1,182,572 bytes. On return under the low ceiling, the cut asked for 4 pages. Three returned after 2 more evictions made room, one was deferred and its parents drew. The ceiling was then restored and the missing pages loaded. That compaction moved 2,032,768 bytes, after which the cut drew all 201,390 indices again with no substitution or miss. Every frame passed the audit and kept both digests.
+
+## Shared output
+
+Each domain packs its whole cut into one output buffer that every placement shares. There are two domains, visible models and scenery prototypes. The profile sets the budget: 2,097,152 indices at Standard, 1,048,576 at Compact and 524,288 at Mobile. `renderer.report().tier.cutIndices` gives the active value. The buffer holds that budget, or every placement's floor plus the largest placement's whole cut if that is larger. It never holds more than the domain's whole terminal cut. Before this change, each placement reserved its own terminal triangles, which took 27.0 MB for the 63 crowd copies.
+
+1. The rank pass writes one grant per placement. A grant holds the indices its cut wants, its floor and a distance bucket, which is a third of an octave of the placement's nearest reach.
+2. A placement whose roots are finer than needed draws the coarsest apex level whose projected error is under the pixel target, in place of its whole cut. It switches to a coarser level below 80% of the target and keeps a level up to 100%, the same hysteresis that nodes use. A placement's floor, the least it can draw, is its coarsest apex level, or its roots when it has none.
+3. One workgroup allocates. It sums the wanted indices per bucket, nearest first, and keeps every bucket whose cuts fit beside the floors of the rest. In the bucket at the edge, it keeps placements in order while room remains. Every other placement draws its floor for that frame, counted in `shedDraws`. A prefix scan then places every grant.
+4. Without an explicit `camera.clusterError`, the error target adapts. While the latest readback asks for more than the limit, the error scale grows by a quarter each observed frame, up to 16. Once demand falls below 60% of the limit, the scale shrinks by a tenth each observed frame, down to 1.
+
+`visuals.refinement.latest` reports `demand`, `shedDraws`, `apexDraws` and `servedBuckets`, which is 32 when nothing was shed. The summary reports `indexCapacity`, `outputLimit`, `wholeCut`, `floors`, `apexes`, `errorScale` and `skinned`. `await renderer.cutBudget(indices)` lowers each domain's limit for a test, and `renderer.cutBudget()` restores it.
+
+The relief route's output phase lowers the limit to the floors plus the largest cut, 58,062 indices at Standard. At a zero error target, the near view wanted 203,517 indices. Five placements drew their floor and the cut drew 34,722 indices. Without an explicit target, demand started at 76,914 and the scale rose to 2.44 in four observed frames, after which nothing was shed and the cut drew 46,092 indices. Restoring the budget brought the scale back to 1 in ten frames, and the cut drew the same 79,272 indices as before the test. Every frame passed the audit and kept both digests.
+
+### The apex
+
+The cooker simplifies the union of each group's roots, locking only the group's outer border and its disconnected parts, toward a third of the conventional coarse level. Each pass halves the triangles, within six times the usual error step. A pass that saves at least a quarter of the last kept level becomes the next apex level, up to four, so the error grows in steps. The levels sit in the foundation after the support spans, so they are always resident. Each level's error is at least the previous one's, and the first is at least the largest root error. Scenery prototypes keep their roots as the floor. A cutout's levels must also keep its covered area against the roots. See [Cutout coverage](#cutout-coverage).
+
+The relief's first piece has 1,992 root triangles with an error of 0.118 object units. Its levels have 996 triangles at 0.176 and 498 at 0.31. At the relief route's coarsest setting, the roots in view held 9,264 triangles. Six placements drew their coarsest level instead and the view drew 3,086 triangles.
+
+## Moving placements
+
+A placement that the simulation moves keeps the shared hierarchy. This covers a `Driver`, a kinematic or dynamic body and any child of either: doors, vehicles and debris. Each copy has its own cut. The cooker output is identical to the static cook of the same model. Moving copies need no new page data, only the placement matrix.
+
+Every frame submits the current and previous placement rows. The cut uses the current matrix for bounds, projected error and frustum tests. Occlusion uses the depth prepass of the same frame, so a moved occluder or a moved subject never tests against stale depth. The forward pass writes motion vectors from the previous row in the same way for clustered and conventional draws. Neither the cut nor the pose enters the simulation.
+
+The relief fixture adds a driven copy that slides and turns every tick. The browser check rebuilds each of its pixels' surface points from device depth, carries the point back through the pose change reported by `motion_sample` and compares the expected screen motion with the motion vector channel. On the measured run, 1,299 mover pixels moving 3.54 pixels on average had a median error of 0.0014 pixels and a 90th percentile of 0.0028 pixels. Still pixels stayed below 0.0027 pixels. Turning current-frame depth rejection on changed none of the mover's 1,299 ID, material and depth records. A fine and a coarse cut on the same tick left the simulation digest and proxy digest unchanged.
+
+## Skinned models
+
+A skinned model keeps its hierarchy, and so does a model that plays clips. For every node, the cooker records the joints that weight its vertices and each joint's bind-pose box around those vertices. Each node's boxes are merged with every descendant's, so a parent bounds its children. The simplifier locks the vertices of any edge where the dominant joint changes, so the weights there survive every level and siblings bend alike.
+
+Each frame the player poses those boxes with the same skin matrices that the vertex shader uses. Linear blend skinning puts each posed vertex inside the convex hull of its joints' transforms of it, so the box around every joint's transformed box is conservative. The posed boxes drive the frustum test, occlusion against current depth and the floor's box. Projected error grows with the largest stretch among the node's joints. Morph targets and bound deformations stay conventional. The pose never enters the simulation.
+
+The relief fixture adds a skinned tube whose clip bends its upper half a right angle toward the camera, out through the blocker. At rest, those upper nodes sit behind the blocker, where current depth would reject them. With current-depth rejection on, all 6,454 tube pixels kept their ID, material and depth, and 3 nodes still behind the blocker were rejected. The finest cut drew 9,216 triangles from 72 nodes and covered 6,461 pixels. The coarsest drew the tube's 668-triangle apex level, posed from the same joints, and covered 6,174. Compact gave the same counts. A fine and a coarse cut on the same tick left the simulation digest and proxy digest unchanged.
+
+## Cutout coverage
+
+An alpha-tested surface passes the test on a fixed share of its texture. The cooker has no texture data for models, so it keeps that share by keeping the area the surface spans. Each simplification step must keep the world-space area within 1.5% and the texture area within 0.5% of what its children cover. Otherwise it backs off toward the input, and if it still cannot, the branch stops there. The apex is held to the same bound against the roots. Every pass tests coverage at the material's cutoff, including the visibility prepass, so a clear texel never hides what is behind it.
+
+The relief fixture adds a rippled 15,360-triangle sheet with an alpha cutoff of 0.5. Round holes clear about 30% of its texture. The check counts the sheet's ID pixels at the finest cut, the default cut and the coarsest level, from 3.4 m and from 11 m.
+
+| View | Finest | Default | Coarsest |
+|---|---:|---:|---:|
+| 3.4 m, triangles | 15,360 | 15,360 | 446 |
+| 3.4 m, covered pixels | 66,659 | 66,659 | 66,696 |
+| 11 m, triangles | 15,360 | 5,120 | 446 |
+| 11 m, covered pixels | 6,556 | 6,556 | 6,549 |
+
+The coarsest level is the sheet's last apex level. Covered pixels changed by at most 0.11% across levels, and the check allows 3%. At Compact the default cut drew 5,120 triangles near and 1,790 far, covering 66,654 and 6,558 pixels.
+
 ## Reproduce
 
 Run from the engine directory with a current release host and web client. Select new output directories after each rebuild.
@@ -139,15 +207,19 @@ Run from the engine directory with a current release host and web client. Select
 cargo test --locked -p art --features cook
 cargo test --locked -p player
 cargo test --locked -p engine diagnostics
-python3 tests/clustered_geometry.py --out target/relief-check --agent
+python3 tests/clustered_geometry.py --out target/relief-check --agent --conventional
 python3 tests/clustered_geometry.py --out target/relief-check --compact
 node tests/cluster-stream.mjs target/relief-check
+node tests/cluster-measure.mjs target/relief-check
+python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
+node tests/cluster-measure.mjs target/crowd-check
+node tests/cluster-measure.mjs target/crowd-check --compact
 python3 tests/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
 python3 tests/clustered_geometry.py --out target/valley-check --compact
 node tests/cluster-stream.mjs target/valley-check
 ```
 
-The first case generates and imports a textured two-material relief, repeats it with nonuniform scale and places an occluder. The second needs authorized local Four Banners sources. It operates on a private project copy. The browser fixture also sends corrupt page bytes, reads the same view twice and checks a mixed cut before and after installation. The separate worker check exercises the unmodified published player over localhost at 20 Mbps with 50 ms RTT and an extra 1.2 s delay on the first two hierarchy requests. It requires a visible parent substitution, convergence to zero visible misses and no duplicate or invalid requests.
+The first case generates and imports a textured two-material relief, repeats it with nonuniform scale, adds a driven copy that slides and turns every tick and places an occluder. It also adds a skinned tube playing a bending clip and an alpha-tested sheet. `--conventional` also builds the same revision with conventional levels for `cluster-measure.mjs`, and `--crowd` adds driven rows for a heavier measurement. The residency route then lowers the ceiling and checks that the full cut keeps its pages, that looking away evicts down to the ceiling and releases the evicted IDs, that returning requests them again, and that restoring the budget recovers the full cut. Its output phase lowers the shared output, checks that the farthest placements draw their floor, that the error scale widens until nothing is shed and that restoring the limit brings back the same cut. The motion phase checks the mover's cut, per-pixel motion vectors and occlusion. The skinned phase checks the bent tube against current depth and at every level. The cutout phase counts the sheet's covered pixels at every level. Each phase checks that its geometry choice leaves both digests alone. The Four Banners case needs authorized local sources. It operates on a private project copy. The browser fixture also sends corrupt page bytes, reads the same view twice and checks a mixed cut before and after installation. The separate worker check exercises the unmodified published player over localhost at 20 Mbps with 50 ms RTT and an extra 1.2 s delay on the first two hierarchy requests. It requires a visible parent substitution, convergence to zero visible misses and no duplicate or invalid requests.
 
 ### Measured examples
 
@@ -165,6 +237,23 @@ Chromium 147 on Apple Metal ran both profiles. These examples describe the named
 | Hierarchy files delivered by the published worker | 28 | 1 |
 
 On the Standard relief view, enabling current-frame depth rejection reduced submitted clustered triangles across both placements from 41,690 to 32,439. All 91,978 frontmost subject pixels retained their ID, material and depth. Forty out of 768,000 albedo components differed by more than 1/255. Repeating the same depth setting changed none. The arch view had no changed depth, IDs, materials or albedo components in either profile.
+
+### Clustered and conventional on one scene
+
+`tests/cluster-measure.mjs` loads every page of a clustered build and of a conventional rebuild of the same revision. It holds four cameras at 960 × 540 while the simulation runs, and reads 240 frames of GPU timestamps, submitted triangles and the renderer's memory estimate. The crowd scene adds 60 driven copies of the relief at a third of its size in rows behind the occluder, for 63 placements in all. Chromium 147 on Apple Metal ran it twice at Standard and once at Compact, with the shared output and apex levels. The timestamps are quantized to 0.066 ms. Both Standard runs drew the same triangles.
+
+| Shot | Clustered triangles | Conventional triangles | Clustered GPU p50, two runs | Conventional GPU p50, two runs |
+|---|---:|---:|---:|---:|
+| Near, the relief fills the view | 62,467 | 359,077 | 3.60, 4.33 ms | 4.19, 4.06 ms |
+| Close, behind the occluder | 10,790 | 613,364 | 3.87, 3.74 ms | 3.67, 4.00 ms |
+| Far, 67.5 m back | 51,184 | 100,974 | 3.74, 3.74 ms | 3.21, 3.41 ms |
+| Wide, over the rows | 139,582 | 159,218 | 4.19, 3.80 ms | 3.67, 4.06 ms |
+
+Before apex levels, every placement drew at least its roots, about 2,480 triangles per copy against the 1,600-triangle coarse level of the conventional path. The far shot then drew 156,668 triangles and the wide shot 192,518. The far copies now draw their first apex level, and both shots draw fewer triangles than the conventional path.
+
+The clustered build drew 6 to 57 times fewer triangles near and behind the occluder, half as many far and 12% fewer wide. GPU time did not follow: the clustered build was faster in 3 of the 8 paired measurements and slower far in both runs. The depth prepass, pyramid and cut passes take 0.39 ms in the visibility interval, against 0.07 ms on the conventional path. At this scale this GPU is not limited by triangles. Both builds' totals ran about 1 ms above the previous measurement on the same machine and moved by up to 20% between runs, so read the direction of each comparison, not its size.
+
+The memory estimate was 102.5 MB against 89.2 MB, down from 117.3 MB before the shared output. The cut buffers take 12.2 MB, down from 27.0 MB when every placement reserved its terminal triangles. The page pool held 2.0 MB. At Compact the clustered build drew 35,087 against 242,589 triangles near, 48,336 against 100,974 far and 80,737 against 159,218 wide. Its GPU totals were 3.47 against 3.60 ms near and 3.60 against 3.74 ms far, and its memory estimate was 61.3 MB against 52.4 MB, with 8.0 MB of cut buffers.
 
 ### Opaque coverage follow-up
 
@@ -204,7 +293,7 @@ The final command saves both lit states for visual inspection. It also compares 
 
 The previous comparison used the nearest triangle through an opening. Several surfaces can overlap at one angle and separate as the camera moves. The revised hierarchy pass keeps all intersected triangles as alternatives for each sampled ray. A weighted set cover selects original source faces. A covered ray stops contributing its main vote. Smaller votes for successive depth pairs help cover the same region when the visible layers separate. Ties favor vertices already in the foundation, then larger source triangles and stable source order.
 
-[The paired measurements](evidence/g10-coverage.json) compare the earlier 853-face wall fallback with the revised one on the same privately staged Four Banners scene, WebGPU client and cameras. The two regular checks and the two grazing sweeps passed the strict five-pixel interior test. The additional orbit deliberately varies distance and elevation. Each of its remaining misses was a single pixel in a separate view.
+The paired measurements compare the earlier 853-face wall fallback with the revised one on the same privately staged Four Banners scene, WebGPU client and cameras. The two regular checks and the two grazing sweeps passed the strict five-pixel interior test. The additional orbit deliberately varies distance and elevation. Each of its remaining misses was a single pixel in a separate view.
 
 | Profile and views | Protected pixels | Missing before → after | More than nine pixels inside after |
 |---|---:|---:|---:|
@@ -223,7 +312,7 @@ The isolated wall image uses the renderer's shaded surface diagnostic before tem
 
 ### Earlier rotating section coverage
 
-[The matched section study](evidence/g10-sections.json) compares the preceding 3,584-view cooker with rotating sections on the same private scenery. After the 44-view pilot, the wall used 86,573 complete orthographic views. The cooker receives model geometry only. Each hardware comparison reused the earlier perspective cameras on the same Chromium 147 WebGPU client at 512 × 320, with tick, jitter, wind and shader IDs fixed. The outer difference counts every pixel belonging to exactly one of the two silhouettes, including the margin.
+The matched section study compares the preceding 3,584-view cooker with rotating sections on the same private scenery. After the 44-view pilot, the wall used 86,573 complete orthographic views. The cooker receives model geometry only. Each hardware comparison reused the earlier perspective cameras on the same Chromium 147 WebGPU client at 512 × 320, with tick, jitter, wind and shader IDs fixed. The outer difference counts every pixel belonging to exactly one of the two silhouettes, including the margin.
 
 | Profile and views | Protected pixels | Interior misses before → after | Total differing pixels before → after |
 |---|---:|---:|---:|
@@ -240,7 +329,7 @@ The ordinary wall still has 7,818 triangles and adds 1,954 original faces while 
 
 Two software rasterization sweeps used during development found 74 → 32 interior misses across 3,800 views and 178 → 65 across 10,000 more. After fixing the cooker, an independent set of 8,192 cameras varied field of view, roll, distance and elevation. Interior misses fell from 159 to 34 across 72,403,011 protected pixels. The count more than nine pixels inside fell from 79 to 14. These measurements cover the opaque wall in isolation. They do not establish coverage for arbitrary angles or the separate [full-scene motion and foliage checks](motion-sweep.md#streaming-coverage).
 
-The first two 32-bit words of the final section module's SHA-256 supplied fresh seeds for the browser and software checks. In 192 new WebGPU views per profile, protected misses fell from four to two in Standard and five to three in Compact. Each remaining miss was one pixel, eight or nine pixels from an edge. Both profiles had zero misses beyond nine pixels. The report includes the exact bearing indices and pixel coordinates.
+The first two 32-bit words of the final section module's SHA-256 supplied fresh seeds for the browser and software checks. In 192 new WebGPU views per profile, protected misses fell from four to two in Standard and five to three in Compact. Each remaining miss was one pixel, eight or nine pixels from an edge. Both profiles had zero misses beyond nine pixels.
 
 Both profiles passed all 14 residency checks. Requests with missing pages still drew 13,242 clustered triangles on the arch approach, compared with 11,288 coarse and 36,396 leaf triangles. Depth and material IDs matched with occlusion enabled and disabled. One Compact repeat showed 388 small albedo channel differences among 1.2 million samples. The largest was 0.00171, below 1/255. A second run matched exactly. The motion sweep retained all 272 allocations and the same replay digest in both profiles.
 
@@ -248,7 +337,7 @@ The separate four-frame shaded wall comparison used the same diagnostic client a
 
 #### Limit of the earlier leaf-only rule
 
-The [ray certificate](evidence/g10-ray-pairs.json) gives a lower bound for one branch of the retained wall. Its root has 734 ordinary triangles. The four immediate children have 212, 213, 208 and 267 triangles. With the earlier first-split cap, that allowed only 166 additional faces while waiting. The [independent verifier](../tests/verify-coverage-bound.py) reads the actual mesh pages and checks all 211 rays with double-precision triangle intersections. Each ray misses the entire ordinary cut and intersects exactly two source faces owned by that branch. All 9 × 257 samples in its surrounding four-row margin have source coverage.
+The [ray certificate](../tests/records/g10-ray-pairs.json) gives a lower bound for one branch of the retained wall. Its root has 734 ordinary triangles. The four immediate children have 212, 213, 208 and 267 triangles. With the earlier first-split cap, that allowed only 166 additional faces while waiting. The [independent verifier](../tests/verify-coverage-bound.py) reads the actual mesh pages and checks all 211 rays with double-precision triangle intersections. Each ray misses the entire ordinary cut and intersects exactly two source faces owned by that branch. All 9 × 257 samples in its surrounding four-row margin have source coverage.
 
 The face pairs form disjoint sets. In each set every pair has its own ray. Omitting any two faces leaves their ray uncovered, so a set of size `k` needs at least `k − 1` selected faces. The certificate contains 97 sets of two, 34 of three and two of four. They need at least `97 + 34 × 2 + 2 × 3 = 171` faces. Consequently, at least five of these rays must remain uncovered under the earlier immediate-child allowance with candidates limited to terminal faces. This bound is on model-local probes. It does not predict a specific number of missed screen pixels.
 
@@ -262,9 +351,9 @@ python3 tests/verify-coverage-bound.py "$APP"
 
 This earlier comparison precedes [repeated sharp corners](#repeated-sharp-corners). It preserves the original camera coordinates for regression tests.
 
-The [paired measurements](evidence/g10-mixed-support.json) compare the previous rotating sections against a recook of the same licensed wall in an isolated copy of the project. The ordinary roots, every node and all five detail pages are unchanged. The wall keeps 7,818 ordinary triangles and 23,600 terminal triangles. A full stall can draw another 2,469 faces, up from 1,954. Of the new selection, 285 match only an intermediate cut. The verifier checks position, winding, material, packed UVs, normals, tint and owner against the real detail pages. A fallback is temporary. Its count drops to zero as soon as that branch gets the requested detail or satisfies the regular error target.
+The paired measurements compare the previous rotating sections against a recook of the same licensed wall in an isolated copy of the project. The ordinary roots, every node and all five detail pages are unchanged. The wall keeps 7,818 ordinary triangles and 23,600 terminal triangles. A full stall can draw another 2,469 faces, up from 1,954. Of the new selection, 285 match only an intermediate cut. The verifier checks position, winding, material, packed UVs, normals, tint and owner against the real detail pages. A fallback is temporary. Its count drops to zero as soon as that branch gets the requested detail or satisfies the regular error target.
 
-Root 3 has room for 1,412 extra triangles in its terminal storage. The limit of 125% of its first split allows 391 extras. It uses 254, for 988 triangles total. The previous cut missed 23 of 211 [certified rays](evidence/g10-ray-pairs.json). The revised cut hits all 211. Separately, every one of the 130,330 distinct candidate groups seen with a two-row interior margin gets a witness. At a one-row margin 620 of 64,730 groups remain uncovered. At zero margin this rises to 17,855 of 64,074. The groups overlap and do not count screen pixels.
+Root 3 has room for 1,412 extra triangles in its terminal storage. The limit of 125% of its first split allows 391 extras. It uses 254, for 988 triangles total. The previous cut missed 23 of 211 certified rays. The revised cut hits all 211. Separately, every one of the 130,330 distinct candidate groups seen with a two-row interior margin gets a witness. At a one-row margin 620 of 64,730 groups remain uncovered. At zero margin this rises to 17,855 of 64,074. The groups overlap and do not count screen pixels.
 
 The local hardware study uses identical client bytes, maps, executable scripts, cameras, animation and renderer state for both cooks. The client accepts safe terminal allocations. The original client cap would reject this cook. All measurements use real 512 × 320 WebGPU object IDs captured with time and jitter held fixed.
 
@@ -286,7 +375,7 @@ The matched isolated color comparison over 20,500 reference pixels measured a bo
 
 #### Remaining gaps in the independent software holdout
 
-The software check compares the full terminal mask to ordinary roots plus the selected fallback triangles using perspective scan conversion in single precision. It has its own edge rules and always uses the entire model. Actual WebGPU projection, clipping and resident cuts can differ. Development sets totaling 62,952 views changed from 402 interior misses to 19. Their locations informed diagnosis, so they are regression evidence only.
+The software check compares the full terminal mask to ordinary roots plus the selected fallback triangles using perspective scan conversion in single precision. It has its own edge rules and always uses the entire model. Actual WebGPU projection, clipping and resident cuts can differ. Development sets totaling 62,952 views changed from 402 interior misses to 19. Their locations informed diagnosis, so they are regression checks only.
 
 The held-out seed `0x6eac095d` came from the **second** 32-bit word of the final foundation hash after cooking. In four groups of 2,048 new views, interior misses fell from 43 to **4 of 73,458,993** protected samples. The count deeper than nine pixels changed from 20 to **1**. Every remaining example is a single pixel. All four remain uncovered in an independent double-precision reprojection of the packed geometry.
 
@@ -303,7 +392,7 @@ To verify the revised cook, run the strict 211-ray test, then replay the four in
 
 ```sh
 python3 tests/verify-coverage-bound.py "$APP" --require-hit
-python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed-support.json
+python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json
 ```
 
 The second command reports the four residuals. Adding `--require-hit` to it intentionally fails on this earlier build. The current cook hits all four. For a fresh browser test, derive a seed from a new cook after freezing its geometry. Use `--paired --opaque` with a reference carrying the exact same cameras. Preserve the earlier seeds separately as regression tests.
@@ -332,7 +421,7 @@ Use `--cuts` to attach actual GPU decisions for the selected cluster instances. 
 
 The procedure now looks for repeated corners in a mixed hierarchy. The key comprises two sorted triples of edge lengths and nine sorted distances between vertices of different faces. Distances are rounded at one part in 65,536 of the model's widest axis. A pair qualifies only when the face normals make an angle of 60 to 120 degrees. Reversing winding, reflecting a part or splitting UVs leaves that test unchanged. Near a quantization boundary, similar corners may still get different keys.
 
-The [paired study](evidence/g10-repeated-corners.json) froze the licensed model and tested the change with release 198 of the WebGPU client. The mixed fallback has 2,606 extra faces, 137 more than the preceding cook. It uses 241 intermediate-only faces. The 7,818 ordinary triangles, 23,600 terminal triangles, every node and all five detail pages stayed fixed. Two builds produced identical geometry when the new comparisons were charged to the pass budget. The survey matched 822 extra pairs. The selected triangles hit all 211 certified rays and all 130,330 direct two-row groups. Uncovered direct groups decreased from 620 to 582 at one row and from 17,855 to 17,686 at the boundary.
+The paired study froze the licensed model and tested the change with release 198 of the WebGPU client. The mixed fallback has 2,606 extra faces, 137 more than the preceding cook. It uses 241 intermediate-only faces. The 7,818 ordinary triangles, 23,600 terminal triangles, every node and all five detail pages stayed fixed. Two builds produced identical geometry when the new comparisons were charged to the pass budget. The survey matched 822 extra pairs. The selected triangles hit all 211 certified rays and all 130,330 direct two-row groups. Uncovered direct groups decreased from 620 to 582 at one row and from 17,855 to 17,686 at the boundary.
 
 The first study used the archived foliage to isolate the geometry change. The next study repeated the main and grazing tests with [fitted crown UVs](foliage.md#card-uvs-on-uneven-texture-sheets) in both cooks. All views use actual 512 × 320 WebGPU ID masks and matched cameras. The first new seed came from the leading 32 bits of the frozen foundation SHA-256. Additional checks use different geometry only where indicated.
 
@@ -357,7 +446,7 @@ The four previously missing samples now each have one covering triangle in indep
 | Prior 8,192 views, `0x6eac095d` | 73,458,993 | 4 → 0 | 1 → 0 |
 | New 8,192 views, `0xa5523e44` | 72,912,083 | 1 → 0 | 1 → 0 |
 
-The [14 remaining regression cases](evidence/g10-perspective-regression.json) each miss one pixel, between 6 and 23 pixels inside the terminal mask. The independent verifier projects all available source faces from below the ordinary root level, including intermediate triangles. It reports 36 distinct possibilities across the 14 gaps. No face covers two of them. The current cut uses its entire 2,606-face allowance. Hitting this finite set therefore requires exchanging at least 14 faces.
+The 14 remaining regression cases each miss one pixel, between 6 and 23 pixels inside the terminal mask. The independent verifier projects all available source faces from below the ordinary root level, including intermediate triangles. It reports 36 distinct possibilities across the 14 gaps. No face covers two of them. The current cut uses its entire 2,606-face allowance. Hitting this finite set therefore requires exchanging at least 14 faces.
 
 A separate count in source-index space found that 53 selected faces could be removed together while retaining every currently hit direct section group, the certified rays and measured software samples. Fourteen such removals could free 25 exclusive vertices. Taking the cheapest witness at each gap would require at most five new vertices and every branch has at least 125 unused slots. The finite observations alone thus fit in the existing byte and face budgets.
 
@@ -366,12 +455,12 @@ The geometrically inferred pairs complicate that substitution. Even if all 36 po
 Run the strict test for all 211 rays and the previous four misses. Run the regression set separately to inspect its remaining gaps and disjointness bound. Adding `--require-hit` to the latter fails on that earlier cook. The second pass below addresses these samples.
 
 ```sh
-python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed-support.json --require-hit
-python3 tests/verify-coverage-bound.py "$APP" --regression docs/evidence/g10-perspective-regression.json
+python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json --require-hit
+python3 tests/verify-coverage-bound.py "$APP" --regression tests/records/g10-perspective-regression.json
 ```
 ### Second pass over the terminal surface
 
-The [post-206 comparison](evidence/g10-residual.json) uses an independent terminal-only section pass when a hierarchy contains repeated sharp corners and intermediate simplifications. It starts with all the primary faces already in the fallback. Another sequence of up to 2,048 section stacks and 48 directions per stack finds rays with one or two remaining intersections. The cooker also tracks pairs that share an edge, have distinct opposite vertices and occur in a single interior group with other blockers. Such an edge can be exposed from a slightly different angle. The added triangles come from the original terminal mesh in the same branch, preserving attributes and winding.
+The post-206 comparison uses an independent terminal-only section pass when a hierarchy contains repeated sharp corners and intermediate simplifications. It starts with all the primary faces already in the fallback. Another sequence of up to 2,048 section stacks and 48 directions per stack finds rays with one or two remaining intersections. The cooker also tracks pairs that share an edge, have distinct opposite vertices and occur in a single interior group with other blockers. Such an edge can be exposed from a slightly different angle. The added triangles come from the original terminal mesh in the same branch, preserving attributes and winding.
 
 The secondary pass shares a scene-wide ceiling of 288 million work units. Each hierarchy may add up to 12 KiB and one face per six ordinary root faces. The combined local cap is 128 KiB. The global 256 KiB, per-branch terminal and 125% first split ceilings still apply. A depleted budget cannot evict earlier winners. No new renderer pass, runtime geometry generation or camera list is involved.
 
@@ -385,7 +474,18 @@ The command below accepts an unpacked application, a prototype slot and piece, a
 
 ```sh
 cargo run -p art --release --example coverage -- "$APP" 7340038 0 0xa5d3069a
-python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed-support.json \
-  --regression docs/evidence/g10-perspective-regression.json --require-hit
+python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json \
+  --regression tests/records/g10-perspective-regression.json --require-hit
 node tests/silhouette-sweep.mjs "$APP" wall.json --only=oldwall --paired --opaque --seed=0xc7fa0acd
 ```
+
+## Limits
+
+Bounded residency, moving and skinned placements, a shared output with a coarser floor, cutout simplification that keeps covered area, and higher domain limits are in place. A compute rasterizer for very small triangles is not.
+
+* **Blend shapes and bound deformations** keep conventional levels, reported as `deformed` and `animated`. Skinned node bounds are posed on the CPU every frame for every skinned placement, at a cost that grows with nodes times joints per node. A box around transformed boxes is conservative but loose where a joint turns far from its bind pose. Projected error grows with the largest stretch among a node's joints, not by how far each joint moved. The locks where the dominant joint changes keep more triangles near each bend.
+* **Cutout coverage** is kept as surface and texture area, because the cooker has no texture data for models. Each level keeps both areas within 1.5% and 0.5% of what its children cover, so a deep hierarchy can drift by a few percent from the source. A level that cannot keep them stops the branch there. The simplifier keeps every disconnected part, so a model made mostly of separate cards can leave its foundation above half the source indices and keep conventional levels. Cards are neither thinned nor merged. The stall coverage pass still uses opaque masks.
+* **Shared output** sheds whole placements, not nodes. When the nearest buckets fill the budget, every placement beyond them draws its floor for that frame, and the error scale rises over the next frames because it follows the readback ring. A placement just past the edge goes straight to its floor. Scenery prototypes have no apex, because the scenery's near-only suffix follows the foundation. Their floor stays at the roots.
+* **Very small triangles** go through hardware rasterization like every other cluster. Triangles far below a pixel waste most of each 2 × 2 shading quad. Drawing them well would need a compute rasterizer for small clusters. It would write depth and a cluster-triangle ID into a 64-bit visibility buffer with atomic min, followed by a material resolve pass. The apex lowers the far floor where the cooker makes one.
+* **Residency** covers model hierarchy pages only. Prototype hierarchy pages, conventional detail levels and the foundation stay resident. The hold is a fixed eight observed frames. A compaction moves every resident page at once, on the frame that admits the page: 2.0 MB in the relief fixture. A deferred page is fetched again only after a cut misses it while room exists.
+* **Moving placements** take their motion vectors from the previous placement row, as conventional draws do. The frame after a teleport carries a vector across the jump.

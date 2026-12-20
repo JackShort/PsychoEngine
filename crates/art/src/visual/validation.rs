@@ -115,8 +115,7 @@ impl Finish {
             && !s.valid()
         {
             return Err(format!(
-                "material.shading requires weight and roughness in 0..=1 and ior in 1..=2.5, got {:?}, {:?}, {:?}",
-                s.weight, s.roughness, s.ior
+                "material.shading requires weight and roughness in 0..=1, ior in 1..=2.5 and skinSpecular in 0..=1 on skin only, got {s:?}"
             ));
         }
         if !self.repeat.is_finite() {
@@ -125,10 +124,21 @@ impl Finish {
                 self.repeat
             ));
         }
+        if !(0.0..=crate::material::relief::MAX_HEIGHT_M).contains(&self.height) || self.height > 0. && self.relief_map.is_none() {
+            return Err(format!("material.height is {:?}, expected 0 to {} m over a relief map", self.height, crate::material::relief::MAX_HEIGHT_M));
+        }
+        if self.layer_map.is_some() && (self.relief_map.is_none() || self.texture.is_none()) {
+            return Err("material.layerMap needs a texture and a relief map that holds its mask".into());
+        }
+        if !self.layer_edge.iter().all(|v| (0.0..=1.).contains(v)) {
+            return Err(format!("material.layerEdge is {:?}, expected two values from 0 to 1", self.layer_edge));
+        }
         let layers = crate::material::MAX_LAYERS as u32;
         for (field, slot) in [
             ("texture", self.texture),
             ("emissiveMap", self.emissive_map),
+            ("reliefMap", self.relief_map),
+            ("layerMap", self.layer_map),
         ] {
             if let Some(i) = slot
                 && i >= layers

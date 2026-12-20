@@ -13,6 +13,12 @@ pub struct Tiles {
     pub relief: f32,
     /// Maximum height discrepancy between occupied tiles, before welding.
     pub max_seam: f32,
+    /// Optional metre amplitude of broad ridges spanning two to eight cells.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ridges: f32,
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.
 }
 impl Default for Tiles {
     fn default() -> Self {
@@ -21,6 +27,7 @@ impl Default for Tiles {
             seed: 83,
             relief: 0.,
             max_seam: 0.02,
+            ridges: 0.,
         }
     }
 }
@@ -36,20 +43,26 @@ pub struct Patch {
     pub shared_samples: u32,
     pub max_gap: f32,
     pub owners: Map<String, [i32; 2]>,
+    /// Cells per edge of the patch: 3 for a level window, more for a region.
+    #[serde(skip_serializing_if = "three")]
+    pub span: u32,
     /// Graphics uses the originating tile's colors, even outside the central
     /// cell. Trails are sampled to the same spacing as collision and meshes.
     #[serde(skip)]
-    colors: [[u32; 2]; 25],
+    colors: Vec<[u32; 2]>,
     #[serde(skip)]
     trails: Option<Arc<[u16]>>,
 }
-fn rgb(s: &str) -> u32 {
+fn three(v: &u32) -> bool {
+    *v == 3
+}
+pub(crate) fn rgb(s: &str) -> u32 {
     u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0xffffff)
 }
 fn key(v: i64) -> u32 {
     mix(v as u32) ^ mix((v >> 32) as u32).rotate_left(13)
 }
-fn noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
+pub(crate) fn noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
     let (i, j) = (x.div_euclid(period), z.div_euclid(period));
     let blend = |i: i64| {
         let t = i.rem_euclid(period) as f32 / period as f32;
@@ -62,8 +75,11 @@ fn noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
     let row = |j| random(i, j) * (1. - u) + random(i + 1, j) * u;
     row(j) * (1. - v) + row(j + 1) * v
 }
-fn slot(dx: i32, dz: i32) -> usize {
-    ((dz + 2) * 5 + dx + 2) as usize
+/// Palette slot of a cell offset, including the outer ring of normals.
+fn slot(span: u32, dx: i32, dz: i32) -> usize {
+    let r = span as i32 / 2 + 1;
+    let w = span as i32 + 2;
+    ((dz.clamp(-r, r) + r) * w + dx.clamp(-r, r) + r) as usize
 }
 
 impl Tiles {
@@ -72,9 +88,10 @@ impl Tiles {
             || !(8..=128).contains(&self.segments)
             || !(0.25..=128.).contains(&(grid.size as f32 / self.segments as f32))
             || !(0.0..=32.).contains(&self.relief)
+            || !(0.0..=64.).contains(&self.ridges)
             || !(0.0..=10.).contains(&self.max_seam)
         {
-            return Err("cells.terrain uses 8, 16, 32, 64 or 128 segments, spacing 0.25–128 m, relief 0–32 m and maxSeam 0–10 m".into());
+            return Err("cells.terrain uses 8, 16, 32, 64 or 128 segments, spacing 0.25–128 m, relief 0–32 m, ridges 0–64 m and maxSeam 0–10 m".into());
         }
         for id in c.scenes.keys() {
             let t = source(p, c, id);
@@ -137,38 +154,57 @@ impl Tiles {
         g: &Grid,
         id: &str,
     ) -> Result<Terrain> {
+        let lookup = |cell: Cell| dir.name(cell).map(|name| (name, source(p, c, name)));
+        let mut result = source(p, c, id).clone();
+        self.patch(p.game.terrain(), g.size, g.origins[id], 3, id, lookup, &mut result)?;
+        Ok(result)
+    }
+    /// One sample lattice of `span` x `span` cells around `origin`, plus a
+    /// one-sample border. `lookup` names the owner and terrain of a cell.
+    /// Every sample depends only on its global lattice address, so two
+    /// patches agree exactly wherever they overlap.
+    pub(crate) fn patch<'a>(
+        self,
+        base: &Terrain,
+        size: u32,
+        origin: Cell,
+        span: u32,
+        id: &str,
+        lookup: impl Fn(Cell) -> Option<(&'a str, &'a Terrain)>,
+        result: &mut Terrain,
+    ) -> Result<()> {
         let n = self.segments as i32;
-        let width = 3 * n + 3;
+        let width = span as i32 * n + 3;
         let mid = width / 2;
-        let step = g.size as f32 / n as f32;
-        let origin = g.origins[id];
+        let reach = span as i32 / 2 + 1;
+        let step = size as f32 / n as f32;
         let mut owners = Map::new();
-        let mut colors = [[rgb(&p.game.terrain().turf), rgb(&p.game.terrain().beach)]; 25];
+        let ring = (span + 2) as usize;
+        let mut colors = vec![[rgb(&base.turf), rgb(&base.beach)]; ring * ring];
         // Resolve addresses once, not per height sample. The extra ring only
         // contributes to boundary vertices and their normal estimates.
-        let mut sources = [None; 25];
+        let mut sources = vec![None; ring * ring];
         let mut paint = false;
-        for dz in -2i32..=2 {
-            for dx in -2i32..=2 {
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
                 let (Some(x), Some(z)) = (origin[0].checked_add(dx), origin[2].checked_add(dz))
                 else {
                     continue;
                 };
-                let Some(name) = dir.name([x, origin[1], z]) else {
+                let Some((name, terrain)) = lookup([x, origin[1], z]) else {
                     continue;
                 };
-                let terrain = source(p, c, name);
-                sources[slot(dx, dz)] = Some((name, terrain));
-                colors[slot(dx, dz)] = [rgb(&terrain.turf), rgb(&terrain.beach)];
+                sources[slot(span, dx, dz)] = Some((name, terrain));
+                colors[slot(span, dx, dz)] = [rgb(&terrain.turf), rgb(&terrain.beach)];
                 paint |= !terrain.paths.is_empty();
-                if dx.abs() <= 1 && dz.abs() <= 1 {
+                if dx.abs() < reach && dz.abs() < reach {
                     owners.insert(name.to_owned(), [dx, dz]);
                 }
             }
         }
         let mut patch = Patch {
             origin,
-            size: g.size,
+            size,
             segments: self.segments,
             spacing: step,
             seed: self.seed,
@@ -176,6 +212,7 @@ impl Tiles {
             shared_samples: 0,
             max_gap: 0.,
             owners,
+            span,
             colors,
             trails: None,
         };
@@ -192,7 +229,7 @@ impl Tiles {
                 let mut trail = 255f32;
                 for dz in z0..=z {
                     for dx in x0..=x {
-                        let Some((name, t)) = sources[slot(dx, dz)] else {
+                        let Some((name, t)) = sources[slot(span, dx, dz)] else {
                             continue;
                         };
                         let px = (i - dx * n) as f32 * step;
@@ -227,27 +264,18 @@ impl Tiles {
                     patch.max_gap = patch.max_gap.max(gap);
                     patch.shared_samples += 1;
                 }
-                let mut h = if count == 0 {
-                    p.game.terrain().elevation
+                let h = if count == 0 {
+                    base.elevation
                 } else {
                     sum / count as f32
                 };
-                if self.relief > 0. {
-                    let [x, z] = patch.global(i, j);
-                    h += self.relief
-                        * (noise(x, z, 16, self.seed) * 1.35
-                            + noise(x, z, 8, self.seed ^ 771) * 0.50
-                            + noise(x, z, 4, self.seed ^ 23) * 0.15
-                            - 1.);
-                }
-                cm.push((h.clamp(-80., 80.) * 100.).round() as i16);
+                cm.push(self.finish(h, patch.global(i, j)));
                 if let Some(path) = &mut paths {
                     path.push((trail * 256.).round() as u16);
                 }
             }
         }
         patch.trails = paths.map(Arc::from);
-        let mut result = source(p, c, id).clone();
         result.field = Some(HeightField {
             origin: [-(mid as f32) * step; 2],
             columns: width as usize,
@@ -259,19 +287,37 @@ impl Tiles {
         result.form = Landform::Flat;
         result.elevation = 0.;
         result.brushes.clear();
-        result.validate()?;
-        Ok(result)
+        result.validate()
+    }
+    /// Add the globally addressed relief and quantize to signed centimetres.
+    pub(crate) fn finish(self, mut h: f32, [x, z]: [i64; 2]) -> i16 {
+        if self.relief > 0. {
+            h += self.relief
+                * (noise(x, z, 16, self.seed) * 1.35
+                    + noise(x, z, 8, self.seed ^ 771) * 0.50
+                    + noise(x, z, 4, self.seed ^ 23) * 0.15
+                    - 1.);
+        }
+        if self.ridges > 0. {
+            let n = i64::from(self.segments);
+            h += self.ridges
+                * (noise(x, z, 8 * n, self.seed ^ 0x51ed) * 1.4
+                    + noise(x, z, 4 * n, self.seed ^ 0x2b7e) * 0.45
+                    + noise(x, z, 2 * n, self.seed ^ 0x0d3a) * 0.15
+                    - 1.);
+        }
+        (h.clamp(-80., 80.) * 100.).round() as i16
     }
 }
 /// Canonical owner and first incident owner. Interior samples have one owner,
 /// shared corners have four. Summation order is stable under origin changes.
-fn address(i: i32, n: i32) -> (i32, i32) {
+pub(crate) fn address(i: i32, n: i32) -> (i32, i32) {
     let h = i + n / 2;
     let k = h.div_euclid(n);
     (k, k - i32::from(h.rem_euclid(n) == 0))
 }
 impl Patch {
-    fn global(&self, i: i32, j: i32) -> [i64; 2] {
+    pub(crate) fn global(&self, i: i32, j: i32) -> [i64; 2] {
         [
             i64::from(self.origin[0]) * i64::from(self.segments) + i64::from(i),
             i64::from(self.origin[2]) * i64::from(self.segments) + i64::from(j),
@@ -286,16 +332,14 @@ impl Patch {
         let n = self.segments as i32;
         let [gx, gz] = self.global(i, j);
         let k = 0.67 * noise(gx, gz, 8, self.seed ^ 151) + 0.33 * noise(gx, gz, 2, self.seed ^ 177);
-        let dx = address(i, n).0.clamp(-2, 2);
-        let dz = address(j, n).0.clamp(-2, 2);
-        let [turf, beach] = self.colors[slot(dx, dz)];
+        let [turf, beach] = self.colors[slot(self.span, address(i, n).0, address(j, n).0)];
         (turf, beach, k)
     }
 
     /// Opposite corners (0,0) and (1,1) form the diagonal of each ground
     /// quad. Evaluate those exact triangles instead of a bilinear surrogate.
     fn sample(&self, x: f32, z: f32, at: impl Fn(usize) -> f32) -> f32 {
-        let width = self.segments as usize * 3 + 3;
+        let width = (self.segments * self.span) as usize + 3;
         let axis = |p: f32| {
             let q = (f64::from(p) / f64::from(self.spacing) + (width / 2) as f64)
                 .clamp(0., (width - 1) as f64);

@@ -22,6 +22,17 @@ impl Layer {
     pub fn streamed_edges(&self) -> impl Iterator<Item = u32> {
         EDGES.into_iter().skip(1).chain(self.detail_edge)
     }
+    /// Every streamed file of this layer, relative to its level folder:
+    /// the 256 and 512 packets, any extra detail and every virtual page.
+    pub fn streamed_files(&self) -> Vec<String> {
+        let slot = self.slot;
+        self.streamed_edges()
+            .map(|edge| format!("materials/{slot}-{edge}.mat"))
+            .chain(self.virtual_edge.into_iter().flat_map(move |edge| {
+                super::tiled::pages(edge).map(move |(l, x, y)| super::tiled::page_file(slot, l, x, y))
+            }))
+            .collect()
+    }
 }
 
 /// Validate one complete cooked material stack before remapping any slots.
@@ -135,6 +146,19 @@ mod tests {
         assert_eq!(layer.detail_edge, None);
         assert_eq!(layer.streamed_edges().collect::<Vec<_>>(), [256, 512]);
         assert_eq!(serde_json::to_string(&layer).unwrap(), src);
+        assert_eq!(Layout::new(&[layer]).unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn virtual_layers_list_every_page_after_their_packets() {
+        let src = r#"{"virtualEdge":2048,"slot":5,"id":"cliff","flags":32}"#;
+        let layer: Layer = serde_json::from_str(src).unwrap();
+        assert_eq!(serde_json::to_string(&layer).unwrap(), src);
+        let files = layer.streamed_files();
+        assert_eq!(&files[..3], ["materials/5-256.mat", "materials/5-512.mat", "materials/5-v0-0-0.mat"]);
+        assert_eq!(files.len(), 2 + 16 + 4);
+        assert_eq!(files.last().unwrap(), "materials/5-v1-1-1.mat");
+        // A virtual layer takes no space in the detail arrays.
         assert_eq!(Layout::new(&[layer]).unwrap().bytes, 0);
     }
 }

@@ -14,9 +14,10 @@ pub(super) struct Modules {
     pub spec: Option<Graph>,
     items: Vec<Pipeline>,
 }
-pub(super) fn forward(graph: Option<&Graph>, detail: bool) -> String {
+pub(super) fn forward(graph: Option<&Graph>, detail: bool, tiles: bool) -> String {
     let src = include_str!("shaders/main.wgsl");
-    crate::materials::link(graph.map_or_else(|| src.to_owned(), |g| g.apply_materials(src)),detail)
+    let linked = crate::materials::link(graph.map_or_else(|| src.to_owned(), |g| g.apply_materials(src)),detail);
+    crate::materials::link_virtual(linked, tiles)
 }
 impl Modules {
     pub fn new(d: &Device, g: Option<&Graph>) -> Self {

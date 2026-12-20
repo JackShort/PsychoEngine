@@ -1036,21 +1036,30 @@ async function dispatch({op,args:a={},token}){
     }
     case 'edit':{
       if(!config.controls||!config.editable)throw Error('Live editing requires editable and controls at launch')
-      return page.evaluate(async cmd=>{
+      let resolvedSelect=null
+      if(Array.isArray(a.select)){
+        resolvedSelect=await worker.evaluate(ids=>globalThis.__resolveEntities(ids),a.select)
+        if(resolvedSelect?.missing?.length){
+          throw Error('Unknown entity ID(s) in select: '+resolvedSelect.missing.join(', '))
+        }
+      }
+      const state=await page.evaluate(async({cmd,items})=>{
         const e=globalThis.__liveEdit
         if(!e)throw Error('Live edit controller unavailable')
         if(cmd.paused!==undefined)e.toggle(cmd.paused)
         if(cmd.viewMode!==undefined)e.setMode(cmd.viewMode)
         if(Array.isArray(cmd.overlays))e.setOverlays(cmd.overlays)
         if(cmd.xray!==undefined)e.setXray(cmd.xray)
+        if(cmd.clearSelection)e.clearSelection()
+        if(Array.isArray(items))e.setSelection(items,{append:!!cmd.append})
+        if(cmd.pick)await e.pick(cmd.pick.u,cmd.pick.v,{select:!!cmd.pick.select,shift:!!cmd.pick.shift})
         if(cmd.isolate!==undefined)e.setIsolate(cmd.isolate)
         if(cmd.historyOpen!==undefined)e.setHistoryOpen(cmd.historyOpen)
         if(cmd.camera)e.setCamera(cmd.camera)
-        if(cmd.clearSelection)e.clearSelection()
-        if(cmd.pick)await e.pick(cmd.pick.u,cmd.pick.v,{select:!!cmd.pick.select,shift:!!cmd.pick.shift})
         if(cmd.frameSelection)e.frameSelection()
         return e.state()
-      },a)
+      },{cmd:a,items:resolvedSelect?resolvedSelect.items:null})
+      return {...state,liveBuild,liveRevision}
     }
     case 'studioAction':{
       if(!config.controls||!config.editable)throw Error('Live studio broker requires editable and controls at launch')

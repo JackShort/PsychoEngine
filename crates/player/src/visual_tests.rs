@@ -292,11 +292,13 @@ fn many_textured_models_batch_by_geometry_and_keep_stable_instance_ids() {
         manifest.materials.push(material::Layer {
             digest: None,
             detail_edge: None,
+            virtual_edge: None,
             id: model.clone(),
             slot: 50 + id,
             flags: material::MODEL,
             average: None,
             coverage: None,
+            ..Default::default()
         });
         for k in 0..3 {
             manifest.visuals.slots.push(id);
@@ -332,11 +334,13 @@ fn named_surface_albedo_reaches_primitive_and_model_proxies() {
     manifest.materials.push(material::Layer {
         digest: None,
         detail_edge: None,
+        virtual_edge: None,
         id: "tile".into(),
         slot: 12,
         flags: 0,
         average: Some([0.5, 0.25, 0.125]),
         coverage: None,
+        ..Default::default()
     });
     let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
     plan.extract(&manifest.visuals, &camera(), 0., true, false, 10, None, |_| None);
@@ -358,11 +362,13 @@ fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
     manifest.materials.push(material::Layer {
         digest: None,
         detail_edge: None,
+        virtual_edge: None,
         id: "emission".into(),
         slot: 3,
         flags: material::MODEL,
         average: None,
         coverage: None,
+        ..Default::default()
     });
     for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
         stream.indices.push(stream.vertices.len() as u32);
@@ -495,7 +501,7 @@ fn coating_and_pane_keep_layer_references_and_gi_visibility() {
     let mut plan = Planner::new(&p, &m, &mut stream).unwrap();
     plan.extract(&m.visuals, &camera(), 0., true, false, 12, None, |_| None);
     assert_eq!(plan.stats.transparent, 1);
-    assert_eq!(plan.stats.families, [1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(plan.stats.families, [1, 1, 1, 0, 0, 0, 0, 0]);
     assert!(
         plan.instances
             .iter()
@@ -574,4 +580,38 @@ fn skinned_proxy_coverage_tracks_detail_without_losing_coarse_culling_bounds() {
     assert_eq!(volume.occluders[0].2, volume.coverage);
     assert_eq!(volume.bones[0].1.lo, previous.lo);
     assert_eq!(volume.bones[0].1.hi, vec3(16., 1., 0.));
+}
+
+#[test]
+fn static_opaque_parts_are_traced_and_flag_their_proxies() {
+    let p = project(json!([
+        {"id":"still","name":"Still","components":{"Visual":{"kind":"model","asset":"shape","color":"#ff0000"}}},
+        {"id":"driven","name":"Driven","components":{"Driver":{},"Visual":{"kind":"model","asset":"shape"}}},
+        {"id":"glass","name":"Glass","components":{"Visual":{"kind":"model","asset":"shape","opacity":0.5}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "shape");
+    m.visuals.slots = vec![0, 0, 0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let none = art::trace::Cooked::default();
+    let library = plan.trace(&m.visuals, &none, &g, crate::traced::VISUAL_ROWS);
+    // One instance of one model: the driven and the half-opaque parts keep
+    // their box proxies alone.
+    assert_eq!((library.instances.len(), library.models.len(), library.cooked), (1, 1, 0));
+    let flags: Vec<_> = plan.roots.iter().map(|r| r.parts[0].traced.clone()).collect();
+    assert_eq!(flags, [vec![true], vec![false], vec![false]]);
+    assert_eq!(plan.trace(&m.visuals, &none, &g, 0).instances.len(), 0);
+    // The cooker ships the shape of the still part's tree alone, and the
+    // planner fits it to the same rows.
+    let base = scene::Geometry { visuals: std::mem::take(&mut g), ..Default::default() };
+    let cooked = art::trace::cook(&p, &m.visuals, &base);
+    assert_eq!(cooked.models.iter().map(|c| (c.slot, c.imported, c.pieces.clone())).collect::<Vec<_>>(), [(0, true, vec![true])]);
+    let g = base.visuals;
+    let fitted = plan.trace(&m.visuals, &cooked, &g, crate::traced::VISUAL_ROWS);
+    assert_eq!((fitted.cooked, fitted.models[0].rows.clone()), (1, library.models[0].rows.clone()));
+    plan.extract(&m.visuals, &camera(), 0., true, true, 128, None, |_| None);
+    let still = plan.roots.iter().find(|r| r.id == "still").unwrap().tag as f32;
+    let glows: Vec<_> = plan.proxies.iter().map(|b| (b.min[3] == still, b.max[3] < 0.)).collect();
+    assert!(!glows.is_empty() && glows.iter().all(|&(mine, flagged)| mine == flagged));
 }

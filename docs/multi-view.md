@@ -8,12 +8,12 @@ The player polls every connected controller on each display frame. Nothing needs
 
 | Shell | Behavior with more than one controller |
 |---|---|
-| Portable interface (`platform.mjs`) and network seat (`network/controls.mjs`) | Every controller drives the game. Buttons combine through the same action queue as the keyboard. Each stick axis takes the larger deflection. A portable game that declares `players` gives each controller its own player instead, as described under [Split screen](#split-screen). |
+| Portable interface (`platform.mjs`), the desktop player and network seat (`network/controls.mjs`) | Every controller drives the game. Buttons combine through the same action queue as the keyboard. Each stick axis takes the larger deflection. A portable game that declares `players` gives each controller its own player instead, as described under [Split screen](#split-screen). |
 | DOM shell (`arcade.mjs`) | One controller is in use at a time. Press a button on another one while the first rests to switch. |
 
 A controller that connects while a button is held, or with a stick off centre, stays silent until that control returns to neutral. Unplugging a controller releases only what it held. In the DOM shell, unplugging the controller in use pauses the game, as before. A different device appearing on the same browser index is treated as a new controller.
 
-`inspect().input.pads` in the portable shell lists the connected controllers with their browser index, device name, seat, whether they have been used and whether they expose a rumble motor. `changes` keeps the last 32 connect, join, rejoin and disconnect records.
+`inspect().input.pads` in the portable shell and the desktop player lists the connected controllers with their browser index, device name, seat, whether they have been used and whether they expose a rumble motor. `changes` keeps the last 32 connect, join, rejoin and disconnect records.
 
 ## Rumble
 
@@ -160,7 +160,7 @@ if (f.pressed.fireP2) out.rumble = [{seat: 1, strong: 0.6, weak: 0.3, ticks: 12}
 
 Limits of this version:
 
-- Split screen needs the portable interface (`platform.mjs`). The DOM shell (`arcade.mjs`) keeps one seat. In a network game each peer is one seat and `players` has no effect.
+- Split screen needs the portable interface (`platform.mjs`) or the [desktop player](native-player.md). The DOM shell (`arcade.mjs`) keeps one seat. In a network game each peer is one seat and `players` has no effect.
 - The keyboard always plays player one. There is no keyboard layout for a second player.
 - A film sequence, an explicit presentation camera and the planar renderer show one view. While views are shown, a spring-arm request on `camera` is not solved.
 
@@ -261,6 +261,12 @@ REPORT=target/couch ./scripts/with-env node tests/couch.mjs
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.psy --engine target/release/engine --out target/split
 REPORT=target/split ./scripts/with-env node tests/split.mjs
+```
+
+`tests/desktop_split.py` plays the same fixture in the desktop player. Build the player with `scripts/native.sh` first.
+
+```bash
+./scripts/with-env python3 -B tests/desktop_split.py --out target/desktop-split
 ```
 
 `tests/headset.mjs` opens a simulated headset session on the same export. It checks the eye layout, that the layer holds the worker's picture upright, that the 2D interface stays out of it, that input still reaches the game, and that pausing closes the session.

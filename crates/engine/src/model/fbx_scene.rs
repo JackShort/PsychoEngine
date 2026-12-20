@@ -589,6 +589,7 @@ fn mesh(
             vec![]
         };
         source.add(RawPiece {
+            tress: None,
             vertices,
             targets,
             indices,
