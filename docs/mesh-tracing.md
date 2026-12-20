@@ -39,9 +39,27 @@ wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, nati
 - Each traced model becomes one bottom-level structure of its triangles, in model space, and each placement one instance of it, with the placement's matrix, in a top-level structure.
 - A second buffer holds one row per placement slot with its tint and emission, then every model's triangle rows in the order of its geometry. An instance's custom data is the row of its model's first triangle, so a hit reads the same row the walk would.
 - The linker renames the walk to `mesh_trace_walk` and adds a `mesh_trace` that takes the same arguments and keeps its rules. A shadow ray weighs each candidate and passes the back faces of closed models; any other ray takes the nearest hit, with the normal turned to face the ray and the triangle's colour times the placement's tint.
-- Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. The build is recorded just before the next probe update.
+- Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. The build goes in a submission of its own just before the next probe update.
 
-Everything else stays as it was: the browser, the compact profile, and in the forward pass the traced reflections and the traced lamp shadows still run the walk. Probe hits light themselves with lamps whose visibility also calls `mesh_trace`, so inside the probe pass those shadow rays use the hardware as well. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` counts the `models`, `instances` and `triangles` built, the `bytes` of the row buffer, and a `reason` when they did not fit; it is `null` on the walk. `device.rayQueries` says whether the device has the feature.
+Everything else stays as it was: the browser, the compact profile, and in the forward pass the traced reflections and the traced lamp shadows still run the walk. Probe hits light themselves with lamps whose visibility also calls `mesh_trace`, so inside the probe pass those shadow rays use the hardware as well. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` counts the `models`, `instances` and `triangles` built, the `bytes` of the row buffer, and a `reason` when they did not fit; it is `null` on the walk. `device.rayQueries` says whether the probe rays trace in hardware.
+
+A device that cannot trace in hardware takes the walk for the session instead of failing. Two examples: wgpu can offer the feature on an adapter whose device request then fails, and Direct3D 12 without `dxcompiler.dll` falls back to a compiler with no ray queries.
+- If the device request with ray queries fails, the player requests the device again without them, as `PSYCHOENGINE_RAY_QUERY=off` would.
+- If the probe pipeline with ray queries fails to compile, the player builds the walk's pipeline on the same device.
+- If creating or building the acceleration structures fails, the player drops them and rebuilds the probe pipeline and its bindings without them before the next frame. The failed build skips one probe update.
+
+The player catches these failures in error scopes, so none of them reaches `errors`. `device.rayQueryPath` in the report and in the desktop player's telemetry says which path is in use and why:
+
+| `state` | `path` | When |
+|---|---|---|
+| `in use` | `ray queries` | The adapter offers ray queries and the probe rays use them. |
+| `not offered` | `walk` | The adapter does not offer them. |
+| `switched off` | `walk` | `PSYCHOENGINE_RAY_QUERY=off`. |
+| `device creation failed` | `walk` | The request with ray queries failed. |
+| `pipeline failed` | `walk` | The probe pipeline with ray queries failed. |
+| `build failed` | `walk` | The acceleration structures failed. |
+
+Each entry also has `offered`, whether the adapter offers ray queries, and a `reason` holding wgpu's error, or the switch for `switched off`. For tests, `PSYCHOENGINE_RAY_QUERY=fail-device`, `fail-pipeline` or `fail-build` makes that step fail on purpose: the device request asks for a texture limit no adapter meets, the pipeline gets a type error, or the build reads past the end of its vertices.
 
 ## What is traced
 
@@ -281,4 +299,6 @@ The native comparison needs the desktop player beside the engine:
 python3 tests/ray_queries.py target/bench-courtyard target/v030-showcase
 ```
 
-It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent. Results go to `target/ray-queries/ray-queries.json`.
+It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent.
+
+Then it plays each folder once more with each of `fail-device`, `fail-pipeline` and `fail-build`. Each run must report no errors, report `device.rayQueries` false with no structures built and `device.rayQueryPath.path` as `walk`, and draw within the same bounds of the closest walk capture. On an adapter that offers ray queries, each run must also report the failure's `state` and a `reason`. Results go to `target/ray-queries/ray-queries.json`.

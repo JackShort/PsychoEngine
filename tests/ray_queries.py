@@ -5,7 +5,13 @@ from its own camera with and without PSYCHOENGINE_RAY_QUERY=off, alternating the
 ROUNDS rounds, and reads the pass timestamps the player keeps in its telemetry. Where the
 adapter offers ray queries the hardware run must use them for every placement, draw the
 same image as the walk, as closely as two runs of the walk agree, and report no errors. Prints and writes the median indirect and
-forward pass times. Needs `./scripts/build.sh` and `scripts/native.sh`.
+forward pass times.
+
+Then it plays each folder once more for each step that can fail, with PSYCHOENGINE_RAY_QUERY
+set to fail-device, fail-pipeline or fail-build so that the device request, the probe pipeline
+or the acceleration structures fail on purpose. Each run must connect, report no errors, report
+that the probe rays take the walk and why, and draw the walk's image. Needs `./scripts/build.sh`
+and `scripts/native.sh`.
 
     python3 scripts/author.py tests/fixtures/bench-courtyard.psy --out target/bench-courtyard
     python3 tests/ray_queries.py target/bench-courtyard target/v030-showcase
@@ -25,6 +31,8 @@ PLAYER = Path(os.environ.get("DESKTOP_PLAYER") or ROOT/"target/native/psychoengi
 OUT = ROOT/"target/ray-queries"
 ROUNDS = int(os.environ.get("ROUNDS", "4"))
 SAMPLES = 12
+# Each forced failure and the state the player must then report.
+FORCED = {"fail-device": "device creation failed", "fail-pipeline": "pipeline failed", "fail-build": "build failed"}
 
 
 def pixels(path):
@@ -80,7 +88,7 @@ def difference(a, b):
     return total/n, big/n
 
 
-def play(binary, work, software):
+def play(binary, work, switch=None):
     work.mkdir(parents=True)
     steps = [{"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}}, {"wait": {"frames": 240}}]
     for i in range(SAMPLES):
@@ -90,8 +98,8 @@ def play(binary, work, software):
     (work/"script.json").write_text(json.dumps(steps))
     env = dict(os.environ)
     env.pop("PSYCHOENGINE_RAY_QUERY", None)
-    if software:
-        env["PSYCHOENGINE_RAY_QUERY"] = "off"
+    if switch:
+        env["PSYCHOENGINE_RAY_QUERY"] = switch
     proc = subprocess.run([str(binary), "--size", "1280x720", "--audio", "null", "--data", str(work/"data"),
                            "--script", str(work/"script.json")], capture_output=True, text=True, timeout=600, cwd=work, env=env)
     assert not proc.returncode, proc.stderr[-4000:]
@@ -121,13 +129,15 @@ def main():
         last = {}
         for k in range(ROUNDS):
             for name in (["rayQueries", "walk"] if k % 2 == 0 else ["walk", "rayQueries"]):
-                state, rows = play(binary, OUT/f"{project.name}-{name}-{k}", name == "walk")
+                state, rows = play(binary, OUT/f"{project.name}-{name}-{k}", "off" if name == "walk" else None)
                 assert not state["errors"], state["errors"]
                 times[name] += rows
                 last[name] = state["metrics"]["graphics"]
         hardware, walk = last["rayQueries"], last["walk"]
         assert walk["device"]["rayQueries"] is False and walk["meshTracing"].get("rayQueries") is None
         offered = hardware["device"]["rayQueries"]
+        assert hardware["device"]["rayQueryPath"]["state"] == ("in use" if offered else "not offered"), hardware["device"]
+        assert walk["device"]["rayQueryPath"]["state"] == ("switched off" if offered else "not offered"), walk["device"]
         ok = lambda x: isinstance(x, (int, float)) and x > 0
         median = lambda rows, i: statistics.median([r[i] for r in rows if ok(r[i])])
         summary = {name: {"frames": len(rows), "indirectMs": median(rows, 5), "forwardMs": median(rows, 6), "frameMs": median(rows, 1)}
@@ -138,6 +148,20 @@ def main():
         mean, share = min(difference(shot("rayQueries", k), shot("walk", j)) for k in range(ROUNDS) for j in range(ROUNDS))
         floor = min((difference(shot("walk", k), shot("walk", j)) for k in range(ROUNDS) for j in range(k)), default=(0., 0.))
         summary["parity"] = {"meanDifference": mean, "shareOver8": share, "walkAgainstWalk": {"meanDifference": floor[0], "shareOver8": floor[1]}}
+        forced = {}
+        for switch, expected in FORCED.items():
+            state, _ = play(binary, OUT/f"{project.name}-{switch}", switch)
+            assert not state["errors"], (switch, state["errors"])
+            graphics = state["metrics"]["graphics"]
+            device, path = graphics["device"], graphics["device"]["rayQueryPath"]
+            assert device["rayQueries"] is False and graphics["meshTracing"].get("rayQueries") is None, (switch, device)
+            assert path["path"] == "walk", (switch, path)
+            if offered:
+                assert path["state"] == expected and path["reason"], (switch, path)
+            forced_mean, forced_share = min(difference(OUT/f"{project.name}-{switch}/view.png", shot("walk", j)) for j in range(ROUNDS))
+            forced[switch] = {"path": path, "meanDifference": forced_mean, "shareOver8": forced_share}
+            assert forced_mean < 2*floor[0]+.5 and forced_share < 2*floor[1]+.01, (switch, forced[switch], summary["parity"])
+        summary["forced"] = forced
         summary["built"] = hardware["meshTracing"].get("rayQueries")
         summary["scene"] = hardware["meshTracing"]["scene"]
         results[project.name] = summary
@@ -151,7 +175,7 @@ def main():
         else:
             print("The adapter offers no ray queries; both runs used the walk.")
     (OUT/"ray-queries.json").write_text(json.dumps(results, indent=2))
-    print("Passed native ray queries against the walk")
+    print("Passed native ray queries against the walk, and the walk after each forced failure")
 
 
 if __name__ == "__main__":
