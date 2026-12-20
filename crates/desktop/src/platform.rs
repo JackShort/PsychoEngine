@@ -1181,11 +1181,10 @@ impl Platform {
                         }
                     }
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
+                        // The pass timings since the last report, what geometry drew and CPU times, for measurement scripts.
+                        "gpu":gpu,"geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
                         "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
-                        "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
-                        // The pass timings since the last report and what geometry drew, for measurement scripts.
-                        "gpu":gpu,"geometry":report["geometry"],
-                        "cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null}});
+                        "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"]});
                 }
             }
         }
