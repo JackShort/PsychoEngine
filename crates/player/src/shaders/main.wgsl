@@ -560,10 +560,11 @@ fn gloss_lobe(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
 }
 // The environment seen in an anisotropic surface: reflect about a normal
 // bent towards the stretch, as the glTF sample viewer does.
-fn lobe_normal(n:vec3f,v:vec3f,rough:f32)->vec3f{
-   let t=lobe_tangent(n);
+fn lobe_normal(n:vec3f,v:vec3f,rough:f32)->vec3f{return lobe_normal_about(n,v,rough,lobe_axis);}
+fn lobe_normal_about(n:vec3f,v:vec3f,rough:f32,axis:vec4f)->vec3f{
+   let t=normalize(axis.xyz-n*dot(axis.xyz,n)+vec3f(1e-12,0.,0.));
    let bent=cross(cross(t,v),t);
-   let k=1.-lobe_axis.w*(1.-rough);
+   let k=1.-axis.w*(1.-rough);
    return normalize(mix(bent,n,k*k*k*k)+vec3f(1e-12,0.,0.));
 }
 struct Reflections { diffuse:vec3f, glossy:vec3f }
@@ -1491,8 +1492,10 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // The probe light a glossy lobe gathers, read from the same taps about
    // the lobe's dominant direction, which leans from the mirror towards
    // the normal as the lobe widens (Lagarde and de Rousiers 2014).
+   // An anisotropic lobe reflects about a normal bent toward its stretch.
    let lobe_alpha=spec_rough*spec_rough;
-   let gather_n=normalize(mix(n,reflect(-V,n),(1.-lobe_alpha)*(sqrt(1.-lobe_alpha)+lobe_alpha)));
+   let lobe_n=select(n,lobe_normal_about(n,V,spec_rough,detail.axis),deep&&detail.axis.w>0.);
+   let gather_n=normalize(mix(n,reflect(-V,lobe_n),(1.-lobe_alpha)*(sqrt(1.-lobe_alpha)+lobe_alpha)));
    var toward=bounce;
    if lightmapped{
        bounce=baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
