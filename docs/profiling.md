@@ -14,6 +14,27 @@ A first response contains the metrics, checks and evidence ID. Use `artifact.rea
 
 `profile.compare` takes `left` and `right` evidence IDs. It checks the browser, platform, adapter, profile, viewport, harness and workload before subtracting measured scalar metrics. `changes` reports build, module, manifest and revision differences. These are useful when comparing a change on the same workload. The caller interprets the difference, sample variance and significance. For an in-progress instance use `runtime.window` and `runtime.trace` with a profiling subscription. That separate instrumented path includes detailed custom spans, counters and GPU lanes.
 
+## Automated perf triage & spike root-cause analysis (`profile.triage`)
+
+`profile.triage` turns raw profiling data into an actionable root-cause report. It accepts any of:
+
+- A committed headless `run` (replayed with full native instrumentation via `run.profile`),
+- A retained `profile.measure` JSON evidence ID (`evidence`),
+- A retained `runtime.trace` gzipped Perfetto/Chrome trace evidence ID (`evidence`), or
+- A `baseline` + `target` pair (any combination of `run` or evidence IDs) for structured regression diffing.
+
+```sh
+./pe --session "$SID" profile.triage '{"run": "run_abc123", "budgetMs": 16.667}'
+./pe --session "$SID" profile.triage '{"baseline": "ev_before", "target": "ev_after"}'
+```
+
+Each response contains:
+
+1. **`callTree` and `flamegraph`**: Hierarchical call-tree JSON and folded flamegraph stacks aggregated across CPU stages (`cpu.tick`, `cpu.physics`, `cpu.queries`, `cpu.navigation`, `cpu.locomotion`, `cpu.perception`), Psychoscript module VM vs host marshaling (`hostPrepareMs`, `inputBytes`, `outputBytes`, `queryVisits`, `heapGrowthBytes`, nested `span.*`), Wasm extension phases (`extension.<id>.<phase>`), and GPU pass timings (`gpu.frame` / `gpu.*` when browser evidence is supplied).
+2. **`bottlenecks`**: Ranked list sorted by weighted frame/tick impact and spike correlation, reporting exclusive `selfMs`, `% of frame/tick budget` (`budgetPct`), `spikeCorrelation`, `spikeSharePct`, conservative `estimatedSavingsMs`, supporting counters (`evidence`), and concrete engine-specific `remediation` advice (such as narrowing `sdk.actorView`, switching behaviors to `batch: true` / `onBatch`, staggering NPC `senseEvery`/`decideEvery`, trimming `queryVisits`, or isolating offending GPU passes).
+3. **`spikes`**: Top spike ticks/frames with their primary contributing stage or pass.
+4. **`regression`** (when `baseline` is supplied): Overall mean/p95 deltas, verdict (`"regressed"`, `"improved"`, `"unchanged"`), ranked regressions and improvements, and per-bottleneck counter deltas (`inputBytes`, `queryVisits`, `heapGrowthBytes`, `hostPrepareMs`).
+
 For the submitted pass order, logical texture lifetimes, physical slots and an image-equivalence check, see [WebGPU passes](graphics.md#allocation-and-measurement).
 
 ## Isolating diffuse lighting cost

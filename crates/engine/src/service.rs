@@ -194,6 +194,9 @@ impl Service{
             "script.run"=>{
                 let agent=self.clone();program::execute(&db,&s,&a,Arc::new(move|name,input|agent.call(name,input)))
             },
+            "qa.check"=>runner::qa_check(&db,&s,&a),
+            "qa.playtest"=>runner::qa_playtest(&db,&s,&a),
+            "profile.triage"=>runner::profile_triage(&db,&s,&a),
             _ if cmd.effect=="run"=>runner::mutate(&db,&s,op,&a),
             _ if op.starts_with("run.")||matches!(op,"journey.inspect"|"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings")||op.starts_with("battle.")&&cmd.effect=="read"||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
             _ if matches!(cmd.effect,"edit"|"preview")=>{
