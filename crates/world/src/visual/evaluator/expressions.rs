@@ -503,10 +503,10 @@ mod tests {
         morphs.insert(
             0,
             vec![
-                MorphTarget { name: "smileL".into(), weight: 0. },
-                MorphTarget { name: "blinkL".into(), weight: 0. },
-                MorphTarget { name: "smileL_blinkL_corrective".into(), weight: 0. },
-                MorphTarget { name: "jawOpen_corrective".into(), weight: 0. },
+                MorphTarget { name: "smileL".into(), weight: 0., wrinkle: [0.; 4] },
+                MorphTarget { name: "blinkL".into(), weight: 0., wrinkle: [0.; 4] },
+                MorphTarget { name: "smileL_blinkL_corrective".into(), weight: 0., wrinkle: [0.; 4] },
+                MorphTarget { name: "jawOpen_corrective".into(), weight: 0., wrinkle: [0.; 4] },
             ],
         );
         Rig {
