@@ -9,6 +9,7 @@ mod select;
 mod settings;
 mod text_area;
 mod text_field;
+mod xr_ui;
 fn source() -> Value {
     json!({"jsx":r#"
 function Item(p){return <button id={p.id} class="item" draggable={p.take} onDrop="take" onPress="select">{p.children}</button>}

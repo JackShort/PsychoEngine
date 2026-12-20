@@ -61,18 +61,52 @@ await fixture(async page=>{
     const pair=layout()
     const views=[]
     for(const k of [0,1])views.push({opaque:differ(alone[k].opaque,await r.viewPixels(k,false)),resolved:differ(alone[k].resolved,await r.viewPixels(k,true))})
+    // local-floor standing eye height (y = 1.6, floorOffset = 1.6) must align
+    // with the same world camera eye as local (y = 0, floorOffset = 0), while
+    // crouching (y = 1.0, floorOffset = 1.6) shifts the viewpoint downward.
+    const floorEyes=eyes.map(e=>({...e,position:[e.position[0],e.position[1]+1.6,e.position[2]],floorOffset:1.6}))
+    await play(floorEyes)
+    const floorViews=[]
+    for(const k of [0,1])floorViews.push({resolved:differ(alone[k].resolved,await r.viewPixels(k,true))})
+    const crouchEyes=eyes.map(e=>({...e,position:[e.position[0],e.position[1]+1.0,e.position[2]],floorOffset:1.6}))
+    await play(crouchEyes)
+    const crouchDelta=differ(alone[0].resolved,await r.viewPixels(0,true))
+    await play(eyes)
     Object.assign(globalThis,{eye,target,eyes,effects,frame,layout})
-    return {pair,views,parallax:differ(alone[0].resolved,alone[1].resolved)}
+    return {pair,views,floorViews,crouchDelta,parallax:differ(alone[0].resolved,alone[1].resolved)}
   })
   await shot('pair')
   const after=await page.evaluate(async()=>{
     const errors=[]
     for(const bad of [{stereo:eyes,views:[{eye,target}]},{stereo:[{...eyes[0],orientation:[0,0,0,2]}]},{stereo:Array(5).fill(eyes[0])},
-                      {stereo:[{...eyes[0],tangents:[1,-1,-1,1]}]},{stereo:[{...eyes[0],fov:40}]}]){
+                      {stereo:[{...eyes[0],tangents:[1,-1,-1,1]}]},{stereo:[{...eyes[0],fov:40}]},
+                      {stereo:[{...eyes[0],floorOffset:25}]},{stereo:[{...eyes[0],floorOffset:-25}]}]){
       try{await frame({eye,target,...bad});errors.push(null)}catch(e){errors.push(String(e))}
     }
+    // Deterministic 6DoF WebXR controller & hand input validation through Wasm Game.controls.
+    const xrPayload={
+      xr:{
+        space:'local-floor',yawOffset:0,
+        head:{position:[0,1.65,0],orientation:[0,0,0,1]},
+        right:{
+          aim:{position:[0.2,1.25,-0.3],orientation:[0,0,0,1]},
+          grip:{position:[0.2,1.2,-0.25],orientation:[0,0,0,1]},
+          trigger:0.75,squeeze:0,thumbstick:[0.5,-0.25],buttons:1,select:true,squeezePressed:false,
+          hand:{
+            wrist:{position:[0.2,1.2,-0.25],orientation:[0,0,0,1]},
+            thumbTip:{position:[0.2,1.25,-0.3],orientation:[0,0,0,1]},
+            indexTip:{position:[0.21,1.25,-0.3],orientation:[0,0,0,1]},
+            pinch:0.9,pinching:true,
+          },
+        },
+      },
+    }
+    const xrTick=g.controls(JSON.stringify(xrPayload))
+    g.advance(1)
+    let xrBadError=null
+    try{g.controls(JSON.stringify({xr:{space:'bogus'}}))}catch(e){xrBadError=String(e)}
     await frame({...effects,eye,target})
-    return {errors,after:layout()}
+    return {errors,xrTick,xrBadError,after:layout()}
   })
   Object.assign(result,after)
   console.log('stereo',JSON.stringify(result))
@@ -83,7 +117,13 @@ await fixture(async page=>{
     assert(view.opaque.mean<.004&&view.opaque.over<.02,`eye ${k} opaque image differs from the eye alone: `+JSON.stringify(view.opaque))
     assert(view.resolved.mean<.004&&view.resolved.over<.02,`eye ${k} resolved image differs from the eye alone: `+JSON.stringify(view.resolved))
   }
+  for(const [k,view] of result.floorViews.entries()){
+    assert(view.resolved.mean<.004&&view.resolved.over<.02,`local-floor eye ${k} must match standing local eye: `+JSON.stringify(view.resolved))
+  }
+  assert(result.crouchDelta.mean>.001,'local-floor crouch must shift the rendered viewpoint: '+JSON.stringify(result.crouchDelta))
   assert(result.errors.every(e=>e),'invalid eyes must be rejected: '+JSON.stringify(result.errors))
+  assert(Number.isInteger(result.xrTick)&&result.xrTick>=0,'valid XR controls must be accepted')
+  assert(result.xrBadError,'invalid XR controls must be rejected')
   assert.equal(result.after.split,false)
   fs.writeFileSync(path.join(out,content+'.json'),JSON.stringify(result,null,2)+'\n')
   console.log('Verified stereo rendering on',content)

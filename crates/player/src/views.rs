@@ -173,7 +173,7 @@ impl Renderer{
         std::mem::swap(&mut self.steady.medium,&mut sub.medium);
         std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
     }
-    fn view_targets(&self,k:usize)->JsResult<&Targets>{
+    pub(super) fn view_targets(&self,k:usize)->JsResult<&Targets>{
         if k==0{Ok(&self.targets)}else{self.subs.get(k-1).map(|s|&s.targets).ok_or_else(||err("no such view"))}
     }
 }

@@ -304,13 +304,15 @@ export class PadHub {
 // `haptic` events are cues for the present moment only. A replay, a seek, a
 // restore or a late batch must never shake a controller.
 export class Haptics {
-  constructor(hub){
+  constructor(hub,xr=null){
     this.hub=hub
+    this.xr=xr
     this.enabled=true
     this.seen=new Set()
     this.delivered=this.late=this.muted=this.invalid=0
     this.last=null
   }
+  attachXR(xr){this.xr=xr||null}
   events(events,tick,{live=true,all=false}={}){
     for(const [i,e] of (events||[]).entries()){
       if(e?.kind!=='haptic')continue
@@ -323,9 +325,12 @@ export class Haptics {
       let cue
       try{cue=typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{}
       if(!cue||typeof cue!=='object'||!Number.isFinite(cue.ticks)||
-         (cue.seat!==undefined&&!(Number.isInteger(cue.seat)&&cue.seat>=0&&cue.seat<LOCAL_SEATS))){this.invalid++;continue}
+         (cue.seat!==undefined&&!(Number.isInteger(cue.seat)&&cue.seat>=0&&cue.seat<LOCAL_SEATS))||
+         (cue.hand!==undefined&&!['left','right','both'].includes(cue.hand))){this.invalid++;continue}
       this.delivered++
-      this.last={tick:e.tick,...cue,reached:this.hub.rumble(cue)}
+      const xrReached=this.xr?this.xr.rumble(cue):0
+      const padReached=!cue.hand||cue.hand==='both'||!xrReached?this.hub.rumble(cue):0
+      this.last={tick:e.tick,...cue,reached:xrReached+padReached}
     }
   }
   stop(){this.hub.stop()}
@@ -446,5 +451,237 @@ export class PlayCursor {
     this.error=null
     this.surface.style.cursor=''
     this.unlock()
+  }
+}
+
+const xrQ3=v=>(Math.round(clamp(v,-1,1)*1000)/1000)||0
+const xrU3=v=>(Math.round(clamp(v,0,1)*1000)/1000)||0
+const xrQ4=v=>(Math.round(v*10000)/10000)||0
+function xrForward(q=[0,0,0,1]){
+  const [x=0,y=0,z=0,w=1]=q
+  const fx=-2*(x*z+w*y),fy=-2*(y*z-w*x),fz=-(1-2*(x*x+y*y))
+  const len=Math.hypot(fx,fy,fz)
+  return len>1e-8?[xrQ4(fx/len),xrQ4(fy/len),xrQ4(fz/len)]:[0,0,-1]
+}
+function quantizePose(pose){
+  if(!pose?.position||!pose?.orientation)return undefined
+  const len=Math.hypot(...pose.orientation)
+  const q=len>1e-8?pose.orientation.map(v=>xrQ4(v/len)):[0,0,0,1]
+  return {position:pose.position.map(v=>xrQ4(clamp(v,-1000,1000))),orientation:q}
+}
+function quantizeHand(hand){
+  if(!hand?.wrist||!hand?.thumbTip||!hand?.indexTip)return undefined
+  return {
+    wrist:quantizePose(hand.wrist),
+    thumbTip:quantizePose(hand.thumbTip),
+    indexTip:quantizePose(hand.indexTip),
+    pinch:xrU3(hand.pinch),
+    pinching:!!hand.pinching,
+  }
+}
+function quantizeController(c){
+  if(!c)return undefined
+  const aim=quantizePose(c.aim),grip=quantizePose(c.grip),hand=quantizeHand(c.hand)
+  return {
+    ...(aim&&{aim}),
+    ...(grip&&{grip}),
+    trigger:xrU3(c.trigger),
+    squeeze:xrU3(c.squeeze),
+    thumbstick:[xrQ3(c.thumbstick?.[0]||0),xrQ3(c.thumbstick?.[1]||0)],
+    buttons:(c.buttons>>>0),
+    select:!!c.select,
+    squeezePressed:!!c.squeezePressed,
+    ...(hand&&{hand}),
+  }
+}
+// Build a deterministic, schema-validated `xr` input record for `crates/world/src/arcade/xr.rs`.
+export function quantizeXrFrame(meta){
+  if(!meta)return null
+  const head=quantizePose(meta.head)
+  const left=quantizeController(meta.inputs?.left)
+  const right=quantizeController(meta.inputs?.right)
+  return {
+    space:meta.space==='local-floor'?'local-floor':'local',
+    yawOffset:xrQ4(clamp(meta.yawOffset||0,-100,100)),
+    ...(head&&{head}),
+    ...(left&&{left}),
+    ...(right&&{right}),
+  }
+}
+
+// Translates WebXR 6DoF controllers, articulated hand tracking, and gaze fallback
+// into normalized gameplay axes, comfort snap-turns, 3D laser-pointer UI events,
+// and deterministic simulation `xr` snapshots.
+export class XrInput {
+  constructor(){
+    this.dominant='right'
+    this.reset()
+  }
+  reset(){
+    this.menu=null
+    this.mapped=new Map()
+    this.pressed={left:0,right:0}
+    this.blocked={left:0,right:0}
+    this.pointerDown=false
+    this.pointerId=null
+    this.pointerHand=null
+    this.snapArmed=true
+    this.lastSnapAt=-Infinity
+    this.lastPointer=null
+  }
+  detach(queue){
+    if(queue)for(const [key,binding] of this.mapped)queue.set(key,binding,false)
+    this.mapped.clear()
+    this.reset()
+  }
+  poll(meta,map,{menu=false,uiActive=false,time=0,comfort={},onSnapTurn}={},queue,route){
+    const analog={}
+    if(!meta){
+      if(this.pointerDown&&this.pointerId&&route){
+        route({type:'pointercancel',id:this.pointerId,device:'xr-controller',hand:this.pointerHand})
+      }
+      this.detach(queue)
+      return {analog,xr:null,pulse:null,pointer:null}
+    }
+    const left=meta.inputs?.left||null,right=meta.inputs?.right||null
+    const rawBits=c=>c?((c.buttons>>>0)|(c.select?(1<<6):0)|(c.squeezePressed?(1<<7):0)):0
+    if(this.menu!==menu){
+      const switching=this.menu!==null
+      if(queue)for(const [key,binding] of this.mapped)queue.set(key,binding,false)
+      this.mapped.clear()
+      this.menu=menu
+      // Neutral-gate currently held triggers/buttons when switching between menu and gameplay.
+      if(switching){
+        this.blocked.left=rawBits(left)
+        this.blocked.right=rawBits(right)
+        this.pressed.left=this.blocked.left
+        this.pressed.right=this.blocked.right
+      }
+    }
+    const bindings=map?.bindings||[]
+    const bindAction=(sourceKey,buttonIndex,down)=>{
+      if(!queue)return
+      const action=bindings.find(b=>b.button===buttonIndex)
+      if(!action)return
+      queue.set(sourceKey,action,down)
+      if(down)this.mapped.set(sourceKey,action)
+      else this.mapped.delete(sourceKey)
+    }
+    // Process left & right controller buttons (neutral-gated).
+    const handleSide=(side,ctrl)=>{
+      if(!ctrl){
+        this.pressed[side]=0;this.blocked[side]=0
+        for(const [k,b] of [...this.mapped]){
+          if(k.startsWith('xr.'+side+'.')){queue?.set(k,b,false);this.mapped.delete(k)}
+        }
+        return {selectDown:false,selectRising:false,selectFalling:false}
+      }
+      const bits=(ctrl.buttons>>>0)|(ctrl.select?(1<<6):0)|(ctrl.squeezePressed?(1<<7):0)
+      this.blocked[side]&=bits
+      const activeBits=bits&~this.blocked[side]
+      const prevBits=this.pressed[side]
+      const rising=activeBits&~prevBits
+      const falling=prevBits&~activeBits
+      this.pressed[side]=activeBits
+
+      // Secondary button (B on right, Y on left, bit 5) toggles pause/Back in both play & menu.
+      if((rising&(1<<5))&&route)route({type:'gamepad',key:'Back'})
+
+      // When in gameplay (not menu), map triggers/grips/face buttons to bound actions.
+      if(!menu){
+        const slots=side==='right'
+          ?[[0,0],[1,1],[4,0]] // right trigger->btn0, grip->btn1, A->btn0
+          :[[0,2],[1,3],[4,2]] // left trigger->btn2, grip->btn3, X->btn2
+        for(const [bit,btn] of slots){
+          const mask=1<<bit
+          if(rising&mask)bindAction('xr.'+side+'.'+bit,btn,true)
+          else if(falling&mask)bindAction('xr.'+side+'.'+bit,btn,false)
+        }
+      }
+      const selMask=(1<<0)|(1<<6)
+      const wasSel=(prevBits&selMask)!==0
+      const nowSel=(activeBits&selMask)!==0
+      return {selectDown:nowSel,selectRising:nowSel&&!wasSel,selectFalling:!nowSel&&wasSel}
+    }
+    const leftEdge=handleSide('left',left)
+    const rightEdge=handleSide('right',right)
+
+    // Switch dominant laser hand automatically when the other hand presses select/pinch.
+    if(leftEdge.selectRising)this.dominant='left'
+    else if(rightEdge.selectRising)this.dominant='right'
+    else if(this.dominant==='right'&&!right&&left)this.dominant='left'
+    else if(this.dominant==='left'&&!left&&right)this.dominant='right'
+
+    // Thumbsticks -> movement, look, and optional comfort snap-turn.
+    let snapPulse=null
+    if(!menu){
+      if(map?.move!==false&&left?.thumbstick){
+        const [mx,my]=radial(left.thumbstick[0],left.thumbstick[1],map?.moveDeadzone??.17)
+        if(mx)analog.moveX=mx
+        if(my)analog.moveY=-my
+      }
+      if(right?.thumbstick){
+        const snapEnabled=comfort?.snapTurn===true
+        if(snapEnabled){
+          const deadzone=clamp(comfort.snapDeadzone??0.65,0.2,0.95)
+          const release=deadzone*0.6
+          const cooldown=Math.max(0,Number(comfort.snapCooldownMs??250)||0)
+          const rx=right.thumbstick[0]
+          if(Math.abs(rx)<release)this.snapArmed=true
+          else if(this.snapArmed&&Math.abs(rx)>=deadzone&&time-this.lastSnapAt>=cooldown){
+            const dir=Math.sign(rx)
+            const angleRad=(Number(comfort.snapAngleDeg??30)||30)*Math.PI/180
+            this.snapArmed=false
+            this.lastSnapAt=time
+            onSnapTurn?.(dir,angleRad)
+            snapPulse={xrSnapTurn:dir}
+          }
+        }else if(map?.look){
+          const [lx,ly]=radial(right.thumbstick[0],right.thumbstick[1],map?.lookDeadzone??.17)
+          if(lx)analog.lookX=lx
+          if(ly)analog.lookY=map.invertY?ly:-ly
+        }
+      }
+    }
+
+    // 3D laser-pointer UI interaction (controller aim ray -> hand pinch ray -> gaze cursor fallback).
+    let pointer=null
+    if(uiActive&&route){
+      const activeHand=this.dominant==='left'&&left?'left':right?'right':left?'left':'head'
+      const ctrl=activeHand==='left'?left:activeHand==='right'?right:null
+      const edge=activeHand==='left'?leftEdge:activeHand==='right'?rightEdge:{selectDown:false,selectRising:false,selectFalling:false}
+      const rayPose=ctrl?.aim||meta.head
+      const device=ctrl?(ctrl.hand&&!ctrl.grip?'xr-hand':'xr-controller'):'xr-gaze'
+      const id='xr-'+activeHand
+      if(this.pointerDown&&this.pointerId&&this.pointerId!==id){
+        route({type:'pointercancel',id:this.pointerId,device,hand:this.pointerHand})
+        this.pointerDown=false
+      }
+      if(rayPose){
+        const xrRay={space:'xr',origin:rayPose.position.map(xrQ4),direction:xrForward(rayPose.orientation)}
+        pointer={active:true,hand:activeHand,device,pressed:edge.selectDown,ray:xrRay}
+        route({type:'pointermove',id,device,hand:activeHand,xrRay})
+        if(edge.selectRising){
+          this.pointerDown=true;this.pointerId=id;this.pointerHand=activeHand
+          route({type:'pointerdown',id,device,hand:activeHand,button:0,xrRay})
+        }else if(edge.selectFalling&&this.pointerDown){
+          this.pointerDown=false
+          route({type:'pointerup',id,device,hand:activeHand,button:0,xrRay})
+        }
+        // Thumbstick Y scrolls scrollable containers under the active 3D ray.
+        const scrollY=ctrl?.thumbstick?.[1]||0
+        if(Math.abs(scrollY)>=0.25){
+          route({type:'wheel',id,device,hand:activeHand,delta:Math.round(scrollY*48),xrRay})
+        }
+      }else if(this.pointerDown&&this.pointerId){
+        route({type:'pointercancel',id:this.pointerId,device,hand:this.pointerHand})
+        this.pointerDown=false
+      }
+    }else if(this.pointerDown&&this.pointerId&&route){
+      route({type:'pointercancel',id:this.pointerId,device:'xr-controller',hand:this.pointerHand})
+      this.pointerDown=false
+    }
+    this.lastPointer=pointer
+    return {analog,xr:quantizeXrFrame(meta),pulse:snapPulse,pointer}
   }
 }
