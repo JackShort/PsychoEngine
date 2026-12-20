@@ -35,6 +35,27 @@ export function webgpuIssue(canvas,env=globalThis){
   return null
 }
 
+// Display output for Renderer.connect: the player's stored choice (auto,
+// the default, presents HDR where the display has it; sdr or hdr force a
+// mode) and whether the display has a high range, which the worker drawing
+// the game cannot ask. A display change reaches the game through `watch`.
+const outputs=['auto','sdr','hdr']
+export function outputOptions(env=globalThis){
+  let output='auto'
+  try{const stored=env.localStorage?.getItem('game.renderer.output');if(outputs.includes(stored))output=stored}catch{}
+  return {output,displayRange:env.matchMedia?.('(dynamic-range: high)')?.matches?'high':'standard'}
+}
+export function storeOutput(mode,env=globalThis){
+  if(!outputs.includes(mode))return false
+  try{env.localStorage?.setItem('game.renderer.output',mode)}catch{}
+  return true
+}
+// Call `changed` when the window moves to a display with another range.
+export function watchRange(changed,env=globalThis){
+  const query=env.matchMedia?.('(dynamic-range: high)')
+  query?.addEventListener?.('change',()=>changed(outputOptions(env)))
+}
+
 // The heading and text a failure screen shows: a browser or GPU cause gets
 // its advice, anything else keeps the reason itself.
 export function failureText(reason,fallback='Unable to continue',limit=500){

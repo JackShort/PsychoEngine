@@ -70,13 +70,14 @@ impl Journey {
         let id = bundle.manifest["project"].as_str().unwrap_or("game").to_string();
         let store = Store::new(&crate::storage::data_dir(&id, options.data.as_deref()));
         let logical = window.inner_size().width as f64 / window.scale_factor();
+        let output = options.output_mode(&store);
         let compact = match options.profile.or_else(|| store.get("game.renderer.profile")).as_deref() {
             Some("compact") => true,
             Some("standard") => false,
             _ => logical < 700. || std::thread::available_parallelism().map_or(8, |n| n.get()) <= 4,
         };
         let size = measure(&window, compact);
-        let (runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &mut progress)?;
+        let (runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, &mut progress)?;
         let position = &world.initial["journey"]["position"];
         let start = Orbit { x: position[0].as_f64().unwrap_or(0.), z: position[1].as_f64().unwrap_or(0.), yaw: 0., pitch: 0.5, lift: 1.13, r: 9.7 };
         // The page starts muted until a click because a browser asks for a

@@ -4,7 +4,7 @@ import {Sound} from './sound.mjs'
 import {Controls} from './controls.mjs'
 import {Overlay} from './overlay.mjs'
 import {Panels} from './panels.mjs'
-import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
+import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
 
 const $ = id => document.getElementById(id)
 const build = document.querySelector('meta[name=build]').content
@@ -583,7 +583,7 @@ function boot(){
   worker=new Worker(new URL('runtime.mjs',import.meta.url),{type:'module',name:'Battle'})
   worker.onmessage=message
   worker.onerror=e=>fail(e.message||'The game worker failed to start. Reload and try again.')
-  post('init',{canvas:offscreen,width:world.width,height:world.height,scale:world.scale,quality:world.quality,build},[offscreen])
+  post('init',{canvas:offscreen,width:world.width,height:world.height,scale:world.scale,quality:world.quality,build,renderer:outputOptions()},[offscreen])
   requestAnimationFrame(frame)
 }
 try{boot()}catch(e){fail(e.message)}
