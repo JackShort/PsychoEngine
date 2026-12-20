@@ -538,18 +538,61 @@ impl Cuts{
     }
 }
 
-/// The cooker's clustering verdicts for the report: the automatic rule, what
-/// the scene's dense models hold and each model slot's choice and reason.
-/// A scene cooked before the policy was recorded reports only its
-/// conventional reasons.
-pub(crate) fn policy(catalog:&art::visual::Catalog)->Value{
-    match &catalog.policy{
-        Some(p)=>json!({"rule":format!("cluster a model unasked when it has at least {} source triangles and the scene's such models hold at least {} across their placements; an explicit clustered setting decides alone",p.model_triangles,p.scene_triangles),
-            "modelTriangles":p.model_triangles,"sceneTriangles":p.scene_triangles,"placedTriangles":p.placed_triangles,
-            "clustered":p.choices.values().filter(|c|c.starts_with("clustered")).count(),
-            "conventional":p.choices.values().filter(|c|!c.starts_with("clustered")).count(),"choices":p.choices}),
-        None=>json!({"conventional":catalog.conventional}),
-    }
+/// Advice on clusters for the report, never a decision: the cooker clusters
+/// a model only when its settings ask. Each model says whether it is
+/// clustered because it was asked for. A conventional model the author
+/// could still turn on also says whether the guidance measured on one Mac
+/// in docs/clustered-geometry.md suggests clusters would likely pay, and why.
+pub(crate) fn advice(catalog:&art::visual::Catalog)->Value{
+    use art::refinement::{ADVICE_MODEL_TRIANGLES as MODEL,ADVICE_SCENE_TRIANGLES as SCENE};
+    let n=catalog.models.len();
+    let clustered=|i:usize|catalog.hierarchy.iter().any(|g|g.slot as usize==i);
+    let reason=|i:usize|catalog.conventional.get(&(i as u32)).map_or("",String::as_str);
+    let placements=|i:usize|catalog.slots.iter().filter(|&&s|s as usize==i).count();
+    // The finest level the conventional path draws near the camera, or a
+    // hierarchy's leaves.
+    let triangles=|i:usize|->usize{
+        let m=&catalog.models[i];
+        if clustered(i){
+            catalog.hierarchy.iter().filter(|g|g.slot as usize==i)
+                .flat_map(|g|g.nodes.iter().filter(|n|n.child_range().is_empty()))
+                .map(|n|n.geometry[2] as usize).sum::<usize>()/3
+        }else if let Some(d)=&m.detail{
+            d.ranges.iter().map(|r|r[1] as usize).sum::<usize>()/3
+        }else{
+            m.pieces.iter().map(|p|p.count as usize).sum::<usize>()/3
+        }
+    };
+    // Off unless asked, or turned off: either way the author's to switch on.
+    let open=|i:usize|matches!(reason(i),"not requested"|"disabled");
+    let dense=(0..n).filter(|&i|(clustered(i)||open(i))&&triangles(i)>=MODEL)
+        .map(|i|triangles(i)*placements(i)).sum::<usize>();
+    // Built-in shapes have neither: they are not the author's to cluster.
+    let models=(0..n).filter(|&i|clustered(i)||!reason(i).is_empty()).map(|i|{
+        let (t,copies)=(triangles(i),placements(i));
+        let mut entry=json!({"slot":i,"source":catalog.models[i].source,"placements":copies,"sourceTriangles":t,
+            "clustered":clustered(i),"asked":clustered(i)||!open(i)});
+        if clustered(i){
+            entry["reason"]=json!("asked for");
+        }else if open(i){
+            let (pays,why)=if t<MODEL{
+                (false,format!("{t} source triangles, below about {MODEL}: clusters seldom pay at this size"))
+            }else if dense<SCENE{
+                (false,format!("{dense} source triangles across the placements of the scene's dense models, below about {SCENE}: a light scene"))
+            }else{
+                (true,format!("{t} source triangles and {dense} across the placements of the scene's dense models: likely to pay where these copies are seen near the camera"))
+            };
+            entry["reason"]=json!(reason(i));
+            entry["likelyPays"]=json!(pays);
+            entry["advice"]=json!(why);
+        }else{
+            // Asked for, but the cooker could not honour the request.
+            entry["reason"]=json!(reason(i));
+        }
+        entry
+    }).collect::<Vec<_>>();
+    json!({"guidance":{"modelTriangles":MODEL,"sceneTriangles":SCENE,"measuredOn":"one Mac","details":"docs/clustered-geometry.md"},
+        "denseTriangles":dense,"models":models})
 }
 
 pub(crate) fn words(raw:&[u8])->Vec<u32>{
@@ -560,6 +603,35 @@ pub(crate) fn words(raw:&[u8])->Vec<u32>{
 mod tests{
     use super::*;
     use art::refinement::Node;
+    #[test]
+    fn advice_says_why_for_each_model_and_decides_nothing(){
+        use art::visual::{Catalog,Model,Piece};
+        let model=|source:&str,triangles:u32|Model{source:source.into(),
+            pieces:vec![Piece{count:triangles*3,..Default::default()}],..Default::default()};
+        let mut catalog=Catalog{models:vec![model("asked",0),model("dense",70_000),model("small",3_000),model("walker",90_000),model("box",12)],
+            ..Default::default()};
+        let leaf=Node{min:[0.;3],max:[1.;3],geometry:[0,0,300],children:[0;2],error:0.};
+        catalog.hierarchy.push(art::refinement::Group{slot:0,roots:1,nodes:vec![leaf],..Default::default()});
+        catalog.conventional=[(1,"not requested"),(2,"not requested"),(3,"animated")].into_iter().map(|(k,v)|(k,v.to_string())).collect();
+        catalog.slots=vec![0,1,1,1,1,2,3,4];
+        let a=advice(&catalog);
+        let m=a["models"].as_array().unwrap();
+        // The built-in box is not the author's to cluster.
+        assert_eq!(m.iter().map(|m|m["source"].as_str().unwrap()).collect::<Vec<_>>(),["asked","dense","small","walker"]);
+        assert_eq!((m[0]["clustered"].clone(),m[0]["reason"].clone()),(json!(true),json!("asked for")));
+        assert!(m[0].get("likelyPays").is_none());
+        assert_eq!(a["denseTriangles"],280_000);
+        assert_eq!((m[1]["likelyPays"].clone(),m[1]["asked"].clone()),(json!(true),json!(false)));
+        assert_eq!(m[2]["likelyPays"],false);
+        // A request the cooker could not honour says why, with no guess.
+        assert_eq!((m[3]["asked"].clone(),m[3]["reason"].clone()),(json!(true),json!("animated")));
+        assert!(m[3].get("likelyPays").is_none());
+        // Two copies make a light scene.
+        catalog.slots=vec![0,1,1,2,3,4];
+        let a=advice(&catalog);
+        assert_eq!(a["models"][1]["likelyPays"],false);
+        assert!(a["models"][1]["advice"].as_str().unwrap().contains("light scene"));
+    }
     #[test]
     fn repeated_placements_have_independent_cuts_and_share_page_addresses(){
         let root=Node{min:[-1.;3],max:[1.;3],geometry:[0,9,3],children:[1,2],error:0.12};

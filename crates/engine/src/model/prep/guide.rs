@@ -5,7 +5,7 @@ pub fn schema(name: &str, root: &mut Value) {
     if name == "models.refinement" {
         let fields=&mut root["properties"];
         fields["mode"]["enum"]=json!(["auto","on","off"]);
-        fields["mode"]["description"]=json!("Use automatic eligibility, request clustering or disable it. Explicit options require on.");
+        fields["mode"]["description"]=json!("on asks for clusters, off writes clustered:false and auto removes the setting, which keeps conventional levels like off. Explicit options require on.");
         fields["digest"]["description"]=json!("Prepared digest from asset.inspect.asset.digest, distinct from the Fab acquisition digest.");
         fields["settings"]=super::refinement::options();
         return;
@@ -152,7 +152,7 @@ pub fn schema(name: &str, root: &mut Value) {
                 "targets":{"type":"array","minItems":1,"maxItems":8192,"items":{"type":"integer","minimum":1,"maximum":500000}},
                 "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824}
             }},
-        "clustered":{"description":"Automatic for eligible static imports of at least 65,536 triangles when the scene's such models hold at least 262,144 triangles across their placements; geometry.visuals.clusterPolicy in the renderer report gives each verdict. True or sizes force clusters at cook time, false disables.",
+        "clustered":{"description":"Off unless asked. True or sizes build a cluster hierarchy at cook time; omitted or false keeps conventional levels. Worth asking for models of about 65,536 source triangles or more in scenes that place a few hundred thousand of them near the camera; geometry.visuals.clusterAdvice in the renderer report says whether each conventional model would likely pay.",
             "oneOf":[{"type":"boolean"},super::refinement::options()]},
         "threshold":{"type":"integer","minimum":1,"maximum":8192,"default":112,"description":"Projected diameter in pixels for fine geometry."},
         "mergeStatic":{"type":"boolean","default":true},

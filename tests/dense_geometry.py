@@ -4,8 +4,8 @@ A dense two-material sheet of about 330,000 triangles stands in a grid of
 static, full-size copies: 64 by default, about 21 million source triangles.
 --density sets the sheet's columns (rows are four fifths of them) to sweep
 model size; --columns and --rows set the grid of copies.
-Both builds come from the same revision; only the clustering policy differs.
-The import asks for clusters, so the automatic policy never decides for it.
+Both builds come from the same revision; only the clustered setting differs:
+the import asks for clusters and the rebuild turns them off.
 Measure them with tests/cluster-measure.mjs --shots dense in the browser and
 tests/dense_desktop.py in the desktop player.
 
