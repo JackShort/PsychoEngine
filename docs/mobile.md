@@ -115,6 +115,7 @@ The player has three quality tiers. Standard and Compact are the two profiles th
 | Internal resolution | Host scale | Host scale | Host scale, at most 0.8 and 960 × 540 pixels |
 | Bokeh depth of field, motion blur | Yes | Yes | No. Targets shrink to one texel |
 | Bloom, auto exposure, grade | Yes | Yes | Yes |
+| [HDR output](hdr-output.md) where the display has it | Yes | Yes | Yes |
 | SSR, cloud, fog and GI step counts | Standard | Compact | Compact |
 | [Lighting depth](lighting-depth.md) profile | Standard | Compact | Compact |
 | Host frame rate target | 60 Hz | 30 Hz | 30 Hz |
