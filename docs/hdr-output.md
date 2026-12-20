@@ -100,9 +100,9 @@ Present times are medians of three readings. One surface image is 16,588,800 byt
 **Switching while a game runs.** [The output-switch fixture](../tests/fixtures/output-switch.psy) has eight coloured boxes and eight white boxes whose emission triples from one to the next. Its game screen has three buttons that send `command("output", …)`. `tests/output-switch.mjs` plays the exported page in headless Chromium 147. It presses HDR, SDR and Auto, then changes the page's `(dynamic-range: high)` answer with Auto chosen, then presses SDR and HDR again.
 
 * Every change reconnected the renderer and kept the game running. The tick went on, nothing recovered, and the game's `requested → mode` line matched the report.
-* From the press to the first frame in the new mode took 0.58 to 1.23 s, measured in steps of the page's statistics messages. The worker's frame counter starts again at each reconnect.
-* After HDR and back to SDR, the 16 boxes matched the frames before the switch. The largest box difference was 2.46 codes and the mean −0.08. Four-frame means of the lit boxes wander by about that much without a switch.
-* In HDR, the white boxes on the SDR shoulder rose by up to 10 codes in the capture, which clips at white. No box fell by more than 1.7 codes.
+* From the press to the first frame in the new mode took 0.11 to 1.23 s over four runs, measured in steps of the page's statistics messages. The worker's frame counter starts again at each reconnect.
+* After HDR and back to SDR, the 16 boxes matched the frames before the switch. The largest box difference was 1.26 to 2.46 codes over runs, with a mean between −0.23 and −0.08. Four-frame means of the lit boxes wander by about that much without a switch.
+* In HDR, the white boxes on the SDR shoulder rose by up to 10 codes in the capture, which clips at white. No box fell by more than 2.3 codes.
 * The stored choice opened the reloaded page in HDR.
 * Started with `--force-color-profile=hdr10`, Chromium reports a high range. There `auto` gave HDR, with the assumed headroom of 3.
 
@@ -126,7 +126,7 @@ macOS reports the headroom the display has now, and it climbs once a window pres
 * A browser reports whether the display has a high range but not how much. The renderer assumes three times SDR white unless the host passes `headroom`. A display with less clips the brightest highlights, not the image.
 * Chrome for Testing 147 on this Mac reports a standard range in both headless and windowed runs on the XDR display. So `auto` gave SDR in every browser run here, and the browser's HDR path was tested by requesting `hdr`. A browser that reports a high range was not tested.
 * A translucent interface panel over a highlight blends in encoded values. The highlight shows through above white, scaled by the panel's transparency. On an scRGB surface the interface blends in linear light, as it does on an `*Srgb` SDR surface. Antialiased text edges then differ from the encoded surface by up to 56 codes, while flat areas match.
-* A change of mode reconnects the renderer, which took 0.6 to 1.2 s in Chromium.
+* A change of mode reconnects the renderer, which took up to 1.2 s in Chromium.
 * No window was moved between displays, because this Mac has one. The unit test above covers the desktop player's response, and a scripted media query covers the browser's.
 * The desktop player chooses its mode and colour space when it connects. A window that starts in HDR keeps its extended surface on an SDR display and runs the SDR transform there. An `auto` window that starts in SDR re-reads nothing, so it stays SDR on an HDR display until the choice changes or the player restarts.
 * Headsets get the SDR picture.
