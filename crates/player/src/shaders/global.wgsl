@@ -247,6 +247,24 @@ fn environment_brdf(nv:f32,r:f32,f0:vec3f)->vec3f{
     let b=textureSampleLevel(sky_image,sky_sampler,p+vec2f(.5,0.),lod).a;
     return f0*a+b;
 }
+// The share of light a GGX lobe reflects, f0 times a plus b, as the
+// prefiltered table above holds it (alpha the square of roughness,
+// height-correlated Smith, Schlick Fresnel), for skies without that table.
+// A least-squares polynomial in the view cosine and roughness, with the
+// Fresnel term b fitted in log space: within 7 percent for f0 .04 and 0.06
+// for metals, from cosines .02 and roughness .03.
+fn lobe_albedo(nv:f32,r:f32,f0:vec3f)->vec3f{
+    let x=clamp(nv,.02,1.);
+    let y=clamp(r,.03,1.);
+    let k0=vec2f(-0.1138431,0.2054407)+y*(vec2f(1.689592,-2.7721)+y*(vec2f(3.716014,-4.060428)+y*(vec2f(-9.214408,5.16019)+y*(vec2f(4.874023,-1.5951)))));
+    let k1=vec2f(7.215432,-9.396203)+y*(vec2f(-42.13005,58.37255)+y*(vec2f(73.12699,-157.5198)+y*(vec2f(-48.00529,167.2343)+y*(vec2f(7.214236,-66.04195)))));
+    let k2=vec2f(-21.55344,20.56777)+y*(vec2f(238.7062,-217.9992)+y*(vec2f(-643.7868,611.1631)+y*(vec2f(667.3913,-680.8568)+y*(vec2f(-234.5174,279.0395)))));
+    let k3=vec2f(34.481,-50.35018)+y*(vec2f(-528.1975,353.5384)+y*(vec2f(1634.019,-722.7357)+y*(vec2f(-1872.083,609.9373)+y*(vec2f(722.7097,-212.7848)))));
+    let k4=vec2f(-27.93251,35.33278)+y*(vec2f(508.2303,-302.7799)+y*(vec2f(-1672.301,438.2005)+y*(vec2f(1999.433,-110.3802)+y*(vec2f(-800.6428,-40.03159)))));
+    let k5=vec2f(8.925376,-3.123343)+y*(vec2f(-178.866,111.9088)+y*(vec2f(608.5026,-167.5598)+y*(vec2f(-744.4217,13.10166)+y*(vec2f(303.8376,39.33918)))));
+    let p=k0+x*(k1+x*(k2+x*(k3+x*(k4+x*(k5)))));
+    return f0*sat(p.x)+vec3f(max(0.,exp(p.y)-.001));
+}
 fn integrated_sky(v:vec3f)->vec3f{
     let size=vec2f(textureDimensions(sky_image,0));
     let t=vec2f((1.-dot(v,f.sun.xyz))*.5,v.y);

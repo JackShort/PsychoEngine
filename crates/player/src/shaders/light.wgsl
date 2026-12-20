@@ -276,9 +276,9 @@ fn observed(probe:Probe,delta:vec3f)->f32{
     let dst=length(delta);
     return probe_visibility(probe,delta/max(.0001,dst),dst);
 }
-fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
+fn tap_weight(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->f32{
     let valid=probe_valid(probe);
-    if valid<=0.||spatial<=0.{return vec4f(0.);}
+    if valid<=0.||spatial<=0.{return 0.;}
     let d=biased-probe_pos(probe);
     let dd=dot(d,d);
     let inv=inverseSqrt(max(1e-8,dd));
@@ -286,7 +286,10 @@ fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
     let facing=sq(max(.0,.5-.5*dot(direction,n)))+.032;
     // In the epsilon region dst stays below the minimum visibility bias.
     let visibility=max(.00032,probe_visibility(probe,direction,dd*inv));
-    let weight=spatial*valid*facing*visibility;
+    return spatial*valid*facing*visibility;
+}
+fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
+    let weight=tap_weight(biased,n,probe,spatial);
     return vec4f(grid_dir(probe,n)*weight,weight);
 }
 fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
@@ -312,6 +315,53 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
       total+=irradiance_tap(p+bias,n,field[id+1u],spatial*w.x);
    }
    return vec4f(total.xyz/max(.0001,total.w),total.w);
+}
+// Probe light about two directions from the same taps: `n` places and
+// weighs them as for diffuse light, and `r` is read from them too, such as
+// the direction a glossy lobe gathers from. Both are cosine-weighted
+// radiance, irradiance over pi.
+struct LightPair{n:vec3f,r:vec3f,weight:f32}
+fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
+   let dims=select(f.dims0,f.dims1,level==1u);
+   let origin=select(f.grid0,f.grid1,level==1u);
+   let spacing=grid_spacing(level);
+   let bias=n*min(.179,.118*spacing.x);
+   let u=(p+bias-origin.xyz)/spacing;
+   let limit=vec3f(dims.xyz)-1.;
+   let b=clamp(u,vec3f(0.),limit-.001);
+   let low=vec3i(floor(b));let w=fract(b);
+   let base=grid_offset(low,dims)+select(0u,f.dims0.w,level==1u);
+   let row=dims.x*dims.z;
+   var along_n=vec4f(0.);
+   var along_r=vec3f(0.);
+   for(var j=0u;j<4u;j++){
+      let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
+      let id=base+select(0u,row,k.x)+select(0u,dims.x,k.y);
+      let t=select(1.-w.yz,w.yz,k);
+      let spatial=t.x*t.y;
+      let a=field[id];
+      let wa=tap_weight(p+bias,n,a,spatial*(1.-w.x));
+      along_n+=vec4f(grid_dir(a,n)*wa,wa);
+      along_r+=grid_dir(a,r)*wa;
+      let c=field[id+1u];
+      let wc=tap_weight(p+bias,n,c,spatial*w.x);
+      along_n+=vec4f(grid_dir(c,n)*wc,wc);
+      along_r+=grid_dir(c,r)*wc;
+   }
+   let inv=1./max(.0001,along_n.w);
+   return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
+}
+fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
+    if f.settings.w==3u{return LightPair(vec3f(0.),vec3f(0.),0.);}
+    let s=(p-f.grid1.xyz)/grid_spacing(1u);
+    let margin=min(s,vec3f(f.dims1.xyz)-1.-s);
+    let blend=sat(min(margin.x,min(margin.z,margin.y+.95)));
+    let fine=blend>.001;
+    let detail=grid_gather_pair(p,n,r,select(0u,1u,fine));
+    if !fine||(blend>.999&&detail.weight>=.001){return detail;}
+    let coarse=grid_gather_pair(p,n,r,0u);
+    let t=blend*sat(detail.weight*1000.);
+    return LightPair(mix(coarse.n,detail.n,t),mix(coarse.r,detail.r,t),detail.weight);
 }
 fn indirect(p:vec3f,n:vec3f)->vec3f{
     if f.settings.w==3u{return vec3f(0.);}

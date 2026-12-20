@@ -39,9 +39,27 @@ wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, nati
 - Each traced model becomes one bottom-level structure of its triangles, in model space, and each placement one instance of it, with the placement's matrix, in a top-level structure.
 - A second buffer holds one row per placement slot with its tint and emission, then every model's triangle rows in the order of its geometry. An instance's custom data is the row of its model's first triangle, so a hit reads the same row the walk would.
 - The linker renames the walk to `mesh_trace_walk` and adds a `mesh_trace` that takes the same arguments and keeps its rules. A shadow ray weighs each candidate and passes the back faces of closed models; any other ray takes the nearest hit, with the normal turned to face the ray and the triangle's colour times the placement's tint.
-- Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. The build is recorded just before the next probe update.
+- Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. The build goes in a submission of its own just before the next probe update.
 
-Everything else stays as it was: the browser, the compact profile, and in the forward pass the traced reflections and the traced lamp shadows still run the walk. Probe hits light themselves with lamps whose visibility also calls `mesh_trace`, so inside the probe pass those shadow rays use the hardware as well. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` counts the `models`, `instances` and `triangles` built, the `bytes` of the row buffer, and a `reason` when they did not fit; it is `null` on the walk. `device.rayQueries` says whether the device has the feature.
+Everything else stays as it was: the browser, the compact profile, and in the forward pass the traced reflections and the traced lamp shadows still run the walk. Probe hits light themselves with lamps whose visibility also calls `mesh_trace`, so inside the probe pass those shadow rays use the hardware as well. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` counts the `models`, `instances` and `triangles` built, the `bytes` of the row buffer, and a `reason` when they did not fit; it is `null` on the walk. `device.rayQueries` says whether the probe rays trace in hardware.
+
+A device that cannot trace in hardware takes the walk for the session instead of failing. Two examples: wgpu can offer the feature on an adapter whose device request then fails, and Direct3D 12 without `dxcompiler.dll` falls back to a compiler with no ray queries.
+- If the device request with ray queries fails, the player requests the device again without them, as `PSYCHOENGINE_RAY_QUERY=off` would.
+- If the probe pipeline with ray queries fails to compile, the player builds the walk's pipeline on the same device.
+- If creating or building the acceleration structures fails, the player drops them and rebuilds the probe pipeline and its bindings without them before the next frame. The failed build skips one probe update.
+
+The player catches these failures in error scopes, so none of them reaches `errors`. `device.rayQueryPath` in the report and in the desktop player's telemetry says which path is in use and why:
+
+| `state` | `path` | When |
+|---|---|---|
+| `in use` | `ray queries` | The adapter offers ray queries and the probe rays use them. |
+| `not offered` | `walk` | The adapter does not offer them. |
+| `switched off` | `walk` | `PSYCHOENGINE_RAY_QUERY=off`. |
+| `device creation failed` | `walk` | The request with ray queries failed. |
+| `pipeline failed` | `walk` | The probe pipeline with ray queries failed. |
+| `build failed` | `walk` | The acceleration structures failed. |
+
+Each entry also has `offered`, whether the adapter offers ray queries, and a `reason` holding wgpu's error, or the switch for `switched off`. For tests, `PSYCHOENGINE_RAY_QUERY=fail-device`, `fail-pipeline` or `fail-build` makes that step fail on purpose: the device request asks for a texture limit no adapter meets, the pipeline gets a type error, or the build reads past the end of its vertices.
 
 ## What is traced
 
@@ -80,11 +98,15 @@ A skinned model is not traced, whether or not it keeps a cluster hierarchy: it h
 
 Each probe ray first walks the box hierarchy, skipping covered proxies, then the traced hierarchy, and keeps the nearer hit. Sixteen threads share each probe, each tracing every sixteenth of its rays, and the first sums them. With one thread a probe, every ray waited on its own chain of dependent node reads: in the courtyard the indirect pass took 0.8 ms with boxes alone and 2.6 ms traced. It now takes 0.2 to 0.26 ms with boxes and 0.6 to 0.66 ms traced. The box-only path gains as well. A traced hit takes the triangle's colour. Its bounce light comes from the visibility-weighted probe field at the hit, not from the nearest probe as box hits do: the nearest probe to a point inside a thin-walled room can stand outside it. With the nearest probe, the floor inside the fixture's sealed pipe read 0.0077; with the field it reads 0.0023, the same as the box control. A ray that meets the back of a closed surface returns no light and counts a fifth of its length in the probe's depth moments. A probe more than a quarter of whose rays end inside closed surfaces is marked invalid.
 
+Every hit adds the probe field's light at its full value to the sun and lamps it receives, so later bounces keep their energy. With one bounce in both, the courtyard's room is within 1 percent of the reference; with every bounce, the later bounces add 80 percent to the first in the real-time field and 79 percent in the reference.
+
 Probe relocation still moves a probe out of a proxy box, except out of a covered one: there it first casts one ray up through the traced meshes and moves the probe only if that ray leaves through a back face. The fixture pipe's proxy is a ring of eight boxes around a square channel; a probe inside one of those boxes, which is inside the pipe's hollow, stays where it is.
 
 ## Reflections
 
 Opaque surfaces trace one ray along the reflected direction, spread by roughness and turned per pixel and with the temporal jitter. A hit replaces the box-projected reflection probes, lit with the sun and its shadow, lamps and the probe field; a miss keeps the box probes and the sky. The weight fades with roughness, over the last quarter of the reach, and with the size of the reflection in the pixel: where the reflection's weight is under 4 percent in every channel nothing is traced, and it reaches full weight at 10 percent. This leaves out the head-on reflections of most dielectrics. A clear coat traces its own ray, mirrored about the coat's normal without the base layer's anisotropy and weighted by the coat's Fresnel term times its weight. An eye's cornea does the same about the eyeball's smooth normal. Both reflect about 2 to 4 percent head-on, so like other dielectrics they reach the 4 percent threshold only toward grazing angles; their head-on catchlights come from lamps and the reflection probes.
+
+Where no traced hit or box probe covers the reflection, and no filtered sky dome is set, its light comes from the probe field. The field is read about the lobe's dominant direction, which leans from the mirror direction toward the normal as the lobe widens (Lagarde and de Rousiers 2014). The read uses the same taps and visibility weights as the diffuse read at the normal. The weight is the GGX lobe's directional albedo, `lobe_albedo` in `global.wgsl`. That function is a polynomial fit of the height-correlated Smith lobe that the reference integrates, within 7 percent at a reflectance of 0.04 and within 0.06 for metals. With a filtered dome, the dome's split-sum lookup supplies the weight, and the sky replaces the field where it is open.
 
 The screen-space reflection march in the composite runs as before. Where it misses, it used to blend toward a probe estimate; with traced reflections active it keeps the forward result, which already holds the traced hit.
 
@@ -115,31 +137,80 @@ What the reference does not model:
 - Lamps exactly: a lamp's window is taken at the distance from its centre, as the real-time renderer takes it; a tube is a line with its radius as a near limit; a lamp's glow is not a surface paths can hit. Shadow-mapped and proxy-shadowed lamps alike cast real shadow rays through the traced scene.
 - Paths longer than `bounces`.
 
-`tests/mesh-tracing.mjs` compares the reference with the real-time frame at every staged camera of each scene passed after the first folder, drawn traced and with box proxies, after 150 frames. Per estimate it reports, over the pixels with a surface: `bias`, the summed real-time luminance over the reference's, less one; `error`, the summed absolute difference over the reference's luminance; `noise`, the reference's summed standard error over its luminance, which also sets a floor under `error`; and `within`, the share of pixels within a quarter of the reference, allowing two standard errors. Every estimate must converge to `noise` under 0.15, and traced lamp irradiance must stay within 5 percent of the reference.
+`tests/mesh-tracing.mjs` compares the reference with the real-time frame at every staged camera of each scene passed after the first folder, drawn traced and with box proxies, after 150 frames. Per estimate it reports, over the pixels with a surface that the `modelled` channel marks (lamp irradiance over every surface): `bias`, the summed real-time luminance over the reference's, less one; `error`, the summed absolute difference over the reference's luminance; `noise`, the reference's summed standard error over its luminance, which also sets a floor under `error`; and `within`, the share of pixels within a quarter of the reference, allowing two standard errors. The `modelled` channel leaves out the surfaces the reference does not shade as drawn: coats, glass, skin, hair, sheen, foliage, baked light and scaled reflections. Every estimate must converge to `noise` under 0.15. In every view the traced draw must stay within these limits of the reference: 5 percent for lamp irradiance, 15 percent for reflections and the whole frame, and 25 percent for probe light. In the courtyard the probe light limit is 7 percent, or 12 percent in `far_domain`. Each limit leaves a few points of margin over the measurements below.
 
-Results on the same machine as the measurements below, at 960 × 540, standard profile, 1,024 paths a pixel, as bias / error in percent; — where no lamp lights the view:
+Results on the same machine as the measurements below, at 960 × 540, standard profile, 1,024 paths a pixel, over the modelled pixels except for lamps, as bias / error in percent. A dash means no lamp lights the view:
 
 | Scene | Camera | Probe light, traced | Probe light, boxes | Reflection, traced | Reflection, boxes | Lamps, traced | Lamps, boxes | Whole, traced | Reference noise: probe / reflection / whole |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Courtyard | `interior` | −15 / 17 | −9 / 14 | −18 / 29 | −16 / 40 | −1 / 3 | −1 / 3 | −6 / 8 | 6 / 5 / 2 |
-| Courtyard | `courtyard` | −7 / 11 | −8 / 11 | −29 / 55 | −30 / 56 | −1 / 2 | −1 / 2 | −5 / 9 | 4 / 5 / 2 |
-| Courtyard | `far_domain` | +6 / 9 | +7 / 10 | +9 / 40 | +3 / 47 | −1 / 2 | −2 / 3 | −5 / 7 | 3 / 4 / 1 |
-| Courtyard | `contacts` | −5 / 13 | −5 / 13 | +29 / 71 | +28 / 70 | −1 / 1 | −1 / 1 | −5 / 12 | 4 / 5 / 1 |
-| Showcase | `glass_ssr` | +9 / 21 | +35 / 39 | −18 / 31 | +15 / 109 | −1 / 2 | −2 / 3 | −10 / 47 | 10 / 4 / 2 |
-| Showcase | `water_caustics` | +18 / 24 | +17 / 23 | +17 / 73 | +17 / 73 | — | — | +9 / 14 | 3 / 5 / 2 |
-| Showcase | `volumetrics_clouds` | +0 / 14 | −1 / 14 | +51 / 86 | +51 / 86 | — | — | +11 / 21 | 4 / 6 / 3 |
-| Showcase | `bokeh_dof` | −21 / 36 | −16 / 38 | +5 / 91 | +10 / 99 | +0 / 2 | +1 / 3 | +0 / 15 | 7 / 8 / 1 |
-| Showcase | `motion_blur` | +9 / 14 | +9 / 14 | +56 / 93 | +56 / 93 | — | — | +7 / 24 | 3 / 5 / 2 |
-
-What the numbers say:
-
-- **Lamp light and shadows** are within about 1 percent of the reference in every view that has lamps, and the error per pixel is 1 to 3 percent. With box proxies the bias reaches 2 percent. The courtyard's lamps all have shadow maps, so there this checks falloff, beams, area integration and the maps more than traced shadow rays.
-- **Probe light** is off by −21 to +18 percent overall and by 9 to 36 percent per pixel. Tracing makes the largest difference where hollow and thin shapes stand close to the camera: in `glass_ssr` the box proxies overestimate it by 35 percent and the traced probes by 9. Inside the courtyard's room the traced probes are darker than the reference, by 15 percent, and further from it than the boxes, at 9 percent. That room is lit through its doorway, and the coarse probe grid samples that light at few points; why the traced probes lose more of it was not looked into.
-- **Reflections** are the weakest estimate: 29 to 93 percent per pixel, and fewer than 60 percent of pixels within a quarter of the reference in every view. Tracing cuts the error where off-screen surfaces stand close, from 109 to 31 percent in `glass_ssr` and from 40 to 29 percent in the courtyard's room; elsewhere it changes little. In the open views the real-time reflection is 51 to 56 percent too bright. The channel is taken before ambient occlusion, which darkens it in the frame, and the reference reflects the ground and walls where the box probes and sky do not; which of the two accounts for more of the excess was not measured.
-- **The whole frame** is within −10 to +11 percent. Its per-pixel error is largest in `glass_ssr`, 47 percent, where the reference draws the glass as opaque.
+| Courtyard | `interior` | −1 / 10 | +6 / 12 | +6 / 21 | +20 / 35 | −1 / 3 | −1 / 3 | −1 / 6 | 6 / 5 / 2 |
+| Courtyard | `courtyard` | +0 / 9 | −1 / 8 | −1 / 17 | −2 / 17 | −1 / 2 | −1 / 2 | −1 / 7 | 4 / 5 / 2 |
+| Courtyard | `far_domain` | +8 / 10 | +9 / 11 | −7 / 21 | −6 / 25 | −1 / 2 | −2 / 3 | −2 / 6 | 3 / 3 / 1 |
+| Courtyard | `contacts` | +2 / 10 | +3 / 10 | +1 / 28 | +1 / 28 | −1 / 1 | −1 / 1 | −3 / 10 | 4 / 5 / 1 |
+| Showcase | `glass_ssr` | +14 / 25 | +47 / 50 | −3 / 23 | +46 / 115 | −1 / 2 | −2 / 3 | +4 / 16 | 11 / 4 / 2 |
+| Showcase | `water_caustics` | +21 / 25 | +20 / 24 | +6 / 31 | +5 / 31 | — | — | +10 / 14 | 4 / 6 / 2 |
+| Showcase | `volumetrics_clouds` | +7 / 14 | +6 / 14 | −10 / 24 | −11 / 25 | — | — | +11 / 22 | 4 / 6 / 3 |
+| Showcase | `bokeh_dof` | −20 / 36 | −15 / 37 | −8 / 51 | +7 / 60 | +0 / 2 | +1 / 3 | −1 / 13 | 7 / 8 / 1 |
+| Showcase | `motion_blur` | +11 / 14 | +10 / 14 | −8 / 39 | −7 / 40 | — | — | +2 / 26 | 3 / 6 / 2 |
 
 Each view took 3 to 25 ms a sample, 3 to 25 seconds for 1,024 samples; rooms cost the most, since their paths live longest.
 
+What the numbers say:
+
+- **Lamp light and shadows** are within about 1 percent of the reference in every view that has lamps, with 1 to 3 percent error per pixel. With box proxies the bias reaches 2 percent. All of the courtyard's lamps have shadow maps, so there the comparison tests falloff, beams, area integration and the maps more than traced shadow rays.
+- **Reflections** are within −10 to +6 percent overall in every view, with 17 to 51 percent error per pixel.
+- **Probe light** is within −1 to +8 percent in the courtyard. In the showcase it ranges from −20 to +21 percent, and the section below explains why. With box proxies, the hollow and thin shapes in `glass_ssr` become solid boxes. Probe light there is 47 percent bright, and the reflection reads the same field and is 46 percent bright.
+- **The whole frame** is within −3 to +11 percent.
+
+### Reflections and probe light before and after
+
+Before is the base this work started from (990c039); after is this branch. Both are measured against the same 2,048-path reference, traced, over the modelled pixels, as bias / error in percent:
+
+| Scene | Camera | Reflection, before | Reflection, after | Probe light, before | Probe light, after | Whole, before | Whole, after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Courtyard | `interior` | −18 / 29 | +6 / 20 | −15 / 17 | −1 / 9 | −6 / 8 | −1 / 6 |
+| Courtyard | `courtyard` | −33 / 53 | −1 / 17 | −7 / 11 | +0 / 8 | −5 / 9 | −1 / 7 |
+| Courtyard | `far_domain` | −5 / 33 | −7 / 21 | +5 / 9 | +8 / 10 | −3 / 5 | −2 / 5 |
+| Courtyard | `contacts` | +22 / 67 | +1 / 28 | −7 / 13 | +2 / 10 | −4 / 11 | −3 / 10 |
+| Showcase | `glass_ssr` | −18 / 29 | −3 / 22 | +9 / 22 | +14 / 24 | +1 / 15 | +4 / 16 |
+| Showcase | `water_caustics` | +17 / 73 | +6 / 31 | +18 / 24 | +21 / 25 | +9 / 14 | +10 / 14 |
+| Showcase | `volumetrics_clouds` | +51 / 86 | −10 / 24 | +0 / 13 | +7 / 14 | +11 / 20 | +11 / 21 |
+| Showcase | `bokeh_dof` | +5 / 90 | −8 / 50 | −21 / 36 | −20 / 36 | +0 / 15 | −1 / 13 |
+| Showcase | `motion_blur` | +56 / 93 | −8 / 39 | +9 / 14 | +11 / 14 | +7 / 24 | +2 / 26 |
+
+**Reflections.** Before, the error came from four places. The modelled mask separates the last of them.
+
+- **Weight.** Without a filtered dome, the reflection was weighted by Schlick's Fresnel at the view angle times one minus 0.72 × roughness. At grazing angles that is three to four times the GGX lobe's albedo, and facing the view it is about half. Most of the open views' excess came from this weight. The weight is now the lobe's albedo.
+- **Light.** The reflected light was the probe field at the normal times 0.57, mixed toward the sky by the height of the mirror direction. These scenes set no sky, so that mix darkened the reflection by 16 to 49 percent. The light is now the field read along the lobe.
+- **Ambient occlusion.** The compared channel is taken before the composite applies ambient occlusion. Applying the occlusion moves the comparison by about 1 percent, so it is not a cause.
+- **What the reference does not model.** In `glass_ssr`, glass carries 45 percent of the colour, and the reference draws it opaque. The whole-frame comparison now leaves those pixels out.
+
+What remains is sampling. Where the probe field alone supplies the reflection, a smooth surface reads a field that holds only first-order directions. Where traced hits or box probes cover more than half of the reflection in `glass_ssr`, it is within 2 percent of the reference, with 16 percent error per pixel. Where the probe field alone supplies it, it is 18 percent dark, with 46 percent error per pixel. Two small areas are also weak. In `bokeh_dof` the smooth gold ring reflects half the reference's light, and it carries 10 percent of that view's reflection. In `contacts`, dielectrics smoother than roughness 0.5 reflect twice the reference's light, and they carry 6 percent of that view's reflection.
+
+**Probe light.** Probe rays used to add 0.78 of the probe field's light at each hit. Every bounce after the first therefore lost 22 percent of its energy. The loss matters most where later bounces carry most of the light, as in a closed room with bright walls. The traced probes read the visibility-weighted field and showed the full loss: the courtyard's room read 15 percent dark. Box hits read the nearest probe, which can stand on the bright side of a wall. That leak hid part of the loss, so the room read only 9 percent dark with box proxies, and it now reads 6 percent bright.
+
+The reference and the real-time field can both be limited to one bounce: `bounces: 1` for the reference and `gi: 1` in the draw. That splits the first bounce from the later ones. Over every pixel with a surface:
+
+| Scene | Camera | One bounce, traced | Every bounce, traced | Later bounces add: reference | Later bounces add: real time |
+| --- | --- | --- | --- | --- | --- |
+| Courtyard | `interior` | −1 | −1 | +79 | +80 |
+| Courtyard | `courtyard` | +2 | +1 | +34 | +32 |
+| Courtyard | `far_domain` | +9 | +8 | +12 | +11 |
+| Courtyard | `contacts` | +5 | +3 | +40 | +38 |
+| Showcase | `glass_ssr` | +14 | +14 | +20 | +20 |
+| Showcase | `water_caustics` | +27 | +21 | +17 | +12 |
+| Showcase | `volumetrics_clouds` | +2 | +7 | +27 | +33 |
+| Showcase | `bokeh_dof` | −22 | −20 | +5 | +6 |
+| Showcase | `motion_blur` | +9 | +11 | +6 | +7 |
+
+The later bounces now add what they add in the reference, so the showcase's remaining spread is in the first bounce. Probe rays and the reference trace the same proxies and triangles, with the same colours. Two other changes were tried, and neither explains the spread:
+
+- Tracing the sun's shadow at probe hits instead of reading the shadow map changed no view by more than half a point.
+- Restoring the full directional term of the probes' first-order harmonics changed views by up to 2 points, in both directions.
+
+What is left is how the probe grid samples light from nearby surfaces. The standard profile's fine grid has 1.22 m between probes across and 1.04 m vertically, and the coarse grid has 4.91 m. The lagoon's terraces are 0.45 m high, so its upward-facing steps read 33 percent bright with one bounce. In `bokeh_dof`, nine 0.26 m lanterns stand 3 to 5 m in front of a dark wall, and only the coarse grid covers that wall. Probe hits also cap their radiance at 16 a channel, which trims those lanterns' emission of 16 to 18 by about 6 percent in luminance. Closing these gaps needs denser probes or a final gather per pixel. Neither is in this change.
+
+**The composite's screen-space reflections** are not in these numbers, which compare the forward frame. Where the march hits, the composite mixes the hit's colour into the whole pixel. That replaces part of the diffuse light too, and with traced reflections active it adds to the traced reflection that the forward frame already holds. A correct swap needs the forward frame's environment reflection in a target the composite reads, which means a new binding, so it was left out of this change.
 
 ## Measurements
 
@@ -188,6 +259,7 @@ The indirect pass traces 27,504 probe rays and 2,400 box reflection probe rays a
 - Scenery is traced only for entities whose every triangle is in a solid class, as one world-space model. Its row count is estimated before the build; if the estimate is short the scenery is not traced at all.
 - Replacing models at run time traces the new set only if it fits in the rows the level loaded with. Otherwise `scene.unavailable` says so and probes use the box proxies until the level loads again. Editing a controller-less entity at run time does not rebuild the trees.
 - The probe grid is coarse. Light still bleeds through thin walls from the interpolation in shading near a wall: in the sealed pipe the inside of the wall reads 2.4 percent of the open ground traced and 2.7 percent in the box control.
+- The probe field stores only first-order directions, on a 1.22 m grid near the camera and a 4.91 m grid beyond it. Against the reference, light from small or nearby surfaces is up to about 20 percent off, and the error has the same size with one bounce as with all of them. Box hits read the nearest probe, and that probe can stand on the far side of a wall: with box proxies the courtyard's room reads 6 percent bright.
 - A reflection takes one ray. Rough reflections up to roughness 0.42 are noisy without temporal accumulation, and the traced hit is lit without its own specular response.
 - Box hits and traced hits are separate walks, so a ray pays for both.
 - Native ray queries trace only the probe update pass, and only in the desktop player. Traced reflections and lamp shadows in the forward pass, and every browser, run the compute walk.
@@ -216,7 +288,7 @@ The [fixture](../tests/fixtures/mesh-tracing.psy) has five rows. A hollow pipe, 
 python3 scripts/author.py tests/fixtures/bench-courtyard.psy --out target/bench-courtyard
 ```
 
-The same extra folders get the reference comparison described under [Path-traced reference](#path-traced-reference), at every camera the scene stages, with `REFERENCE_SAMPLES` paths a pixel (default 1,024). Results go to `mesh-tracing.json` in the first folder, with screenshots in its `mesh-tracing-standard` and `mesh-tracing-compact` folders, and for each staged camera the tone-mapped reference and traced frame as `reference-<camera>-reference.png` and `reference-<camera>-traced.png` in the scene's folder.
+The same extra folders get the reference comparison described under [Path-traced reference](#path-traced-reference), at every camera the scene stages, with `REFERENCE_SAMPLES` paths a pixel (default 1,024), and the traced draw must stay within the limits given there. The courtyard's tighter probe limits apply to camera names the courtyard uses. Results go to `mesh-tracing.json` in the first folder, with screenshots in its `mesh-tracing-standard` and `mesh-tracing-compact` folders, and for each staged camera the tone-mapped reference and traced frame as `reference-<camera>-reference.png` and `reference-<camera>-traced.png` in the scene's folder.
 
 The native comparison needs the desktop player beside the engine:
 
@@ -224,4 +296,6 @@ The native comparison needs the desktop player beside the engine:
 ./scripts/build.sh && scripts/native.sh
 ```
 
-It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent. Results go to `target/ray-queries/ray-queries.json`.
+It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent.
+
+Then it plays each folder once more with each of `fail-device`, `fail-pipeline` and `fail-build`. Each run must report no errors, report `device.rayQueries` false with no structures built and `device.rayQueryPath.path` as `walk`, and draw within the same bounds of the closest walk capture. On an adapter that offers ray queries, each run must also report the failure's `state` and a `reason`. Results go to `target/ray-queries/ray-queries.json`.
