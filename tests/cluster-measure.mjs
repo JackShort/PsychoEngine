@@ -2,7 +2,7 @@
 // For each unpacked app: load every page, then time fixed cameras while the
 // simulation runs, and read triangles, page bytes, CPU time and the memory
 // estimate. Both apps must come from the same project and revision except
-// for the clustering policy. `clustered-flat` is the clustered app with the
+// for the clustered setting. `clustered-flat` is the clustered app with the
 // current-depth prepass off, to price occlusion on its own. `--base DIR`
 // adds `clustered-base`, the clustered app another run prepared, such as
 // the same content with an earlier client.
@@ -15,7 +15,7 @@
 // any. `--clean N` stops once every app has N such runs; `--repeat` caps
 // the attempts.
 //
-//   node tests/cluster-measure.mjs target/relief-check [--compact] [--frames 240] [--repeat 1] [--size 960x540] [--burst 1]
+//   node tests/cluster-measure.mjs target/relief-check [--compact|--mobile] [--frames 240] [--repeat 1] [--size 960x540] [--burst 1]
 //   python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
 //   node tests/cluster-measure.mjs target/crowd-check
 //   python3 tests/dense_geometry.py --out target/dense-check
@@ -29,7 +29,10 @@ import {fixture} from './harness.mjs'
 const args=process.argv.slice(2)
 const out=path.resolve(args.find(a=>!a.startsWith('--')))
 const flag=(name,fallback)=>{const i=args.indexOf('--'+name);return i<0?fallback:args[i+1]}
-const compact=args.includes('--compact')
+// Mobile is the Compact path with the mobile tier's smaller budgets.
+const mobile=args.includes('--mobile')
+const compact=mobile||args.includes('--compact')
+const profile=mobile?'mobile':compact?'compact':'standard'
 const frames=+flag('frames',240)
 const repeat=+flag('repeat',1)
 const clean=+flag('clean',repeat)
@@ -66,7 +69,7 @@ const quantile=(s,q)=>s.length?s[Math.min(s.length-1,Math.floor(q*s.length))]:nu
 const spread=v=>{const s=v.filter(Number.isFinite).sort((a,b)=>a-b);return {p25:quantile(s,.25),p50:quantile(s,.5),p95:quantile(s,.95)}}
 const median=v=>spread(v).p50
 const bytes=dir=>fs.readdirSync(dir,{withFileTypes:true}).reduce((n,e)=>n+(e.isDirectory()?bytes(path.join(dir,e.name)):fs.statSync(path.join(dir,e.name)).size),0)
-const results={profile:compact?'compact':'standard',set,frames,repeat,burst,viewport:[width,height],
+const results={profile,set,frames,repeat,burst,viewport:[width,height],
   package:Object.fromEntries(Object.entries(apps).map(([k,app])=>[k,{total:bytes(app),scenery:bytes(path.join(app,'scenery'))}])),
   runs:[],summary:{}}
 
@@ -94,9 +97,11 @@ async function measure(label,run){
     record.device=await page.evaluate(async()=>{
       for(const p of meta.pages.slice(1))await load(p.id)
       const report=JSON.parse(r.report())
-      return {adapter:report.device,browser:navigator.userAgent,internal:report.internal,
+      return {adapter:report.device,browser:navigator.userAgent,internal:report.internal,tier:report.tier?.name,
+        cutIndices:report.tier?.cutIndices,advice:report.geometry?.visuals?.clusterAdvice,
         conventional:meta.visuals?.conventional??{},groups:meta.visuals?.hierarchy?.length??0}
     })
+    check.equal(record.device.tier,profile,'the renderer runs the asked-for tier')
     for(const [name,camera] of Object.entries(shots)){
       const row=await page.evaluate(async({camera,frames,flat,burst})=>{
         const c={...camera,jitter:false,...(flat?{clusterDepth:false}:{})}
@@ -141,7 +146,7 @@ async function measure(label,run){
         'prepass',(shot.passMs.depthHistory??NaN).toFixed(3),'forward',shot.passMs.forward.toFixed(3),'update cpu',shot.cpuMs.update.toFixed(3),
         'frame',shot.frameMs.p50.toFixed(2),'triangles',row.triangles,'memory',(row.memoryEstimate/1048576).toFixed(2),'MiB')
     }
-  },{root:app,client:'.',content:'.',compact,width,height})
+  },{root:app,client:'.',content:'.',compact,width,height,options:mobile?{tier:'mobile'}:undefined})
   clearInterval(watch)
   for(const c of others())seen.add(c)
   record.others=[...seen]
@@ -175,6 +180,6 @@ for(const label of variants){
 for(const [label,row] of Object.entries(results.summary))for(const [name,s] of Object.entries(row))
   console.log('summary',label.padEnd(15),name.padEnd(7),`quiet ${s.quietRuns}/${s.allRuns}`,'gpu',s.gpuMs.toFixed(2),'p25',s.gpuP25.toFixed(2),'range',s.gpuRange.map(v=>v.toFixed(2)).join('-'),
     'frame',s.frameMs.toFixed(2),'triangles',s.triangles,'memory',(s.memory/1048576).toFixed(1),'MiB')
-const file=path.join(out,(compact?'compact-':'')+(set==='relief'?'':set+'-')+'measure.json')
+const file=path.join(out,(profile==='standard'?'':profile+'-')+(set==='relief'?'':set+'-')+'measure.json')
 fs.writeFileSync(file,JSON.stringify(results,null,1)+'\n')
 console.log('wrote',file)
