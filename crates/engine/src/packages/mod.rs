@@ -27,6 +27,28 @@ mod resolve;
 mod scaffold;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use super::*;
+
+    pub fn validate_relative_path(v: &str) -> Result<&str> {
+        bundle::relative(v)
+    }
+
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        bundle::sha(bytes)
+    }
+
+    pub fn pack_bundle(files: &Map<String, Vec<u8>>) -> Result<(Value, Vec<u8>)> {
+        let b = bundle::Bundle::load(|key, _| {
+            files
+                .get(key)
+                .cloned()
+                .context("undeclared package file")
+        })?;
+        Ok((serde_json::to_value(&b.release)?, b.archive))
+    }
+}
 mod verify;
 pub(crate) use resolve::validate_lock;
 type Lock = Map<String, world::PackagePin>;
