@@ -46,19 +46,16 @@ fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
 // A model's vertex tangent in the plane of the surface, and its handedness
 // in w; zero w holds none. shade_surface sets it for each pixel.
 var<private> vertex_frame:vec4f;
-// A model's maps follow glTF: X along +U and Y up the image, toward -V. The
-// frame from screen gradients runs along -U and -V, since dpdy points down
-// the screen, so a model turns X over; scenery's own tiles were made for the
-// frame as it is.
-var<private> gltf_frame:bool;
 // The unit tangent and bitangent, up the image, of the vertex frame around `n`.
 fn frame_axes(n:vec3f)->mat2x3f{
     let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
     return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
 }
-// Turn `n` by a normal map's `delta`, along +U and +V. The vertex frame is
-// smooth across triangles; without one, the frame comes from how position
-// and texture coordinates change across the pixel.
+// Turn `n` by a normal map's `delta`, as glTF reads one: X along +U and Y
+// up the image, toward -V. The vertex frame is smooth across triangles;
+// without one, the frame comes from how position and texture coordinates
+// change across the pixel. That frame runs along -U and -V, since dpdy
+// points down the screen, so X turns over.
 fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
     if vertex_frame.w!=0.{
         let axes=frame_axes(n);
@@ -69,8 +66,7 @@ fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
     let tangent=a*s.x+b*t.x;
     let bitangent=a*s.y+b*t.y;
     let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
-    let along=select(delta.x,-delta.x,gltf_frame);
-    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*along+bitangent*delta.y)*inv);
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(bitangent*delta.y-tangent*delta.x)*inv);
 }
 fn axis_uv(p:vec3f,n:vec3f)->vec2f{
     if abs(n.y)>.84{return p.xz;}
@@ -905,7 +901,8 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
                 let t=normalize(across.xyz-n*dot(across.xyz,n)+vec3f(1e-12,0.,0.));
                 let b=normalize(ahead.xyz-n*dot(ahead.xyz,n)+vec3f(1e-12,0.,0.));
                 let d=s.detail*more.z;
-                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x+b*d.y);
+                // Up the image runs toward the box's -Z, against `ahead`.
+                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
                 out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
             }
             if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
@@ -1100,7 +1097,6 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // fragment path can avoid varying quad footprints at tiny silhouettes.
    if v.pos.w<=0. { discard; }
    vertex_frame=vec4f(0.);
-   gltf_frame=model_slot;
    if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let gn=normalize(v.n+vec3f(1e-15));
        let along=v.tangent.xyz-gn*dot(gn,v.tangent.xyz);
@@ -1186,7 +1182,9 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        var ground=baked(layer.x-1u,p*scale.x+warp,footprint*scale.x);
        if layer.z>0u{
            var variant_tile=baked(layer.z-1u,vec2f(p.y,-p.x)*scale.z+warp.yx,footprint*scale.z);
-           variant_tile.detail=vec2f(-variant_tile.detail.y,variant_tile.detail.x);
+           // Its +U runs along +Z and up its image along +X: in the
+           // ground's frame, X along +X and Y along -Z.
+           variant_tile.detail=vec2f(variant_tile.detail.y,-variant_tile.detail.x);
            let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
            ground=mix_ground(ground,variant_tile,amount);
        }
@@ -1201,12 +1199,14 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            let coast=baked(f.ground_layers[1].x-1u,p*rate+warp.yx,footprint*rate);
            ground=mix_ground(ground,coast,smoothstep(.0,1.,v.uv.y));
        }
-       var detail=vec3f(ground.detail.x,0.,ground.detail.y);
+       // A ground tile's +U runs along +X and up its image along -Z.
+       var detail=vec3f(ground.detail.x,0.,-ground.detail.y);
        if layer.w>0u&&v.n.y<.92{
            let steep=1.-smoothstep(.54,.92,v.n.y+(medium.r-.5)*.19);
            let projection=select(v.p.xy,v.p.zy,abs(v.n.x)>abs(v.n.z));
            let cliff=baked(layer.w-1u,projection*scale.w,max(length(dx),length(dy))*scale.w);
-           let projected=select(vec3f(cliff.detail,0.),vec3f(0.,cliff.detail.yx),abs(v.n.x)>abs(v.n.z));
+           // +U along +X or +Z, and +V up the world, so up the image is down.
+           let projected=select(vec3f(cliff.detail.x,-cliff.detail.y,0.),vec3f(0.,-cliff.detail.y,cliff.detail.x),abs(v.n.x)>abs(v.n.z));
            detail=mix(detail,projected,steep);
            ground=mix_ground(ground,cliff,steep);
        }
@@ -1232,8 +1232,8 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        base=mix(turf,trodden,soil)*broad*1.19;
        let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
        base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
-       let perturb=mix(mix(meadow.detail,vec2f(-dry.detail.y,dry.detail.x),coverage_mix*.61),trail.detail,soil);
-       n=normalize(v.n+vec3f(perturb.x,.0,perturb.y)*.895);
+       let perturb=mix(mix(meadow.detail,vec2f(dry.detail.y,-dry.detail.x),coverage_mix*.61),trail.detail,soil);
+       n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
        rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
        ao*=.9+broad_noise.b*.166;
    }else if kind==28u&&loaded(9u){
@@ -1285,7 +1285,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            }
            if kind>=32u&&(slot==10u||slot==11u){
               let stone=baked(2u,axis_uv(v.p,v.n)*.64,max(length(dx),length(dy))*.64);
-              n=normalize(n+(stone.detail.x*normalize(dx)+stone.detail.y*normalize(dy))*.44);
+              n=cotangent(n,stone.detail*.44,dx,dy,axis_uv(dx,v.n)*.64,axis_uv(dy,v.n)*.64);
               base*=vec3f(1.81,1.94,2.18)*(.79+stone.base*1.74);
               rough=max(rough,.68);
            }
