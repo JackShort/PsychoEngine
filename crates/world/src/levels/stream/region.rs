@@ -84,6 +84,7 @@ impl Region {
                 entities,
                 instances: Map::new(),
                 prefabs: Map::new(),
+                prefab_trees: Map::new(),
                 recipes: Map::new(),
             },
             documents: p.documents.clone(),
@@ -188,7 +189,7 @@ pub fn shell(w: &Arc<World>, id: &str) -> Result<Project> {
     }
     Ok(Project {
         game,
-        scene: crate::Scene { schema: p.scene.schema, scene: id.into(), entities, instances: Map::new(), prefabs: p.scene.prefabs.clone(), recipes: Map::new() },
+        scene: crate::Scene { schema: p.scene.schema, scene: id.into(), entities, instances: Map::new(), prefabs: p.scene.prefabs.clone(), prefab_trees: p.scene.prefab_trees.clone(), recipes: Map::new() },
         documents: p.documents.clone(),
         assets: p.assets.clone(),
         kits: p.kits.clone(),

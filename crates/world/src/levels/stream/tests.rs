@@ -400,6 +400,111 @@ fn packages_place_statics_and_let_moving_trees_follow_poses() {
     assert!(!standins.is_empty() && standins.len() % far::STRIDE == 0);
 }
 
+#[test]
+fn streamed_cells_stamp_nested_scene_graph_prefabs_and_bake_child_colliders() {
+    let min = [-6, 0, -6];
+    let max = [5, 0, 5];
+    let stamps = json!([
+        {"id":"tower","prefab":"watchtower","count":1,"seed":13,"margin":5,"spacing":4,"yaw":true,"skipInitial":false}
+    ]);
+    let stream = json!({
+        "extent":{"min":min,"max":max},"assign":true,
+        "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":32},
+        "stamps":stamps
+    });
+    let cells = json!({
+        "size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+        "terrain":{"segments":16,"seed":9,"relief":0.2,"ridges":0},
+        "stream":stream
+    });
+    let prefabs = json!({
+        "watchtower":{
+            "tree":{
+                "tags":["tower"],
+                "components":{
+                    "Visual":{"kind":"box","size":[2.0,0.4,2.0],"color":"#807060"}
+                },
+                "children":{
+                    "pillar":{
+                        "at":[0,1.2,0.8],
+                        "tags":["pillar"],
+                        "components":{
+                            "Visual":{"kind":"box","size":[1.2,2.4,1.2],"color":"#505050"},
+                            "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.6,1.2,0.6]}}
+                        }
+                    },
+                    "lantern":{
+                        "at":[0,2.6,0.8],
+                        "tags":["lantern"],
+                        "components":{
+                            "Light":{"color":"#ffdd99","lumens":150,"radius":8}
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let nav = json!({
+        "bounds":[-16,-16,16,16],
+        "cell":0.5,
+        "profiles":{"walk":{"radius":0.4,"height":1.8,"stepHeight":0.4,"maxSlopeDegrees":45}}
+    });
+    let p: Project = serde_json::from_value(json!({
+        "game":{"schema":1,"id":"atlas_sg","name":"Atlas SG","scene":"atlas_sg","seed":1,"tickLimit":4000,
+            "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+            "play":{"state":{},"physics":{"gravity":[0,0,0]},
+                "navigation":nav,
+                "levels":{"version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,
+                    "references":["hero"],
+                    "scenes":{"start":{"state":{"opened":true}}},
+                    "cells":cells}
+            }},
+        "scene":{"schema":1,"scene":"atlas_sg","prefabs":prefabs,
+            "entities":[
+                {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
+                {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
+                    "Body":{"velocity":[36,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
+            ]},
+        "scripts":{"main":IDLE}
+    })).unwrap();
+    p.validate().unwrap();
+    let w = World::new(Arc::new(p.clone())).unwrap();
+    let c0 = w.content([0, 0, 0]).unwrap();
+    // Stamped nested prefab expanded into root + pillar + lantern, all grouped under one tree.
+    assert_eq!(c0.trees.len(), 1);
+    assert_eq!(c0.trees[0].1 - c0.trees[0].0, 3);
+    let root_e = c0.entities.iter().find(|e| e.parent.is_none()).expect("tower root");
+    let pillar_e = c0.entities.iter().find(|e| e.id.ends_with("--pillar")).expect("tower pillar child");
+    let lantern_e = c0.entities.iter().find(|e| e.id.ends_with("--lantern")).expect("tower lantern child");
+    assert_eq!(pillar_e.parent.as_deref(), Some(root_e.id.as_str()));
+    assert_eq!(lantern_e.parent.as_deref(), Some(root_e.id.as_str()));
+    // Per-cell navigation tile bakes without error and reflects the composed static child body.
+    let tile = w.tile([0, 0, 0]).unwrap().expect("baked streamed nav tile");
+    assert!(tile.spans() > 0);
+    // Run across multiple cell borders and rebases smoothly without level.to cuts, with exact seek replay.
+    let mut r = run(&p);
+    assert!(
+        r.state.play.as_ref().unwrap().physics.body(&pillar_e.id).is_some(),
+        "initial stamped nested child static collider should be live in physics"
+    );
+    for _ in 0..240 {
+        r.step().unwrap();
+    }
+    assert!(live(&r).rebases >= 2, "expected seamless rebases across cell borders");
+    assert!(r.events.iter().all(|e| e.kind != "level.loaded" && e.kind != "level.requested"));
+    // Initial cell [0,0,0] was released far behind hero; newly streamed neighbor cells have live child pillars.
+    let play = r.state.play.as_ref().unwrap();
+    assert!(play.physics.body(&pillar_e.id).is_none(), "released cell child collider should be unloaded");
+    assert!(
+        play.poses.keys().any(|k| k.ends_with("--pillar") && play.physics.body(k).is_some()),
+        "newly streamed cells should have live nested child static colliders"
+    );
+    let end = r.state.digest();
+    r.seek(60).unwrap();
+    r.advance(180).unwrap();
+    assert_eq!(r.state.digest(), end);
+}
+
 /// Figures for docs/streaming.md. Run in release:
 /// cargo test --release -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
 #[test]

@@ -141,6 +141,7 @@ impl<'a> AuthoredSpace<'a> {
         for e in map.values() {
             let tr = &e.components.transform;
             let mut position = Vec3::from_array(tr.translation);
+            let mut rotation = glam::Quat::from_array(tr.rotation).normalize();
             let mut current = *e;
             let mut depth = 0;
             while let Some(parent) = current.parent.as_deref() {
@@ -152,9 +153,10 @@ impl<'a> AuthoredSpace<'a> {
                     .get(parent)
                     .ok_or_else(|| format!("No parent {parent}"))?;
                 let t = &current.components.transform;
+                let pq = glam::Quat::from_array(t.rotation).normalize();
                 position = Vec3::from_array(t.translation)
-                    + glam::Quat::from_array(t.rotation).normalize()
-                        * (Vec3::from_array(t.scale) * position);
+                    + pq * (Vec3::from_array(t.scale) * position);
+                rotation = (pq * rotation).normalize();
             }
             let [x, _, z] = current.components.transform.translation;
             position.y += terrain.height(x, z);
@@ -162,11 +164,7 @@ impl<'a> AuthoredSpace<'a> {
                 return Err(format!("Invalid world position on {}", e.id));
             }
             if let Some(b) = &e.components.body {
-                if e.parent.is_some() {
-                    return Err(format!("{}: Body belongs on a root", e.id));
-                }
-                let q = glam::Quat::from_array(tr.rotation).normalize().to_array();
-                physics.insert(&e.id, b, position.to_array(), q)?;
+                physics.insert(&e.id, b, position.to_array(), rotation.to_array())?;
             }
             positions.push(position.to_array());
         }

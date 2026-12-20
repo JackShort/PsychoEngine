@@ -154,6 +154,8 @@ Cell worlds retain the [level limit](levels.md) of 32 named scenes and one activ
 
 With `cells.stream`, the ground patch of the live region spans every live cell of the origin's stratum. Each cell's package carries its full-detail heights, and catalogue pages carry the same lattice at four samples per cell edge. Both read the global lattice, so near and far ground meet on shared vertices. See [streamed worlds](streaming.md#near-and-far-drawing).
 
+`cells.stream.stamps` supports both flat prefabs and nested [Scene Graph prefabs](scene-graph.md) (including multi-storey buildings compiled by [`geometry.interior`](geometry.md#2d-floorplans-to-11-walkable-3d-interiors-geometryinterior)). Stamped roots keep their child subtrees grouped across coordinate rebasing, and static child `Body` colliders compose their full parent-child world poses automatically when streamed per-cell navigation tiles are baked.
+
 ## Reproduce the proof
 
 Run the following commands from the engine directory with an existing native CLI, trace executable and player build.

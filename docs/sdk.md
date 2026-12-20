@@ -2,7 +2,7 @@
 
 A project defines its controls, components, events, behavior bindings and visual interface. The Rust runtime validates write requests and advances fixed ticks at 60 Hz. The authoring VM submits async tool calls. A gameplay module returns synchronous handlers. Its only persistent data is engine-owned state, references, timers, inputs, messages, components and random streams.
 
-See [shared libraries](libraries.md) for reusable gameplay functions and the inventory, ability, dialogue and quest kit.
+See [shared libraries](libraries.md) for reusable gameplay functions and the inventory, ability, dialogue and quest kit, and [Composable Scene Graph](scene-graph.md) for nested multi-entity prefabs, hierarchy traversal, `sendUp`/`sendDown` events, and uniform subtree simulation.
 
 ## Build a working example
 
@@ -72,6 +72,15 @@ Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the settin
 - Use `c.emit(name, data)` for subscribers, `c.send(target, name, data, binding)` for one binding and `c.send("world", name, data)` for the game. Schedule by tick with `c.schedule(key, delay, data, interval)`. Use `c.cancel(key)` and `onTimer` for cancellation and delivery. `c.draw(stream)` advances one saved random stream.
 - Change an actor's animation through the Animation or presentation data, respond to markers, and use `c.sound(cue, options)` for timestamped playback. `c.emitSound` supplies NPC hearing. The simulation never needs permission to open an audio device.
 - A reload may supply `migrate(state, fromVersion, version)` and `onReload(c)`. Migrations must be pure. A failed migration leaves the active simulation and input ledger in place. Keep both module revisions when replaying an epoch change.
+
+### Composable Scene Graph (`sdk.sceneGraph`)
+
+Set `game.play.sdk.sceneGraph: true` (or `game.play.sdk.version >= 2`) to opt in to uniform subtree simulation while keeping existing v1 games and recordings bit-identical. When enabled:
+
+- Child entities compose authoritative world transforms top-down from their parent chain and host live `Driver` behaviors, kinematic/static `Body` colliders & sensors, `Light`s, and `Emitter`s uniformly. Writes to a child's `Transform` are applied in parent-relative local space.
+- Behavior contexts expose deterministic read-only tree traversal (`c.parent()`, `c.children()`, `c.ancestors()`, `c.descendants()`, `c.findChild(nameOrTag)`) over the frozen tick view, and behaviors automatically have control over descendants in their own subtree without hardcoded entity IDs.
+- Hierarchy-scoped events bubble up ancestors via `c.sendUp(name, data, options)` and broadcast deterministically down descendants via `c.sendDown(name, data, { maxDepth, tags })`, subject to the same schema and publish/subscribe checks as `c.send` / `c.emit`.
+- Prefab pools backed by nested prefab trees (`prefab.define` with `tree` + `prefab.pool`) reserve multi-entity subtrees; `c.spawn(pool, pose, overrides)` atomically activates the entire hierarchy with per-node overrides and returns the root handle, while `c.destroy()` atomically retires the whole subtree. See [Composable Scene Graph](scene-graph.md) for full details and examples.
 
 ### Spawning in a batch
 

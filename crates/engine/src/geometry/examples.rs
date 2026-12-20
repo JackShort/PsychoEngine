@@ -64,6 +64,37 @@ pub(crate) fn apply(name: &str, example: &mut Value) {
             example["id"] = json!("grove");
             example["recipe"] = json!({"scatter":scatter,"visual":visual});
         }
+        "geometry.interior" => {
+            example["id"] = json!("cottage");
+            example["prefab"] = json!("cottage");
+            example["blueprint"] = json!({
+                "storeyHeight":3.0,
+                "floors":[
+                    {"rooms":[{"id":"hall","bounds":[-3,-3,3,3]}],
+                     "walls":[
+                        {"id":"north","from":[-3,-3],"to":[3,-3],"openings":[{"kind":"door","at":3.0,"width":1.2,"height":2.2}]},
+                        {"id":"south","from":[-3,3],"to":[3,3],"openings":[{"kind":"window","at":3.0,"width":1.4,"height":1.1,"sillHeight":0.9}]},
+                        {"id":"west","from":[-3,-3],"to":[-3,3]},
+                        {"id":"east","from":[3,-3],"to":[3,3]}
+                     ]},
+                    {"rooms":[{"id":"loft","bounds":[-3,-3,3,3]}]}
+                ],
+                "stairs":[{"id":"main","fromFloor":0,"toFloor":1,"from":[1.5,-2.0],"to":[1.5,2.5],"width":1.4}],
+                "fixtures":[{"id":"hall_lamp","floor":0,"at":[0,2.5,0],"kind":"light","color":"#ffddaa","lumens":240,"radius":8}]
+            });
+        }
+        "geometry.pcg" => {
+            example["id"] = json!("village");
+            example["recipe"] = json!({
+                "seed":77,
+                "nodes":[
+                    {"id":"pts","type":"sample","bounds":[-18,-18,18,18],"count":4,"spacing":10.0},
+                    {"id":"flat","type":"filter","input":"pts","maxSlopeDegrees":25.0,"maxWaterDepth":0.0},
+                    {"id":"orient","type":"transform","input":"flat","yawDegrees":[0,360]},
+                    {"id":"houses","type":"spawnPrefab","input":"orient","prefab":"cottage","maxInstances":3}
+                ]
+            });
+        }
         "geometry.fit" => {
             example["id"] = json!("solid");
             example["recipe"] = fit;

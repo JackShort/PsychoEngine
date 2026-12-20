@@ -4,7 +4,7 @@ use anyhow::{Result,ensure,bail,Context};
 use serde::{Serialize,de::DeserializeOwned};
 use serde_json::{json,Value};
 use std::collections::{BTreeMap,BTreeSet};
-use world::{Project,Entity,Components,Instance,Transform};
+use world::{Project,Entity,Components,Instance,Transform,PrefabTree,PrefabNode,PrefabNodeOriginal,apply_component_override};
 
 fn overlay(dst:&mut Value,source:&Value){
     if let (Some(a),Some(b))=(dst.as_object_mut(),source.as_object()){
@@ -66,49 +66,428 @@ fn make_entity(op:&Value, mut components:Components)->Result<Entity>{
     Ok(Entity{id:name.into(),name:op.opt("name").unwrap_or(name).into(),components,
         parent:op.opt("parent").map(String::from),tags:op.get("tags").map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default()})
 }
+fn compact_override(base:&Value,current:&Value)->Option<Value>{
+    if base==current{return None}
+    if let (Some(b),Some(c))=(base.as_object(),current.as_object()){
+        let mut out=serde_json::Map::new();
+        for (k,v) in c{
+            match b.get(k){
+                Some(bv) if bv==v=>{}
+                Some(bv)=>{
+                    if let Some(sub)=compact_override(bv,v){out.insert(k.clone(),sub);}
+                }
+                None=>{out.insert(k.clone(),v.clone());}
+            }
+        }
+        for k in b.keys(){
+            if !c.contains_key(k){out.insert(k.clone(),Value::Null);}
+        }
+        if out.is_empty(){None}else{Some(Value::Object(out))}
+    }else{
+        Some(current.clone())
+    }
+}
+fn apply_node_override_patch(entity:&mut Entity,patch:&Value)->Result<()>{
+    let obj=patch.as_object().context("node override must be an object")?;
+    let mut comp_patch=serde_json::Map::new();
+    for (k,v) in obj{
+        match k.as_str(){
+            "name"=>{entity.name=v.as_str().context("override name must be a string")?.into();}
+            "tags"=>{entity.tags=serde_json::from_value(v.clone())?;}
+            "components"=>{
+                let inner=v.as_object().context("override components must be an object")?;
+                for (ck,cv) in inner{comp_patch.insert(ck.clone(),cv.clone());}
+            }
+            _=>{comp_patch.insert(k.clone(),v.clone());}
+        }
+    }
+    if !comp_patch.is_empty(){
+        apply_component_override(&mut entity.components,&Value::Object(comp_patch)).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+fn node_entity_id(root_id:&str,path:&str)->Result<String>{
+    if path.is_empty(){return Ok(root_id.to_string())}
+    let candidate=format!("{root_id}--{}",path.replace('/',"--"));
+    let out=if candidate.len()<=96&&world::valid_id(&candidate){
+        candidate
+    }else{
+        let keep=root_id.len().min(72);
+        format!("{}--n_{}",&root_id[..keep],&world::fingerprint(&(root_id,path))[..18])
+    };
+    id(&out)?;
+    Ok(out)
+}
+fn capture_tree(p:&Project,entity_id:&str,depth:usize)->Result<PrefabNode>{
+    ensure!(depth<=world::MAX_PREFAB_DEPTH,"prefab capture depth exceeds {}",world::MAX_PREFAB_DEPTH);
+    let e=p.by_id(entity_id).with_context(||format!("unknown entity {entity_id}"))?;
+    let mut children=BTreeMap::new();
+    for child in p.scene.entities.iter().filter(|c|c.parent.as_deref()==Some(entity_id)){
+        let mut child_key=if world::valid_id(&child.name){child.name.clone()}else{child.id.clone()};
+        if children.contains_key(&child_key){child_key=child.id.clone();}
+        children.insert(child_key,capture_tree(p,&child.id,depth+1)?);
+    }
+    Ok(PrefabNode{
+        name:Some(e.name.clone()),
+        prefab:None,
+        at:None,
+        rotation:None,
+        scale:None,
+        tags:e.tags.clone(),
+        components:Some(e.components.clone()),
+        overrides:BTreeMap::new(),
+        children,
+    })
+}
+fn sync_instance_override(p:&mut Project,target_id:&str){
+    let Some(e_comps)=p.by_id(target_id).map(|e|json!(e.components)) else {return};
+    for (root_id,binding) in &mut p.scene.instances{
+        if binding.originals.is_empty(){continue}
+        let path=if root_id==target_id{
+            Some(String::new())
+        }else{
+            binding.nodes.iter().find_map(|(path,id)|(id==target_id).then(||path.clone()))
+        };
+        if let Some(path)=path{
+            if let Some(orig)=binding.originals.get(&path){
+                match compact_override(&json!(orig.components),&e_comps){
+                    Some(diff)=>{binding.overrides.insert(path,diff);}
+                    None=>{binding.overrides.remove(&path);}
+                }
+            }
+            break;
+        }
+    }
+}
+pub(crate) fn refresh_prefab_instances(p:&mut Project,changed_prefab:&str)->Result<Value>{
+    let affected:BTreeSet<String>=p.scene.prefabs.keys()
+        .filter(|name|p.scene.prefab_references(name,changed_prefab))
+        .cloned().collect();
+    let root_ids:Vec<String>=p.scene.instances.iter()
+        .filter(|(_,b)|affected.contains(&b.prefab))
+        .map(|(id,_)|id.clone())
+        .collect();
+    let mut updated=vec![];
+    let mut added=vec![];
+    let mut removed=vec![];
+    let mut orphans=vec![];
+    for root_id in root_ids{
+        let binding=p.scene.instances.get(&root_id).cloned().context("lost prefab binding")?;
+        let prefab_name=binding.prefab.clone();
+        if !p.scene.is_tree_prefab(&prefab_name)&&binding.nodes.is_empty()&&binding.originals.is_empty(){
+            let src=p.scene.prefabs.get(&prefab_name).context("missing prefab")?.clone();
+            let instance=p.scene.entities.iter_mut().find(|e|e.id==root_id).context("lost prefab instance")?;
+            let merged=refresh(&json!(binding.original),&json!(instance.components),&json!(src));
+            instance.components=serde_json::from_value(merged)?;
+            if let Some(slot)=p.scene.instances.get_mut(&root_id){slot.original=src;}
+            updated.push(root_id);
+            continue;
+        }
+        let expanded=p.scene.expand_prefab(&prefab_name).map_err(anyhow::Error::msg)?;
+        let next_map:BTreeMap<String,world::ExpandedPrefabNode>=expanded.iter().cloned().map(|n|(n.path.clone(),n)).collect();
+        let mut next_binding=binding.clone();
+        if next_binding.nodes.is_empty(){next_binding.nodes.insert(String::new(),root_id.clone());}
+        if next_binding.originals.is_empty(){
+            let root_name=p.by_id(&root_id).map_or_else(||root_id.clone(),|e|e.name.clone());
+            next_binding.originals.insert(String::new(),PrefabNodeOriginal{
+                name:root_name,parent:None,tags:vec![],components:binding.original.clone(),
+            });
+        }
+        // 1. Update existing nodes & create newly added child nodes in topological order.
+        for next_node in &expanded{
+            let path=&next_node.path;
+            let new_orig=PrefabNodeOriginal{
+                name:next_node.name.clone(),
+                parent:next_node.parent.clone(),
+                tags:next_node.tags.clone(),
+                components:next_node.components.clone(),
+            };
+            if let Some(old_orig)=binding.originals.get(path){
+                if let Some(ent_id)=next_binding.nodes.get(path).cloned(){
+                    if let Some(ent)=p.scene.entities.iter_mut().find(|e|e.id==ent_id){
+                        let mut target_next=json!(next_node.components);
+                        // Preserve pooled slot marker on root if it was pooled.
+                        if path.is_empty() && old_orig.components.driver.as_ref().and_then(|d|d.pool.as_ref()).is_some() {
+                            if let Some(pool)=old_orig.components.driver.as_ref().and_then(|d|d.pool.clone()){
+                                let mut comps=next_node.components.clone();
+                                comps.driver.get_or_insert_default().pool=Some(pool);
+                                target_next=json!(comps);
+                            }
+                        }
+                        let merged=refresh(&json!(old_orig.components),&json!(ent.components),&target_next);
+                        ent.components=serde_json::from_value(merged)?;
+                        if ent.tags==old_orig.tags{ent.tags=next_node.tags.clone();}
+                        if ent.name==old_orig.name{ent.name=next_node.name.clone();}
+                        match compact_override(&target_next,&json!(ent.components)){
+                            Some(diff)=>{next_binding.overrides.insert(path.clone(),diff);}
+                            None=>{next_binding.overrides.remove(path);}
+                        }
+                        let mut saved_orig=new_orig;
+                        if path.is_empty() && old_orig.components.driver.as_ref().and_then(|d|d.pool.as_ref()).is_some() {
+                            saved_orig.components.driver.get_or_insert_default().pool=old_orig.components.driver.as_ref().and_then(|d|d.pool.clone());
+                        }
+                        next_binding.originals.insert(path.clone(),saved_orig);
+                    }else{
+                        next_binding.removed.insert(path.clone());
+                        next_binding.nodes.remove(path);
+                        next_binding.originals.remove(path);
+                        next_binding.overrides.remove(path);
+                    }
+                }
+            }else if !next_binding.removed.contains(path){
+                let parent_ent=match &next_node.parent{
+                    None=>None,
+                    Some(pp)=>{
+                        let Some(pid)=next_binding.nodes.get(pp).cloned() else{continue};
+                        if p.by_id(&pid).is_none(){continue}
+                        Some(pid)
+                    }
+                };
+                let ent_id=node_entity_id(&root_id,path)?;
+                let mut new_ent=Entity{
+                    id:ent_id.clone(),
+                    name:next_node.name.clone(),
+                    parent:parent_ent,
+                    tags:next_node.tags.clone(),
+                    components:next_node.components.clone(),
+                };
+                if let Some(ov)=next_binding.overrides.get(path).cloned(){
+                    apply_node_override_patch(&mut new_ent,&ov)?;
+                }
+                add(p,new_ent)?;
+                next_binding.nodes.insert(path.clone(),ent_id.clone());
+                next_binding.originals.insert(path.clone(),new_orig);
+                added.push(ent_id);
+            }
+        }
+        // 2. Clean up child nodes removed from the source prefab (deepest first).
+        let mut stale:Vec<String>=binding.originals.keys()
+            .filter(|path|!path.is_empty()&&!next_map.contains_key(*path))
+            .cloned().collect();
+        stale.sort_by(|a,b|b.matches('/').count().cmp(&a.matches('/').count()).then(b.cmp(a)));
+        for path in stale{
+            let old_orig=binding.originals.get(&path).unwrap();
+            next_binding.originals.remove(&path);
+            next_binding.removed.remove(&path);
+            let Some(ent_id)=next_binding.nodes.remove(&path) else {
+                next_binding.overrides.remove(&path);
+                continue;
+            };
+            if let Some(ent)=p.by_id(&ent_id).cloned(){
+                let has_children=p.scene.entities.iter().any(|e|e.parent.as_deref()==Some(ent_id.as_str()));
+                let unmodified=ent.components==old_orig.components&&ent.tags==old_orig.tags;
+                if unmodified&&!has_children{
+                    p.scene.entities.retain(|e|e.id!=ent_id);
+                    next_binding.overrides.remove(&path);
+                    removed.push(ent_id);
+                }else{
+                    // Hand-edited node or node with surviving children: detach cleanly and ensure valid parent.
+                    if ent.parent.as_ref().is_some_and(|pid|p.by_id(pid).is_none()){
+                        if let Some(e)=p.scene.entities.iter_mut().find(|e|e.id==ent_id){
+                            e.parent=Some(root_id.clone());
+                        }
+                    }
+                    next_binding.overrides.remove(&path);
+                    orphans.push(ent_id);
+                }
+            }
+        }
+        if let Some(root_node)=next_map.get(""){
+            let mut orig_root=root_node.components.clone();
+            if let Some(pool)=binding.original.driver.as_ref().and_then(|d|d.pool.clone()){
+                orig_root.driver.get_or_insert_default().pool=Some(pool);
+            }
+            next_binding.original=orig_root;
+        }
+        p.scene.instances.insert(root_id.clone(),next_binding);
+        updated.push(root_id);
+    }
+    let mut out=json!({"prefab":changed_prefab,"updated":updated});
+    if !added.is_empty(){out["added"]=json!(added);}
+    if !removed.is_empty(){out["removed"]=json!(removed);}
+    if !orphans.is_empty(){out["orphans"]=json!(orphans);}
+    Ok(out)
+}
+pub(crate) fn define_prefab_tree(p:&mut Project,key:&str,tree:PrefabTree)->Result<Value>{
+    let key=id(key)?;
+    let prev_flat=p.scene.prefabs.get(key).cloned();
+    let prev_tree=p.scene.prefab_trees.get(key).cloned();
+    p.scene.prefabs.insert(key.into(),tree.local_root_components());
+    p.scene.prefab_trees.insert(key.into(),tree);
+    let check=(||->Result<()>{
+        let root_expanded=p.scene.expand_prefab(key).map_err(anyhow::Error::msg)?;
+        if let Some(root)=root_expanded.first(){
+            p.scene.prefabs.insert(key.into(),root.components.clone());
+        }
+        let all_keys:Vec<String>=p.scene.prefab_trees.keys().cloned().collect();
+        for k in all_keys{
+            p.scene.expand_prefab(&k).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    })();
+    if let Err(err)=check{
+        match prev_flat{Some(v)=>{p.scene.prefabs.insert(key.into(),v);}None=>{p.scene.prefabs.remove(key);}}
+        match prev_tree{Some(v)=>{p.scene.prefab_trees.insert(key.into(),v);}None=>{p.scene.prefab_trees.remove(key);}}
+        return Err(err);
+    }
+    refresh_prefab_instances(p,key)
+}
+pub(crate) fn instantiate_prefab(p:&mut Project,key:&str,op:&Value)->Result<Value>{
+    let key=id(key)?;
+    ensure!(p.scene.prefabs.contains_key(key),"unknown prefab");
+    let has_overrides=op.get("overrides").is_some_and(|v|!v.is_null());
+    if !p.scene.is_tree_prefab(key)&&!has_overrides{
+        let original=p.scene.prefabs.get(key).context("unknown prefab")?.clone();
+        let mut new=make_entity(op,original.clone())?;
+        if let Some(v)=op.get("rotation"){new.components.transform.rotation=serde_json::from_value(v.clone())?;}
+        if let Some(v)=op.get("scale"){new.components.transform.scale=serde_json::from_value(v.clone())?;}
+        let stable=new.id.clone();
+        add(p,new)?;
+        p.scene.instances.insert(stable.clone(),Instance{
+            prefab:key.into(),original,nodes:BTreeMap::new(),originals:BTreeMap::new(),overrides:BTreeMap::new(),removed:BTreeSet::new(),
+        });
+        return Ok(json!({"prefab":key,"entity":stable}));
+    }
+    let root_id=id(op.text("id")?)?.to_string();
+    let expanded=p.scene.expand_prefab(key).map_err(anyhow::Error::msg)?;
+    let override_map:BTreeMap<String,Value>=if let Some(v)=op.get("overrides").filter(|v|!v.is_null()){
+        serde_json::from_value(v.clone()).context("overrides must be a map of nodePath -> patch")?
+    }else{BTreeMap::new()};
+    let valid_paths:BTreeSet<&str>=expanded.iter().map(|n|n.path.as_str()).collect();
+    let mut normalized_overrides:BTreeMap<String,Value>=BTreeMap::new();
+    for (ov_key,ov_val) in override_map{
+        let target_path=if ov_key.is_empty()||(ov_key=="root"&&!valid_paths.contains("root")){
+            String::new()
+        }else{ov_key};
+        ensure!(valid_paths.contains(target_path.as_str()),"unknown prefab node {target_path} in {key}");
+        normalized_overrides.insert(target_path,ov_val);
+    }
+    let mut node_ids:BTreeMap<String,String>=BTreeMap::new();
+    let mut originals:BTreeMap<String,PrefabNodeOriginal>=BTreeMap::new();
+    let mut stored_overrides:BTreeMap<String,Value>=BTreeMap::new();
+    let mut created_ids:Vec<String>=Vec::with_capacity(expanded.len());
+    let mut root_original=Components::default();
+    for node in &expanded{
+        let ent_id=node_entity_id(&root_id,&node.path)?;
+        let parent_id=if node.path.is_empty(){
+            op.opt("parent").map(String::from)
+        }else{
+            let pp=node.parent.as_deref().unwrap_or("");
+            Some(node_ids.get(pp).context("missing parent node in prefab expansion")?.clone())
+        };
+        let orig=PrefabNodeOriginal{
+            name:node.name.clone(),
+            parent:node.parent.clone(),
+            tags:node.tags.clone(),
+            components:node.components.clone(),
+        };
+        let mut ent=Entity{
+            id:ent_id.clone(),
+            name:if node.path.is_empty(){op.opt("name").unwrap_or(&node.name).into()}else{node.name.clone()},
+            parent:parent_id,
+            tags:node.tags.clone(),
+            components:node.components.clone(),
+        };
+        if node.path.is_empty(){
+            root_original=node.components.clone();
+            if let Some(v)=op.get("components"){modify(&mut ent.components,|target|{overlay(target,v);Ok(())})?}
+            if let Some(v)=op.get("at"){ent.components.transform.translation=serde_json::from_value(v.clone())?;}
+            if let Some(v)=op.get("rotation"){ent.components.transform.rotation=serde_json::from_value(v.clone())?;}
+            if let Some(v)=op.get("scale"){ent.components.transform.scale=serde_json::from_value(v.clone())?;}
+            if let Some(v)=op.get("tags"){
+                let extra:Vec<String>=serde_json::from_value(v.clone())?;
+                for t in extra{if !ent.tags.contains(&t){ent.tags.push(t);}}
+            }
+        }
+        if let Some(ov)=normalized_overrides.get(&node.path){
+            apply_node_override_patch(&mut ent,ov)?;
+        }
+        if let Some(diff)=compact_override(&json!(orig.components),&json!(ent.components)){
+            stored_overrides.insert(node.path.clone(),diff);
+        }
+        add(p,ent)?;
+        node_ids.insert(node.path.clone(),ent_id.clone());
+        originals.insert(node.path.clone(),orig);
+        created_ids.push(ent_id);
+    }
+    p.scene.instances.insert(root_id.clone(),Instance{
+        prefab:key.into(),
+        original:root_original,
+        nodes:node_ids.clone(),
+        originals,
+        overrides:stored_overrides,
+        removed:BTreeSet::new(),
+    });
+    Ok(json!({"prefab":key,"entity":root_id,"entities":created_ids,"nodes":node_ids}))
+}
 fn prefab(p:&mut Project,op:&Value)->Result<Value>{
     let key=id(op.text("prefab")?)?;
     match op.text("op")?{
         "prefab.define"=>{
-            let src:Components=if let Some(from)=op.opt("entity"){entity(p,from)?.components.clone()}else{serde_json::from_value(op["components"].clone())?};
-            p.scene.prefabs.insert(key.into(),src.clone());
-            let mut changed=vec![];
-            for (id,binding)in &mut p.scene.instances{
-                if binding.prefab!=key{continue}
-                let instance=p.scene.entities.iter_mut().find(|e|e.id==*id).context("lost prefab instance")?;
-                let merged=refresh(&json!(binding.original),&json!(instance.components),&json!(src));
-                instance.components=serde_json::from_value(merged)?;
-                binding.original=src.clone();changed.push(id);
+            if let Some(tree_val)=op.get("tree").filter(|v|!v.is_null()){
+                ensure!(op.get("components").is_none()&&op.opt("entity").is_none(),"provide one of tree, components or entity");
+                let tree:PrefabTree=serde_json::from_value(tree_val.clone()).context("invalid prefab tree")?;
+                return define_prefab_tree(p,key,tree);
             }
-            Ok(json!({"prefab":key,"updated":changed}))
+            if let Some(from)=op.opt("entity"){
+                if op.flag("recursive"){
+                    let tree=capture_tree(p,from,0)?;
+                    return define_prefab_tree(p,key,tree);
+                }
+            }
+            let src:Components=if let Some(from)=op.opt("entity"){entity(p,from)?.components.clone()}else{serde_json::from_value(op["components"].clone())?};
+            p.scene.prefabs.insert(key.into(),src);
+            p.scene.prefab_trees.remove(key);
+            refresh_prefab_instances(p,key)
         }
         "prefab.pool"=>{
             let count=op.int("count",1)?;
             ensure!((1..=512).contains(&count),"prefab pool capacity must be 1..512");
-            let original=p.scene.prefabs.get(key).context("unknown prefab")?.clone();
+            ensure!(p.scene.prefabs.contains_key(key),"unknown prefab");
+            ensure!(op.opt("parent").is_none(),"pooled actors must be roots");
             let prefix=op.opt("prefix").unwrap_or(key);
+            let is_tree=p.scene.is_tree_prefab(key);
             let mut ids=vec![];
+            let mut nodes_per_slot=1usize;
             for i in 0..count{
-                let id=format!("{prefix}--{i:03}");
-                let mut req=op.clone();req["id"]=json!(id);
-                let mut e=make_entity(&req,original.clone())?;
-                ensure!(e.parent.is_none(),"pooled actors must be roots");
-                e.components.driver.get_or_insert_default().pool=Some(key.into());
-                add(p,e)?;
-                p.scene.instances.insert(id.clone(),Instance{prefab:key.into(),original:original.clone()});
-                ids.push(id);
+                let slot_id=format!("{prefix}--{i:03}");
+                let mut req=op.clone();
+                req["id"]=json!(slot_id);
+                if is_tree{
+                    let info=instantiate_prefab(p,key,&req)?;
+                    nodes_per_slot=info["entities"].as_array().map_or(1,Vec::len);
+                    let root=entity(p,&slot_id)?;
+                    root.components.driver.get_or_insert_default().pool=Some(key.into());
+                    if let Some(inst)=p.scene.instances.get_mut(&slot_id){
+                        inst.original.driver.get_or_insert_default().pool=Some(key.into());
+                        if let Some(orig)=inst.originals.get_mut(""){
+                            orig.components.driver.get_or_insert_default().pool=Some(key.into());
+                        }
+                    }
+                    sync_instance_override(p,&slot_id);
+                }else{
+                    let original=p.scene.prefabs.get(key).context("unknown prefab")?.clone();
+                    let mut e=make_entity(&req,original.clone())?;
+                    ensure!(e.parent.is_none(),"pooled actors must be roots");
+                    e.components.driver.get_or_insert_default().pool=Some(key.into());
+                    add(p,e)?;
+                    p.scene.instances.insert(slot_id.clone(),Instance{
+                        prefab:key.into(),original,nodes:BTreeMap::new(),originals:BTreeMap::new(),overrides:BTreeMap::new(),removed:BTreeSet::new(),
+                    });
+                }
+                ids.push(slot_id);
             }
-            Ok(json!({"prefab":key,"slots":ids}))
+            if is_tree{
+                Ok(json!({"prefab":key,"slots":ids,"nodesPerSlot":nodes_per_slot}))
+            }else{
+                Ok(json!({"prefab":key,"slots":ids}))
+            }
         }
-        "prefab.instantiate"=>{
-            let original=p.scene.prefabs.get(key).context("unknown prefab")?.clone();
-            let new=make_entity(op,original.clone())?;let stable=new.id.clone();
-            add(p,new)?;
-            p.scene.instances.insert(stable.clone(),Instance{prefab:key.into(),original});
-            Ok(json!({"prefab":key,"entity":stable}))
-        }
+        "prefab.instantiate"=>instantiate_prefab(p,key,op),
         "prefab.remove"=>{
-            ensure!(p.scene.prefabs.remove(key).is_some(),"unknown prefab");Ok(json!({"removed":key}))
+            ensure!(p.scene.prefabs.remove(key).is_some(),"unknown prefab");
+            p.scene.prefab_trees.remove(key);
+            Ok(json!({"removed":key}))
         }
         _=>bail!("unknown prefab operation")
     }
@@ -191,6 +570,16 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             }
             p.scene.entities.retain(|e|!remove.contains(&e.id));
             p.scene.instances.retain(|k,_|!remove.contains(k));
+            for binding in p.scene.instances.values_mut(){
+                let dropped:Vec<String>=binding.nodes.iter()
+                    .filter(|(_,eid)|remove.contains(*eid))
+                    .map(|(path,_)|path.clone()).collect();
+                for path in dropped{
+                    binding.nodes.remove(&path);
+                    binding.overrides.remove(&path);
+                    binding.removed.insert(path);
+                }
+            }
             return Ok(json!({"removed":remove}))
         }
         "duplicate"=>{
@@ -214,7 +603,13 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
                     if let Some(at)=op.get("at"){e.components.transform.translation=serde_json::from_value(at.clone())?}
                 }else{e.parent=e.parent.as_ref().and_then(|id|mapping.get(id)).cloned();}
                 add(p,e)?;
-                if let Some(old)=p.scene.instances.get(from).cloned(){p.scene.instances.insert(to.clone(),old);}
+                if let Some(mut old)=p.scene.instances.get(from).cloned(){
+                    if !old.nodes.is_empty(){
+                        old.nodes=old.nodes.into_iter().filter_map(|(path,eid)|mapping.get(&eid).map(|nid|(path,nid.clone()))).collect();
+                    }
+                    p.scene.instances.insert(to.clone(),old);
+                    sync_instance_override(p,to);
+                }
             }
             return Ok(json!({"created":mapping}))
         }
@@ -238,7 +633,8 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             entity(p,name)?.parent=parent.map(str::to_string);
         },
         "set"|"component.set"|"component.remove"=>{
-            let host=entity(p,op.text("entity")?)?;
+            let target_id=op.text("entity")?.to_string();
+            let host=entity(p,&target_id)?;
             let name=op.text("component")?;
             let custom=name.contains('.')&&name!="battle.Formation";
             modify(&mut host.components,|tree|{
@@ -251,6 +647,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
                 else{ensure!(name!="Transform"&&root.as_object_mut().context("component record")?.remove(name).is_some(),"component missing or required")}
                 Ok(())
             })?;
+            sync_instance_override(p,&target_id);
         },
         "terrain.configure"=>{
             let value=op.get("value").context("provide a terrain value")?;
@@ -317,7 +714,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
     Ok(json!({"op":key}))
 }
 pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
-    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("water.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||op=="prefab.instantiate"||op=="prefab.define"||op=="scene.generate"{
+    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("water.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"{
         let mut v=args.clone();v["op"]=if op=="scene.generate"{json!("scatter")}else{json!(op)};
         return apply(p,&v)
     }
@@ -402,5 +799,148 @@ mod tests{
         a["cursor"]=one["cursor"].clone();let two=query(&p,"r_1",&a)?;
         assert_ne!(one["rows"],two["rows"]);
         assert!(query(&p,"r_2",&a).is_err());a["owner"]=json!("sun");assert!(query(&p,"r_1",&a).is_err());Ok(())
+    }
+    #[test]fn nested_prefab_cycle_depth_scale_and_recursive_capture()->Result<()>{
+        let mut p=crate::project::template("blank")?;
+        // Direct cycle is rejected.
+        assert!(apply(&mut p,&json!({
+            "op":"prefab.define","prefab":"loop_self",
+            "tree":{"children":{"inner":{"prefab":"loop_self"}}}
+        })).is_err());
+        // Indirect cycle A -> B -> A is rejected.
+        apply(&mut p,&json!({"op":"prefab.define","prefab":"node_b","tree":{"children":{"leaf":{"components":{"Visual":{"kind":"box"}}}}}}))?;
+        apply(&mut p,&json!({"op":"prefab.define","prefab":"node_a","tree":{"children":{"b":{"prefab":"node_b"}}}}))?;
+        let err=apply(&mut p,&json!({"op":"prefab.define","prefab":"node_b","tree":{"children":{"a":{"prefab":"node_a"}}}})).unwrap_err();
+        assert!(format!("{err:#}").contains("cycle"),"{err:#}");
+        // Depth > 8 is rejected.
+        let mut chain=json!({"components":{"Visual":{"kind":"box"}}});
+        for i in 0..9{chain=json!({"children":{format!("n{i}"):chain}});}
+        let depth_err=apply(&mut p,&json!({"op":"prefab.define","prefab":"too_deep","tree":chain})).unwrap_err();
+        assert!(format!("{depth_err:#}").contains("depth"),"{depth_err:#}");
+        // Non-leaf non-unit scale is rejected.
+        let scale_err=apply(&mut p,&json!({
+            "op":"prefab.define","prefab":"bad_scale",
+            "tree":{"children":{"parent":{"scale":[2,1,1],"children":{"child":{"components":{"Visual":{"kind":"box"}}}}}}}
+        })).unwrap_err();
+        assert!(format!("{scale_err:#}").contains("scale"),"{scale_err:#}");
+        // Recursive capture from an authored scene subtree.
+        patch(&mut p,"scene.patch",&json!({"ops":[
+            {"op":"create","id":"rig","at":[3,0,4],"tags":["prop"]},
+            {"op":"create","id":"rig_head","parent":"rig","at":[0,1.5,0],"components":{"Light":{"color":"#ffeeaa","lumens":80,"radius":5}}},
+            {"op":"prefab.define","prefab":"captured_rig","entity":"rig","recursive":true},
+            {"op":"prefab.instantiate","prefab":"captured_rig","id":"rig_copy","at":[-2,0,1]}
+        ]}))?;
+        let tree=p.scene.prefab_trees.get("captured_rig").expect("captured tree");
+        assert!(tree.children.contains_key("rig_head"));
+        let copy_head=p.by_id("rig_copy--rig_head").expect("instantiated child");
+        assert_eq!(copy_head.parent.as_deref(),Some("rig_copy"));
+        assert_eq!(copy_head.components.transform.translation,[0.,1.5,0.]);
+        assert!(p.validate().is_ok());
+        Ok(())
+    }
+    #[test]fn nested_prefab_instantiate_overrides_and_three_way_refresh()->Result<()>{
+        let mut p=crate::project::template("blank")?;
+        patch(&mut p,"scene.patch",&json!({"ops":[
+            {"op":"prefab.define","prefab":"wallLamp","components":{
+                "Visual":{"kind":"sphere","size":[0.2,0.2,0.2],"color":"#dddddd"},
+                "Light":{"color":"#ffffff","lumens":100,"radius":4}
+            }},
+            {"op":"prefab.define","prefab":"slidingDoor","tree":{
+                "tags":["door"],
+                "children":{
+                    "leftPanel":{"at":[-0.5,1,0],"tags":["panel"],
+                        "components":{"Visual":{"kind":"box","size":[1,2,0.15],"color":"#445566"}}},
+                    "rightPanel":{"at":[0.5,1,0],"tags":["panel"],
+                        "components":{"Visual":{"kind":"box","size":[1,2,0.15],"color":"#445566"}}},
+                    "lamp":{"prefab":"wallLamp","at":[0,2.3,0.2]},
+                    "badge":{"at":[0,1.5,0.1],"components":{"Visual":{"kind":"box","size":[0.2,0.2,0.05],"color":"#aaaaaa"}}},
+                    "plaque":{"at":[0,1.1,0.1],"components":{"Visual":{"kind":"box","size":[0.3,0.15,0.05],"color":"#bbbbbb"}}}
+                }
+            }},
+            {"op":"prefab.instantiate","prefab":"slidingDoor","id":"vaultDoor","at":[4,0,-2],
+                "rotation":[0,0.70710678,0,0.70710678],
+                "overrides":{"lamp":{"Light":{"color":"#ffaa00"}}}},
+            // User edits leftPanel color, hand-edits plaque color, and deletes rightPanel.
+            {"op":"set","entity":"vaultDoor--leftPanel","component":"Visual","field":"color","value":"#112233"},
+            {"op":"set","entity":"vaultDoor--plaque","component":"Visual","field":"color","value":"#998877"},
+            {"op":"remove","entity":"vaultDoor--rightPanel"}
+        ]}))?;
+        let inst=p.scene.instances.get("vaultDoor").expect("instance record");
+        assert_eq!(inst.overrides.get("lamp").and_then(|v|v.pointer("/Light/color")),Some(&json!("#ffaa00")));
+        assert_eq!(inst.overrides.get("leftPanel").and_then(|v|v.pointer("/Visual/color")),Some(&json!("#112233")));
+        assert!(inst.removed.contains(&"rightPanel".to_string()));
+        assert_eq!(p.by_id("vaultDoor--lamp").unwrap().parent.as_deref(),Some("vaultDoor"));
+        // 1. Live-edit nested sub-prefab `wallLamp`: lumens & radius propagate transitively, override color stays.
+        apply(&mut p,&json!({"op":"prefab.define","prefab":"wallLamp","components":{
+            "Visual":{"kind":"sphere","size":[0.25,0.25,0.25],"color":"#eeeeee"},
+            "Light":{"color":"#00ff00","lumens":250,"radius":8}
+        }}))?;
+        let lamp=p.by_id("vaultDoor--lamp").unwrap();
+        let light=lamp.components.light.as_ref().unwrap();
+        assert_eq!(light.color,"#ffaa00");
+        assert_eq!(light.lumens,250.);
+        assert_eq!(light.radius,8.);
+        assert_eq!(lamp.components.visual.as_ref().unwrap().size,[0.25,0.25,0.25]);
+        // 2. Live-edit outer prefab: resize leftPanel, add `sensor`, delete `badge` (unmodified) and `plaque` (hand-edited).
+        apply(&mut p,&json!({"op":"prefab.define","prefab":"slidingDoor","tree":{
+            "tags":["door"],
+            "children":{
+                "leftPanel":{"at":[-0.5,1,0],"tags":["panel"],
+                    "components":{"Visual":{"kind":"box","size":[1.2,2.2,0.15],"color":"#778899"}}},
+                "rightPanel":{"at":[0.5,1,0],"tags":["panel"],
+                    "components":{"Visual":{"kind":"box","size":[1.2,2.2,0.15],"color":"#778899"}}},
+                "lamp":{"prefab":"wallLamp","at":[0,2.4,0.2]},
+                "sensor":{"at":[0,1,1.2],"tags":["sensor"],
+                    "components":{"Visual":{"kind":"box","size":[1.5,2,1],"color":"#22aa22"}}}
+            }
+        }}))?;
+        // leftPanel gets new size, keeps hand-edited color.
+        let left=p.by_id("vaultDoor--leftPanel").unwrap().components.visual.as_ref().unwrap();
+        assert_eq!(left.size,[1.2,2.2,0.15]);
+        assert_eq!(left.color,"#112233");
+        // rightPanel stays deleted (tombstone respected).
+        assert!(p.by_id("vaultDoor--rightPanel").is_none());
+        // lamp gets new relative translation while keeping color override and transitive lumens.
+        let lamp=p.by_id("vaultDoor--lamp").unwrap();
+        assert_eq!(lamp.components.transform.translation,[0.,2.4,0.2]);
+        assert_eq!(lamp.components.light.as_ref().unwrap().color,"#ffaa00");
+        assert_eq!(lamp.components.light.as_ref().unwrap().lumens,250.);
+        // New child `sensor` was added and parented.
+        let sensor=p.by_id("vaultDoor--sensor").expect("added sensor");
+        assert_eq!(sensor.parent.as_deref(),Some("vaultDoor"));
+        // Unmodified deleted child `badge` was removed.
+        assert!(p.by_id("vaultDoor--badge").is_none());
+        // Hand-edited deleted child `plaque` was retained as an orphan.
+        let plaque=p.by_id("vaultDoor--plaque").expect("hand-edited orphan retained");
+        assert_eq!(plaque.components.visual.as_ref().unwrap().color,"#998877");
+        // Scene round-trips through JSON cleanly with flat & tree prefabs coexisting.
+        let json_val=serde_json::to_value(&p.scene)?;
+        assert!(json_val["prefabs"]["wallLamp"].get("Light").is_some());
+        assert!(json_val["prefabs"]["slidingDoor"].get("tree").is_some());
+        let roundtrip:world::Scene=serde_json::from_value(json_val)?;
+        assert_eq!(roundtrip,p.scene);
+        assert!(p.validate().is_ok(), "{:?}", p.issues());
+        Ok(())
+    }
+    #[test]fn prefab_pool_reserves_multi_entity_subtrees()->Result<()>{
+        let mut p=crate::project::template("blank")?;
+        patch(&mut p,"scene.patch",&json!({"ops":[
+            {"op":"prefab.define","prefab":"slidingDoor","tree":{
+                "components":{"Driver":{}},
+                "children":{
+                    "left":{"at":[-0.5,1,0],"components":{"Visual":{"kind":"box","size":[1,2,0.1]}}},
+                    "right":{"at":[0.5,1,0],"components":{"Visual":{"kind":"box","size":[1,2,0.1]}}}
+                }
+            }},
+            {"op":"prefab.pool","prefab":"slidingDoor","count":2,"prefix":"doorPool"}
+        ]}))?;
+        for idx in 0..2{
+            let root=format!("doorPool--{idx:03}");
+            assert_eq!(p.by_id(&root).unwrap().components.driver.as_ref().unwrap().pool.as_deref(),Some("slidingDoor"));
+            assert_eq!(p.by_id(&format!("{root}--left")).unwrap().parent.as_deref(),Some(root.as_str()));
+            assert_eq!(p.by_id(&format!("{root}--right")).unwrap().parent.as_deref(),Some(root.as_str()));
+        }
+        assert!(p.validate().is_ok(), "{:?}", p.issues());
+        Ok(())
     }
 }

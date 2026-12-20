@@ -26,6 +26,8 @@ pub struct Config {
     pub state_schema:Option<Schema>,
     /// Preserve binary32 payloads across the VM and typed extension boundary.
     #[serde(skip_serializing_if="std::ops::Not::not")]pub preserve_f32:bool,
+    /// Opt into UE6-style Scene Graph traversal, hierarchy-scoped events and uniform subtree simulation.
+    #[serde(skip_serializing_if="std::ops::Not::not")]pub scene_graph:bool,
     #[serde(skip_serializing_if="Option::is_none")]pub actor_view:Option<ActorView>,
     pub components:Map<String,Schema>,
     pub events:Map<String,Schema>,
@@ -104,7 +106,15 @@ pub struct Plan{
     pub world:String,pub config:Config,pub tags:Map<String,Vec<String>>,
     pub(crate) game_script:String,
     pub base_mass:Map<String,crate::physics::MassProperties>,
-    pub base:Map<String,Presentation>,pub pools:Map<String,Vec<String>>,
+    pub base:Map<String,Presentation>,
+    pub base_locals:Map<String,crate::Transform>,
+    pub pools:Map<String,Vec<String>>,
+    /// Pooled root ID -> ordered descendant IDs (topological order).
+    pub pool_subtrees:Map<String,Vec<String>>,
+    /// Pooled descendant ID -> pooled root ID.
+    pub pool_root_of:Map<String,String>,
+    /// Pooled root ID -> { relative node key/path -> child entity ID }.
+    pub node_keys:Map<String,Map<String,String>>,
     pub subscribers:Map<String,Vec<String>>,
 }
 pub const HOOKS:&[&str]=&["onSpawn","onStart","onEnable","onDisable","onDestroy","onTick","onBatch",
@@ -114,6 +124,7 @@ fn check_names<'a>(names:impl IntoIterator<Item=&'a String>)->Result<()>{
     for k in names{if !valid_id(k)||matches!(k.as_str(),"constructor"|"prototype"|"__proto__"|"world"){return Err(format!("invalid SDK name {k}"))}}Ok(())
 }
 impl Config{
+    pub fn uses_scene_graph(&self)->bool{self.scene_graph||self.version>=2}
     pub fn validate(&self)->Result<()>{
         if self.version==0||self.behaviors.len()>64||self.components.len()>128||self.events.len()>128||self.queries.len()>32||self.to_string_len()>128*1024{return Err("SDK needs version >= 1, up to 64 modules, 128 components/events and 32 queries within 128 KiB".into())}
         if self.libraries.len()>64{return Err("SDK library count exceeds 64".into())}
@@ -159,7 +170,7 @@ impl Config{
                     m.params.value(&format!("{key}/{id}.params"),&b.params)?;
                     m.state.value(&format!("{key}/{id}.state"),&b.state)?;
                     for other in &b.controls{
-                        if p.by_id(other).is_none_or(|e|e.components.driver.is_none()&&e.components.body.is_none()&&e.components.extensions.is_empty()){return Err(format!("{key}/{id}: missing controlled actor {other}"))}
+                        if p.by_id(other).is_none_or(|e|!self.uses_scene_graph()&&e.components.driver.is_none()&&e.components.body.is_none()&&e.components.extensions.is_empty()){return Err(format!("{key}/{id}: missing controlled actor {other}"))}
                     }
                 }
                 for(k,v)in &d.components{
@@ -175,24 +186,41 @@ impl Config{
 impl Plan{
     pub fn new(p:&Project)->Option<Self>{
         let config=p.game.play.as_ref()?.sdk.clone()?;
+        let actor_ids=crate::arcade::scene_graph_actor_ids(p);
+        let hierarchy=crate::arcade::SceneHierarchy::from_project(p,&actor_ids);
+        let by_id:Map<&str,&crate::Entity>=p.scene.entities.iter().map(|e|(e.id.as_str(),e)).collect();
         let mut base_mass=Map::new();
-        let mut base=Map::new();let mut tags=Map::new();let mut pools=Map::<String,Vec<String>>::new();
+        let mut base=Map::new();let mut base_locals=Map::new();
+        let mut tags=Map::new();let mut pools=Map::<String,Vec<String>>::new();
         let mut subscribers=Map::<String,Vec<String>>::new();
-        for e in &p.scene.entities{
+        for id in &hierarchy.order{
+            let Some(e)=by_id.get(id.as_str()) else {continue};
             let c=&e.components;
-            if c.driver.is_none()&&c.body.is_none()&&c.extensions.is_empty(){continue}
-            let mut t=c.transform.translation;t[1]+=p.game.terrain().height(t[0],t[2]);
-            let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation:glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
-                scale:c.transform.scale,visible:c.visual.as_ref().is_none_or(|v|v.visible),
+            let (t,rotation,scale)=if hierarchy.enabled && let Some(pid)=hierarchy.parents.get(id){
+                let local=crate::Transform{
+                    translation:c.transform.translation,
+                    rotation:glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
+                    scale:c.transform.scale,
+                };
+                let world=if let Some(parent_pose)=base.get(pid){
+                    crate::arcade::compose_world_pose(parent_pose,&local)
+                }else{
+                    (local.translation,local.rotation,local.scale)
+                };
+                base_locals.insert(e.id.clone(),local);
+                world
+            }else{
+                let mut t=c.transform.translation;t[1]+=p.game.terrain().height(t[0],t[2]);
+                (t,glam::Quat::from_array(c.transform.rotation).normalize().to_array(),c.transform.scale)
+            };
+            let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,
+                scale,visible:c.visual.as_ref().is_none_or(|v|v.visible),
                 clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
             base.insert(e.id.clone(),pose);
             tags.insert(e.id.clone(),e.tags.clone());
             if let Some(d)=&c.driver{
                 if let Some(name)=&d.pool{
                     pools.entry(name.clone()).or_default().push(e.id.clone());
-                    if let Some(body)=c.body.as_ref().filter(|b|b.kind==crate::BodyKind::Dynamic){
-                        base_mass.insert(e.id.clone(),crate::physics::MassProperties::of(body));
-                    }
                 }
                 for(k,b)in &d.bindings{
                     if let Some(m)=config.behaviors.get(&b.module){
@@ -201,8 +229,46 @@ impl Plan{
                 }
             }
         }
+        let mut pool_subtrees=Map::<String,Vec<String>>::new();
+        let mut pool_root_of=Map::<String,String>::new();
+        let mut node_keys=Map::<String,Map<String,String>>::new();
+        for slots in pools.values(){
+            for root_id in slots{
+                if let Some(body)=by_id.get(root_id.as_str()).and_then(|e|e.components.body.as_ref()).filter(|b|b.kind==crate::BodyKind::Dynamic){
+                    base_mass.insert(root_id.clone(),crate::physics::MassProperties::of(body));
+                }
+                let desc=hierarchy.descendants(root_id,None);
+                if !desc.is_empty(){
+                    let mut sub=Vec::with_capacity(desc.len());
+                    let mut keys=Map::new();
+                    if let Some(inst)=p.scene.instances.get(root_id){
+                        for (path,eid) in &inst.nodes{
+                            if !path.is_empty(){keys.insert(path.clone(),eid.clone());}
+                        }
+                    }
+                    let prefix=format!("{root_id}--");
+                    for (cid,_) in desc{
+                        pool_root_of.insert(cid.clone(),root_id.clone());
+                        if let Some(body)=by_id.get(cid.as_str()).and_then(|e|e.components.body.as_ref()).filter(|b|b.kind==crate::BodyKind::Dynamic){
+                            base_mass.insert(cid.clone(),crate::physics::MassProperties::of(body));
+                        }
+                        if let Some(tail)=cid.strip_prefix(&prefix){
+                            keys.entry(tail.to_string()).or_insert_with(||cid.clone());
+                            let slash=tail.replace("--","/");
+                            keys.entry(slash).or_insert_with(||cid.clone());
+                        }
+                        if let Some(name)=hierarchy.names.get(&cid){
+                            keys.entry(name.clone()).or_insert_with(||cid.clone());
+                        }
+                        sub.push(cid);
+                    }
+                    pool_subtrees.insert(root_id.clone(),sub);
+                    node_keys.insert(root_id.clone(),keys);
+                }
+            }
+        }
         for list in pools.values_mut().chain(subscribers.values_mut()){list.sort()}
-        Some(Self{world:p.game.id.clone(),game_script:p.game.rules.clone(),config,tags,base,base_mass,pools,subscribers})
+        Some(Self{world:p.game.id.clone(),game_script:p.game.rules.clone(),config,tags,base,base_locals,base_mass,pools,pool_subtrees,pool_root_of,node_keys,subscribers})
     }
     fn member(&self,id:&str,d:&Driver,generation:u32)->Result<Member>{
         let mut components=Map::new();let mut bindings=Map::new();
@@ -219,7 +285,7 @@ impl Plan{
         if stage.actors.len()>1024{return Err("more than 1024 scripted slots".into())}
         let mut members=Map::new();let mut generations=Map::new();
         for(id,d)in &stage.actors{
-            if d.pool.is_some(){
+            if d.pool.is_some()||self.pool_root_of.contains_key(id){
                 generations.insert(id.clone(),0);
                 if let Some(pose)=game.poses.get_mut(id){pose.visible=false}
                 if game.physics.body(id).is_some(){game.physics.apply(id,BodyAction::Enabled(false))?;}
