@@ -712,6 +712,8 @@ pub struct Components {
     pub emitter:Option<Emitter>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub decal:Option<Decal>,
+    #[serde(default,skip_serializing_if="Option::is_none",alias="visibility")]
+    pub visibility:Option<crate::network_view::Visibility>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub custom:BTreeMap<String,serde_json::Value>
 }
