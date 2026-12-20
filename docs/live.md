@@ -122,6 +122,8 @@ The drawer communicates exclusively with the local engine-side broker (`tools/li
 - **`revisionDiff`**: Expands a structured diff panel grouped by **Entities** (component/field `before → after`), **Scripts**, **UI**, **Environment**, **Assets**, and **Game**. When viewport snapshots have been captured on both a revision and its parent (via **Snap** / `captureSnapshot`, which retains evidence via `runtime.capture`), a **Visual Diff** tab compares them with `view.compare` (`Changed %`, `MAE`, `Peak`, exposure delta, edge alignment) alongside Side-by-Side, Before, After, and amplified Pixel Diff views.
 - **`revertRevision`**: One-click **Revert** invokes transactional `revision.revert`, builds the reverted revision, validates compatibility with `runtime.preflight`, and hot-swaps the running browser in place via `runtime.apply`. If preflight rejects the edit or any live swap step fails, `runtime.apply` rolls back earlier swaps and the broker immediately reverts the failed revert commit in the journal, keeping both the session head and the live instance consistent and reporting the rollback in a toast notification.
 
+Verified by [the Studio Activity Feed test](../tests/studio-activity-feed.test.mjs).
+
 ## Reproduce
 
 Use [the three-client test](../tests/live.py) with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent [motion fixture](../tests/motion.py) exercises timing, an obstructed camera, custom spans and the Perfetto trace.
