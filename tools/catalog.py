@@ -213,7 +213,15 @@ def build(args, tmp):
     all_releases = {(p["id"],p["version"]):p for p in previous["packages"]}
     if len(all_releases) != len(previous["packages"]):
         raise ValueError("duplicate plugin release")
-    for plugin, row in entries.items():
+    prior_keys = set(all_releases)
+    if args.plugin:
+        if args.plugin not in entries:
+            raise ValueError(f"unknown plugin ID {args.plugin!r}. Available: {', '.join(sorted(entries))}")
+        merge_ids = [args.plugin]
+    else:
+        merge_ids = sorted(entries)
+    for plugin in merge_ids:
+        row = entries[plugin]
         key = (plugin, row["version"])
         if key in all_releases and row != all_releases[key]:
             raise ValueError(f"published contents changed for {key}. Increment the version")
@@ -222,10 +230,25 @@ def build(args, tmp):
     index = {"schema":1,"packages":[all_releases[k] for k in sorted(all_releases)]}
     validate("index", index)
     indexed = json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    generated = {"index.json": indexed, "CATALOG.md": catalog(entries, info)}
+    if args.plugin:
+        catalog_entries = {}
+        for plugin in sorted(entries):
+            if plugin == args.plugin:
+                catalog_entries[plugin] = entries[plugin]
+            else:
+                prior_rows = [r for (pid, _), r in all_releases.items() if pid == plugin]
+                if prior_rows:
+                    catalog_entries[plugin] = max(prior_rows, key=lambda r: tuple(int(x) for x in r["version"].split(".")))
+                else:
+                    catalog_entries[plugin] = entries[plugin]
+    else:
+        catalog_entries = entries
+    generated = {"index.json": indexed, "CATALOG.md": catalog(catalog_entries, info)}
     changes = args.changed
     if args.changed_file:
         changes = args.changed_file.read_bytes().decode().split("\0")
+    elif args.plugin:
+        changes = [f"plugins/{args.plugin}/plugin.json"]
     selected = impacted(changes, entries)
     groups = combinations(entries, selected)
     output = args.output.resolve() if args.output else tmp / "releases"
@@ -276,17 +299,33 @@ def build(args, tmp):
         for plugin, version in all_releases.keys() - known:
             if entries.get(plugin, {}).get("version") != version:
                 raise ValueError(f"unverified new release {plugin}@{version}")
+    index_changed = not index_path.is_file() or index_path.read_text(encoding="utf-8") != indexed
+    preview_paths = {}
     for filename, text in generated.items():
         path = ROOT / filename
         if args.write:
             path.write_text(text, encoding="utf-8")
+        elif args.preview:
+            preview = output / ("preview-" + filename)
+            preview.write_text(text, encoding="utf-8")
+            preview_paths[filename] = str(preview)
         elif not path.is_file() or path.read_text(encoding="utf-8") != text:
             raise ValueError(filename + " is out of date. Regenerate using --write")
     if sha(engine) != digest:
         raise ValueError("engine executable changed during checks")
-    return {"engineSha256":digest,"indexSha256":hashlib.sha256(indexed.encode()).hexdigest(),
-            "current":sorted(entries),"releases":len(all_releases),"tested":reports,
-            "examples":examples,"targets":targets,"compositions":combined,"staged":artifacts,"uploaded":False}
+    new_releases = [
+        {"id": row["id"], "version": row["version"], "tag": row["tag"],
+         "archive": row["archive"], "sha256": row["sha256"]}
+        for k in sorted(all_releases.keys() - prior_keys)
+        for row in (all_releases[k],)
+    ]
+    report = {"engineSha256":digest,"indexSha256":hashlib.sha256(indexed.encode()).hexdigest(),
+              "indexChanged":index_changed,"newReleases":new_releases,
+              "current":sorted(entries),"releases":len(all_releases),"tested":reports,
+              "examples":examples,"targets":targets,"compositions":combined,"staged":artifacts,"uploaded":False}
+    if preview_paths:
+        report["preview"] = preview_paths
+    return report
 
 
 def main():
@@ -299,11 +338,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write", action="store_true", help="regenerate index and documentation")
     mode.add_argument("--check", action="store_true", help="require fresh generated files (default)")
+    mode.add_argument("--preview", action="store_true", help="stage and write preview index/catalog into --output without touching tracked files")
     parser.add_argument("--output", type=Path, help="retain verified plugin ZIPs and a local index")
     parser.add_argument("--base-index", type=Path, help="immutable index at the base commit")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--changed", action="append", help="changed repository-relative path")
     selection.add_argument("--changed-file", type=Path, help="NUL-separated paths from Git diff")
+    selection.add_argument("--plugin", help="scope catalog update and tests to a single plugin ID plus impacted dependents")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="pe-packages-") as directory:
         print(json.dumps(build(args, Path(directory)), indent=2))
