@@ -68,6 +68,7 @@ impl Grid {
                     tex(33, &local.image.view),
                     buf(44, &local.book),
                     tex(45, &local.profiles.view),
+                    buf(46, &local.tables),
                     sample(34, filter),
                 ],
             )

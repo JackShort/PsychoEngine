@@ -138,7 +138,7 @@ fn area_lobe(rough:f32,nv:f32)->AreaLobe{
     for(var k=0u;k<4u;k++){
         let o=vec2u(k&1u,k>>1u);
         let w=select(1.-t.x,t.x,o.x==1u)*select(1.-t.y,t.y,o.y==1u);
-        let c=lamp_book.lobes[(i.y+o.y)*AREA_LOBE_SIZE+i.x+o.x];
+        let c=lamp_tables.lobes[(i.y+o.y)*AREA_LOBE_SIZE+i.x+o.x];
         m+=w*vec4f(unpack2x16float(c.x),unpack2x16float(c.y));
         e+=w*vec3f(unpack2x16float(c.z),unpack2x16float(c.w).x);
     }

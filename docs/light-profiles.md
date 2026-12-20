@@ -52,7 +52,7 @@ Plugins that read lights through `oe_source_power` see the plain cone (see Limit
 
 ## Storage and cost
 
-The profiles that a project's lights name, up to 32 sorted by asset ID, become layers of one sRGB texture array, which the shaders sample through four texel loads. The array takes binding 45 and needs no sampler. A project without profiles binds one dark texel. Each layer's multiplier rides at the end of the local shadow book, the uniform that already holds the shadow views and the area highlight table, so it costs no binding of its own.
+The profiles that a project's lights name, up to 32 sorted by asset ID, become layers of one sRGB texture array, which the shaders sample through four texel loads. The array takes binding 45 and needs no sampler. A project without profiles binds one dark texel. Each layer's multiplier is stored in the lamp tables at binding 46, the uniform that also holds the area highlight table.
 
 | Profile | Texels a side | Memory per profile | Most memory |
 | --- | --- | --- | --- |

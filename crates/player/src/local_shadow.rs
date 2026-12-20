@@ -4,7 +4,7 @@
 //! live in a second, cached atlas, from which a tile is restored before the
 //! rigged actors draw over it.
 use super::*;
-use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, VIEWS, book_bytes};
+use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, TABLE_BYTES, Tables, VIEWS, book_bytes};
 use wgpu as w;
 
 /// Depth copies between the atlas, the static cache and plugin layers.
@@ -90,6 +90,8 @@ pub(super) struct Atlas {
     legacy_group: Option<BindGroup>,
     /// The shader's directory of views, binding 44.
     pub book: Buffer,
+    /// The area highlight table and profile gains, binding 46.
+    pub tables: Buffer,
     /// Spot light profiles, binding 45. They change with the project, as
     /// the atlas does, so they live here.
     pub profiles: crate::light_profiles::Profiles,
@@ -217,12 +219,11 @@ impl Atlas {
         let uniforms = (0..plan.slots())
             .map(|_| empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
             .collect();
-        // Whole, once, for the area highlight table and the profile gains
-        // at its end. Frames upload only the views they use.
+        // Frames upload only the views they use. The tables are written once.
         let profiles = crate::light_profiles::Profiles::new(d, project, tier);
-        let mut plan = plan;
-        plan.book.gains = profiles.gains();
         let book = upload(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::slice::from_ref(&*plan.book));
+        let tables = Tables { lobes: crate::shadows::lobe_cells(), gains: profiles.gains() };
+        let tables = upload(d, "lamp tables", w::BufferUsages::UNIFORM, std::slice::from_ref(&tables));
         let legacy_sources = empty(d, "local shadow plugin sources", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16 * crate::shadows::LEGACY);
         let blits = Blits::new(d);
         let legacy_group = (!plan.legacy.is_empty()).then(|| group(d, &blits.export, &[tex(1, &image.view), buf(2, &legacy_sources)]));
@@ -235,6 +236,7 @@ impl Atlas {
             legacy_sources,
             legacy_group,
             book,
+            tables,
             profiles,
             uniforms,
             plan,
@@ -245,7 +247,7 @@ impl Atlas {
         self.cache.as_ref().map_or(0, |_| self.image.bytes)
     }
     pub fn bytes(&self) -> usize {
-        self.image.bytes + self.cache_bytes() + self.legacy.bytes + BOOK_BYTES + self.uniforms.len() * std::mem::size_of::<Frame>() + self.profiles.bytes()
+        self.image.bytes + self.cache_bytes() + self.legacy.bytes + BOOK_BYTES + TABLE_BYTES + self.uniforms.len() * std::mem::size_of::<Frame>() + self.profiles.bytes()
     }
     pub fn bind(
         &self,
@@ -434,6 +436,7 @@ impl Atlas {
         info["staticBytes"] = json!(self.cache_bytes());
         info["pluginBytes"] = json!(self.legacy.bytes);
         info["bookBytes"] = json!(BOOK_BYTES);
+        info["tableBytes"] = json!(TABLE_BYTES);
         info["profiles"] = self.profiles.report();
         // The atlas and its static cache at the profile's largest edge,
         // plus every plugin layer at once.

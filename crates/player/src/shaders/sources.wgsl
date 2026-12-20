@@ -92,7 +92,7 @@ fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
     if projected{return shape;}
     // art::scene::Radiance::local's spot normalization, undone.
     let cone=min(2./(1.-(light.direction.w+light.cone.x)*.5),32.);
-    return shape*(lamp_book.gains[layer>>2u][layer&3]/cone);
+    return shape*(lamp_tables.gains[layer>>2u][layer&3]/cone);
 }
 fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd)*lamp_profile(light,wi);}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
@@ -102,10 +102,23 @@ fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
 // views, which shadows.rs fills each frame. The plugin ABI reads its own
 // fixed layers through oe_lamp_visibility instead.
 struct LampView { clip:mat4x4f, rect:vec4f, lens:vec4f } // atlas UV origin and size; tile texels, near, far, tan(half angle)
-// faces: a 16-bit view + 1 per lamp face. lobes: area.wgsl's highlight table.
-// gains: light profile layers' photometric gains (light_profiles.rs).
-struct LampBook { faces:array<vec4u,192>, views:array<LampView,512>, lobes:array<vec4u,576>, gains:array<vec4f,8> }
+// A view as the book holds it: shadows::View packs the tile's origin in
+// 16-texel steps and the base-two logarithms of the atlas and tile edges.
+struct LampEntry { clip:mat4x4f, tile:u32, near:f32, far:f32, tan:f32 }
+// faces: a 16-bit view + 1 per lamp face.
+struct LampBook { faces:array<vec4u,192>, views:array<LampEntry,512> }
 @group(0) @binding(44) var<uniform> lamp_book:LampBook;
+// lobes: area.wgsl's highlight table. gains: light profile layers'
+// photometric gains (light_profiles.rs). Written once.
+struct LampTables { lobes:array<vec4u,576>, gains:array<vec4f,8> }
+@group(0) @binding(46) var<uniform> lamp_tables:LampTables;
+// Powers of two scale exactly: the same rectangle shadows::View::rect gives.
+fn lamp_unpack(e:LampEntry)->LampView{
+    let size=f32(1u<<(e.tile>>28u));
+    let unit=bitcast<f32>((127u-((e.tile>>24u)&15u))<<23u);
+    let at=vec2f(f32((e.tile&0xfffu)<<4u),f32(((e.tile>>12u)&0xfffu)<<4u));
+    return LampView(e.clip,vec4f(at*unit,size*unit,size*unit),vec4f(size,e.near,e.far,e.tan));
+}
 const LOCAL_SOFT_BIT:u32=256u;
 const LOCAL_MAPS_BIT:u32=1024u;
 fn lamp_view(index:u32,face:u32)->u32{
@@ -214,7 +227,7 @@ fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool)->f32{
         let spot=light.cone.x>0.;
         let v=lamp_view(index,select(oe_shadow_face(ray),0u,spot));
         if v!=0u{
-            let view=lamp_book.views[v-1u];
+            let view=lamp_unpack(lamp_book.views[v-1u]);
             let direction=ray*inverseSqrt(max(1e-8,dot(ray,ray)));
             let axial=select(max(abs(ray.x),max(abs(ray.y),abs(ray.z))),dot(ray,light.direction.xyz),spot);
             let metre=2.*max(0.,axial)*view.lens.w/view.lens.x;

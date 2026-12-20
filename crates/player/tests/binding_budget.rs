@@ -147,3 +147,15 @@ fn every_entry_fits_the_portable_limits() {
         assert!(c.largest_uniform <= 65536, "{name}: {c:?}");
     }
 }
+
+/// Every pass that reads the lamp book also reads the lamp tables and the
+/// light profiles: render.rs binds the three together.
+#[test]
+fn lamp_book_tables_and_profiles_bind_together() {
+    for (name, (_, list)) in all() {
+        let has = |b: u32| list.iter().any(|(n, _)| *n == b);
+        if has(44) || has(45) || has(46) {
+            assert!(has(44) && has(45) && has(46), "{name}: {list:?}");
+        }
+    }
+}
