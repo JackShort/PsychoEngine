@@ -99,7 +99,19 @@ for(const [name,options] of [['plain',undefined],['auto',{output:'auto'}],['hdr'
      return data
    }
    const bare=await shot(hdr,false),menu=await shot(hdr,true)
-   runs[name]={output,sets,adapted,ui:{bare:bare.codes,menu:menu.codes,stack:menu.stack}}
+   // GPU time of the present pass and of the whole frame, the menu drawn.
+   const timing=await page.evaluate(async({grade})=>{
+     await draw({...base,grade},20)
+     r.timings()
+     await draw({...base,grade},240)
+     await draw({...base,grade},40)
+     // The report reads the latest row without taking it, so read it first.
+     const report=JSON.parse(r.report())
+     const t=Array.from(r.timings()),rows=[]
+     for(let k=0;k+12<=t.length;k+=12)if(Number.isFinite(t[k+1])&&t[k+1]>0)rows.push(t.slice(k,k+12))
+     return {rows,output:report.output,memoryEstimate:report.memoryEstimate}
+   },{grade:graded('film')})
+   runs[name]={output,sets,adapted,ui:{bare:bare.codes,menu:menu.codes,stack:menu.stack},timing}
    check.deepEqual(errors,[])
  },{root,client,content:client,width,height,options})
 }
@@ -165,6 +177,22 @@ check(summary.sets.filter(s=>s.curve!=='adapted').every(s=>s.shareAboveWhite>0),
   check(covered>500&&overMidtones>200,'too little UI to compare: '+JSON.stringify(summary.ui))
   check(worst<=2.01,'UI differs by '+worst+' codes over midtones')
   check.equal(boosted,0,'UI brighter than both SDR white and the scene beneath it')
+}
+// Cost: the surface's bytes and the present pass's GPU time in each mode.
+{
+  const median=v=>{const s=[...v].sort((a,b)=>a-b);return s.length?s[s.length>>1]:null}
+  summary.cost={}
+  for(const [name,run] of Object.entries(runs)){
+    const {rows,output}=run.timing
+    summary.cost[name]={measured:rows.length,frameMs:median(rows.map(t=>t[1])),presentMs:median(rows.map(t=>t[11])),
+      surfaceBytes:output.surfaceBytes,memoryEstimate:run.timing.memoryEstimate,reported:output.timing}
+  }
+  console.log('cost',JSON.stringify(summary.cost))
+  check.equal(summary.cost.plain.surfaceBytes,width*height*4)
+  check.equal(summary.cost.hdr.surfaceBytes,width*height*8)
+  // The surface is the platform's; the estimate covers the renderer's own memory.
+  check.equal(summary.cost.hdr.memoryEstimate,summary.cost.plain.memoryEstimate)
+  for(const c of Object.values(summary.cost))if(c.measured)check(c.reported.presentMs>0,'the report has no present timing: '+JSON.stringify(c.reported))
 }
 // What the host test predicts: the HDR frames' samples and presented values.
 await writeFile(path.join(dir,'display.json'),JSON.stringify({build:receipt.build,width,height,headroom,
