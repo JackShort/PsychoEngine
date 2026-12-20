@@ -4,7 +4,7 @@ A take may move between scenes, return to an earlier scene or restart a room. Us
 
 ## Inspect the cut
 
-Run [cinema-levels.psy](../examples/programs/cinema-levels.psy) through `script.run` with `build`, either `recording` or a named `take`, a `sequence` and a half-open `range`. It returns each change in the sampled camera path. The script follows the evidence pages from `sequence.sample` and verifies that no view rows are missing. In the long hold test it read 480 frames in three pages. Supply `revision` to evaluate the original sequence after a branch head changes.
+Run [cinema-levels.psy](../examples/programs/cinema-levels.psy) through `script.run` with `build`, either `recording` or a named `take`, a `sequence` and a half-open `range`. It returns each change in the sampled camera path. The script follows the result pages from `sequence.sample` and verifies that no view rows are missing. In the long hold test it read 480 frames in three pages. Supply `revision` to evaluate the original sequence after a branch head changes.
 
 ```js
 const sequence = {
@@ -56,25 +56,21 @@ Use a client exposing `filmLevelVersion() === 1` for multilevel takes. An older 
 
 ## Verification
 
-[Film worker 192 measurements](evidence/film-levels-192.json) include the build, take, renderer fingerprints, receipts, view clocks and per-frame mask counts. The test authoring script creates two rooms with different geometry using the same local object ID. It also moves a shared character's tag from 2002 to 2003.
+The test authoring script creates two rooms with different geometry using the same local object ID. It also moves a shared character's tag from 2002 to 2003.
 
-| Earlier film worker at tick 7 | Level-aware film worker at tick 7 |
-|---|---|
-| ![Wrong opening room with orange posts](evidence/film-levels-192-before.png) | ![Committed blue room with a sphere](evidence/film-levels-192-after.png) |
-
-Both images use the same build, take, player module, shot, camera and optical seed. The center changed from a box occupying 8,580 pixels to the intended sphere occupying 5,437 pixels. The earlier worker also treated the two mutually exclusive subjects as simultaneously visible in its bounds test and failed to match sealed triangle geometry. The new test checks 20 delivered frames and 22 views, including a restart, a return visit, reverse playback, a dissolve and an invalid focus target. Each center ID count matched the isolated visibility result for its level. The motion pass was zero across cuts.
+At tick 7 the earlier film worker drew the wrong opening room and the level-aware film worker drew the committed room. Both frames use the same build, take, player module, shot, camera and optical seed. The center changed from a box occupying 8,580 pixels to the intended sphere occupying 5,437 pixels. The earlier worker also treated the two mutually exclusive subjects as simultaneously visible in its bounds test and failed to match sealed triangle geometry. The new test checks 20 delivered frames and 22 views, including a restart, a return visit, reverse playback, a dissolve and an invalid focus target. Each center ID count matched the isolated visibility result for its level. The motion pass was zero across cuts.
 
 ```sh
 python3 -B tests/film-levels.py --engine target/release/engine --out target/room-proof
 ```
 
-A second check used a private copy of Witchlight build `864141c44e881b38530e` and its original `ascent` route. The game transferred to the summit on tick 301. Six 640 × 360 frames exercised wood → summit → wood, using the named head joint for focus. Geometry residency changed from 58 pages to 61 and back, with 32, 31 and 32 material layers. The visible character covered 7,363–8,110 pixels. The two evaluations of the same forest frame matched in every object-ID pixel. The private project retains the rendered media. The portable report contains numerical measurements only.
+A second check used a private copy of Witchlight build `864141c44e881b38530e` and its original `ascent` route. The game transferred to the summit on tick 301. Six 640 × 360 frames exercised wood → summit → wood, using the named head joint for focus. Geometry residency changed from 58 pages to 61 and back, with 32, 31 and 32 material layers. The visible character covered 7,363–8,110 pixels. The two evaluations of the same forest frame matched in every object-ID pixel. The private project retains the rendered media.
 
 For this second test, place a private project copy with that build in `OUT/project` and run the same test with `--out OUT --witchlight 864141c44e881b38530e`. Set `ENGINE_CINEMA_CLIENT` to the new player directory when using a build that predates this capability.
 
 ### Independent ledger check
 
-[The ledger regression](evidence/film-ledger.json) replays all 20 states of the synthetic two-room take against disposable copies of the stored visit list. The earlier verifier accepted incorrect room IDs, omitted restarts, extra visits and missing visit lists when tick digests still matched. The current verifier rejects all four changes plus an out-of-order visit. Both the original and restored copies pass. The room at tick 8 is still `azure`, and that restart must count as a fresh visit.
+The ledger regression replays all 20 states of the synthetic two-room take against disposable copies of the stored visit list. The earlier verifier accepted incorrect room IDs, omitted restarts, extra visits and missing visit lists when tick digests still matched. The current verifier rejects all four changes plus an out-of-order visit. Both the original and restored copies pass. The room at tick 8 is still `azure`, and that restart must count as a fresh visit.
 
 Use the following after completing the synthetic test. This path needs only the native worker. It creates a temporary project copy and leaves the original files intact.
 

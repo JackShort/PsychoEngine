@@ -43,4 +43,4 @@ cargo build --locked -p world --example trace
 python3 -B tests/plugin-subjects.py --engine target/release/engine --client target/client
 ```
 
-The two fixtures step through a duel with 24 controller actors and a walking scene with one. They check input, prior and current roots, publication, restore, a late guest failure, removal and a return to the original project tree. With `--client` the test also exports each game and compares every native ledger state with WebAssembly. [Observed results](evidence/composition/README.md) · [Guest source](../tests/fixtures/subjects.rs) · [Roster example](../tests/plugin_ensemble.py)
+The two fixtures step through a duel with 24 controller actors and a walking scene with one. They check input, prior and current roots, publication, restore, a late guest failure, removal and a return to the original project tree. With `--client` the test also exports each game and compares every native ledger state with WebAssembly. [Guest source](../tests/fixtures/subjects.rs) · [Roster example](../tests/plugin_ensemble.py)

@@ -113,4 +113,4 @@ cargo test -p player --lib materials::retain
 cargo test -p player --test material_detail
 ```
 
-The tests check slot layouts and byte caps, source resolution overrides, unchanged fallback tiles, masked mip preparation, transfer compatibility and sampled texture counts. The authorized glen sources and rendered evidence stay outside the source tree.
+The tests check slot layouts and byte caps, source resolution overrides, unchanged fallback tiles, masked mip preparation, transfer compatibility and sampled texture counts. The authorized glen sources and rendered captures stay outside the source tree.

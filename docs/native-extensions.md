@@ -107,7 +107,7 @@ return await call("native.verify",{
 })
 ```
 
-Cover each granted method with at least one case. The verifier executes two native passes with reset between calls and compares the canonical output words with the actual Wasm interpreter. The revision records the typed cases, results and fingerprint of the portable module, grants, manifest and any matching package pin. Matching tests establish agreement on those inputs only. Changing the module, lock, grants or contract invalidates that evidence.
+Cover each granted method with at least one case. The verifier executes two native passes with reset between calls and compares the canonical output words with the actual Wasm interpreter. The revision records the typed cases, results and fingerprint of the portable module, grants, manifest and any matching package pin. Matching tests establish agreement on those inputs only. Changing the module, lock, grants or contract invalidates that agreement.
 
 Use the portable plugin's own public name at runtime. Headless play and the browser execute the same Wasm module.
 

@@ -104,6 +104,6 @@ The render catalog stores `mesh_id` before relocating indices and animation keys
 
 ## Reproduce the checks
 
-The [host 171 result](evidence/model-mesh.json) covers 2,514 vertices across both streams. Maximum positional error was under 0.000000064 m at rest and 0.000000152 m while animated. The test checks a nested placement's asset and part keys, rig identity and all eight words of the cooked mesh ID through `plugin.animation.bind` and `plugin.animation.inspect`. It also rejects a different mesh's ID on that binding.
+The host 171 result covers 2,514 vertices across both streams. Maximum positional error was under 0.000000064 m at rest and 0.000000152 m while animated. The test checks a nested placement's asset and part keys, rig identity and all eight words of the cooked mesh ID through `plugin.animation.bind` and `plugin.animation.inspect`. It also rejects a different mesh's ID on that binding.
 
 Run `python3 tests/model_mesh.py --engine target/release/engine` against a built host. The test generates an original skinned glTF, reconstructs both levels from public pages, checks sampled and rest positions against the engine, compares all three transports and rejects stale cursors and pins. It uses a temporary project and requires no GPU. The filtered Rust suite `cargo test -p engine prep::mesh::tests` also covers duplicate bone names, seam preservation, cross-model range rejection, material remapping, byte limits and legacy metadata.

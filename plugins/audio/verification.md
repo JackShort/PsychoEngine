@@ -2,7 +2,7 @@
 
 ## Core 213 playback and editing
 
-The [six-stage result](../../docs/evidence/sdk213/g18.json) uses Audio 0.3.0 with a sealed macOS arm64 host and a WebGPU player. The recording came from an original instrument in a running, muted browser game. The edit produced a 48,000-frame loop from 60,000 frames at 48 kHz. Each live comparison recorded 128,160 frames. The edited capture changed, and restoring the source reproduced the first WAV byte for byte. Read-only and bad-checksum writes were denied. The sustained graph received two edits, with one start, one stop and no dropped events. The film and block comparisons measured zero sample error. These checks do not measure the output device.
+The six-stage result uses Audio 0.3.0 with a sealed macOS arm64 host and a WebGPU player. The recording came from an original instrument in a running, muted browser game. The edit produced a 48,000-frame loop from 60,000 frames at 48 kHz. Each live comparison recorded 128,160 frames. The edited capture changed, and restoring the source reproduced the first WAV byte for byte. Read-only and bad-checksum writes were denied. The sustained graph received two edits, with one start, one stop and no dropped events. The film and block comparisons measured zero sample error. These checks do not measure the output device.
 
 ## Click repair in Audio 0.3.0
 
@@ -159,5 +159,5 @@ The deterministic transport uses 48,000 frames per second. `requested` is the or
 Two further programs use the same installed release. Neither changes Audio 09.
 
 - [Loop selection](../../docs/audio-loops.md) matches a requested frame or beat period and compares the overlap, including opposite-polarity audio. [The native and live receipt](tests/review/loops/report.json) measures a 2.911 to 0.0035 dB reduction in 5 ms peak variation on the recorded instrument. The selected reader matched the two-beat score at unity rate.
-- [Graph substitution](../../docs/live-audio.md#evidence-for-sample-substitution) previews new revision-owned recordings on a live continuous or finite graph. The [development receipt](tests/review/graph/report.json) covers changed sample rates, two simultaneous substitutions, a sibling cue unaffected by the preview, refusal and exact restoration. These tests have separate host and browser fingerprints from the six-phase G18 qualification above.
+- [Graph substitution](../../docs/live-audio.md#sample-substitution-verification) previews new revision-owned recordings on a live continuous or finite graph. The [development receipt](tests/review/graph/report.json) covers changed sample rates, two simultaneous substitutions, a sibling cue unaffected by the preview, refusal and exact restoration. These tests have separate host and browser fingerprints from the six-phase G18 qualification above.
 

@@ -69,15 +69,15 @@ The estimate is for the center of a shutter. It does not predict motion blur, oc
 
 ## Verified shot
 
-The [recorded trial](evidence/film-focus-202.json) used native host 202, WebGPU player 200 and a blank game containing five simple objects. It checked CLI discovery, the MCP `sequence_sample` tool, a Psychoscript focus proposal, actual render schedules, a two-frame film and receipt metrics. These are development binaries. The native and MCP view reports agreed. Repeating the CPU checks in a second, newly created project returned the same projections, rack focus results and proposed tracks. The test reprojected three anchors through sixteen pairs of actual f/1.25 and f/16 pupil samples in a cropped, banked camera. Subtracting matching jitter samples recovered the predicted diameters within 0.00000001 px. A second calculation from sensor width agreed at all 108 anchor positions across 36 combinations of focal length, aperture and focus distance.
+The trial used native host 202, WebGPU player 200 and a blank game containing five simple objects. It checked CLI discovery, the MCP `sequence_sample` tool, a Psychoscript focus proposal, actual render schedules, a two-frame film and receipt metrics. These are development binaries. The native and MCP view reports agreed. Repeating the CPU checks in a second, newly created project returned the same projections, rack focus results and proposed tracks. The test reprojected three anchors through sixteen pairs of actual f/1.25 and f/16 pupil samples in a cropped, banked camera. Subtracting matching jitter samples recovered the predicted diameters within 0.00000001 px. A second calculation from sensor width agreed at all 108 anchor positions across 36 combinations of focal length, aperture and focus distance.
 
 At 256 × 160 with a 35 mm lens, all three anchors met a one-pixel criterion after the script set focus to 1.39535 m at f/5.372. Including their full boxes required 1.32673 m and f/5.704. In a separate focus pull from 0.75 to 3 m, both anchors reached 2.178 px at the reciprocal midpoint of 1.2 m. The report correctly found two violating frames at a 2.4 px threshold even when the request included a repeated frame and reversed the order.
 
-The following images use the same gate, eye, 35 mm focal length and f/1 aperture. The gate's front surface is 0.71 m away and the anchor is at 0.75 m. Both frames integrate sixteen pupil samples. The geometry passes use a single central sample.
+The following frames use the same gate, eye, 35 mm focal length and f/1 aperture. The gate's front surface is 0.71 m away and the anchor is at 0.75 m. Both frames integrate sixteen pupil samples. The geometry passes use a single central sample.
 
 | Focus on the front surface at 0.71 m | Focus beyond the gate at 9.9 m |
 | --- | --- |
-| ![Sharp red gate](evidence/film-focus-202-0.png) | ![Defocused red gate](evidence/film-focus-202-1.png) |
+| Sharp red gate | Defocused red gate |
 | Anchor diameter 0.654 px | Anchor diameter 10.735 px |
 | One partially covered row | Nine partially covered rows |
 

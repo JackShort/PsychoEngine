@@ -98,7 +98,7 @@ The 128-byte `Body` guest record and 32-byte `MassProperties` remain unchanged. 
 
 ## Reproduce the measurements
 
-The [recorded checks](evidence/mass-frames-188.json) use blank projects, public commands and the exported player. The [pair test](../tests/mass-pairs.py) constructs ten independent assemblies from two cuboids each. It computes the parallel-axis terms and diagonalizes the combined tensor outside the solver. All ten separate at tick 61 in free flight. Each child starts with its point velocity and the assembly spin. The test uses no compensating impulse. It compares both bodies' combined momentum and energy against tick 60, then restores tick 60 and replays through tick 68.
+The checks use blank projects, public commands and the exported player. The [pair test](../tests/mass-pairs.py) constructs ten independent assemblies from two cuboids each. It computes the parallel-axis terms and diagonalizes the combined tensor outside the solver. All ten separate at tick 61 in free flight. Each child starts with its point velocity and the assembly spin. The test uses no compensating impulse. It compares both bodies' combined momentum and energy against tick 60, then restores tick 60 and replays through tick 68.
 
 | Maximum absolute change | Diagonal control | Principal frame |
 | --- | ---: | ---: |

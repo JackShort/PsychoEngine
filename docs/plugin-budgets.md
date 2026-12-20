@@ -46,4 +46,4 @@ cargo build --locked -p world --example trace
 python3 -B tests/plugin-budgets.py --engine target/release/engine --client target/client
 ```
 
-The [fixture](../tests/plugin-budgets.py) composes nine synthetic packages with distinct executable digests. It checks over-reservation, publisher ceilings, unknown entries, overrun during the last guest's hook, state rollback, project rollback, independent release hashes, export, deterministic replay and removal. The fixture is independent of the nine first-party implementations. See the [seven-package and nine-guest measurements](evidence/composition/README.md) for the reservations, refusal cases and portable replay results.
+The [fixture](../tests/plugin-budgets.py) composes nine synthetic packages with distinct executable digests. It checks over-reservation, publisher ceilings, unknown entries, overrun during the last guest's hook, state rollback, project rollback, independent release hashes, export, deterministic replay and removal. The fixture is independent of the nine first-party implementations.

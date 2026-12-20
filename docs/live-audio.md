@@ -123,7 +123,7 @@ For the A/B program supply `attachment`, `cue`, `graph`, `sampleBindings`, `fram
 Use one of `cue`, `parameter` or `stop` per row. Include `value` for a parameter. Schedule at most 64 ordered triggers. A WAV row can use `repeat` from 1 to 8. Repetition uses source frames, source rate and pitch. Each repeat starts at `offset + round(index × frames × outputRate / (sourceRate × pitch))`. The engine computes absolute boundaries, avoiding cumulative rounding. Preview PCM16 keeps the original source rate and must fit the 24 MiB bank alongside files held for restoration. The receipt reports `preview.decodedFrames` and `preview.rate`. The 64-event limit includes expanded repeats. Allow at least 15 ms before the first scheduled trigger. A control directed at a running graph can affect other voices using the same parameter.
 
 
-## Evidence
+## Captured artifacts
 
 A successful observation retains three private artifacts. Read them by `id` through `artifact.read` in chunks up to 262,144 bytes. Verify `metadata.sha256`.
 
@@ -156,7 +156,7 @@ During a moving-camera take, inspect `diagnostics` before deciding which command
 
 The worklet posts status at about 10 Hz. Adjacent snapshots can include a command just outside a short tap. Read the actual `range`, `complete`, `droppedRanges` and `diagnostics.captureDiscontinuity` for tap continuity. A worklet can finish an interval before the context publishes the final clock value. The observer waits up to 100 ms for a real closing timestamp and keeps the original sample range. If `clockBracketed` is false, the timestamps alone do not substantiate that interval.
 
-For example, `lateListenerCommands:1` with `lateTransportCommands:0` means one pose reached the worklet late. It gives no evidence of a missed cue. [The continuous stream guide](continuous-audio.md#clock-diagnostics) explains the lead and timing units.
+For example, `lateListenerCommands:1` with `lateTransportCommands:0` means one pose reached the worklet late. It does not indicate a missed cue. [The continuous stream guide](continuous-audio.md#clock-diagnostics) explains the lead and timing units.
 
 ## Verified scope
 
@@ -164,18 +164,18 @@ For example, `lateListenerCommands:1` with `lateTransportCommands:0` means one p
 python3 -B tests/live-audio.py --engine target/release/engine --client target/client --browser
 ```
 
-The [182 run](evidence/live-audio-182.json) authored a fresh game through public commands, including MCP. Nine complete 48 kHz live taps covered two synthesized test WAVs, substitution and restore, continuous parameter edits, simultaneous sample and graph voices, a graph revision, an absolute post-limiter interval and two keyboard-driven captures of the same sustained voice. The restored PCM16 hash matched the original. Read-only access, a wrong digest, an invalid control and restoration by the wrong attachment were rejected. The original export contained no development audio hook.
+The 182 run authored a fresh game through public commands, including MCP. Nine complete 48 kHz live taps covered two synthesized test WAVs, substitution and restore, continuous parameter edits, simultaneous sample and graph voices, a graph revision, an absolute post-limiter interval and two keyboard-driven captures of the same sustained voice. The restored PCM16 hash matched the original. Read-only access, a wrong digest, an invalid control and restoration by the wrong attachment were rejected. The original export contained no development audio hook.
 
 A separate private regression in [live-game-loop.py](../tests/live-game-loop.py) used an authorized recorded game source and a loop repair. Three complete stereo takes of 127,200 frames each were observed at 48 kHz. Restoring the original cue reproduced the first playable PCM16 hash. The tested repair lowered the measured source seam residual from 0.01144 to 0.000244. Its licensed media, project and capture artifacts stay private.
 
-The 182 charts use machine-readable axes. The newer source also prints calibrated labels around the same sample-bearing pixels. The rendering test uses a synthesized antiphase signal to guard against accidental mono cancellation in the spectrum.
+Charts use machine-readable axes. Source newer than 182 also prints calibrated labels around the same sample-bearing pixels. The rendering test uses a synthesized antiphase signal to guard against accidental mono cancellation in the spectrum.
 
 
-The [187 timing checks](evidence/audio-clock-187.json) cover a 103,200-frame score and three 20,640-frame acoustic probes in a muted local browser. All four captures had positive listener lead and zero late transport or listener commands. A separate 44.1 kHz fixture deliberately submitted one stale pose and one stale edit. The counters advanced independently and their sum was two. A first attempt at the nine-tap synthetic test exposed an interrupted absolute master range missing 5,824 frames. A fresh run captured all nine complete ranges. Neither clock diagnostics nor a successful tap establish physical output quality.
+The 187 timing checks cover a 103,200-frame score and three 20,640-frame acoustic probes in a muted local browser. All four captures had positive listener lead and zero late transport or listener commands. A separate 44.1 kHz fixture deliberately submitted one stale pose and one stale edit. The counters advanced independently and their sum was two. A first attempt at the nine-tap synthetic test exposed an interrupted absolute master range missing 5,824 frames. A fresh run captured all nine complete ranges. Neither clock diagnostics nor a successful tap establish physical output quality.
 
-### Evidence for sample substitution
+### Sample substitution verification
 
-The [sample substitution test](../plugins/audio/tests/kit/graph.py) uses the unmodified Audio 09 package in a blank game. The [development receipt](../plugins/audio/tests/review/graph/report.json) identifies the debug host, player 193, graph module and private harness. The first cold debug build exceeded the fixture's five-minute wait during player compression. The successful trial used the engine's byte-verified generic player transfer cache from a 193 build. It completed eight direct captures on their first attempts and a further three captures through Psychoscript. The proof does not certify a sealed SDK or physical output.
+The [sample substitution test](../plugins/audio/tests/kit/graph.py) uses the unmodified Audio 09 package in a blank game. The first cold debug build exceeded the fixture's five-minute wait during player compression. The successful trial used the engine's byte-verified generic player transfer cache from a 193 build. It completed eight direct captures on their first attempts and a further three captures through Psychoscript. The proof does not certify a sealed SDK or physical output.
 
 A continuous reader looped the [smooth version](../plugins/audio/tests/review/graph/before.wav). After launch the test imported the [selected edit](../plugins/audio/tests/review/loops/selected-result.wav) from the loop kit and previewed that recording on the same reader. The [preview](../plugins/audio/tests/review/graph/selected.wav) reduced the last 80 ms peak range from 2.911 to 0.0035 dB on 5 ms windows. The [restored recording](../plugins/audio/tests/review/graph/restored.wav) matched the initial PCM exactly. Both versions repeated after 48,000 samples.
 
