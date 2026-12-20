@@ -291,7 +291,7 @@ pub fn launch(args: &mut Vec<String>) -> Result<Option<Value>> {
         let prefix = env::var_os("PSYCHOENGINE_HOME")
             .map(PathBuf::from)
             .context("missing launcher")?;
-        let current = env!("CARGO_PKG_VERSION");
+        let current = engine::VERSION;
         ensure!(
             env::var("PSYCHOENGINE_DISPATCH").as_deref() == Ok(current)
                 && installation(&prefix, current)?.canonicalize()? == root.canonicalize()?,
@@ -332,7 +332,7 @@ pub fn launch(args: &mut Vec<String>) -> Result<Option<Value>> {
                 .env("ENGINE_STATE", &state)
                 .env("PSYCHOENGINE_HOME", prefix)
                 .env("PSYCHOENGINE_SELECTED", &current)
-                .env("PSYCHOENGINE_BOOTSTRAP", env!("CARGO_PKG_VERSION"))
+                .env("PSYCHOENGINE_BOOTSTRAP", engine::VERSION)
                 .env("PSYCHOENGINE_DISPATCH", &current)
                 .env("PSYCHOENGINE_DISPATCH_SHA256", digest);
             unix_tools(&mut cmd, args);
@@ -376,8 +376,8 @@ pub fn launch(args: &mut Vec<String>) -> Result<Option<Value>> {
         .env("PSYCHOENGINE_HOME", prefix)
         .env("PSYCHOENGINE_SELECTED", &selected);
     if !delegated {
-        cmd.env("PSYCHOENGINE_BOOTSTRAP", env!("CARGO_PKG_VERSION"))
-            .env("PSYCHOENGINE_DISPATCH", env!("CARGO_PKG_VERSION"))
+        cmd.env("PSYCHOENGINE_BOOTSTRAP", engine::VERSION)
+            .env("PSYCHOENGINE_DISPATCH", engine::VERSION)
             .env_remove("PSYCHOENGINE_DISPATCH_SHA256");
         unix_tools(&mut cmd, args);
     }
@@ -475,7 +475,7 @@ pub fn doctor() -> Result<Value> {
     if !skill.exists() && !packaged {
         skill = home.join("crates/engine/skills/psychoengine/SKILL.md")
     }
-    let version = env!("CARGO_PKG_VERSION");
+    let version = engine::VERSION;
     let inventory = if packaged {
         verify_directory(&home, version)?
     } else {
@@ -577,7 +577,167 @@ fn newest_source_in(root: &Path, dir: &Path, best: &mut Option<(std::time::Syste
     }
 }
 
+fn newest_plugin_source(
+    plugin_dir: &Path,
+    dir: &Path,
+    include_manifest: bool,
+    best: &mut Option<std::time::SystemTime>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = path.strip_prefix(plugin_dir).unwrap_or(&path);
+        let first = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("");
+        if meta.is_dir() {
+            if matches!(
+                entry.file_name().to_str(),
+                Some("target" | "__pycache__" | ".git")
+            ) || first == "bin"
+            {
+                continue;
+            }
+            newest_plugin_source(plugin_dir, &path, include_manifest, best);
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if first == "lib" && (name.ends_with(".wasm") || name.ends_with(".wgsl")) {
+            continue;
+        }
+        let tracked = if name == "plugin.json" {
+            include_manifest
+        } else {
+            matches!(
+                name,
+                "Cargo.toml" | "README.md" | "LICENSE" | "THIRD-PARTY-NOTICES.txt"
+            ) || name.ends_with(".rs")
+                || name.ends_with(".c")
+                || name.ends_with(".h")
+                || name.ends_with(".wgsl")
+                || name.ends_with(".wat")
+                || name.ends_with(".py")
+                || name.ends_with(".psy")
+                || (matches!(first, "tests" | "cook") && name.ends_with(".json"))
+        };
+        if !tracked {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified()
+            && best.is_none_or(|prev| mtime > prev)
+        {
+            *best = Some(mtime);
+        }
+    }
+}
+
+fn oldest_plugin_wasm(plugin_dir: &Path) -> Option<std::time::SystemTime> {
+    let mut oldest: Option<std::time::SystemTime> = None;
+    for sub in ["lib", "bin"] {
+        let folder = plugin_dir.join(sub);
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wasm") {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_file()
+                && let Ok(mtime) = meta.modified()
+                && oldest.is_none_or(|prev| mtime < prev)
+            {
+                oldest = Some(mtime);
+            }
+        }
+    }
+    oldest
+}
+
+fn plugin_missing_wasm(plugin_dir: &Path) -> bool {
+    let Ok(raw) = fs::read(plugin_dir.join("plugin.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    manifest
+        .pointer("/wasm/entry")
+        .and_then(Value::as_str)
+        .is_some_and(|entry| entry.ends_with(".wasm") && !plugin_dir.join(entry).is_file())
+}
+
+fn checkout_plugins_staleness(home: &Path, official_index_sha: &str) -> (bool, Vec<String>, bool) {
+    let root_index = home.join("index.json");
+    let staged_index = home.join("target/plugins/index.json");
+    let index_mtime = [&staged_index, &root_index]
+        .into_iter()
+        .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+        .max();
+    let official_pin_stale = root_index.is_file()
+        && file_sha(&root_index).is_ok_and(|digest| digest != official_index_sha);
+    let mut stale = Vec::new();
+    let plugins_dir = home.join("plugins");
+    if let Ok(entries) = fs::read_dir(&plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            if !fs::symlink_metadata(path.join("plugin.json")).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if plugin_missing_wasm(&path) {
+                stale.push(id);
+                continue;
+            }
+            if let Some(wasm_mtime) = oldest_plugin_wasm(&path) {
+                let mut newest_code = None;
+                newest_plugin_source(&path, &path, false, &mut newest_code);
+                if newest_code.is_some_and(|src| src > wasm_mtime) {
+                    stale.push(id);
+                    continue;
+                }
+            }
+            let mut newest_any = None;
+            newest_plugin_source(&path, &path, true, &mut newest_any);
+            if newest_any.is_some_and(|src| index_mtime.is_none_or(|idx| src > idx)) {
+                stale.push(id);
+            }
+        }
+    }
+    stale.sort();
+    let plugins_stale = !stale.is_empty() || official_pin_stale;
+    (plugins_stale, stale, official_pin_stale)
+}
+
 fn checkout_freshness(home: &Path, binary: &Path, player: &Path) -> Value {
+    checkout_freshness_with_official(home, binary, player, engine::packages::OFFICIAL.sha256)
+}
+
+fn checkout_freshness_with_official(
+    home: &Path,
+    binary: &Path,
+    player: &Path,
+    official_index_sha: &str,
+) -> Value {
     let mut all_newest = None;
     for top in ["Cargo.toml", "Cargo.lock"] {
         let p = home.join(top);
@@ -608,16 +768,33 @@ fn checkout_freshness(home: &Path, binary: &Path, player: &Path) -> Value {
         (None, Some(_)) => true,
         _ => false,
     };
+    let (plugins_stale, stale_plugins, official_pin_stale) =
+        checkout_plugins_staleness(home, official_index_sha);
     let mut info = json!({
         "binary": binary,
         "binaryStale": binary_stale,
         "playerStale": player_stale,
+        "pluginsStale": plugins_stale,
+        "stalePlugins": stale_plugins,
+        "officialPinStale": official_pin_stale,
     });
     if let Some((_, rel)) = all_newest {
         info["newestSource"] = json!(rel);
     }
-    if binary_stale || player_stale {
+    if (binary_stale || player_stale) && !stale_plugins.is_empty() {
+        info["action"] = json!(
+            "Run ./scripts/build.sh --plugins to rebuild the checkout CLI, Wasm player, and stale local plugins"
+        );
+    } else if binary_stale || player_stale {
         info["action"] = json!("Run ./scripts/build.sh to rebuild the checkout CLI and Wasm player");
+    } else if !stale_plugins.is_empty() {
+        info["action"] = json!(
+            "Run ./scripts/build.sh --plugins to rebuild and re-stage stale local plugins (or ./scripts/release.sh plugins to publish)"
+        );
+    } else if official_pin_stale {
+        info["action"] = json!(
+            "Checkout index.json differs from catalog::OFFICIAL; run ./scripts/release.sh plugins to publish and update the pin"
+        );
     }
     info
 }
@@ -706,7 +883,7 @@ fn rollback(prefix: &Path, expected: &str) -> Result<Value> {
 
 fn install(prefix: &Path, release: &str) -> Result<Value> {
     let home = pack::root();
-    verify_directory(&home, env!("CARGO_PKG_VERSION"))?;
+    verify_directory(&home, engine::VERSION)?;
     #[cfg(unix)]
     let mut command = {
         let mut c = Command::new("/bin/sh");
@@ -770,7 +947,7 @@ pub fn run(args: &[String]) -> Result<Option<Value>> {
             info
         }
         "version" => {
-            json!({"name":"PsychoEngine","version":env!("CARGO_PKG_VERSION"),"engine":env!("CARGO_PKG_VERSION"),"dispatcherProtocol":1,
+            json!({"name":"PsychoEngine","version":engine::VERSION,"engine":engine::VERSION,"dispatcherProtocol":1,
             "api":world::ENGINE_API,"schema":&*engine::registry::DIGEST})
         }
         "skill" => {
@@ -784,7 +961,7 @@ pub fn run(args: &[String]) -> Result<Option<Value>> {
         "install" => install(&managed()?, &version(values[0])?)?,
         "update" => install(&managed()?, "latest")?,
         "versions" => installed(&managed()?)?,
-        "rollback" => rollback(&managed()?, env!("CARGO_PKG_VERSION"))?,
+        "rollback" => rollback(&managed()?, engine::VERSION)?,
         "pin" | "unpin" => {
             let prefix = managed()?;
             let project =
@@ -918,6 +1095,79 @@ mod tests {
         assert_eq!(stale["playerStale"], false);
         assert_eq!(stale["newestSource"], "crates/engine/src/lib.rs");
         assert!(stale["action"].as_str().unwrap().contains("scripts/build.sh"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_freshness_detects_stale_plugins_and_official_pin_drift() {
+        let dir = env::temp_dir().join(format!(
+            "pe-plugin-freshness-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("crates/engine/src")).unwrap();
+        fs::create_dir_all(dir.join("crates/player/src")).unwrap();
+        fs::create_dir_all(dir.join("plugins/demo/src")).unwrap();
+        fs::create_dir_all(dir.join("plugins/demo/lib")).unwrap();
+        fs::write(dir.join("crates/engine/src/lib.rs"), "// e").unwrap();
+        fs::write(dir.join("crates/player/src/lib.rs"), "// p").unwrap();
+        let plugin_src = dir.join("plugins/demo/src/lib.rs");
+        let plugin_manifest = dir.join("plugins/demo/plugin.json");
+        let plugin_wasm = dir.join("plugins/demo/lib/demo.wasm");
+        fs::write(&plugin_src, "// plugin v1").unwrap();
+        fs::write(
+            &plugin_manifest,
+            r#"{"id":"demo","version":"0.1.0","wasm":{"entry":"lib/demo.wasm"}}"#,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let bin = dir.join("engine");
+        let wasm = dir.join("player_bg.wasm");
+        let index = dir.join("index.json");
+        fs::write(&bin, "bin").unwrap();
+        fs::write(&wasm, "wasm").unwrap();
+        fs::write(&plugin_wasm, "\0asm").unwrap();
+        fs::write(&index, "{\"packages\":[],\"schema\":1}\n").unwrap();
+        let official_sha = file_sha(&index).unwrap();
+
+        // Everything fresh and index matches OFFICIAL -> not stale.
+        let fresh = checkout_freshness_with_official(&dir, &bin, &wasm, &official_sha);
+        assert_eq!(fresh["pluginsStale"], false);
+        assert_eq!(fresh["stalePlugins"], json!([]));
+        assert_eq!(fresh["officialPinStale"], false);
+        assert!(fresh.get("action").is_none());
+
+        // Edit plugin source after wasm + index -> pluginsStale true with ["demo"].
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&plugin_src, "// plugin v2").unwrap();
+        let stale = checkout_freshness_with_official(&dir, &bin, &wasm, &official_sha);
+        assert_eq!(stale["pluginsStale"], true);
+        assert_eq!(stale["stalePlugins"], json!(["demo"]));
+        assert_eq!(stale["officialPinStale"], false);
+        assert!(stale["action"].as_str().unwrap().contains("build.sh --plugins"));
+
+        // Rebuilding plugin wasm + staging target/plugins/index.json clears staleness.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&plugin_wasm, "\0asm-v2").unwrap();
+        fs::create_dir_all(dir.join("target/plugins")).unwrap();
+        fs::write(dir.join("target/plugins/index.json"), "{\"packages\":[],\"schema\":1}\n")
+            .unwrap();
+        let rebuilt = checkout_freshness_with_official(&dir, &bin, &wasm, &official_sha);
+        assert_eq!(rebuilt["pluginsStale"], false);
+        assert_eq!(rebuilt["stalePlugins"], json!([]));
+        assert!(rebuilt.get("action").is_none());
+
+        // Modifying index.json relative to catalog::OFFICIAL triggers officialPinStale + pluginsStale.
+        fs::write(&index, "{\"packages\":[{\"id\":\"demo\"}],\"schema\":1}\n").unwrap();
+        let drifted = checkout_freshness_with_official(&dir, &bin, &wasm, &official_sha);
+        assert_eq!(drifted["pluginsStale"], true);
+        assert_eq!(drifted["officialPinStale"], true);
+        assert!(drifted["action"].as_str().unwrap().contains("release.sh plugins"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

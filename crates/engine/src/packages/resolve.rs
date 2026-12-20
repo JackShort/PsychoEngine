@@ -146,9 +146,9 @@ pub fn validate_lock(lock: &Lock) -> Result<()> {
         checksum(&pin.sha256)?;
         if let Some(source) = &pin.source {
             ensure!(
-                source.valid(&pin.sha256) && matching(env!("CARGO_PKG_VERSION"), &source.engine)?,
+                source.valid(&pin.sha256) && matching(crate::VERSION, &source.engine)?,
                 "incompatible engine {} or invalid source for {id} ({})",
-                env!("CARGO_PKG_VERSION"),
+                crate::VERSION,
                 source.engine
             );
         }
@@ -188,22 +188,129 @@ pub fn closure(lock: &Lock, id: &str) -> Result<Lock> {
     Ok(out)
 }
 impl Pool {
-    pub fn registry(vault: &Vault, only: Option<&str>) -> Result<Self> {
+    pub fn for_request(
+        vault: &Vault,
+        service: &Service,
+        a: &Value,
+        carry: Option<&Lock>,
+    ) -> Result<Self> {
+        let checkout = catalog::checkout_root(service);
+        Self::for_request_in(vault, a, carry, checkout.as_deref())
+    }
+    pub(crate) fn for_request_in(
+        vault: &Vault,
+        a: &Value,
+        carry: Option<&Lock>,
+        checkout: Option<&Path>,
+    ) -> Result<Self> {
         let mut p = Self::default();
-        let names = match only {
-            Some(key) => vec![name(key)?.to_owned()],
-            None => vault.names()?,
-        };
+        if let Some(lock) = carry {
+            p.carry(vault, lock)?;
+        }
+        let want_local = a.flag("local");
+        let explicit = a.opt("registry");
+        if want_local {
+            ensure!(
+                explicit.is_none_or(|r| r == catalog::CHECKOUT_ID),
+                "omit registry or specify registry:'checkout' with local:true"
+            );
+            let root = checkout
+                .context("local:true requires running from a PsychoEngine source checkout")?;
+            let (meta, digest, index) = catalog::checkout_snapshot_from(vault, root)?;
+            p.insert_checkout(&meta, &digest, index)?;
+            return Ok(p);
+        }
+        if explicit == Some(catalog::CHECKOUT_ID) {
+            if let Some(root) = checkout {
+                let (meta, digest, index) = catalog::checkout_snapshot_from(vault, root)?;
+                p.insert_checkout(&meta, &digest, index)?;
+                return Ok(p);
+            }
+            if let Some((meta, digest, index)) = vault.read_registry(catalog::CHECKOUT_ID)? {
+                p.insert_registry(catalog::CHECKOUT_ID, &meta, &digest, index)?;
+                return Ok(p);
+            }
+            bail!("checkout registry requires running from a PsychoEngine source checkout");
+        }
+        if let Some(only) = explicit {
+            let key = name(only)?;
+            let (meta, digest, index) = vault
+                .read_registry(key)?
+                .with_context(|| format!("unknown registry {key}"))?;
+            p.insert_registry(key, &meta, &digest, index)?;
+            return Ok(p);
+        }
+        // In a source checkout without custom user registries (only empty / official / checkout),
+        // auto-prefer local checkout plugins so `./pe plugin install <id>` and `update` pick
+        // local checkout versions without manual paths or hitting an older GitHub commit.
+        // Passing `--registry official` still selects the exact pinned GitHub snapshot.
+        let names = vault.names()?;
+        let only_default_registries = names
+            .iter()
+            .all(|n| n == catalog::OFFICIAL.id || n == catalog::CHECKOUT_ID);
+        if only_default_registries && let Some(root) = checkout {
+            let (meta, digest, index) = catalog::checkout_snapshot_from(vault, root)?;
+            let checkout_ids: Set<String> =
+                index.packages.iter().map(|r| r.id.clone()).collect();
+            p.insert_checkout(&meta, &digest, index)?;
+            if names.iter().any(|n| n == catalog::OFFICIAL.id)
+                && let Some((ometa, odigest, oindex)) = vault.read_registry(catalog::OFFICIAL.id)?
+            {
+                for r in oindex.packages {
+                    let pinned_to_official = carry.is_some_and(|lock| {
+                        lock.get(&r.id)
+                            .is_some_and(|pin| pin.registry == catalog::OFFICIAL.id)
+                    });
+                    if !checkout_ids.contains(&r.id) || pinned_to_official {
+                        let source = origin(&r, Some((&ometa, &odigest)))?;
+                        p.insert(catalog::OFFICIAL.id, r, Some(source), false)?;
+                    }
+                }
+            }
+            return Ok(p);
+        }
         for id in names {
             let (meta, digest, index) = vault
                 .read_registry(&id)?
                 .with_context(|| format!("unknown registry {id}"))?;
-            for r in index.packages {
-                let source = origin(&r, Some((&meta, &digest)))?;
-                p.insert(&id, r, Some(source), false)?;
-            }
+            p.insert_registry(&id, &meta, &digest, index)?;
         }
         Ok(p)
+    }
+    fn insert_registry(
+        &mut self,
+        id: &str,
+        meta: &Value,
+        digest: &str,
+        index: catalog::Index,
+    ) -> Result<()> {
+        for r in index.packages {
+            let source = origin(&r, Some((meta, digest)))?;
+            self.insert(id, r, Some(source), false)?;
+        }
+        Ok(())
+    }
+    fn insert_checkout(
+        &mut self,
+        meta: &Value,
+        digest: &str,
+        index: catalog::Index,
+    ) -> Result<()> {
+        for r in index.packages {
+            let source = origin(&r, Some((meta, digest)))?;
+            let pinned_diff = self.items.get(&r.id).is_some_and(|list| {
+                list.iter().any(|v| {
+                    v.registry == catalog::CHECKOUT_ID
+                        && v.release.version == r.version
+                        && v.release != r
+                })
+            });
+            if pinned_diff {
+                continue;
+            }
+            self.insert(catalog::CHECKOUT_ID, r, Some(source), false)?;
+        }
+        Ok(())
     }
     pub fn add(&mut self, registry: &str, r: Release) -> Result<()> {
         let source = origin(&r, None)?;
@@ -406,7 +513,7 @@ impl Pool {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(" AND "),
-                env!("CARGO_PKG_VERSION")
+                crate::VERSION
             );
             return Ok(None);
         }

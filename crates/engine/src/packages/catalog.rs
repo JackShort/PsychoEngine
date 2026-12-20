@@ -29,7 +29,43 @@ pub const OFFICIAL: PinnedRegistry<'static> = PinnedRegistry {
     prefix: "",
 };
 
+pub const CHECKOUT_ID: &str = "checkout";
+
 const OFFICIAL_CONFLICTS: &[&str] = &["source", "commit", "sha256", "prefix", "layout"];
+const LOCAL_CONFLICTS: &[&str] = &[
+    "source", "commit", "sha256", "prefix", "layout", "online", "mirror",
+];
+
+/// Detect a PsychoEngine source checkout (matching `pe doctor`'s checkout mode)
+/// that contains at least one installable first-party plugin manifest under `plugins/`.
+pub fn checkout_root_in(home: &Path, service: &Service) -> Option<PathBuf> {
+    if home.join("distribution.json").is_file() || home.join("sdk.json").is_file() {
+        return None;
+    }
+    if !home.join("Cargo.toml").is_file() || !home.join("plugins").is_dir() {
+        return None;
+    }
+    let scoped = service.path(home).ok()?;
+    let plugins_dir = scoped.join("plugins");
+    let has_manifest = fs::read_dir(&plugins_dir).ok()?.flatten().any(|entry| {
+        entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+            && fs::symlink_metadata(entry.path().join("plugin.json")).is_ok_and(|m| m.is_file())
+    });
+    has_manifest.then_some(scoped)
+}
+
+pub fn checkout_root(service: &Service) -> Option<PathBuf> {
+    checkout_root_in(&crate::pack::root(), service)
+}
+
+pub(crate) fn checkout_snapshot_from(vault: &Vault, root: &Path) -> Result<(Value, String, Index)> {
+    let index = local(vault, root, "sources", None)?;
+    let digest = sha(&index.bytes()?);
+    let provenance = json!({"kind":"directory","sourceId":world::fingerprint(&root.to_path_buf())});
+    Ok((provenance, digest, index))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +245,29 @@ pub(crate) fn add_with(
     official: PinnedRegistry<'_>,
 ) -> Result<Value> {
     let official_mode = a.flag("official");
+    let local_mode = a.flag("local");
+    ensure!(
+        !(official_mode && local_mode),
+        "choose either official:true or local:true, not both"
+    );
+    if local_mode {
+        for field in LOCAL_CONFLICTS {
+            ensure!(
+                a.get(field).is_none(),
+                "local:true registers the active source checkout; omit {field}"
+            );
+        }
+        let id = if a.get("id").is_none() {
+            CHECKOUT_ID
+        } else {
+            name(a.text("id")?)?
+        };
+        ensure!(id != "local", "local is reserved for direct packages");
+        let root = checkout_root(service)
+            .context("local:true requires running from a PsychoEngine source checkout")?;
+        let (provenance, _digest, snapshot) = checkout_snapshot_from(vault, &root)?;
+        return vault.registry(id, &provenance, &snapshot, a);
+    }
     if official_mode {
         for field in OFFICIAL_CONFLICTS {
             ensure!(
