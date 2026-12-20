@@ -42,6 +42,7 @@ pub fn build(v: &Visual) -> Result<Imported, String> {
         "cylinder" | "cone" | "tube" | "torus" | "sphere" | "capsule" => lathe(dst, v),
         other => return Err(format!("unsupported primitive {other}")),
     }
+    super::tangent::generate(&mut dst.vertices, &dst.indices);
     out.model.source = v.kind.clone();
     out.model.pieces.push(Piece::measure(dst, 0)?);
     Ok(out)

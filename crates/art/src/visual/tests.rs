@@ -95,7 +95,7 @@ fn morph_shape_packet_is_optional_validated_and_quantized() {
         .stream;
     let mut bytes = Vec::new();
     g.write(&mut bytes);
-    assert_eq!(&bytes[..4], b"VIZ1");
+    assert_eq!(&bytes[..4], b"VIZ3");
     assert!(Stream::read(&bytes).unwrap().deltas.is_empty());
     let displacement = vec3(-2.3, 0.01, 0.7);
     let normal = vec3(0.38, -1.6, 0.);
@@ -107,7 +107,7 @@ fn morph_shape_packet_is_optional_validated_and_quantized() {
     g.deltas = vec![delta; g.vertices.len()];
     bytes.clear();
     g.write(&mut bytes);
-    assert_eq!(&bytes[..4], b"VIZ2");
+    assert_eq!(&bytes[..4], b"VIZ4");
     assert_eq!(bytes.len(), g.byte_len());
     assert_eq!(Stream::read(&bytes).unwrap().deltas, g.deltas);
     assert!(Stream::read(&bytes[..bytes.len() - 1]).is_err());
@@ -203,8 +203,17 @@ fn packets_are_bounded_and_require_exact_index_and_joint_coverage() {
     let g = &mut asset.stream;
     let mut bytes = vec![];
     g.write(&mut bytes);
-    assert_eq!(std::mem::size_of::<ModelVertex>(), 40);
+    assert_eq!(std::mem::size_of::<ModelVertex>(), 44);
     assert_eq!(g.byte_len(), bytes.len());
+    // A stream written before tangents reads with none, the rest unchanged.
+    let mut legacy = bytes[..16].to_vec();
+    legacy[..4].copy_from_slice(b"VIZ1");
+    for v in &g.vertices {
+        legacy.extend_from_slice(&bytemuck::bytes_of(v)[..40]);
+    }
+    legacy.extend_from_slice(&bytes[16 + 44 * g.vertices.len()..]);
+    let old = Stream::read(&legacy).unwrap();
+    assert!(old.vertices.iter().zip(&g.vertices).all(|(a, b)| a.tangent == [0; 4] && a.pos == b.pos && a.weights == b.weights && a.uv == b.uv));
     assert_eq!(Stream::read(&bytes).unwrap().indices, g.indices);
     assert!(Stream::read(&bytes[..bytes.len() - 1]).is_err());
     bytes.extend([0]);
