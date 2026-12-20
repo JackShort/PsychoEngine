@@ -120,6 +120,7 @@ A sound behind geometry is quieter and duller. Each obstacle between the listene
 | `budget` | 96 | Rays per simulation tick shared by every voice. |
 | `smoothMs` | 90 | Time constant of the glide toward a new measurement. |
 | `layer`, `mask` | all | Collision filter of the rays. |
+| `diffraction` | off | `{enabled, margin, maxDetour, maxEdges}`. When `enabled: true`, estimates bent paths around blocking colliders' silhouette edges when direct sight is occluded and no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). |
 
 A body is one obstacle however thick it is. Sensors never block.
 
@@ -128,10 +129,10 @@ A body is one obstacle however thick it is. Sensors never block.
 The mixer does not touch the physics world. Obstruction reaches it as `mix.acoustics` rows, so a mix stays a pure function of its request.
 
 ```json
-{"voice": "siren-1", "tick": 12, "transmission": 0.08, "lowpass": 700, "portalTransmission": 1, "portalLowpass": 20000}
+{"voice": "siren-1", "tick": 12, "transmission": 0.08, "lowpass": 700, "portalTransmission": 1, "portalLowpass": 20000, "diffraction": {"edge": [5, 1.5, 0.9], "length": 9.8, "gain": 0.42, "lowpass": 1900}}
 ```
 
-`voice` is the trigger's `id`, or the `instance` of a continuous sound. A time is a `sample` or a `tick`. The value of the first row holds from the start of the voice, the last row holds to its end and values between rows are interpolated, then smoothed by `smoothMs`. A voice with no rows is unobstructed. Up to 65536 rows fit in one request.
+`voice` is the trigger's `id`, or the `instance` of a continuous sound. A time is a `sample` or a `tick`. The value of the first row holds from the start of the voice, the last row holds to its end and values between rows are interpolated, then smoothed by `smoothMs`. Optional `diffraction` carries the diffracting silhouette edge position (`edge`), total bent path length (`length`), diffraction attenuation (`gain`) and low-pass cutoff (`lowpass`), steering the apparent virtual source toward the corner as direct sight closes. A voice with no rows is unobstructed. Up to 65536 rows fit in one request.
 
 `audio.render` with a `run` writes these rows for you. During the private replay it casts rays from the camera to every positional voice through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred` and `budget`.
 
@@ -149,19 +150,20 @@ A zone can describe its own room and its walls.
 
 | Zone field | Default | Meaning |
 | --- | --- | --- |
-| `room` | 0.42 | Size of this zone's reverb, 0–1. |
-| `damping` | 0.45 | High-frequency damping of the reverb, 0–1. |
+| `room` | 0.42 | Size of this zone's algorithmic reverb, 0–1 (when `ir` is omitted). |
+| `damping` | 0.45 | High-frequency damping of the algorithmic reverb, 0–1. |
+| `ir` | none | Optional deterministic partitioned FFT convolution reverb impulse response: a preset name (`"room"`, `"chamber"`, `"hall"`, `"cathedral"`, `"plate"`, `"vault"`, `"cavern"`), a procedural IR object (`{preset?, decay, damping, predelay, density, width, seed, maxSeconds, normalize, gain}`), or an imported WAV/stream asset (`{file, maxSeconds?, normalize?, gain?}`), bounded to 0.05–4.0 seconds at 48 kHz. |
 | `wall` | 1 | Transmission of the zone's boundary where no portal opens, 0–1. Use it for a room with no colliders. Leave it at 1 when physics occlusion already measures the walls. |
 | `wallLowpass` | 700 | Corner the boundary leaves, in Hz. |
 
 A portal is an axis-aligned opening: `{id, zones, center, halfExtents, gain}`. `zones` names the two zones it joins, or one zone that it opens to the outside. `gain` (0–1, default 1) is how open it is.
 
-With `spatial`, a positional source excites the reverb of the zone it stands in, at that zone's `send` times the source's `reverb`. Each zone has its own reverb. The listener hears it in two ways:
+With `spatial`, a positional source excites every zone whose box or `fade` region contains it, using equal-power L2-normalized weights times each zone's `send` times the source's `reverb`. Crossing between zones smoothly crossfades wet sends across the boundary without resetting or cutting off the outgoing zone's reverb tail. Each zone has its own algorithmic or partitioned convolution reverb. The listener hears it in two ways:
 
 - **Inside the zone** it is diffuse, at full level, fading out across the zone's `fade` distance.
 - **Outside the zone** it radiates from the nearest point of the opening that leads to it. It is placed there by the head model, falls off with distance from the opening and passes through up to four openings in a row.
 
-The source itself is heard on two paths. The direct path carries the measured obstruction. When the source is in another zone and the direct path is obstructed, a second path bends through the openings. It appears to come from the opening, is as long as the bent route and loses level and high frequencies with the angle it turns. It fades in as the direct path closes and out as it clears. The measurement also casts a ray from the source to the middle of the first opening and from the middle of the last opening to the listener, so a closed door in the doorway muffles the bent path too.
+The source itself is heard on two paths. The direct path carries the measured obstruction. When the source is in another zone and the direct path is obstructed, a second path bends through the openings. It appears to come from the opening, is as long as the bent route and loses level and high frequencies with the angle it turns. It fades in as the direct path closes and out as it clears. The measurement casts rays along **every leg** of the portal chain — source to first opening, every intermediate leg between openings, and last opening to listener — so doors and barriers anywhere along a multi-hop corridor muffle the bent path too. When no portal route connects source and listener and `occlusion.diffraction.enabled` is true, the probe estimates bounded obstacle-edge diffraction around the blocking collider's silhouette, applying Fresnel extra-path-length attenuation, low-pass dulling and an apparent virtual source at the diffracting corner.
 
 Sounds without a position, and every sound when `spatial` is absent, still feed the listener's own zone as described in [Procedural sound](audio.md).
 
@@ -251,9 +253,8 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 
 ## Limits
 
-- A source that crosses from one zone to another restarts its reverb send from zero in the new zone.
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
-- Legs of a bent path between two openings are not measured.
+- Obstacle-edge diffraction (`occlusion.diffraction.enabled`) is opt-in and checks single-bounce silhouette bypasses around the primary blocking collider under `occlusion.budget`; live browser `AudioWorklet` forwarding through `web/audio-graphs.mjs` carries `[transmission, lowpass, portalTransmission, portalLowpass]` without separate edge coordinates, while native `audio.render` and Wasm `SoundBank` apply full virtual edge direction.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
 - Film keeps each voice's last row through a reverse shot, as described under [Film](#film). Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.

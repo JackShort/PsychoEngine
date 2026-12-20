@@ -191,7 +191,7 @@ mod tests {
     use super::*;
     fn row(voice: &str, sample: u32, transmission: f32) -> Acoustic {
         Acoustic { voice: voice.into(), sample: Some(sample), tick: None, transmission, lowpass: 900.,
-            portal_transmission: 1., portal_lowpass: 20000. }
+            portal_transmission: 1., portal_lowpass: 20000., diffraction: None }
     }
     #[test]
     fn rows_start_with_their_clip_and_keep_only_changes() {

@@ -585,6 +585,78 @@ fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
             v["stream"]["fnv"].as_str().unwrap()
         )
     );
+
+    // Area 6 parity: FLAC streaming sample node + partitioned convolution
+    // reverb (procedural preset + imported stereo WAV IR spanning direct,
+    // short FFT and long FFT stages) + seamless convolution zone crossfade +
+    // acoustic edge diffraction, verified bit-identically across native and Wasm.
+    let a6 = &v["area6"];
+    let hex = a6["flacHex"].as_str().unwrap().as_bytes();
+    let flac: Vec<u8> = hex
+        .chunks_exact(2)
+        .map(|pair| {
+            let nibble = |c: u8| match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => panic!("invalid hex byte {c}"),
+            };
+            (nibble(pair[0]) << 4) | nibble(pair[1])
+        })
+        .collect();
+    let ir_frames = a6["ir"]["frames"].as_u64().unwrap() as usize;
+    let data_bytes = (ir_frames * 4) as u32;
+    let mut ir_wav = Vec::with_capacity(44 + data_bytes as usize);
+    ir_wav.extend_from_slice(b"RIFF");
+    ir_wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    ir_wav.extend_from_slice(b"WAVEfmt ");
+    ir_wav.extend_from_slice(&16u32.to_le_bytes());
+    ir_wav.extend_from_slice(&1u16.to_le_bytes());
+    ir_wav.extend_from_slice(&2u16.to_le_bytes());
+    ir_wav.extend_from_slice(&48000u32.to_le_bytes());
+    ir_wav.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+    ir_wav.extend_from_slice(&4u16.to_le_bytes());
+    ir_wav.extend_from_slice(&16u16.to_le_bytes());
+    ir_wav.extend_from_slice(b"data");
+    ir_wav.extend_from_slice(&data_bytes.to_le_bytes());
+    ir_wav.resize(44 + data_bytes as usize, 0);
+    for tap in a6["ir"]["taps"].as_array().unwrap() {
+        let idx = tap[0].as_u64().unwrap() as usize;
+        let l = tap[1].as_i64().unwrap() as i16;
+        let r = tap[2].as_i64().unwrap() as i16;
+        let off = 44 + idx * 4;
+        ir_wav[off..off + 2].copy_from_slice(&l.to_le_bytes());
+        ir_wav[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+    }
+    let mut a6_bank = Bank::compile(&a6["config"]).unwrap();
+    // Create the live stream BEFORE bind_sample (mirroring Wasm SoundBank::new)
+    // to verify file-backed zone and graph IRs become visible immediately.
+    let mut a6_stream = Stream::new(&a6_bank);
+    a6_bank.bind_sample("clip_flac", &flac).unwrap();
+    a6_bank.bind_sample("ir_wav", &ir_wav).unwrap();
+    let a6_mix = render(&mut a6_bank, &serde_json::from_value(a6["mix"].clone()).unwrap()).unwrap();
+    assert!(a6_mix.report.peak > 0.05 && a6_mix.frames.iter().all(|f| f.is_finite()));
+    a6_stream
+        .schedule(&serde_json::from_value::<Vec<StreamEvent>>(a6["stream"]["events"].clone()).unwrap())
+        .unwrap();
+    let mut a6_pcm: Vec<f32> = vec![];
+    for n in a6["stream"]["packets"].as_array().unwrap() {
+        a6_pcm.extend(a6_stream.render(n.as_u64().unwrap() as usize, true).unwrap());
+    }
+    assert!(a6_pcm.iter().all(|x| x.is_finite()) && a6_pcm.iter().any(|x| x.abs() > 0.01));
+    let a6_fnv = bytemuck::cast_slice::<_, u8>(&a6_pcm)
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+    let got_a6_fnv = format!("{a6_fnv:016x}");
+    assert_eq!(
+        (a6_mix.report.digest.as_str(), got_a6_fnv.as_str()),
+        (
+            a6["digest"]["mix"].as_str().unwrap(),
+            a6["stream"]["fnv"].as_str().unwrap()
+        )
+    );
 }
 
 /// A positional trigger of a finite cue plays once in the live stream. With

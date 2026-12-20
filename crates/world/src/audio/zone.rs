@@ -45,7 +45,7 @@ pub struct Zone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ir: Option<convolve::IrSpec>,
     #[serde(skip)]
-    pub(super) compiled: std::sync::OnceLock<std::sync::Arc<convolve::PartitionedIr>>,
+    pub(super) compiled: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<convolve::PartitionedIr>>>,
 }
 impl Zone {
     pub(super) fn validate(zones: &[Self]) -> Result<()> {

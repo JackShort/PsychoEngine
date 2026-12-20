@@ -269,7 +269,7 @@ impl Bank {
                         files.insert(file, (meta.encoded, meta.is_stream));
                     }
                 } else if file == id {
-                    pending_zone_irs.push((spec, &z.compiled));
+                    pending_zone_irs.push((spec, z.compiled.as_ref()));
                 }
             }
         }
