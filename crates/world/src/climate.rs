@@ -6,10 +6,12 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub mod clouds;
 pub mod field;
 pub mod light;
 mod inspection;
 #[cfg(test)] mod tests;
+pub use clouds::{CloudShadows, Clouds, ResolvedClouds};
 
 pub const MAX_VOLUMES: usize = 8;
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -59,6 +61,8 @@ impl Default for Volume {
 pub struct Atmosphere {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub optics: Option<light::Optics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clouds: Option<clouds::Clouds>,
     pub volumes: Vec<Volume>,
     pub snow: f32,
     pub lightning: f32,
@@ -70,6 +74,7 @@ pub struct Atmosphere {
 impl Atmosphere {
     pub fn validate(&self) -> Result<()> {
         if let Some(o)=self.optics {o.validate()?;}
+        if let Some(c)=self.clouds {c.validate()?;}
         if self.volumes.len() > MAX_VOLUMES {
             return Err(format!("at most {MAX_VOLUMES} atmosphere volumes"));
         }
@@ -240,6 +245,12 @@ pub struct Weather {
     pub wetness: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snow_cover: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_type: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_density: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cirrus: Option<f32>,
 }
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -255,6 +266,9 @@ pub struct WeatherEdit {
     exposure: Option<f32>,
     wetness: Option<f32>,
     snow_cover: Option<f32>,
+    cloud_type: Option<f32>,
+    cloud_density: Option<f32>,
+    cirrus: Option<f32>,
     duration_ticks: u32,
     linear: bool,
     auto_surface: bool,
@@ -274,7 +288,10 @@ impl From<&Environment> for Weather {
         Self {
             fog: e.fog,
             rain: e.rain,
-            clouds: e.clouds,
+            clouds: sky
+                .and_then(|a| a.clouds)
+                .and_then(|c| c.coverage)
+                .unwrap_or(e.clouds),
             wind: e.wind,
             sun: e.sun,
             sun_strength: e.sun_strength,
@@ -283,6 +300,9 @@ impl From<&Environment> for Weather {
             lightning: sky.map_or(0., |a| a.lightning),
             wetness: sky.and_then(|a| a.wetness),
             snow_cover: sky.and_then(|a| a.snow_cover),
+            cloud_type: None,
+            cloud_density: None,
+            cirrus: None,
         }
     }
 }
@@ -293,13 +313,16 @@ impl Weather {
             .all(unit)
             || !self.wetness.is_none_or(unit)
             || !self.snow_cover.is_none_or(unit)
+            || !self.cloud_type.is_none_or(unit)
+            || !self.cirrus.is_none_or(unit)
+            || !self.cloud_density.is_none_or(|d| (0.0..=4.).contains(&d))
             || !(0.0..=4.).contains(&self.fog)
             || !(0.1..=4.).contains(&self.exposure)
             || !(0.0..=10.).contains(&self.sun_strength)
             || !(-10.0..=10.).contains(&self.wind)
             || !light::valid_direction(self.sun)
         {
-            return Err("rain, snow, clouds, lightning, wetness and snowCover 0..1, fog 0..4, wind ±10, exposure 0.1..4, sunStrength 0..10, nonzero sun direction".into());
+            return Err("rain, snow, clouds, lightning, wetness, snowCover, cloudType and cirrus 0..1, cloudDensity 0..4, fog 0..4, wind ±10, exposure 0.1..4, sunStrength 0..10, nonzero sun direction".into());
         }
         Ok(())
     }
@@ -341,6 +364,27 @@ impl Weather {
                 t,
             ))
         }
+        if self.cloud_type.is_some() || b.cloud_type.is_some() {
+            out.cloud_type = Some(lerp(
+                self.cloud_type.unwrap_or(0.5),
+                b.cloud_type.unwrap_or(0.5),
+                t,
+            ))
+        }
+        if self.cloud_density.is_some() || b.cloud_density.is_some() {
+            out.cloud_density = Some(lerp(
+                self.cloud_density.unwrap_or(1.0),
+                b.cloud_density.unwrap_or(1.0),
+                t,
+            ))
+        }
+        if self.cirrus.is_some() || b.cirrus.is_some() {
+            out.cirrus = Some(lerp(
+                self.cirrus.unwrap_or(0.0),
+                b.cirrus.unwrap_or(0.0),
+                t,
+            ))
+        }
         out
     }
 }
@@ -372,6 +416,15 @@ impl Arcade {
         }
         if let Some(v) = patch.snow_cover {
             w.snow_cover = Some(v)
+        }
+        if let Some(v) = patch.cloud_type {
+            w.cloud_type = Some(v)
+        }
+        if let Some(v) = patch.cloud_density {
+            w.cloud_density = Some(v)
+        }
+        if let Some(v) = patch.cirrus {
+            w.cirrus = Some(v)
         }
         w.validate()?;
         if patch.duration_ticks > 216000 {

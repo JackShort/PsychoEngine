@@ -14,9 +14,10 @@ fn camera(cam: &Value) -> Result<()> {
             "eye" | "target" | "sun" => {
                 let [x, y, z]: [f32; 3] = serde_json::from_value(v.clone())
                     .with_context(|| format!("camera.{k} requires [x,y,z]"))?;
+                let limit = if k == "sun" { 10000. } else { 200000. };
                 ensure!(
-                    [x, y, z].iter().all(|x| x.abs() <= 10000.),
-                    "camera.{k} coordinates exceed 10000"
+                    [x, y, z].iter().all(|x| x.abs() <= limit),
+                    "camera.{k} coordinates exceed {limit}"
                 );
                 ensure!(
                     k != "sun" || x * x + y * y + z * z > 1e-8,
@@ -32,7 +33,7 @@ fn camera(cam: &Value) -> Result<()> {
             "roll" => {
                 finite(v, k, -100., 100.)?;
             }
-            "alpha" | "rain" => {
+            "alpha" | "rain" | "clouds" => {
                 finite(v, k, 0., 1.)?;
             }
             "wind" => {
@@ -150,7 +151,7 @@ fn validate(a: &mut Value) -> Result<()> {
             "cost" => 16,
             _ if FLOATS.contains(&name) => 8,
             _ => bail!(
-                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, bounce, emission, fog, velocity, skin, wireframe or cost"
+                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, cloud, bounce, emission, fog, velocity, skin, wireframe or cost"
             ),
         }
     }

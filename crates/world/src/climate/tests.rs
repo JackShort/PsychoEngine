@@ -164,3 +164,129 @@ fn offline_reference_keeps_the_same_spectrum() {
         }
     }
 }
+
+#[test]
+fn declarative_clouds_schema_validation_and_backward_compat() {
+    // 1. Default environment keeps scalar clouds = 0.45 and zero atmosphere block.
+    let def = Environment::default();
+    assert_eq!(def.clouds, 0.45);
+    assert!(def.atmosphere.is_none());
+    let encoded = serde_json::to_value(&def).unwrap();
+    assert!(encoded["clouds"].is_number());
+    assert!(encoded.get("atmosphere").is_none());
+
+    // 2. Clear-sky scene with clouds=0 resolves to zero-cost inactive clouds.
+    let mut clear_env = Environment::default();
+    clear_env.clouds = 0.0;
+    let clear_w = Weather::from(&clear_env);
+    let resolved_clear = ResolvedClouds::resolve(&clear_env, &clear_w);
+    assert!(!resolved_clear.active);
+    assert!(!resolved_clear.shadow_active);
+    assert!(!resolved_clear.cirrus_active);
+    assert!(!resolved_clear.sky_coupled);
+    assert_eq!(resolved_clear.overcast_factor(), 0.0);
+    assert_eq!(resolved_clear.mean_transmittance(0.6), 1.0);
+
+    // 3. Object form on environment.clouds deserializes cleanly into atmosphere.clouds.
+    let obj_env: Environment = serde_json::from_value(serde_json::json!({
+        "clouds": {
+            "baseAltitude": 1800.0,
+            "thickness": 3400.0,
+            "planetRadius": 250000.0,
+            "coverage": 0.68,
+            "cloudType": 0.75,
+            "density": 1.35,
+            "detail": 0.5,
+            "erosion": 0.4,
+            "curl": 0.6,
+            "anvil": 0.55,
+            "cirrus": 0.3,
+            "cirrusAltitude": 11000.0,
+            "multiScatter": 1.2,
+            "silverLining": 1.1,
+            "wind": [18.0, -9.0],
+            "evolution": 0.5,
+            "seed": 77,
+            "shadows": { "strength": 0.85, "reach": 4000.0 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(obj_env.clouds, 0.68);
+    let cfg = obj_env.atmosphere.as_ref().unwrap().clouds.unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.base_altitude, 1800.0);
+    assert_eq!(cfg.planet_radius, Some(250_000.0));
+    assert_eq!(cfg.shadows.reach, 4000.0);
+    let w = Weather::from(&obj_env);
+    assert_eq!(w.clouds, 0.68);
+    let res = ResolvedClouds::resolve(&obj_env, &w);
+    assert!(res.active && res.shadow_active && res.cirrus_active && res.sky_coupled);
+    assert_eq!(res.planet_radius, 250_000.0);
+    assert!(res.overcast_factor() > 0.5);
+    assert!(res.mean_transmittance(0.5) < 0.8);
+
+    // 4. Dual object specification on both environment.clouds and atmosphere.clouds is rejected.
+    let dup = serde_json::from_value::<Environment>(serde_json::json!({
+        "clouds": { "coverage": 0.4 },
+        "atmosphere": { "clouds": { "coverage": 0.6 } }
+    }));
+    assert!(dup.is_err());
+
+    // 5. Authored panorama/constant sky keeps procedural clouds off unless explicitly enabled.
+    let mut pano_env = Environment::default();
+    pano_env.sky = Some(Sky::default());
+    pano_env.clouds = 0.8;
+    let pano_w = Weather::from(&pano_env);
+    assert!(!ResolvedClouds::resolve(&pano_env, &pano_w).active);
+    pano_env.atmosphere = Some(Atmosphere {
+        clouds: Some(Clouds {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let forced = ResolvedClouds::resolve(&pano_env, &pano_w);
+    assert!(forced.active && !forced.sky_coupled);
+
+    // 6. Cirrus-only sky (coverage = 0, cirrus > 0) activates without cumulus shadows.
+    let cirrus_env: Environment = serde_json::from_value(serde_json::json!({
+        "clouds": 0.0,
+        "atmosphere": { "clouds": { "cirrus": 0.45, "cirrusAltitude": 10500.0 } }
+    }))
+    .unwrap();
+    let cirrus_res = ResolvedClouds::resolve(&cirrus_env, &Weather::from(&cirrus_env));
+    assert!(cirrus_res.active && cirrus_res.cirrus_active && !cirrus_res.shadow_active);
+
+    // 7. Validation catches out-of-range fields cleanly.
+    for bad in [
+        Clouds { base_altitude: 10.0, ..Default::default() },
+        Clouds { thickness: 50.0, ..Default::default() },
+        Clouds { planet_radius: Some(1000.0), ..Default::default() },
+        Clouds { coverage: Some(1.5), ..Default::default() },
+        Clouds { density: 5.0, ..Default::default() },
+        Clouds { cirrus_altitude: 500.0, ..Default::default() },
+        Clouds { wind: [200.0, 0.0], ..Default::default() },
+        Clouds { shadows: CloudShadows { strength: 1.5, reach: 2400.0 }, ..Default::default() },
+        Clouds { shadows: CloudShadows { strength: 0.5, reach: 64.0 }, ..Default::default() },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+
+    // 8. Weather interpolation preserves optional cloudType / cloudDensity / cirrus edits.
+    let mut wa = Weather::from(&obj_env);
+    let mut wb = wa.clone();
+    wb.clouds = 0.2;
+    wb.cloud_type = Some(0.9);
+    wb.cloud_density = Some(2.0);
+    wb.cirrus = Some(0.8);
+    let mid = wa.mix(&wb, 0.5);
+    mid.validate().unwrap();
+    assert!((mid.clouds - 0.44).abs() < 1e-5);
+    assert!((mid.cloud_type.unwrap() - 0.7).abs() < 1e-5);
+    assert!((mid.cloud_density.unwrap() - 1.5).abs() < 1e-5);
+    assert!((mid.cirrus.unwrap() - 0.4).abs() < 1e-5);
+    // And atmosphere.field clouds lane overrides coverage cleanly.
+    wa.clouds = 0.92;
+    let field_res = ResolvedClouds::resolve(&obj_env, &wa);
+    assert!((field_res.coverage - 0.92).abs() < 1e-5);
+}

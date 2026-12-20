@@ -168,8 +168,9 @@ fn pass_code(name: &str) -> Result<(&'static str, u32)> {
         "localRadiance" => ("localRadiance", 17),
         "airVisibility" => ("airVisibility", 18),
         "skin" => ("skin", 19),
+        "cloud" => ("cloud", 25),
         other => bail!(
-            "unsupported preview pass {other}. Choose beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility or skin"
+            "unsupported preview pass {other}. Choose beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud or skin"
         ),
     })
 }

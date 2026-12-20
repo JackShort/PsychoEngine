@@ -6,7 +6,7 @@ interface PreviewOptions {
   revision?:string, build?:string, tick?:number, recording?:object,
   frames?:number, duration?:number, durationMs?:number, fps?:number,
   audio?:boolean, buses?:string[], format?:"webm"|"mp4",
-  pass?:"beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility"|"skin",
+  pass?:"beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility"|"cloud"|"skin",
   source?:"replay"|"live", attachment?:string, passes?:string[]|"all",
   hdrPoints?:[number,number][], previewStops?:Record<string,number>
 }

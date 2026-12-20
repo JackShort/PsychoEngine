@@ -46,6 +46,7 @@ impl Kind {
             Self::Stroke => ["red", "green", "blue", "alpha"],
             Self::Float => match key {
                 "airVisibility" => ["shadow", "cloud", "clearAir", "coverage"],
+                "cloud" => ["radiance", "transmittance", "depthKm", "opacity"],
                 "skin" => ["thinness", "filterShare", "reach", "coverage"],
                 "normals" => ["x", "y", "z", "coverage"],
                 "material" => ["roughness", "metallic", "ao", "coverage"],
@@ -117,6 +118,7 @@ pub(super) fn source(key: &str) -> &'static str {
         "normals" => "WebGPU shaded world-space unit normal after normal mapping",
         "velocity" => "WebGPU current minus prior projected pixel position, +X right, +Y down",
         "shadow" => "WebGPU scalar direct light visibility replicated in RGB",
+        "cloud" => "WebGPU depth-aware volumetric clouds. Linear cloud luminance, transmittance (0..1), transmittance-weighted cloud depth in km, and opacity (1 - transmittance).",
         "skin" => {
             "WebGPU skin family surfaces, zero elsewhere. Thinness is 1 - log2(mm / 0.5) / 7 of the body under the surface, so 1 is 0.5 mm and 0 is 64 mm or unmeasured. Then the share of scattering the screen filter takes at this distance, and the mean red scattering radius in pixels over 8."
         }
@@ -404,5 +406,15 @@ mod tests {
         assert_eq!(v["mean"], 1.);
         assert_eq!(v["invalid"], 1);
         assert!(bounds(&json!({"region":[0,1,8,4]}), 8, 4).is_err());
+    }
+    #[test]
+    fn cloud_channel_is_typed_half_float_with_expected_components() {
+        let kind = Kind::of("cloud").unwrap();
+        assert_eq!(kind.stride(), 8);
+        assert_eq!(kind.format(), "4xf16");
+        assert_eq!(
+            kind.names("cloud"),
+            ["radiance", "transmittance", "depthKm", "opacity"]
+        );
     }
 }

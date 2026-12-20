@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use glam::Vec3;
 use serde_json::{Value, json};
 use world::climate::{
-    Weather,
+    ResolvedClouds, Weather,
     light::{self, Lookup, Quality, Source},
 };
 
@@ -75,9 +75,15 @@ pub(super) fn inspect(
     let at = |y| Source::evaluate(&o, &w, y, seconds, env.day_cycle);
     let source = at(eye[1]);
     let direct = light::direct(&source, &w, 1.);
+    let clouds = ResolvedClouds::resolve(env, &w);
     let mut base = json!({
         "revision":revision,"mode":"constant","asset":null,"sky":env.sky,"eye":eye,
         "profile":profile,"seconds":seconds,"roughness":roughness,"optics":o,
+        "clouds":{
+            "resolved":clouds,
+            "overcastFactor":clouds.overcast_factor(),
+            "meanTransmittance":clouds.mean_transmittance(source.primary.y)
+        },
         "solar":source.sun.to_array(),"lunar":source.moon.to_array(),"phase":source.phase,
         "primary":if source.is_moon{"moon"}else{"sun"},
         "direct":direct.to_array(),"shadowDirection":source.primary.to_array(),
@@ -132,4 +138,54 @@ pub(super) fn inspect(
         "View integration at selected resolution before FP16 upload. Directions below the horizon use the horizon row. Diffuse uses 192 cosine samples and Lambertian ground when present. Roughness affects the receiving BRDF only."
     );
     Ok(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use world::climate::{Atmosphere, CloudShadows, Clouds};
+
+    #[test]
+    fn sky_inspect_reports_clear_and_declarative_volumetric_clouds() {
+        let mut project = world::fixtures::example();
+        project.game.environment.sky = None;
+        project.game.environment.clouds = 0.0;
+        project.game.environment.atmosphere = None;
+        let clear = inspect(&project, "rev-clear", &json!({}), &[Vec3::Y], 0.5).unwrap();
+        assert_eq!(clear["clouds"]["resolved"]["active"], false);
+        assert_eq!(clear["clouds"]["overcastFactor"], 0.0);
+        assert!((clear["clouds"]["meanTransmittance"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        project.game.environment.atmosphere = Some(Atmosphere {
+            clouds: Some(Clouds {
+                base_altitude: 1400.0,
+                thickness: 2400.0,
+                coverage: Some(0.75),
+                cloud_type: 0.7,
+                cirrus: 0.45,
+                shadows: CloudShadows {
+                    strength: 0.85,
+                    reach: 3000.0,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let cloudy = inspect(
+            &project,
+            "rev-cloudy",
+            &json!({"eye": [0.0, 2000.0, 0.0]}),
+            &[Vec3::Y],
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(cloudy["clouds"]["resolved"]["active"], true);
+        assert_eq!(cloudy["clouds"]["resolved"]["shadowActive"], true);
+        assert_eq!(cloudy["clouds"]["resolved"]["skyCoupled"], true);
+        assert_eq!(cloudy["clouds"]["resolved"]["cirrusActive"], true);
+        assert!((cloudy["clouds"]["resolved"]["baseAltitude"].as_f64().unwrap() - 1400.0).abs() < 1e-4);
+        assert!((cloudy["clouds"]["resolved"]["thickness"].as_f64().unwrap() - 2400.0).abs() < 1e-4);
+        assert!(cloudy["clouds"]["overcastFactor"].as_f64().unwrap() > 0.3);
+        assert!(cloudy["clouds"]["meanTransmittance"].as_f64().unwrap() < 0.9);
+    }
 }

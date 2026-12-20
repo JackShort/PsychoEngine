@@ -145,8 +145,8 @@ pub struct Army {
    pub id:String,pub name:String,pub color:String,pub emblem:String,
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
-#[serde(rename_all="camelCase",default,deny_unknown_fields)]
+#[derive(Clone,Debug,Serialize,PartialEq)]
+#[serde(rename_all="camelCase")]
 pub struct Environment {
     pub sun:[f32;3],pub sun_strength:f32,pub fog:f32,pub exposure:f32,
     pub wind:f32,pub clouds:f32,pub rain:f32,pub water_y:f32,
@@ -155,6 +155,64 @@ pub struct Environment {
     #[serde(skip_serializing_if="Option::is_none")] pub grade:Option<crate::grading::Grade>,
     #[serde(skip_serializing_if="Vec::is_empty")] pub reflection_probes:Vec<crate::reflections::ReflectionProbe>,
     #[serde(skip_serializing_if="Option::is_none")] pub atmosphere:Option<crate::climate::Atmosphere>,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CloudsInput {
+    Scalar(f32),
+    Config(Box<crate::climate::Clouds>),
+}
+impl Default for CloudsInput {
+    fn default() -> Self {
+        Self::Scalar(0.45)
+    }
+}
+impl<'de> Deserialize<'de> for Environment {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all="camelCase",default,deny_unknown_fields)]
+        struct Wire {
+            sun:[f32;3],sun_strength:f32,fog:f32,exposure:f32,
+            wind:f32,clouds:CloudsInput,rain:f32,water_y:f32,
+            vegetation:f32,day_cycle:f32,terrain_seed:u32,
+            sky:Option<Sky>,
+            grade:Option<crate::grading::Grade>,
+            reflection_probes:Vec<crate::reflections::ReflectionProbe>,
+            atmosphere:Option<crate::climate::Atmosphere>,
+        }
+        impl Default for Wire {
+            fn default() -> Self {
+                let d = Environment::default();
+                Self {
+                    sun: d.sun, sun_strength: d.sun_strength, fog: d.fog, exposure: d.exposure,
+                    wind: d.wind, clouds: CloudsInput::Scalar(d.clouds), rain: d.rain, water_y: d.water_y,
+                    vegetation: d.vegetation, day_cycle: d.day_cycle, terrain_seed: d.terrain_seed,
+                    sky: d.sky, grade: d.grade, reflection_probes: d.reflection_probes, atmosphere: d.atmosphere,
+                }
+            }
+        }
+        let w = Wire::deserialize(d)?;
+        let mut atmosphere = w.atmosphere;
+        let clouds = match w.clouds {
+            CloudsInput::Scalar(v) => v,
+            CloudsInput::Config(cfg) => {
+                if atmosphere.as_ref().is_some_and(|a| a.clouds.is_some()) {
+                    return Err(serde::de::Error::custom(
+                        "specify clouds either as an object on environment.clouds or on environment.atmosphere.clouds, not both",
+                    ));
+                }
+                let scalar = cfg.coverage.unwrap_or(0.45);
+                atmosphere.get_or_insert_default().clouds = Some(*cfg);
+                scalar
+            }
+        };
+        Ok(Self {
+            sun: w.sun, sun_strength: w.sun_strength, fog: w.fog, exposure: w.exposure,
+            wind: w.wind, clouds, rain: w.rain, water_y: w.water_y,
+            vegetation: w.vegetation, day_cycle: w.day_cycle, terrain_seed: w.terrain_seed,
+            sky: w.sky, grade: w.grade, reflection_probes: w.reflection_probes, atmosphere,
+        })
+    }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]

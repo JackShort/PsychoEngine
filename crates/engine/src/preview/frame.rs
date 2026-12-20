@@ -17,6 +17,7 @@ const PASSES: &[&str] = &[
     "localRadiance",
     "shadow",
     "airVisibility",
+    "cloud",
     "bounce",
     "emission",
     "fog",
@@ -260,6 +261,6 @@ mod tests {
             assert!(channels(&json!({"passes":v})).is_err());
         }
         let all = json!({"passes":"all"});
-        assert_eq!(channels(&all).unwrap().len(), 21);
+        assert_eq!(channels(&all).unwrap().len(), 22);
     }
 }
