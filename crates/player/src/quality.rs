@@ -228,7 +228,7 @@ impl Quality {
                 "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},
                 "maxSearchTexels":16,"appliesTo":"mapped local lights with a source"},
             "areaLights":{"enabled":self.has(AREA_LIGHTS),"diffuse":"exact polygon and line irradiance clipped to the surface's horizon",
-                "specular":"representative point with energy normalization","appliesTo":"rect and tube sources; points at their centre when off"},
+                "specular":"linearly transformed cosines fitted to the engine's lobe; spheres keep a representative point","appliesTo":"rect and tube sources; points at their centre when off"},
             "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
             "occlusionMaps":{"enabled":self.has(OCCLUSION_MAPS),"appliesTo":"indirect light and environment reflections of materials with a relief map"},
             "parallax":self.parallax(),
