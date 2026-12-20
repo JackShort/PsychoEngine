@@ -20,6 +20,16 @@ pub fn link_with_f16(src: &str, lighting: bool, f16: bool) -> String {
     [prec, include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n")
 }
 
+/// `link(src, true)` with traced rays through the adapter's ray queries in
+/// place of the software walk: see shaders/trace_native.wgsl.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn link_ray_query(src: &str) -> String {
+    let walk = "fn mesh_trace(o:vec3f";
+    let code = link(src, true);
+    assert_eq!(code.matches(walk).count(), 1, "one software walk to replace");
+    ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("shaders/trace_native.wgsl")].join("\n")
+}
+
 pub fn image_formation() -> String {
     [
         NATIVE_LOCAL,
@@ -58,6 +68,11 @@ mod live_shader_tests {
         .join("\n");
         let linked = link(&forward, true);
         validate_wgsl("diagnostic_live.wgsl", &linked);
+    }
+
+    #[test]
+    fn ray_query_probe_shader_parses_and_validates() {
+        validate_wgsl("probes.wgsl with ray queries", &link_ray_query(include_str!("shaders/probes.wgsl")));
     }
 
     #[test]

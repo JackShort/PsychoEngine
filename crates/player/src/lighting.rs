@@ -216,6 +216,8 @@ pub struct Transport{
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,probes:Vec<world::reflections::ReflectionProbe>,pub reflection_rays:u32,
+ /// The traced rows as ray-query structures, where the device traces in hardware.
+ #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
 }
 fn dim(w:u32,h:u32)->[u32;4]{[w,h,w,w*h*w]}
 fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
@@ -272,6 +274,8 @@ impl Transport{
        rows.extend_from_slice(&mesh.rows);
        upload(d,"occluder hierarchy and traced geometry",common,&rows)
    };
+   #[cfg(not(target_arch="wasm32"))]
+   let hardware=crate::ray_query::enabled(d).then(||crate::ray_query::Scene::new(d,mesh.rows.len(),&mesh));
    let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
    // Decals keep their grid and rows after the light clusters.
@@ -283,7 +287,8 @@ impl Transport{
    let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
    Self{rigid:rigid::Records::default(),traced,probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
-       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes}
+       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
+       #[cfg(not(target_arch="wasm32"))]hardware}
  }
  /// Write the traced rows of replaced models. Rows that outgrow the level's
  /// allocation leave the trace off until the level loads again.
@@ -293,6 +298,8 @@ impl Transport{
         self.traced.tree=0;self.traced.rows=0;
     }else{
         if !mesh.rows.is_empty(){q.write_buffer(&self.acceleration,(rigid::ROWS*48)as u64,bytemuck::cast_slice(&mesh.rows));}
+        #[cfg(not(target_arch="wasm32"))]
+        if let Some(h)=&mut self.hardware{h.install(&mesh)}
         self.traced.reason=None;self.traced.tree=mesh.tree;self.traced.rows=mesh.rows.len();
     }
     mesh.rows=vec![];

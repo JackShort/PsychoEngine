@@ -51,6 +51,7 @@ pub(crate) fn timestamp()->f64{
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()*1000.
 }
 mod gpu;mod lighting;mod traced;
+#[cfg(not(target_arch="wasm32"))]mod ray_query;
 mod debug_draw;
 mod lamps;
 mod quality;mod cascades;mod decals;

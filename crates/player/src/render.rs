@@ -126,7 +126,8 @@ struct Programs{
 impl Programs{
  fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
-    let gi=shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true);
+    #[cfg(not(target_arch="wasm32"))]let gi=crate::ray_query::probe_module(d);
+    #[cfg(target_arch="wasm32")]let gi=shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true);
     let fx=shader(d,"eye and ground particles",include_str!("shaders/particles.wgsl"),false);
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
@@ -190,11 +191,15 @@ impl SteadyBindings{
  fn for_visuals(d:&Device,p:&Programs,r:&Persistent,maps:&crate::materials::Materials,models:Option<&crate::visual::Visuals>)->Self{
     let u=&r.uniform;
     let t=&r.transport;
-    let gi=std::array::from_fn(|i|group(d,&p.update,&[
-        buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+    let gi=std::array::from_fn(|i|{
+        #[allow(unused_mut)]
+        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)
-    ]));
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)];
+        #[cfg(not(target_arch="wasm32"))]
+        if let Some(h)=&t.hardware{list.extend(h.entries())}
+        group(d,&p.update,&list)
+    });
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
             buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)];
@@ -453,6 +458,8 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
       let features=adapter.features();
       let blocks=texture_feature(features,options.textures.as_deref())?;
       let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
+      #[cfg(not(target_arch="wasm32"))]
+      let requested=requested|if crate::ray_query::wanted(features){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()};
       let has=|f|requested.contains(f);
       let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
@@ -462,8 +469,12 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
          "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC),
          "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
          "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
-         "textureCompression":texture_format.name()});
-      let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
+         "textureCompression":texture_format.name(),"rayQueries":requested.contains(w::Features::EXPERIMENTAL_RAY_QUERY)});
+      #[allow(unused_mut)]
+      let mut descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()};
+      #[cfg(not(target_arch="wasm32"))]
+      native::ray_queries(&mut descriptor,&adapter);
+      let (device,queue)=adapter.request_device(&descriptor).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
@@ -1051,6 +1062,8 @@ impl Renderer{
       let mesh=&mut report["meshTracing"];
       mesh["enabled"]=json!(self.quality.has(quality::MESH_TRACING)&&traced.tree>0);
       mesh["scene"]=crate::traced::summary(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref());
+      #[cfg(not(target_arch="wasm32"))]
+      {mesh["rayQueries"]=self.steady.transport.hardware.as_ref().map_or(Value::Null,|h|h.summary());}
       mesh["timing"]=match (recent(3),recent(4)){
           (Some((frame,indirect)),forward)=>json!({"frame":frame,"indirectMs":indirect,"forwardMs":forward.map(|v|v.1),"source":"timestamp-query",
               "includes":"indirectMs: every probe and local reflection update; forwardMs: all shading in the forward pass, traced reflections included"}),
@@ -1132,6 +1145,8 @@ impl Renderer{
         r.local.record(e,geo,p,&b.local,&r.cast,timer);
     }
     journal.add(Pass::Bounce);
+    #[cfg(not(target_arch="wasm32"))]
+    if let Some(h)=&r.transport.hardware{h.record(e)}
     dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));
     }
     // Treat the current depth prepass as the only occlusion authority for
