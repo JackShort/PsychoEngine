@@ -7,6 +7,8 @@ pub struct Layout {
     /// None denotes an explicitly shared template.
     pub owners: Map<String, Option<String>>,
     pub(super) directory: Option<window::Directory>,
+    /// Streamed roots assigned by position, with their cell address.
+    pub(super) placed: Map<String, cells::Address>,
 }
 fn assign(
     roots: &Map<&str, &crate::Entity>,
@@ -29,8 +31,10 @@ fn assign(
 }
 impl Layout {
     pub fn new(p: &Project, c: &Config) -> Result<Self> {
+        let stream = c.cells.as_ref().and_then(|g| g.stream.as_ref().map(|s| (g, s)));
+        let limit = if stream.is_some() { super::stream::MAX_NAMED } else { MAX_SCENES };
         if c.version != 1
-            || !(1..=MAX_SCENES).contains(&c.scenes.len())
+            || !(1..=limit).contains(&c.scenes.len())
             || !c.scenes.contains_key(&c.initial)
             || !c.scenes.keys().all(|k| label(k))
         {
@@ -79,10 +83,23 @@ impl Layout {
                 }
             }
         }
-        for root in roots.keys() {
-            owners
-                .entry((*root).into())
-                .or_insert_with(|| Some(c.initial.clone()));
+        let mut placed = Map::new();
+        let named = stream.map(|(g, _)| g.origins.iter().map(|(k, v)| (*v, k)).collect::<Map<_, _>>()).unwrap_or_default();
+        for (root, e) in &roots {
+            if owners.contains_key(*root) {
+                continue;
+            }
+            let owner = match stream {
+                Some((g, s)) if s.assign => {
+                    let start = *g.origins.get(&c.initial).ok_or("cells.origins needs the opening level")?;
+                    let at = cells::Address::new(start, e.components.transform.translation, g.size)?;
+                    let name = named.get(&at.cell).map_or_else(|| super::stream::name(at.cell), |k| (*k).clone());
+                    placed.insert((*root).to_owned(), at);
+                    name
+                }
+                _ => c.initial.clone(),
+            };
+            owners.insert((*root).into(), Some(owner));
         }
         for (id, e) in &entities {
             if e.parent.is_none() {
@@ -112,7 +129,7 @@ impl Layout {
         } else {
             None
         };
-        Ok(Self { owners, directory })
+        Ok(Self { owners, directory, placed })
     }
     pub fn includes(&self, id: &str, level: &str) -> bool {
         self.owners
@@ -146,6 +163,7 @@ impl Layout {
             }else{Default::default()},
             lead_ticks: c.lead_ticks,
             cancel_input: c.cancel_input.clone(),
+            stream: None,
         })
     }
     fn camera<'a>(&self, p: &'a Project, level: &str, d: &Definition) -> Result<&'a str> {
@@ -189,7 +207,7 @@ impl Layout {
         let mut game = p.game.clone();
         let play = game.play.as_mut().ok_or("levels require game.play")?;
         play.levels = None;
-        play.state = state(play, d)?;
+        play.state = opening_state(play, d)?;
         if let Some(config) = &d.navigation {
             play.navigation = Some(config.clone())
         }
@@ -245,7 +263,7 @@ impl Layout {
         })
     }
 }
-fn state(play: &crate::Play, d: &Definition) -> Result<Value> {
+pub(super) fn opening_state(play: &crate::Play, d: &Definition) -> Result<Value> {
     let mut v = if play.state.is_null() {
         json!({})
     } else {
@@ -309,7 +327,7 @@ impl Config {
                 e.validate_level(p)
                     .map_err(|e| format!("{name}.environment: {e}"))?
             }
-            let mut opening = state(play, d)?;
+            let mut opening = opening_state(play, d)?;
             if let Some(schema) = play.sdk.as_ref().and_then(|s| s.state_schema.as_ref()) {
                 schema.check(&format!("{name}.state"), &mut opening)?;
             }

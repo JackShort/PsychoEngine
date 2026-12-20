@@ -26,7 +26,7 @@ Choose a per-file ceiling with `deliveryProfile` in `export.web` or `--profile` 
 
 Use the directory containing the player's `manifest.json`. The hosted check requires matching manifests, the HTML entry, declared originals and every declared Brotli stream. For `brotli.only` entries it requires only the stream and rejects an extra original or gzip copy. It verifies the decoded content and checks any remaining gzip sidecars. The report counts physical files and omitted gzip copies separately. Limits apply to the physical player files on disk. Check unrelated host assets, URL versioning and HTTP headers in the site's own build. Use the strict verifier for complete exports, collections and local serving.
 
-See the [browser embedding SDK](embed.md) to mount the player inside a host page.
+See the [browser embedding SDK](embed.md) to mount the player inside a host page. To ship the same build as a desktop program instead, see the [native player](native-player.md).
 
 ## Background jobs
 
@@ -80,7 +80,7 @@ The delivery test launches the actual CLI server, measures overflow at three vie
 
 ## Test a change without editing the working checkout
 
-`tests/variant.py` creates a private project branch at the supplied receipt, applies a Psychoscript patch and exports a new build. It checks that the original revision remains current, tracks matching files and closes its own session. The following example makes a very short match where all four rosters are still equal when time expires. Its result is fixture evidence. It never changes the normal time limit.
+`tests/variant.py` creates a private project branch at the supplied receipt, applies a Psychoscript patch and exports a new build. It checks that the original revision remains current, tracks matching files and closes its own session. The following example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
 
 ```sh
 python3 tests/variant.py target/four-banners12 target/early-draw \

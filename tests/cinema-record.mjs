@@ -1,5 +1,5 @@
 // Read-only audit of the published G11 record. The default check only needs
-// this file and docs/evidence. With --project, verify linked movies, manifests,
+// this file and tests/records. With --project, verify linked movies, manifests,
 // frame receipts and file sizes. Use film.verify to rehash all image bytes.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -14,7 +14,7 @@ const resolve=name=>{
   return file
 }
 const read=file=>JSON.parse(fs.readFileSync(resolve(file),'utf8'))
-const a=read('docs/evidence/g11.json')
+const a=read('tests/records/g11.json')
 const {master:m,review:q,repair:r,links,inventory}=a
 const buffer=Buffer.alloc(256*1024)
 let hashed=0,bytes=0
@@ -131,9 +131,9 @@ if(project){
 }
 // The later release inspected two production frames without starting another
 // GPU worker, then exercised pass cancellation on a separate project.
-const recovery=read('docs/evidence/cinema-recovery.json')
+const recovery=read('tests/records/cinema-recovery.json')
 const {archive,interrupted,independent,failed,resume,sameLengthDamage}=recovery
-const {releaseRecheck,plans,shortTest,jobs}=read('docs/evidence/g11-reaudit.json')
+const {releaseRecheck,plans,shortTest,jobs}=read('tests/records/g11-reaudit.json')
 assert.equal(releaseRecheck.host,recovery.host)
 assert.equal(releaseRecheck.shortTest.build,recovery.build)
 assert.equal(releaseRecheck.shortTest.verified,66)

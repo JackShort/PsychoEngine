@@ -1,20 +1,24 @@
 //! Wider sun cascades as layers of one depth array. Each layer draws the
 //! same casters as the near pair through the near depth pipelines, with a
-//! frame copy whose `sun_near` holds that layer's view.
+//! frame copy whose `sun_near` holds that layer's view. The last layer
+//! holds the detail cascade, finer than the near one, around the near part
+//! of the view.
 use super::*;
-use crate::cascades::{self, DISTANT, Plan};
+use crate::cascades::{self, DETAIL, DETAIL_WIDTH, DISTANT, LAYERS, Plan};
 use wgpu as w;
 
+/// Timestamp pair of the detail cascade's depth pass.
+const DETAIL_PAIR: usize = 7;
 pub(super) struct Distant {
     pub image: Image,
     layers: Vec<w::TextureView>,
     uniforms: Vec<Buffer>,
     /// Light view each layer was last drawn with. Shading keeps using it
     /// until the layer's next turn.
-    pub clip: [Mat4; DISTANT],
-    valid: [bool; DISTANT],
+    pub clip: [Mat4; LAYERS],
+    valid: [bool; LAYERS],
     /// Layers to draw this frame.
-    pub due: [bool; DISTANT],
+    pub due: [bool; LAYERS],
     pub plan: Plan,
 }
 impl Distant {
@@ -22,7 +26,7 @@ impl Distant {
         let name = "distant sun";
         let texture = d.create_texture(&w::TextureDescriptor {
             label: Some(name),
-            size: w::Extent3d { width: side, height: side, depth_or_array_layers: DISTANT as u32 },
+            size: w::Extent3d { width: side, height: side, depth_or_array_layers: LAYERS as u32 },
             dimension: w::TextureDimension::D2,
             format: DEPTH,
             mip_level_count: 1,
@@ -35,7 +39,7 @@ impl Distant {
             dimension: Some(w::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let layers = (0..DISTANT as u32)
+        let layers = (0..LAYERS as u32)
             .map(|layer| {
                 texture.create_view(&w::TextureViewDescriptor {
                     base_array_layer: layer,
@@ -45,16 +49,16 @@ impl Distant {
                 })
             })
             .collect();
-        let uniforms = (0..DISTANT)
+        let uniforms = (0..LAYERS)
             .map(|_| empty(d, "distant sun pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
             .collect();
         Self {
-            image: Image { name, width: side, height: side, bytes: (side * side * 4) as usize * DISTANT, texture, view },
+            image: Image { name, width: side, height: side, bytes: (side * side * 4) as usize * LAYERS, texture, view },
             layers,
             uniforms,
-            clip: [Mat4::IDENTITY; DISTANT],
-            valid: [false; DISTANT],
-            due: [false; DISTANT],
+            clip: [Mat4::IDENTITY; LAYERS],
+            valid: [false; LAYERS],
+            due: [false; LAYERS],
             plan: Plan::new(false, false, false, false),
         }
     }
@@ -73,11 +77,12 @@ impl Distant {
     }
     /// Chooses the layers to draw and writes the cascade block of the
     /// frame. `fresh` redraws every layer. `skip` draws none and keeps the
-    /// stored views, for a frame that records no shadow pass.
+    /// stored views, for a frame that records no shadow pass. `detail` is
+    /// the centre of the detail cascade, which follows the view every frame.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self, q: &Queue, f: &mut Frame, plan: Plan, center: Vec3, sun: Vec3, frame: u32, fresh: bool, skip: bool) {
+    pub fn prepare(&mut self, q: &Queue, f: &mut Frame, plan: Plan, center: Vec3, detail: Vec3, sun: Vec3, frame: u32, fresh: bool, skip: bool) {
         self.plan = plan;
-        self.due = [false; DISTANT];
+        self.due = [false; LAYERS];
         let side = self.image.width;
         for layer in 0..plan.distant {
             if skip || !plan.due(layer, frame, fresh || !self.valid[layer]) {
@@ -88,17 +93,26 @@ impl Distant {
             self.valid[layer] = true;
             self.due[layer] = true;
         }
+        // The detail cascade shares the near pair's depth reach, so the
+        // near pair's span and centre depth serve it in shading.
+        if !plan.detail {
+            self.valid[DETAIL] = false;
+        } else if !skip {
+            self.clip[DETAIL] = cascades::matrix(detail, sun, DETAIL_WIDTH, side, 118.);
+            self.valid[DETAIL] = true;
+            self.due[DETAIL] = true;
+        }
         // A layer with no depth yet is left out rather than read as open sky.
         let ready = (0..plan.distant).take_while(|&layer| self.valid[layer]).count();
-        f.cascade = [2 + ready as u32, plan.taps[0], plan.taps[1], 0];
+        f.cascade = [2 + ready as u32, plan.taps[0], plan.taps[1], self.valid[DETAIL] as u32];
         f.sun_wide = self.clip;
         f.cascade_pitch = vec4(f.grade.z, f.grade.w, Plan::width(0) / side as f32, Plan::width(1) / side as f32);
         let depth = |width: f32| 2. * cascades::reach(width) + 11. - 0.01;
         f.cascade_depth = vec4(246.99, 246.99, depth(Plan::width(0)), depth(Plan::width(1)));
         let mid = |reach: f32| (reach - 0.01) / (2. * reach + 11. - 0.01);
         f.cascade_mid = vec4(mid(118.), mid(118.), mid(cascades::reach(Plan::width(0))), mid(cascades::reach(Plan::width(1))));
-        f.soft = vec4(0.035, 0.45, 0.5, 0.);
-        for layer in 0..DISTANT {
+        f.soft = vec4(0.035, 0.45, 0.5, DETAIL_WIDTH / side as f32);
+        for layer in 0..LAYERS {
             if self.due[layer] {
                 let mut data = *f;
                 data.sun_near = self.clip[layer];
@@ -115,21 +129,32 @@ impl Distant {
         cast: &Cast,
         timer: Option<&crate::timing::Timer>,
     ) {
-        for layer in (0..DISTANT).filter(|&layer| self.due[layer]) {
+        for layer in (0..LAYERS).filter(|&layer| self.due[layer]) {
+            let detail = layer == DETAIL;
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("distant sun cascade"),
-                timestamp_writes: timer.map(|c| c.render(crate::timing::Timer::lighting_pair(2 + layer))),
+                label: Some(if detail { "detail sun cascade" } else { "distant sun cascade" }),
+                timestamp_writes: timer.map(|c| c.render(crate::timing::Timer::lighting_pair(if detail { DETAIL_PAIR } else { 2 + layer }))),
                 color_attachments: &[],
                 depth_stencil_attachment: z_attach(&self.layers[layer]),
                 ..Default::default()
             });
-            b[layer].draw(&mut pass, geo, p, cast, Some(layer));
+            // The detail square lies inside the near cascade, so the near
+            // pair's casters are all that can reach it.
+            b[layer].draw(&mut pass, geo, p, cast, (!detail).then_some(layer));
         }
     }
     pub fn report(&self, near: f32, side: u32, clock: Option<&crate::timing::Timer>) -> Value {
         let mut report = cascades::report(&self.plan, near, side, self.image.width);
         report["bytes"] = json!(self.bytes());
         report["drawnLayers"] = json!((0..DISTANT).filter(|&l| self.due[l]).collect::<Vec<_>>());
+        if self.plan.detail {
+            report["detail"]["drawn"] = json!(self.due[DETAIL]);
+            report["detail"]["bytes"] = json!((self.image.width * self.image.width * 4) as usize + std::mem::size_of::<Frame>());
+            report["detail"]["timing"] = match clock.and_then(|c| c.lighting(DETAIL_PAIR)) {
+                Some((frame, ms)) => json!({"frame":frame,"ms":ms,"source":"timestamp-query","includes":"the detail cascade's depth pass"}),
+                None => json!({"unavailable":"No completed timestamp batch drew the detail cascade."}),
+            };
+        }
         let passes: Vec<_> = (0..self.plan.distant)
             .filter_map(|layer| {
                 let (frame, ms) = clock?.lighting(2 + layer)?;

@@ -4,6 +4,8 @@ use super::*;
 use avoid::{Mover, Steer};
 use live::{Block, View};
 use search::{Outcome, Search};
+mod coarse;
+mod stream;
 
 fn speed() -> f32 {
     3.
@@ -27,6 +29,10 @@ pub struct Goal {
     pub speed: f32,
     #[serde(default = "acceptance")]
     pub acceptance: f32,
+    /// In a streamed world, the cell whose frame `to` is given in. The
+    /// destination may lie many cells beyond the live region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[i32; 3]>,
     /// Steer around other agents. A goal that opts out is still avoided.
     #[serde(default = "enabled", skip_serializing_if = "Clone::clone")]
     pub avoid: bool,
@@ -580,6 +586,9 @@ pub struct Agents {
     spent: usize,
     queries: usize,
     pub(super) followers: BTreeMap<String, Agent>,
+    /// Coarse routes of followers in a streamed world.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    long: BTreeMap<String, coarse::Plan>,
     /// Where the mesh differs from the bake after a runtime rebake.
     #[serde(default, skip_serializing_if = "rebake::Patch::is_empty")]
     pub(super) patch: rebake::Patch,
@@ -595,7 +604,11 @@ impl Agents {
         }
     }
     pub fn report(&self, id: &str) -> Option<Value> {
-        self.followers.get(id).map(Agent::report)
+        let mut r = self.followers.get(id).map(Agent::report)?;
+        if let Some(plan) = self.long.get(id) {
+            r["longRange"] = plan.report();
+        }
+        Some(r)
     }
     pub fn inspect(&self, id: &str) -> Option<Value> {
         let a = self.followers.get(id)?;
@@ -793,6 +806,7 @@ impl Agents {
             return Err(format!("at most {MAX_FOLLOWERS} active navigation goals"));
         }
         self.followers.retain(|key, _| goals.contains_key(key));
+        self.long.retain(|key, _| goals.contains_key(key));
         let mut result = BTreeMap::new();
         if goals.is_empty() {
             return Ok(result);
@@ -848,6 +862,29 @@ impl Agents {
             let view = match crowds.get(&goal.profile) {
                 Some(shared) => View::member(shared, mesh, t, physics, &goal.profile, id)?,
                 None => View::new(mesh, t, physics, &goal.profile, Some(id))?,
+            };
+            let steered;
+            let resolved;
+            let goal = match &mesh.tiled {
+                Some(tiled) => {
+                    // In a streamed world every cell is reachable without a
+                    // swap. toLevel names the destination cell.
+                    let goal = match goal.to_level.as_deref() {
+                        Some(name) => {
+                            resolved = coarse::named(goal, frame, tiled, name)?;
+                            &resolved
+                        }
+                        None => goal,
+                    };
+                    let at = view.profile().check_actor(physics, id)?;
+                    let prior = self.followers.get(id);
+                    let failed = prior.is_some_and(|a| a.track.status == "blocked");
+                    let current = prior.map(|a| a.goal.to);
+                    steered = self.long.entry(id.clone()).or_default().steer(tiled, &view, goal, at, failed, current);
+                    &steered
+                }
+                None if goal.cell.is_some() => return Err("navigate cell goals need a streamed world".into()),
+                None => goal,
             };
             let state = self
                 .followers

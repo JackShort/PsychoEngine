@@ -79,9 +79,9 @@ Each invocation uses an isolated guest store with explicit state loaded. Queries
 
 [The public test](../tests/provider-slots.py) starts from authored water and uses a constant-height [Wasm probe](../tests/fixtures/provider-slots.wat) plus a [small corner marker](../tests/fixtures/provider-slots.wgsl). The fixture has no wave solver. It tests nine scenarios, including separate CPU and draw owners, a combined owner, both outside policies, a trapped query and complete removal. It also checks 24 expected refusals, session and package installs, tick-zero queries, failed replacements and saved-state recovery.
 
-The [native record](evidence/providers/native.json), [portable replay](evidence/providers/portable.json) and [browser captures and sampled depths](evidence/providers/browser.json) are from release 166. With an active query the east buoy settled at Y 1.262 m at tick 180, versus −0.014 m on the original. A dry region let the west buoy rest on the bed at −1.700 m. The trap left tick 3 intact on all three runners.
+These results are from release 166. With an active query the east buoy settled at Y 1.262 m at tick 180, versus −0.014 m on the original. A dry region let the west buoy rest on the bed at −1.700 m. The trap left tick 3 intact on all three runners.
 
-In the draw-only control the marker and world state stayed fixed. The center ray reached 12.070 m instead of 8.047 m on Standard and 12.062 m instead of 8.039 m on Compact. After removal, both profiles reproduced the original image bytes. Compare the [baseline](evidence/providers/baseline.png), [replacement](evidence/providers/combined.png) and [restored frame](evidence/providers/restored.png). These measurements qualify the basic slot behavior. They say nothing about the physical fidelity of a separately developed plugin.
+In the draw-only control the marker and world state stayed fixed. The center ray reached 12.070 m instead of 8.047 m on Standard and 12.062 m instead of 8.039 m on Compact. After removal, both profiles reproduced the original image bytes. These measurements qualify the basic slot behavior. They say nothing about the physical fidelity of a separately developed plugin.
 
 ```sh
 ./scripts/with-env python3 -B tests/provider-slots.py target/provider-proof --engine ./engine --browser

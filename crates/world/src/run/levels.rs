@@ -11,6 +11,18 @@ pub(super) fn matching_navigation(
     let Some(active) = state.play.as_ref().and_then(|g| g.level.as_ref()) else {
         return Ok(None);
     };
+    if let Some(live) = &active.stream {
+        let region = base
+            .stage
+            .as_ref()
+            .and_then(|s| s.level.as_ref())
+            .and_then(|c| c.stream.as_ref())
+            .ok_or("streamed state without a streamed stage")?;
+        if region.key == live.key() {
+            return Ok(None);
+        }
+        return Ok(Some(levels::stream::Region::build(&region.world, live, None)?.1));
+    }
     if base
         .stage
         .as_ref()
@@ -23,6 +35,13 @@ pub(super) fn matching_navigation(
 }
 
 impl Run {
+    /// The source directory of a streamed world, shared by its regions.
+    pub fn stream_world(&self) -> Option<std::sync::Arc<levels::stream::World>> {
+        Some(self.nav.stage.as_ref()?.level.as_ref()?.stream.as_ref()?.world.clone())
+    }
+    pub fn stream_region(&self) -> Option<std::sync::Arc<levels::stream::Region>> {
+        self.nav.stage.as_ref()?.level.as_ref()?.stream.clone()
+    }
     pub fn active_level(&self) -> Option<&Active> {
         self.state.play.as_ref()?.level.as_ref()
     }
@@ -39,6 +58,9 @@ impl Run {
     }
 
     pub fn level_presentation(&self, id: &str) -> Result<Project> {
+        if let Some(world) = self.stream_world() {
+            return levels::stream::region::shell(&world, id);
+        }
         let p = &self.template;
         let c = levels::config(p).ok_or("project has no levels")?;
         let layout = levels::Layout::new(p, c)?;
@@ -91,6 +113,10 @@ impl Run {
 
     /// Browser hosts may prepare in a gap between render submissions.
     pub fn prepare_level(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(region) = self.stream_region() {
+            region.world.warm_now(2);
+        }
         if let Some(task) = &mut self.loading {
             task.prepare(&self.template)
         }
@@ -104,6 +130,13 @@ impl Run {
         Ok(())
     }
     pub(super) fn prefetch_level(&mut self) {
+        if let (Some(region), Some(game)) = (self.stream_region(), self.state.play.as_ref()) {
+            if game.level.as_ref().is_some_and(|l| l.stream.is_some() && l.pending.is_none()) {
+                levels::stream::prefetch(&region, game);
+                self.loading = None;
+                return;
+            }
+        }
         let Some(target) = self
             .active_level()
             .and_then(|a| {
@@ -130,6 +163,17 @@ impl Run {
             .filter(|p| p.at == next)
             .cloned()
         else {
+            if self.active_level().is_some_and(|a| a.stream.is_some()) {
+                // The next region is derived before publication, so a failed
+                // build leaves the previous tick and stage in place.
+                let mut staged = self.state.clone();
+                let step = staged.step(commands, &self.nav, &mut self.rules, &mut self.temp)?;
+                if let Some(nav) = matching_navigation(&self.template, &staged, &self.nav)? {
+                    self.nav = nav;
+                }
+                self.state = staged;
+                return Ok(step);
+            }
             return self
                 .state
                 .step(commands, &self.nav, &mut self.rules, &mut self.temp);
@@ -149,7 +193,11 @@ impl Run {
             Some(
                 loader
                     .map_or_else(
-                        || levels::load(&self.template, to),
+                        || match self.stream_world() {
+                            Some(world) => levels::stream::region::open_in(&world, to)
+                                .and_then(|(p, nav, live)| levels::stream::region::arcade(&p, nav, live)),
+                            None => levels::load(&self.template, to),
+                        },
                         |task| task.finish(&self.template),
                     )
                     .and_then(|(mut game, nav)| {

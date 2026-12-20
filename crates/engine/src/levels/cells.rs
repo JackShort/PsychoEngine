@@ -193,8 +193,8 @@ pub(super) fn index(
         if !index.materials.is_empty() {
             foundation.push(format!("{folder}materials/coarse.mat"));
             for layer in &index.materials {
-                for edge in layer.streamed_edges() {
-                    detail.push(format!("{folder}materials/{}-{edge}.mat", layer.slot))
+                for file in layer.streamed_files() {
+                    detail.push(format!("{folder}{file}"))
                 }
             }
         }

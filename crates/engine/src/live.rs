@@ -889,7 +889,22 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                     json!({}),
                 );
             }
-            h.request("edit", a)
+            if let Some(sel) = a.get("select") {
+                let ids = sel.as_array().context("select must be an array of entity IDs")?;
+                ensure!(ids.len() <= 64, "select up to 64 entities");
+                for item in ids {
+                    let text = item.as_str().context("select entries must be entity ID strings")?;
+                    ensure!(!text.is_empty() && text.len() <= 128, "invalid entity ID in select");
+                }
+            }
+            let mut result = h.request("edit", a)?;
+            if let Some(lb) = result.opt("liveBuild").map(str::to_owned) {
+                result["build"] = json!(lb);
+            }
+            if let Some(lr) = result.opt("liveRevision").map(str::to_owned) {
+                result["revision"] = json!(lr);
+            }
+            Ok(result)
         }
         "query" | "ui" | "poll" | "feel" | "window" => inspect(db, &h, op, a),
         "capture" | "trace" => {

@@ -303,7 +303,7 @@ fn parts_get_their_material_family_and_textures() {
         ("head", Family::Skin),
         ("cartilage", Family::Skin),
         ("teeth", Family::Clearcoat),
-        ("eye", Family::Clearcoat),
+        ("eye", Family::Eye),
         ("eyelashes", Family::Hair),
         ("hairCards", Family::Hair),
     ] {
@@ -350,7 +350,7 @@ fn parts_get_their_material_family_and_textures() {
     }
     assert!(mentions(&report["mapped"], "material MI_Teeth_Baked as teeth with the clearcoat family"));
     assert!(!mentions(&report["mapped"], "MI_Saliva_Baked"));
-    for needle in ["corneal refraction", "scatter profile", "one colour from metahuman.hairColor"] {
+    for needle in ["refracts through the cornea", "scatter profile", "one colour from metahuman.hairColor"] {
         assert!(mentions(&report["approximated"], needle), "{needle}");
     }
     assert_eq!(report["licence"]["terms"][0], LICENCE_URL);

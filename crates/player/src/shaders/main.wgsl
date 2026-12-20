@@ -13,7 +13,9 @@ struct Skin{
 struct LayerTable{ layer:array<vec4f,128> }
 @group(0) @binding(12) var<uniform> surfaces:LayerTable;
 /*OE_MATERIAL_DETAIL*/
+/*OE_MATERIAL_VIRTUAL*/
 fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
+    /*OE_VIRTUAL_COLOR*/
     /*OE_DETAIL_COLOR*/
     return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
 }
@@ -22,6 +24,7 @@ struct SurfaceSample{
 }
 fn loaded(slot:u32)->bool{return surfaces.layer[slot].x>0.&&(u32(surfaces.layer[slot].z)&32u)==0u;}
 fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
+    /*OE_VIRTUAL_PAIR*/
     let config=surfaces.layer[slot];
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
     var tex:vec4f;
@@ -35,13 +38,39 @@ fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
     let tangent=max(vec2f(-1.),(nrm.xy*255.-128.)/127.);
     return SurfaceSample(rgb(tex.rgb),tex.a,tangent,nrm.z,nrm.w);
 }
+// With both screen gradients, so a virtual layer can filter anisotropically.
+fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
+    /*OE_VIRTUAL_GRAD*/
+    return baked(slot,p,max(length(ds),length(dt)));
+}
+// A model's vertex tangent in the plane of the surface, and its handedness
+// in w; zero w holds none. shade_surface sets it for each pixel.
+var<private> vertex_frame:vec4f;
+// A model's maps follow glTF: X along +U and Y up the image, toward -V. The
+// frame from screen gradients runs along -U and -V, since dpdy points down
+// the screen, so a model turns X over; scenery's own tiles were made for the
+// frame as it is.
+var<private> gltf_frame:bool;
+// The unit tangent and bitangent, up the image, of the vertex frame around `n`.
+fn frame_axes(n:vec3f)->mat2x3f{
+    let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
+    return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
+}
+// Turn `n` by a normal map's `delta`, along +U and +V. The vertex frame is
+// smooth across triangles; without one, the frame comes from how position
+// and texture coordinates change across the pixel.
 fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
+    if vertex_frame.w!=0.{
+        let axes=frame_axes(n);
+        return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+axes[0]*delta.x+axes[1]*delta.y);
+    }
     let a=cross(dy,n);
     let b=cross(n,dx);
     let tangent=a*s.x+b*t.x;
     let bitangent=a*s.y+b*t.y;
     let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
-    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*delta.x+bitangent*delta.y)*inv);
+    let along=select(delta.x,-delta.x,gltf_frame);
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*along+bitangent*delta.y)*inv);
 }
 fn axis_uv(p:vec3f,n:vec3f)->vec2f{
     if abs(n.y)>.84{return p.xz;}
@@ -83,6 +112,8 @@ struct Varying{
    @location(6) @interpolate(flat) data:vec4f,
    @location(7) old:vec4f,
    @location(8) vertex_mask:f32,
+   @location(9) flow:vec3f,
+   @location(10) tangent:vec4f,
 }
 struct Pixel{
    @location(0) color:vec4f,
@@ -242,7 +273,8 @@ struct ModelVertex {
     @location(2) color:vec4f,
     @location(3) joints:vec4u,
     @location(4) uv:vec2f,
-    @location(5) weights:vec4f,
+    // Weights, then the tangent with its handedness, as four bytes each.
+    @location(5) pair:vec2u,
 }
 struct ModelInstance {
     @location(6) mx:vec4f, @location(7) my:vec4f, @location(8) mz:vec4f,
@@ -296,10 +328,11 @@ fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
     if instance.refs.y==0u{return m;}
     let joint=v.joints+vec4u(instance.refs.y-1u);
-    var skin=model_joint(joint.x,previous)*v.weights.x;
-    if v.weights.y>0.{skin+=model_joint(joint.y,previous)*v.weights.y;}
-    if v.weights.z>0.{skin+=model_joint(joint.z,previous)*v.weights.z;}
-    if v.weights.w>0.{skin+=model_joint(joint.w,previous)*v.weights.w;}
+    let weights=unpack4x8unorm(v.pair.x);
+    var skin=model_joint(joint.x,previous)*weights.x;
+    if weights.y>0.{skin+=model_joint(joint.y,previous)*weights.y;}
+    if weights.z>0.{skin+=model_joint(joint.z,previous)*weights.z;}
+    if weights.w>0.{skin+=model_joint(joint.w,previous)*weights.w;}
     return m*skin;
 }
 fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
@@ -320,6 +353,40 @@ fn pane_alpha(layer:Coating,nov:f32)->f32{
     let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
     return 1.-layer.weight*(1.-fresnel)*(.945-.19*layer.rough);
 }
+// Root to tip direction of a fibre: an angle around the stored normal, from
+// a reference that depends on the normal alone. Zero holds no direction.
+// The cooker's art::visual::flow writes the byte with the same frame.
+fn fibre_flow(norm:vec4f)->vec3f{
+    let step=round(norm.w*127.);
+    if step==0.{return vec3f(0.);}
+    let n=normalize(norm.xyz);
+    let side=normalize(cross(n,select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(norm.y)*127.>114.5)));
+    let angle=(step-.5*sign(step))*.024736950;
+    return side*cos(angle)+cross(n,side)*sin(angle);
+}
+// A strand is stored as a ribbon lying flat on the card it grew from, half
+// its width to each side along normal × direction. Turn it to face the eye.
+// A strand thinner than STRAND_PIXELS keeps that width on screen and covers
+// that much less of it, so a hair never falls between pixels.
+const STRAND_PIXELS=1.;
+struct Strand{shift:vec3f,cover:f32}
+fn strand_face(p:vec3f,n:vec3f,along:vec3f,half:f32)->Strand{
+    let t=normalize(along+vec3f(0.,1e-12,0.));
+    let flat=normalize(cross(normalize(n+vec3f(0.,1e-12,0.)),t)+vec3f(1e-12,0.,0.));
+    let centre=p-flat*half;
+    let side=normalize(cross(f.eye.xyz-centre,t)+vec3f(1e-12,0.,0.));
+    let least=.5*STRAND_PIXELS*max((f.clip*vec4f(centre,1.)).w,0.)/f.lens.x;
+    let wide=max(abs(half),least);
+    return Strand(centre+side*(sign(half)*wide)-p,sat(abs(half)/max(wide,1e-12)));
+}
+// Which share of its strands a pixel keeps. The pattern moves with the
+// view's jitter, so the temporal resolve averages it into cover.
+// `own` differs from strand to strand, so strands that cross in a pixel are
+// kept or dropped apart and their cover adds up.
+fn strand_dither(p:vec2f,own:f32)->f32{
+    let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
+    return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
+}
 @vertex fn visual(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->Varying{
     var o:Varying;
     let m=deform(v,instance,false);
@@ -329,6 +396,15 @@ fn pane_alpha(layer:Coating,nov:f32)->f32{
     o.pos=f.clip*vec4f(o.p,1.);
     o.old=f.previous*old*vec4f(shape.previous,1.);
     o.n=transform_normal(m,shape.normal);
+    // The tangent turns with the surface; a mirroring transform turns its
+    // handedness over. Shading keeps it in the plane of the final normal,
+    // which morphs and deformation may have moved.
+    let tangent=unpack4x8snorm(v.pair.y);
+    let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
+    o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
+    o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
+    // Skin stores thickness in the same byte and needs no direction.
+    if coating(instance.refs.z).family==3u{o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),0.,0.);}
     /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z;
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -337,6 +413,16 @@ fn pane_alpha(layer:Coating,nov:f32)->f32{
     o.props=vec4u(u32(round((1.-instance.response.x)*255.)),u32(round(instance.response.y*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
     o.data=vec4f(f32(instance.refs.x),instance.response.w,1.,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
+    // A negative test level marks a strand and holds how far it has faded in.
+    if instance.glow.w<0.{
+        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
+        o.p+=strand.shift;
+        o.pos=f.clip*vec4f(o.p,1.);
+        o.old+=f.previous*vec4f(strand.shift,0.);
+        o.vertex_mask=strand.cover*-instance.glow.w;
+        o.albedo.a=instance.tint.a;
+        o.data.w=v.color.a;
+    }
     return o;
 }
 struct ModelShadow {
@@ -364,17 +450,29 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
 }
 @vertex fn visual_near(v:ModelVertex,obj:ModelInstance,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,obj,f.sun_near,i);}
 @vertex fn visual_far(v:ModelVertex,obj:ModelInstance,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,obj,f.sun_far,i);}
-fn model_alpha(kind:u32,uv:vec2f,span:f32)->f32{
+// A card seen edge on stretches one screen axis across many texels. One
+// sample at the mip that axis asks for blurs the mask across the whole card
+// and thin shapes fail the test together. Up to four samples along the long
+// axis, each at the mip of a quarter of it, keep the mask's detail across it.
+fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     if kind<64u||kind>=192u{return 1.;}
     let slot=kind-64u;
     let config=surfaces.layer[slot];
     if config.x==0.||(u32(config.z)&1u)==0u{return 1.;}
-    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
-    return surface_color(slot,uv,lod).a;
+    let across=dot(dx,dx)>=dot(dy,dy);
+    let sweep=select(dy,dx,across);
+    let wide=length(sweep);
+    let narrow=length(select(dx,dy,across));
+    let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
+    let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
+    var sum=0.;
+    for(var i=0.;i<steps;i+=1.){
+        sum+=surface_color(slot,uv+sweep*((i+.5)/steps-.5),lod).a;
+    }
+    return sum/steps;
 }
 @fragment fn visual_cutout(v:ModelShadow){
-    let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
-    let coverage=model_alpha(v.kind,v.uv,span)*v.opacity.w;
+    let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
     if coverage<v.opacity.y{discard;}
     let opacity=v.opacity.x*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<hash2(floor(v.pos.xy)){discard;}
@@ -441,18 +539,216 @@ fn specular(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
    let fresnel=f0+(1.-f0)*pow(1.-sat(dot(v,h)),5.);
    return min(vec3f(4.),fresnel*distribution*geom*nl);
 }
+// An anisotropic highlight stretches along `lobe_axis`, a world direction
+// with the strength in w, after KHR_materials_anisotropy. Only the program
+// for detailed surfaces sets it, for standard and clearcoat base layers.
+var<private> lobe_axis:vec4f;
+fn lobe_tangent(n:vec3f)->vec3f{return normalize(lobe_axis.xyz-n*dot(lobe_axis.xyz,n)+vec3f(1e-12,0.,0.));}
+fn gloss_lobe(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
+   if lobe_axis.w<=0.{return specular(n,v,l,f0,rough);}
+   let h=(v+l)*inverseSqrt(max(.000001,dot(v+l,v+l)));
+   let t=lobe_tangent(n);
+   let nh=sat(dot(n,h));let nv=sat(dot(n,v));let nl=sat(dot(n,l));
+   let a=max(.034,rough*rough);
+   let along=mix(a,1.,lobe_axis.w*lobe_axis.w);
+   let w=vec3f(dot(t,h)/along,dot(cross(n,t),h)/a,nh);
+   let distribution=1./max(.0001,PI*along*a*sq(dot(w,w)));
+   let k=(rough+1.)*(rough+1.)*.125;
+   let geom=.25/max(.001,(nv*(1.-k)+k)*(nl*(1.-k)+k));
+   let fresnel=f0+(1.-f0)*pow(1.-sat(dot(v,h)),5.);
+   return min(vec3f(4.),fresnel*distribution*geom*nl);
+}
+// The environment seen in an anisotropic surface: reflect about a normal
+// bent towards the stretch, as the glTF sample viewer does.
+fn lobe_normal(n:vec3f,v:vec3f,rough:f32)->vec3f{
+   let t=lobe_tangent(n);
+   let bent=cross(cross(t,v),t);
+   let k=1.-lobe_axis.w*(1.-rough);
+   return normalize(mix(bent,n,k*k*k*k)+vec3f(1e-12,0.,0.));
+}
 struct Reflections { diffuse:vec3f, glossy:vec3f }
-fn local_brdf(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32)->Reflections{
-   var reflected:Reflections;
-   if f.counts.z==0u{return reflected;}
+// Hair. `axis` runs from root to tip. Inclinations are sines against the
+// plane normal to the fibre and `azimuth` is the cosine of the angle between
+// light and view around it. Three paths after Marschner et al. 2003: light
+// reflected at the surface (R), transmitted through (TT), and reflected once
+// inside (TRT). Cuticle scales lean towards the root, so R moves to the root
+// and the two coloured paths move to the tip.
+struct Fibre { front:vec3f, through:vec3f, body:f32 }
+// Normal distribution of the summed inclinations. Its deviation is twice the
+// half-angle width, which keeps the reflected energy bounded.
+fn fibre_lobe(x:f32,width:f32)->f32{return exp(-x*x/(8.*width*width))/(5.01326*width);}
+// Von Mises ring around the fibre, normalized for a narrow lobe.
+fn fibre_ring(kappa:f32,c:f32)->f32{return exp(kappa*(c-1.))*sqrt(kappa*.159155);}
+fn fibre(axis:vec3f,v:vec3f,l:vec3f,pigment:vec3f,f0:f32,rough:f32,thin:f32)->Fibre{
+    let si=dot(axis,l);let so=dot(axis,v);
+    let ci=sqrt(max(0.,1.-si*si));let co=sqrt(max(0.,1.-so*so));
+    let cd=sqrt(sat(.5+.5*(ci*co+si*so)));
+    let azimuth=clamp((dot(l,v)-si*so)/max(.0001,ci*co),-1.,1.);
+    let mid=sqrt(.5+.5*azimuth);
+    let s=si+so;
+    // Half-angle deviation of the surface highlight, 3.4 to 12.6 degrees.
+    // Authored roughness keeps the width it had with the earlier lobes.
+    let width=mix(.06,.22,rough*rough);
+    let tilt=.07;
+    let dye=max(pigment,vec3f(.0001));
+    let depth=1./max(.25,cd);
+    let fr=f0+(1.-f0)*pow(1.-cd*mid,5.);
+    var front=vec3f(fibre_lobe(s+2.*tilt,width)*.25*mid*fr);
+    let fi=f0+(1.-f0)*pow(1.-.5*cd,5.);
+    front+=fibre_lobe(s-3.*tilt,2.*width)*fibre_ring(mix(18.,5.,rough),azimuth)*sq(1.-fi)*fi*pow(dye,vec3f(.8*depth));
+    let ft=f0+(1.-f0)*pow(1.-cd,5.);
+    let through=fibre_lobe(s-tilt,.5*width)*fibre_ring(mix(6.,2.5,rough),-azimuth)*sq(1.-ft)*thin*pow(dye,vec3f(.5*depth));
+    let spread=ci/max(.09,cd*cd);
+    return Fibre(front*spread,through*spread,ci);
+}
+// Hair behind the lit side of a lock sits in that lock's own shade. Both
+// reflected paths fade across the terminator as a surface's cosine would,
+// which also keeps the edge of a shadow map out of the highlight.
+fn fibre_side(facing:f32)->f32{return smoothstep(-.2,.3,facing);}
+// Root to tip direction on the surface. A stored direction comes first. The
+// rest take the world direction of increasing V: dividing by the UV Jacobian
+// keeps root to tip on mirrored islands and back faces, where the bare cross
+// term changes sign. Tests compare against the size of their own inputs, so a
+// distant card and a close one take the same branch.
+fn fibre_axis(n:vec3f,gn:vec3f,stored:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec3f{
+    let det=ds.x*dt.y-ds.y*dt.x;
+    let span=dot(ds,ds)*dot(dt,dt);
+    var along=stored;
+    if dot(stored,stored)<=0.{
+        along=(dy*ds.x-dx*dt.x)*select(-1.,1.,det>=0.);
+        if det*det<=1e-6*span{
+            // Collapsed to a line in UV: follow the gradient of V on the surface.
+            let side=select(-1.,1.,dot(dx,cross(dy,gn))>=0.);
+            along=(cross(dy,gn)*ds.y+cross(gn,dx)*dt.y)*side;
+        }
+    }
+    var flat=along-gn*dot(gn,along);
+    if dot(flat,flat)<=1e-6*dot(along,along)||dot(along,along)<1e-30{
+        // No usable UV direction. Hair hangs: take the fall line of the
+        // skinned surface, which does not depend on the pixel footprint.
+        let fall=select(vec3f(0.,-1.,0.),vec3f(1.,0.,0.),abs(gn.y)>.999);
+        flat=fall-gn*dot(gn,fall);
+    }
+    flat=normalize(flat);
+    // The unit direction then turns into the plane of the shading normal.
+    // Triangles of one lock agree along their shared edges, and the detail
+    // normal tilts the fibre, which moves the highlights along it.
+    let bent=flat-n*dot(n,flat);
+    return select(flat,normalize(bent),dot(bent,bent)>.06);
+}
+// Skin. One diffusion profile serves three ranges, after Christensen and
+// Burley 2015: the screen filter in skin.wgsl up close, its integral over the
+// local curvature where it spans under a pixel, and the share that crosses
+// thin parts. art::visual::skin holds the same numbers and checks them.
+const SKIN_SHAPE=vec3f(.00045,.00009,.000072);
+// Mean red radius in pixels where the screen filter starts and where it
+// carries all of the scattering. skin.wgsl reads the same pair.
+const SKIN_NEAR=vec2f(.75,2.);
+// Metres of body under a vertex from the fourth normal byte. Zero is unmeasured.
+fn skin_depth(w:f32)->f32{
+    let step=round(w*127.);
+    return select(1.,.0005*exp2((step-1.)/18.),step>0.);
+}
+// Share of the scattering left to the screen filter for a profile whose red
+// shape spans `px` pixels.
+fn skin_near(px:f32)->f32{
+    return select(0.,smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*px),(f.shading.y&1u)!=0u);
+}
+// Diffuse response at the cosine `x` on a surface curving once per `1/k`
+// shapes: Lambert with the terminator softened by the profile, same total.
+fn skin_wrap(x:vec3f,k:vec3f)->vec3f{
+    let w=1.65*k*inverseSqrt(1.+4.4*k*k)+1e-5;
+    let w2=w*w;
+    return .5*(x+sqrt(x*x+w2))/(sqrt(1.+w2)+w2*asinh(1./w));
+}
+fn skin_through(metres:f32,shape:vec3f)->vec3f{
+    return .25*exp(-metres/shape)+.75*exp(-metres/(3.*shape));
+}
+// What the screen filter needs beside the light: the profile's scale in
+// sevenths, the albedo's brightness to restore detail after filtering, and
+// one bit of identity so two bodies in contact do not share light.
+fn skin_pack(level:f32,albedo:f32,odd:bool)->f32{
+    return (level+sat(albedo)*.996)*select(1.,-1.,odd);
+}
+// Fine relief in texture space: xy bends the highlight normal, z dims it in
+// pores and w is the roughness that relief becomes once it is too small to
+// draw. One tile of the noise spans about 21 mm of skin whatever the
+// unwrap, on the nearer of two octaves so that stretch cannot slide it.
+fn skin_pores(uv:vec2f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->vec4f{
+    let span=max(1e-20,dot(ds,ds)+dot(dt,dt));
+    let level=log2(max(1e-3,sqrt((dot(dx,dx)+dot(dy,dy))/span)/.021));
+    let low=floor(level);
+    let rate=exp2(low);
+    let lod=log2(max(1e-6,256.*rate*sqrt(.5*span)));
+    let fine=mix(detail_tex(uv*rate,lod),detail_tex(uv*rate*2.,lod+1.),smoothstep(.35,.65,level-low));
+    let lost=sat(lod*.4);
+    return vec4f((fine.rg-.5)*.18,mix(.7+.3*smoothstep(.28,.52,fine.a),.92,lost),.004*lost);
+}
+// Skin as each light meets it. Red travels farthest under the surface, so
+// it sees the smoothest normal and the widest terminator.
+struct Flesh { red:vec3f, green:vec3f, blue:vec3f, k:vec3f, thin:vec3f, back:vec3f, depth:f32 }
+fn flesh_diffuse(s:Flesh,l:vec3f)->vec3f{
+    return skin_wrap(vec3f(dot(s.red,l),dot(s.green,l),dot(s.blue,l)),s.k);
+}
+// Light entering the far side of a thin part.
+fn flesh_through(s:Flesh,l:vec3f)->vec3f{return s.thin*sat((.3-dot(s.back,l))/1.3);}
+// Two lobes share the highlight: a tight one and a broad haze around it.
+fn gloss_pair(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,tight:f32,broad:f32)->vec3f{
+    return mix(specular(n,v,l,f0,broad),specular(n,v,l,f0,tight),.85);
+}
+struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
+// A lamp's highlight. Rectangles and tubes integrate the lobe over their
+// shape; spheres move it to their point nearest the reflected ray and
+// widen it by their size (area.wgsl).
+fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32)->vec3f{
+   if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
+   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis);}
+   // A stretched lobe gathers more of a sphere along its stretch.
+   var stretch=0.;
+   if lobe_axis.w>0.{stretch=mix(max(.034,rough*rough),1.,lobe_axis.w*lobe_axis.w);}
+   let g=area_glint(lights[lamp],p,reflect(-v,n),rough,stretch);
+   return sample.radiance*gloss_lobe(n,v,g.l,f0,rough)*g.scale;
+}
+// Light from the lamps around a point, for every family in one walk. The
+// shadow lookup is the larger part of a surface shader, and each place that
+// asks for it is compiled in again, which slows surfaces that never go there.
+// `family` 3 is skin, shaded through `s`, `tight` and `broad`. 4 is hair along
+// `axis`, which also fills `gloss` and `body`. Anything else is a plain surface.
+fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32)->Tress{
+   var lit:Tress;
+   if f.counts.z==0u{return lit;}
    let list=lamp_list(p);
-   for(var i=0u;i<list.count;i++){
-      let sample=local_light(lamp_at(list,i),p,n,gn);
-      if sample.cosine<=0.{continue;}
-      reflected.diffuse+=sample.radiance*sample.cosine;
-      reflected.glossy+=sample.radiance*specular(n,v,sample.wi,f0,rough);
+   let flesh=family==3u;
+   let hair=family==4u;
+   let mode=select(select(0u,1u,hair),2u,flesh);
+   // Only thin skin pays for a second look at each lamp, from its far side.
+   let looks=select(1u,2u,flesh&&s.thin.x>.004);
+   for(var i=0u;i<list.count*looks;i++){
+      let behind=i>=list.count;
+      let lamp=lamp_at(list,select(i,i-list.count,behind));
+      let sample=lamp_sample(lamp,select(p,p-s.back*s.depth,behind),n,select(gn,-gn,behind),mode);
+      if all(sample.radiance<=vec3f(0.)){continue;}
+      if behind{
+         lit.surface.diffuse+=sample.radiance*flesh_through(s,sample.wi);
+         continue;
+      }
+      if flesh{
+         lit.surface.diffuse+=sample.radiance*flesh_diffuse(s,sample.wi);
+         if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad),lamp_gloss(lamp,sample,p,n,v,f0,tight),.85);}
+         continue;
+      }
+      let facing=select(sample.cosine,dot(sample.wi,n),hair);
+      if facing>0.{
+         lit.surface.diffuse+=sample.radiance*facing;
+         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough);
+      }
+      if hair{
+         let strand=fibre(axis,v,sample.wi,pigment,layer.reflectance,layer.rough,thin);
+         lit.gloss+=sample.radiance*(strand.front*fibre_side(facing)+strand.through);
+         lit.body+=sample.radiance*strand.body*sat((facing+.35)/1.35);
+      }
    }
-   return reflected;
+   return lit;
 }
 fn encode_id(i:u32)->vec3f{
     return vec3f(f32(i&255u),f32((i>>8u)&255u),f32((i>>16u)&255u))/255.;
@@ -462,15 +758,19 @@ fn encode_id(i:u32)->vec3f{
 // Using the same vertex entry points keeps depth invariant on both passes.
 fn coverage_test(v:Varying){
    let kind=v.props.z;
-   let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let span=max(length(ux),length(uy));
    if f.settings.z==4u&&f.mask.x>0u{
        let flag=kind==9u||kind==25u;
        let tag=u32(v.data.x);
        if tag<f.mask.x||tag>f.mask.y||(f.mask.z==1u&&!flag){discard;}
    }
    if kind>=64u{
-       let coverage=model_alpha(kind,v.uv,span)*v.vertex_mask;
-       if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+       let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
+       if v.dye.w<0.{
+           // A strand: its cover is the share of the pixel it fills.
+           if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
+       } else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
    }
    if kind>=29u&&kind<64u{
        let slot=fixed_layer(kind);
@@ -549,9 +849,15 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
 // same buffer. See decals.rs for the layout.
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
-struct Paint{base:vec3f,rough:f32,cover:f32}
-fn decals(p:vec3f,n:vec3f,base:vec3f,rough:f32)->Paint{
-    var out=Paint(base,rough,0.);
+// Words per row and rows kept. Match ROW_WORDS and MAX in decals.rs.
+const DECAL_ROW_WORDS=24u;
+const DECAL_ROWS=256u;
+// `metal` adds to the surface's metalness after `cover` takes its share,
+// so flat decals leave it as they always did. `glow` is light they emit.
+struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
+// `n` is the surface's own normal and `mapped` the normal its maps give.
+fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->Paint{
+    var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
     var level=0u;
     for(;level+1u<f.decal.x;level++){
         let g=f.decal_grid[level];
@@ -563,20 +869,212 @@ fn decals(p:vec3f,n:vec3f,base:vec3f,rough:f32)->Paint{
     let first=f.decal.y+(cell>>8u);
     // Scene order: a later decal paints over an earlier one.
     for(var k=0u;k<(cell&255u);k++){
-        let row=f.decal.z+clusters[first+k]*20u;
+        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let across=decal_row(row);
         let along=decal_row(row+4u);
-        let q=vec3f(dot(decal_row(row),vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(decal_row(row+8u),vec4f(p,1.)));
+        let ahead=decal_row(row+8u);
+        let q=vec3f(dot(across,vec4f(p,1.)),dot(along,vec4f(p,1.)),dot(ahead,vec4f(p,1.)));
         if any(abs(q)>vec3f(1.)){continue;}
         let tint=decal_row(row+12u);
         let form=decal_row(row+16u);
+        let more=decal_row(row+20u);
         let rim=select(max(abs(q.x),abs(q.z)),length(q.xz),form.x>.5);
         // Fade toward the ends of the projection and on a surface that
         // runs along it, where the footprint would smear.
-        let a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
+        var a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
             *smoothstep(.15,.45,abs(dot(n,normalize(along.xyz))));
-        out.base=mix(out.base,tint.rgb,a);
-        if form.z>=0.{out.rough=mix(out.rough,form.z,a);}
+        var color=tint.rgb;
+        var paint_rough=form.z;
+        var paint_metal=more.w;
+        var light=color;
+        if form.w>0.{
+            // An imported surface across the box: its top edge toward -Z and
+            // its left toward -X. Its footprint comes from how the box's own
+            // coordinates change across the pixel, which runs on past the
+            // decal's edge, so mips do not jump there.
+            let slot=u32(form.w)-1u;
+            let uv=q.xz*.5+.5;
+            let span=.5*max(length(vec2f(dot(across.xyz,dx),dot(ahead.xyz,dx))),length(vec2f(dot(across.xyz,dy),dot(ahead.xyz,dy))));
+            let s=baked(slot,uv,span);
+            color*=s.base;
+            light=color;
+            a*=s.alpha;
+            paint_rough=select(s.roughness,form.z,form.z>=0.);
+            paint_metal=select(s.metal,more.w,more.w>=0.);
+            if more.z>0.{
+                let t=normalize(across.xyz-n*dot(across.xyz,n)+vec3f(1e-12,0.,0.));
+                let b=normalize(ahead.xyz-n*dot(ahead.xyz,n)+vec3f(1e-12,0.,0.));
+                let d=s.detail*more.z;
+                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x+b*d.y);
+                out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
+            }
+            if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
+        }
+        out.base=mix(out.base,color,a);
+        if paint_rough>=0.{out.rough=mix(out.rough,paint_rough,a);}
+        out.metal=select(out.metal*(1.-a),mix(out.metal,paint_metal,a),paint_metal>=0.);
+        out.glow=mix(out.glow,light*more.y,a);
         out.cover=max(out.cover,a);
+    }
+    return out;
+}
+// Material features in shading.x. Match quality.rs.
+const SHADE_OCCLUSION_MAPS=65536u;
+const SHADE_PARALLAX=131072u;
+const SHADE_ANISOTROPY=262144u;
+const SHADE_EYES=1048576u;
+const SHADE_LAYER_BLEND=2097152u;
+const SHADE_SKIN_MAPS=4194304u;
+const SHADE_VERTEX_TANGENTS=8388608u;
+// Parallax search steps, fewest and most, then steps towards the sun, and
+// the least relief on screen worth a search. Match quality.rs.
+const PARALLAX_STEPS=vec3f(8.,32.,8.);
+const PARALLAX_PIXELS=.5;
+// A slot's relief map and its height range, in words after the decal rows:
+// the relief slot plus one, then quarter millimetres, then a second layer's
+// slot plus one and its edge's height and sharpness in fifteenths. See
+// decals.rs and art::material::relief::link.
+const HEIGHT_STEP_M=.00025;
+fn relief_link(slot:u32)->u32{return clusters[f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+slot];}
+// What a detailed surface changes before it is shaded.
+struct Detail{
+    uv:vec2f,       // where the surface's maps are read
+    occlusion:f32,  // of indirect light, from the relief map
+    shadow:f32,     // of sunlight, by the relief itself
+    axis:vec4f,     // anisotropy: world direction and strength
+    iris:f32,       // eye: share of the iris under the cornea
+    cornea:f32,     // eye: weight of the cornea's coat
+    limbus:f32,     // eye: darkening at the rim of the iris
+    forward:vec3f,  // eye: the iris plane's normal
+    blend:f32,      // share of the second layer over the first
+    layer:u32,      // the second layer's slot
+}
+// Height is 1 at the top of the relief. Step down the view until the ray
+// passes under it, then interpolate the last step.
+fn parallax_search(slot:u32,uv:vec2f,shift:vec2f,lod:f32,steps:f32)->vec3f{
+    let step=1./steps;
+    var depth=0.;
+    var gap=1.-surface_color(slot,uv,lod).a;
+    var last_depth=0.;
+    var last_gap=gap;
+    for(var i=0.;i<steps&&gap>depth;i+=1.){
+        last_depth=depth;
+        last_gap=gap-depth;
+        depth+=step;
+        gap=1.-surface_color(slot,uv+shift*depth,lod).a;
+    }
+    let after=gap-depth;
+    let t=mix(last_depth,depth,sat(last_gap/max(1e-5,last_gap-after)));
+    return vec3f(uv+shift*t,t);
+}
+// Shadow the point at `depth` by relief between it and the sun, softly:
+// the higher the relief rises over the ray, and the nearer, the darker.
+fn parallax_shadow(slot:u32,uv:vec2f,rise:vec2f,depth:f32,lod:f32)->f32{
+    var over=0.;
+    for(var k=1.;k<=PARALLAX_STEPS.z;k+=1.){
+        let s=depth*k/PARALLAX_STEPS.z;
+        let ray=1.-depth+s;
+        over=max(over,(surface_color(slot,uv+rise*s,lod).a-ray)*(1.-k/(PARALLAX_STEPS.z+1.)));
+    }
+    return 1.-sat(over*4.);
+}
+// `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
+// across the pixel, and `px` the reciprocal clip W.
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32)->Detail{
+    var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
+    let features=f.shading.x;
+    // How u and v change along the surface, in units per metre.
+    let det=dot(gn,cross(dx,dy));
+    if abs(det)<1e-24{return out;}
+    let a=cross(dy,gn);let b=cross(gn,dx);
+    let gu=(a*ds.x+b*dt.x)/det;
+    let gv=(a*ds.y+b*dt.y)/det;
+    let span=max(length(ds),length(dt));
+    if layer.family==7u&&(features&SHADE_EYES)!=0u{
+        // The view refracts at the cornea and travels down to an iris that
+        // lies deepest at its centre: depth h(r)=D(1-(r/R)^2) under a cornea
+        // of radius R in texture units. Two refinements find where it lands.
+        let radius=layer.weight*.5;
+        let c=uv0-.5;
+        let r0=length(c);
+        // The eye looks along the normal at the iris centre, found from how
+        // the normal turns with the texture.
+        let m=ds.x*dt.y-ds.y*dt.x;
+        if abs(m)>1e-14{
+            let along_u=(bend_x*dt.y-bend_y*ds.y)/m;
+            let along_v=(bend_y*ds.x-bend_x*dt.x)/m;
+            out.forward=normalize(gn-along_u*c.x-along_v*c.y+vec3f(1e-12,0.,0.));
+        }
+        // The iris is mapped across the plane facing `forward`, so lift the
+        // gradients off the cornea's tilted tangent plane onto that one.
+        let lift=1./max(dot(gn,out.forward),.2);
+        let pu=gu-gn*(dot(gu,out.forward)*lift);
+        let pv=gv-gn*(dot(gv,out.forward)*lift);
+        let metres=2./max(1e-6,length(pu)+length(pv));
+        let deepest=layer.rough*radius*metres;
+        let k=sqrt(layer.reflectance);
+        let ray=refract(-V,gn,(1.-k)/(1.+k));
+        let down=max(dot(ray,-out.forward),.1);
+        var e=uv0;
+        for(var i=0;i<2;i++){
+            let r=length(e-.5)/max(radius,1e-4);
+            let lateral=ray*(deepest*max(0.,1.-r*r)/down);
+            e=uv0+vec2f(dot(pu,lateral),dot(pv,lateral));
+        }
+        out.iris=1.-smoothstep(radius*.94,radius*1.02,r0);
+        out.uv=mix(uv0,e,out.iris);
+        out.cornea=1.-smoothstep(radius*1.04,radius*1.22,r0);
+        out.limbus=smoothstep(radius*.72,radius,r0)*(1.-smoothstep(radius,radius*1.16,r0));
+    }
+    let link=relief_link(slot);
+    if (link&255u)==0u{return out;}
+    let relief=(link&255u)-1u;
+    let config=surfaces.layer[relief];
+    if config.x<=0.{return out;}
+    let lod=max(config.y,log2(max(.001,span*config.w))-.36);
+    let height=f32((link>>8u)&255u)*HEIGHT_STEP_M;
+    let nv=dot(V,gn);
+    if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
+        // The texture moves by `shift` where the ray reaches the bottom of
+        // the relief. A grazing view moves it no further than at 78°.
+        let tilt=max(nv,.2);
+        let shift=-vec2f(dot(gu,V),dot(gv,V))*height/tilt;
+        let reach=sqrt(max(0.,1.-nv*nv))/tilt*height*f.lens.x*px;
+        if reach>=PARALLAX_PIXELS{
+            if f.settings.x==1u{
+                // Compact: one step, limited to the relief's own height.
+                out.uv=uv0+shift*tilt*(1.-surface_color(relief,uv0,lod).a);
+            }else{
+                let steps=clamp(min(mix(PARALLAX_STEPS.x,PARALLAX_STEPS.y,1.-nv),reach),PARALLAX_STEPS.x,PARALLAX_STEPS.y);
+                let hit=parallax_search(relief,uv0,shift,lod,round(steps));
+                out.uv=hit.xy;
+                let toward=dot(f.sun.xyz,gn);
+                if toward>0.&&hit.z>0.{
+                    let rise=vec2f(dot(gu,f.sun.xyz),dot(gv,f.sun.xyz))*height/max(toward,.2);
+                    out.shadow=parallax_shadow(relief,hit.xy,rise,hit.z,lod);
+                }
+            }
+        }
+    }
+    let held=baked(relief,out.uv,span);
+    if (features&SHADE_OCCLUSION_MAPS)!=0u{out.occlusion=held.base.r;}
+    if (features&SHADE_ANISOTROPY)!=0u&&held.roughness>.004&&layer.family<=1u{
+        // The direction is in the texture's frame, as a normal map's is: X
+        // along +U and Y up the image.
+        var t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x-normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
+        if vertex_frame.w!=0.{t=frame_axes(gn)*held.detail.xy;}
+        out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
+    }
+    let second=(link>>16u)&255u;
+    if second>0u&&(features&SHADE_LAYER_BLEND)!=0u&&surfaces.layer[second-1u].x>0.{
+        // The mask places the second layer. Its edge reaches into hollows
+        // before it covers what stands above them, as far as `follow` says.
+        let follow=f32((link>>24u)&15u)/15.;
+        let edge=1.-.98*f32(link>>28u)/15.;
+        let mask=held.base.g;
+        out.blend=sat((mask+follow*(mask-held.alpha)-.5)/edge+.5);
+        out.layer=second-1u;
+        out.axis.w*=1.-out.blend;
     }
     return out;
 }
@@ -584,14 +1082,30 @@ fn decals(p:vec3f,n:vec3f,base:vec3f,rough:f32)->Paint{
 // classes 0..63, while visual() supplies a 64-based material index.
 // Only visual instances carry coating bits. Both paths use the same light
 // field and retain the fabric response of procedural cloth.
-fn shade_surface(v:Varying,model_slot:bool)->Pixel{
+// `living` says whether the surface may be skin or hair. Each entry point
+// passes a constant, and a compiler drops their lighting from the program of
+// one that passes false. That program then shades every other surface as
+// fast as it did before skin and hair grew. `deep` likewise holds relief
+// maps, anisotropy and eyes: surface_detail() and what it changes.
+fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   // How the surface's own normal turns across the pixel: the curvature of
+   // skin and the axis of an eye.
+   let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
+   let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
    // Reciprocal clip W must be positive for a visible projection. Keep the
    // test after all four derivatives. On tile-based GPUs a kill-capable
    // fragment path can avoid varying quad footprints at tiny silhouettes.
    if v.pos.w<=0. { discard; }
+   vertex_frame=vec4f(0.);
+   gltf_frame=model_slot;
+   if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+       let gn=normalize(v.n+vec3f(1e-15));
+       let along=v.tangent.xyz-gn*dot(gn,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+   }
    let body=!model_slot&&((v.data.x>0.&&v.data.x<1000.)||v.data.x>=10000.);
    var n=normalize(v.n+vec3f(.000001));
    var base=v.albedo.xyz;
@@ -791,14 +1305,32 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
            }
        }
    }
+   var veil=1.;
+   var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
+   if deep&&model_slot&&kind<192u{
+       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w);
+       ao*=detail.occlusion;
+   }
+   let uv=detail.uv;
    if model_slot&&kind<192u{
        let slot=kind-64u;
        if surfaces.layer[slot].x>0.{
-           let sample=baked(slot,v.uv,max(length(ds),length(dt)));
+           let sample=baked_grad(slot,uv,ds,dt);
+           veil=sample.alpha;
            base*=sample.base;
-           n=cotangent(n,sample.detail,dx,dy,ds,dt);
+           var bump=sample.detail;
            rough*=sample.roughness;
            metal*=sample.metal;
+           if detail.blend>0.{
+               // The second layer keeps its own colour and response; the
+               // piece's colour factor and tint stay with the first.
+               let over=baked_grad(detail.layer,uv,ds,dt);
+               base=mix(base,over.base,detail.blend);
+               bump=mix(bump,over.detail,detail.blend);
+               rough=mix(rough,over.roughness,detail.blend);
+               metal=mix(metal,over.metal,detail.blend);
+           }
+           n=cotangent(n,bump,dx,dy,ds,dt);
            if (u32(surfaces.layer[slot].z)&2u)!=0u{
                // Thin foliage cards use the same two-sided diffuse and
                // transmission as terrain foliage. Face the visible side.
@@ -809,6 +1341,11 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
                metal=0.;
                rough=max(.51,rough);
            }
+       }
+       if detail.cornea>0.{
+           // The iris rim darkens, and the iris is lit as the plane it is.
+           base*=1.-.55*detail.limbus;
+           n=normalize(mix(n,detail.forward,.8*detail.iris));
        }
    }
    if kind==17u{
@@ -872,9 +1409,13 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        wetness*=1.-coverage;
    }
    var gn=normalize(v.n+vec3f(1e-15));
+   // A strand is a fibre over its card. The card's normal is the lit side of
+   // its lock from any view. Turned to the eye, as a card's is, the sunlit rim
+   // of a head would shade as its far side.
+   let fibre_strand=layer.family==4u&&v.dye.w<0.;
    if layer.family==2u||layer.family==4u||layer.family==5u||layer.family==6u{
-       n=select(n,-n,dot(n,V)<0.);
-       gn=select(gn,-gn,dot(gn,V)<0.);
+       n=select(n,-n,!fibre_strand&&dot(n,V)<0.);
+       gn=select(gn,-gn,!fibre_strand&&dot(gn,V)<0.);
    }
    if layer.family==2u{
        rough=mix(rough,layer.rough,layer.weight);
@@ -888,20 +1429,48 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    // light holds the unpainted colour, so it takes the same change. A lamp
    // mesh keeps its own glow.
    var repaint=vec3f(1.);
+   var painted_glow=vec3f(0.);
    if allow_light&&kind!=15u&&layer.family!=2u&&f.decal.w!=0u{
-       let paint=decals(v.p,gn,base,rough);
+       let paint=decals(v.p,gn,n,base,rough,dx,dy);
        repaint=paint.base/max(base,vec3f(.02));
-       base=paint.base;rough=paint.rough;metal*=1.-paint.cover;
+       base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
+       n=paint.normal;painted_glow=paint.glow;
    }
    base*=1.-.19*wetness;
    rough=mix(rough,max(.118,rough*.384),wetness);
    // Tokuyoshi-Kaplanyan geometric specular anti-aliasing: widen effective
    // specular roughness by screen-space normal variance while keeping `rough`
    // exact for material diagnostics.
+   // Skin keeps the mapped normal for diffuse light. Pores bend only the
+   // highlights, and widen them once they are too small to draw.
+   let flesh=living&&layer.family==3u;
+   let macro_n=n;
+   var cavity=1.;
+   var relief=0.;
+   var skin_reach=1.;
+   if flesh{
+       let pores=skin_pores(v.uv,dx,dy,ds,dt);
+       n=cotangent(n,pores.xy,dx,dy,ds,dt);
+       cavity=pores.z;
+       relief=pores.w;
+       // A relief map on skin holds how far light scatters under the texel,
+       // as a share of the family's distance, and the cavity of pores and
+       // creases, which dims the highlight further.
+       // Only a textured piece has a link: select() would read past the
+       // table for an untextured one.
+       var link=0u;
+       if model_slot&&kind<192u&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{link=relief_link(kind-64u);}
+       if (link&255u)>0u{
+           let held=baked((link&255u)-1u,v.uv,max(length(ds),length(dt)));
+           skin_reach=held.base.b;
+           cavity*=held.metal;
+       }
+   }
    let dndu=dpdx(n);
    let dndv=dpdy(n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   let spec_rough=sqrt(clamp(rough*rough+min(2.*spec_var,.18),.0016,1.));
+   let spread=min(2.*spec_var,.18)+relief;
+   let spec_rough=sqrt(clamp(rough*rough+spread,.0016,1.));
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
    // dynamic GI probes compose without double-lighting.
@@ -918,7 +1487,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    // Fold I(n) + t I(-n) into (1+t) I(n (1-t)/(1+t)) for
    // first-order probe irradiance. This also broadens tap selection
    // on thin foliage, with one gather for both sides.
-   let diffuse_n=select(n,n*((1.-.56)/(1.+.56)),canopy);
+   let diffuse_n=select(macro_n,n*((1.-.56)/(1.+.56)),canopy);
    if lightmapped{
        bounce=baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
    }else if allow_light{
@@ -940,10 +1509,33 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
            bounce=indirect(v.p,diffuse_n);
        }
    }
+   let hair=living&&layer.family==4u;
    let ndl=dot(n,f.sun.xyz);
    let sun=scene_sun(v.p);
-   let shadow_n=select(n,n*clamp(ndl*5.,-1.,1.),canopy);
-   let shade=select(1.,umbra(v.p,shadow_n,true,v.pos.xy),allow_light);
+   let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
+   var skin:Flesh;
+   var near=0.;
+   var skin_level=0.;
+   var skin_px=0.;
+   if flesh{
+       skin_level=max(1.,round(layer.weight*skin_reach*7.));
+       let shape=SKIN_SHAPE*(skin_level/7.);
+       skin_px=shape.x*f.lens.x*v.pos.w;
+       near=skin_near(skin_px);
+       // The rest of the scattering is shaded here: the profile over the
+       // radius the surface curves at, on normals smoothed as far as each
+       // colour travels.
+       let far=1.-near;
+       let curve=sqrt((dot(bend_x,bend_x)+dot(bend_y,bend_y))/max(1e-12,dot(dx,dx)+dot(dy,dy)));
+       let soft=vec3f(.85,.35,.25)*far;
+       skin.red=normalize(mix(macro_n,gn,soft.x));
+       skin.green=normalize(mix(macro_n,gn,soft.y));
+       skin.blue=normalize(mix(macro_n,gn,soft.z));
+       skin.k=min(shape*curve,vec3f(1.))*far;
+       skin.depth=v.flow.x;
+       skin.thin=skin_through(skin.depth,shape);
+       skin.back=gn;
+   }
    let trans=select(0.,.29,organic||cloth||kind==11u);
    // Reflection and transmission integrate opposite hemispheres. Approximate
    // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
@@ -957,16 +1549,58 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        let through=vec3f(.96,1.,.64)*(.52+.47*forward);
        lambert=vec3f(mix(back,front,facing))+through*mix(front,back,facing);
    }
+   // The sun reaches the far side of an ear unless something else shades
+   // that side. The near side's own shadow says nothing of it, so thin skin
+   // asks twice, through the one lookup the shader holds.
+   var crossing=vec3f(0.);
+   if flesh{
+       lambert=flesh_diffuse(skin,f.sun.xyz);
+       crossing=flesh_through(skin,f.sun.xyz);
+   }
+   let lit_behind=crossing.x>.002;
+   var shades=vec2f(1.);
+   if allow_light{
+       let sides=select(1u,2u,lit_behind);
+       for(var side=0u;side<sides;side++){
+           let far=side==1u;
+           shades[side]=umbra(select(v.p,v.p-gn*skin.depth,far),select(shadow_n,-gn,far),!far,v.pos.xy);
+       }
+   }
+   let shade=shades.x*detail.shadow;
+   let backlit=select(vec3f(0.),crossing*shades.y,lit_behind);
    var f0=mix(vec3f(.039+.039*wetness),base,metal);
    if layer.family==2u||layer.family==3u||layer.family==4u{
        f0=mix(f0,vec3f(layer.reflectance),layer.weight);
    }
-   let local=local_brdf(v.p,n,gn,V,f0,spec_rough);
+   var tight=spec_rough;
+   var broad=spec_rough;
+   var strand=vec3f(0.,1.,0.);
+   var thin=1.;
+   if hair{
+       strand=fibre_axis(n,gn,v.flow,dx,dy,ds,dt);
+       // Wisps and the rim let light through. A dense card facing the viewer holds it.
+       // Small mips keep alpha within one test level of the test, so measure
+       // density on that span and every mip reads alike.
+       let dense=sat((veil-v.dye.w)/max(.02,min(v.dye.w,1.-v.dye.w)));
+       thin=sat(.2+.8*max(1.-dense*dense*(3.-2.*dense),sq(1.-sat(dot(gn,V)))));
+       // A strand always faces the eye and has no painted density.
+       if v.dye.w<0.{thin=.55;}
+   }else if flesh{
+       tight=sqrt(clamp(sq(.75*rough)+spread,.0016,1.));
+       broad=sqrt(clamp(sq(1.3*rough)+spread,.0016,1.));
+   }
+   if deep{lobe_axis=detail.axis;}
+   let tress=lamp_light(v.p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),skin,tight,broad,strand,base,layer,thin);
+   let local=tress.surface;
    let diffuse=base*(1.-metal*.698);
-   var direct=diffuse*(sun*shade*lambert+local.diffuse)*.31831;
+   var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
    var gi=select(diffuse*bounce*ao,baked_indirect,lightmapped);
    if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);}
-   let reflected=reflect(-V,n);let nv=sat(select(leaf_dot,abs(leaf_dot),canopy));
+   // A fibre mirrors the view into a cone around itself, not across a surface.
+   // The cone's direction nearest the normal stands for the part a card sees.
+   let slope=dot(V,strand);
+   let mirror=select(reflect(-V,n),n*sqrt(max(0.,1.-slope*slope))-strand*slope,hair);
+   let reflected=select(mirror,reflect(-V,lobe_normal(n,V,spec_rough)),deep&&lobe_axis.w>0.);let nv=sat(select(leaf_dot,abs(leaf_dot),canopy||fibre_strand));
    var distant=vec3f(0.);
    if f.sky.x>.5{distant=environment_lobe(reflected,spec_rough);}
    else{distant=sky_light(reflected);}
@@ -978,10 +1612,15 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        env_ref=mix(bounce,distant,sky_visibility);
        split=environment_brdf(nv,spec_rough,f0);
    }
-   let local_env=local_environment(v.p,reflected,spec_rough);
+   // A traced hit replaces the box-projected probes. A miss keeps them.
+   // An iris drops this reflection for its cornea's, so it traces no ray.
+   let traced_env=traced_environment(v.p,gn,reflected,spec_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
+   let local_env=traced_env+local_environment(v.p,reflected,spec_rough)*(1.-traced_env.a);
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
-   let brdf=local.glossy+specular(n,V,f.sun.xyz,f0,spec_rough)*sun*shade;
+   var sunlit_gloss=gloss_lobe(n,V,f.sun.xyz,f0,spec_rough);
+   if flesh{sunlit_gloss=gloss_pair(n,V,f.sun.xyz,f0,tight,broad);}
+   let brdf=local.glossy+sunlit_gloss*sun*shade;
    let spec_scale=select(1.,.244+wetness*.648,kind==1u||organic);
    // Reflected sky and probe light, kept apart from lamp and sun highlights
    // so the composition pass can occlude ambient light alone.
@@ -989,22 +1628,44 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
    var spec=brdf*spec_scale+ambient_spec;
    // Thin layers are evaluated in the lighting pass. Their contributions
    // stay separate in the direct, indirect and specular diagnostics.
-   if model_slot&&layer.family==1u {
-       let coat_r=sqrt(clamp(layer.rough*layer.rough+min(2.*spec_var,.18),.0016,1.));
-       let coat_f=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
-       let beneath=1.-layer.weight*coat_f;
+   // A clearcoat, or the cornea over an eye: a sharp lobe on the eye's own
+   // normal, whose highlight the iris beneath it does not repeat.
+   var coat=layer;
+   var coat_n=n;
+   var coat_nv=nv;
+   var coat_mirror=mirror;
+   var coat_var=spec_var;
+   if detail.cornea>0.{
+       // The cornea lies on the eyeball, smooth under the iris's normal.
+       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
+       coat=Coating(1u,detail.cornea,.02,layer.reflectance);
+       coat_n=gn;
+       coat_nv=sat(dot(gn,V));
+       coat_mirror=reflect(-V,gn);
+       spec*=1.-detail.iris;
+       ambient_spec*=1.-detail.iris;
+   }
+   if model_slot&&coat.family==1u {
+       lobe_axis.w=0.;
+       let coat_r=sqrt(clamp(coat.rough*coat.rough+min(2.*coat_var,.18),.0016,1.));
+       let coat_f=coat.reflectance+(1.-coat.reflectance)*pow(1.-coat_nv,5.);
+       let beneath=1.-coat.weight*coat_f;
        var sky_coat=far_env;
-       if f.sky.x>.5{sky_coat=environment_lobe(reflected,coat_r);}
-       let coat_env=local_environment(v.p,reflected,coat_r);
+       if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
+       // A cornea mirrors windows and lights as the catchlights that make an
+       // eye look alive. Its Fresnel weight is too small for the faint
+       // reflection cut, so it always traces; eyes cover few pixels.
+       let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,select(coat_f*coat.weight,1.,detail.cornea>0.));
+       let coat_env=coat_traced+local_environment(v.p,coat_mirror,coat_r)*(1.-coat_traced.a);
        sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
        var coat_weight=vec3f(coat_f*(1.-coat_r*.72));
-       if f.sky.w>.5{coat_weight=environment_brdf(nv,coat_r,vec3f(layer.reflectance));}
-       let highlight=specular(n,V,f.sun.xyz,vec3f(layer.reflectance),coat_r)*sun*shade;
-       let lamps=local_brdf(v.p,n,gn,V,vec3f(layer.reflectance),coat_r);
+       if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat.reflectance));}
+       let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat.reflectance),coat_r)*sun*shade;
+       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.).surface;
        direct*=beneath;
        gi*=beneath;
-       spec=spec*beneath+layer.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
-       ambient_spec=ambient_spec*beneath+layer.weight*sky_coat*coat_weight*ao;
+       spec=spec*beneath+coat.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
+       ambient_spec=ambient_spec*beneath+coat.weight*sky_coat*coat_weight*ao;
    }else if model_slot&&layer.family==2u{
        // The transparent pipeline uses straight alpha. Preserve the
        // reflected lobe as the destination shows through at grazing angles.
@@ -1013,30 +1674,28 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        gi*=1.-.76*layer.weight;
        spec/=max(.035,pane);
        ambient_spec/=max(.035,pane);
-   }else if model_slot&&layer.family==3u{
-       // Channel-dependent wrap approximates shallow subsurface scattering.
-       let width=vec3f(.48,.23,.16)*(.65+layer.rough);
-       let wrap=clamp((vec3f(ndl)+width)/(1.+width),vec3f(0.),vec3f(1.));
-       let rim=vec3f(.34,.073,.028)*sat(-ndl)*pow(sat(dot(-f.sun.xyz,V)),4.);
-       direct+=diffuse*sun*shade*.31831*layer.weight*(wrap-vec3f(sat(ndl))+rim);
-       spec*=1.-.19*layer.weight;
-       ambient_spec*=1.-.19*layer.weight;
+   }else if flesh{
+       // Skin uses the surface roughness for both lobes. The layer's width
+       // slot holds their strength, including the sky and local probes.
+       let reflection=cavity*layer.rough;
+       spec*=reflection;
+       ambient_spec*=reflection;
    }
-   if model_slot&&layer.family==4u {
-       // The V axis follows fibers. A broad, pigment-tinted secondary
-       // lobe sits alongside a narrow specular streak along the tangent.
-       let tangent=dx*dt.x-dy*ds.x;
-       let fall=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(n.y)>.95);
-       let along=select(cross(n,fall),tangent,dot(tangent,tangent)>1e-13);
-       let strand=normalize(along+.045*n);
-       let h=normalize(V+f.sun.xyz+vec3f(1e-12));
-       let facing=dot(strand,h);
-       let sharp=exp2(-sq(facing-.07)*mix(107.,10.,layer.rough));
-       let wide=exp2(-sq(facing+.18)*mix(41.,5.,layer.rough));
-       let strand_light=sun*shade*(.28+.72*sat(ndl))+.37*local.diffuse;
-       spec=spec*(1.-.48*layer.weight)+layer.weight*strand_light*(sharp*layer.reflectance+wide*sqrt(max(vec3f(0.),base))*.071);
-       ambient_spec*=1.-.48*layer.weight;
-       direct+=layer.weight*base*sun*shade*.079*sat(-ndl);
+   if hair{
+       // Every light gets its own highlights, shadow and falloff. The share
+       // of the layer weight replaces the surface response with the fibre.
+       let lit=fibre(strand,V,f.sun.xyz,base,layer.reflectance,layer.rough,thin);
+       let sunlit=sun*shade;
+       let body=base*.31831*(sunlit*lit.body*sat((ndl+.35)/1.35)+tress.body);
+       // The ring of mirror directions is wide, so the environment lobe that
+       // the surface path already gathered stands in for it.
+       let across=sqrt(max(0.,1.-sq(dot(V,strand))));
+       let grazing=layer.reflectance+(1.-layer.reflectance)*pow(1.-across,5.);
+       let inner=.065*pow(max(base,vec3f(.0001)),vec3f(.8));
+       let around=env_ref*ao*(vec3f(grazing)+inner);
+       direct=mix(direct,body,layer.weight);
+       spec=mix(spec,sunlit*(lit.front*fibre_side(ndl)+lit.through)+tress.gloss+around,layer.weight);
+       ambient_spec=mix(ambient_spec,around,layer.weight);
    }else if layer.family==5u{
        // Grazing-angle fabric sheen and a soft diffuse terminator.
        let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
@@ -1059,6 +1718,7 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
        }
        glow=base*3.61*power;
    }
+   glow+=painted_glow;
    var c=direct+gi+spec+glow+custom_emission;
    if body{
       let rim=pow(1.-nv,2.);
@@ -1088,23 +1748,46 @@ fn shade_surface(v:Varying,model_slot:bool)->Pixel{
       case 15u:{c=vec3f(rough,metal,ao);}
       case 17u:{c=local_env.rgb;}
       case 18u:{c=vec3f(shade,cloud_shadow(v.p),aerial_transmittance(f.eye.xyz,v.p,dist));}
+      // Skin alone: how thin the body is under it, the share of its
+      // scattering the screen filter would take, and how far that reaches.
+      case 19u:{
+         c=vec3f(0.);
+         if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
+      }
+      // For the path-traced reference (diagnostics/reference.rs): reflected
+      // sky, probe and traced light before occlusion, lamp irradiance, and
+      // the reflectance and lobe it traces from.
+      case 20u:{c=split*env_ref;}
+      case 21u:{c=local.diffuse;}
+      case 22u:{c=f0;}
+      case 23u:{c=vec3f(spec_rough,metal,0.);}
       default:{}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
    let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&luma(glow)>.25));
    var o:Pixel;
-   let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.);
+   // Diffuse light on skin near enough to filter, as the filter will see it
+   // through the air. Everything else leaves the mark of no skin.
+   var scatter=vec4f(0.);
+   if near>0.&&f.settings.z==0u{
+       scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),(u32(v.data.x)&1u)==1u));
+   }
+   let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
    o.color=vec4f(min(c,vec3f(ceiling)),ambient_share);
    // Screen reflections are sharp. Rough models use the prefiltered sky.
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
-   if layer.family==1u{reflection=max(reflection,.44*layer.weight*(1.-smoothstep(.075,.29,layer.rough)));}
+   if coat.family==1u{reflection=max(reflection,.44*coat.weight*(1.-smoothstep(.075,.29,coat.rough)));}
+   if flesh{reflection*=layer.rough;}
    o.motion=vec4f(velocity,reactive,reflection);
    /*OE_NORMAL_OUT*/
+   /*OE_SCATTER_OUT*/
    return o;
 }
-@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false);}
-@fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true);}
+@fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false);}
+@fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true,false,false);}
+@fragment fn deep_surface(v:Varying)->Pixel{return shade_surface(v,true,false,true);}
+@fragment fn living_surface(v:Varying)->Pixel{return shade_surface(v,true,true,false);}
 // The opaque scene behind the transparent pass. Only the transparent
 // pipeline has this group. A frame without refraction binds a single
 // depth texel here and never reads it.
@@ -1233,15 +1916,16 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
     return vec4f(0.);
 }
 @fragment fn transparent(v:Varying)->Pixel{
-   let span=max(length(dpdx(v.uv)),length(dpdy(v.uv)));
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let span=max(length(ux),length(uy));
    // Whether the interpolated surface curves, for refraction through
    // glass. Vertex normals are too coarse to size a solid from, so the
    // curvature in 1/m only tells a flat face from a round one.
    let facing=normalize(v.n+vec3f(1e-15));
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
-   let coverage=model_alpha(v.props.z,v.uv,span)*v.vertex_mask;
-   var out=shade_surface(v,true);
+   let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+   var out=shade_surface(v,true,true,true);
    let layer=coating(v.props.w);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
    var pane=1.;

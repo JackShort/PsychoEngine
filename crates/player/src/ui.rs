@@ -153,8 +153,7 @@ impl Overlay {
     fn prepare(&mut self, game: &Game, projection: [f32; 16], alpha: f32) -> JsResult<()> {
         let inputs = self.events.len();
         if let Err(error) = self.prepare_ui(game, projection, alpha, None) {
-            let reason = error
-                .as_string()
+            let reason = crate::fault_text(&error)
                 .unwrap_or_else(|| "UI frame failed".into());
             let Some(rejection) = self.surface.rollback(reason) else {
                 return Err(error);

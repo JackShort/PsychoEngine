@@ -1,10 +1,8 @@
 //! A prepared MLV1 packet holds the color pyramid followed by the response
 //! pyramid. Keep its buffer in JS. Copy only complete rows into Wasm each turn.
 use super::material;
-#[cfg(target_arch = "wasm32")]
 use super::{Layout, Materials, w};
-#[cfg(target_arch = "wasm32")]
-use js_sys::Uint8Array;
+use crate::shared::{Packet as Uint8Array, same};
 
 const BUDGET: u32 = 2 * 1024 * 1024;
 const HEADER: u32 = 16;
@@ -46,7 +44,13 @@ impl Cursor {
     }
 
     fn next(&mut self, budget: u32) -> Option<Rows> {
-        let count = (budget / (self.side * 4)).min(self.side - self.y);
+        let left = self.side - self.y;
+        let mut count = (budget / (self.side * 4)).min(left);
+        // A block format takes whole blocks, four rows high. Only the strip
+        // that ends a level may be shorter.
+        if count < left {
+            count -= count % 4;
+        }
         if count == 0 || self.map == 2 {
             return None;
         }
@@ -73,7 +77,6 @@ impl Cursor {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 pub(super) struct Pending {
     pub(super) slot: u32,
     flags: u32,
@@ -82,7 +85,6 @@ pub(super) struct Pending {
     scratch: Vec<u8>,
 }
 
-#[cfg(target_arch = "wasm32")]
 impl Materials {
     /// Offset zero starts a new packet. Require both the original transferred
     /// array and the exact offset thereafter. Replacing the material set
@@ -128,7 +130,7 @@ impl Materials {
         };
         if p.slot != slot
             || p.cursor.edge != edge
-            || !js_sys::Object::is(&p.packet, packet)
+            || !same(&p.packet, packet)
             || (offset != 0 && offset != p.cursor.offset)
         {
             return Err("stale or out-of-order detail upload".into());
@@ -200,6 +202,7 @@ mod tests {
                     assert_eq!((r.map, r.side, r.y), (map, side, y));
                     assert_eq!(r.bytes.start, next);
                     assert!(r.count > 0 && r.count <= side - y);
+                    assert!(r.y % 4 == 0 && (r.count % 4 == 0 || r.y + r.count == side));
                     next += side * 4 * r.count;
                     assert_eq!(r.bytes.end, next);
                     budget -= r.bytes.end - r.bytes.start;

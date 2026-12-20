@@ -10,6 +10,32 @@ pub(super) trait Vertex: Point + bytemuck::Pod {
     fn section(&self) -> u8 {
         0
     }
+    /// Joints and weights of a skinned vertex. Zero weights for rigid ones.
+    fn influences(&self) -> [(u16, u8); 4] {
+        [(0, 0); 4]
+    }
+}
+/// World and texture area of triangles, three source indices each.
+fn area<V: Vertex>(vertices: &[V], ids: impl Iterator<Item = u32>) -> [f64; 2] {
+    let mut sum = [0f64; 2];
+    let ids = ids.collect::<Vec<_>>();
+    for t in ids.chunks_exact(3) {
+        let v = [t[0], t[1], t[2]].map(|i| &vertices[i as usize]);
+        let [a, b, c] = v.map(|v| v.position().as_dvec3());
+        sum[0] += 0.5 * (b - a).cross(c - a).length();
+        let [p, q, r] = v.map(|v| { let x = v.attributes(); glam::dvec2(x[3] as f64, x[4] as f64) });
+        sum[1] += 0.5 * (q - p).perp_dot(r - p).abs();
+    }
+    sum
+}
+/// Whether a simplified cutout keeps its covered area: the surface within
+/// 1.5% of its area, the texture area within 0.5%.
+fn covers(before: [f64; 2], after: [f64; 2]) -> bool {
+    (after[0] - before[0]).abs() <= 0.015 * before[0] && (after[1] - before[1]).abs() <= 0.005 * before[1].max(1e-12)
+}
+/// The joint with the largest weight, lowest joint on a tie.
+fn dominant<V: Vertex>(v: &V) -> Option<u16> {
+    v.influences().into_iter().filter(|i| i.1 > 0).max_by_key(|&(j, w)| (w, std::cmp::Reverse(j))).map(|i| i.0)
 }
 impl Vertex for crate::visual::ModelVertex {
     fn attributes(&self) -> [f32; 5] {
@@ -20,6 +46,9 @@ impl Vertex for crate::visual::ModelVertex {
             self.uv[0],
             self.uv[1],
         ]
+    }
+    fn influences(&self) -> [(u16, u8); 4] {
+        std::array::from_fn(|k| (self.joints[k], self.weights[k]))
     }
 }
 impl Vertex for crate::Vertex {
@@ -51,10 +80,17 @@ struct Patch {
 pub(super) struct Draft {
     pub group: Group,
     pub indices: Vec<Vec<u32>>,
+    /// Indices into the source vertices and accumulated error of a mesh
+    /// coarser than all roots together, when one reduces them enough.
+    pub apex: Vec<(Vec<u32>, f32)>,
 }
 
 struct Builder<'a, V> {
     vertices: &'a [V],
+    /// Some vertex carries skin weights: lock dominant joint changes.
+    skinned: bool,
+    /// An alpha-tested surface: keep its covered area at every level.
+    cutout: bool,
     // Scratch map remaps sparse source indices locally for each simplifier
     // invocation. Never allocate the complete asset's vertex set per patch.
     remap: Vec<u32>,
@@ -170,24 +206,54 @@ impl<V: Vertex> Builder<'_, V> {
                 }
             }
         }
+        // A skinned surface collapses only inside one dominant joint. Where
+        // the dominant joint changes, vertices keep their weights at every
+        // level, so the bend reads the same on parent and children.
+        if self.skinned {
+            for t in local.chunks_exact(3) {
+                for k in 0..3 {
+                    let (a, b) = (t[k] as usize, t[(k + 1) % 3] as usize);
+                    if dominant(&self.vertices[original[a] as usize]) != dominant(&self.vertices[original[b] as usize]) {
+                        locks[a] = true;
+                        locks[b] = true;
+                    }
+                }
+            }
+        }
         if locks.iter().all(|v| *v) {
             return None;
         }
         let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&points), 12, 0).ok()?;
         let mut error = 0.;
-        let target = (self.target * 3).min((local.len() / 6) * 3);
-        let reduced = meshopt::simplify_with_attributes_and_locks(
-            &local,
-            &adapter,
-            &attrs,
-            &[0.012, 0.012, 0.012, 0.037, 0.037],
-            20,
-            &locks,
-            target,
-            self.limit,
-            S::LockBorder | S::Regularize | S::ErrorAbsolute,
-            Some(&mut error),
-        );
+        let mut target = (self.target * 3).min((local.len() / 6) * 3);
+        let source = self.cutout.then(|| self.area(&original, &local));
+        let reduced = loop {
+            let reduced = meshopt::simplify_with_attributes_and_locks(
+                &local,
+                &adapter,
+                &attrs,
+                &[0.012, 0.012, 0.012, 0.037, 0.037],
+                20,
+                &locks,
+                target,
+                self.limit,
+                S::LockBorder | S::Regularize | S::ErrorAbsolute,
+                Some(&mut error),
+            );
+            // An alpha test passes on a fixed share of texture area, so a
+            // cutout keeps its covered area while the surface keeps its
+            // area and the texture area it spans, without folds. Back off
+            // toward the input until it does, or keep the input.
+            let Some(before) = source else { break reduced };
+            if covers(before, self.area(&original, &reduced)) {
+                break reduced;
+            }
+            let next = ((target + local.len()) / 6) * 3;
+            if next >= local.len() || next <= target {
+                return None;
+            }
+            target = next;
+        };
         if reduced.len() >= indices.len()
             || reduced.is_empty()
             || !error.is_finite()
@@ -216,6 +282,61 @@ impl<V: Vertex> Builder<'_, V> {
             return None;
         }
         Some((triangles, error))
+    }
+
+    /// World and texture area of triangles given in source indices.
+    fn covered(&self, ids: &[u32]) -> [f64; 2] {
+        area(self.vertices, ids.iter().copied())
+    }
+    /// World and texture area of triangles given in local indices.
+    fn area(&self, original: &[u32], local: &[u32]) -> [f64; 2] {
+        area(self.vertices, local.iter().map(|&i| original[i as usize]))
+    }
+
+    /// Simplify the union of the roots with only the group's own border
+    /// and islands locked. Borders between roots no longer bind, so this
+    /// can fall well below the roots. Each pass halves the triangles and
+    /// may lose at most `limit`, six times the usual step, until a third of
+    /// the conventional coarse level. A pass that saves a
+    /// quarter of the last kept level becomes the next level, so the error
+    /// grows in steps and a far view can stop at the first that suffices.
+    fn apex(&mut self, roots: &[Patch], coarse: usize) -> Vec<(Vec<u32>, f32)> {
+        let all = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
+        let mut indices = all.clone();
+        let inherited = roots.iter().fold(0f32, |e, r| e.max(r.node.error));
+        let goal = (coarse / 3).max(4) * 3;
+        let (target, limit) = (self.target, self.limit);
+        self.limit = limit * 6.;
+        // Each pass keeps a cutout's covered area against its input; the
+        // passes together must also stay within that bound of the roots.
+        let covered = self.cutout.then(|| self.covered(&all));
+        let mut error = 0f32;
+        let mut levels: Vec<(Vec<u32>, f32)> = vec![];
+        // A pass that barely reduces would otherwise repeat for long.
+        for _ in 0..12 {
+            if indices.len() <= goal {
+                break;
+            }
+            // Half the triangles each pass, so the error grows in steps.
+            self.target = indices.len() / 6;
+            let Some((next, lost)) = self.simplify(&indices) else { break };
+            if covered.is_some_and(|before| !covers(before, self.covered(&next))) {
+                break;
+            }
+            error += lost;
+            indices = next;
+            let last = levels.last().map_or(all.len(), |l| l.0.len());
+            if indices.len() * 4 <= last * 3 {
+                levels.push((indices.clone(), inherited + error));
+            }
+        }
+        self.target = target;
+        self.limit = limit;
+        // The first levels and the coarsest one.
+        if levels.len() > MAX_APEX {
+            levels.drain(MAX_APEX - 1..levels.len() - 1);
+        }
+        levels
     }
 
     fn partition(&mut self, faces: &mut [Triangle], parts: usize, out: &mut Vec<Patch>) {
@@ -277,6 +398,42 @@ impl<V: Vertex> Builder<'_, V> {
     }
 }
 
+/// Per node, each joint's box over the node's own vertices, then merged
+/// upward. Children follow their parents, so a reverse pass sees every
+/// child complete before its parent.
+fn bones<V: Vertex>(vertices: &[V], indices: &[Vec<u32>], nodes: &[Node]) -> Vec<Vec<Bone>> {
+    let mut out = indices.iter().map(|ids| {
+        let mut joints = BTreeMap::<u16, (Vec3, Vec3)>::new();
+        for &i in ids {
+            let v = &vertices[i as usize];
+            let p = v.position();
+            for (joint, weight) in v.influences() {
+                if weight > 0 {
+                    let b = joints.entry(joint).or_insert((p, p));
+                    *b = (b.0.min(p), b.1.max(p));
+                }
+            }
+        }
+        joints.into_iter().map(|(j, (lo, hi))| Bone(j, lo.to_array(), hi.to_array())).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
+    for n in (0..nodes.len()).rev() {
+        for c in nodes[n].child_range() {
+            let child = std::mem::take(&mut out[c]);
+            for b in &child {
+                match out[n].binary_search_by_key(&b.0, |x| x.0) {
+                    Ok(k) => {
+                        let a = &mut out[n][k];
+                        *a = Bone(a.0, Vec3::from(a.1).min(b.1.into()).to_array(), Vec3::from(a.2).max(b.2.into()).to_array());
+                    }
+                    Err(k) => out[n].insert(k, *b),
+                }
+            }
+            out[c] = child;
+        }
+    }
+    out
+}
+
 pub(super) fn build<V: Vertex>(
     vertices: &[V],
     indices: &[u32],
@@ -327,8 +484,12 @@ pub(super) fn build<V: Vertex>(
         .div_ceil(target)
         .max(count.div_ceil(target * 64))
         .min((count / (target * 3)).max(1));
+    let skinned = settings.skinned;
+    let cutout = settings.cutout;
     let mut builder = Builder {
         vertices,
+        skinned,
+        cutout,
         remap: vec![u32::MAX; vertices.len()],
         target,
         // Bound the per-step simplification error even when a patch is
@@ -338,6 +499,7 @@ pub(super) fn build<V: Vertex>(
     };
     let mut front = Vec::with_capacity(roots);
     builder.partition(&mut faces, roots, &mut front);
+    let apex = builder.apex(&front, coarse);
     let mut q: VecDeque<_> = front.into();
     let mut group = Group {
         slot,
@@ -360,8 +522,12 @@ pub(super) fn build<V: Vertex>(
     if group.nodes.len() == roots {
         return None;
     }
+    if skinned {
+        group.bones = bones(vertices, &encoded, &group.nodes);
+    }
     Some(Draft {
         group,
         indices: encoded,
+        apex,
     })
 }

@@ -3,15 +3,20 @@ use art::material::{self,Layer,MAX_LAYERS,block::Format};
 use wgpu as w;
 mod retain;
 mod detail;
-#[cfg(target_arch="wasm32")]mod link;
-#[cfg(target_arch="wasm32")]pub(crate) use link::link;
+mod link;
+pub(crate) mod tiles;
+pub(crate) use link::{link, link_virtual};
 pub struct Materials{
     detail: detail::Detail,
+    /// Virtual layers: tile cache, page table and feedback.
+    pub tiles: tiles::Tiles,
     pub maps:[w::TextureView;2],
     pub settings:w::Buffer,
     pub parameters:[[f32;4];MAX_LAYERS],
     pub bytes:usize,
     pub inherited:Vec<[u32;3]>,
+    /// Per slot, its relief map and height. See art::material::relief::link.
+    pub links:[u32;MAX_LAYERS],
     textures:[w::Texture;2],
     format:Format,
     dim:u32,
@@ -82,8 +87,19 @@ impl Materials{
             2*format.bytes(s,s)*count as usize
         }).sum::<usize>()+std::mem::size_of_val(&parameters);
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
-        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,inherited:Vec::new()})
+        let budget=crate::tier::Tier::new(compact,None)?.virtual_budget();
+        let tiles=tiles::Tiles::new(device,layers,format,if dim==512{budget}else{0})?;
+        let bytes=bytes+tiles.table_bytes();
+        let mut links=[0;MAX_LAYERS];
+        for layer in layers{
+            // A second layer that is not loaded leaves the first uncovered.
+            let layer=&material::Layer{layer:layer.layer.filter(|l|*l<count),..layer.clone()};
+            if layer.relief.is_some_and(|r|r<count){links[layer.slot as usize]=material::relief::link(layer)}
+        }
+        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,tiles,inherited:Vec::new(),links})
     }
+    /// The slot of a level surface by its asset ID.
+    pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..128 are the one-based slot numbers.
     pub fn terrain(&self,frame:&mut crate::lighting::Frame,t:&world::Terrain)->Result<(),String>{
@@ -129,7 +145,9 @@ impl Materials{
                     data=next;
                 }
             }
-            self.parameters[slot as usize]=[edge as f32,first as f32,flags as f32,self.dim as f32];
+            // The shader reads the eight semantic bits. A cutout's test
+            // level above them only steers the mip filter.
+            self.parameters[slot as usize]=[edge as f32,first as f32,(flags&255) as f32,self.dim as f32];
             q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));
             return Ok(())
         }
@@ -139,7 +157,7 @@ impl Materials{
             if self.parameters[layer.slot as usize][0]>=layer.edge as f32{continue}
             let tile=layer.decode()?;
             let first=self.dim.ilog2()-tile.edge.ilog2();
-            self.parameters[tile.slot as usize]=[tile.edge as f32,first as f32,tile.flags as f32,self.dim as f32];
+            self.parameters[tile.slot as usize]=[tile.edge as f32,first as f32,(tile.flags&255) as f32,self.dim as f32];
             let slot=tile.slot;
             tile.levels(|n,color,response|{
                 let level=self.dim.ilog2()-n.ilog2();
@@ -149,5 +167,21 @@ impl Materials{
             });
         }
         q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));Ok(())
+    }
+}
+impl Materials{
+    /// Once a frame: take the newest tile feedback and upload what has
+    /// arrived. True when the tile cache was just allocated.
+    pub fn virtual_frame(&mut self,d:&w::Device,q:&w::Queue)->bool{
+        let allocated=self.tiles.update(d,q);
+        if allocated{self.bytes+=self.tiles.cache_bytes()}
+        allocated
+    }
+    /// Pages the camera needs: slot, level, column, row and tile mask each.
+    pub fn virtual_requests(&self)->Vec<u32>{self.tiles.requests()}
+    /// A page prepared by `art::material::tiled::prepare` for this device.
+    pub fn virtual_receive(&mut self,slot:u32,packet:&[u8])->Result<usize,String>{
+        if !self.tiles.active(){return Err("this profile streams no virtual tiles".into())}
+        self.tiles.receive(slot,packet)
     }
 }

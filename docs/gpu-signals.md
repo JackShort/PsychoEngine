@@ -58,9 +58,9 @@ python3 -B tests/gpu-signals.py target/opaque-check --browser
 python3 -B tests/gpu-live.py target/opaque-check
 ```
 
-### Recorded result
+### Measured result
 
-Release 171 passed [seven authorization and input rejections](evidence/gpu-order/signals.json) and [twelve browser runs](evidence/gpu-order/signals-browser.json) on Chromium 147 with Apple Metal WebGPU. Across 52 camera samples, every requested object tag agreed exactly with the ID view. The maximum vector distance between a requested normal and the independent normal view was 0.005545. Sky decoded to zero. The unrequested control allocated no optional attachment. Standard and Compact also switched resolution twice before the next submission to check stale bindings.
+Release 171 passed seven authorization and input rejections and twelve browser runs on Chromium 147 with Apple Metal WebGPU. Across 52 camera samples, every requested object tag agreed exactly with the ID view. The maximum vector distance between a requested normal and the independent normal view was 0.005545. Sky decoded to zero. The unrequested control allocated no optional attachment. Standard and Compact also switched resolution twice before the next submission to check stale bindings.
 
-The [live Psychoscript query and MCP capture](evidence/gpu-order/signals-live.json) sampled the guest’s 128-byte measurement buffer in the same frame as HDR, pass order and gameplay tick. These checks cover the generic opaque, sky and procedural geometry paths in the fixture. They do not qualify any third-party visual effect or the visual quality of a game.
-[Kit 215](evidence/sdk215/README.md) exercised independent material selection. Its eight declaration variants produced 24 WebGPU runs across both real-time profiles and offline film. The [live test](evidence/sdk215/live.json) preserved all sampled material and object IDs from the query to the later capture. The six terrain normals evolved between those frames.
+The live Psychoscript query and MCP capture sampled the guest’s 128-byte measurement buffer in the same frame as HDR, pass order and gameplay tick. These checks cover the generic opaque, sky and procedural geometry paths in the fixture. They do not qualify any third-party visual effect or the visual quality of a game.
+Kit 215 exercised independent material selection. Its eight declaration variants produced 24 WebGPU runs across both real-time profiles and offline film. The live test preserved all sampled material and object IDs from the query to the later capture. The six terrain normals evolved between those frames.

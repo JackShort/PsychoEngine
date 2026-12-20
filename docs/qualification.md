@@ -47,7 +47,7 @@ The browser harness uses the local Chromium and Playwright environment. Set `CLI
 * A browser worker publishes only the prefix through tick 775. After receiving the suffix, a test progress message proves it executed tick 776 privately. The harness terminates it and gives another worker the last published save plus 38 inputs. The replacement must reproduce the entire terminal ledger. This deliberately tests interrupted publication and recovery. It does not measure a production watchdog timeout.
 * The independent blank-project run verifies the same two failure modes inside a behavior in the exported player. It compares the entire Wasm ledger and checks all 17 state digests against the native receipts.
 
-`native.json` retains the native tick samples, input hash, checkpoints, failure records, effects, every baseline digest and native order-call samples. `checked.json` retains browser timing samples, cross-target results, player hashes, device and runtime identifiers, worker recovery and the complete timing matrix. `gameplay/native.json` contains the fresh project's native evidence. A failed browser run writes `last-failure.json`. Keep distinct output directories for independent measurements.
+`native.json` retains the native tick samples, input hash, checkpoints, failure records, effects, every baseline digest and native order-call samples. `checked.json` retains browser timing samples, cross-target results, player hashes, device and runtime identifiers, worker recovery and the complete timing matrix. `gameplay/native.json` contains the fresh project's native results. A failed browser run writes `last-failure.json`. Keep distinct output directories for independent measurements.
 
 ## Measured sample
 

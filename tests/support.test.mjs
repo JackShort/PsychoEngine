@@ -2,7 +2,7 @@
 // web/support.mjs, with stand-ins for the browser globals.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {phone,webgpuIssue,explainFailure,failureText,watchViewport} from '../web/support.mjs'
+import {phone,webgpuIssue,explainFailure,failureText,watchViewport,outputOptions,storeOutput,watchRange} from '../web/support.mjs'
 
 const media=matches=>()=>({matches})
 const canvas={transferControlToOffscreen(){}}
@@ -101,4 +101,26 @@ test('viewport watching works without the newer viewport APIs', ()=>{
   env.fire('resize')
   assert.equal(calls,1)
   stop()
+})
+
+test('the output choice defaults to auto, keeps a stored mode and sends the display range', ()=>{
+  const store=new Map()
+  const localStorage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)}
+  let listener
+  const env={localStorage,matchMedia:q=>({matches:q==='(dynamic-range: high)',addEventListener:(_,f)=>{listener=f}})}
+  assert.deepEqual(outputOptions(env),{output:'auto',displayRange:'high'})
+  assert.equal(storeOutput('hdr',env),true)
+  assert.deepEqual(outputOptions(env),{output:'hdr',displayRange:'high'})
+  assert.equal(storeOutput('bright',env),false,'unknown mode')
+  assert.equal(outputOptions(env).output,'hdr')
+  store.set('game.renderer.output','bright')
+  assert.equal(outputOptions(env).output,'auto','a damaged value falls back')
+  assert.deepEqual(outputOptions({}),{output:'auto',displayRange:'standard'},'no browser globals')
+  const seen=[]
+  watchRange(o=>seen.push(o),env)
+  listener()
+  assert.deepEqual(seen,[{output:'auto',displayRange:'high'}])
+  assert.doesNotThrow(()=>watchRange(()=>{},{}))
+  const blocked={get localStorage(){throw Error('denied')},matchMedia:media(false)}
+  assert.deepEqual(outputOptions(blocked),{output:'auto',displayRange:'standard'},'storage refused')
 })

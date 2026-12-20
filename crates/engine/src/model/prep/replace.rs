@@ -197,7 +197,7 @@ fn apply_surface(root: &DiskPath, target: &mut Package, donor: &Asset, mode: &st
             };
             finish.blend = false;
         }
-        if let Some(index) = &mut finish.emissive_map {
+        for index in [&mut finish.emissive_map, &mut finish.relief_map, &mut finish.layer_map].into_iter().flatten() {
             *index = *remap.entry(*index).or_insert_with(|| {
                 let slot = target.maps.len() as u32;
                 target.maps.push(original[*index as usize].clone());
@@ -341,6 +341,10 @@ fn proposal(root: &DiskPath, p: &Project, a: &Value, review: &mut Review) -> Res
                     } else {
                         dst.material.texture = src.material.texture;
                         dst.material.emissive_map = src.material.emissive_map;
+                        dst.material.relief_map = src.material.relief_map;
+                        dst.material.height = src.material.height;
+                        dst.material.layer_map = src.material.layer_map;
+                        dst.material.layer_edge = src.material.layer_edge;
                         dst.material.emissive_average = src.material.emissive_average;
                         dst.material.average = src.material.average;
                     }

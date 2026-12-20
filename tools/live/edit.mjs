@@ -512,6 +512,32 @@ export function installLiveEdit(config = {}) {
     },
     frameSelection,
     clearSelection() { state.selection = []; emit() },
+    setSelection(items, { append = false } = {}) {
+      const next = append ? state.selection.map(s => ({ ...s })) : []
+      const key = x => x.entity || ('#' + x.tag)
+      for (const raw of Array.isArray(items) ? items : []) {
+        if (!raw || !raw.tag) continue
+        const item = {
+          entity: raw.entity ?? null,
+          tag: raw.tag,
+          kind: raw.kind ?? 'entity',
+          materialSlot: raw.materialSlot ?? null,
+          material: raw.material ?? null,
+          materialClass: raw.materialClass ?? null,
+          worldPos: raw.worldPos ?? null,
+          axialDepth: raw.axialDepth ?? null,
+          deviceDepth: raw.deviceDepth ?? null,
+          pixel: raw.pixel ?? null,
+          components: raw.components ?? undefined,
+        }
+        const idx = next.findIndex(x => key(x) === key(item))
+        if (idx >= 0) next[idx] = item
+        else if (next.length < 64) next.push(item)
+      }
+      state.selection = next
+      emit()
+      return snapshot().selection
+    },
     async pick(u, v, { select = false, shift = false } = {}) {
       const res = await requestPick(u, v, { kind: select ? 'select' : 'hover', shift })
       if (select) applySelectPick(res, shift)

@@ -34,8 +34,8 @@ python3 scripts/benchmark.py target/four-banners \
 
 The combined GI metric is the signed full forward time minus the matched direct control, plus the full probe update. Keep negative differences, tail samples and timestamp coverage. Frame pacing and cold start use separate trials.
 
-The [sealed Standard study](evidence/lighting/README.md) records all nine 192-pair runs on the M2 Max, including two over budget. The median trial p95 was 2.648 ms. For the same three-run protocol, supply `--shot overview` three times and repeat with fresh output directories. The linked [feature captures](evidence/lighting/features.json) cover twenty state and image checks across two environments and both profiles.
+Across all nine 192-pair runs of the sealed Standard study on the M2 Max, including two over budget, the median trial p95 was 2.648 ms. For the same three-run protocol, supply `--shot overview` three times and repeat with fresh output directories.
 
-The [probe gather order comparison](evidence/lighting-order/README.md) evaluates a later scheduling change in a development player. The earlier gather reduced median forward time by about 0.52 ms across a 64-pair comparison with two controls. The report includes linear HDR and probe field comparisons, a prior hash mismatch and the limits of this short trial.
+A probe gather order comparison evaluated a later scheduling change in a development player. The earlier gather reduced median forward time by about 0.52 ms across a 64-pair comparison with two controls.
 
-The [paired probe reads](evidence/lighting-order/README.md#loading-adjacent-probes-at-each-tap) kept the same arithmetic and reduced combined GI p95 in both trial orders. In the reverse sequence the optimized shader measured 2.285 and 2.287 ms around a 2.383 ms control. Probe fields matched across all six trials. Repeated runs of the same shader can still produce small differences in the linear image.
+Paired probe reads kept the same arithmetic and reduced combined GI p95 in both trial orders. In the reverse sequence the optimized shader measured 2.285 and 2.287 ms around a 2.383 ms control. Probe fields matched across all six trials. Repeated runs of the same shader can still produce small differences in the linear image.

@@ -51,23 +51,23 @@ Geometry behind a clip plane is still available to simulation, lights, sound and
 
 ## Recorded checks
 
-[Build 199 results](evidence/film-clipping-199.json) cover a new blank project at 256 × 160, 24 fps, with the same eye position, geometry and timestamp across four frames. Only the depth and focus tracks change. The author placed each layer directly behind the last to expose clipping errors in the center pixel. The isolated ID masks agreed with the visible pixel counts.
+The build 199 checks cover a new blank project at 256 × 160, 24 fps, with the same eye position, geometry and timestamp across four frames. Only the depth and focus tracks change. The author placed each layer directly behind the last to expose clipping errors in the center pixel. The isolated ID masks agreed with the visible pixel counts.
 
 | 0.012 m near | 0.07 m near | 0.81 m near | 3.20 m near |
 | --- | --- | --- | --- |
-| ![Green foreground](evidence/film-clipping-199-0.png) | ![Red gate](evidence/film-clipping-199-1.png) | ![Yellow panel](evidence/film-clipping-199-2.png) | ![Blue wall](evidence/film-clipping-199-3.png) |
+| Green foreground | Red gate | Yellow panel | Blue wall |
 | 0.036 m to surface | 0.71 m | 2.95 m | 9.90 m |
 
 The telephoto shot recorded an island at 563 m in the half-precision depth target, against 563.5 m measured independently in the plugin. Reducing the far plane from 700 to 520 m removed it. The test also sampled every shutter phase in a 16-sample movement. It rejected an invalid cubic interpolation between two legal frame centers before queuing the job.
 
 | Water included, near 0.15 m | Water clipped, near 2.50 m |
 | --- | --- |
-| ![Ocean above sand](evidence/film-clipping-199-8.png) | ![View of the sand](evidence/film-clipping-199-9.png) |
+| Ocean above sand | View of the sand |
 | Scene distance 2 m, opaque depth 4 m | Scene distance 4 m, opaque depth 4 m |
 
 Two additional pairs varied near distance without removing visible layers. Object IDs and depth agreed throughout. Beauty RMSE in the central 160 × 120 region was 0.00000144 for contact shading and 0.00000332 for water. The largest absolute change in the atmosphere pass was 0.000244.
 
-[Native inspection on host 200](evidence/film-clipping-200.json) reused the same sealed build and player. With a 0.74–0.76 m slab, the gate projected to 114.35 pixels across after clipping, down from 119.19. Its physical line met the cap at 0.036 m. Its directed line was clear. Moving the start to 0.50 m on the wall shot reported the gate at 0.71 m. Both sealed triangles and fallback bounds agreed. This follow-up did not rerender the images. Host 202 later verified all 227 files across the four original plans, 5,916,237 bytes in total.
+Native inspection on host 200 reused the same sealed build and player. With a 0.74–0.76 m slab, the gate projected to 114.35 pixels across after clipping, down from 119.19. Its physical line met the cap at 0.036 m. Its directed line was clear. Moving the start to 0.50 m on the wall shot reported the gate at 0.71 m. Both sealed triangles and fallback bounds agreed. This follow-up did not rerender the images. Host 202 later verified all 227 files across the four original plans, 5,916,237 bytes in total.
 
 Three shots omitted both controls and used the same sealed game as build 198. All three schedules, object ID, motion and depth files were identical. Each decoded channel passed `film.compare`. The PNGs differed by at most one 8-bit code value, and the largest linear beauty difference was 0.000244. The overall comparison reports `sameRenderer:false` and `match:false` because the binaries changed.
 

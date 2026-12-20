@@ -56,14 +56,14 @@ impl Renderer {
             return Err("missing level base materials".into());
         }
         materials.inherit(d,q,&self.steady.materials,&self.steady.world.manifest.materials,&manifest.materials);
-        let transport = Transport::new(d, &manifest, self.compact, project.game.terrain(), &project.game.environment);
         let cast = Cast::new(project);
         // Authored scripted actors are Visual instances. Cast dossiers belong
         // to the separate formation and fixed-traveler modes.
-        let world = Resources::new(d, q, project, manifest, base, self.compact, &[])?;
+        let world = Resources::new(d, q, project, manifest, base, self.tier, &[])?;
+        let transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {
-            local:local_shadow::Atlas::new(d,project,self.compact),
+            local:local_shadow::Atlas::new(d,project,self.tier),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
             lamps:crate::lamps::Lamps::new(project),
@@ -187,6 +187,7 @@ impl Renderer {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         }
         self.targets.dust = level.dust;
+        self.admit_tiles();
         self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;

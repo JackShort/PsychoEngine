@@ -68,7 +68,7 @@ The preview and development controllers use local Unix sockets or Windows named 
 
 ## Verify a staged release
 
-The optional [test driver](../tests/browser_runtime.py) uses Python solely to orchestrate the check. Pass a staged CLI, its populated managed cache and a fresh evidence directory. The child CLI receives a clean home, an empty tool search path, a private service state and offline mode. The first command checks the cache and exports a capsule scene made from a blank project. The second checks cold and warm captures, discovery, read-only attachment, GPU frame observation and closure.
+The optional [test driver](../tests/browser_runtime.py) uses Python solely to orchestrate the check. Pass a staged CLI, its populated managed cache and a fresh output directory. The child CLI receives a clean home, an empty tool search path, a private service state and offline mode. The first command checks the cache and exports a capsule scene made from a blank project. The second checks cold and warm captures, discovery, read-only attachment, GPU frame observation and closure.
 
 ```sh
 python3 -B tests/browser_runtime.py prepare "$PE" "$CACHE" "$OUT"

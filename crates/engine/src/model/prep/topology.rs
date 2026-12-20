@@ -432,6 +432,13 @@ pub(super) fn rebuild(source: &mut Source, value: &Value) -> Result<Value> {
             source.recount()?;
         }
     }
+    // New and moved vertices, or new normals, need a frame of their own:
+    // every tangent is made again when the model is stored.
+    if opts.mode == "rebuild" || opts.normals {
+        for v in source.pieces.iter_mut().flat_map(|p| &mut p.vertices) {
+            v.tangent = [0; 4];
+        }
+    }
     if opts.normals {
         for p in &mut source.pieces {
             recalculate(p);

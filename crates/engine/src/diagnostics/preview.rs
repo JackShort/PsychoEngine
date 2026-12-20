@@ -86,6 +86,7 @@ pub(super) fn description(key: &str) -> &'static str {
         "albedo" => "Linear base color with sRGB transfer",
         "shadow" => "Linear direct light visibility",
         "airVisibility" => "Linear RGB. R is geometric light visibility, G is cloud transmission, B is clear air transmission to the camera.",
+        "skin" => "Linear RGB on skin, black elsewhere. R is thinness of the body under the surface, G is the share of scattering left to the screen filter, B is the scattering radius in pixels over 8.",
         _ => "WebGPU stroke coverage over a dimmed presentation or isolated nearest color",
     }
 }
@@ -129,7 +130,7 @@ pub(super) fn render(
                 }
                 match key {
                     "normals" => [x, y, z].map(|v| byte(0.5 + 0.5 * v)),
-                    "material" | "shadow" | "airVisibility" => [x, y, z].map(byte),
+                    "material" | "shadow" | "airVisibility" | "skin" => [x, y, z].map(byte),
                     "velocity" => velocity(x, y),
                     "albedo" => [x, y, z].map(srgb),
                     _ => [x, y, z].map(|v| srgb(curve(v * exposure * 0.87))),
