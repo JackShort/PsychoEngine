@@ -420,6 +420,49 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     if temp.exists(){let _=fs::remove_dir_all(&temp);}
     outcome
 }
+/// The same sealed build as `export.web`, beside a desktop player.
+fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
+    let op="export.native";
+    if let Some(old)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(old)}
+    let revision=crate::runner::resolve(db,s,a)?;
+    let build=if let Some(id)=a.opt("build"){id.to_string()}else{
+        db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
+    };
+    let dir=locate(db,&build)?;
+    pack::verify(&dir)?;
+    let player=pack::native_player()?;
+    let options=pack::NativeOptions{
+        icon:a.opt("icon").map(|icon|fs::read(project::local(&db.root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
+        app:a["app"]==true,
+    };
+    let input=Path::new(a.text("path")?);
+    let relative=if input.is_absolute(){input.strip_prefix(&db.root).context("path must be beneath the project dist directory")?}else{input};
+    let suffix=relative.strip_prefix("dist").context("use dist/<name>")?;
+    ensure!(!suffix.as_os_str().is_empty(),"choose a subdirectory under dist");
+    let dest=project::local(&db.root,relative.to_str().context("invalid path")?)?;
+    let parent=dest.parent().context("missing parent")?;
+    fs::create_dir_all(parent)?;
+    let temp=parent.join(token(&db.sql,"export")?);
+    fs::create_dir(&temp)?;
+    let outcome=(||->Result<Value>{
+        let proof=pack::export_native(&dir,&temp,&player,&options)?;
+        store::once(&db.sql,&s.actor,op,a,|sql|{
+            store::check_active(sql,s)?;
+            if dest.exists(){
+                let content=match proof.opt("app"){Some(app)=>dest.join(app).join("Contents/Resources/content"),None=>dest.join("content")};
+                let existing=fs::read(content.join("manifest.json")).ok().map(|bytes|pack::sha(&bytes));
+                ensure!(existing.as_deref()==proof["manifestSha256"].as_str(),"destination exists with different content. Choose an unused directory");
+            }else{fs::rename(&temp,&dest)?;}
+            let mut out=json!({"path":dest,"build":build,"revision":revision,"executable":dest.join(proof.text("executable")?),"target":proof["target"],
+                "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
+            if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
+            store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
+            Ok(out)
+        })
+    })();
+    if temp.exists(){let _=fs::remove_dir_all(&temp);}
+    outcome
+}
 pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     ensure!(a.opt("target").is_none_or(|t|matches!(t,"webgpu"|"web")),"target must be webgpu");
     match op{
@@ -447,6 +490,7 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             status(db,s,id)
         }),
         "export.web"=>export(db,s,a),
+        "export.native"=>export_native(db,s,a),
         "publish.plan"=>{
             let build=a.text("build")?;
             let path=locate(db,build)?;

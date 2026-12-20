@@ -143,12 +143,15 @@ Limits: a cooked stream is at most 24 MiB, the size of any stored asset. That is
 
 Before decoding, every `RIFF....WAVE` header in the source is walked the way the decoder will walk it. The decoder picks a container by its content, not by the file's name, so this happens whatever the source is called, and `media.import` and `fab.import` do the same for their sounds. A header is refused if it states a sample rate of 0, holds ADPCM samples, has more than 4,096 chunks before its samples, has chunk sizes adding up to more than 4 GiB, or has an INFO entry that runs past the end of the file. A source with more than 16 such headers is also refused.
 
+The decoding itself runs in a child process. `media.import`, `fab.import` and a streamed import start the running engine binary again with the internal argument `__audio`, pass it the sound or its path on standard input and read the result back. The decoders come from symphonia 0.5.5, which panics on some damaged Ogg Vorbis setup headers and packets, and a release build aborts on any panic, so in the child a panic ends only the child. The import then fails with `the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read`. Errors the decoder reports itself, such as an unreadable or unsupported file, come back unchanged.
+
 Not supported: a stream as a one-shot cue, a sound cursor or a graph `sample` node, which all need whole PCM. `audio.inspect` reports such a binding as an issue and the player refuses the file. ADPCM is lossy: the synthetic signals in the tests keep 30 to 46 dB of signal over noise, which suits full mixes and ambience better than exposed solo tones. There is no lossless or perceptual stream codec yet, sources with more than two channels are rejected rather than folded down, and `media.import` and `fab.import` still trim to a whole sound of at most 90 seconds.
 
 What this touches in playback: `web/audio.mjs` gains `streamInfo`, `streamFrames` and `Mixer.stream`, a size argument on `sealedSample`, a branch in `loadFiles` and `startLoops`, and a `streams` list in `inspect()`. The graph, bus, voice and cue code is unchanged, and so are `crates/world/src/audio` and the export.
 
 ```sh
 cargo test --locked -p engine --lib audio::stream
+cargo test --locked -p engine --lib audio::isolated
 cargo test --locked -p engine --lib audio::budget
 node tests/audio-stream.mjs
 node tests/pcm-source.mjs

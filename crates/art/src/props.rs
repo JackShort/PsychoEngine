@@ -221,6 +221,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  let ceiling=(MAX_VERTICES-500000).saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
  let model_pages=crate::visual::compile(project,meshes,models,&mut index.visuals,&mut base.visuals)?;
+ index.traced=crate::trace::cook(project,&index.visuals,&base);
  let mut pages=vec![];
  let names=["foundation","arcade","village","copse-north","copse-south","camp","imports","canopy","outcrops"];
  for (id,g) in [(0,base)].into_iter().chain(details){

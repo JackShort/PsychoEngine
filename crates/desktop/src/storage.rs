@@ -1,0 +1,290 @@
+//! Preferences and save slots on disk. `Store` stands in for the page's
+//! `localStorage` with one small file per key, replaced atomically. `Saves`
+//! is `web/storage.mjs`: two journal generations per slot, scoped to the
+//! simulation, so a patched game cannot silently consume another replay.
+//! The checksum catches storage damage. The Rust recorder independently
+//! validates version, input integrity and replayed state before committing.
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+const LIMIT: usize = 16 * 1024 * 1024;
+
+/// Where this game keeps its files. `PSYCHOENGINE_PLAYER_DATA` or `--data`
+/// replaces the per-user location.
+pub fn data_dir(game: &str, explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Some(path) = std::env::var_os("PSYCHOENGINE_PLAYER_DATA").filter(|v| !v.is_empty()) {
+        return path.into();
+    }
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = var("HOME").unwrap_or_else(|| ".".into());
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        var("APPDATA").unwrap_or(home)
+    } else {
+        var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"))
+    };
+    base.join(format!("games.psychoengine.{game}"))
+}
+
+#[derive(Clone)]
+pub struct Store {
+    folder: PathBuf,
+}
+impl Store {
+    pub fn new(data: &Path) -> Self {
+        Self {
+            folder: data.join("storage"),
+        }
+    }
+    fn path(&self, key: &str) -> PathBuf {
+        let mut name = String::with_capacity(key.len() + 5);
+        for b in key.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+                name.push(b as char);
+            } else {
+                name.push_str(&format!("%{b:02X}"));
+            }
+        }
+        self.folder.join(name + ".json")
+    }
+    pub fn get(&self, key: &str) -> Option<String> {
+        let path = self.path(key);
+        (fs::metadata(&path).ok()?.len() < LIMIT as u64)
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
+    }
+    pub fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
+        fs::create_dir_all(&self.folder)?;
+        let path = self.path(key);
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&temp, value)?;
+        fs::rename(&temp, &path).inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+    }
+    pub fn remove(&self, key: &str) {
+        let _ = fs::remove_file(self.path(key));
+    }
+}
+
+fn valid_slot(name: &str) -> bool {
+    (1..=96).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+fn checksum(text: &str) -> String {
+    let mut h: u32 = 2166136261;
+    for unit in text.encode_utf16() {
+        h = (h ^ unit as u32).wrapping_mul(16777619);
+    }
+    format!("{h:08x}")
+}
+fn parse(raw: Option<String>) -> Option<Value> {
+    raw.filter(|r| r.len() < LIMIT)
+        .and_then(|r| serde_json::from_str(&r).ok())
+}
+
+pub struct Saves {
+    game: String,
+    build: String,
+    simulation: String,
+    prefix: String,
+    store: Store,
+    memory: HashMap<String, Value>,
+}
+impl Saves {
+    pub fn new(game: &str, build: &str, simulation: &str, store: Store) -> Self {
+        Self {
+            game: game.into(),
+            build: build.into(),
+            simulation: simulation.into(),
+            prefix: format!("game.{game}.save-v1.{simulation}."),
+            store,
+            memory: HashMap::new(),
+        }
+    }
+    fn usable(&self, item: &Value) -> bool {
+        let Some(record) = item["record"].as_str() else {
+            return false;
+        };
+        if item["schema"] != 1 || item["game"] != self.game.as_str() {
+            return false;
+        }
+        let Some(r) = parse(Some(record.to_string())) else {
+            return false;
+        };
+        r["simulation"] == self.simulation.as_str()
+            && r["ticks"].as_u64().is_some()
+            && r["ticks"] == item["tick"]
+            && r["inputs"].is_array()
+            && r["integrity"].is_string()
+            && (item["interface"].is_null() || item["interface"].is_string())
+    }
+    fn read(&self, index: u64, name: &str) -> Option<Value> {
+        if index > 1 {
+            return None;
+        }
+        let packet = parse(self.store.get(&format!("{}{index}.{name}", self.prefix)))?;
+        if packet["index"] != index || packet["generation"].as_u64().is_none() {
+            return None;
+        }
+        let mut item = packet.clone();
+        let hash = item.as_object_mut()?.remove("hash")?;
+        (hash == checksum(&item.to_string()).as_str() && self.usable(&item)).then_some(packet)
+    }
+    pub fn open(&self, name: &str) -> Option<Value> {
+        if !valid_slot(name) {
+            return None;
+        }
+        if let Some(item) = self.memory.get(name) {
+            return Some(item.clone());
+        }
+        let head = parse(self.store.get(&format!("{}head.{name}", self.prefix)))?;
+        let index = head["index"].as_u64().filter(|i| *i <= 1)?;
+        if let Some(current) = self.read(index, name) {
+            if current["hash"] == head["hash"] && current["generation"] == head["generation"] {
+                return Some(current);
+            }
+        }
+        let mut prior = self.read(1 - index, name)?;
+        (prior["generation"].as_u64()? < head["generation"].as_u64()?).then(|| {
+            prior["recovered"] = json!(true);
+            prior
+        })
+    }
+    /// `data` carries tick, record, selection, camera, nextId and interface.
+    pub fn commit(&mut self, name: &str, data: &Value) -> Result<Value, String> {
+        if !valid_slot(name) {
+            return Err("Invalid save slot name".into());
+        }
+        let previous = self.open(name);
+        let tick = data["tick"].clone();
+        let item = json!({"schema":1,"game":self.game,"build":self.build,"tick":tick,"record":data["record"],
+            "selection":data["selection"],"camera":data["camera"],"nextId":data["nextId"],"interface":data["interface"]});
+        if !self.usable(&item) {
+            return Err("This recording does not match the game".into());
+        }
+        let written = (|| -> Option<u64> {
+            let pointer = format!("{}head.{name}", self.prefix);
+            let head = parse(self.store.get(&pointer)).unwrap_or(Value::Null);
+            let active = match &previous {
+                Some(p) if p["recovered"] == true => p["index"].as_u64(),
+                _ => head["index"].as_u64(),
+            };
+            let index = if active == Some(0) { 1 } else { 0 };
+            let generation = previous
+                .as_ref()
+                .and_then(|p| p["generation"].as_u64())
+                .unwrap_or(0)
+                .max(head["generation"].as_u64().unwrap_or(0))
+                + 1;
+            let mut body = item.clone();
+            body["index"] = json!(index);
+            body["generation"] = json!(generation);
+            let hash = checksum(&body.to_string());
+            body["hash"] = json!(hash);
+            let text = body.to_string();
+            if text.len() >= LIMIT {
+                return None;
+            }
+            self.store.set(&format!("{}{index}.{name}", self.prefix), &text).ok()?;
+            let stored = self.read(index, name)?;
+            if stored["hash"] != hash.as_str() || stored["generation"] != generation {
+                return None;
+            }
+            self.store
+                .set(&pointer, &json!({"index":index,"generation":generation,"hash":hash}).to_string())
+                .ok()?;
+            Some(generation)
+        })();
+        Ok(match written {
+            Some(generation) => {
+                self.memory.remove(name);
+                json!({"mode":"persistent","slot":name,"tick":tick,"generation":generation})
+            }
+            None => {
+                // Keep the last committed generation readable after a full
+                // disk or an interruption, with the new value held in memory.
+                self.memory.insert(name.into(), item);
+                json!({"mode":"memory","slot":name,"tick":tick,"reason":"Save available in this session only"})
+            }
+        })
+    }
+    pub fn recording(&self, name: &str) -> Result<String, String> {
+        self.open(name)
+            .and_then(|item| item["record"].as_str().map(String::from))
+            .ok_or_else(|| "No recording in this slot".into())
+    }
+    /// A shared recording contains only deterministic inputs. UI state,
+    /// display settings, camera and local storage never cross this boundary.
+    pub fn import_recording(&self, text: &str) -> Result<Value, String> {
+        let ticks = parse(Some(text.to_string())).map(|r| r["ticks"].clone());
+        let item = json!({"schema":1,"game":self.game,"tick":ticks,"record":text});
+        if self.usable(&item) {
+            Ok(item)
+        } else {
+            Err("Choose a compatible recording from this game.".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+    fn record(ticks: u64) -> String {
+        json!({"simulation":"sim","ticks":ticks,"inputs":[],"integrity":"x"}).to_string()
+    }
+    #[test]
+    fn a_damaged_generation_falls_back_to_the_previous_one() {
+        let dir = scratch("saves");
+        let store = Store::new(&dir);
+        let mut saves = Saves::new("game", "build", "sim", store.clone());
+        assert!(saves.open("local").is_none());
+        let first = saves.commit("local", &json!({"tick":4,"record":record(4),"nextId":2})).unwrap();
+        assert_eq!(first["generation"], 1);
+        let second = saves.commit("local", &json!({"tick":9,"record":record(9)})).unwrap();
+        assert_eq!((&second["mode"], &second["generation"]), (&json!("persistent"), &json!(2)));
+        assert_eq!(saves.open("local").unwrap()["tick"], 9);
+        // Generation two lives in index 1. Damage it.
+        let key = "game.game.save-v1.sim.1.local";
+        let text = store.get(key).unwrap().replace("\"tick\":9", "\"tick\":8");
+        store.set(key, &text).unwrap();
+        let recovered = saves.open("local").unwrap();
+        assert_eq!((&recovered["tick"], &recovered["recovered"]), (&json!(4), &json!(true)));
+        // The next save must not overwrite the only good generation.
+        saves.commit("local", &json!({"tick":12,"record":record(12)})).unwrap();
+        assert_eq!(saves.open("local").unwrap()["tick"], 12);
+        assert_eq!(saves.read(0, "local").unwrap()["tick"], 4);
+        assert!(saves.commit("local", &json!({"tick":3,"record":record(4)})).is_err());
+        assert!(Saves::new("game", "build", "other", store).open("local").is_none());
+        assert!(saves.import_recording(&record(7)).is_ok());
+        assert!(saves.import_recording("{}").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn keys_become_plain_file_names() {
+        let dir = scratch("store");
+        let store = Store::new(&dir);
+        store.set("game.a/b.cursor-v1", "captured").unwrap();
+        assert_eq!(store.get("game.a/b.cursor-v1").as_deref(), Some("captured"));
+        assert!(dir.join("storage/game.a%2Fb.cursor-v1.json").is_file());
+        store.remove("game.a/b.cursor-v1");
+        assert!(store.get("game.a/b.cursor-v1").is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+}

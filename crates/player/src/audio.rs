@@ -146,30 +146,34 @@ impl SoundProbe {
     /// since the last call, with the name the host gave each one-shot voice.
     /// Returns `[{voice, obstruction:[transmission, lowpass, portal
     /// transmission, portal lowpass]}]` for the stream, measured from the
-    /// listener at `x, y, z` in the game's current tick.
-    pub fn measure(&mut self, game: &super::Game, x: f32, y: f32, z: f32, sounds: &str) -> JsResult<String> {
+    /// listener at `x, y, z` against the game's current colliders. `clock`
+    /// is the tick the sounds are timed by, the game's own when omitted. A
+    /// network peer passes its confirmed tick, since its predicted game can
+    /// rewind.
+    pub fn measure(&mut self, game: &super::Game, x: f32, y: f32, z: f32, sounds: &str, clock: Option<u32>) -> JsResult<String> {
         if sounds.len() > 262144 {
             return Err(err("sound packets exceed 256 KiB"));
         }
         let state = &game.run.state;
-        if state.tick < self.tick {
+        let tick = clock.unwrap_or(state.tick);
+        if tick < self.tick {
             // A restart, restore or seek. Voices from the old timeline are gone.
             if let Some(probe) = audio::Probe::live(&self.bank) {
                 self.probe = probe
             }
         }
-        self.tick = state.tick;
+        self.tick = tick;
         let rows: Vec<serde_json::Value> = world::parse_json(sounds).map_err(err)?;
         for row in &rows {
             // A packet this mixer would not play is not a voice to measure.
             let Ok(e) = serde_json::from_value::<audio::Trigger>(row["packet"].clone()) else {
                 continue;
             };
-            let tick = row["tick"].as_u64().unwrap_or(u64::from(state.tick)) as u32;
-            let sample = tick.saturating_mul(audio::TICK).saturating_add(e.offset_samples);
+            let at = row["tick"].as_u64().unwrap_or(u64::from(tick)) as u32;
+            let sample = at.saturating_mul(audio::TICK).saturating_add(e.offset_samples);
             self.probe.observe(&self.bank, row["voice"].as_str(), &e, sample);
         }
-        let now = state.tick.saturating_mul(audio::TICK);
+        let now = tick.saturating_mul(audio::TICK);
         if let (Some(play), Some(stage)) = (state.host(), game.run.nav.stage.as_ref()) {
             self.probe.tick(now, [x, y, z], &play.physics, &stage.terrain).map_err(err)?;
         }

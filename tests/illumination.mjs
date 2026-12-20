@@ -39,8 +39,11 @@ for(const compact of [false,true]){
        const stage=graph.stages.find(s=>s.name==='plugin.resonance.studs')
        const pass=report.extensions.packages[0].passes[0]
        if(g.digest()!==digest)throw Error('presentation changed the game')
+       const local=report.localShadows
        return {tick,digest,frame:report.extensions.frame,stage,cost:report.extensions.lighting,
-               mode:pass.lighting,executed:pass.executed,row}
+               mode:pass.lighting,executed:pass.executed,row,
+               layers:{used:local.pluginLayers,resolution:local.pluginResolution,
+                       stage:(local.timings??[]).some(t=>t.stage==='plugin')}}
     }
   })
   const read=async(tag,tick,options={},show=false)=>{
@@ -54,6 +57,9 @@ for(const compact of [false,true]){
     check.deepEqual(mode,{version:1,local:true,directional:true})
     for(const v of ['shadowNear','shadowFar','plugin.scene'])check(stage.reads.includes(v),v)
     check.equal(stage.reads.includes('localShadows'),cost.localShadowMaps)
+    // Mapped faces reach the plugin through the copied fixed layers.
+    check.equal(r.layers.used>0,cost.localShadowMaps)
+    check.equal(r.layers.resolution,compact?128:256)
     for(const v of ['lights','scene BVH','plugin.lighting'])check(stage.bufferGroups.includes(v),v)
     for(const column of [5,10,11])close(row[column],zero)
     close(row[9],[1,1,1])
@@ -78,6 +84,7 @@ for(const compact of [false,true]){
   check(open[0][0]>1&&tinted[0][2]>3*tinted[0][0])
   close(moved[2],[2.9,1.5,2.4])
   check(rows.open.cost.localShadowMaps)
+  console.log(profile,'plugin layers',rows.open.layers)
   const empty=await read('empty',118,{lights:[]})
   close(empty[0],zero)
   close(empty[3],[0,0,1])

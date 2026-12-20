@@ -45,7 +45,8 @@ for(const compact of [false,true]){
              clock:info.device.timestampsAvailable}
     },{phase,tick})
     rows.push(row)
-    console.log(profile,phase,row.tick,row.direct,'updated',row.first.updated,'hits',row.stable.cached,'fallback',row.stable.fallback)
+    console.log(profile,phase,row.tick,row.direct,'updated',row.first.updated,'hits',row.stable.cached,'fallback',row.stable.fallback,
+      'atlas',row.stable.atlas,'key',row.stable.assignments.find(a=>a.source==='key')?.texels,'bytes',row.stable.bytes)
     await page.screenshot({path:path.join(output,phase+'.png')})
   }
 const timings=await page.evaluate(async()=>{
@@ -63,18 +64,33 @@ const timings=await page.evaluate(async()=>{
   await writeFile(path.join(output,'shadows.json'),JSON.stringify(data,null,2))
   const [blocked,open,tinted,returned,moved]=rows
   const keyState=info=>info.assignments.find(a=>a.source==='key')?.state
+  // The key spot has one face and each small point six. The atlas holds all
+  // thirteen in both profiles, where the earlier fixed layers held twelve
+  // (six compact) at 256 (128) texels and sent the rest to the proxy.
+  const keyTile=info=>info.assignments.find(a=>a.source==='key')?.texels
   for(const row of rows){
-     check.equal(row.first.requests,13)
+     check.equal(row.first.requests+row.first.culled,13)
      check(row.first.updated<=row.first.updateBudget)
-     check.equal(row.stable.cached,compact?6:12)
-     check.equal(row.stable.fallback,compact?7:1)
+     check.equal(row.stable.views,row.stable.requests)
+     check.equal(row.stable.cached,row.stable.views)
+     check.equal(row.stable.fallback,0)
      check.equal(row.stable.updated,0)
+     check.equal(row.stable.composed,0)
+     check.equal(row.stable.staticCache,false)
      check.equal(keyState(row.stable),'cached')
+     check(keyTile(row.stable)>=(compact?256:512),'The key spot must receive more texels than a fixed layer')
      check(!row.graph.stages.some(x=>x.name==='localShadows'))
      check(row.graph.stages.find(x=>x.name==='forward').reads.includes('localShadows'))
      check(row.graph.stages.find(x=>x.name==='indirect').reads.includes('localShadows'))
-     check.equal(row.stable.resolution,compact?128:256)
-     check.equal(row.stable.depthBytes,(compact?6:12)*row.stable.resolution**2*4)
+     check(row.stable.atlas<=(compact?2048:4096))
+     check.equal(row.stable.depthBytes,row.stable.atlas**2*4)
+     check.equal(row.stable.staticBytes,0)
+     check(row.stable.bytes<=row.stable.budgetBytes)
+     check.equal(row.stable.pluginResolution,compact?128:256)
+     // No plugin reads local lights here, so nothing is copied into the
+     // fixed layers that the plugin interface still exposes.
+     check.equal(row.stable.pluginLayers,0)
+     check.equal(row.stable.pluginBytes,(compact?6*128**2:12*256**2)*4)
   }
   for(const row of [blocked,open,returned,moved]){
      check.equal(keyState(row.first),'updated',row.phase)

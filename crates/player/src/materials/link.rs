@@ -29,3 +29,17 @@ pub fn link(source: String, detail: bool) -> String {
             "if surfaces.layer[slot].x>512.{return detail_color(slot,p,lod);}",
         )
 }
+
+/// Virtual layers read their tile cache in `baked`, `baked_grad` and
+/// `surface_color`, so every material-reading entry point binds it alike.
+/// Without virtual layers the source is returned unchanged.
+pub fn link_virtual(source: String, tiles: bool) -> String {
+    if !tiles {
+        return source;
+    }
+    source
+        .replace("/*OE_MATERIAL_VIRTUAL*/", include_str!("../shaders/material_virtual.wgsl"))
+        .replace("/*OE_VIRTUAL_COLOR*/", "if virtual_layer(slot){return virtual_color(slot,p,lod);}")
+        .replace("/*OE_VIRTUAL_PAIR*/", "if virtual_layer(slot){return virtual_baked(slot,p,vec2f(span,0.),vec2f(0.,span));}")
+        .replace("/*OE_VIRTUAL_GRAD*/", "if virtual_layer(slot){return virtual_baked(slot,p,ds,dt);}")
+}

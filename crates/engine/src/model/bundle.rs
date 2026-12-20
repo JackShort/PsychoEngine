@@ -179,6 +179,13 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 .context("project exceeds 128 unique texture layers")?;
             let tiles = material::parse(&raw).map_err(anyhow::Error::msg)?;
             let detail_edge = material::detail::stack(&tiles).map_err(anyhow::Error::msg)?;
+            // Pages carry no slot, so they move to any slot unchanged.
+            let pages = material::tiled::virtual_part(&raw);
+            let virtual_edge = material::tiled::check_pages(
+                &material::tiled::stream_pages(&raw).map_err(anyhow::Error::msg)?,
+                tiles[0].flags,
+            )
+            .map_err(anyhow::Error::msg)?;
             let flags = tiles[0].flags;
             let coverage = if flags & material::ALPHA != 0 {
                 let tile = tiles[0].decode().map_err(anyhow::Error::msg)?;
@@ -194,15 +201,18 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 bytes.extend_from_slice(tile.bytes);
                 bytes[start + 4..start + 8].copy_from_slice(&slot.to_le_bytes());
             }
+            bytes.extend_from_slice(pages);
             materials.push((
                 material::Layer {
                     detail_edge,
+                    virtual_edge,
                     id: format!("{name}/{layer}"),
                     digest: Some(key.clone()),
                     slot,
                     flags,
                     average: None,
                     coverage,
+                    ..Default::default()
                 },
                 bytes,
             ));
@@ -215,6 +225,8 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             for slot in [
                 &mut piece.material.texture,
                 &mut piece.material.emissive_map,
+                &mut piece.material.relief_map,
+                &mut piece.material.layer_map,
             ]
             .into_iter()
             .flatten()
@@ -222,6 +234,29 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 *slot = *remap
                     .get(*slot as usize)
                     .context("missing material layer")?
+            }
+            // A relief map belongs to the colour layer it lies under. The
+            // player finds it, and the height range, through that layer.
+            if let (Some(base), Some(relief)) = (piece.material.texture, piece.material.relief_map) {
+                let height = (piece.material.height > 0.).then_some(piece.material.height);
+                let (layer, _) = materials
+                    .iter_mut()
+                    .find(|(l, _)| l.slot == base)
+                    .context("missing material layer")?;
+                ensure!(
+                    layer.relief.is_none_or(|r| r == relief) && (layer.relief.is_none() || layer.height == height),
+                    "Visual asset {name:?} lays two relief maps or heights under one colour map. Give the materials distinct colour maps"
+                );
+                layer.relief = Some(relief);
+                layer.height = height;
+                // A second layer belongs to the colour layer as its mask does.
+                let second = piece.material.layer_map.map(|l| (l, piece.material.layer_edge));
+                ensure!(
+                    layer.layer.is_none() || layer.layer.zip(layer.layer_edge) == second,
+                    "Visual asset {name:?} lays two second layers under one colour map. Give the materials distinct colour maps"
+                );
+                layer.layer = second.map(|(l, _)| l);
+                layer.layer_edge = second.map(|(_, e)| e);
             }
         }
         asset.model.source = name.clone();

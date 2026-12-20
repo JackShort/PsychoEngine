@@ -310,7 +310,7 @@ fn maps(source: &mut Source, mut data: Vec<Vec<u8>>, parts: &mut [[RawPiece; 2]]
     let mut slots = BTreeMap::new();
     for pair in parts {
         for p in pair {
-            for index in [&mut p.material.texture, &mut p.material.emissive_map]
+            for index in [&mut p.material.texture, &mut p.material.emissive_map, &mut p.material.relief_map, &mut p.material.layer_map]
                 .into_iter()
                 .flatten()
             {

@@ -101,7 +101,7 @@ export class Panels{
     box.append(dl,act('Got it',()=>this.close(),'gold'))
   }
   settings(){
-    const {world:w,prefs,setQuality}=this.api
+    const {world:w,prefs,setQuality,setOutput}=this.api
     const s=w.settings
     const box=this.open('Settings',w.game?.name)
     const input=(label,key,values,fn)=>{
@@ -125,6 +125,7 @@ export class Panels{
     input('Graphics','profile',[['auto','Automatic'],['standard','Standard'],['compact','Compact'],['mobile','Mobile']],setQuality)
     input('Render scale','scale',[['auto','Adaptive'],['1','100%'],['0.85','85%'],['0.7','70%'],['0.58','58%']])
     input('Frame rate','frameLimit',[['auto','Adaptive'],['30','30 Hz'],['60','60 Hz'],['90','90 Hz'],['120','120 Hz']])
+    input('Display range','output',[['auto','Automatic'],['sdr','Standard (SDR)'],['hdr','High (HDR)']],setOutput)
     input('Field of view','fov',{min:36,max:71,step:1})
     input('Camera speed','sensitivity',{min:.45,max:2,step:.05})
     input('Stick dead zone','deadzone',{min:.04,max:.44,step:.02})

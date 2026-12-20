@@ -4,6 +4,7 @@ use super::*;
 
 #[wasm_bindgen]
 impl Renderer {
+    #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = resolvedSamples)]
     pub fn resolved_samples(&self, points: &str) -> JsResult<js_sys::Promise> {
         if self.frames == 0

@@ -8,6 +8,23 @@ use crate::{
 };
 
 impl Renderer {
+    /// A project that gains its first skin gains the attachment that light
+    /// on skin is written to. The surface programs, their bindings and the
+    /// frame's targets are made again around it. Says whether they were.
+    fn admit_skin(&mut self, project: &world::Project) -> bool {
+        let p = &mut self.program;
+        let held = !self.compact && opaque::holds_skin(&self.steady.world.manifest.visuals, project);
+        if p.signals.scatter || !p.signals.with_skin(held).scatter {
+            return false;
+        }
+        p.signals.scatter = true;
+        p.skin = Some(crate::skin::pipeline(&self.device));
+        p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail);
+        self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+        self.targets = Targets::new(&self.device, &self.program, &self.steady, self.targets.dimensions(), self.tier.lens_effects());
+        self.extensions.targets_changed();
+        true
+    }
     fn stage_models(
         &self,
         game: &Game,
@@ -41,6 +58,8 @@ impl Renderer {
             &game.project,
             next,
             geometry.visuals,
+            if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
+            self.tier,
         )?;
         let mut materials = Materials::new(&self.device, &next.materials, self.compact)?;
         materials.install(&self.queue, coarse)?;
@@ -98,6 +117,8 @@ impl Renderer {
         world.bytes = world.bytes - world.visuals.as_ref().map_or(0, |v| v.bytes)
             + visuals.as_ref().map_or(0, |v| v.bytes);
         world.visuals = visuals;
+        let traced = world.trace(crate::lighting::TRACE_BASE);
+        self.steady.transport.install_traced(&self.queue, traced);
         world.manifest.pages = manifest.pages;
         world.manifest.materials = manifest.materials;
         world.manifest.visuals = manifest.visuals;
@@ -108,7 +129,9 @@ impl Renderer {
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.bind = bindings;
-        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        if !(self.admit_skin(&game.project) | self.admit_tiles()) {
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed models".into();
@@ -247,19 +270,20 @@ impl Renderer {
                 &self.steady.world.manifest.materials,
                 &manifest.materials,
             );
+            let cast = Cast::new(&game.project);
+            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.tier, &[])?;
             let transport = Transport::new(
                 d,
-                &manifest,
+                &world.manifest,
                 self.compact,
                 game.project.game.terrain(),
                 &game.project.game.environment,
+                world.trace(crate::lighting::TRACE_BASE),
             );
-            let cast = Cast::new(&game.project);
-            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.compact, &[])?;
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {
-                local: local_shadow::Atlas::new(d, &game.project, self.compact),
+                local: local_shadow::Atlas::new(d, &game.project, self.tier),
                 // A new world has new casters, so its distant cascades start empty.
                 distant: distant_shadow::Distant::new(d, self.steady.distant.image.width),
                 lamps: crate::lamps::Lamps::new(&game.project),
@@ -328,10 +352,12 @@ impl Renderer {
         } else {
             self.bind = bind;
         }
-        self.targets.select = select;
-        self.targets.dust = dust;
-        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         self.extensions = extensions;
+        if !(self.admit_skin(&game.project) | self.admit_tiles()) {
+            self.targets.select = select;
+            self.targets.dust = dust;
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed scene".into();

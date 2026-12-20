@@ -10,6 +10,51 @@ pub const SOFT_SHADOWS: u32 = 4;
 pub const SHADOW_CASCADES: u32 = 8;
 pub const REFRACTION: u32 = 16;
 pub const DECALS: u32 = 32;
+/// Diffuse light on skin spreads under the surface in a screen pass.
+pub const SUBSURFACE: u32 = 64;
+pub const STRANDS: u32 = 128;
+/// Probe and reflection rays trace static triangles instead of boxes. A
+/// high bit leaves room for other features. See docs/mesh-tracing.md.
+pub const MESH_TRACING: u32 = 1 << 12;
+/// Mapped local lights with a source size widen their edges with distance
+/// from the caster.
+pub const LOCAL_SOFT: u32 = 256;
+/// Rectangle and tube lights shade as areas instead of points.
+pub const AREA_LIGHTS: u32 = 512;
+/// Mapped local lights read the shadow atlas instead of proxies.
+pub const LOCAL_MAPS: u32 = 1024;
+/// Spot lights with a profile shape their light by it. See docs/light-profiles.md.
+pub const LIGHT_PROFILES: u32 = 2048;
+/// A detail sun cascade, finer than the near one, holds the near part of
+/// the view. See docs/sun-detail.md.
+pub const SUN_DETAIL: u32 = 1 << 13;
+/// Occlusion held in a material's relief map darkens the light that
+/// reaches it indirectly and the environment it reflects.
+pub const OCCLUSION_MAPS: u32 = 1 << 16;
+/// Height held in a relief map moves texture coordinates along the view:
+/// a search with self-shadowing, or one offset on the compact profile.
+pub const PARALLAX: u32 = 1 << 17;
+/// Specular highlights stretch along a direction held in a relief map.
+pub const ANISOTROPY: u32 = 1 << 18;
+/// Decals paint with an imported surface instead of a flat colour.
+pub const DECAL_MAPS: u32 = 1 << 19;
+/// The eye family refracts through its cornea onto a deeper iris.
+pub const EYES: u32 = 1 << 20;
+/// A second layer covers a material where its relief map's mask lets it.
+pub const LAYER_BLEND: u32 = 1 << 21;
+/// Skin reads its scattering share and cavity from a relief map.
+pub const SKIN_MAPS: u32 = 1 << 22;
+/// Normal maps and anisotropy turn in the tangent frame a model's vertices
+/// carry, where they carry one, instead of one built from screen gradients.
+pub const VERTEX_TANGENTS: u32 = 1 << 23;
+/// Material features the forward program reads from `shading.x`.
+#[cfg(test)]
+pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES | LAYER_BLEND | SKIN_MAPS | VERTEX_TANGENTS;
+/// Parallax search steps, fewest (seen head on) and most (at a grazing
+/// angle), then steps towards the sun for self-shadowing. Match main.wgsl.
+pub const PARALLAX_STEPS: [u32; 3] = [8, 32, 8];
+/// Relief smaller than this on screen, in pixels, is not searched.
+pub const PARALLAX_PIXELS: f32 = 0.5;
 
 /// Optional `shading` member of a draw request. An omitted field keeps the
 /// profile default. A feature the profile lacks cannot be forced on.
@@ -22,6 +67,22 @@ pub struct Overrides {
     pub shadow_cascades: Option<bool>,
     pub refraction: Option<bool>,
     pub decals: Option<bool>,
+    pub subsurface: Option<bool>,
+    pub strands: Option<bool>,
+    pub mesh_tracing: Option<bool>,
+    pub local_soft_shadows: Option<bool>,
+    pub area_lights: Option<bool>,
+    pub local_shadow_maps: Option<bool>,
+    pub light_profiles: Option<bool>,
+    pub sun_detail: Option<bool>,
+    pub occlusion_maps: Option<bool>,
+    pub parallax: Option<bool>,
+    pub anisotropy: Option<bool>,
+    pub decal_maps: Option<bool>,
+    pub eyes: Option<bool>,
+    pub layer_blend: Option<bool>,
+    pub skin_maps: Option<bool>,
+    pub vertex_tangents: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,6 +98,13 @@ pub struct Quality {
     pub refraction: [f32; 4],
     /// Film frames trace occlusion at full resolution inside the composite.
     pub offline: bool,
+    /// Traced reflections: reach in metres, roughness where they start to
+    /// fade and where they end, nodes a reflection ray may visit.
+    pub mesh: [f32; 4],
+    /// Nodes a probe ray may visit in the traced geometry.
+    pub mesh_visits: u32,
+    /// Compact shadow maps take one hardware comparison per lookup.
+    pub compact: bool,
 }
 impl Quality {
     /// `height` is the internal render height. Offline frames have no
@@ -62,6 +130,54 @@ impl Quality {
         if request.decals.unwrap_or(true) {
             features |= DECALS;
         }
+        // The compact profile shades all of the scattering on the surface.
+        if request.strands.unwrap_or(true) && !compact {
+            features |= STRANDS;
+        }
+        if request.subsurface.unwrap_or(true) && !compact {
+            features |= SUBSURFACE;
+        }
+        // The compact profile keeps box proxies and holds no traced rows.
+        if request.mesh_tracing.unwrap_or(true) && !compact {
+            features |= MESH_TRACING;
+        }
+        let (mesh, mesh_visits) = if features & MESH_TRACING == 0 {
+            ([0.; 4], 0)
+        } else if offline {
+            ([96., 0.22, 0.45, 4096.], 8192)
+        } else {
+            ([48., 0.2, 0.42, 1024.], 4096)
+        };
+        // Like the sun, the compact profiles keep a fixed comparison.
+        if request.local_soft_shadows.unwrap_or(true) && !compact {
+            features |= LOCAL_SOFT;
+        }
+        if request.area_lights.unwrap_or(true) {
+            features |= AREA_LIGHTS;
+        }
+        if request.local_shadow_maps.unwrap_or(true) {
+            features |= LOCAL_MAPS;
+        }
+        if request.light_profiles.unwrap_or(true) {
+            features |= LIGHT_PROFILES;
+        }
+        if request.sun_detail.unwrap_or(true) {
+            features |= SUN_DETAIL;
+        }
+        for (asked, feature) in [
+            (request.occlusion_maps, OCCLUSION_MAPS),
+            (request.parallax, PARALLAX),
+            (request.anisotropy, ANISOTROPY),
+            (request.decal_maps, DECAL_MAPS),
+            (request.eyes, EYES),
+            (request.layer_blend, LAYER_BLEND),
+            (request.skin_maps, SKIN_MAPS),
+            (request.vertex_tangents, VERTEX_TANGENTS),
+        ] {
+            if asked.unwrap_or(true) {
+                features |= feature;
+            }
+        }
         // One tap bends the image. More taps blur it behind rough glass.
         let taps = if features & REFRACTION == 0 {
             0.
@@ -80,18 +196,27 @@ impl Quality {
             (3., 4., 0.18)
         };
         let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
-        let cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        let mut cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        cascades.detail = features & SUN_DETAIL != 0;
         Self {
             cascades,
             features,
             refraction: [taps, 0.005, 0.03, 0.75],
             offline,
+            mesh,
+            mesh_visits,
+            compact,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
     }
     pub fn has(&self, feature: u32) -> bool {
         self.features & feature != 0
+    }
+    /// Blocker and comparison taps of the soft local filter, the sun's counts.
+    pub fn local_taps(&self) -> [u32; 2] {
+        let [search, filter] = self.cascades.taps;
+        [search.max(8), filter.max(12)]
     }
     /// Depth taps traced per half-resolution texel.
     pub fn occlusion_taps(&self) -> u32 {
@@ -109,7 +234,49 @@ impl Quality {
             "resolution":if self.offline{"full"}else{"half"},"appliesTo":"ambient share of each opaque pixel"},
             "refraction":{"enabled":self.has(REFRACTION),"sceneTaps":self.refraction[0],
             "minThicknessM":self.refraction[1],"maxThicknessM":self.refraction[3],
-            "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"}})
+            "maxBlurFrameHeights":self.refraction[2],"appliesTo":"glass family surfaces over the opaque scene"},
+            "strands":{"enabled":self.has(STRANDS),"minimumPx":crate::visual::STRAND_PIXELS,"fadeFrames":crate::visual::STRAND_FADE,
+                "appliesTo":"hair imported with groom, once it is wide enough on screen"},
+            "subsurface":{"enabled":self.has(SUBSURFACE),"method":"normalized diffusion","taps":art::visual::skin::TAPS,
+            "shapeMm":art::visual::skin::SHAPE.map(|d|d*1e3),"startsAtPx":crate::skin::NEAR[0],"fullAtPx":crate::skin::NEAR[1],
+            "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"},
+            "meshTracing":{"requested":self.has(MESH_TRACING),"probeVisits":self.mesh_visits,"reflectionReachM":self.mesh[0],
+            "reflectionRoughness":[self.mesh[1],self.mesh[2]],"reflectionVisits":self.mesh[3],
+            "appliesTo":"irradiance probe rays and glossy reflections of static opaque models and scenery; box proxies elsewhere"},
+            "localSoftShadows":{"enabled":self.has(LOCAL_SOFT),"method":"blocker search and variable disk",
+                "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},
+                "maxSearchTexels":16,"appliesTo":"mapped local lights with a source"},
+            "areaLights":{"enabled":self.has(AREA_LIGHTS),"diffuse":"exact polygon and line irradiance clipped to the surface's horizon",
+                "specular":"linearly transformed cosines fitted to the engine's lobe; spheres keep a representative point","appliesTo":"rect and tube sources; points at their centre when off"},
+            "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
+            "lightProfiles":{"enabled":self.has(LIGHT_PROFILES),"taps":if self.has(LIGHT_PROFILES){1}else{0},
+                "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
+            "sunDetail":{"enabled":self.has(SUN_DETAIL),"widthM":crate::cascades::DETAIL_WIDTH,
+                "appliesTo":"sunlit surfaces near the camera, inside the detail cascade; the near cascade when off"},
+            "occlusionMaps":{"enabled":self.has(OCCLUSION_MAPS),"appliesTo":"indirect light and environment reflections of materials with a relief map"},
+            "parallax":self.parallax(),
+            "anisotropy":{"enabled":self.has(ANISOTROPY),"lights":["sun","local","environment"],
+                "appliesTo":"standard and clearcoat base layers with anisotropy in their relief map"},
+            "decalMaps":{"enabled":self.has(DECAL_MAPS)&&self.has(DECALS),"channels":["color","opacity","normal","roughness","metalness","emission"],
+                "appliesTo":"decals that name an imported surface"},
+            "eyes":{"enabled":self.has(EYES),"appliesTo":"eye family surfaces: cornea refraction, iris depth, limbus and cornea highlight"},
+            "layerBlend":{"enabled":self.has(LAYER_BLEND),"channels":["color","normal","roughness","metalness"],
+                "appliesTo":"materials with a second layer, placed by their relief map's mask and height"},
+            "skinMaps":{"enabled":self.has(SKIN_MAPS),"channels":["scattering","cavity"],"appliesTo":"skin with a relief map"},
+            "vertexTangents":{"enabled":self.has(VERTEX_TANGENTS),"bytesPerVertex":std::mem::size_of::<art::visual::ModelVertex>(),
+                "appliesTo":"normal maps and anisotropy of models whose vertices carry a tangent; screen gradients elsewhere"}})
+    }
+    fn parallax(&self) -> Value {
+        let compact = self.compact;
+        let (method, steps, shadow) = if !self.has(PARALLAX) {
+            ("off", json!(0), 0)
+        } else if compact {
+            ("offset", json!(1), 0)
+        } else {
+            ("occlusion", json!([PARALLAX_STEPS[0], PARALLAX_STEPS[1]]), PARALLAX_STEPS[2])
+        };
+        json!({"enabled":self.has(PARALLAX),"method":method,"steps":steps,"shadowSteps":shadow,"minimumPx":PARALLAX_PIXELS,
+            "appliesTo":"materials with a height in their relief map"})
     }
 }
 
@@ -131,7 +298,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | MATERIAL_DEPTH, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -148,5 +315,71 @@ mod tests {
         let q = Quality::new(false, false, &straight, 720.);
         assert!(q.has(DECALS) && !Quality::new(true, false, &serde_json::from_value(json!({"decals":false})).unwrap(), 480.).has(DECALS));
         assert!(!q.has(REFRACTION) && q.refraction[0] == 0. && q.report()["refraction"]["enabled"] == false);
+        // Skin scatters on screen except on the compact profile, which
+        // shades all of it on the surface.
+        assert!(standard.has(SUBSURFACE) && film.has(SUBSURFACE) && !compact.has(SUBSURFACE));
+        let surface: Overrides = serde_json::from_value(json!({"subsurface":false})).unwrap();
+        let q = Quality::new(false, false, &surface, 720.);
+        assert!(!q.has(SUBSURFACE) && q.has(REFRACTION) && q.report()["subsurface"]["enabled"] == false);
+        assert_eq!(standard.report()["subsurface"]["taps"], 16);
+        // Strands likewise: cards alone on the compact profile or on request.
+        assert!(standard.has(STRANDS) && film.has(STRANDS) && !compact.has(STRANDS));
+        let cards: Overrides = serde_json::from_value(json!({"strands":false})).unwrap();
+        let q = Quality::new(false, false, &cards, 720.);
+        assert!(!q.has(STRANDS) && q.has(SUBSURFACE) && q.report()["strands"]["enabled"] == false);
+        // Traced geometry: on in the standard profile and film, absent from
+        // compact, and a draw may switch it off but not on.
+        assert!(standard.has(MESH_TRACING) && film.has(MESH_TRACING) && !compact.has(MESH_TRACING));
+        assert_eq!((compact.mesh_visits, standard.mesh_visits, film.mesh_visits), (0, 4096, 8192));
+        assert!(film.mesh[0] > standard.mesh[0] && standard.mesh[1] < standard.mesh[2]);
+        let boxes: Overrides = serde_json::from_value(json!({"meshTracing":false})).unwrap();
+        let q = Quality::new(false, false, &boxes, 720.);
+        assert!(!q.has(MESH_TRACING) && q.has(DECALS) && q.mesh == [0.; 4] && q.mesh_visits == 0);
+        assert_eq!(q.report()["meshTracing"]["requested"], false);
+        let forced: Overrides = serde_json::from_value(json!({"meshTracing":true})).unwrap();
+        assert!(!Quality::new(true, false, &forced, 480.).has(MESH_TRACING));
+        assert_eq!(MESH_TRACING & (AMBIENT_OCCLUSION | LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS), 0);
+        // Local soft shadows follow the sun: standard and film only.
+        assert!(standard.has(LOCAL_SOFT) && film.has(LOCAL_SOFT) && !compact.has(LOCAL_SOFT));
+        assert_eq!((standard.local_taps(), film.local_taps()), ([8, 12], [16, 24]));
+        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false,"lightProfiles":false})).unwrap();
+        let q = Quality::new(false, false, &off, 720.);
+        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && !q.has(LIGHT_PROFILES) && q.has(SOFT_SHADOWS));
+        assert_eq!(q.report()["lightProfiles"]["taps"], 0);
+        assert_eq!(q.report()["localSoftShadows"]["comparisonTaps"], 4);
+        assert_eq!(compact.report()["localSoftShadows"]["comparisonTaps"], 1);
+        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS) && compact.has(LIGHT_PROFILES));
+        // The detail cascade is on in every profile and follows its switch.
+        assert!(standard.cascades.detail && compact.cascades.detail && film.cascades.detail);
+        let coarse: Overrides = serde_json::from_value(json!({"sunDetail":false})).unwrap();
+        let q = Quality::new(true, false, &coarse, 480.);
+        assert!(!q.has(SUN_DETAIL) && !q.cascades.detail && q.report()["sunDetail"]["enabled"] == false);
+    }
+    #[test]
+    fn material_depth_is_on_in_every_profile_and_each_part_switches_off_alone() {
+        let none = Overrides::default();
+        let (standard, compact) = (Quality::new(false, false, &none, 720.), Quality::new(true, false, &none, 480.));
+        assert_eq!((standard.features & MATERIAL_DEPTH, compact.features & MATERIAL_DEPTH), (MATERIAL_DEPTH, MATERIAL_DEPTH));
+        // The compact profile offsets once instead of searching.
+        assert_eq!(standard.report()["parallax"]["method"], "occlusion");
+        assert_eq!(standard.report()["parallax"]["steps"], json!([8, 32]));
+        assert_eq!((compact.report()["parallax"]["method"].as_str(), compact.report()["parallax"]["shadowSteps"].as_u64()), (Some("offset"), Some(0)));
+        for (key, feature) in [("occlusionMaps", OCCLUSION_MAPS), ("parallax", PARALLAX), ("anisotropy", ANISOTROPY), ("decalMaps", DECAL_MAPS), ("eyes", EYES), ("layerBlend", LAYER_BLEND), ("skinMaps", SKIN_MAPS), ("vertexTangents", VERTEX_TANGENTS)] {
+            let off: Overrides = serde_json::from_value(json!({key:false})).unwrap();
+            let q = Quality::new(false, false, &off, 720.);
+            assert_eq!(q.features, standard.features & !feature, "{key}");
+            assert_eq!(q.report()[key]["enabled"], false, "{key}");
+        }
+        // The forward program reads the same bits and steps.
+        let shader = include_str!("shaders/main.wgsl");
+        for (name, bit) in [("OCCLUSION_MAPS", OCCLUSION_MAPS), ("PARALLAX", PARALLAX), ("ANISOTROPY", ANISOTROPY), ("EYES", EYES), ("LAYER_BLEND", LAYER_BLEND), ("SKIN_MAPS", SKIN_MAPS), ("VERTEX_TANGENTS", VERTEX_TANGENTS)] {
+            assert!(shader.contains(&format!("const SHADE_{name}={bit}u;")), "{name}");
+        }
+        let [few, many, shadow] = PARALLAX_STEPS;
+        assert!(shader.contains(&format!("const PARALLAX_STEPS=vec3f({few}.,{many}.,{shadow}.);")));
+        assert!(shader.contains("const PARALLAX_PIXELS=.5;") && PARALLAX_PIXELS == 0.5);
+        // Textured decals need decals.
+        let plain: Overrides = serde_json::from_value(json!({"decals":false})).unwrap();
+        assert_eq!(Quality::new(false, false, &plain, 720.).report()["decalMaps"]["enabled"], false);
     }
 }

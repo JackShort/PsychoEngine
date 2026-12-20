@@ -204,7 +204,7 @@ python3 -B tools/compare_contacts.py target/baseline-contact target/candidate-co
 python3 -B tools/collect_presentation.py target/paired-frames.json target/paired-review
 ```
 
-The [Core 215 comparison](evidence/sdk215/motion.json) rejects changes to the tick, root position, level or cut schedule. Standard and Compact each submitted every tick. Travel ended with victory at tick 539 of a 560-tick input plan. The state was restored and replayed from tick 269 in each run.
+The Core 215 comparison rejects changes to the tick, root position, level or cut schedule. Standard and Compact each submitted every tick. Travel ended with victory at tick 539 of a 560-tick input plan. The state was restored and replayed from tick 269 in each run.
 
 | Quantity | Manual travel | Motion graph |
 |---|---:|---:|
@@ -215,4 +215,4 @@ The [Core 215 comparison](evidence/sdk215/motion.json) rejects changes to the ti
 | Largest pelvis correction change, excluding cuts | 158.20 mm | 58.67 mm |
 | Pelvis changes larger than 80 mm | 6 | 0 |
 
-Contact counts differ because the selected gait changes stance duration. These figures describe the solved rig. The [separate mesh check](evidence/sdk215/mesh.json) samples 549 poses from five clips, testing 941 planted contacts against a flat plane per run. With toe planting enabled, the number of samples penetrating by more than 2 mm fell from 63 to 5 on the coarse mesh and from 285 to 8 at full detail. Maximum full-detail penetration fell from 9.79 mm to 3.01 mm. Check the actual surface, partial blends and moving platforms separately.
+Contact counts differ because the selected gait changes stance duration. These figures describe the solved rig. The separate mesh check samples 549 poses from five clips, testing 941 planted contacts against a flat plane per run. With toe planting enabled, the number of samples penetrating by more than 2 mm fell from 63 to 5 on the coarse mesh and from 285 to 8 at full detail. Maximum full-detail penetration fell from 9.79 mm to 3.01 mm. Check the actual surface, partial blends and moving platforms separately.

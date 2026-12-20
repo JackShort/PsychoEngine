@@ -53,9 +53,9 @@ The [CLI fixture](../tests/film-motion.py) makes a new project with a dial, asym
 
 | Legacy shutter at frame 2 | Transport at frame 2 |
 | --- | --- |
-| ![Two marker images during a single exposure](evidence/film-motion-legacy.png) | ![The marker stays in the lower right](evidence/film-motion-transport.png) |
+| Two marker images during a single exposure | The marker stays in the lower right |
 
-[Release 198 measurements](evidence/film-motion-198.json) used the same game build `268d5095a8d9f95087c1`, four temporal samples, identical seed and no camera-relative light changes in the image pair. The old camera chose an alternate up axis near the pole. Double-precision inspection and the single-precision player crossed the threshold on different frames, so the marker also disagreed with its predicted projection. The new camera sends its already rotated up axis to the player.
+Release 198 measurements used the same game build `268d5095a8d9f95087c1`, four temporal samples, identical seed and no camera-relative light changes in the image pair. The old camera chose an alternate up axis near the pole. Double-precision inspection and the single-precision player crossed the threshold on different frames, so the marker also disagreed with its predicted projection. The new camera sends its already rotated up axis to the player.
 
 | Quantity on this fixture | Legacy | Transport |
 | --- | ---: | ---: |

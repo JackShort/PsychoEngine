@@ -25,7 +25,7 @@ The command writes a single JSON summary on success and sends errors to stderr.
 
 `verified` indicates that the inventory matches a reconstruction from the local sources. `review_required` indicates that blockers remain. `inventoried` indicates there are no automatically flagged items. Neither status grants redistribution rights. Keep the reported `manifestSha256` in the outer release receipt.
 
-## Evidence
+## Inventory contents
 
 - `NOTICE.md` links to the actual packaged notices, exact original crate archives and clean upstream commits when recorded. The URLs are references. Assembly uses only local files.
 - `manifest.json` lists the native and player targets, lock digest, Rust version and commit, package versions, declared license expressions, source archive hashes, usage roles, notice hashes, embedded source offsets, font identities and review items. It hashes every file except itself.
@@ -42,6 +42,16 @@ The inventory covers the CLI and generated WebGPU bindings, including Psychoscri
 ## Web games and plugin packages
 
 Web exports include `THIRD-PARTY-NOTICES.txt` with the engine grant, player dependencies, font credits and Rust notices. Keep it with the other export files. The game author's own code and imported assets have separate terms. Rebuild older exports to pick up new notices. After a dependency, toolchain or license change, review the changes from `python3 -B scripts/browser_notices.py --write`. Run the same command without `--write` to check the committed file.
+
+## Desktop games
+
+The collector resolves a third release root, the desktop player in `crates/desktop`, for the same native target as the CLI. Its packages carry the `desktop` or `desktop-build` role in `manifest.json`, beside `native` and `web`. `scripts/native.sh` runs `scripts/native_notices.py` after building the player and writes `NATIVE-THIRD-PARTY-NOTICES.txt` beside it. [`export.native`](native-player.md) copies that file into every desktop export as `THIRD-PARTY-NOTICES.txt` and refuses to export without it.
+
+```sh
+python3 -B scripts/native_notices.py --output target/native/NATIVE-THIRD-PARTY-NOTICES.txt
+```
+
+The summary lists `reviewRequired`: desktop packages with open review items. On macOS these are window, sound and controller bindings whose source archives declare MIT, Apache-2.0 or Zlib terms but contain no license file. Each is a `missingText` blocker in the inventory and is marked in the notice's dependency index with its declared terms. Supply and review the texts in `licenses/upstream/` with `third-party.json` before redistributing a desktop game, as for any other `missingText` entry. The tracked web notice does not change.
 
 Every current first-party plugin package carries `LICENSE` and `THIRD-PARTY-NOTICES.txt`. Generate the embedded third-party texts with `--from-source`. Check the actual ZIPs using the staged registry and the verified platform inventory. Use a new output path for each generation. This example creates and checks additional standalone copies with the first-party grant included.
 
@@ -73,9 +83,9 @@ python3 -B scripts/release_licenses.py --target x86_64-unknown-linux-musl \
 
 Both optional inputs are useful for cross builds. A runtime inventory such as `target/cross-lab/runtime-inventory.json` identifies candidate linker inputs and source notices. Its cache entries alone cannot establish which objects a particular binary contains.
 
-The worklist is authoritative for the current build. A reviewed source record can cover multiple targets. Linux and Windows each require a separate review of their actual linked runtimes. These decisions are specific to the build. A clean strict check verifies evidence against the supplied trust pin. The owner retains responsibility for the release decision.
+The worklist is authoritative for the current build. A reviewed source record can cover multiple targets. Linux and Windows each require a separate review of their actual linked runtimes. These decisions are specific to the build. A clean strict check verifies the reviewed records against the supplied trust pin. The owner retains responsibility for the release decision.
 
-## Apply externally reviewed evidence
+## Apply an external review
 
 Keep a private directory with a `supplement.json` and its referenced files. Obtain the expected SHA-256 of the exact index bytes from the trusted review process, separately from the submitted directory. No approval or trusted digest is derived from the inventory under test. The digest authenticates a particular input only to the extent that its source is trusted. The collector does not authenticate a human identity, contact a registry or check availability online.
 
@@ -102,14 +112,14 @@ The review index is one JSON object. Use these exact fields.
 
 All digests use lowercase hexadecimal SHA-256. A file reference is an object with `file`, a portable path relative to the private directory, and `sha256` of the original bytes. Symlinks and parent traversals are rejected. A public notice is copied unchanged to `supplement/<digest>.txt`. Identical texts share one copy. The public manifest records each applicable source, the review digest and date, and the original inventory digest. The reviewer identity, raw inspection, candidate list and private assessment stay outside the distribution.
 
-### Evidence by issue
+### The `evidence` object by issue
 
 - `missingText` takes `notices`, a nonempty array of file references each extended with `sourcePath`, the path in the exact clean upstream tree identified by the subject. Include the full applicable license and attribution. At least one license file must pass the full-text check. Repeated references to a single commit and path must agree. A reviewer must establish the upstream provenance of these supplied bytes.
 - `sourceReview` takes `url` and `sha256` matching the locked upstream archive, `available` set to true by the reviewer, `modified` set to false, and `notice`, a file reference to public text containing the exact source URL. The collector compares the local sources against **all** files in the locked archive and rejects added files except Cargo's own marker. A locally modified fork needs a separate source-delivery review.
 - `reviewTerms` takes `selectedLicense`, `notice` and `noticeSha256`. Select an applicable simple alternative from the declared expression and point to a matching existing packaged notice and its original hash. The current checks recognize the MIT and Apache-2.0 texts. The tool never selects an alternative on its own.
 - `nativeRuntime` takes file references named `inspection`, `inventory` and `assessment`, plus a `notices` array described below.
 
-Unsupported cases, including absent declarations or missing toolchain evidence, remain blocked. A valid partial supplement leaves all other items open. `--strict` still returns 2. A stale pin, unsupported decision, duplicate issue, mismatched subject, changed evidence or invalid platform binding returns 1. Verifying a supplemented tree without the original reviewed inputs fails. With no supplement, the ordinary inventory and its verification are unchanged.
+Unsupported cases, including absent declarations or missing toolchain notices, remain blocked. A valid partial supplement leaves all other items open. `--strict` still returns 2. A stale pin, unsupported decision, duplicate issue, mismatched subject, changed referenced file or invalid platform binding returns 1. Verifying a supplemented tree without the original reviewed inputs fails. With no supplement, the ordinary inventory and its verification are unchanged.
 
 ### Native linkage
 

@@ -19,10 +19,19 @@ pub(crate) use support::Support;
 #[cfg(feature = "cook")]
 pub(crate) use pages::{Budget, Models, prototype};
 
-pub const MAX_PLACED_NODES: usize = 65535;
-pub const MAX_PLACED_GROUPS: usize = 4096;
-pub const MAX_CUT_INDICES: usize = 6_000_000;
+/// Nodes of every placed copy in one domain. The packer folds its
+/// workgroups into rows, so this is bounded by the 64-byte records within
+/// one 128 MiB storage binding, with room to spare.
+pub const MAX_PLACED_NODES: usize = 1 << 20;
+/// Placed copies in one domain: one indirect command and grant each. The
+/// single allocate workgroup walks them 64 to a lane at most.
+pub const MAX_PLACED_GROUPS: usize = 16_384;
+/// Indices of one domain's shared output when it must hold every floor and
+/// the largest cut together. The profile budget is usually far smaller.
+pub const MAX_CUT_INDICES: usize = 16 << 20;
 pub const MAX_DEPTH: u32 = 12;
+/// Levels of a group below its roots.
+pub const MAX_APEX: usize = 4;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -40,6 +49,13 @@ pub struct Settings {
     /// Optional raw allowance for branches and steep-angle cards under a dense canopy.
     #[serde(rename = "canopySupportKiB", skip_serializing_if = "zero_kib")]
     pub canopy_support_kib: usize,
+    /// Set by the cooker for a skinned piece, never authored.
+    #[serde(skip)]
+    pub skinned: bool,
+    /// Set by the cooker for a cutout piece, never authored: every level
+    /// keeps the surface and texture area its alpha test covers.
+    #[serde(skip)]
+    pub cutout: bool,
 }
 fn zero_kib(v: &usize) -> bool {
     *v == 0
@@ -53,6 +69,8 @@ impl Default for Settings {
             contour_support: false,
             near_support_kib: 0,
             canopy_support_kib: 0,
+            skinned: false,
+            cutout: false,
         }
     }
 }
@@ -122,6 +140,38 @@ pub struct Group {
     /// children. [first, count] per root, packed after all ordinary roots.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub support: Vec<[u32;2]>,
+    /// Simplified meshes of the whole group below its roots, finest first,
+    /// for views where even the roots are finer than needed. Packed in the
+    /// foundation after the support spans. Only the group's open border is
+    /// locked. Each level is coarser than the last and no more exact.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub apex: Vec<Apex>,
+    /// A skinned group's bounds. Per node, sorted by joint: the bind-pose
+    /// box of the vertices each joint weights, merged with every
+    /// descendant's, so a posed parent always encloses its posed children.
+    /// Empty for a rigid group.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub bones: Vec<Vec<Bone>>,
+}
+/// A joint and the bind-pose box of the vertices it weights. A skinned
+/// vertex is a weighted mean of its joints' transforms of it, so the union
+/// of every joint's transformed box encloses the posed surface.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct Bone(pub u16, pub [f32; 3], pub [f32; 3]);
+impl Bone {
+    pub fn contains(&self, other: &Bone) -> bool {
+        self.0 == other.0 && (0..3).all(|k| self.1[k] <= other.1[k] && other.2[k] <= self.2[k])
+    }
+}
+/// One level of a group below its roots, drawn instead of every root.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Apex {
+    /// Absolute first index in the foundation and index count.
+    pub first: u32,
+    pub count: u32,
+    /// Accumulated object-space error, at least every root's.
+    pub error: f32,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,11 +197,21 @@ impl Group {
     pub fn support_indices(&self) -> u32 {
         self.support.iter().fold(0u32, |sum, span| sum.saturating_add(span[1]))
     }
+    /// Foundation indices after the roots: support spans, then the apex
+    /// levels.
+    pub fn extra_indices(&self) -> u32 {
+        self.apex.iter().fold(self.support_indices(), |sum, a| sum.saturating_add(a.count))
+    }
     pub fn leaves(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| n.children[1] == 0)
     }
     pub fn capacity(&self) -> usize {
         self.leaves().map(|n| n.geometry[2] as usize).sum()
+    }
+    /// Indices of the coarsest representation: the last apex level, else
+    /// every root.
+    pub fn floor(&self) -> usize {
+        self.apex.last().map_or_else(|| self.nodes.iter().take(self.roots as usize).map(|n| n.geometry[2] as usize).sum(), |a| a.count as usize)
     }
     // Only after checking the complete acyclic partition and depth bound.
     // A missing-page fallback occupies this branch instead of any descendants.
@@ -162,6 +222,27 @@ impl Group {
         } else {
             n.child_range().map(|j| self.terminal_indices(j)).sum()
         }
+    }
+    /// Joints used by any node, one past the largest.
+    pub fn joints(&self) -> u32 {
+        self.bones.iter().flatten().map(|b| u32::from(b.0) + 1).max().unwrap_or(0)
+    }
+    fn validate_bones(&self) -> Result<(), String> {
+        if self.bones.len() != self.nodes.len() {
+            return Err("cluster bones do not match the nodes".into());
+        }
+        for (i, list) in self.bones.iter().enumerate() {
+            let valid = !list.is_empty()
+                && list.windows(2).all(|w| w[0].0 < w[1].0)
+                && list.iter().all(|b| b.1.iter().chain(&b.2).all(|v| v.is_finite()) && (0..3).all(|k| b.1[k] <= b.2[k]));
+            let enclosed = self.nodes[i].child_range().all(|j| {
+                self.bones[j].iter().all(|child| list.binary_search_by_key(&child.0, |b| b.0).is_ok_and(|k| list[k].contains(child)))
+            });
+            if !valid || !enclosed {
+                return Err(format!("invalid cluster bones at node {i}"));
+            }
+        }
+        Ok(())
     }
     pub fn validate(&self, base: [u32; 2], pages: &BTreeMap<u32, u32>) -> Result<(), String> {
         let n = self.nodes.len();
@@ -252,6 +333,31 @@ impl Group {
         if end != n || first.checked_sub(base[0]) != Some(base[1]) {
             return Err("incomplete clustered foundation".into());
         }
+        if !self.bones.is_empty() {
+            self.validate_bones()?;
+        }
+        // Apex levels follow the support spans back to back, each coarser
+        // than the last and no more exact.
+        let roots = &self.nodes[..self.roots as usize];
+        let mut error = roots.iter().fold(0f32, |e, r| e.max(r.error));
+        let mut fine = roots.iter().map(|r| u64::from(r.geometry[2])).sum::<u64>();
+        let mut next = extra;
+        if self.apex.len() > MAX_APEX {
+            return Err("invalid cluster apex".into());
+        }
+        for apex in &self.apex {
+            if apex.first != next
+                || apex.count == 0
+                || apex.count % 3 != 0
+                || u64::from(apex.count) >= fine
+                || !apex.error.is_finite()
+                || apex.error < error
+                || apex.first.checked_add(apex.count).is_none_or(|end| pages.get(&0).is_none_or(|&n| end > n))
+            {
+                return Err("invalid cluster apex".into());
+            }
+            (error, fine, next) = (apex.error, u64::from(apex.count), apex.first + apex.count);
+        }
         // Ordinary levels must still simplify monotonically. Optional source
         // faces on a streaming miss draw from *only* the owning root's
         // terminal allocation. Different roots can refine independently.
@@ -318,8 +424,11 @@ pub fn validate_models(m:&crate::scene::Manifest,base:&crate::visual::Stream)->R
     for group in groups{
         let model=m.visuals.models.get(group.slot as usize).ok_or("missing clustered model")?;
         let piece=model.pieces.get(group.piece as usize).ok_or("missing clustered material section")?;
-        if !placed.contains(&group.slot)||model.detail.is_some()||piece.morph.is_some()||piece.skin.is_some()||piece.material.blend||
-            !model.rig.clips.is_empty()||!group.materials.iter().copied().eq(piece.material.texture){
+        // A skinned group carries bones for every node, within its skin.
+        let joints=piece.skin.and_then(|k|model.rig.skins.get(k)).map(|s|s.joints.len() as u32);
+        if !placed.contains(&group.slot)||model.detail.is_some()||piece.morph.is_some()||piece.material.blend||
+            !model.rig.morphs.is_empty()||!group.materials.iter().copied().eq(piece.material.texture)||
+            joints.is_some()!=!group.bones.is_empty()||piece.skin.is_some()&&joints.is_none()||joints.is_some_and(|n|group.joints()>n){
            return Err("invalid clustered model binding".into())
         }
         group.validate([piece.first,piece.count],&lengths)?;
@@ -339,7 +448,7 @@ pub fn validate_prototypes(m:&crate::scene::Manifest,base:&crate::scene::Geometr
     let lengths=m.pages.iter().map(|p|(p.id,p.index_count)).collect();
     for g in groups{
         let parent=base.clusters.iter().find(|c|c.coarse[2]==g.slot&&c.fine[2]&crate::scene::INSTANCE!=0).ok_or("missing cluster prototype")?;
-        if g.piece!=0||g.support_indices()!=parent.support_indices()||
+        if g.piece!=0||!g.apex.is_empty()||g.support_indices()!=parent.support_indices()||
             g.nodes.iter().any(|n|n.geometry[0]!=0&&n.geometry[0]!=parent.coarse[3])||
             !m.prototypes.iter().any(|p|p.id==g.slot&&!p.scatter){
             return Err("invalid clustered prototype binding".into())

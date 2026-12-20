@@ -15,14 +15,14 @@ For external development start with the [pinned development SDK](plugin-sdk.md) 
 python3 -B tools/quickstart.py --engine "$ENGINE_HOME/pe"
 ```
 
-The examples use an offline copy of the [release index](evidence/plugin-packages/index.json) and three individual ZIPs. Run the commands from the engine root. Use a fresh directory for the sample project and unique request keys for different writes.
+The examples use an offline copy of the [release index](../examples/plugin-registry/index.json) and three individual ZIPs. Run the commands from the engine root. Use a fresh directory for the sample project and unique request keys for different writes.
 
 For multiple simulation guests use [project fuel limits](plugin-budgets.md). [Controller games](passive-plugins.md) can host installed modules without changing who handles input.
 
 ## Inspect before installing
 
 ```sh
-./engine registry add samples --source docs/evidence/plugin-packages --key samples-1
+./engine registry add samples --source examples/plugin-registry --key samples-1
 ./engine registry list
 ./engine plugin search timing
 ./engine plugin inspect rhythm
@@ -274,17 +274,17 @@ For a buffer, `x` and `width` are byte offsets and lengths aligned to four bytes
 
 ## Verified locally
 
-The [preview 165 report](evidence/plugin-packages/preview-165.json) records a complete developer workflow using the pinned SDK launcher and standalone package tools. The SDK's 410-file manifest was identical before and after the checks. Two independent tutorial runs generated the same archive and state digest. The authored guest returned 42 in the authoring probe and in gameplay. All three tutorial packages installed from separately staged archives, exported, and produced matching headless and Wasm digests after playback, seek and restore. The SDK's C header produced the same 790-byte guest as the source checkout.
+Preview 165 passed a complete developer workflow using the pinned SDK launcher and standalone package tools. The SDK's 410-file manifest was identical before and after the checks. Two independent tutorial runs generated the same archive and state digest. The authored guest returned 42 in the authoring probe and in gameplay. All three tutorial packages installed from separately staged archives, exported, and produced matching headless and Wasm digests after playback, seek and restore. The SDK's C header produced the same 790-byte guest as the source checkout.
 
-The same report records an 86-call host check with 24 expected refusals. The exported player rejected tampering with the ABI, source identity, target set, permissions, dependencies and runtime fingerprint. The incompatible C migration still left the original project and live run available.
+In the same run the exported player rejected tampering with the ABI, source identity, target set, permissions, dependencies and runtime fingerprint. The incompatible C migration still left the original project and live run available.
 
-The [local CI report](evidence/plugin-packages/source-ci.json) uses a separate development host with the isolated example API and the preview 165 player. Its 89-call workflow included 26 expected refusals. Example programs exercised their own modules and declared dependencies. A test accessing registry information and another accessing an undeclared guest both failed. The full matrix exercised all three packages. The targeted rhythm check staged both rhythm and its phase dependency, then verified the resulting export. The workflow definition is prepared for a private runner with a matching SDK. These are local runs.
+A local CI run used a separate development host with the isolated example API and the preview 165 player. Example programs exercised their own modules and declared dependencies. A test accessing registry information and another accessing an undeclared guest both failed. The full matrix exercised all three packages. The targeted rhythm check staged both rhythm and its phase dependency, then verified the resulting export. The workflow definition is prepared for a private runner with a matching SDK. These are local runs.
 
-Earlier GPU and packaging evidence uses the exact host and WebAssembly release pair 164 recorded in the following files.
+Earlier GPU and packaging checks used host and WebAssembly release pair 164.
 
-* [Package workflow](evidence/plugin-packages/report.json) exercised 83 public calls including 23 expected refusals, registry discovery, Psychoscript, MCP, legacy ABI 1, guest fixtures, update, rollback and offline web parity. The [index](evidence/plugin-packages/index.json) and the individual archives alongside it can be used without a network.
-* [C guest](evidence/plugin-packages/c-guest.json) records a byte-identical Clang and LLD rebuild against the public C header, installation from a detached global pin and equal simulation, save and seek results on the native host and exported Wasm player. At tick 9, the typed method returned 80 across two cells after eight completed updates. Candidate 1.1.0 passed standalone tests and failed project validation. The earlier simulation advanced to tick 10. A compatible update to 1.2.0 followed by rollback to 1.0.0 reproduced the original digest.
-* [Chromium GPU trace](evidence/plugin-packages/gpu/report.json) recorded a generated [installed triangle](evidence/plugin-packages/gpu/installed.png) and [removal](evidence/plugin-packages/gpu/removed.png) through public browser attachment controls. The same camera saw center depth of 6.004 m with the plugin and 58.875 m after removal. The two captures were taken at ticks 48 and 46 in separate builds. The first recorded moving vertex bytes and three plugin passes. The second had no corresponding passes or resource.
+* The package workflow exercised registry discovery, Psychoscript, MCP, legacy ABI 1, guest fixtures, update, rollback and offline web parity. The [index](../examples/plugin-registry/index.json) and the individual archives alongside it can be used without a network.
+* The C guest check covered a byte-identical Clang and LLD rebuild against the public C header, installation from a detached global pin and equal simulation, save and seek results on the native host and exported Wasm player. At tick 9, the typed method returned 80 across two cells after eight completed updates. Candidate 1.1.0 passed standalone tests and failed project validation. The earlier simulation advanced to tick 10. A compatible update to 1.2.0 followed by rollback to 1.0.0 reproduced the original digest.
+* The Chromium GPU check observed a generated triangle while installed and after removal through public browser attachment controls. The same camera saw center depth of 6.004 m with the plugin and 58.875 m after removal. The two captures were taken at ticks 48 and 46 in separate builds. The first showed moving vertex bytes and three plugin passes. The second had no corresponding passes or resource.
 
 Run these from an engine checkout with a matching host, web player and the independently versioned packages in `plugins/`. The C check needs Clang with wasm32 and a Wasm linker. Use `--exact` for its pinned toolchain. The device check needs local WebGPU-capable Chromium.
 

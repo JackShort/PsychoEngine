@@ -1,16 +1,103 @@
 //! Reuse renderer depth pipelines so cutouts, skinned models, morphs and
-//! terrain use their normal shadow geometry. A layer is a single light view.
+//! terrain use their normal shadow geometry. Every view is a tile of one
+//! depth atlas; shadows.rs decides which tiles to draw. Static casters can
+//! live in a second, cached atlas, from which a tile is restored before the
+//! rigged actors draw over it.
 use super::*;
-use crate::shadows::{Caster, Plan};
+use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, VIEWS, book_bytes};
 use wgpu as w;
 
-pub(super) struct Atlas {
-    pub image: Image,
-    pub plan: Plan,
-    faces: Vec<w::TextureView>,
-    uniforms: Vec<Buffer>,
+/// Depth copies between the atlas, the static cache and plugin layers.
+struct Blits {
+    clear: w::RenderPipeline,
+    restore: w::RenderPipeline,
+    export: w::RenderPipeline,
+    moved: w::RenderPipeline,
 }
-/// Bind groups that draw every caster into one light view.
+impl Blits {
+    fn new(d: &Device) -> Self {
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("local shadow copies"),
+            source: w::ShaderSource::Wgsl(include_str!("shaders/local_blit.wgsl").into()),
+        });
+        let pipeline = |fs: &str| {
+            d.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: None,
+                vertex: w::VertexState { module: &module, entry_point: Some("cover"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(w::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[] }),
+                primitive: Default::default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(w::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self { clear: pipeline("clear_tile"), restore: pipeline("restore_tile"), export: pipeline("export_tile"), moved: pipeline("move_tile") }
+    }
+}
+fn depth_texture(d: &Device, name: &'static str, side: u32, layers: u32, view: w::TextureViewDimension) -> (w::Texture, w::TextureView) {
+    let texture = d.create_texture(&w::TextureDescriptor {
+        label: Some(name),
+        size: w::Extent3d { width: side, height: side, depth_or_array_layers: layers },
+        dimension: w::TextureDimension::D2,
+        format: DEPTH,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let sampled = texture.create_view(&w::TextureViewDescriptor { dimension: Some(view), ..Default::default() });
+    (texture, sampled)
+}
+/// Static casters of every tile, drawn apart from the actors.
+struct Cache {
+    _texture: w::Texture,
+    target: w::TextureView,
+    restore: BindGroup,
+}
+impl Cache {
+    fn new(d: &Device, blits: &Blits, side: u32) -> Self {
+        let (texture, sampled) = depth_texture(d, "local static shadow depth", side, 1, w::TextureViewDimension::D2);
+        let target = texture.create_view(&Default::default());
+        let restore = group(d, &blits.restore, &[tex(0, &sampled)]);
+        Self { _texture: texture, target, restore }
+    }
+}
+/// The atlas texture, sampled as a one-layer array and drawn as a 2D target.
+fn atlas_image(d: &Device, side: u32) -> (Image, w::TextureView) {
+    let name = "local shadow depth";
+    let (texture, view) = depth_texture(d, name, side, 1, w::TextureViewDimension::D2Array);
+    let target = texture.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2), ..Default::default() });
+    (Image { name, width: side, height: side, bytes: (side * side * 4) as usize, texture, view }, target)
+}
+pub(super) struct Atlas {
+    /// The atlas, viewed as a one-layer array for the existing bindings.
+    pub image: Image,
+    target: w::TextureView,
+    cache: Option<Cache>,
+    /// Fixed layers of the public plugin ABI, copied from atlas tiles.
+    pub legacy: Image,
+    legacy_layers: Vec<w::TextureView>,
+    legacy_sources: Buffer,
+    legacy_group: Option<BindGroup>,
+    /// The shader's directory of views, binding 44.
+    pub book: Buffer,
+    /// Spot light profiles, binding 45. They change with the project, as
+    /// the atlas does, so they live here.
+    pub profiles: crate::light_profiles::Profiles,
+    pub plan: Plan,
+    uniforms: Vec<Buffer>,
+    blits: Blits,
+}
+/// Bind groups that draw casters into one light view.
 pub(super) struct Binding {
     fixed: BindGroup,
     actors: BindGroup,
@@ -58,6 +145,11 @@ impl Binding {
     /// Every shadow caster of the world into the bound depth view. A
     /// distant sun cascade names its layer to draw its own wider caster list.
     pub fn draw(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast, distant: Option<usize>) {
+        self.draw_static(pass, geo, p, distant);
+        self.draw_actors(pass, geo, p, cast);
+    }
+    /// Terrain, instances and models: what the local static cache holds.
+    pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, distant: Option<usize>) {
         pass.set_pipeline(&p.fixed[0]);
         pass.set_bind_group(0, &self.fixed, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
@@ -70,9 +162,6 @@ impl Binding {
             Some(layer) => geo.instances.draw_distant(pass, &geo.source, layer),
             None => geo.instances.draw(pass, &geo.source, true),
         }
-        pass.set_pipeline(&p.animated[0]);
-        pass.set_bind_group(0, &self.actors, &[]);
-        geo.draw_actors(pass, cast);
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
             pass.set_pipeline(&program.shadow[0]);
             pass.set_bind_group(0, binding, &[]);
@@ -82,46 +171,42 @@ impl Binding {
             }
         }
     }
+    /// Rigged actors of the cast, drawn over restored static depth.
+    pub fn draw_actors(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast) {
+        pass.set_pipeline(&p.animated[0]);
+        pass.set_bind_group(0, &self.actors, &[]);
+        geo.draw_actors(pass, cast);
+    }
+}
+fn on_tile(pass: &mut w::RenderPass<'_>, d: &Draw) {
+    let t = d.tile;
+    pass.set_viewport(t.x as f32, t.y as f32, t.size as f32, t.size as f32, 0., 1.);
+    pass.set_scissor_rect(t.x, t.y, t.size, t.size);
+}
+fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>> {
+    Some(w::RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(w::Operations { load: w::LoadOp::Load, store: w::StoreOp::Store }),
+        stencil_ops: None,
+    })
 }
 impl Atlas {
-    pub fn new(d: &Device, project: &world::Project, compact: bool) -> Self {
-        let ids = project
-            .scene
-            .entities
-            .iter()
-            .filter_map(|e| {
-                e.components
-                    .light
-                    .as_ref()
-                    .map(|l| (e.id.clone(), l.shadow.unwrap_or_default()))
-            })
-            .collect();
-        let plan = Plan::new(ids, compact);
-        let side = plan.resolution;
-        let layers = plan.capacity.max(1) as u32;
-        let name = "local shadow depth";
-        let texture = d.create_texture(&w::TextureDescriptor {
-            label: Some(name),
-            size: w::Extent3d {
-                width: side,
-                height: side,
-                depth_or_array_layers: layers,
-            },
-            dimension: w::TextureDimension::D2,
-            format: DEPTH,
-            mip_level_count: 1,
-            sample_count: 1,
-            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = texture.create_view(&w::TextureViewDescriptor {
-            dimension: Some(w::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let faces = (0..layers)
+    pub fn new(d: &Device, project: &world::Project, tier: crate::tier::Tier) -> Self {
+        let lights = project.scene.entities.iter().filter_map(|e| e.components.light.as_ref().map(|l| (e.id.clone(), l)));
+        let ids = lights.clone().map(|(id, l)| (id, l.shadow.unwrap_or_default())).collect();
+        // A spot has one face, a rectangle five and every other light six.
+        let faces = lights
+            .filter(|(_, l)| l.shadow == Some(world::illumination::Shadow::Map))
+            .map(|(_, l)| if l.spot.is_some() { 1 } else if matches!(l.source, Some(world::illumination::Source::Rect { .. })) { 5 } else { 6 })
+            .sum();
+        let plan = Plan::with_faces(ids, tier, faces);
+        let (image, target) = atlas_image(d, plan.edge);
+        let (edge, layers) = (plan.budget.legacy.0, plan.legacy.len().max(1) as u32);
+        let legacy_name = "local shadow plugin layers";
+        let (legacy_texture, legacy_view) = depth_texture(d, legacy_name, edge, layers, w::TextureViewDimension::D2Array);
+        let legacy_layers = (0..layers)
             .map(|layer| {
-                texture.create_view(&w::TextureViewDescriptor {
+                legacy_texture.create_view(&w::TextureViewDescriptor {
                     base_array_layer: layer,
                     array_layer_count: Some(1),
                     dimension: Some(w::TextureViewDimension::D2),
@@ -129,32 +214,38 @@ impl Atlas {
                 })
             })
             .collect();
-        let uniforms = (0..plan.budget)
-            .map(|_| {
-                empty(
-                    d,
-                    "local shadow pose",
-                    w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
-                    std::mem::size_of::<Frame>(),
-                )
-            })
+        let uniforms = (0..plan.slots())
+            .map(|_| empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
             .collect();
+        // Whole, once, for the area highlight table and the profile gains
+        // at its end. Frames upload only the views they use.
+        let profiles = crate::light_profiles::Profiles::new(d, project, tier);
+        let mut plan = plan;
+        plan.book.gains = profiles.gains();
+        let book = upload(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::slice::from_ref(&*plan.book));
+        let legacy_sources = empty(d, "local shadow plugin sources", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16 * crate::shadows::LEGACY);
+        let blits = Blits::new(d);
+        let legacy_group = (!plan.legacy.is_empty()).then(|| group(d, &blits.export, &[tex(1, &image.view), buf(2, &legacy_sources)]));
         Self {
-            image: Image {
-                name,
-                width: side,
-                height: side,
-                bytes: (side * side * 4 * layers) as usize,
-                texture,
-                view,
-            },
-            faces,
+            image,
+            target,
+            cache: None,
+            legacy: Image { name: legacy_name, width: edge, height: edge, bytes: (edge * edge * 4 * layers) as usize, texture: legacy_texture, view: legacy_view },
+            legacy_layers,
+            legacy_sources,
+            legacy_group,
+            book,
+            profiles,
             uniforms,
             plan,
+            blits,
         }
     }
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |_| self.image.bytes)
+    }
     pub fn bytes(&self) -> usize {
-        self.image.bytes + self.uniforms.len() * std::mem::size_of::<Frame>()
+        self.image.bytes + self.cache_bytes() + self.legacy.bytes + BOOK_BYTES + self.uniforms.len() * std::mem::size_of::<Frame>() + self.profiles.bytes()
     }
     pub fn bind(
         &self,
@@ -169,44 +260,107 @@ impl Atlas {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
+        d: &Device,
         q: &Queue,
         f: &mut Frame,
         lights: &[Radiance],
         geometry: &[Caster],
-        dynamic: bool,
+        actors: &[Caster],
+        wind: bool,
         overrides: bool,
         skip: bool,
+        plugins: bool,
     ) {
+        self.profiles.upload(q);
         let eye = f.eye.truncate();
-        self.plan.plan(
-            lights,
-            eye,
-            (f.view.truncate() - eye).normalize_or_zero(),
-            geometry,
-            dynamic,
-            overrides,
-            skip,
-        );
-        if self.plan.capacity > 0 {
-            f.shadow_clip = self.plan.matrices;
-            f.shadow_pitch = vec4(1. / self.plan.resolution as f32, 1.45, 0.48, 0.);
+        let camera = Camera { eye, forward: (f.view.truncate() - eye).normalize_or_zero(), clip: f.clip, focal: f.lens.x.max(1.) };
+        let maps = f.shading[0] & crate::quality::LOCAL_MAPS != 0;
+        self.plan.plan(lights, &camera, geometry, actors, wind, overrides, skip, maps, plugins && self.legacy_group.is_some());
+        if self.plan.cache && self.cache.is_none() {
+            self.cache = Some(Cache::new(d, &self.blits, self.plan.edge));
         }
-        for (i, row) in self.plan.slots.iter().enumerate() {
-            if row[2] == 0 {
+        let legacy = self.plan.legacy.iter().flatten().count();
+        f.shadow_clip = self.plan.legacy_matrices;
+        f.shadow_pitch = vec4(if legacy > 0 { 1. / self.legacy.width as f32 } else { 0. }, 1.45, 0.48, 1. / self.plan.edge as f32);
+        for (i, mode) in self.plan.modes.iter().enumerate() {
+            if *mode == 0 {
                 continue;
             }
-            let mut v = row[2] << 24;
-            for j in 0..6 {
-                v |= ((row[j / 4] >> (8 * (j % 4))) & 15) << (4 * j);
+            let mut v = (*mode as u32) << 24;
+            for (j, layer) in self.plan.legacy_slots[i].iter().enumerate() {
+                v |= (*layer as u32 & 15) << (4 * j);
             }
             f.shadow_slots[i / 128][i / 4 % 32][i % 4] = v;
         }
-        for (u, face) in self.uniforms.iter().zip(&self.plan.updates) {
+        q.write_buffer(&self.book, 0, &bytemuck::bytes_of(&*self.plan.book)[..book_bytes(self.plan.views)]);
+        let mut written = vec![false; self.uniforms.len()];
+        for face in self.plan.updates.iter().chain(&self.plan.compositions) {
+            if std::mem::replace(&mut written[face.slot], true) {
+                continue;
+            }
             let mut data = *f;
-            data.sun_near = face.key.clip;
+            data.sun_near = face.clip;
             data.sun = (-face.axis).extend(0.);
-            q.write_buffer(u, 0, bytemuck::bytes_of(&data));
+            q.write_buffer(&self.uniforms[face.slot], 0, bytemuck::bytes_of(&data));
         }
+        if !self.plan.exports.is_empty() {
+            let mut sources = [Vec4::ZERO; crate::shadows::LEGACY];
+            for (layer, tile, _) in &self.plan.exports {
+                sources[*layer] = vec4(tile.x as f32, tile.y as f32, tile.size as f32 / self.legacy.width as f32, 0.);
+            }
+            q.write_buffer(&self.legacy_sources, 0, bytemuck::cast_slice(&sources));
+        }
+    }
+    /// Take up the edge the last frame's plan asked for, before this frame
+    /// records anything: a new atlas, and static cache if there is one,
+    /// with every tile that fits copied to its new place. The old images
+    /// live on in groups built earlier until those are dropped. True when
+    /// every group that binds the atlas must be built again, which the
+    /// caller does before any view of this frame binds it.
+    pub fn resize(&mut self, d: &Device, q: &Queue) -> bool {
+        let Some(moves) = self.plan.apply_resize() else { return false };
+        let side = self.plan.edge;
+        let (image, target) = atlas_image(d, side);
+        let cache = self.cache.as_ref().map(|_| Cache::new(d, &self.blits, side));
+        if !moves.is_empty() {
+            let mut e = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("local shadow resize") });
+            self.carry(d, &mut e, &moves, &self.target, &target);
+            if let (Some(old), Some(new)) = (&self.cache, &cache) {
+                self.carry(d, &mut e, &moves, &old.target, &new.target);
+            }
+            q.submit([e.finish()]);
+        }
+        self.legacy_group = self.legacy_group.as_ref().map(|_| group(d, &self.blits.export, &[tex(1, &image.view), buf(2, &self.legacy_sources)]));
+        (self.image, self.target, self.cache) = (image, target, cache);
+        true
+    }
+    /// Copy each moved tile from `from` to its new place in `to`.
+    fn carry(&self, d: &Device, e: &mut w::CommandEncoder, moves: &[Move], from: &w::TextureView, to: &w::TextureView) {
+        let mut offsets = vec![Vec4::ZERO; VIEWS];
+        for (k, (a, b)) in moves.iter().enumerate() {
+            let scale = (a.size / b.size) as f32;
+            offsets[k] = vec4(a.x as f32 - b.x as f32 * scale, a.y as f32 - b.y as f32 * scale, scale, 0.);
+        }
+        let table = upload(d, "local shadow moves", w::BufferUsages::UNIFORM, &offsets);
+        let bind = group(d, &self.blits.moved, &[tex(0, from), buf(3, &table)]);
+        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("local shadow move"),
+            color_attachments: &[],
+            depth_stencil_attachment: load(to),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.blits.moved);
+        pass.set_bind_group(0, &bind, &[]);
+        for (k, (_, b)) in moves.iter().enumerate() {
+            let t = *b;
+            pass.set_viewport(t.x as f32, t.y as f32, t.size as f32, t.size as f32, 0., 1.);
+            pass.set_scissor_rect(t.x, t.y, t.size, t.size);
+            pass.draw(0..3, k as u32..k as u32 + 1);
+        }
+    }
+    /// Whether this frame draws or copies any local shadow depth.
+    pub fn busy(&self) -> bool {
+        !self.plan.updates.is_empty() || !self.plan.compositions.is_empty() || !self.plan.exports.is_empty()
     }
     pub fn record(
         &self,
@@ -217,25 +371,80 @@ impl Atlas {
         cast: &Cast,
         timer: Option<&crate::timing::Timer>,
     ) {
-        for (i, (face, group)) in self.plan.updates.iter().zip(b).enumerate() {
+        let plan = &self.plan;
+        if !plan.updates.is_empty() {
+            // Into the cache when actors compose over it, else straight into the atlas.
+            let target = self.cache.as_ref().filter(|_| plan.cache).map_or(&self.target, |c| &c.target);
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("local shadow face"),
-                timestamp_writes: timer.map(|c| c.render(18 + i as u32)),
+                label: Some("local shadow static depth"),
+                timestamp_writes: timer.map(|c| c.render(18)),
                 color_attachments: &[],
-                depth_stencil_attachment: z_attach(&self.faces[face.slot]),
+                depth_stencil_attachment: load(target),
                 ..Default::default()
             });
-            group.draw(&mut pass, geo, p, cast, None);
+            for face in &plan.updates {
+                on_tile(&mut pass, face);
+                pass.set_pipeline(&self.blits.clear);
+                pass.draw(0..3, 0..1);
+                if plan.cache {
+                    b[face.slot].draw_static(&mut pass, geo, p, None);
+                } else {
+                    b[face.slot].draw(&mut pass, geo, p, cast, None);
+                }
+            }
+        }
+        if let Some(cache) = self.cache.as_ref().filter(|_| !plan.compositions.is_empty()) {
+            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("local shadow composition"),
+                timestamp_writes: timer.map(|c| c.render(19)),
+                color_attachments: &[],
+                depth_stencil_attachment: load(&self.target),
+                ..Default::default()
+            });
+            for face in &plan.compositions {
+                on_tile(&mut pass, face);
+                pass.set_pipeline(&self.blits.restore);
+                pass.set_bind_group(0, &cache.restore, &[]);
+                pass.draw(0..3, 0..1);
+                if face.actors {
+                    b[face.slot].draw_actors(&mut pass, geo, p, cast);
+                }
+            }
+        }
+        if let Some(copy) = &self.legacy_group {
+            for (i, (layer, _, _)) in plan.exports.iter().enumerate() {
+                let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("local shadow plugin layer"),
+                    timestamp_writes: timer.filter(|_| i == 0).map(|c| c.render(20)),
+                    color_attachments: &[],
+                    depth_stencil_attachment: load(&self.legacy_layers[*layer]),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.blits.export);
+                pass.set_bind_group(0, copy, &[]);
+                let layer = *layer as u32;
+                pass.draw(0..3, layer..layer + 1);
+            }
         }
     }
     pub fn report(&self, clock: Option<&crate::timing::Timer>) -> Value {
         let mut info = self.plan.report();
         info["bytes"] = json!(self.bytes());
         info["depthBytes"] = json!(self.image.bytes);
-        info["timings"] = json!((0..self.plan.budget).filter_map(|i|{
-        let (frame,ms)=clock?.extension(6+i)?;
-        Some(json!({"frame":frame,"updateIndex":i,"gpu":ms,"unit":"ms","source":"timestamp-query"}))
-    }).collect::<Vec<_>>());
+        info["staticBytes"] = json!(self.cache_bytes());
+        info["pluginBytes"] = json!(self.legacy.bytes);
+        info["bookBytes"] = json!(BOOK_BYTES);
+        info["profiles"] = self.profiles.report();
+        // The atlas and its static cache at the profile's largest edge,
+        // plus every plugin layer at once.
+        let (edge, (side, layers)) = (self.plan.budget.edge as usize, self.plan.budget.legacy);
+        info["budgetBytes"] = json!(2 * edge * edge * 4 + (side * side) as usize * layers * 4);
+        info["pluginResolution"] = json!(self.legacy.width);
+        let stages = ["static", "composition", "plugin"];
+        info["timings"] = json!((0..crate::shadows::UPDATES).filter_map(|i|{
+            let (frame,ms)=clock?.extension(6+i)?;
+            Some(json!({"frame":frame,"updateIndex":i,"stage":stages[i],"gpu":ms,"unit":"ms","source":"timestamp-query"}))
+        }).collect::<Vec<_>>());
         if info["timings"].as_array().is_some_and(Vec::is_empty) {
             info["timingUnavailable"] = json!(if clock.is_none() {
                 "No timestamp queries"

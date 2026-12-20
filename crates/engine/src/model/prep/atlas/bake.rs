@@ -60,30 +60,31 @@ impl Image {
     }
 }
 
-/// Match the cotangent frame used by the forward shader. Preserve the
+/// Turn a normal map's tangent-space XY from one texture layout of a
+/// triangle to another. Each frame is the one a model draws with: the unit
+/// tangent along +U in the plane of the triangle and the bitangent up the
+/// image, toward -V, as art::visual::tangent makes them. Preserves the
 /// perturbation under rotated, mirrored and nonuniform source UVs.
 pub fn reorient(points: [Vec3; 3], from: [Vec2; 3], to: [Vec2; 3]) -> Option<glam::Mat2> {
     let [p, q, r] = points;
     let x = q - p;
     let y = r - p;
     let n = x.cross(y).normalize_or_zero();
-    let a = y.cross(n);
-    let b = n.cross(x);
     let frame = |uv: [Vec2; 3]| {
         let s = uv[1] - uv[0];
         let t = uv[2] - uv[0];
-        let tangent = a * s.x + b * t.x;
-        let bitangent = a * s.y + b * t.y;
-        let inv = tangent
-            .length_squared()
-            .max(bitangent.length_squared())
-            .max(1e-30)
-            .sqrt()
-            .recip();
-        glam::Mat3::from_cols(tangent * inv, bitangent * inv, n)
+        let det = s.x * t.y - t.x * s.y;
+        if det.abs() < 1e-20 || n == Vec3::ZERO {
+            return None;
+        }
+        let along_u = (x * t.y - y * s.y) / det;
+        let along_v = (y * s.x - x * t.x) / det;
+        let tangent = (along_u - n * along_u.dot(n)).normalize_or_zero();
+        let up = n.cross(tangent) * -n.cross(tangent).dot(along_v).signum();
+        (tangent != Vec3::ZERO && up.is_finite()).then(|| glam::Mat3::from_cols(tangent, up, n))
     };
-    let old = frame(from);
-    let new = frame(to);
+    let old = frame(from)?;
+    let new = frame(to)?;
     if old.determinant().abs() < 1e-8 || new.determinant().abs() < 1e-8 {
         return None;
     }
@@ -278,6 +279,12 @@ impl Baker {
             }
             f.texture = Some(0);
             f.emissive_map = f.emissive_map.map(|_| 1);
+            // The atlas holds colour, response and glow. Relief stays with
+            // the source materials, so atlased pieces lie flat.
+            f.relief_map = None;
+            f.height = 0.;
+            f.layer_map = None;
+            f.layer_edge = [0.; 2];
             f.roughness = 1.;
             f.metallic = 1.;
             f.repeat = 1.;
@@ -287,5 +294,28 @@ impl Baker {
             "coveredSamples":self.coverage,"subpixelCharts":self.tiny,"degenerateTangentFaces":self.fallback,
             "maps":["color","coverage","normal","roughness","metallic"],"emissiveMap":source.maps.len()>1}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_chart_keeps_where_the_map_tilts_the_normal() {
+        // A triangle facing +Z, laid out as an image (V down world Y), then
+        // turned a quarter so world +X runs down the atlas and +Y along U.
+        let points = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let from = [Vec2::ZERO, Vec2::new(1., 0.), Vec2::new(0., -1.)];
+        let to = [Vec2::ZERO, Vec2::new(0., 1.), Vec2::new(1., 0.)];
+        let change = reorient(points, from, to).unwrap();
+        // Red tilted toward world +X, which in the atlas lies down the image:
+        // minus green. Green tilted up the image, toward world +Y: atlas red.
+        assert!((change * Vec2::X - Vec2::NEG_Y).length() < 1e-6, "{}", change * Vec2::X);
+        assert!((change * Vec2::Y - Vec2::X).length() < 1e-6, "{}", change * Vec2::Y);
+        // Mirroring U turns red over and keeps green.
+        let mirrored = [Vec2::ZERO, Vec2::new(-1., 0.), Vec2::new(0., -1.)];
+        let flip = reorient(points, from, mirrored).unwrap();
+        assert!((flip * Vec2::X - Vec2::NEG_X).length() < 1e-6 && (flip * Vec2::Y - Vec2::Y).length() < 1e-6);
     }
 }

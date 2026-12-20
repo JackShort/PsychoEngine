@@ -48,6 +48,9 @@ struct Source {
     id: String,
     mount: Mount,
     light: world::Light,
+    /// The light's profile layer and roll, and its matrix at rest for a
+    /// lamp that never moves.
+    profile: Option<(crate::light_profiles::Slot, f32, Mat4)>,
 }
 pub(crate) struct Lamps {
     sources: Vec<Source>,
@@ -58,16 +61,19 @@ pub(crate) struct Lamps {
 }
 impl Lamps {
     pub fn new(p: &Project) -> Self {
+        let slots = crate::light_profiles::slots(p);
         let sources = p
             .scene
             .entities
             .iter()
             .filter_map(|e| {
                 let light = e.components.light.clone()?;
+                let profile = light.profile.as_ref().and_then(|q| Some((*slots.get(&q.asset)?, q.roll, entity_matrix(p, e))));
                 Some(Source {
                     id: e.id.clone(),
                     mount: Mount::new(p, e),
                     light,
+                    profile,
                 })
             })
             .collect();
@@ -103,11 +109,17 @@ impl Lamps {
                 } else {
                     None
                 };
-                *lamp =
-                    Radiance::local(changed.unwrap_or(&source.light), source.mount.model(&pose));
+                let light = changed.unwrap_or(&source.light);
+                let m = source.mount.model(&pose);
+                *lamp = Radiance::local(light, m);
+                if let Some((slot, roll, _)) = source.profile {
+                    lamp.profile(m, slot.layer, slot.projected, roll);
+                }
                 if !pose.visible {
                     lamp.color_watts[3] = 0.;
                 }
+            } else if let Some((slot, roll, rest)) = source.profile {
+                lamp.profile(rest, slot.layer, slot.projected, roll);
             }
             if let Some(target) = manifest.switches.get(&index)
                 && !state
