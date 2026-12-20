@@ -34,8 +34,82 @@ mod datagram;
 mod dedicated;
 mod standby;
 mod tcp;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(feature = "test-hooks", allow(dead_code))]
 mod testing;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use super::*;
+
+    pub struct ScriptedRoom {
+        source: Source,
+        room: Room,
+    }
+
+    impl ScriptedRoom {
+        pub fn new(seats: usize, seed: u32) -> Result<Self> {
+            let source = testing::scripted_source(testing::AXIS_SCRIPT);
+            let mut config = testing::scripted_config(&source, testing::axis_seats(seats));
+            config.seed = seed;
+            let room = Room::new(config, &source)?;
+            Ok(Self { source, room })
+        }
+
+        pub fn handshake(&self) -> Value {
+            self.room.config.handshake()
+        }
+
+        pub fn apply(&mut self, op: &str, args: &Value) -> Result<Value> {
+            self.room.apply(&self.source, op, args)
+        }
+
+        pub fn tick(&self) -> u32 {
+            self.room.tick()
+        }
+
+        pub fn server_digest(&self) -> String {
+            self.room.server.run.state.digest()
+        }
+
+        pub fn overview(&self) -> Value {
+            self.room.overview()
+        }
+
+        pub fn compare(&self) -> Result<Value> {
+            self.room.read("network.compare", "verify", &json!({}))
+        }
+
+        pub fn peer_generation(&self, client: &str) -> Option<u32> {
+            self.room.peers.get(client).map(|p| p.generation)
+        }
+
+        pub fn peer_disconnected(&self, client: &str) -> bool {
+            self.room
+                .peers
+                .get(client)
+                .is_some_and(|p| p.status.is_some())
+        }
+
+        pub fn seat_owner(&self, seat: usize) -> Option<String> {
+            self.room.peers_at(seat).map(|p| p.id.clone())
+        }
+    }
+
+    pub fn feed_ws_chunks(chunks: &[&[u8]], max_payload: usize, require_masked: bool) -> usize {
+        let mut parser = rfc6455::FrameParser::new(max_payload, require_masked);
+        let mut frames = 0usize;
+        for chunk in chunks {
+            parser.push(chunk);
+            loop {
+                match parser.next_frame() {
+                    Ok(Some(_)) => frames += 1,
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        frames
+    }
+}
 mod trace;
 mod wire;
 mod ws;
