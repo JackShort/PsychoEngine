@@ -68,6 +68,7 @@ impl<'a> Turn<'a>{
         let actors=f["actors"].as_object_mut().ok_or("missing actors")?;
         let projection=plan.root_only_view();
         let pose_view=plan.pose_view();
+        let sg=plan.config.uses_scene_graph();
         for(id,member)in &store.members{
             if projection.is_some_and(ActorView::empty){break}
             if projection.is_some_and(|v|!v.includes(id)){continue}
@@ -79,6 +80,13 @@ impl<'a> Turn<'a>{
                 a["tags"]=json!(plan.tags[id]);
                 a["layer"]=json!(game.physics.body(id).map(|b|b.layer).unwrap_or(0));
                 a["components"]=json!({});
+                if sg{
+                    a["name"]=json!(stage.hierarchy.names.get(id).map(String::as_str).unwrap_or(id));
+                    a["parent"]=json!(stage.hierarchy.parents.get(id).filter(|pid|store.members.contains_key(*pid)));
+                    let kids:Vec<&String>=stage.hierarchy.children.get(id).into_iter().flatten().filter(|k|store.members.contains_key(*k)).collect();
+                    a["children"]=json!(kids);
+                    if let Some(local)=game.locals.get(id){a["local"]=json!(local);}
+                }
                 continue
             }
             if !actors.contains_key(id){
@@ -98,7 +106,18 @@ impl<'a> Turn<'a>{
                 if k=="Body"&&game.physics.body(id).is_none(){continue}
                 a["components"][k]=selected(a,k)
             }
+            if sg{
+                a["name"]=json!(stage.hierarchy.names.get(id).map(String::as_str).unwrap_or(id));
+                a["parent"]=json!(stage.hierarchy.parents.get(id).filter(|pid|store.members.contains_key(*pid)));
+                let kids:Vec<&String>=stage.hierarchy.children.get(id).into_iter().flatten().filter(|k|store.members.contains_key(*k)).collect();
+                a["children"]=json!(kids);
+                if let Some(local)=game.locals.get(id){
+                    a["local"]=json!(local);
+                    if let Some(tr)=a["components"].get_mut("Transform"){tr["local"]=json!(local);}
+                }
+            }
         }
+        if sg{f["sceneGraph"]=json!(true);}
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         if f.to_string().len()>1_048_576{return Err("SDK actor view exceeds 1 MiB. Filter unobserved drivers".into())}
@@ -159,19 +178,29 @@ impl<'a> Turn<'a>{
             }else{self.frozen.clone()}
         }else{
             let spec=&self.plan.config.behaviors[module];
+            let sg=self.plan.config.uses_scene_graph();
             let mut actors=serde_json::Map::new();
             for(id,a)in self.frozen["actors"].as_object().unwrap(){
                 let mut view=json!({"handle":a["handle"],"tags":a["tags"],"layer":a["layer"],"components":{}});
+                if sg{
+                    view["name"]=a["name"].clone();
+                    view["parent"]=a["parent"].clone();
+                    view["children"]=a["children"].clone();
+                }
                 for k in &spec.read{
                     if let Some(data)=a["components"].get(k){
                         view["components"][k]=data.clone();
                         if k=="Body"&&!spec.read.contains("Transform")&&let Some(body)=view["components"][k].as_object_mut(){body.remove("navigation");body.remove("worldCenterOfMass");}
-                        if k=="Transform"{view["translation"]=a["translation"].clone()}
+                        if k=="Transform"{
+                            view["translation"]=a["translation"].clone();
+                            if sg && let Some(local)=a.get("local"){view["local"]=local.clone();}
+                        }
                     }
                 }
                 actors.insert(id.clone(),view);
             }
             let mut frame=json!({"module":module,"batch":spec.batch,"hooks":spec.hooks,"free":{}});
+            if sg{frame["sceneGraph"]=json!(true);}
             for pool in &spec.spawn{frame["free"][pool]=json!(self.free.get(pool).map_or(&[][..],Vec::as_slice))}
             frame["actors"]=Value::Object(actors);
             for name in ["tick","seat","seed","dt","input","pressed","released","weather"]{frame[name]=self.frozen[name].clone()}
@@ -294,11 +323,11 @@ pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,see
     let mut pass=Turn::new(game,stage,plan,&mut store,frame,tick,seed,reload)?;
     let barrier=scene::Guard::enter(game,nav,tick,seed)?;
     let (mut output,mut rows)=pass.invoke(&store,if reload{"reload"}else{"step"},&Set::new(),rules,temp)?;
-    let destroyed=commit::destroyed(&store,&rows)?;
+    let destroyed=commit::destroyed(&store,stage,&rows)?;
     if !destroyed.is_empty(){
         let (_,finalizers)=pass.invoke(&store,"destroy",&destroyed,rules,temp)?;
         for mut row in finalizers{
-            if row.commands.iter().any(|c|!matches!(c["op"].as_str(),Some("sound"|"event"|"send"|"emit"))){return Err("retirement accepts only final events, messages or cues".into())}
+            if row.commands.iter().any(|c|!matches!(c["op"].as_str(),Some("sound"|"event"|"send"|"emit"|"sendUp"|"sendDown"))){return Err("retirement accepts only final events, messages or cues".into())}
             let Some(origin)=rows.iter_mut().find(|r|r.owner==row.owner)else{rows.push(row);continue};
             origin.commands.append(&mut row.commands);
         }

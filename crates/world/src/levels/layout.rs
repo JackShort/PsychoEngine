@@ -249,6 +249,7 @@ impl Layout {
             entities,
             instances: Map::new(),
             prefabs: Map::new(),
+            prefab_trees: Map::new(),
             recipes: Map::new(),
         };
         Ok(Project {
@@ -353,8 +354,15 @@ impl Config {
                 ));
             }
         }
+        let sg = p.uses_scene_graph();
         for e in &p.scene.entities {
-            if e.parent.is_some() && (e.components.driver.is_some() || e.components.body.is_some())
+            if !sg
+                && e.parent.is_some()
+                && (e.components.driver.is_some()
+                    || e.components
+                        .body
+                        .as_ref()
+                        .is_some_and(|b| b.kind != crate::BodyKind::Static))
             {
                 return Err(format!("{}: Driver and Body require a scene root", e.id));
             }

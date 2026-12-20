@@ -12,7 +12,7 @@ fn key(c:&Value)->Result<&str>{
 fn value<T:serde::de::DeserializeOwned>(v:&Value)->Result<T>{
     serde_json::from_value(v.clone()).map_err(|e|e.to_string())
 }
-pub(super) fn destroyed(store:&Storage,rows:&[Row])->Result<Set<String>>{
+pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Row])->Result<Set<String>>{
     let mut retired=Set::new();
     let mut active=Set::new();
     // Gather finalizers only for generations present at the read barrier.
@@ -28,6 +28,11 @@ pub(super) fn destroyed(store:&Storage,rows:&[Row])->Result<Set<String>>{
                     if !retired.insert(h.clone()){return Err("duplicate retirement".into())}
                     if !provisional.contains(&h){
                         store.resolve(&h)?;
+                        if stage.hierarchy.enabled{
+                            for (cid,_) in stage.hierarchy.descendants(&h.id,None){
+                                if store.members.contains_key(&cid){active.insert(cid);}
+                            }
+                        }
                         active.insert(h.id);
                     }
                 }
@@ -42,7 +47,7 @@ pub(super) struct Changeset<'a>{
     step:&'a mut Step,tick:u32,out:&'a mut Value,writes:Set<(String,String)>,retire:Set<String>,
     seed:u32,plugins:crate::plugins::Batch,providers:crate::plugins::simulation::providers::Budget,water:crate::water::Queries<'a>,
     cache:crate::physics::FrameQueries,extensions:crate::plugins::simulation::Budget,
-    creators:Map<String,String>,queries:usize,visits:usize,commands:usize,results:Map<String,Value>,
+    creators:Map<String,String>,root_births:usize,root_retires:usize,queries:usize,visits:usize,commands:usize,results:Map<String,Value>,
 }
 impl<'a> Changeset<'a>{
     pub(super) fn new(store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,step:&'a mut Step,tick:u32,seed:u32,out:&'a mut Value,scene:scene::Reservation)->Result<Self>{
@@ -56,7 +61,7 @@ impl<'a> Changeset<'a>{
                 }
             }
         }else{out["actors"]=json!({});}
-        Ok(Self{seed,plugins:Default::default(),water:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,extensions:scene.extensions,providers:scene.providers,creators:Map::new(),queries:scene.queries,visits:0,commands:0,results:Map::new()})
+        Ok(Self{seed,plugins:Default::default(),water:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,extensions:scene.extensions,providers:scene.providers,creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
     }
     fn log(&mut self,kind:&str,detail:Value)->Result<()>{
         if self.step.events.len()>=512{return Err("SDK event budget exceeded".into())}
@@ -68,7 +73,10 @@ impl<'a> Changeset<'a>{
     fn controls(&self,owner:&str,id:&str)->Result<()>{
         if owner=="world"||self.creators.get(id).is_some_and(|name|name==owner){return Ok(())}
         let (me,k)=owner.split_once('/').ok_or("invalid owner")?;
-        if id==me||self.stage.actors[me].bindings[k].controls.contains(id){return Ok(())}
+        if id==me||self.stage.actors[me].bindings[k].controls.contains(id)
+            ||(self.plan.config.uses_scene_graph()&&self.stage.hierarchy.is_descendant_of(id,me)){
+            return Ok(())
+        }
         Err(format!("no control over {id}"))
     }
     fn allow(&self,owner:&str,k:&str)->Result<()>{
@@ -124,6 +132,40 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
         }
         Ok(())
     }
+    fn apply_node_spawn_override(&self,child_id:&str,member:&mut Member,patch:&Value,change:&mut serde_json::Map<String,Value>)->Result<()>{
+        let obj=patch.as_object().ok_or("node spawn override must be an object")?;
+        for (k,v) in obj{
+            if let Some(schema)=self.plan.config.components.get(k){
+                if !member.components.contains_key(k){return Err(format!("{child_id}: {k} is not a prefab component"))}
+                member.components.insert(k.clone(),schema.value(&format!("{child_id}.{k}"),v)?);
+                continue;
+            }
+            match k.as_str(){
+                "Transform"=>{
+                    let tr=v.as_object().ok_or("Transform override must be an object")?;
+                    for (tk,tv) in tr{
+                        match tk.as_str(){
+                            "translation"|"rotation"|"scale"=>{change.insert(tk.clone(),tv.clone());}
+                            "at"=>{change.insert("translation".into(),tv.clone());}
+                            _=>return Err(format!("{child_id}: unknown Transform override field {tk}")),
+                        }
+                    }
+                }
+                "at"=>{change.insert("translation".into(),v.clone());}
+                "translation"|"rotation"|"scale"|"visible"|"opacity"|"tint"|"emission"|"clip"|"seconds"=>{
+                    change.insert(k.clone(),v.clone());
+                }
+                "Visual"|"Body"|"Animation"=>{
+                    let inner=v.as_object().ok_or_else(||format!("{k} override must be an object"))?;
+                    for (fk,fv) in inner{change.insert(fk.clone(),fv.clone());}
+                }
+                "Light"=>{change.insert("light".into(),v.clone());}
+                "Emitter"=>{change.insert("emitter".into(),v.clone());}
+                _=>return Err(format!("{child_id}: unknown spawn override component {k}")),
+            }
+        }
+        Ok(())
+    }
     fn spawn(&mut self,owner:&str,c:&Value)->Result<()>{
         let h=target(c)?;
         let id=h.id.as_str();
@@ -134,11 +176,19 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
             return Err(format!("invalid or unavailable pool slot {id}"))
         }
         let mut member=self.plan.member(id,driver,h.generation)?;
+        let mut child_overrides=Map::<String,Value>::new();
+        let node_keys=self.plan.node_keys.get(id);
         for (key,v) in c["components"].as_object().ok_or("expected spawn overrides")?{
-            let schema=self.plan.config.components.get(key).ok_or_else(||format!("missing component {key}"))?;
-            if !member.components.contains_key(key){return Err(format!("{pool}: {key} is not a prefab component"))}
-            member.components.insert(key.clone(),schema.value(&format!("{id}.{key}"),v)?);
+            if let Some(schema)=self.plan.config.components.get(key){
+                if !member.components.contains_key(key){return Err(format!("{pool}: {key} is not a prefab component"))}
+                member.components.insert(key.clone(),schema.value(&format!("{id}.{key}"),v)?);
+            }else if let Some(cid)=node_keys.and_then(|m|m.get(key)){
+                child_overrides.insert(cid.clone(),v.clone());
+            }else{
+                return Err(format!("missing component {key}"))
+            }
         }
+        self.root_births+=1;
         self.creators.insert(id.into(),owner.into());
         self.store.generations.insert(id.into(),h.generation);
         self.store.members.insert(id.into(),member);
@@ -159,7 +209,107 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
         overrides.insert("snap".into(),json!(true));
         self.game.poses.insert(id.into(),pose);
         self.change("world",id,&change,None)?;
-        self.log("entity.spawn",json!({"owner":owner,"handle":h,"prefab":pool}))
+        let mut child_handles=vec![];
+        if let Some(subtree)=self.plan.pool_subtrees.get(id).cloned(){
+            for cid in subtree{
+                let child_driver=self.stage.actors.get(&cid).ok_or("unknown pooled subtree child")?;
+                let child_gen=self.store.generations.get(&cid).copied().unwrap_or(0).checked_add(1).ok_or("generation exhausted")?;
+                let mut child_member=self.plan.member(&cid,child_driver,child_gen)?;
+                let mut child_change=serde_json::Map::new();
+                if let Some(patch)=child_overrides.get(&cid){
+                    self.apply_node_spawn_override(&cid,&mut child_member,patch,&mut child_change)?;
+                }
+                let child_handle=child_member.handle.clone();
+                self.creators.insert(cid.clone(),owner.into());
+                self.store.generations.insert(cid.clone(),child_gen);
+                self.store.members.insert(cid.clone(),child_member);
+                if let Some(local)=self.plan.base_locals.get(&cid){
+                    self.game.locals.insert(cid.clone(),local.clone());
+                }
+                let base_pose=self.plan.base[&cid].clone();
+                if let Some(mass)=self.plan.base_mass.get(&cid){
+                    self.game.physics.apply(&cid,crate::BodyAction::MassProperties(*mass))?;
+                }
+                if let Some(body)=self.game.physics.body(&cid){
+                    if body.kind==BodyKind::Dynamic{
+                        child_change.entry("velocity").or_insert(json!(body.velocity));
+                        child_change.entry("angularVelocity").or_insert(json!(body.angular_velocity));
+                    }
+                    child_change.insert("enabled".into(),json!(true));
+                }
+                child_change.entry("visible").or_insert(json!(base_pose.visible));
+                child_change.insert("snap".into(),json!(true));
+                self.game.poses.insert(cid.clone(),base_pose);
+                self.change("world",&cid,&Value::Object(child_change),None)?;
+                child_handles.push(child_handle);
+            }
+        }
+        if child_handles.is_empty(){
+            self.log("entity.spawn",json!({"owner":owner,"handle":h,"prefab":pool}))
+        }else{
+            self.log("entity.spawn",json!({"owner":owner,"handle":h,"prefab":pool,"children":child_handles}))
+        }
+    }
+    fn hierarchy_message(&mut self,owner:&str,c:&Value,down:bool)->Result<()>{
+        if !self.plan.config.uses_scene_graph(){
+            return Err("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2".into());
+        }
+        let name=key(c)?;
+        let schema=self.plan.config.events.get(name).ok_or_else(||format!("unknown event {name}"))?;
+        if self.module(owner).is_some_and(|m|!m.publish.contains(name)){return Err(format!("publish {name} not declared"))}
+        let data=schema.value(name,&c["data"])?;
+        if data.to_string().len()>4096{return Err("message payload exceeds 4096 bytes".into())}
+        let h=target(c)?;
+        self.store.resolve(&h)?;
+        if self.creators.get(&h.id).is_some_and(|creator|creator!=owner){
+            return Err(format!("only the creating owner can address provisional {}",h.id))
+        }
+        let max_depth=match c.get("maxDepth"){
+            None|Some(Value::Null)=>None,
+            Some(v)=>{
+                let d=v.as_u64().ok_or("maxDepth must be an integer 1..32")? as usize;
+                if !(1..=32).contains(&d){return Err("maxDepth must be 1..32".into())}
+                Some(d)
+            }
+        };
+        let tags:Vec<String>=match c.get("tags"){
+            None|Some(Value::Null)=>vec![],
+            Some(v)=>{
+                let list:Vec<String>=value(v)?;
+                if list.len()>32||list.iter().any(|t|t.is_empty()||t.len()>96){return Err("tags filter accepts up to 32 nonempty tag strings".into())}
+                list
+            }
+        };
+        let entities:Vec<String>=if down{
+            self.stage.hierarchy.descendants(&h.id,max_depth).into_iter().map(|(id,_)|id).collect()
+        }else{
+            let mut anc=self.stage.hierarchy.ancestors(&h.id);
+            if let Some(limit)=max_depth{anc.truncate(limit);}
+            anc
+        };
+        let mut addresses=Vec::new();
+        for eid in entities{
+            let Some(member)=self.store.members.get(&eid) else {continue};
+            if !tags.is_empty(){
+                let etags=self.plan.tags.get(&eid).map(Vec::as_slice).unwrap_or(&[]);
+                if !tags.iter().any(|t|etags.contains(t)){continue}
+            }
+            for (k,b) in &member.bindings{
+                if b.enabled&&self.plan.config.behaviors[&b.module].subscribe.contains(name){
+                    addresses.push(format!("{eid}/{k}"));
+                }
+            }
+        }
+        let sender=owner.split_once('/').map(|(id,_)|self.store.members[id].handle.clone());
+        let scope=if down{"down"}else{"up"};
+        for address in addresses{
+            if self.store.queue.len()>=512{return Err("message delivery budget exceeded".into())}
+            self.store.serial=self.store.serial.checked_add(1).ok_or("message counter exhausted")?;
+            let packet=Envelope{tick:self.tick,sequence:self.store.serial,source:owner.into(),sender:sender.clone(),target:address,name:name.into(),data:data.clone()};
+            self.log("message.sent",json!({"to":packet.target,"from":owner,"name":name,"sequence":packet.sequence,"scope":scope}))?;
+            self.store.queue.push(packet);
+        }
+        Ok(())
     }
 fn message(&mut self,owner:&str,c:&Value,broadcast:bool)->Result<()>{
         let name=key(c)?;
@@ -285,6 +435,7 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
             "spawn"=>self.spawn(owner,c),
             "schedule"|"cancel"=>self.timer(owner,c,op=="cancel"),
             "emit"|"send"=>self.message(owner,c,op=="emit"),
+            "sendUp"|"sendDown"=>self.hierarchy_message(owner,c,op=="sendDown"),
             "request"=>self.query(owner,c),
             "npc"=>{self.allow(owner,"Npc")?;crate::npc::append_sdk(owner,c,self.out)},
             "sound"|"event"=>{
@@ -325,7 +476,19 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                     },
                     "change"=>self.change(owner,id,&c["value"],None),
                     "write"|"add"|"remove"=>self.component(owner,id,op,c),
-                    "destroy"=>{self.retire.insert(id.clone());Ok(())},
+                    "destroy"=>{
+                        if let Some(root)=self.plan.pool_root_of.get(id){
+                            return Err(format!("destroy pooled subtree via its root {root}"));
+                        }
+                        self.root_retires+=1;
+                        self.retire.insert(id.clone());
+                        if self.stage.hierarchy.enabled{
+                            for (cid,_) in self.stage.hierarchy.descendants(id,None){
+                                if self.store.members.contains_key(&cid){self.retire.insert(cid);}
+                            }
+                        }
+                        Ok(())
+                    },
                     "enable"=>{
                         let k=key(c)?;
                         self.reserve(id,&format!("binding:{k}"))?;
@@ -379,7 +542,7 @@ fn update(&mut self,r:&Row,reload:bool)->Result<()>{
                 }
             }
         }
-        if self.creators.len()+self.retire.len()>64{return Err("at most 64 entity lifetime transitions per tick".into())}
+        if self.root_births+self.root_retires>64||self.creators.len()+self.retire.len()>512{return Err("at most 64 entity lifetime transitions per tick".into())}
         for id in std::mem::take(&mut self.retire){
             let member=self.store.members.remove(&id).ok_or("retired before destroy")?;
             let prefix=format!("{id}/");
