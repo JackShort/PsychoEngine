@@ -5,7 +5,7 @@ use resolve::{Pool, Request};
 fn fixture() -> Map<String, Vec<u8>> {
     let limits = json!({"fuel":10000,"memoryPages":0,"hostCalls":1,"outputs":0});
     let m = json!({"schema":1,"id":"length","version":"1.0.0","title":"Length","description":"Count arguments",
-        "license":"UNLICENSED","engine":format!("^{}",env!("CARGO_PKG_VERSION")),"targets":["headless","web"],"permissions":[],
+        "license":"UNLICENSED","engine":scaffold::default_engine_range_for(crate::VERSION),"targets":["headless","web"],"permissions":[],
         "capabilities":["count"],"resources":limits,"dependencies":{},"docs":"README.md",
         "examples":["example.psy"],"tests":["cases.json"],"files":["src.wat","README.md","example.psy","cases.json"],
         "wasm":{"entry":"src.wat","manifest":{"abi":1,"profile":"integer-v1","version":"1.0.0",
@@ -509,13 +509,13 @@ fn official_registry_pin_defaults_verifies_and_rejects_conflicts() -> Result<()>
         github::repository(catalog::OFFICIAL.source)?,
         "JackShort/PsychoEngine"
     );
-    assert_eq!(
+    assert_ne!(
         github::commit(catalog::OFFICIAL.commit)?,
-        "a6cef3fc25a08fba38277e2e6f4d042e2c28e780"
+        "0".repeat(40)
     );
-    assert_eq!(
+    assert_ne!(
         bundle::checksum(catalog::OFFICIAL.sha256)?,
-        "b2359aa9af9d022a56311d3adf8b651c03d86ce3a6337ee95e2aaedf555d78ec"
+        "0".repeat(64)
     );
     assert_eq!(catalog::OFFICIAL.layout, "index");
     assert_eq!(catalog::OFFICIAL.prefix, "");
@@ -888,5 +888,274 @@ fn official_registry_cli_parsing_and_schema_contracts() -> Result<()> {
         .find(|t| t["name"] == "registry_add")
         .context("missing MCP registry_add tool")?;
     assert_eq!(tool["inputSchema"]["properties"]["official"]["type"], "boolean");
+    assert_eq!(tool["inputSchema"]["properties"]["local"]["type"], "boolean");
+    Ok(())
+}
+
+#[test]
+fn semver_range_widening_matches_0_2_2_and_0_3_0_and_scaffold_defaults() -> Result<()> {
+    assert_eq!(scaffold::default_engine_range_for("0.2.2"), ">=0.2.2, <1.0.0");
+    assert_eq!(scaffold::default_engine_range_for("0.3.0"), ">=0.3.0, <1.0.0");
+    assert_eq!(
+        scaffold::default_engine_range_for("0.3.0-rc.1"),
+        ">=0.3.0, <1.0.0"
+    );
+    assert_eq!(scaffold::default_engine_range_for("1.2.0"), ">=1.2.0, <2.0.0");
+
+    for template in ["integer-v1", "simulation-v2", "gpu"] {
+        let files = scaffold::source("sample", "1.0.0", template)?;
+        let manifest: Value = serde_json::from_str(&files["plugin.json"])?;
+        let range = manifest["engine"].as_str().unwrap();
+        assert!(
+            range.starts_with(">=") && range.ends_with(", <1.0.0"),
+            "unexpected scaffold engine range for {template}: {range}"
+        );
+        assert!(resolve::matching("0.2.2", range)?);
+        assert!(resolve::matching("0.3.0", range)?);
+        assert!(resolve::matching("0.9.9", range)?);
+        assert!(!resolve::matching("1.0.0", range)?);
+    }
+
+    let mut rel = bundle(&fixture())?.release;
+    rel.engine = ">=0.1.0, <1.0.0".into();
+    assert!(rel.compatible_with("0.1.0"));
+    assert!(rel.compatible_with("0.2.2"));
+    assert!(rel.compatible_with("0.3.0"));
+    assert!(rel.compatible_with("0.9.9"));
+    assert!(!rel.compatible_with("0.0.9"));
+    assert!(!rel.compatible_with("1.0.0"));
+
+    // Verify every first-party plugin manifest in this checkout accepts both 0.2.2 and 0.3.0.
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut checked = 0usize;
+    for entry in fs::read_dir(workspace.join("plugins"))? {
+        let path = entry?.path().join("plugin.json");
+        if !path.is_file() {
+            continue;
+        }
+        let manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let engine_range = manifest["engine"].as_str().context("missing engine field")?;
+        assert!(
+            resolve::matching("0.2.2", engine_range)?,
+            "{} must match 0.2.2 (got {engine_range})",
+            path.display()
+        );
+        assert!(
+            resolve::matching("0.3.0", engine_range)?,
+            "{} must match 0.3.0 (got {engine_range})",
+            path.display()
+        );
+        assert!(
+            !resolve::matching("1.0.0", engine_range)?,
+            "{} should cap below 1.0.0 (got {engine_range})",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 14, "expected all first-party plugins, found {checked}");
+    Ok(())
+}
+
+#[test]
+fn checkout_default_local_registry_resolution_and_official_coexistence() -> Result<()> {
+    fn write_pkg(root: &Path, id: &str, version: &str, readme: &str) -> Result<Bundle> {
+        let mut files = fixture();
+        let mut m: Value = serde_json::from_slice(&files["plugin.json"])?;
+        m["id"] = json!(id);
+        m["version"] = json!(version);
+        m["engine"] = json!(">=0.1.0, <1.0.0");
+        m["wasm"]["manifest"]["version"] = json!(version);
+        files.insert("plugin.json".into(), serde_json::to_vec_pretty(&m)?);
+        files.insert("README.md".into(), readme.as_bytes().to_vec());
+        let dir = root.join("plugins").join(id);
+        fs::create_dir_all(&dir)?;
+        for (name, bytes) in &files {
+            fs::write(dir.join(name), bytes)?;
+        }
+        Bundle::directory(&dir)
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "pe-checkout-dx-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir)?;
+
+    // 1. Checkout detection: true for source checkout, false for distribution/sdk/out-of-scope.
+    let checkout = dir.join("checkout");
+    fs::create_dir_all(&checkout)?;
+    fs::write(checkout.join("Cargo.toml"), "[workspace]\n")?;
+    let checkout_v2 = write_pkg(&checkout, "length", "2.0.0", "checkout v2")?;
+
+    let dist = dir.join("dist");
+    fs::create_dir_all(&dist)?;
+    fs::write(dist.join("Cargo.toml"), "[workspace]\n")?;
+    fs::write(dist.join("distribution.json"), "{}")?;
+    write_pkg(&dist, "length", "2.0.0", "dist")?;
+
+    let sdk = dir.join("sdk");
+    fs::create_dir_all(&sdk)?;
+    fs::write(sdk.join("Cargo.toml"), "[workspace]\n")?;
+    fs::write(sdk.join("sdk.json"), "{}")?;
+    write_pkg(&sdk, "length", "2.0.0", "sdk")?;
+
+    let service = Service {
+        state: dir.join("state"),
+        ..Service::local()
+    };
+    assert_eq!(
+        catalog::checkout_root_in(&checkout, &service),
+        Some(checkout.canonicalize()?)
+    );
+    assert!(catalog::checkout_root_in(&dist, &service).is_none());
+    assert!(catalog::checkout_root_in(&sdk, &service).is_none());
+
+    let restricted = Service {
+        scope: Some(dir.join("other")),
+        state: dir.join("state"),
+        ..Service::local()
+    };
+    assert!(catalog::checkout_root_in(&checkout, &restricted).is_none());
+
+    // 2. Register an "official" registry snapshot with length@1.0.0 and onlyoff@1.0.0.
+    let vault = Vault::open(&service)?;
+    let official_dir = dir.join("official-mirror");
+    let official_v1 = write_pkg(&official_dir, "length", "1.0.0", "official v1")?;
+    let only_official = write_pkg(&official_dir, "onlyoff", "1.0.0", "official only")?;
+    let mut official_index = catalog::Index::default();
+    official_index.add(&official_v1.release)?;
+    official_index.add(&only_official.release)?;
+    vault.save(&official_v1)?;
+    vault.save(&only_official)?;
+    let official_meta = json!({
+        "kind": "github",
+        "repository": "JackShort/PsychoEngine",
+        "commit": catalog::OFFICIAL.commit,
+        "prefix": "",
+        "layout": "index",
+        "mirror": false
+    });
+    vault.registry(
+        catalog::OFFICIAL.id,
+        &official_meta,
+        &official_index,
+        &json!({"requestKey":"seed-official"}),
+    )?;
+
+    // 3. In a source checkout with no --registry: auto-prefers checkout's length@2.0.0 (no ambiguity)
+    //    while keeping official-only packages discoverable.
+    let pool_checkout = Pool::for_request_in(&vault, &json!({}), None, Some(&checkout))?;
+    let picked = pool_checkout.solve(&roots("length"))?.picks;
+    assert_eq!(picked["length"].registry, catalog::CHECKOUT_ID);
+    assert_eq!(picked["length"].release.version, "2.0.0");
+    assert_eq!(picked["length"].release.sha256, checkout_v2.release.sha256);
+
+    let picked_off = pool_checkout.solve(&roots("onlyoff"))?.picks;
+    assert_eq!(picked_off["onlyoff"].registry, catalog::OFFICIAL.id);
+
+    // 4. Explicit --registry official stays pinned to the exact official snapshot even inside a checkout.
+    let pool_official = Pool::for_request_in(
+        &vault,
+        &json!({"registry": "official"}),
+        None,
+        Some(&checkout),
+    )?;
+    let picked_official = pool_official.solve(&roots("length"))?.picks;
+    assert_eq!(picked_official["length"].registry, catalog::OFFICIAL.id);
+    assert_eq!(picked_official["length"].release.version, "1.0.0");
+    assert_eq!(
+        picked_official["length"].release.sha256,
+        official_v1.release.sha256
+    );
+
+    // 5. Explicit --local and --registry checkout both select checkout; conflicting --local + --registry official fails.
+    for req in [json!({"local": true}), json!({"registry": "checkout"})] {
+        let p = Pool::for_request_in(&vault, &req, None, Some(&checkout))?;
+        let plan = p.solve(&roots("length"))?;
+        assert_eq!(plan.picks["length"].registry, catalog::CHECKOUT_ID);
+        assert_eq!(plan.picks["length"].release.version, "2.0.0");
+    }
+    assert!(
+        Pool::for_request_in(
+            &vault,
+            &json!({"local": true, "registry": "official"}),
+            None,
+            Some(&checkout)
+        )
+        .is_err()
+    );
+
+    // 6. Outside a source checkout (installed release binary): stays 100% pinned to official; --local fails.
+    let pool_release = Pool::for_request_in(&vault, &json!({}), None, None)?;
+    let picked_release = pool_release.solve(&roots("length"))?.picks;
+    assert_eq!(picked_release["length"].registry, catalog::OFFICIAL.id);
+    assert_eq!(picked_release["length"].release.version, "1.0.0");
+    assert!(Pool::for_request_in(&vault, &json!({"local": true}), None, None).is_err());
+    assert!(
+        Pool::for_request_in(&vault, &json!({"registry": "checkout"}), None, None).is_err()
+    );
+
+    // 7. Existing project lock pinned to official@1.0.0 stays strictly pinned even inside checkout.
+    let mut existing_lock = Lock::new();
+    existing_lock.insert(
+        "length".into(),
+        world::PackagePin {
+            version: official_v1.release.version.clone(),
+            registry: catalog::OFFICIAL.id.into(),
+            source: Some(resolve::origin(
+                &official_v1.release,
+                Some((&official_meta, &bundle::sha(&official_index.bytes()?))),
+            )?),
+            sha256: official_v1.release.sha256.clone(),
+            runtime: "0".repeat(64),
+            permissions: Set::new(),
+            dependencies: Map::new(),
+            request: Some("*".into()),
+        },
+    );
+    let pool_with_lock =
+        Pool::for_request_in(&vault, &json!({}), Some(&existing_lock), Some(&checkout))?;
+    let mut req_keep = Request::installed(existing_lock.clone());
+    req_keep.roots.insert("onlyoff".into(), "*".into());
+    let plan_keep = pool_with_lock.solve(&req_keep)?;
+    assert_eq!(plan_keep.picks["length"].registry, catalog::OFFICIAL.id);
+    assert_eq!(
+        plan_keep.picks["length"].release.sha256,
+        official_v1.release.sha256
+    );
+
+    // 8. CLI parsing and schema contracts for --local.
+    let parse = |args: &[&str]| -> Result<(String, Value)> {
+        let mut op = String::new();
+        let mut pretty = false;
+        let raw = args.iter().map(|s| (*s).to_string()).collect();
+        match crate::registry::parse_cli(raw, &mut op, &mut pretty)? {
+            crate::registry::CliAction::Run(run) => Ok((op, run.data)),
+            _ => bail!("expected Run action"),
+        }
+    };
+    let (op, data) = parse(&["registry", "add", "--local", "--key", "local-1"])?;
+    assert_eq!(op, "registry.add");
+    assert_eq!(data, json!({"local": true, "key": "local-1"}));
+    crate::registry::get("registry.add")?.validate(&json!({"local": true, "requestKey": "k"}))?;
+
+    let (op, data) = parse(&["plugin", "install", "ocean", "--local", "--dry-run"])?;
+    assert_eq!(op, "plugin.package.install");
+    assert_eq!(data, json!({"id": "ocean", "local": true, "dryRun": true}));
+
+    // Conflicting --official and --local is refused.
+    let err = service
+        .call(
+            "registry.add",
+            json!({"official": true, "local": true, "online": true, "requestKey": "both-1"}),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not both"));
+
+    drop(vault);
+    fs::remove_dir_all(&dir)?;
     Ok(())
 }

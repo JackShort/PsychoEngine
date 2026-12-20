@@ -47,6 +47,22 @@ fn counter() -> String {
     )
 }
 
+pub(crate) fn default_engine_range_for(version: &str) -> String {
+    if let Ok(parsed) = semver::Version::parse(version) {
+        let upper_major = if parsed.major == 0 {
+            1
+        } else {
+            parsed.major + 1
+        };
+        format!(
+            ">={}.{}.{}, <{upper_major}.0.0",
+            parsed.major, parsed.minor, parsed.patch
+        )
+    } else {
+        format!(">={version}, <1.0.0")
+    }
+}
+
 pub fn source(id: &str, version: &str, template: &str) -> Result<Map<&'static str, String>> {
     let mut files = Map::new();
     let (description, capability, mut host, tests, input) = match template {
@@ -111,7 +127,7 @@ pub fn source(id: &str, version: &str, template: &str) -> Result<Map<&'static st
     );
     files.insert("README.md",format!("# {id}\n\n{description}\n\nUse [the Psychoscript example](examples/use.psy) after installing. Review the license and permissions before staging a release.\n"));
     let mut manifest = json!({
-        "schema":1,"id":id,"version":version,"title":id,"description":description,"engine":format!("^{}",env!("CARGO_PKG_VERSION")),
+        "schema":1,"id":id,"version":version,"title":id,"description":description,"engine":default_engine_range_for(crate::VERSION),
         "license":"UNLICENSED","targets":host["targets"],"capabilities":[capability],"permissions":host["capabilities"],
         "resources":host["limits"],"dependencies":{},"docs":"README.md","examples":["examples/use.psy"],"tests":["tests/cases.json"],
         "files":files.keys().collect::<Vec<_>>(),"wasm":{"manifest":host}});

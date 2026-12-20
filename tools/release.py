@@ -13,12 +13,12 @@ from catalog import ROOT, sha
 from schema import validate
 
 
-def plan(folder, package, version, repository, commit):
+def plan(folder, package, version, repository, commit, index_path=None):
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", repository):
         raise ValueError("supply owner/repository")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("pin the exact release commit")
-    catalog = (ROOT / "index.json").read_bytes()
+    catalog = (Path(index_path) if index_path is not None else ROOT / "index.json").read_bytes()
     index = json.loads(catalog)
     validate("index", index)
     rows = [p for p in index["packages"] if p["id"] == package and p["version"] == version]
@@ -72,9 +72,12 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--index", type=Path, help="alternate index.json for offline dry-run planning only")
     parser.add_argument("--upload", action="store_true", help="explicitly create a release through gh")
     args = parser.parse_args()
-    release = plan(args.folder, args.id, args.version, args.repository, args.commit)
+    if args.upload and args.index is not None and args.index.resolve() != (ROOT / "index.json").resolve():
+        raise ValueError("--index is for offline planning only; --upload requires committed index.json")
+    release = plan(args.folder, args.id, args.version, args.repository, args.commit, index_path=args.index)
     if args.upload:
         publish(release)
     print(json.dumps(release, indent=2))

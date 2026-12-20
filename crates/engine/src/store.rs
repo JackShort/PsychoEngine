@@ -37,7 +37,7 @@ impl Session{
     }
     pub fn info(&self)->Value{
         json!({"session":self.id,"branch":self.branch,"revision":self.head,"capabilities":self.grants,"actor":self.actor,"active":self.active,
-            "schema":world::ENGINE_API,"api":env!("CARGO_PKG_VERSION")})
+            "schema":world::ENGINE_API,"api":crate::VERSION})
     }
 }
 pub fn transaction(db:&Connection)->Result<Transaction<'_>>{

@@ -2,11 +2,13 @@
 
 Install a versioned plugin with the CLI, MCP or an authoring Psychoscript program. The project revision owns its resolved versions, grants and executable code. Loading a game never contacts a registry or runs a compiler.
 
-To register the engine's pinned official first-party plugin registry over GitHub (verified against the commit and canonical `index.json` SHA-256 compiled into the engine), pass `--official` with an explicit `--online` (or `--mirror DIR` offline):
+When running `./pe` directly from a PsychoEngine source checkout, plugin discovery (`plugin search`, `plugin inspect`, `plugin install`, `plugin update`) automatically prefers the checkout's local `plugins/` directory (virtual registry `checkout`, also selectable explicitly with `--local` or `--registry checkout`). Installed release binaries (outside a source checkout) stay 100% pinned to registered snapshots.
+
+To register the engine's pinned official first-party plugin registry over GitHub (verified against the commit and canonical `index.json` SHA-256 compiled into the engine), pass `--official` with an explicit `--online` (or `--mirror DIR` offline). Inside a source checkout, pass `--registry official` whenever you want to resolve against that exact pinned GitHub snapshot instead of the local checkout:
 
 ```sh
 pe registry add --official --online --key official-1
-pe plugin search ocean
+pe plugin search ocean --registry official
 ```
 
 For external development start with the [pinned development SDK](plugin-sdk.md) and the [registry in this repository](../PLUGINS.md). Use the SDK's own launcher and keep its files unchanged. From the PsychoEngine checkout, the following tutorial creates a separate package and a game, exports it using only public calls, then checks replay on the exported player.
@@ -121,7 +123,7 @@ A schema 1 `plugin.json` declares the following fields.
 | Fields | Contract |
 |---|---|
 | `id`, `version`, `title`, `description`, `license` | Lowercase ID beginning with a letter, followed by lowercase letters, digits, underscores or hyphens. Maximum 63 characters. Choose a stable numeric `major.minor.patch`. New templates are unlicensed until the maintainer supplies terms. |
-| `engine`, `targets`, `dependencies` | SemVer engine requirement, both `web` and `headless` targets, and an object mapping dependency IDs to version requirements. |
+| `engine`, `targets`, `dependencies` | SemVer engine requirement (new scaffolds default to `>=<engine-version>, <1.0.0` and first-party plugins use `>=0.1.0, <1.0.0` so minor `0.x` engine upgrades stay compatible), both `web` and `headless` targets, and an object mapping dependency IDs to version requirements. |
 | `capabilities`, `permissions`, `resources` | Searchable features, exact guest capabilities to approve and the same fuel, page, host-call and output limits as the runtime manifest. ABI 2 extension metadata also lists state bytes, components, methods, channel sizes and declared GPU budgets where present. |
 | `docs`, `examples`, `tests`, `files` | Documentation path, nonempty example and test lists, and an explicit list of all payload files except `plugin.json`. Source directories may contain private build work. Only declared files enter the ZIP. |
 | `wasm.entry`, `wasm.manifest` | Relative `.wat` or `.wasm` path and the complete ABI-specific manifest. Omit the entry for data-only or GPU-only ABI 2 modules. |
@@ -239,6 +241,14 @@ pe registry add --official --mirror "$SNAPSHOT" --key official-mirror-1
 ```
 
 `--official` defaults the registry ID to `official` (pass a custom positional ID before `--official`, or `--id`, to register under another name) and refuses explicit `--source`, `--commit`, `--sha256`, `--prefix` or `--layout` overrides so the pinned coordinates cannot be silently redirected. Network access stays opt-in: `--official` still requires an explicit `--online` or `--mirror` (never both). In MCP and Psychoscript, call `registry.add` with `{"official": true, "online": true, "requestKey": "official-1"}`. When a newer engine release advances the pinned official snapshot, refresh it with `--expected "$CURRENT_INDEX_DIGEST"` and a new request key.
+
+### Source checkout default (`checkout` / `--local`)
+
+When running `./pe` from a source checkout (detected the same way `pe doctor` detects `checkout` mode: no `distribution.json` or `sdk.json`, with `Cargo.toml` and `plugins/`), package commands without a custom registry automatically prefer the checkout's local `plugins/` under registry name `checkout`. You can also pass `--local` (or `--registry checkout`) explicitly on `plugin search`, `plugin inspect`, `plugin test`, `plugin install`, `plugin update`, or `registry add --local --key local-1`.
+
+- `--official --online` and `--registry official` continue to work identically so you can always test against the exact pinned GitHub `catalog::OFFICIAL` snapshot.
+- Existing projects remain strictly pinned to their `game.packageLock` SHA-256, registry origin and permissions until explicitly updated via `plugin.package.update`.
+- `pe doctor` reports `checkout.pluginsStale`, `checkout.stalePlugins` and `checkout.officialPinStale` whenever local plugin sources are newer than built `.wasm` artifacts or `index.json`, or when `index.json` differs from `catalog::OFFICIAL`. Run `./scripts/build.sh --plugins` to rebuild and re-stage stale local plugins into `target/plugins`.
 
 For custom or local sources, use a local package directory, single ZIP, monorepo with `plugins/<id>/plugin.json` or directory containing `index.json` and `archives/`. Choose `--layout package`, `sources` or `index` to override detection. A local `sources` scan includes immediate `plugins/<id>/` folders with a `plugin.json`. Source projects that have yet to generate a manifest are skipped. Malformed manifests, links, inaccessible entries and mismatched IDs fail the snapshot. A source tree with no packages is rejected. Adding a source copies and verifies its content into the actor's private state. Repeat registration with a new request key and `--expected "$CURRENT_INDEX_DIGEST"` to refresh it. Optionally provide the new canonical index digest as `--sha256`. A changed ZIP under the same registry, ID and version is refused even after removal.
 

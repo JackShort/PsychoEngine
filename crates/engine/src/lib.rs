@@ -1,4 +1,8 @@
 //! Headless authoring, durable history, packaging and local runners.
+/// Effective engine version: `PSYCHOENGINE_BUILD_VERSION` when stamped at build
+/// time, otherwise `CARGO_PKG_VERSION`.
+pub const VERSION: &str = env!("PSYCHOENGINE_VERSION");
+
 pub mod browser;
 pub mod project;
 pub mod pack;

@@ -27,7 +27,7 @@ fn plan(db:&Db,rev:&str)->Result<Value>{
     let rights=assets::check_rights(&p).err().map(|e|e.to_string());
     let sources=p.assets.iter().map(|(name,v)|(name,&v.digest)).collect::<BTreeMap<_,_>>();
     let bytes=p.assets.values().map(|v|v.bytes).sum::<usize>();
-    let settings=json!({"engine":env!("CARGO_PKG_VERSION"),"api":world::ENGINE_API,"tree":world::fingerprint(&p),
+    let settings=json!({"engine":crate::VERSION,"api":world::ENGINE_API,"tree":world::fingerprint(&p),
         "module":world::digest(&code),"client":frontend(&web),"sources":sources,"target":"webgpu","wire":pack::WIRE_FORMAT});
     Ok(json!({"revision":rev,"inputs":settings,"fingerprint":world::fingerprint(&settings),"sourceBytes":bytes,
         "counts":p.counts(),"deliverable":rights.is_none(),"rightsError":rights,
@@ -223,7 +223,7 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
     let p=store::read(&db.sql,&rev)?;
     let web=pack::frontend()?;
     let inputs=&plan["inputs"];
-    ensure!(world::fingerprint(&p)==inputs["tree"]&&inputs["client"]==json!(frontend(&web))&&inputs["engine"]==env!("CARGO_PKG_VERSION")
+    ensure!(world::fingerprint(&p)==inputs["tree"]&&inputs["client"]==json!(frontend(&web))&&inputs["engine"]==crate::VERSION
         &&inputs["wire"]==pack::WIRE_FORMAT&&inputs["module"]==world::digest(&project::compile(&p)?),"inputs changed since scheduling. Queue a fresh build");
     let temp=stage(db,lease)?;
     ensure!(!temp.exists(),"build staging area exists");

@@ -13,7 +13,7 @@ pub fn lock(p:&Project)->Value{
     for(k,v)in &p.kits{
         kits.insert(k,json!({"version":v["version"],"digest":world::fingerprint(v)}));
     }
-    json!({"schema":world::ENGINE_API,"engine":env!("CARGO_PKG_VERSION"),"psychoscript":"0.10.0","kits":kits,
+    json!({"schema":world::ENGINE_API,"engine":crate::VERSION,"psychoscript":"0.10.0","kits":kits,
         "scripts":world::fingerprint(&p.scripts),"assets":p.assets.iter().map(|(k,v)|(k,&v.digest)).collect::<BTreeMap<_,_>>()})
 }
 fn pretty(v:&impl serde::Serialize)->Result<Vec<u8>>{

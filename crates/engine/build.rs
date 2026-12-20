@@ -1,0 +1,73 @@
+//! Compile-time engine version resolver.
+//! Honors `PSYCHOENGINE_BUILD_VERSION` when stamped by release tooling (e.g. for
+//! non-mutating `--dry-run` rehearsals of a bumped version) and falls back to
+//! `CARGO_PKG_VERSION` for normal builds.
+
+fn is_numeric_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s.len() == 1 || !s.starts_with('0'))
+}
+
+fn is_prerelease_ident(s: &str) -> bool {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return is_numeric_ident(s);
+    }
+    true
+}
+
+fn valid_semver(v: &str) -> bool {
+    if v.is_empty() || v.len() > 80 {
+        return false;
+    }
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some()
+        || !is_numeric_ident(major)
+        || !is_numeric_ident(minor)
+        || !is_numeric_ident(patch)
+    {
+        return false;
+    }
+    if let Some(pre) = pre
+        && (pre.is_empty() || !pre.split('.').all(is_prerelease_ident))
+    {
+        return false;
+    }
+    true
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=PSYCHOENGINE_BUILD_VERSION");
+    let raw = std::env::var("PSYCHOENGINE_BUILD_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let version = match raw {
+        Some(v) => {
+            let clean = v.strip_prefix('v').unwrap_or(&v);
+            assert!(
+                valid_semver(clean),
+                "PSYCHOENGINE_BUILD_VERSION must be a valid SemVer release (e.g. 0.3.0 or 0.3.0-rc.1), got: {v:?}"
+            );
+            clean.to_string()
+        }
+        None => std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION must be set by Cargo"),
+    };
+    println!("cargo:rustc-env=PSYCHOENGINE_VERSION={version}");
+}
