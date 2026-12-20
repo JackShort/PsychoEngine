@@ -256,7 +256,7 @@ impl Renderer {
     /// The live output mode, as `report()["output"]` gives it, without a
     /// whole report.
     pub fn output_report(&self) -> serde_json::Value {
-        self.output_mode.report()
+        self.output_mode.status(&self.config, self.clock.as_ref())
     }
     pub(super) fn record_capture(&mut self, texture: &w::Texture) {
         copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture)

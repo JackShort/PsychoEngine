@@ -216,6 +216,21 @@ impl Output {
     }
 }
 
+impl Output {
+    /// The report with the live surface's bytes and the present pass's GPU
+    /// time. The present pass is row 9 of the public timestamp trace.
+    pub(crate) fn status(&self, config: &w::SurfaceConfiguration, clock: Option<&crate::timing::Timer>) -> Value {
+        let mut report = self.report();
+        // One image; the platform keeps two or three.
+        report["surfaceBytes"] = json!(u64::from(config.width) * u64::from(config.height) * u64::from(texel_bytes(config.format)));
+        report["timing"] = match clock.and_then(|c| c.recent_pass(9)) {
+            Some((frame, ms)) => json!({"frame": frame, "presentMs": ms, "source": "timestamp-query"}),
+            None => json!({"unavailable": "No completed timestamp batch for an interactive frame."}),
+        };
+        report
+    }
+}
+
 /// Bytes per texel of a surface format the renderer presents to.
 pub fn texel_bytes(format: w::TextureFormat) -> u32 {
     if format == w::TextureFormat::Rgba16Float { 8 } else { 4 }

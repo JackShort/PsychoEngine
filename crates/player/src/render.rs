@@ -733,7 +733,7 @@ impl Renderer{
        report["shading"]=self.shading_report();
        report["tier"]=self.tier.report();
        report["virtualTexture"]=self.virtual_report();
-       report["output"]=self.output_mode.report();
+       report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
@@ -1394,7 +1394,7 @@ impl Renderer{
 impl Renderer{
     /// The live output mode, as `report().output` gives it.
     #[wasm_bindgen(js_name=outputReport)]
-    pub fn output_report(&self)->String{self.output_mode.report().to_string()}
+    pub fn output_report(&self)->String{self.output_mode.status(&self.config,self.clock.as_ref()).to_string()}
     /// Copy the next presented frame, UI included, for `presentedPixels`.
     /// Only an extended-range surface can be read.
     #[wasm_bindgen(js_name=capturePresented)]

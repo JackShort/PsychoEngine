@@ -1188,9 +1188,12 @@ impl Runtime {
                 .levels
                 .is_some()
                 .then(|| self.source["game"]["scene"].as_str().unwrap_or_default().to_string());
+            // The report reads the latest timestamp row without taking it,
+            // so it goes before the rows are drained.
+            let report = view.report();
             self.events.push(Event::Statistics {
                 gpu: view.timings(),
-                report: view.report(),
+                report,
                 level,
                 tick,
             });
