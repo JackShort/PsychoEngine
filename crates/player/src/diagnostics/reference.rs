@@ -78,8 +78,9 @@ impl Reference {
                 buf(9, &t.heights),
                 buf(13, &t.acceleration),
                 buf(28, &t.lights),
-                tex(22, &s.dome.view),
+                tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
                 sample(23, &p.tile),
+                tex(47, s.clouds.shadow_view()),
                 tex(50, &depth.view),
                 tex(51, &surfaces[0].view),
                 tex(52, &surfaces[1].view),
@@ -98,8 +99,8 @@ impl Reference {
 fn still(r: &Renderer, bounces: u32) -> Vec<u32> {
     let f = &r.frame;
     let [width, height, _, _] = r.targets.dimensions();
-    let mut key = vec![width, height, r.last_tick, r.generation, bounces, f.counts[1], f.counts[2]];
-    for v in [f.clip.to_cols_array().as_slice(), &f.eye.to_array(), &f.sun.to_array(), &f.direct.to_array()] {
+    let mut key = vec![width, height, r.last_tick, r.generation, bounces, f.counts[1], f.counts[2], f.cloud_ctrl[0], f.cloud_ctrl[1], f.cloud_ctrl[2], f.cloud_ctrl[3]];
+    for v in [f.clip.to_cols_array().as_slice(), &f.eye.to_array(), &f.sun.to_array(), &f.direct.to_array(), &f.cloud_shape.to_array(), &f.cloud_detail.to_array()] {
         key.extend(v.iter().map(|x| x.to_bits()));
     }
     key

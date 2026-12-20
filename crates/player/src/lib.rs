@@ -6,6 +6,7 @@
 mod materials;
 mod audio;
 mod dome;
+mod clouds;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}

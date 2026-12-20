@@ -12,6 +12,11 @@ pub struct Dome {
     texture: w::Texture,
     pub view: w::TextureView,
     pub panorama: bool,
+    procedural: bool,
+    cloud_sky: Option<w::Texture>,
+    cloud_sky_view: Option<w::TextureView>,
+    cloud_sky_dims: [u32; 2],
+    cloud_sky_bytes: usize,
     solution: solver::Solution,
     pub bytes: usize,
     pub width: u32,
@@ -69,6 +74,11 @@ impl Dome {
             view,
             width,
             panorama: sky,
+            procedural,
+            cloud_sky: None,
+            cloud_sky_view: None,
+            cloud_sky_dims: [0, 0],
+            cloud_sky_bytes: 0,
             solution: solver::Solution::new(quality),
             bytes: if procedural {
                 (width * rows * 8) as usize
@@ -80,6 +90,63 @@ impl Dome {
             diffuse: [Vec4::ZERO; 9],
             background: Default::default(),
         }
+    }
+    /// Lazily allocate the equirectangular HDR sky+clouds reflection dome
+    /// when procedural sky and volumetric clouds are both active.
+    pub fn ensure_cloud_sky(&mut self, device: &w::Device, compact: bool) -> bool {
+        if !self.procedural || self.cloud_sky_view.is_some() {
+            return false;
+        }
+        let (width, height) = if compact { (64u32, 32u32) } else { (128u32, 64u32) };
+        let texture = device.create_texture(&w::TextureDescriptor {
+            label: Some("procedural cloud sky panorama"),
+            size: w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba16Float,
+            usage: w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::STORAGE_BINDING
+                | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        self.cloud_sky_dims = [width, height];
+        self.cloud_sky_bytes = (width * height * 8) as usize;
+        self.cloud_sky = Some(texture);
+        self.cloud_sky_view = Some(view);
+        true
+    }
+    /// Always the base clear procedural LUT (or authored panorama).
+    pub fn clear_view(&self) -> &w::TextureView {
+        &self.view
+    }
+    /// The sky view bound for PBR reflections, water and GI probes: switches to
+    /// the cloud-composited equirectangular panorama when procedural clouds are active.
+    pub fn reflection_view(&self, cloud_coupled: bool) -> &w::TextureView {
+        if cloud_coupled {
+            self.cloud_sky_view.as_ref().unwrap_or(&self.view)
+        } else {
+            &self.view
+        }
+    }
+    pub fn cloud_sky_storage_view(&self) -> Option<&w::TextureView> {
+        self.cloud_sky_view.as_ref()
+    }
+    pub fn cloud_sky_dims(&self) -> [u32; 2] {
+        self.cloud_sky_dims
+    }
+    pub fn cloud_sky_bytes(&self) -> usize {
+        self.cloud_sky_bytes
+    }
+    #[cfg(test)]
+    pub(crate) fn cloud_sky_texture(&self) -> Option<&w::Texture> {
+        self.cloud_sky.as_ref()
     }
     pub fn install(&mut self, q: &w::Queue, file: &[u8]) -> Result<(), String> {
         let data = map::read(file)?;

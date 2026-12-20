@@ -293,6 +293,7 @@ impl Renderer {
                 lamps: crate::lamps::Lamps::new(&game.project),
                 decals: crate::decals::Decals::new(&game.project, self.compact),
                 medium: medium::Grid::new(d, &game.project, self.tier.froxels()),
+                clouds: crate::clouds::CloudSystem::new(d, q, self.tier),
                 dome,
                 fx,
                 transport,
@@ -309,19 +310,7 @@ impl Renderer {
             let u = &steady.uniform;
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
-            let dust = group(
-                d,
-                &p.dust,
-                &[
-                    buf(0, u),
-                    buf(1, &steady.fx.buffer),
-                    tex(2, &t.depth.view),
-                    tex(3, &steady.noise),
-                    sample(4, &p.tile),
-                    tex(22, &steady.dome.view),
-                    sample(23, &p.tile),
-                ],
-            );
+            let dust = Targets::dust_group(d, p, &steady, &t.depth);
             let extensions = extensions::Runtime::new(d, q, &game.project, t, p, &steady)?;
             Ok((steady, bind, select, dust, extensions))
         })();

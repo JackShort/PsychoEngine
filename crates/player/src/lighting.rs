@@ -43,6 +43,9 @@ pub struct Frame {
     /// Traced geometry: first row, instance tree rows, uses, visits per
     /// probe ray. Reflection reach, roughness fade and visits. See trace.wgsl.
     pub mesh:[u32;4],pub mesh_reach:Vec4,
+    /// Planet-scale volumetric cloud parameters and sun-aligned shadow projection.
+    pub cloud_shell:Vec4,pub cloud_shape:Vec4,pub cloud_detail:Vec4,pub cloud_light:Vec4,
+    pub cloud_motion:Vec4,pub cloud_ctrl:[u32;4],pub cloud_shadow_u:Vec4,pub cloud_shadow_v:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){

@@ -11,6 +11,7 @@ pub(super) enum Pass {
     Shadow(usize),
     DistantShadows,
     LocalShadows,
+    CloudShadow,
     Bounce,
     Depth,
     Refine,
@@ -21,6 +22,7 @@ pub(super) enum Pass {
     Pyramid,
     Particles,
     Occlusion,
+    Clouds,
     Compose,
     GeometryInputs,
     Deformation,
@@ -144,10 +146,12 @@ impl Renderer {
         json!({
             "optics":dome.optics_report(f),
             "medium":self.steady.medium.report(f,self.clock.as_ref()),
-            "skyBytes":dome.bytes, "exposure":f.grade.y,
+            "clouds":self.steady.clouds.report(f,&self.targets.clouds,dome,self.clock.as_ref()),
+            "skyBytes":dome.bytes+dome.cloud_sky_bytes(), "exposure":f.grade.y,
             "shadows":{"direction":f.sun.truncate().to_array(),"clouds":f.weather.y,
+                "cloudShadowActive":f.cloud_ctrl[1]!=0,
                 "nearPitchM":f.grade.z,"farPitchM":f.grade.w},
-            "history":{"sharedBytes":bytes,"reset":f.settings[1]!=0,"dedicatedBytes":0},
+            "history":{"sharedBytes":bytes,"reset":f.settings[1]!=0,"dedicatedBytes":self.targets.clouds.bytes},
             "timing":timing,
             "timingScope":"Whole shared passes. Unavailable before the first completed batch, on unsupported devices or after draining timings."
         })
@@ -170,6 +174,16 @@ impl Renderer {
         if mapped {
             out.image("localShadows", &self.steady.local.image, true);
             illumination.push("localShadows");
+        }
+        let cloud_active = self.frame.cloud_ctrl[0] != 0 && t.clouds.active;
+        let cloud_shadow = cloud_active && self.frame.cloud_ctrl[1] != 0;
+        if cloud_shadow {
+            out.image("cloudShadow", &self.steady.clouds.shadow_image, true);
+            illumination.push("cloudShadow");
+        }
+        if cloud_active {
+            out.image("cloudHistory", &t.clouds.hist[i], true);
+            out.image("cloudMeta", &t.clouds.meta[i], true);
         }
         let local = self.frame.reflection_counts[0] > 0 && self.frame.settings[3] != 3;
         if local {
@@ -255,6 +269,13 @@ impl Renderer {
                     &["localShadows"],
                     &["poses", "draw lists", "materials"],
                 ),
+                Pass::CloudShadow => out.stage(
+                    "cloudShadow",
+                    "compute",
+                    &[],
+                    if cloud_shadow { &["cloudShadow"] } else { &[] },
+                    &["cloud LUTs"],
+                ),
                 Pass::Bounce => out.stage(
                     "indirect",
                     "compute",
@@ -335,13 +356,22 @@ impl Renderer {
                     &["refractionScene", "opaque", "motion"],
                     &["draw lists", "materials", "lights", "probes current"],
                 ),
-                Pass::Volume => out.stage(
-                    "volumeLighting",
-                    "compute",
-                    if mapped { &["localShadows"] } else { &[] },
-                    &[],
-                    &["lights", "scattering volume"],
-                ),
+                Pass::Volume => {
+                    let mut reads = vec![];
+                    if mapped {
+                        reads.push("localShadows");
+                    }
+                    if cloud_shadow {
+                        reads.push("cloudShadow");
+                    }
+                    out.stage(
+                        "volumeLighting",
+                        "compute",
+                        &reads,
+                        &[],
+                        &["lights", "scattering volume"],
+                    )
+                }
                 Pass::Pyramid => {
                     out.stage("depthHistory", "compute", &["depth"], &["pyramid"], &[])
                 }
@@ -362,17 +392,33 @@ impl Renderer {
                     );
                     out.stage("contactFilter", "compute", &["contactTrace"], &["contact"], &[])
                 }
-                Pass::Compose => out.stage(
-                    "atmosphere",
-                    "render",
-                    if mapped {
-                        &["opaque", "motion", "depth", "contact", "localShadows"]
-                    } else {
-                        &["opaque", "motion", "depth", "contact"]
-                    },
-                    &["scene"],
-                    &["hydrology", "lights", "particles"],
+                Pass::Clouds => out.stage(
+                    "volumetricClouds",
+                    "compute",
+                    &["depth"],
+                    if cloud_active { &["cloudHistory", "cloudMeta"] } else { &[] },
+                    &["cloud LUTs"],
                 ),
+                Pass::Compose => {
+                    let mut reads = vec!["opaque", "motion", "depth", "contact"];
+                    if mapped {
+                        reads.push("localShadows");
+                    }
+                    if cloud_shadow {
+                        reads.push("cloudShadow");
+                    }
+                    if cloud_active {
+                        reads.push("cloudHistory");
+                        reads.push("cloudMeta");
+                    }
+                    out.stage(
+                        "atmosphere",
+                        "render",
+                        &reads,
+                        &["scene"],
+                        &["hydrology", "lights", "particles"],
+                    )
+                }
                 Pass::GeometryInputs => self.extensions.describe(&mut out,true),
                 Pass::Deformation=>{
                     if let Some(models)=self.steady.world.visuals.as_ref(){

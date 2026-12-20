@@ -223,12 +223,13 @@ impl Stages {
                     tex(8, &s.noise),
                     tex(11, &s.materials.maps[1]),
                     buf(13, &t.acceleration),
-                    tex(22, &s.dome.view),
+                    tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
                     tex(32, &t.reflection_map.view),
                     tex(33, &s.local.image.view),
                     buf(44, &s.local.book),
                     tex(45, &s.local.profiles.view),
                     buf(46, &s.local.tables),
+                    tex(47, s.clouds.shadow_view()),
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
@@ -490,9 +491,44 @@ pub(super) async fn capture(
         r.queue.submit([e.finish()]);
         put(result, "wireframe", pixels(r, &target, 4).await?)?;
     }
+    if options.wants("cloud") {
+        let target = Image::with_usage(
+            d,
+            "cloud diagnostic",
+            width,
+            height,
+            HDR,
+            w::TextureUsages::STORAGE_BINDING,
+        );
+        let last = ((r.frames - 1) % 2) as usize;
+        let depth_src = if options.isolate { &depth } else { &r.targets.depth };
+        let bg = group(
+            d,
+            &r.program.clouds.diagnostic,
+            &[
+                buf(0, &r.steady.uniform),
+                tex(5, &depth_src.view),
+                tex(8, r.targets.clouds.hist_view(last)),
+                tex(9, r.targets.clouds.meta_view(last)),
+                tex(10, &target.view),
+            ],
+        );
+        let mut e = d.create_command_encoder(&Default::default());
+        dispatch(
+            &mut e,
+            "volumetric cloud diagnostic",
+            &r.program.clouds.diagnostic,
+            &bg,
+            width.div_ceil(8),
+            height.div_ceil(8),
+            None,
+        );
+        r.queue.submit([e.finish()]);
+        put(result, "cloud", pixels(r, &target, 8).await?)?;
+    }
     let requested = CHANNELS
         .iter()
-        .filter(|(name, _)| options.wants(name))
+        .filter(|(name, _)| *name != "cloud" && options.wants(name))
         .collect::<Vec<_>>();
     if !requested.is_empty() {
         let target = image("shaded diagnostic", HDR);

@@ -84,10 +84,19 @@ struct Frame {
     decal_grid:array<vec4f,3>, // origin x and z, cell size and half extent of each decal level
     mesh:vec4u,          // traced geometry: first row, instance tree rows, uses, visits per probe ray
     mesh_reach:vec4f,    // traced reflections: reach m, roughness fade start and end, visits per ray
+    cloud_shell:vec4f,   // planet radius m, cloud base world Y, thickness m, cirrus world Y
+    cloud_shape:vec4f,   // coverage, cloud type, density, anvil
+    cloud_detail:vec4f,  // detail erosion, macro erosion, curl, cirrus coverage
+    cloud_light:vec4f,   // multi-scatter, silver lining, shadow strength, shadow reach m
+    cloud_motion:vec4f,  // wind xz m/s, evolution, temporal frame phase
+    cloud_ctrl:vec4u,    // active, shadow active, seed, flags (bit0=temporal, bit1=sky coupled, bit2=cirrus)
+    cloud_shadow_u:vec4f,// orthographic sun-aligned shadow projection U row
+    cloud_shadow_v:vec4f,// orthographic sun-aligned shadow projection V row
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
 @group(0) @binding(23) var sky_sampler:sampler;
+@group(0) @binding(47) var cloud_shadow_map:texture_2d<f32>;
 const PI = 3.14159265;
 const TAU = 6.28318531;
 fn sat(x:f32) -> f32 { return clamp(x,0.0,1.0); }
@@ -152,42 +161,38 @@ fn sky_ambient()->vec3f{
     let avg=select(vec3f(1.),max(vec3f(0.),f.sky_diffuse[0].xyz),(oe_has(oe_sky_image)&&f.sky.w>.5));
     return f.zenith.rgb*avg*f.sky.z;
 }
-// Shared macro cumulus coverage field synced between the 3D raymarched cloud
-// shell and ground/water cloud_shadow() projection.
-fn cloud_base_altitude()->f32{return max(780.,960.+f.aerial.z);}
-fn cloud_coverage_macro(xz:vec2f)->f32{
-    let wind=max(.35,f.weather.x);
-    let drift=vec2f(4.6,-2.1)*f.eye.w*wind;
-    let q=(xz-drift)*.00145;
-    let raw=noise(q)*.66+noise(q*2.13+vec2f(4.7,-3.1))*.34;
-    let w=sat(f.weather.y);
-    let thr=mix(.74,.24,w);
-    return smoothstep(thr,min(.98,thr+.20),raw)*smoothstep(.0,.14,w);
+// Cancellation-free altitude above sea level on the curved planetary sphere.
+fn planet_altitude(p:vec3f)->f32{
+    let r=max(f.cloud_shell.x,20000.);
+    let h=p.y-f.aerial.z;
+    let xz2=dot(p.xz,p.xz);
+    let rh=r+h;
+    let dist=sqrt(max(1.,xz2+rh*rh));
+    return (xz2+h*(2.*r+h))/(dist+r);
 }
-fn cloud_coverage(xz:vec2f)->f32{
-    let wind=max(.35,f.weather.x);
-    let drift=vec2f(4.6,-2.1)*f.eye.w*wind;
-    let q=(xz-drift)*.00145;
-    let n0=noise(q);
-    let n1=noise(q*2.13+vec2f(4.7,-3.1));
-    let n2=noise(q*4.41+vec2f(-7.3,5.9));
-    let raw=n0*.56+n1*.29+n2*.15;
-    let w=sat(f.weather.y);
-    let thr=mix(.74,.24,w);
-    return smoothstep(thr,min(.98,thr+.20),raw)*smoothstep(.0,.14,w);
-}
-fn cloud_uv(p:vec3f,d:vec3f)->vec2f{
-    let hit=p.xz+d.xz*max(24.,cloud_base_altitude()-p.y)/max(.05,d.y);
-    return (hit-vec2f(4.6,-2.1)*f.eye.w*max(.35,f.weather.x))*.00145;
-}
+// Volumetric cloud shadow lookup (from the sun-aligned 2D cloud optical-depth
+// shadow map) combined with finite AirCell volume chords.
 fn cloud_shadow(p:vec3f)->f32{
     var shadow=1.-f.weather.z*.24;
-    if f.weather.y>.0001&&f.sun.y>.02{
-        let hit_xz=p.xz+f.sun.xyz.xz*max(24.,cloud_base_altitude()-p.y)/max(.06,f.sun.y);
-        let cov=cloud_coverage_macro(hit_xz);
-        shadow-=cov*mix(.12,.54,sat(f.weather.y));
+    if f.cloud_ctrl.y!=0u&&f.sun.y>.015{
+        let uv=vec2f(dot(f.cloud_shadow_u,vec4f(p,1.)),dot(f.cloud_shadow_v,vec4f(p,1.)));
+        let margin=min(min(uv.x,1.-uv.x),min(uv.y,1.-uv.y));
+        if margin>0.{
+            let dim=vec2f(textureDimensions(cloud_shadow_map,0));
+            let half_px=.5/max(dim,vec2f(1.));
+            let s=textureSampleLevel(cloud_shadow_map,sky_sampler,clamp(uv,half_px,vec2f(1.)-half_px),0.);
+            let alt=planet_altitude(p);
+            var col_t=s.x;
+            if alt>=s.z{
+                col_t=1.;
+            }else if alt>s.y&&s.z>s.y+1.{
+                let above=sat((s.z-alt)/(s.z-s.y));
+                col_t=mix(1.,s.x,above);
+            }
+            shadow*=mix(1.,col_t,smoothstep(0.,.10,margin));
+        }
     }
-    shadow=max(.18,shadow);
+    shadow=max(.10,shadow);
     // Cheap sun-ray chord for probe and forward illumination. The view
     // integral uses the eroded 3D density field in the composition pass.
     for(var i=0u;oe_has(oe_air_cells)&&i<f.air_counts.x;i++){
@@ -223,7 +228,23 @@ fn environment_lobe(v:vec3f,rough:f32)->vec3f{
     let mip=select(rough*rough*5.8,6.*sqrt(sat(rough)),(oe_has(oe_sky_image)&&f.sky.w>.5));
     return panorama(v,mip)*f.sky.z;
 }
+fn cloud_sky_coupled()->bool{
+    return f.sky.x<.5&&(f.cloud_ctrl.w&2u)!=0u;
+}
+fn cloud_sky_panorama(v:vec3f)->vec3f{
+    let d=normalize(v+vec3f(0.,1e-7,0.));
+    let h=max(1.,f32(textureDimensions(sky_image,0).y));
+    let edge=.5/h;
+    let uv=vec2f(.5+atan2(d.z,d.x+1e-6)*.159154943,clamp(acos(clamp(d.y,-1.,1.))*.318309886,edge,1.-edge));
+    return textureSampleLevel(sky_image,sky_sampler,uv,0.).rgb;
+}
 fn environment_diffuse(n:vec3f)->vec3f{
+    if cloud_sky_coupled(){
+        let a=f.sky_diffuse[0].rgb+f.sky_diffuse[1].rgb*n.x+f.sky_diffuse[2].rgb*n.y+f.sky_diffuse[3].rgb*n.z;
+        let b=f.sky_diffuse[4].rgb*(n.x*n.y)+f.sky_diffuse[5].rgb*(n.y*n.z)+f.sky_diffuse[6].rgb*(n.z*n.x);
+        let c=f.sky_diffuse[7].rgb*(3.*n.y*n.y-1.)+f.sky_diffuse[8].rgb*(n.x*n.x-n.z*n.z);
+        return max(vec3f(0.),a+b+c)*f.sky.z;
+    }
     if (!oe_has(oe_sky_image)||f.sky.w<.5){
         // Hemispherical approximation outside the diffuse probe grids.
         // A solid earth occludes the lower hemisphere, a void does not.
@@ -273,10 +294,12 @@ fn integrated_sky(v:vec3f)->vec3f{
 }
 fn sky_light(v:vec3f)->vec3f{
     if (oe_has(oe_sky_image)&&f.sky.x>.5){return panorama(v,select(4.45,3.14,(oe_has(oe_sky_image)&&f.sky.w>.5)))*f.sky.z;}
+    if cloud_sky_coupled(){return cloud_sky_panorama(v)*f.sky.z;}
     return integrated_sky(v)*f.sky.z;
 }
 fn horizon(v:vec3f)->vec3f{
     if (oe_has(oe_sky_image)&&f.sky.x>.5){return panorama(v,0.);}
+    if cloud_sky_coupled(){return cloud_sky_panorama(v);}
     return integrated_sky(v);
 }
 fn aerial_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{

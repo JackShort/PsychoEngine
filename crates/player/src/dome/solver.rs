@@ -5,7 +5,7 @@ use crate::lighting::Frame;
 use glam::{Vec3, Vec4};
 use serde_json::{Value, json};
 use world::climate::{
-    Weather, field,
+    ResolvedClouds, Weather, field,
     light::{self, Lookup, Optics, Source},
 };
 
@@ -53,6 +53,8 @@ impl Illumination {
 pub(super) struct Solution {
     quality: Quality,
     lookup: Option<(Optics, Source, Quality, Lookup)>,
+    cloud_sh_key: Option<[u32; 8]>,
+    cloud_sh: [Vec4; 9],
     source: Option<Source>,
     supplied: Option<field::Sample>,
     provider: Value,
@@ -68,6 +70,8 @@ impl Solution {
         Self {
             quality,
             lookup: None,
+            cloud_sh_key: None,
+            cloud_sh: [Vec4::ZERO; 9],
             source: None,
             supplied: None,
             provider: Value::Null,
@@ -138,8 +142,82 @@ impl Solution {
         self.updates += 1;
         let average = map.ambient;
         self.lookup = Some((*optics, s, quality, map));
+        self.cloud_sh_key = None;
         self.update_ms = crate::timestamp() - start;
         average
+    }
+
+    /// Project the procedural clear sky + active planet-scale cloud deck +
+    /// ground return into 9 real spherical-harmonic bands (normalized by pi)
+    /// so diffuse surfaces and GI bounce reflect overcast sky coloration.
+    fn cloud_diffuse(
+        &mut self,
+        optics: &Optics,
+        source: Source,
+        clouds: &ResolvedClouds,
+    ) -> [Vec4; 9] {
+        let q = |x: f32| (x.clamp(-10.0, 10.0) * 1000.0).round() as i32 as u32;
+        let key = [
+            self.updates,
+            q(clouds.coverage),
+            q(clouds.density),
+            q(clouds.cloud_type),
+            q(clouds.cirrus),
+            q(clouds.multi_scatter + clouds.silver_lining * 0.25),
+            q(source.primary.x * 0.5 + source.primary.y),
+            q(source.primary.z),
+        ];
+        if self.cloud_sh_key == Some(key) {
+            return self.cloud_sh;
+        }
+        let Some((_, _, _, map)) = self.lookup.as_ref() else {
+            return [Vec4::ZERO; 9];
+        };
+        const N: usize = 64;
+        const GOLDEN: f32 = 2.3999632;
+        let mut sums = [glam::DVec3::ZERO; 9];
+        let ground_albedo = Vec3::from_array(optics.ground_albedo);
+        let mean_sun_t = clouds.mean_transmittance(source.primary.y);
+        let overcast = clouds.overcast_factor();
+        let ground_rad = ground_albedo
+            * (source.direct * mean_sun_t * source.primary.y.max(0.0) / std::f32::consts::PI
+                + map.ambient * (1.0 - 0.22 * overcast));
+        for i in 0..N {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / N as f32;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let (s, c) = (i as f32 * GOLDEN).sin_cos();
+            let dir = Vec3::new(c * r, y, s * r);
+            let rad = if dir.y < 0.0 {
+                ground_rad
+            } else {
+                let clear = map.sample(dir, source.primary).truncate();
+                let slant = 1.0 / dir.y.clamp(0.12, 1.0);
+                let cum_alpha = clouds.coverage
+                    * (1.0 - (-clouds.density * (1.35 + 1.65 * clouds.cloud_type) * slant).exp());
+                let cir_alpha = clouds.cirrus * (1.0 - (-0.32 * slant).exp());
+                let alpha = (cum_alpha + cir_alpha * (1.0 - cum_alpha)).clamp(0.0, 1.0);
+                let mu = dir.dot(source.primary).clamp(-1.0, 1.0);
+                let phase = 0.22
+                    + 0.36 * clouds.multi_scatter.clamp(0.0, 2.0)
+                    + 0.38 * clouds.silver_lining.clamp(0.0, 2.0) * (0.5 + 0.5 * mu).powi(4);
+                let cloud_sun = source.direct * mean_sun_t * phase * (0.45 + 0.55 * dir.y);
+                let cloud_amb = map.ambient * (0.52 + 0.42 * dir.y) + ground_rad * 0.24;
+                let cloud_lit = (cloud_sun + cloud_amb) * (1.0 - 0.22 * overcast * (1.0 - dir.y));
+                clear * (1.0 - alpha) + cloud_lit * alpha
+            };
+            let b = art::radiance::basis(dir);
+            let d_rad = rad.as_dvec3();
+            for (acc, coeff) in sums.iter_mut().zip(b) {
+                *acc += d_rad * f64::from(coeff);
+            }
+        }
+        let norms = [1., 2., 2., 2., 3.75, 3.75, 3.75, 0.3125, 0.9375];
+        let sh: [Vec4; 9] = std::array::from_fn(|i| {
+            (sums[i] * (norms[i] / N as f64)).as_vec3().extend(0.0)
+        });
+        self.cloud_sh = sh;
+        self.cloud_sh_key = Some(key);
+        sh
     }
 }
 
@@ -189,9 +267,21 @@ impl Dome {
                 tint
             }
         } else {
-            state.update(queue, &self.texture, &optics, source, profile, |y| {
+            let clear_ambient = state.update(queue, &self.texture, &optics, source, profile, |y| {
                 Source::evaluate(&optics, w, y, seconds, env.day_cycle)
-            })
+            });
+            let resolved_clouds = ResolvedClouds::resolve(env, w);
+            if resolved_clouds.sky_coupled {
+                let sh = state.cloud_diffuse(&optics, source, &resolved_clouds);
+                self.diffuse = sh;
+                // Blend clear hemisphere mean toward cloud-coupled SH band 0
+                // so overcast skies darken/desaturate ambient bounce realistically.
+                let cloud_mean = sh[0].truncate().max(Vec3::ZERO);
+                clear_ambient.lerp(cloud_mean, 0.72)
+            } else {
+                self.diffuse = [Vec4::ZERO; 9];
+                clear_ambient
+            }
         };
         let direct = light::direct(&source, w, sample.direct);
         let ambient_gain = light::ambient_gain(w, sample.ambient);

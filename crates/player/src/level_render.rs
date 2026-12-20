@@ -69,6 +69,7 @@ impl Renderer {
             lamps:crate::lamps::Lamps::new(project),
             decals:crate::decals::Decals::new(project,self.compact),
             medium:medium::Grid::new(d,project,self.tier.froxels()),
+            clouds:crate::clouds::CloudSystem::new(d,q,self.tier),
             dome,
             fx,
             transport,
@@ -85,20 +86,8 @@ impl Renderer {
         let u = &steady.uniform;
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
-        let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact);
-        let dust = group(
-            d,
-            &p.dust,
-            &[
-                buf(0, u),
-                buf(1, &steady.fx.buffer),
-                tex(2, &t.depth.view),
-                tex(3, &steady.noise),
-                sample(4, &p.tile),
-                tex(22, &steady.dome.view),
-                sample(23, &p.tile),
-            ],
-        );
+        let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
+        let dust = Targets::dust_group(d, p, &steady, &t.depth);
         let extensions=extensions::Runtime::new(d,q,project,t,p,&steady)?;
         Ok(PreparedLevel {
             extensions,
@@ -181,12 +170,12 @@ impl Renderer {
             SteadyBindings::new(&self.device,&self.program,&self.steady)
         };
         self.targets.select = level.select;
-        if level.detail_program == self.program.detail {
+        if level.detail_program == self.program.detail && self.targets.clouds.active == self.steady.clouds.is_allocated() {
             self.targets.compose = level.compose;
+            self.targets.dust = level.dust;
         } else {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         }
-        self.targets.dust = level.dust;
         self.admit_tiles();
         self.frame = Frame::default();
         self.generation = 0;

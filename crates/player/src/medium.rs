@@ -41,6 +41,7 @@ impl Grid {
             bytes: (width * height * depth * 8 * 3) as usize,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_inject(
         &self,
         d: &Device,
@@ -49,8 +50,10 @@ impl Grid {
         t: &Transport,
         shadow: &crate::sun_pair::SunPair,
         local: &local_shadow::Atlas,
+        cloud_shadow: &w::TextureView,
         filter: &w::Sampler,
         sampler: &w::Sampler,
+        repeat: &w::Sampler,
     ) -> [BindGroup; 2] {
         std::array::from_fn(|i| {
             group(
@@ -61,6 +64,7 @@ impl Grid {
                     sample(4, sampler),
                     tex(8, &shadow.view),
                     buf(13, &t.acceleration),
+                    sample(23, repeat),
                     buf(28, &t.lights),
                     buf(29, &t.cluster_words),
                     tex(30, &self.scatter[i]),
@@ -69,6 +73,7 @@ impl Grid {
                     buf(44, &local.book),
                     tex(45, &local.profiles.view),
                     buf(46, &local.tables),
+                    tex(47, cloud_shadow),
                     sample(34, filter),
                 ],
             )

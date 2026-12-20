@@ -168,6 +168,14 @@ fn outline_alpha(p:vec2i,dims:vec2i)->f32{
         let c=cost_buf[idx];
         let overdraw=f32(c.x);
         out=select(bg,heatmap(log2(1.+overdraw)/4.5),overdraw>0.);
+    }else if mode==20u{
+        // volumetric cloud diagnostic: (radiance luma, transmittance, depthKm, opacity)
+        let sh=textureLoad(shaded_tex,p,0);
+        let rad=tonemap_hdr(vec3f(sh.r));
+        let depth_heat=heatmap(clamp(log2(1.+max(sh.b,0.))/5.5,0.,1.));
+        let cloud_vis=mix(depth_heat*.35+rad*.65,rad,.55);
+        let sky_bg=to_display(vec3f(.04,.07,.14));
+        out=mix(select(sky_bg,bg*.75,hit),cloud_vis,clamp(sh.a,0.,1.));
     }else{
         // direct (5), indirect (6), bounce (7), specular (8), fog (10), emission (11), localRadiance (12)
         let sh=textureLoad(shaded_tex,p,0);

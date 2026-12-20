@@ -1,0 +1,1013 @@
+//! Headless native WebGPU verification tests for planet-scale volumetric clouds:
+//! 1. Zero-cost clear-sky fast path & Compact/Mobile tier VRAM budget.
+//! 2. Deterministic, seamless, non-degenerate 3D/2D procedural LUT baking.
+//! 3. Multi-altitude rendering (ground, inside-cloud fly-through, high-altitude,
+//!    orbital 100 km) + true 3D depth occlusion without silhouette haloing.
+//! 4. Volumetric cloud shadow map projection & `inject_medium` god-ray modulation.
+//! 5. Procedural sky dome & 9-band SH coupling + temporal convergence + cut reset parity.
+use super::*;
+use crate::dome::Dome;
+use glam::{Mat4, Vec3, vec3};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+use world::climate::{Atmosphere, CloudShadows, Clouds, Weather};
+
+fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut task = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut task) {
+            return value;
+        }
+        match device {
+            Some(d) => {
+                let _ = d.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(4)),
+                });
+            }
+            None => std::thread::yield_now(),
+        }
+    }
+}
+
+fn gpu() -> Option<(Device, Queue)> {
+    let instance = w::Instance::default();
+    let adapter = match wait(
+        None,
+        instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }),
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[clouds_tests] adapter unavailable: {e}");
+            return None;
+        }
+    };
+    let info = adapter.get_info();
+    eprintln!("[clouds_tests] using GPU adapter: {} ({:?})", info.name, info.backend);
+    let (device, queue) = wait(
+        None,
+        adapter.request_device(&w::DeviceDescriptor {
+            label: Some("volumetric cloud test device"),
+            ..Default::default()
+        }),
+    )
+    .ok()?;
+    Some((device, queue))
+}
+
+fn read_buffer(d: &Device, buf: &Buffer) -> Vec<u8> {
+    let state = Arc::new(Mutex::new(None));
+    let slot = state.clone();
+    buf.map_async(w::MapMode::Read, .., move |r| {
+        *slot.lock().unwrap() = Some(r);
+    });
+    wait(Some(d), std::future::poll_fn(|_| match state.lock().unwrap().take() {
+        Some(r) => Poll::Ready(r),
+        None => Poll::Pending,
+    }))
+    .expect("map staging buffer");
+    let bytes = buf.slice(..).get_mapped_range().expect("mapped range").to_vec();
+    buf.unmap();
+    bytes
+}
+
+fn read_tex_2d_hdr(d: &Device, q: &Queue, tex: &w::Texture, w_px: u32, h_px: u32) -> Vec<[f32; 4]> {
+    let pitch = (w_px * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let staging = empty(d, "read2d hdr", w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ, (pitch * h_px) as usize);
+    let mut cmd = d.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(h_px),
+            },
+        },
+        w::Extent3d {
+            width: w_px,
+            height: h_px,
+            depth_or_array_layers: 1,
+        },
+    );
+    q.submit([cmd.finish()]);
+    let raw = read_buffer(d, &staging);
+    let mut out = Vec::with_capacity((w_px * h_px) as usize);
+    for row in raw.chunks_exact(pitch as usize).take(h_px as usize) {
+        for px in row[..(w_px * 8) as usize].chunks_exact(8) {
+            out.push([
+                half::f16::from_le_bytes([px[0], px[1]]).to_f32(),
+                half::f16::from_le_bytes([px[2], px[3]]).to_f32(),
+                half::f16::from_le_bytes([px[4], px[5]]).to_f32(),
+                half::f16::from_le_bytes([px[6], px[7]]).to_f32(),
+            ]);
+        }
+    }
+    out
+}
+
+fn read_tex_3d_rgba8(d: &Device, q: &Queue, tex: &w::Texture, edge: u32) -> Vec<[u8; 4]> {
+    let pitch = (edge * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let staging = empty(
+        d,
+        "read3d rgba8",
+        w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        (pitch * edge * edge) as usize,
+    );
+    let mut cmd = d.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(edge),
+            },
+        },
+        w::Extent3d {
+            width: edge,
+            height: edge,
+            depth_or_array_layers: edge,
+        },
+    );
+    q.submit([cmd.finish()]);
+    let raw = read_buffer(d, &staging);
+    let mut out = Vec::with_capacity((edge * edge * edge) as usize);
+    let slice_bytes = (pitch * edge) as usize;
+    for z in 0..edge as usize {
+        let slice = &raw[z * slice_bytes..(z + 1) * slice_bytes];
+        for y in 0..edge as usize {
+            let row = &slice[y * pitch as usize..y * pitch as usize + (edge * 4) as usize];
+            for px in row.chunks_exact(4) {
+                out.push([px[0], px[1], px[2], px[3]]);
+            }
+        }
+    }
+    out
+}
+
+fn read_tex_2d_rgba8(d: &Device, q: &Queue, tex: &w::Texture, edge: u32) -> Vec<[u8; 4]> {
+    let pitch = (edge * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let staging = empty(
+        d,
+        "read2d rgba8",
+        w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        (pitch * edge) as usize,
+    );
+    let mut cmd = d.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(edge),
+            },
+        },
+        w::Extent3d {
+            width: edge,
+            height: edge,
+            depth_or_array_layers: 1,
+        },
+    );
+    q.submit([cmd.finish()]);
+    let raw = read_buffer(d, &staging);
+    let mut out = Vec::with_capacity((edge * edge) as usize);
+    for row in raw.chunks_exact(pitch as usize).take(edge as usize) {
+        for px in row[..(edge * 4) as usize].chunks_exact(4) {
+            out.push([px[0], px[1], px[2], px[3]]);
+        }
+    }
+    out
+}
+
+fn read_tex_3d_hdr(d: &Device, q: &Queue, tex: &w::Texture, size: [u32; 3]) -> Vec<[f32; 4]> {
+    let [sx, sy, sz] = size;
+    let pitch = (sx * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let staging = empty(
+        d,
+        "read3d hdr",
+        w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        (pitch * sy * sz) as usize,
+    );
+    let mut cmd = d.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(sy),
+            },
+        },
+        w::Extent3d {
+            width: sx,
+            height: sy,
+            depth_or_array_layers: sz,
+        },
+    );
+    q.submit([cmd.finish()]);
+    let raw = read_buffer(d, &staging);
+    let mut out = Vec::with_capacity((sx * sy * sz) as usize);
+    let slice_bytes = (pitch * sy) as usize;
+    for z in 0..sz as usize {
+        let slice = &raw[z * slice_bytes..(z + 1) * slice_bytes];
+        for y in 0..sy as usize {
+            let row = &slice[y * pitch as usize..y * pitch as usize + (sx * 8) as usize];
+            for px in row.chunks_exact(8) {
+                out.push([
+                    half::f16::from_le_bytes([px[0], px[1]]).to_f32(),
+                    half::f16::from_le_bytes([px[2], px[3]]).to_f32(),
+                    half::f16::from_le_bytes([px[4], px[5]]).to_f32(),
+                    half::f16::from_le_bytes([px[6], px[7]]).to_f32(),
+                ]);
+            }
+        }
+    }
+    out
+}
+
+fn samplers(d: &Device) -> (w::Sampler, w::Sampler, w::Sampler) {
+    let clamp = d.create_sampler(&w::SamplerDescriptor {
+        label: Some("test clamp"),
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let repeat = d.create_sampler(&w::SamplerDescriptor {
+        label: Some("test repeat"),
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        mipmap_filter: w::MipmapFilterMode::Linear,
+        address_mode_u: w::AddressMode::Repeat,
+        address_mode_v: w::AddressMode::Repeat,
+        address_mode_w: w::AddressMode::Repeat,
+        ..Default::default()
+    });
+    let cmp = d.create_sampler(&w::SamplerDescriptor {
+        label: Some("test cmp"),
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        compare: Some(w::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    (clamp, repeat, cmp)
+}
+
+/// Write a Depth32Float buffer via a portable render pass:
+/// `left_z` for pixels with `x < split_x`, `right_z` for pixels with `x >= split_x`.
+fn write_depth_split(d: &Device, q: &Queue, depth: &Image, split_x: f32, left_z: f32, right_z: f32) {
+    let wgsl = format!(
+        r#"
+struct Out {{ @builtin(position) pos: vec4f }}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {{
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return Out(vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0));
+}}
+@fragment fn fs(v: Out) -> @builtin(frag_depth) f32 {{
+    return select({right_z:.8}, {left_z:.8}, v.pos.x < {split_x:.4});
+}}
+"#
+    );
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("test depth writer"),
+        source: w::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("test depth writer"),
+        layout: None,
+        vertex: w::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let mut cmd = d.create_command_encoder(&Default::default());
+    {
+        let mut pass = cmd.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("write split depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: z_attach(&depth.view),
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipe);
+        pass.draw(0..3, 0..1);
+    }
+    q.submit([cmd.finish()]);
+}
+
+fn cloudy_game(coverage: f32, cirrus: f32, seed: u32) -> world::Game {
+    let mut game = world::fixtures::example().game;
+    game.environment.sky = None;
+    game.environment.clouds = coverage;
+    game.environment.atmosphere = Some(Atmosphere {
+        clouds: Some(Clouds {
+            base_altitude: 1200.0,
+            thickness: 2200.0,
+            planet_radius: Some(6_371_000.0),
+            coverage: Some(coverage),
+            cloud_type: 0.65,
+            density: 1.15,
+            detail: 0.75,
+            erosion: 0.50,
+            curl: 0.45,
+            anvil: 0.35,
+            cirrus,
+            cirrus_altitude: 9200.0,
+            multi_scatter: 0.72,
+            silver_lining: 0.62,
+            wind: [18.0, 7.0],
+            evolution: 0.25,
+            seed,
+            shadows: CloudShadows {
+                strength: 0.90,
+                reach: 2400.0,
+            },
+            enabled: Some(true),
+        }),
+        ..Default::default()
+    });
+    game
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame(
+    q: &Queue,
+    dome: &mut Dome,
+    env: &world::Environment,
+    weather: &mut Weather,
+    eye: Vec3,
+    target: Vec3,
+    prev_clip: Option<Mat4>,
+    width: u32,
+    height: u32,
+    frame_idx: u32,
+    reset: bool,
+    compact: bool,
+    shadow_res: u32,
+) -> (Frame, ResolvedClouds) {
+    let dir = (target - eye).normalize_or(Vec3::NEG_Z);
+    let up = if dir.y.abs() > 0.999 { Vec3::NEG_Z } else { Vec3::Y };
+    let view = Mat4::look_to_rh(eye, dir, up);
+    let proj = Mat4::perspective_rh(55.0f32.to_radians(), width as f32 / height as f32, 0.1, 2000.0);
+    let clip = proj * view;
+    let sky = dome.illuminate(q, env, weather, None, eye, frame_idx as f32 * 0.05, false);
+    let mut f = Frame {
+        clip,
+        previous: prev_clip.unwrap_or(clip),
+        inv_clip: clip.inverse(),
+        eye: eye.extend(frame_idx as f32 * 0.05),
+        view: target.extend(0.0),
+        sun: sky.sun,
+        weather: vec4(weather.wind, weather.clouds, weather.rain, env.water_y),
+        grade: vec4(weather.fog, weather.exposure, 0.1, 0.4),
+        screen: vec4(width as f32, height as f32, width as f32, height as f32),
+        sky: Vec4::ZERO,
+        sky_diffuse: dome.diffuse,
+        zenith: Vec4::ONE,
+        settings: [compact as u32, reset as u32, 0, 0],
+        aux: vec4(0.0, 0.0, 0.0, 0.0),
+        land: vec4(0.22, 0.28, 0.16, 0.0),
+        ..Default::default()
+    };
+    sky.bind(&mut f);
+    f.atmosphere(env, weather, None);
+    let rc = CloudSystem::setup_frame(&mut f, env, weather, target, sky.sun.truncate(), frame_idx, false, shadow_res);
+    (f, rc)
+}
+
+fn run_diagnostic(
+    d: &Device,
+    q: &Queue,
+    programs: &CloudPrograms,
+    uniform: &Buffer,
+    depth: &Image,
+    targets: &CloudTargets,
+    hist_idx: usize,
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    let out = Image::with_usage(d, "test cloud diag", width, height, HDR, w::TextureUsages::STORAGE_BINDING);
+    let bg = group(
+        d,
+        &programs.diagnostic,
+        &[
+            buf(0, uniform),
+            tex(5, &depth.view),
+            tex(8, targets.hist_view(hist_idx)),
+            tex(9, targets.meta_view(hist_idx)),
+            tex(10, &out.view),
+        ],
+    );
+    let mut cmd = d.create_command_encoder(&Default::default());
+    dispatch(
+        &mut cmd,
+        "test cloud diagnostic",
+        &programs.diagnostic,
+        &bg,
+        width.div_ceil(8),
+        height.div_ceil(8),
+        None,
+    );
+    q.submit([cmd.finish()]);
+    read_tex_2d_hdr(d, q, &out.texture, width, height)
+}
+
+#[test]
+fn clear_sky_zero_cost_and_compact_budget() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let programs = CloudPrograms::new(&d);
+    let (clamp, repeat, _) = samplers(&d);
+
+    // 1. Clear-sky scene stays 100% dormant (0 bytes, 0 dispatches).
+    let mut clear_game = world::fixtures::example().game;
+    clear_game.environment.sky = None;
+    clear_game.environment.clouds = 0.0;
+    clear_game.environment.atmosphere = None;
+    let mut dome = Dome::new(&d, &clear_game, false);
+    let clouds = CloudSystem::new(&d, &q, Tier::Standard);
+    let u = empty(&d, "clear frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let mut weather: Weather = (&clear_game.environment).into();
+    let (f, rc) = build_frame(&q, &mut dome, &clear_game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 60.0, -100.0), None, 64, 64, 0, true, false, clouds.shadow_size);
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
+
+    assert!(!rc.active);
+    assert!(!clouds.is_allocated());
+    assert_eq!(clouds.bytes(), 0);
+    assert_eq!([f.cloud_ctrl[0], f.cloud_ctrl[1], f.cloud_ctrl[3]], [0, 0, 0]);
+    let depth = Image::new(&d, "clear depth", 64, 64, DEPTH);
+    write_depth_split(&d, &q, &depth, 0.0, 1.0, 1.0);
+    let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, 64, 64, &depth);
+    assert!(!targets.active);
+    assert_eq!(targets.bytes, 0);
+    let rep = clouds.report(&f, &targets, &dome, None);
+    assert_eq!(rep["active"], false);
+    assert_eq!(rep["bytes"], 0);
+    assert_eq!(rep["resolution"], json!([0, 0]));
+    assert_eq!(rep["shadowMapSize"], json!([0, 0]));
+
+    // Diagnostic on dormant scene writes (0.0, 1.0, 0.0, 0.0) everywhere.
+    let diag = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, 64, 64);
+    for px in &diag {
+        assert_eq!(*px, [0.0, 1.0, 0.0, 0.0]);
+    }
+
+    // 2. Compact tier allocates compact LUTs (< 1.5 MiB shared) and runs cleanly.
+    let game_c = cloudy_game(0.65, 0.4, 7);
+    let mut dome_c = Dome::new(&d, &game_c, true);
+    let mut clouds_c = CloudSystem::new(&d, &q, Tier::Compact);
+    let mut w_c: Weather = (&game_c.environment).into();
+    let (fc, rc_c) = build_frame(&q, &mut dome_c, &game_c.environment, &mut w_c, vec3(0.0, 10.0, 0.0), vec3(0.0, 45.0, -100.0), None, 64, 64, 0, true, true, clouds_c.shadow_size);
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&fc));
+    assert!(rc_c.active);
+    assert!(clouds_c.ensure_active(&d, &q, &programs, &u, &mut dome_c, &repeat, rc_c.seed, rc_c.sky_coupled));
+    assert_eq!(clouds_c.shape_size, 64);
+    assert_eq!(clouds_c.weather_size, 128);
+    assert_eq!(clouds_c.shadow_size, 128);
+    assert_eq!(dome_c.cloud_sky_dims(), [64, 32]);
+    let shared_bytes = clouds_c.bytes() + dome_c.cloud_sky_bytes();
+    assert!(shared_bytes < 1_500_000, "compact shared cloud VRAM {shared_bytes} exceeds 1.5 MiB");
+    let targets_c = CloudTargets::new(&d, &programs, &clouds_c, &dome_c, &u, &clamp, &repeat, 64, 64, &depth);
+    let mut cmd = d.create_command_encoder(&Default::default());
+    clouds_c.record_shared(&mut cmd, &programs, &fc, &dome_c, None);
+    targets_c.record(&mut cmd, &programs, 0, None);
+    q.submit([cmd.finish()]);
+    let diag_c = run_diagnostic(&d, &q, &programs, &u, &depth, &targets_c, 0, 64, 64);
+    assert!(diag_c.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+}
+
+#[test]
+fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let programs = CloudPrograms::new(&d);
+    let (_, repeat, _) = samplers(&d);
+    let game = cloudy_game(0.6, 0.4, 42);
+    let u = empty(&d, "lut frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+
+    let mut dome_a = Dome::new(&d, &game, true);
+    let mut a = CloudSystem::new(&d, &q, Tier::Compact);
+    assert!(a.ensure_active(&d, &q, &programs, &u, &mut dome_a, &repeat, 42, true));
+
+    let shape_a = read_tex_3d_rgba8(&d, &q, a._shape_tex.as_ref().unwrap(), a.shape_size);
+    let detail_a = read_tex_3d_rgba8(&d, &q, a._detail_tex.as_ref().unwrap(), a.detail_size);
+    let weather_a = read_tex_2d_rgba8(&d, &q, a._weather_tex.as_ref().unwrap(), a.weather_size);
+
+    // Every channel must exhibit genuine non-degenerate noise distribution.
+    for (name, data) in [("shape", &shape_a), ("detail", &detail_a), ("weather", &weather_a)] {
+        for ch in 0..4 {
+            let n = data.len() as f64;
+            let mean = data.iter().map(|p| p[ch] as f64 / 255.0).sum::<f64>() / n;
+            let var = data.iter().map(|p| {
+                let x = p[ch] as f64 / 255.0 - mean;
+                x * x
+            }).sum::<f64>() / n;
+            let std = var.sqrt();
+            assert!(std > 0.035, "{name} ch{ch} too flat: mean={mean:.4} std={std:.4}");
+            assert!(mean > 0.05 && mean < 0.95, "{name} ch{ch} degenerate mean={mean:.4}");
+        }
+    }
+
+    // Seamless periodic tiling across boundaries (wrap diff must match interior smoothness).
+    let edge = a.shape_size as usize;
+    let idx3 = |x: usize, y: usize, z: usize| z * edge * edge + y * edge + x;
+    let mut wrap_diff = 0.0f64;
+    let mut interior_diff = 0.0f64;
+    let mut samples = 0usize;
+    for z in 0..edge {
+        for y in 0..edge {
+            wrap_diff += (shape_a[idx3(0, y, z)][0] as f64 - shape_a[idx3(edge - 1, y, z)][0] as f64).abs();
+            interior_diff += (shape_a[idx3(1, y, z)][0] as f64 - shape_a[idx3(0, y, z)][0] as f64).abs();
+            samples += 1;
+        }
+    }
+    let mean_wrap = wrap_diff / (samples as f64 * 255.0);
+    let mean_int = interior_diff / (samples as f64 * 255.0);
+    assert!(
+        mean_wrap < mean_int * 2.0 + 0.03,
+        "3D shape LUT seam discontinuity: wrap={mean_wrap:.4} vs interior={mean_int:.4}"
+    );
+
+    // Bit-for-bit determinism across independent GPU bakes with identical seed.
+    let mut dome_b = Dome::new(&d, &game, true);
+    let mut b = CloudSystem::new(&d, &q, Tier::Compact);
+    assert!(b.ensure_active(&d, &q, &programs, &u, &mut dome_b, &repeat, 42, true));
+    assert_eq!(shape_a, read_tex_3d_rgba8(&d, &q, b._shape_tex.as_ref().unwrap(), b.shape_size));
+    assert_eq!(detail_a, read_tex_3d_rgba8(&d, &q, b._detail_tex.as_ref().unwrap(), b.detail_size));
+    assert_eq!(weather_a, read_tex_2d_rgba8(&d, &q, b._weather_tex.as_ref().unwrap(), b.weather_size));
+
+    // Seed sensitivity: changing seed rebakes a distinct weather map.
+    b.ensure_active(&d, &q, &programs, &u, &mut dome_b, &repeat, 1337, true);
+    let weather_diff = read_tex_2d_rgba8(&d, &q, b._weather_tex.as_ref().unwrap(), b.weather_size);
+    assert_ne!(weather_a, weather_diff, "seed change must change weather LUT");
+    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+}
+
+#[test]
+fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let programs = CloudPrograms::new(&d);
+    let (clamp, repeat, _) = samplers(&d);
+    let game = cloudy_game(0.78, 0.55, 19);
+    let mut dome = Dome::new(&d, &game, true);
+    let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
+    let u = empty(&d, "alt frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let (w_px, h_px) = (96u32, 64u32);
+    let depth = Image::new(&d, "alt depth", w_px, h_px, DEPTH);
+    write_depth_split(&d, &q, &depth, 0.0, 1.0, 1.0);
+
+    let mut weather: Weather = (&game.environment).into();
+    let (_, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 60.0, -100.0), None, w_px, h_px, 0, true, true, clouds.shadow_size);
+    assert!(clouds.ensure_active(&d, &q, &programs, &u, &mut dome, &repeat, rc.seed, rc.sky_coupled));
+    let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, w_px, h_px, &depth);
+
+    // Evaluate all 4 altitude regimes: ground, inside-cloud fly-through, above-cloud, orbital 100 km.
+    let regimes = [
+        ("below_cloud", vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), 1.0f32, 80.0f32),
+        ("inside_cloud", vec3(0.0, 2100.0, 0.0), vec3(0.0, 2120.0, -100.0), 0.02, 40.0),
+        ("above_cloud", vec3(0.0, 8500.0, 0.0), vec3(0.0, 8440.0, -100.0), 5.0, 60.0),
+        ("orbital_100km", vec3(0.0, 100_000.0, 0.0), vec3(0.0, 99_900.0, -60.0), 85.0, 400.0),
+    ];
+
+    for (idx, (label, eye, target, min_depth_km, max_depth_km)) in regimes.iter().enumerate() {
+        let mut w_cur = weather.clone();
+        let (f, _) = build_frame(&q, &mut dome, &game.environment, &mut w_cur, *eye, *target, None, w_px, h_px, idx as u32, true, true, clouds.shadow_size);
+        q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
+        let mut cmd = d.create_command_encoder(&Default::default());
+        targets.record(&mut cmd, &programs, 0, None);
+        q.submit([cmd.finish()]);
+        let diag = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, w_px, h_px);
+        assert!(diag.iter().all(|p| p.iter().all(|v| v.is_finite())), "{label}: non-finite output");
+        let max_opacity = diag.iter().map(|p| p[3]).fold(0.0f32, f32::max);
+        let max_luma = diag.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+        let cloudy_depths: Vec<f32> = diag.iter().filter(|p| p[3] > 0.15).map(|p| p[2]).collect();
+        assert!(max_opacity > 0.25, "{label}: expected visible clouds, max_opacity={max_opacity}");
+        assert!(max_luma > 0.05, "{label}: expected lit clouds, max_luma={max_luma}");
+        assert!(!cloudy_depths.is_empty(), "{label}: no cloudy pixels with opacity > 0.15");
+        let mean_depth = cloudy_depths.iter().sum::<f32>() / cloudy_depths.len() as f32;
+        assert!(
+            mean_depth >= *min_depth_km && mean_depth <= *max_depth_km,
+            "{label}: mean cloud depth {mean_depth:.2} km outside [{min_depth_km}, {max_depth_km}]"
+        );
+    }
+
+    // 3D depth occlusion check (below cloud): solid wall at d = 250 m on left half, sky on right half.
+    // Perspective RH with near=0.1, far=2000.0 -> z_ndc = far*(d - near)/(d*(far - near)).
+    let near = 0.1f32;
+    let far = 2000.0f32;
+    let z_250m = (far * (250.0 - near)) / (250.0 * (far - near));
+    write_depth_split(&d, &q, &depth, (w_px / 2) as f32, z_250m, 1.0);
+    let mut w_occ = weather.clone();
+    let (f_occ, _) = build_frame(&q, &mut dome, &game.environment, &mut w_occ, vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), None, w_px, h_px, 10, true, true, clouds.shadow_size);
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f_occ));
+    let mut cmd = d.create_command_encoder(&Default::default());
+    targets.record(&mut cmd, &programs, 0, None);
+    q.submit([cmd.finish()]);
+    let diag_occ = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, w_px, h_px);
+
+    // Every pixel on the foreground occluded left half (including 1px next to silhouette!) must have ~0 cloud opacity.
+    let mut left_max_opacity = 0.0f32;
+    let mut right_max_opacity = 0.0f32;
+    for y in 0..h_px {
+        for x in 0..w_px {
+            let op = diag_occ[(y * w_px + x) as usize][3];
+            if x < w_px / 2 {
+                left_max_opacity = left_max_opacity.max(op);
+            } else {
+                right_max_opacity = right_max_opacity.max(op);
+            }
+        }
+    }
+    assert!(
+        left_max_opacity < 0.015,
+        "foreground geometry suffered cloud silhouette haloing: left_max_opacity={left_max_opacity}"
+    );
+    assert!(
+        right_max_opacity > 0.30,
+        "sky half should show clouds: right_max_opacity={right_max_opacity}"
+    );
+
+    // Inside-cloud geometry piercing: object at d = 250 m inside cloud deck shows partial foreground cloud (< sky half).
+    let (f_pierce, _) = build_frame(&q, &mut dome, &game.environment, &mut w_occ, vec3(0.0, 2100.0, 0.0), vec3(0.0, 2110.0, -100.0), None, w_px, h_px, 11, true, true, clouds.shadow_size);
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f_pierce));
+    let mut cmd = d.create_command_encoder(&Default::default());
+    targets.record(&mut cmd, &programs, 0, None);
+    q.submit([cmd.finish()]);
+    let diag_pierce = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, w_px, h_px);
+    let mut left_sum = 0.0f32;
+    let mut right_sum = 0.0f32;
+    let half_px = ((w_px / 2) * h_px) as f32;
+    for y in 0..h_px {
+        for x in 0..w_px {
+            let op = diag_pierce[(y * w_px + x) as usize][3];
+            if x < w_px / 2 { left_sum += op; } else { right_sum += op; }
+        }
+    }
+    let left_mean = left_sum / half_px;
+    let right_mean = right_sum / half_px;
+    assert!(
+        right_mean > left_mean + 0.05,
+        "inside-cloud occlusion must integrate only up to solid geometry: left={left_mean:.3} right={right_mean:.3}"
+    );
+    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+}
+
+#[test]
+fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let programs = CloudPrograms::new(&d);
+    let (clamp, repeat, cmp) = samplers(&d);
+    let game = cloudy_game(0.74, 0.0, 31);
+    let mut dome = Dome::new(&d, &game, true);
+    let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
+    let u = empty(&d, "shadow frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+
+    let mut weather: Weather = (&game.environment).into();
+    weather.fog = 0.65;
+    let (mut f, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 20.0, 0.0), vec3(0.0, 20.0, -80.0), None, 64, 64, 0, true, true, clouds.shadow_size);
+    // Ensure sunlit hazy volume grid is active.
+    f.aerial = vec4(0.003, 0.0005, 0.0, 0.0025);
+    f.air_counts = [0, 0, 160, 1];
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
+    assert!(clouds.ensure_active(&d, &q, &programs, &u, &mut dome, &repeat, rc.seed, rc.sky_coupled));
+
+    let mut cmd = d.create_command_encoder(&Default::default());
+    clouds.record_shared(&mut cmd, &programs, &f, &dome, None);
+    q.submit([cmd.finish()]);
+
+    // Verify 2D volumetric cloud shadow map has spatially varying transmittance & valid altitudes.
+    let s_px = read_tex_2d_hdr(&d, &q, &clouds.shadow_image.texture, clouds.shadow_size, clouds.shadow_size);
+    assert!(s_px.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    let min_t = s_px.iter().map(|p| p[0]).fold(1.0f32, f32::min);
+    let max_t = s_px.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+    let hits = s_px.iter().filter(|p| p[3] > 0.01).count();
+    assert!(hits > 100, "expected substantial cloud shadow coverage, got {hits} hits");
+    assert!(min_t < 0.72 && max_t > 0.85, "expected spatially varying shadow map, min={min_t:.3} max={max_t:.3}");
+    for p in s_px.iter().filter(|p| p[3] > 0.05) {
+        assert!(p[1] >= 1150.0 && p[2] <= 3450.0 && p[2] >= p[1] - 1.0, "bad shadow altitude bounds: {:?}", p);
+    }
+
+    // Now run the REAL `inject_medium` compute shader from `air.wgsl` with and without cloud shadows!
+    let post = shader_f16(&d, "test image formation", &shader_source::image_formation(), false);
+    let inject = cs(&d, &post, "inject_medium");
+    let grid_size = [32u32, 16, 16];
+    let make_3d = |label: &'static str| {
+        d.create_texture(&w::TextureDescriptor {
+            label: Some(label),
+            size: w::Extent3d { width: grid_size[0], height: grid_size[1], depth_or_array_layers: grid_size[2] },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D3,
+            format: HDR,
+            usage: w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let scatter_out = make_3d("test scatter out");
+    let scatter_prev = make_3d("test scatter prev");
+    let sun_pair = d.create_texture(&w::TextureDescriptor {
+        label: Some("dummy sun pair"),
+        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 2 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: DEPTH,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let local_depth = d.create_texture(&w::TextureDescriptor {
+        label: Some("dummy local depth"),
+        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: DEPTH,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    // Clear dummy shadow maps to 1.0 (unoccluded terrain shadow) so only cloud_shadow modulates sun shafts!
+    let mut clear_cmd = d.create_command_encoder(&Default::default());
+    for layer in 0..2 {
+        let v = sun_pair.create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::D2),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let _pass = clear_cmd.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("clear sun"),
+            color_attachments: &[],
+            depth_stencil_attachment: z_attach(&v),
+            ..Default::default()
+        });
+    }
+    {
+        let v = local_depth.create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::D2),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let _pass = clear_cmd.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("clear local"),
+            color_attachments: &[],
+            depth_stencil_attachment: z_attach(&v),
+            ..Default::default()
+        });
+    }
+    q.submit([clear_cmd.finish()]);
+
+    let profiles = d.create_texture(&w::TextureDescriptor {
+        label: Some("dummy profiles"),
+        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let accel = empty(&d, "dummy accel", w::BufferUsages::STORAGE, 64);
+    let lights = empty(&d, "dummy lights", w::BufferUsages::STORAGE, 64);
+    let clusters = empty(&d, "dummy clusters", w::BufferUsages::STORAGE, 64);
+    let lamp_book = empty(&d, "dummy lamp book", w::BufferUsages::UNIFORM, 44032);
+    let lamp_tables = empty(&d, "dummy lamp tables", w::BufferUsages::UNIFORM, 9344);
+
+    let sun_pair_v = sun_pair.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() });
+    let local_depth_v = local_depth.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() });
+    let profiles_v = profiles.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() });
+    let out_v = scatter_out.create_view(&Default::default());
+    let prev_v = scatter_prev.create_view(&Default::default());
+
+    let bg = group(
+        &d,
+        &inject,
+        &[
+            buf(0, &u),
+            sample(4, &clamp),
+            tex(8, &sun_pair_v),
+            buf(13, &accel),
+            sample(23, &repeat),
+            buf(28, &lights),
+            buf(29, &clusters),
+            tex(30, &out_v),
+            tex(32, &prev_v),
+            tex(33, &local_depth_v),
+            buf(44, &lamp_book),
+            tex(45, &profiles_v),
+            buf(46, &lamp_tables),
+            tex(47, clouds.shadow_view()),
+            sample(34, &cmp),
+        ],
+    );
+
+    // Run 1: cloud shadows OFF (`cloud_ctrl[1] = 0`)
+    f.cloud_ctrl[1] = 0;
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
+    let mut cmd = d.create_command_encoder(&Default::default());
+    dispatch_3d(&mut cmd, "inject clear", &inject, &bg, grid_size[0] / 4, grid_size[1] / 4, grid_size[2] / 4, None);
+    q.submit([cmd.finish()]);
+    let froxels_unshadowed = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
+
+    // Run 2: cloud shadows ON (`cloud_ctrl[1] = 1`), shifting focus so shadowed band crosses view frustum.
+    // Find the darkest shadow texel in the baked shadow map and place the froxel camera directly under it.
+    let (dark_idx, _) = s_px
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+        .unwrap();
+    let dx = ((dark_idx as u32 % clouds.shadow_size) as f32 + 0.5) / clouds.shadow_size as f32;
+    let dy = ((dark_idx as u32 / clouds.shadow_size) as f32 + 0.5) / clouds.shadow_size as f32;
+    // Reconstruct world position on y = 20 that maps to that darkest texel.
+    let u_ax = f.cloud_shadow_u.truncate();
+    let v_ax = f.cloud_shadow_v.truncate();
+    let p_perp = u_ax * ((dx - f.cloud_shadow_u.w) / u_ax.length_squared())
+        + v_ax * ((dy - f.cloud_shadow_v.w) / v_ax.length_squared());
+    let l = f.sun.truncate().normalize();
+    let t_ground = (20.0 - p_perp.y) / l.y.max(0.05);
+    let dark_eye = p_perp + l * t_ground;
+    let dark_target = dark_eye + vec3(0.0, 0.0, -80.0);
+    let view = Mat4::look_to_rh(dark_eye, vec3(0.0, 0.0, -1.0), Vec3::Y);
+    let proj = Mat4::perspective_rh(55.0f32.to_radians(), 1.0, 0.1, 2000.0);
+    f.clip = proj * view;
+    f.previous = f.clip;
+    f.inv_clip = f.clip.inverse();
+    f.eye = dark_eye.extend(0.0);
+    f.view = dark_target.extend(0.0);
+    f.cloud_ctrl[1] = 1;
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
+    let mut cmd = d.create_command_encoder(&Default::default());
+    dispatch_3d(&mut cmd, "inject cloud shadow", &inject, &bg, grid_size[0] / 4, grid_size[1] / 4, grid_size[2] / 4, None);
+    q.submit([cmd.finish()]);
+    let froxels_shadowed = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
+
+    let luma_sum = |v: &[[f32; 4]]| {
+        v.iter().map(|p| p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722).sum::<f32>() / v.len() as f32
+    };
+    let mean_unshadowed = luma_sum(&froxels_unshadowed);
+    let mean_shadowed = luma_sum(&froxels_shadowed);
+    assert!(
+        mean_unshadowed > 0.0001 && mean_shadowed < mean_unshadowed * 0.94,
+        "volumetric cloud shadows must darken inject_medium sun shafts: unshadowed={mean_unshadowed:.6} shadowed={mean_shadowed:.6}"
+    );
+    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+}
+
+#[test]
+fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let programs = CloudPrograms::new(&d);
+    let (clamp, repeat, _) = samplers(&d);
+    let game = cloudy_game(0.80, 0.45, 55);
+    let mut dome = Dome::new(&d, &game, true);
+    let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
+    let u = empty(&d, "sky temp frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+
+    // 1. Verify diffuse SH coupling on overcast clouds vs clear sky.
+    let mut clear_game = game.clone();
+    clear_game.environment.clouds = 0.0;
+    clear_game.environment.atmosphere = None;
+    let mut clear_dome = Dome::new(&d, &clear_game, true);
+    let mut clear_w: Weather = (&clear_game.environment).into();
+    let _ = clear_dome.illuminate(&q, &clear_game.environment, &mut clear_w, None, vec3(0.0, 10.0, 0.0), 0.0, false);
+    assert_eq!(clear_dome.diffuse, [Vec4::ZERO; 9], "clear procedural sky keeps legacy SH path");
+
+    let (w_px, h_px) = (64u32, 64u32);
+    let depth = Image::new(&d, "sky depth", w_px, h_px, DEPTH);
+    write_depth_split(&d, &q, &depth, 0.0, 1.0, 1.0);
+    let mut weather: Weather = (&game.environment).into();
+    let (f0, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), None, w_px, h_px, 0, true, true, clouds.shadow_size);
+    assert!(dome.diffuse[0].truncate().length() > 0.05, "overcast cloud SH L0 must be positive: {:?}", dome.diffuse[0]);
+    assert!(dome.diffuse.iter().all(|v| v.is_finite()));
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f0));
+    assert!(clouds.ensure_active(&d, &q, &programs, &u, &mut dome, &repeat, rc.seed, rc.sky_coupled));
+
+    // Bake cloud-coupled equirectangular reflection sky dome and verify clouds appear in upper hemisphere.
+    let mut cmd = d.create_command_encoder(&Default::default());
+    clouds.record_shared(&mut cmd, &programs, &f0, &dome, None);
+    q.submit([cmd.finish()]);
+    let [sw, sh] = dome.cloud_sky_dims();
+    let sky_px = read_tex_2d_hdr(&d, &q, dome.cloud_sky_texture().unwrap(), sw, sh);
+    assert!(sky_px.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    let upper = &sky_px[..(sw * (sh / 2)) as usize];
+    let min_sky_trans = upper.iter().map(|p| p[3]).fold(1.0f32, f32::min);
+    let max_sky_rad = upper.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(min_sky_trans < 0.75, "cloud sky dome must attenuate upper hemisphere: min_trans={min_sky_trans}");
+    assert!(max_sky_rad > 0.1, "cloud sky dome must carry lit cloud radiance: max_rad={max_sky_rad}");
+
+    // 2. Temporal convergence across 8 frames + exact camera-cut reset parity.
+    let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, w_px, h_px, &depth);
+    let mut cmd = d.create_command_encoder(&Default::default());
+    targets.record(&mut cmd, &programs, 0, None);
+    q.submit([cmd.finish()]);
+    let ref_cut = read_tex_2d_hdr(&d, &q, &targets.hist[0].texture, targets.width, targets.height);
+
+    let mut prev_clip = f0.clip;
+    for step in 1..=8u32 {
+        let idx = (step % 2) as usize;
+        let pan = step as f32 * 0.4;
+        let mut w_step = weather.clone();
+        let (fs, _) = build_frame(&q, &mut dome, &game.environment, &mut w_step, vec3(pan, 10.0, 0.0), vec3(pan, 55.0, -100.0), Some(prev_clip), w_px, h_px, step, false, true, clouds.shadow_size);
+        q.write_buffer(&u, 0, bytemuck::bytes_of(&fs));
+        let mut cmd = d.create_command_encoder(&Default::default());
+        targets.record(&mut cmd, &programs, idx, None);
+        q.submit([cmd.finish()]);
+        let cur = read_tex_2d_hdr(&d, &q, &targets.hist[idx].texture, targets.width, targets.height);
+        assert!(cur.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)), "temporal frame {step} non-finite/negative");
+        prev_clip = fs.clip;
+    }
+
+    // Poison both history buffers with extreme magenta garbage, then submit a camera-cut frame (`reset = true`)
+    // matching `f0`. The output MUST match `ref_cut` bit-for-bit!
+    let poison_px: [u16; 4] = [
+        half::f16::from_f32(100.0).to_bits(),
+        half::f16::from_f32(0.0).to_bits(),
+        half::f16::from_f32(100.0).to_bits(),
+        half::f16::from_f32(0.0).to_bits(),
+    ];
+    let poison_row = vec![poison_px; targets.width as usize];
+    let poison_img: Vec<u8> = (0..targets.height)
+        .flat_map(|_| bytemuck::cast_slice(&poison_row).iter().copied())
+        .collect();
+    for h_img in &targets.hist {
+        q.write_texture(
+            h_img.texture.as_image_copy(),
+            &poison_img,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(targets.width * 8),
+                rows_per_image: Some(targets.height),
+            },
+            w::Extent3d { width: targets.width, height: targets.height, depth_or_array_layers: 1 },
+        );
+    }
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f0));
+    let mut cmd = d.create_command_encoder(&Default::default());
+    targets.record(&mut cmd, &programs, 0, None);
+    q.submit([cmd.finish()]);
+    let after_cut = read_tex_2d_hdr(&d, &q, &targets.hist[0].texture, targets.width, targets.height);
+    assert_eq!(ref_cut, after_cut, "camera-cut reset must discard poisoned temporal history bit-for-bit");
+    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+}

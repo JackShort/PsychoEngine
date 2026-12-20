@@ -47,7 +47,7 @@ struct Camera{
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
     mask:[u32;4],selected:Vec<usize>,cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
     lights:Option<Vec<Radiance>>,boxes:Vec<BoxProxy>,film_lights:Vec<crate::lamps::Cue>,
-    sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,
+    sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,clouds:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     #[cfg(target_arch="wasm32")]live_view:Option<diagnostics::LiveView>,
@@ -61,7 +61,7 @@ impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
       grade:None,optics:None,_arm:None,shading:Default::default(),cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -115,6 +115,7 @@ struct Programs{
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
+    clouds:crate::clouds::CloudPrograms,
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
@@ -136,7 +137,7 @@ impl Programs{
         address_mode_u:w::AddressMode::Repeat,address_mode_v:w::AddressMode::Repeat,..Default::default()});
     Self{
        surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
-       forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
+       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
@@ -153,7 +154,7 @@ impl Programs{
 }
 
 struct Persistent{
-    lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,distant:distant_shadow::Distant,
+    lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
@@ -191,18 +192,19 @@ impl SteadyBindings{
  fn for_visuals(d:&Device,p:&Programs,r:&Persistent,maps:&crate::materials::Materials,models:Option<&crate::visual::Visuals>)->Self{
     let u=&r.uniform;
     let t=&r.transport;
+    let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     let gi=std::array::from_fn(|i|{
         #[allow(unused_mut)]
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),sample(34,&p.shadow_filter)];
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
     });
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
@@ -235,7 +237,7 @@ impl SteadyBindings{
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
     Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
-         medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,&p.shadow_filter,&p.sampler),
+         medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile),
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
@@ -246,6 +248,7 @@ impl SteadyBindings{
 struct Targets{
     signals:opaque::Maps,
     custom:graphics::Scratch,
+    clouds:crate::clouds::CloudTargets,
     /// Copy of the opaque scene that glass refracts, and the transparent
     /// pipeline's second group: with that copy and scene depth, or without.
     scene:Image,refract:Option<[BindGroup;2]>,
@@ -265,17 +268,24 @@ struct Targets{
 impl Targets{
  /// The composition pass reads one frame's targets and one world's steady
  /// resources. Resizing replaces the former, a level change the latter.
- pub(super) fn compose_groups(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image)->[BindGroup;2]{
+ #[allow(clippy::too_many_arguments)]
+ pub(super) fn compose_groups(d:&Device,p:&Programs,r:&Persistent,color:&Image,motion:&Image,depth:&Image,contact:&Image,clouds:&crate::clouds::CloudTargets)->[BindGroup;2]{
     let u=&r.uniform;
+    let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     std::array::from_fn(|i|group(d,&p.compose,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
-        tex(8,&r.shadow.view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
+        tex(8,&r.shadow.view),buf(26,&r.transport.buffers[i]),tex(22,sky_refl),sample(23,&p.tile),
         buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),sample(34,&p.shadow_filter)
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
  }
+ pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image)->BindGroup{
+    group(d,&p.dust,&[buf(0,&r.uniform),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,r.dome.reflection_view(r.clouds.sky_coupled())),sample(23,&p.tile)])
+ }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
-    self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact);
+    self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.uniform,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
+    self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
+    self.dust=Self::dust_group(d,p,r,&self.depth);
     self.refract=Self::refract_groups(d,p,&self.scene,&self.depth);
  }
  /// The transparent pipeline's second group: the copy of the opaque scene
@@ -349,8 +359,9 @@ impl Targets{
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
     let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
-    let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact);
-    let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
+    let clouds=crate::clouds::CloudTargets::new(d,&p.clouds,&r.clouds,&r.dome,u,&p.sampler,&p.tile,w,h,&depth);
+    let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);
+    let dust=Self::dust_group(d,p,r,&depth);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let vel_tile_bg=std::array::from_fn(|i|group(d,&p.vel_tile,&[buf(0,u),tex(1,&history[i].view),tex(2,&motion.view),tex(35,&vel_tile.view)]));
     let vel_neighbor_bg=group(d,&p.vel_neighbor,&[tex(35,&vel_max.view),tex(18,&vel_tile.view)]);
@@ -366,7 +377,7 @@ impl Targets{
     let out=std::array::from_fn(|i|output(post_sources[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
+    Self{signals,skin,custom,clouds,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -613,7 +624,7 @@ impl Renderer{
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,tier),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,tier),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,tier.lens_effects());
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -742,8 +753,9 @@ impl Renderer{
    pub fn requests(&self)->Vec<u32>{self.steady.world.pending_pages()}
    pub fn report(&self)->String{
        let r=&self.steady;let f=self.frame;
-       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+r.local.bytes()+r.dome.bytes+r.materials.bytes+r.world.bytes+r.transport.bytes+r.fx.bytes()+r.hydrology.size()as usize+349524+std::mem::size_of::<Frame>();
-       let mut allocations=vec![json!({"id":"localShadows","bytes":r.local.bytes()}),json!({"id":"volumeGrid","bytes":r.medium.bytes}),json!({"id":"particles","bytes":r.fx.bytes()})];
+       let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes+r.dome.cloud_sky_bytes();
+       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()+r.dome.bytes+r.materials.bytes+r.world.bytes+r.transport.bytes+r.fx.bytes()+r.hydrology.size()as usize+349524+std::mem::size_of::<Frame>();
+       let mut allocations=vec![json!({"id":"localShadows","bytes":r.local.bytes()}),json!({"id":"volumeGrid","bytes":r.medium.bytes}),json!({"id":"volumetricClouds","bytes":cloud_bytes}),json!({"id":"particles","bytes":r.fx.bytes()})];
        bytes+=self.extensions.accounting(&mut allocations);
        if self.overlay.is_some(){bytes+=crate::ui::MEMORY;allocations.push(json!({"id":"interface","bytes":crate::ui::MEMORY}));}
        if let Some(survey)=&self.survey{bytes+=survey.bytes();allocations.push(json!({"id":"visibilitySurvey","bytes":survey.bytes()}));}
@@ -756,13 +768,13 @@ impl Renderer{
            bytes+=size;allocations.push(json!({"id":format!("view{}",k+1),"bytes":size}));
        }
        let mut report=json!({"forwardFeatures":self.program.forward.report(),"extensions":self.extensions.report(),"providers":self.extensions.providers,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
-          "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
+          "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"clouds":r.clouds.report(&f,&self.targets.clouds,&r.dome,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
               let mut info=r.report();if let Some((frame,ms))=self.clock.as_ref().and_then(|c|c.ui()){
                 info["timing"]=json!({"frame":frame,"gpu":ms,"unit":"ms","source":"timestamp-query"});
               }info
           }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
-          "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
+          "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"cloudSkyBytes":r.dome.cloud_sky_bytes(),"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered||(f.cloud_ctrl[3]&2)!=0{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
           "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
           "pluginLights":r.lamps.published_report(&r.transport.clusters.omitted,&r.transport.clusters.partial),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
@@ -866,6 +878,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(v)=camera.sun{weather_state.sun=v}
       if let Some(v)=camera.strength{weather_state.sun_strength=v}
       if let Some(v)=camera.fog{weather_state.fog=v}
+      if let Some(v)=camera.clouds{weather_state.clouds=v}
       if let Some(v)=camera.rain{weather_state.rain=v}
       if let Some(v)=camera.wind{weather_state.wind=v}
       let provider=game.run.atmosphere_provider();
@@ -926,6 +939,18 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       sky.bind(&mut f);
       let field=provider.and_then(|p|p.field);
       f.atmosphere(env,&weather_state,field);
+      let cloud_spec=crate::clouds::CloudSystem::setup_frame(&mut f,env,&weather_state,center,sun_position,self.frames,offline,self.steady.clouds.shadow_size);
+      let clouds_changed=if cloud_spec.active{
+          self.steady.clouds.ensure_active(&self.device,&self.queue,&self.program.clouds,&self.steady.uniform,&mut self.steady.dome,&self.program.tile,cloud_spec.seed,cloud_spec.sky_coupled)
+      }else{
+          self.steady.clouds.sync_sky_coupling(false)
+      };
+      if clouds_changed||(cloud_spec.active&&!self.targets.clouds.active){
+          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+          self.rebind_subs();
+          self.invalidate_live_inspector();
+      }
       self.extensions.atmosphere(&self.queue,field,scripted,sky.incident.to_array());
       self.steady.materials.terrain(&mut f,t).map_err(err)?;
       self.program.graph.targets(&game.project.scene,&mut f);
@@ -982,6 +1007,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let density_change=f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035);
       let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]||signature!=self.box_signature
           ||(f.direct-last.direct).abs().max_element()>0.02||(f.weather-last.weather).abs().max_element()>0.12
+          ||(f.cloud_shape-last.cloud_shape).abs().max_element()>0.04||f.cloud_ctrl[0]!=last.cloud_ctrl[0]||f.cloud_ctrl[1]!=last.cloud_ctrl[1]||(f.cloud_ctrl[3]&2)!=(last.cloud_ctrl[3]&2)
           ||(f.sky-last.sky).abs().max_element()>0.015||(f.zenith-last.zenith).abs().max_element()>0.015||f.sky_diffuse!=last.sky_diffuse;
       self.box_signature=signature;
       let mut dynamic;
@@ -1217,6 +1243,10 @@ impl Renderer{
         journal.add(Pass::LocalShadows);
         r.local.record(e,geo,p,&b.local,&r.cast,timer);
     }
+    if self.frame.cloud_ctrl[0]!=0&&(self.frame.cloud_ctrl[1]!=0||(self.frame.cloud_ctrl[3]&2)!=0){
+        journal.add(Pass::CloudShadow);
+        r.clouds.record_shared(e,&p.clouds,&self.frame,&r.dome,timer);
+    }
     journal.add(Pass::Bounce);
     // A failed build skips one update; the next frame takes the walk.
     #[cfg(not(target_arch="wasm32"))]
@@ -1332,6 +1362,10 @@ impl Renderer{
             let (x,y)=(v.contact.width.div_ceil(8),v.contact.height.div_ceil(8));
             dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
             dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
+        }
+        if self.frame.cloud_ctrl[0]!=0{
+            journal.add(Pass::Clouds);
+            v.clouds.record(e,&p.clouds,i,timer);
         }
         {
             journal.add(Pass::Compose);

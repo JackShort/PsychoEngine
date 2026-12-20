@@ -22,7 +22,7 @@ impl Sub{
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
-        t.allocations().into_iter().chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+self.medium.bytes+self.exposure.size()as usize
+        t.allocations().into_iter().chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+self.medium.bytes+self.exposure.size()as usize
     }
 }
 pub(super) fn exposure_buffer(d:&Device)->Buffer{
@@ -45,11 +45,26 @@ impl Renderer{
         std::mem::swap(&mut self.steady.medium,&mut medium);
         let (p,r)=(&self.program,&self.steady);
         let targets=Targets::new(d,p,r,dim,self.tier.lens_effects());
-        let inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,&p.shadow_filter,&p.sampler);
+        let inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
         let integrate=r.medium.bind_integrate(d,&p.medium_integrate,&r.uniform);
         std::mem::swap(&mut self.steady.exposure,&mut exposure);
         std::mem::swap(&mut self.steady.medium,&mut medium);
         Sub{targets,frame:Frame::default(),generation:0,exposure,medium,inject,integrate,stamp:self.bind.gi[0].clone()}
+    }
+    pub(super) fn rebind_subs(&mut self){
+        if self.subs.is_empty(){return}
+        let mut subs=std::mem::take(&mut self.subs);
+        for sub in &mut subs{
+            std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
+            std::mem::swap(&mut self.steady.medium,&mut sub.medium);
+            let (d,p,r)=(&self.device,&self.program,&self.steady);
+            sub.targets.rebind_steady(d,p,r);
+            sub.inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
+            sub.stamp=self.bind.gi[0].clone();
+            std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
+            std::mem::swap(&mut self.steady.medium,&mut sub.medium);
+        }
+        self.subs=subs;
     }
     /// Size every view's targets for this layout. No lenses restores the
     /// single full view.

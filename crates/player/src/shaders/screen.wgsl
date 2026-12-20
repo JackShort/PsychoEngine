@@ -26,6 +26,8 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(24) var dof_tile_in:texture_2d<f32>;
 @group(0) @binding(26) var<storage,read> gi_probes:array<SSRProbe>;
 @group(0) @binding(35) var vel_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(48) var cloud_color:texture_2d<f32>;
+@group(0) @binding(49) var cloud_meta:texture_2d<f32>;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
@@ -432,6 +434,51 @@ fn shafts(uv:vec2f)->vec3f{
    let haze=sat((f.aerial.w+.5*f.aerial.x)*510.);
    return sunlight()*cloud_shadow(f.eye.xyz)*(.032/f32(samples))*ray*exp(-distance(q,uv)*1.63)*haze;
 }
+// Depth-aware bilateral upsample of the half-resolution volumetric cloud buffer.
+// Hard-rejects sky vs solid silhouette mismatches to eliminate silhouette haloing.
+fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
+   let full_log_d=select(20.,log2(1.+d),solid);
+   let cdim=textureDimensions(cloud_color);
+   let cmax=vec2i(cdim)-vec2i(1);
+   let pos=uv*vec2f(cdim)-vec2f(.5);
+   let base=vec2i(floor(pos));
+   let frac=fract(pos);
+   var ws=array<f32,4>(
+      (1.-frac.x)*(1.-frac.y),
+      frac.x*(1.-frac.y),
+      (1.-frac.x)*frac.y,
+      frac.x*frac.y,
+   );
+   var offs=array<vec2i,4>(vec2i(0,0),vec2i(1,0),vec2i(0,1),vec2i(1,1));
+   var sum=vec4f(0.);
+   var wsum=0.;
+   var best_c=vec4f(0.,0.,0.,1.);
+   var best_gap=1e9;
+   for(var k=0;k<4;k++){
+      let p=clamp(base+offs[k],vec2i(0),cmax);
+      let c=textureLoad(cloud_color,p,0);
+      let m=textureLoad(cloud_meta,p,0);
+      let tap_sky=m.x>19.;
+      let gap=abs(full_log_d-m.x);
+      if gap<best_gap{best_gap=gap;best_c=c;}
+      var bw=ws[k];
+      if solid==tap_sky{
+         bw*=1e-6;
+      }else if solid{
+         bw*=exp(-gap*12.);
+      }
+      sum+=c*bw;
+      wsum+=bw;
+   }
+   if wsum>1e-4{return sum/wsum;}
+   if solid{
+      // Foreground thin geometry strictly below the cloud base cannot have clouds in front.
+      let alt_eye=planet_altitude(f.eye.xyz);
+      let h0=f.cloud_shell.y-f.aerial.z;
+      if alt_eye<h0&&d<(h0-alt_eye){return vec4f(0.,0.,0.,1.);}
+   }
+   return best_c;
+}
 @fragment fn compose(v:Quad)->@location(0) vec4f{
    let uv=v.uv;
    let ipx=vec2i(v.pos.xy);
@@ -446,6 +493,7 @@ fn shafts(uv:vec2f)->vec3f{
    var c=max(opaque.rgb,vec3f(0.));
    if f.settings.z!=0u{return vec4f(c,d);}
    var air_limit=d;
+   var water_hit=false;
    let first=film_near_along(ray);
    let solid=z<select(.99999,1.,film_depth_override());
    let under=f.lake.w>.5&&p.y<f.weather.w&&ray.y<-.001;
@@ -455,6 +503,7 @@ fn shafts(uv:vec2f)->vec3f{
       if hit.kind!=0u{
           c=shade_water(hit,ray,d,c,uv,immersed);
           air_limit=hit.distance;
+          water_hit=true;
       }else if solid && d<105. {
           c=occlude(c,opaque.a,contact_terms(uv,p,d,z,v.pos.xy));
       }
@@ -468,6 +517,7 @@ fn shafts(uv:vec2f)->vec3f{
       if f.lake.w>1.5||(abs(surface_p.x-channel)<4.67&&abs(surface_p.z)<68.){
          c=water(p,ray,surface_p,c,uv);
          air_limit=distance(f.eye.xyz,surface_p);
+         water_hit=true;
       }
    }else if solid{
       if d<112.{c=occlude(c,opaque.a,contact_terms(uv,p,d,z,v.pos.xy));}
@@ -501,6 +551,10 @@ fn shafts(uv:vec2f)->vec3f{
             }
          }
       }
+   }
+   if f.cloud_ctrl.x!=0u&&(!water_hit||planet_altitude(f.eye.xyz)>=f.cloud_shell.y-f.aerial.z){
+      let cl=sample_clouds_bilateral(uv,solid||water_hit,air_limit);
+      c=c*cl.a+cl.rgb;
    }
    let shaft_mu=dot(ray,f.sun.xyz);
    if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}

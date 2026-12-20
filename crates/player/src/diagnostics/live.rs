@@ -31,6 +31,7 @@ fn mode_spec(mode: &str) -> Result<(u32, Option<u32>, bool, bool), &'static str>
         "materialIds" => Ok((17, None, false, false)),
         "wireframe" => Ok((18, Some(0), true, false)),
         "cost" => Ok((19, None, false, true)),
+        "cloud" => Ok((20, Some(25), false, false)),
         _ => Err("unknown live view mode"),
     }
 }
@@ -240,7 +241,14 @@ impl LiveInspector {
         let fmt = r.config.format;
         let depth = Image::new(d, "live sight depth", width, height, DEPTH);
         let sight = Image::new(d, "live sight", width, height, Format::Rgba32Uint);
-        let shaded = Image::new(d, "live shaded", width, height, HDR);
+        let shaded = Image::with_usage(
+            d,
+            "live shaded",
+            width,
+            height,
+            HDR,
+            w::TextureUsages::STORAGE_BINDING,
+        );
         let wire = Image::new(d, "live wire", width, height, Format::Rgba8Unorm);
 
         let filter_buf = empty(
@@ -351,12 +359,13 @@ impl LiveInspector {
                     tex(8, &s.noise),
                     tex(11, &s.materials.maps[1]),
                     buf(13, &t.acceleration),
-                    tex(22, &s.dome.view),
+                    tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
                     tex(32, &t.reflection_map.view),
                     tex(33, &s.local.image.view),
                     buf(44, &s.local.book),
                     tex(45, &s.local.profiles.view),
                     buf(46, &s.local.tables),
+                    tex(47, s.clouds.shadow_view()),
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
@@ -765,7 +774,29 @@ impl Renderer {
         live.draw_geometry(e, self, &live.sight_pipes, 0, &live.sight, true, None);
 
         // 2. Render shaded diagnostic channel when needed (including presented+isolate).
-        if effective_channel.is_some() {
+        if effective_channel == Some(25) {
+            let cur = (self.frames % 2) as usize;
+            let bg = group(
+                &self.device,
+                &self.program.clouds.diagnostic,
+                &[
+                    buf(0, &self.steady.uniform),
+                    tex(5, &self.targets.depth.view),
+                    tex(8, self.targets.clouds.hist_view(cur)),
+                    tex(9, self.targets.clouds.meta_view(cur)),
+                    tex(10, &live.shaded.view),
+                ],
+            );
+            dispatch(
+                e,
+                "live cloud diagnostic",
+                &self.program.clouds.diagnostic,
+                &bg,
+                w.div_ceil(8),
+                h.div_ceil(8),
+                None,
+            );
+        } else if effective_channel.is_some() {
             if live.shade_pipes.is_none() {
                 live.shade_pipes = Some(LiveStagePipelines::new(
                     &self.device,

@@ -10,6 +10,7 @@ fn validate_shaders() {
         "probes",
         "main",
         "screen",
+        "clouds",
         "particles",
         "emission",
         "survey",

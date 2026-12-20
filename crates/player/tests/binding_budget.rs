@@ -38,6 +38,14 @@ fn image_formation() -> String {
     ]
     .join("\n")
 }
+fn clouds() -> String {
+    [
+        PRECISION,
+        include_str!("../src/shaders/global.wgsl"),
+        include_str!("../src/shaders/clouds.wgsl"),
+    ]
+    .join("\n")
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub struct Counts {
@@ -115,6 +123,7 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     let traced = ["enable wgpu_ray_query;", &probes.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
     out.extend(survey("probes+rays", &traced));
     out.extend(survey("image", &image_formation()));
+    out.extend(survey("clouds", &clouds()));
     out.extend(survey(
         "live",
         &lit(&[include_str!("../src/shaders/main.wgsl"), include_str!("../src/shaders/diagnostic_live.wgsl")].join("\n")),
@@ -160,19 +169,26 @@ fn lamp_book_tables_and_profiles_bind_together() {
     }
 }
 
-/// Headroom kept for what comes next: the forward surface shaders leave
-/// four of their sixteen textures free with every material feature on, and
-/// no uniform binding is more than three quarters full.
+/// Headroom kept for what comes next: volumetric cloud shadows (`@binding(47)`)
+/// take one of the four texture slots freed by the shadow track, leaving three
+/// of sixteen sampled textures free on opaque forward shaders (one on
+/// `transparent`) with every material feature on, zero storage buffers added to
+/// `probes+rays`, and no uniform binding more than three quarters full.
 #[test]
-fn forward_keeps_four_textures_free() {
+fn forward_keeps_three_textures_free() {
     let all = all();
     for entry in ["surface", "model_surface", "deep_surface", "living_surface", "diagnostic_shaded"] {
         let (c, _) = &all[&format!("forward+tiles/{entry}:Fragment")];
-        assert!(c.sampled <= 12, "{entry}: {c:?}");
+        assert!(c.sampled <= 13, "{entry}: {c:?}");
     }
     let (c, _) = &all["forward+tiles/transparent:Fragment"];
-    assert!(c.sampled <= 14, "transparent: {c:?}");
+    assert!(c.sampled <= 15, "transparent: {c:?}");
     for (name, (c, _)) in &all {
         assert!(c.largest_uniform < 65536 * 3 / 4, "{name}: {c:?}");
+        if name.starts_with("clouds/") {
+            assert!(c.sampled <= 8, "{name}: {c:?}");
+            assert!(c.storage == 0, "{name}: {c:?}");
+            assert!(c.storage_textures <= 2, "{name}: {c:?}");
+        }
     }
 }

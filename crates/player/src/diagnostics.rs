@@ -39,6 +39,7 @@ const CHANNELS: &[(&str, u32)] = &[
     ("reflectance", 22),
     ("lobe", 23),
     ("modelled", 24),
+    ("cloud", 25),
 ];
 
 #[derive(Deserialize, Default)]

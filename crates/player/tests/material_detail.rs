@@ -121,10 +121,16 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
             counts.insert(entry.name.clone(), sampled.len());
             if entry.name == "surface" {
                 // Includes the sun cascade pair at binding 39, the distant
-                // sun cascade array at 37 and the light profiles at 45.
-                assert!(sampled.contains(&39) && sampled.contains(&37) && sampled.contains(&45));
+                // sun cascade array at 37, the light profiles at 45 and the
+                // volumetric cloud shadow map at 47.
+                assert!(
+                    sampled.contains(&39)
+                        && sampled.contains(&37)
+                        && sampled.contains(&45)
+                        && sampled.contains(&47)
+                );
                 assert!(!sampled.contains(&1) && !sampled.contains(&2));
-                assert_eq!(sampled.len(), 9 + 2 * enabled as usize + tiles as usize);
+                assert_eq!(sampled.len(), 10 + 2 * enabled as usize + tiles as usize);
             }
         }
         // Relief maps, decal surfaces and eyes read the two material banks
