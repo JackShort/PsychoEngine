@@ -1488,8 +1488,15 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // first-order probe irradiance. This also broadens tap selection
    // on thin foliage, with one gather for both sides.
    let diffuse_n=select(macro_n,n*((1.-.56)/(1.+.56)),canopy);
+   // The probe light a glossy lobe gathers, read from the same taps about
+   // the lobe's dominant direction, which leans from the mirror towards
+   // the normal as the lobe widens (Lagarde and de Rousiers 2014).
+   let lobe_alpha=spec_rough*spec_rough;
+   let gather_n=normalize(mix(n,reflect(-V,n),(1.-lobe_alpha)*(sqrt(1.-lobe_alpha)+lobe_alpha)));
+   var toward=bounce;
    if lightmapped{
        bounce=baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
+       toward=bounce;
    }else if allow_light{
        if f.settings.w!=3u{
            // Beyond the probe volume use the directional sky instead of
@@ -1501,12 +1508,20 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
                // Once fully outside both grids the clamped field has zero
                // weight. Avoid reading 8 neighboring probes per fragment.
                bounce=environment_diffuse(diffuse_n);
+               toward=environment_diffuse(gather_n);
            }else{
-               bounce=indirect(v.p,diffuse_n);
-               if outside>.0{bounce=mix(bounce,environment_diffuse(diffuse_n),outside);}
+               let pair=indirect_pair(v.p,diffuse_n,gather_n);
+               bounce=pair.n;
+               toward=pair.r;
+               if outside>.0{
+                   bounce=mix(bounce,environment_diffuse(diffuse_n),outside);
+                   toward=mix(toward,environment_diffuse(gather_n),outside);
+               }
            }
        }else{
-           bounce=indirect(v.p,diffuse_n);
+           let pair=indirect_pair(v.p,diffuse_n,gather_n);
+           bounce=pair.n;
+           toward=pair.r;
        }
    }
    let hair=living&&layer.family==4u;
@@ -1604,12 +1619,14 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    var distant=vec3f(0.);
    if f.sky.x>.5{distant=environment_lobe(reflected,spec_rough);}
    else{distant=sky_light(reflected);}
+   // Without the prefiltered sky the probes stand for all of the
+   // environment: they hold the sky they see. With it, its sharper detail
+   // shows where the sky is open.
    let sky_visibility=select(sat(.18+reflected.y*.897),1.,f.trail.w>.5&&f.sky.w>.5);
-   var env_ref=mix(bounce*.57,distant*.526,sky_visibility);
-   let fresnel=f0+(1.-f0)*pow(1.-nv,5.);
-   var split=fresnel*(1.-spec_rough*.72);
+   var env_ref=toward;
+   var split=lobe_albedo(nv,spec_rough,f0);
    if f.sky.w>.5{
-       env_ref=mix(bounce,distant,sky_visibility);
+       env_ref=mix(toward,distant,sky_visibility);
        split=environment_brdf(nv,spec_rough,f0);
    }
    // A traced hit replaces the box-projected probes. A miss keeps them.
@@ -1658,7 +1675,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,select(coat_f*coat.weight,1.,detail.cornea>0.));
        let coat_env=coat_traced+local_environment(v.p,coat_mirror,coat_r)*(1.-coat_traced.a);
        sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
-       var coat_weight=vec3f(coat_f*(1.-coat_r*.72));
+       var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat.reflectance));
        if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat.reflectance));}
        let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat.reflectance),coat_r)*sun*shade;
        let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.).surface;
