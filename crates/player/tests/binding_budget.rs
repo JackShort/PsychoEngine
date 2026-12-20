@@ -159,3 +159,20 @@ fn lamp_book_tables_and_profiles_bind_together() {
         }
     }
 }
+
+/// Headroom kept for what comes next: the forward surface shaders leave
+/// four of their sixteen textures free with every material feature on, and
+/// no uniform binding is more than three quarters full.
+#[test]
+fn forward_keeps_four_textures_free() {
+    let all = all();
+    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "diagnostic_shaded"] {
+        let (c, _) = &all[&format!("forward+tiles/{entry}:Fragment")];
+        assert!(c.sampled <= 12, "{entry}: {c:?}");
+    }
+    let (c, _) = &all["forward+tiles/transparent:Fragment"];
+    assert!(c.sampled <= 14, "transparent: {c:?}");
+    for (name, (c, _)) in &all {
+        assert!(c.largest_uniform < 65536 * 3 / 4, "{name}: {c:?}");
+    }
+}
