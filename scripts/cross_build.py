@@ -417,6 +417,22 @@ def run_zig(path, arch, tool, *args):
             # The Zig MinGW driver selects its own CRT and thread runtime.
             aliases.update({"-lmsvcrt": "-lc", "-l:libpthread.a": "-lpthread"})
         args = [aliases.get(a, a) for a in args]
+        # rustc hands a DLL's export list over as -Wl,<file>.def. Zig refuses
+        # that as a linker argument but takes the file itself as an input.
+        args = [a[4:] if a.startswith("-Wl,") and a.endswith(".def") and "," not in a[4:] else a for a in args]
+        if arch == "x86_64-windows-gnu":
+            # The windows and winapi crates ship import libraries as
+            # lib<name>.a in a -L folder; Zig looks only for <name>.dll there.
+            # Name those archives by path.
+            folders = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-L"] + \
+                      [a[2:] for a in args if a.startswith("-L") and len(a) > 2]
+            def archive(arg):
+                name = arg[2:]
+                if not arg.startswith("-l") or not re.fullmatch(r"(?:winapi_[\w.-]+|windows\.\d+\.\d+\.\d+)", name):
+                    return arg
+                found = [str(Path(f) / ("lib" + name + ".a")) for f in folders if (Path(f) / ("lib" + name + ".a")).is_file()]
+                return found[0] if found else arg
+            args = [archive(a) for a in args]
         evidence = os.environ.get("PSYCHOENGINE_LINK_EVIDENCE_DIR")
         if evidence and "-o" in args:
             output = args[args.index("-o") + 1]

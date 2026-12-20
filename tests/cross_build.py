@@ -291,6 +291,38 @@ class CrossBuild(unittest.TestCase):
         self.assertNotIn("-l:libpthread.a", call)
         self.assertTrue(all(a in call for a in args if a.startswith("-Wl")))
 
+    def test_a_dll_export_list_reaches_zig_as_an_input_file(self):
+        arch = cross.TARGETS[WIN][1]
+        tool = str((self.root / "zig").resolve())
+        args = ["-Wl,/tmp/rustcX/list.def", "-Wl,--nxcompat", "-Wl,-Map,out.def", "-shared"]
+        with mock.patch.object(cross.shutil, "which", return_value=tool), \
+             mock.patch.object(cross.os, "execv") as run:
+            cross.run_zig(tool, arch, "link", *args)
+            call = run.call_args[0][1]
+        self.assertIn("/tmp/rustcX/list.def", call)
+        self.assertNotIn("-Wl,/tmp/rustcX/list.def", call)
+        # Only a lone file name: other -Wl arguments pass as they are.
+        self.assertIn("-Wl,--nxcompat", call)
+        self.assertIn("-Wl,-Map,out.def", call)
+
+    def test_windows_crate_import_libraries_are_named_by_path(self):
+        arch = cross.TARGETS[WIN][1]
+        tool = str((self.root / "zig").resolve())
+        lib = self.root / "lib"
+        lib.mkdir()
+        for name in ("libwindows.0.52.0.a", "libwinapi_user32.a"):
+            (lib / name).write_bytes(b"!<arch>\n")
+        args = ["-L", str(lib), "-lwindows.0.52.0", "-lwinapi_user32", "-lwinapi_missing", "-lkernel32"]
+        with mock.patch.object(cross.shutil, "which", return_value=tool), \
+             mock.patch.object(cross.os, "execv") as run:
+            cross.run_zig(tool, arch, "link", *args)
+            call = run.call_args[0][1]
+        self.assertIn(str(lib / "libwindows.0.52.0.a"), call)
+        self.assertIn(str(lib / "libwinapi_user32.a"), call)
+        # Absent archives and system libraries stay as they were.
+        self.assertIn("-lwinapi_missing", call)
+        self.assertIn("-lkernel32", call)
+
     def test_cc_rs_target_is_translated_once_for_c_and_cpp(self):
         tool = str((self.root / "zig").resolve())
         for target in (WIN, LINUX):
