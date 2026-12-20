@@ -1,0 +1,80 @@
+# Autonomous QA & Preflight Audits
+
+PsychoEngine provides two headless, deterministic QA operations that require no browser or GPU:
+
+- `qa.check`: Static preflight audit of a project revision.
+- `qa.playtest`: Deterministic multi-seed autonomous headless explorer modeled on `run.sweep`.
+
+Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and the MCP `qa` toolset (`qa_check`, `qa_playtest`).
+
+---
+
+## `qa.check` — Static Preflight Audit
+
+`qa.check` inspects an immutable revision without executing a full playtest or launching a browser. It returns deterministic, stably sorted structured issues (`severity`, `kind`, `target`, `message`, `hint`), per-category check summaries, and an overall `verdict` (`"pass"`, `"warn"`, or `"fail"`).
+
+### Categories validated
+
+1. **Reference Integrity (`checks.references`)**:
+   - Entity `parent`, `Light.whenComplete`, `Light.emissive`, prefab bindings, `Driver.bindings[*].controls`, navigation blockers/links, NPC agents/targets, and `ui.presentation` camera references.
+   - Missing or corrupted asset payloads (`Prop.asset`, `Visual.asset`, WAV files, UI fonts/images).
+   - Missing animation clips on `Visual.clip` and `play.animation.graphs` against model `motion` metadata, plus unreachable animation states.
+   - Missing or invalid audio cues, procedural graphs, WAV sample references, `play.audio.events` mappings, and script cue literals.
+   - Missing gameplay/library/behavior scripts, Psychoscript syntax compilation errors, unknown SDK behavior modules, and uninstalled plugin references.
+2. **Navigation Reachability (`checks.navigation`)**:
+   - When `play.navigation` is configured (or planar battle navigation is active), bakes the navigation mesh and checks for empty meshes (`navigation_empty`), disconnected walkable islands (`disconnected_nav_region`), one-way traps (`one_way_nav_trap`), and spawns/actors placed off the walkable mesh or unable to reach other regions (`unreachable_spawn`, `unreachable_nav_region`).
+3. **Control Bindings (`checks.controls`)**:
+   - Resolves `play.controls` / `ui.presentation.controls` via `interface::controls`, catching conflicting or invalid bindings (`control_binding_error`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
+4. **Portable UI Interactive Nodes (`checks.ui`)**:
+   - Compiles and mounts the portable `crates/interface` surface across `menu` and `playing` phases.
+   - Detects interactive nodes lacking handlers (`dead_ui_control`), enabled buttons/controls whose activation produces zero commands, state changes, or screen transitions (`dead_ui_control`), non-focusable interactive nodes (`unfocusable_ui_node`), zero-area/fully-clipped controls (`unfocusable_ui_node`), occluded controls with no reachable hit point (`occluded_ui_node`), and missing accessible labels (`ui_missing_label`).
+
+### Example
+
+```sh
+./pe --session "$SID" qa.check '{"includeWarnings": true}'
+```
+
+---
+
+## `qa.playtest` — Deterministic Multi-Seed Headless Playtester
+
+`qa.playtest` fans up to 64 seeds across 1–16 scoped worker threads (bounded ticks, journal cap, and memory budget; identical reports for any worker count `1..=16`, excluding `execution` timing metadata). Large runs (or `background: true`) automatically queue as durable background jobs inspectable with `job.status` and `job.wait`.
+
+### Autonomous exploration
+
+Each seed runs a deterministic exploration policy seeded strictly from `(seed, simulationFingerprint)`:
+- **Portable UI transitions**: Mounts `interface::Surface`, tests visible interactive controls, follows `start` transitions into active play, and forwards emitted `input` axes and `uiEvents` into gameplay ticks.
+- **Control sweep & exploration**: Systematically exercises every declared axis (`+1`/`-1`) and action press/release (plus inputs read in scripts).
+- **Navigation goal-seeking**: When `play.navigation` is configured, samples reachable waypoints from the baked navigation mesh and steers movement axes toward waypoints, rotating targets upon arrival or stagnation.
+
+### Detectors
+
+1. **Soft-locks (`soft_lock`)**: Computes an authoritative progress digest per tick (state, quantized actor positions, UI data, active level, and outcome — excluding the monotonic tick counter) and flags stagnation lasting `stagnationWindow` consecutive ticks (default `90`, set `0` to disable).
+2. **Script faults & tick aborts (`script_fault`)**: Catches Psychoscript throws, invariant rejections, and tick aborts at their exact failing tick.
+3. **Dead UI controls (`dead_ui_control`)**: Flags interactive portable UI nodes that never change state, screen contents, or emit commands when activated.
+4. **Audio issues**:
+   - `audio_unused_cue`: Declared audio cues/graphs/soundEvents never triggered across any seed (excluding continuous music/ambient beds).
+   - `audio_voice_overflow`: Concurrent active voices exceeding `play.audio.voiceLimits.active` / `graphMix.voices`, or tick aborts exceeding the per-tick sound limit.
+   - `audio_invalid_trigger`: Undeclared cue names or invalid sound event/stream/parameter triggers.
+
+### Minimal deterministic reproducers
+
+Every finding includes a `reproducer` object containing:
+- `seed`, `seat`, `revision`, `failureTick`, `lastValidTick`, `digest`
+- `inputs`: A delta-debugged, minimal `Command` input ledger (`trimmedInputs <= originalInputs`) verified (`verified: true`) to replay cleanly to the exact `failureTick` via `run.start` + `run.input` + `run.step`.
+- `uiInputs`: Present on `dead_ui_control` findings for direct replay with `ui.test`.
+- `run`: Present when `persist: true` is passed, providing an immediately inspectable `run` handle for `run.inspect`, `run.profile`, or `profile.triage`.
+
+### Example
+
+```sh
+./pe --session "$SID" qa.playtest '{
+  "seeds": [1, 2, 3, 4],
+  "ticks": 300,
+  "stagnationWindow": 90,
+  "workers": 4,
+  "persist": true,
+  "requestKey": "qa-playtest-01"
+}'
+```

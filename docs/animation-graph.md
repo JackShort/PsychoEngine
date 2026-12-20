@@ -2,7 +2,7 @@
 
 An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. It lives in the project under `play.animation.graphs`, next to the game's other authored data. An actor binds a graph by name. The fixed 60 Hz simulation then owns every clock, transition and crossfade, and stores the whole cursor in the actor's state. A seek, a restored snapshot and a replay all reproduce it exactly.
 
-Each tick the simulation resolves the graph to a short list of weighted clip samples. The headless evaluator and the WebGPU player blend that list and need no graph definition. Layers, morphs, look targets, IK and plugin joint writes apply on top as they do for a plain clip.
+Each tick the simulation resolves the graph to a short list of weighted clip samples (or a single destination sample plus cut-boundary metadata for `inertialize` transitions). The headless evaluator and the WebGPU player evaluate that state and need no graph definition. Layers, morphs, corrective facial expressions, look targets, two-bone IK, multi-effector FBIK, post-pose rig constraints, plugin joint writes and active/partial-body ragdolls apply on top in deterministic order.
 
 ## Author a state machine
 
@@ -56,8 +56,9 @@ return report.graphs[0].states.map(s => [s.state, s.clip, s.seconds, s.to])
 | `from`, `to` | State names. `from:"*"` applies in every state except `to`. |
 | `when` | Up to eight conditions, all of which must hold. A float needs `op` (`>`, `>=`, `<`, `<=`, `==`, `!=`) and a number. A bool compares with `value`, default true. A trigger takes only its name. |
 | `exit` | Earliest progress of the source state, counted in plays of its clip. A finite state reaches 1 on its last frame. A looping state keeps counting, so 2.5 means half way through the third loop. Omit it to leave at any time. |
-| `blend` | Crossfade in seconds, 0 to 60, default 0. The source keeps playing while it fades out. |
-| `curve` | `smooth` (smoothstep, the default) or `linear`. |
+| `blend` | Crossfade or inertialization decay duration in seconds, 0 to 60, default 0. In `blend` mode the source keeps playing while it fades out. |
+| `mode` | `blend` (two-pose crossfade, the default) or `inertialize` (single-pose velocity-preserving C² quintic decay after the cut without double clip evaluation). |
+| `curve` | `smooth` (smoothstep, the default) or `linear` (used by `blend` mode). |
 | `offset` | Where the destination starts, as a share of one play from 0 to 1. Default 0. |
 
 A transition needs at least one condition or an exit time. The first listed transition that qualifies is taken, and at most one is taken per tick.
@@ -86,7 +87,7 @@ return {step}
 | `id` | Graph to bind. The same name keeps the running cursor. A different name starts that graph at its entry state. Required on the first request. |
 | `set` | Parameter values that stay until replaced. Setting a trigger to false withdraws it. |
 | `fire` | Trigger names to set. A trigger stays set until a transition that tests it is taken. |
-| `enter` | A state name, or `{state, blend, offset}`, to enter on this tick regardless of transitions. Skipped clip time produces no root motion. |
+| `enter` | A state name, or `{state, blend, offset, mode}`, to enter on this tick regardless of transitions. Skipped clip time produces no root motion. |
 | `reset` | Start again at the entry state with default parameters. |
 | `enabled` | `false` releases the graph. The actor keeps its last clip and clock. |
 
@@ -99,7 +100,8 @@ Gameplay reads the cursor back as `f.actors.<id>.animation.graph` on the next ti
 | `state`, `since`, `serial` | Current state, the tick it was entered on, and a counter of state entries. |
 | `clock`, `cycles`, `ended` | Seconds into the current play, completed loops, and whether a finite state has reached its last frame. A blend state reports `clock` as the share of one play, from 0 to 1. |
 | `params` | Every declared parameter with its current value. |
-| `fades` | Source states that are still fading out, oldest first, with `elapsed` and `duration` in seconds. |
+| `fades` | Source states that are still fading out, oldest first, with `elapsed` and `duration` in seconds. Empty during an `inertialize` transition. |
+| `inertialize` | Active single-pose inertialization cut record (`serial`, `elapsed`, `duration`, `from`, `to`, optional chained `prior`), when `mode:"inertialize"` is decaying. |
 | `samples` | The resolved clips: `clip`, `seconds`, `weight`, `looping`, the clip time covered this tick as `step`, and a stable `key`. Weights sum to 1. |
 | `events` | [Markers](#animation-events) passed during the last tick. |
 | `root` | Model-space root displacement of the last tick. |
@@ -217,10 +219,13 @@ Gameplay controls the blend under `animation.ragdoll`.
 
 | Field | Meaning |
 |---|---|
-| `active` | `true` starts the ragdoll, or keeps it going. `false` lets go and starts the recovery. |
+| `active` | `true` starts the ragdoll, or keeps it going. `false` lets go and starts the recovery. Omit to arm `impactTrigger` / `drive` / `weights` without entering physics yet. |
 | `bones` | This tick's pose, when gameplay supplies it. Ignored during the recovery. |
 | `blendIn` | Seconds to ease from the animated pose into the physics pose, 0 to 10. The default 0 switches at once, which suits a hit. |
 | `blendOut` | Seconds to ease back to animation after letting go, 0 to 10. The default is 0.4. |
+| `drive` | Optional powered-ragdoll motor spring profile `{frequency, dampingRatio, maxAcceleration?, regions?, bones?}` (or `null` to return to limp). Pulls simulated ragdoll joints dynamically toward the animated pose. |
+| `weights` | Optional per-bone / per-region physics blend weights `{default, regions?, bones?}` in `0..=1`, multiplied by the ragdoll's overall `weight` for partial-body hit reactions or limp limbs while other regions stay animated. |
+| `impactTrigger` | Optional deterministic contact impulse trigger `{impulse, regions?, bones?, blendIn?, drive?, weights?, impulseScale?}` (or `null` to disarm). Automatically enters ragdoll with inherited bone velocities and emits a `ragdoll.impact` event when an accepted contact impulse exceeds `impulse` N·s. |
 | `getUp` | With `active:false`. Chooses the state to recover through. |
 | `enabled` | `false` drops the ragdoll with no blend. |
 
@@ -247,9 +252,11 @@ Gameplay reads the blend in `f.actors.<id>.animation.ragdoll`. The bones themsel
 
 | Field | Meaning |
 |---|---|
-| `phase` | `simulated` while physics drives the bones, `recovering` after letting go. |
+| `phase` | `armed` when waiting for an `impactTrigger`, `simulated` while physics drives the bones, `recovering` after letting go. |
 | `weight` | Share of the physics pose, 0 to 1. |
 | `elapsed`, `blendIn`, `blendOut` | Seconds in the current phase and the two blend times. |
+| `drive`, `weights`, `impactTrigger` | Active motor drive profile, per-region/per-bone blend weights, and armed impact trigger, if configured. |
+| `lastImpact` | Deterministic record `{tick, other, impulse, region?, node?, point, normal}` of the contact that triggered the ragdoll. |
 | `recovery` | After letting go: `faceUp`, the `state` entered, the reference bone's world `position`, and `heading`, the world XZ direction from hips to head. |
 
 The ragdoll leaves the actor's state on the tick after its weight reaches zero.
@@ -303,7 +310,74 @@ The physics side has to do five things.
 
 `physics::ragdoll::Link` and `physics::ragdoll::Bones` implement this for ragdolls listed in `game.play.physics.ragdolls`. For step 3 the simulation evaluates the actor's model through its pose binding (`plugin.animation.bind`) on the tick the ragdoll starts and on the tick before, so the bodies start on the animated bones with their velocities. A model without a binding starts the bodies from the skeleton's rest pose.
 
-Model scale must be uniform, and bone scale is never driven. Not built here: the bodies, constraints, limits and collision of the ragdoll, starting one automatically from an impact, per-bone weights, and motors that pull a simulated body toward the animation.
+Model scale must be uniform, and bone scale is never driven. Entity-level ragdoll defaults can also be authored directly on the scene entity under `components.Ragdoll` (with `drive`, `weights`, `impactTrigger`, `blendIn` and `blendOut`) as described in [the physics guide](physics.md#active-powered-ragdolls-partial-body-blending-and-impact-triggers).
+
+## Inertialization transitions
+
+Setting `mode:"inertialize"` on a graph transition or `enter` request, `transitionMode:"inertialize"` on `animation.locomotion` (motion matching), or `fadeMode:"inertialize"` on plain clip changes replaces two-pose crossfading with velocity-preserving C² quintic inertialization.
+
+At the cut tick the simulation records the outgoing and incoming cut-boundary clip descriptors (`serial`, `elapsed`, `duration`, `from`, `to`, and up to two chained `prior` cuts for rapid interruptions). After the cut, only the destination clip evaluates each frame. The evaluator computes the initial local translation, rotation (via portable `glam` log/exp axis-angle maps), scale and morph offsets plus velocities once per cut boundary, caches them keyed by the cut signature, and decays them smoothly to zero over `duration` with zero overshoot on approach. Because the cut boundary and elapsed time live in serializable actor state, seeking, restoring snapshots and native vs WebAssembly runs produce bit-identical poses.
+
+## Multi-effector full-body IK (`animation.fbik`)
+
+`animation.fbik` runs a deterministic damped FABRIK/CCD full-body solver after two-bone `ik`, supporting up to 16 effectors and 64 bone angular limits with pelvis shift and twist so multi-limb goals (two-handed weapon/prop grips, planted feet, torso reach) stay cohesive without limb-to-torso popping.
+
+```json
+{
+  "fbik": {
+    "root": "hips",
+    "iterations": 10,
+    "damping": 0.65,
+    "pelvisShift": 0.35,
+    "pelvisTwist": 0.45,
+    "effectors": [
+      {"node":"hand_l","chainRoot":"hips","target":[-0.3,1.4,0.5],"pole":[-0.4,1.2,-0.3],"weight":1},
+      {"node":"hand_r","chainRoot":"hips","target":[0.3,1.4,0.5],"pole":[0.4,1.2,-0.3],"weight":1}
+    ],
+    "limits": [
+      {"node":"spine","swing":0.5,"twistAxis":[0,1,0],"twist":[-0.4,0.4],"stiffness":0.3},
+      {"node":"elbow_l","hingeAxis":[0,1,0],"hinge":[-0.05,2.2]}
+    ]
+  }
+}
+```
+
+Pass `{"fbik":{"enabled":false}}` to clear it. `iterations` ranges `1..=32`, `damping` `0.05..=1`, `pelvisShift` `0..=2` m, `pelvisTwist` `0..=π/2` rad, `weight` `0..=1`, and each effector accepts optional `chainRoot`, `rotation` (unit XYZW), `rotationWeight`, `pole`, `pull` and `priority` (`0..=10`).
+
+## Post-pose rig constraints (`animation.constraints`)
+
+`animation.constraints` is an ordered, flat stack of up to 32 deterministic post-pose rig constraints evaluated right after `fbik` (and before post-IK plugin writes and ragdoll blending):
+
+| `type` | Fields | Behaviour |
+|---|---|---|
+| `aim` | `node`, `target` (`[x,y,z]` or `{node, offset?}`), `axis`, `upAxis?`, `worldUp?`, `limit`, `weight` | Swings `node`'s local `axis` toward `target` with optional up-axis twist stabilization. |
+| `parentSpace` | `node`, `parent` (rig node or `"@world"`), `offsetTranslation`, `offsetRotation`, `translate`, `rotate`, `scale`, `weight` | Dynamically reparents `node` into another node's frame (or world space) without modifying rig hierarchy. |
+| `twist` | `node`, `source`, `axis`, `factor` (`-2..=2`), `additive`, `weight` | Extracts twist about `axis` from `source`'s delta relative to rest and distributes a fraction onto `node` (forearm/upperarm twist bones). |
+| `copyTransform` | `node`, `source`, `space` (`local` or `model`), `translate`, `rotate`, `scale`, `additive`, `weight` | Copies or adds `source`'s transform to `node` in local or model space. |
+| `clamp` | `node`, `minTranslation?`, `maxTranslation?`, `minScale?`, `maxScale?`, `maxSwing?`, `twistAxis?`, `twist?`, `weight` | Clamps local translation, scale, cone swing and axial twist relative to rest pose. |
+
+## Corrective and combination facial expressions (`animation.expressions`)
+
+Corrective and combination rules evaluate deterministically after explicit `animation.morphs` and before hierarchy composition, using either rig-baked rules (for example compiled at import time from a MetaHuman `.dna` file into `rig.expressions`) or runtime inline rules under `animation.expressions`.
+
+```json
+{
+  "expressions": {
+    "controls": {"jawOpen": 0.5, "smileL": 0.8, "blinkL": 0.5},
+    "useRig": true,
+    "rules": [
+      {
+        "name": "smile_blink_corrective",
+        "inputs": [{"source":"smileL"}, {"source":"blinkL"}],
+        "combine": "multiply",
+        "morphs": [{"node":"head","target":"smileL_blinkL_corrective","weight":1.0}]
+      }
+    ]
+  }
+}
+```
+
+Each rule (`<= 256` per rig/actor) combines `1..=8` inputs (`from`, `to`, `curve`: `linear`, `smooth`, `square`, `cube`) using `multiply`, `min`, `max` or `sum`, multiplies by `gain`, clamps to `[min, max]`, and drives up to 32 `morphs` (additive or override) and up to 32 arc-preserving `joints` (quaternion rotation deltas scaled along the true circular arc plus local translation/scale deltas). Pass `{"expressions":{"enabled":false}}` to clear runtime overrides.
 
 ## How a tick resolves
 
@@ -321,4 +395,4 @@ Freezing animation or one actor with `run.intervene` holds the cursor and report
 
 Run `cargo test --locked -p world --features compiler --lib graph` for validation, exact transition ticks, interrupted fades, the evaluator blend, subframe sampling, a scripted run with seek and restore, and the animation freeze. The same filter covers blend weights at and between children, the shared phase through parameter changes and fades, and a scripted blend replayed after a seek. For events alone use `cargo test --locked -p world --features compiler --lib graph::tests::events`: boundary and seam markers, sub-tick positions, rate changes, transitions, jumps, blend modes, and one delivery per event through seek, restore and freeze. Run `cargo test --locked -p world --features compiler --lib ragdoll` for ragdoll requests and their errors, exact blend ticks, the get-up choice, world-space bones through the evaluator under a moved and turned actor, the capture round trip, a synthetic `PoseSource`, and a scripted fall that recovers through the graph and replays after seek and restore. Run `cargo test --locked -p engine --lib animation::` for the authoring commands.
 
-Run `scripts/animation-parity.sh` to compare native and WebAssembly. It runs `crates/world/examples/animation_parity.rs` natively and as a `wasm32-unknown-unknown` module under Node, and requires byte-identical reports. The example steps one actor for 300 ticks through a state machine, a 1D blend at a changing rate, graph events, and a ragdoll that recovers through a get-up state. At 19 checkpoints it hashes the saved actor state and the evaluated skeleton at three points of the frame. It then restores four saved snapshots and replays each to the same hashes. It needs Node and the `wasm32-unknown-unknown` target, and no `wasm-bindgen`. The example makes the same calls per actor as the simulation tick but does not run a gameplay script, because the script runtime needs browser glue for its clock. Scripted runs are covered natively by the tests above.
+Run `scripts/animation-parity.sh` to compare native and WebAssembly. It runs `crates/world/examples/animation_parity.rs` natively and as a `wasm32-unknown-unknown` module under Node, and requires byte-identical reports. The example steps one actor for 300 ticks through a state machine with both crossfade and `inertialize` transitions, a 1D blend at a changing rate, graph events, multi-effector FBIK with pelvis shift/twist and bone limits, all five post-pose rig constraints, corrective and arc-preserving facial expressions, and an active partial-body ragdoll with `drive`, `weights`, `impactTrigger` and get-up recovery. At 19 checkpoints it hashes the saved actor state, evaluated skeleton matrices, morph weights and evaluator stats at three points of the frame. It then restores four saved snapshots (ticks 40, 95, 160 and 200) and replays each to the same hashes. It needs Node and the `wasm32-unknown-unknown` target, and no `wasm-bindgen`. The example makes the same calls per actor as the simulation tick but does not run a gameplay script, because the script runtime needs browser glue for its clock. Scripted runs are covered natively by the tests above.

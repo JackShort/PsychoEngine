@@ -4,7 +4,7 @@ A camera can now follow an animated hand, focus through a lantern attached to it
 
 ## Direct a prepared rig
 
-Run [cinema-attach.psy](../examples/programs/cinema-attach.psy) through `script.run` using the project that owns the rig. This example uses the generated actor in [film-actors.py](../tests/film-actors.py). Replace the build ID and supply names from your project.
+Run [cinema-attach.psy](../examples/programs/cinema-attach.psy) through `script.run` using the project that owns the rig. This example uses the generated actor in film-actors.py. Replace the build ID and supply names from your project.
 
 ```json
 {
@@ -153,11 +153,6 @@ The `mesh` record reports pages, counts, fallback examples and omitted sensors o
 ## Reproduce the checks
 
 Run these against a matching native engine, web player and local Chromium. Add `--headless` for CPU-only pose or geometric checks.
-
-```sh
-python3 -B tests/film-actors.py --engine target/release/engine --out target/actors-proof
-python3 -B tests/film-geometry.py --engine target/release/engine --out target/mesh-proof
-```
 
 | Check | Result |
 | --- | --- |

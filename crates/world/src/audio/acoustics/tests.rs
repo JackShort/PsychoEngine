@@ -545,11 +545,11 @@ fn tracer_folds_materials_softens_edges_and_respects_filters() {
     assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., -3., -8.), 1).unwrap(), Obstruction { transmission: 0.03, lowpass: 500. });
 }
 
-/// The same file is mixed by the Wasm player in tests/spatial-audio-wasm.mjs.
+/// The same file is mixed by the Wasm player in tests/e2e/spatial-audio-wasm.mjs.
 /// Both must reach these digests of the floating point samples.
 #[test]
 fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
-    let v: Value = serde_json::from_str(include_str!("../../../../../tests/spatial-audio.json")).unwrap();
+    let v: Value = serde_json::from_str(include_str!("../../../../../tests/fixtures/spatial-audio.json")).unwrap();
     let mut bank = Bank::compile(&v["config"]).unwrap();
     let mut got_mix = String::new();
     let mut got_effects = String::new();
@@ -714,7 +714,7 @@ fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
     assert!(wide.chunks(20).all(|f| f[..10].iter().all(|x| *x == 0.)));
     assert!(wide.chunks(20).any(|f| f[14].abs() > 0.01) && wide.chunks(20).skip(3100).any(|f| f[14] != f[15]));
     for (i, f) in wide.chunks(20).enumerate() {
-        let sum = vec2(f[10..].iter().step_by(2).sum(), f[11..].iter().skip(0).step_by(2).sum());
+        let sum = vec2(f[10..].iter().step_by(2).sum(), f[11..].iter().step_by(2).sum());
         assert!((sum - live[i]).abs().max_element() < 1e-6, "{i}");
     }
 

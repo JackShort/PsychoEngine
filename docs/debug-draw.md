@@ -100,7 +100,7 @@ The hook into the shared render path is three edits in `crates/player/src/render
 ./scripts/with-env cargo check --locked -p player --target wasm32-unknown-unknown
 ./scripts/with-env scripts/wasm.sh web
 ./scripts/with-env cargo build --locked -p engine
-./scripts/with-env python3 -B tests/debug_draw.py --engine target/debug/engine
+./scripts/with-env python3 -B tests/e2e/debug_draw.py --engine target/debug/engine
 ```
 
 The first checks that a script's `debug` value reaches the holder, is replaced each step, and leaves the state digest, the serialized state and a rewind unchanged. The second covers the parser, limits, the font and shader validation. The third covers the export flag. The pass itself only compiles for the browser target, which the fourth command type-checks.

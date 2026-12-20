@@ -4,7 +4,7 @@ import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {join} from "node:path"
 import {pathToFileURL} from "node:url"
 import {createHash} from "node:crypto"
-const {serve,openGPU,initFixture,observe}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/harness.mjs")))
+const {serve,openGPU,initFixture,observe}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/runtime/harness.mjs")))
 const [folder,profile,tag,shape="1280x720"]=process.argv.slice(2)
 const [width,height]=shape.split("x").map(Number)
 const output=join(folder,"timings",tag+"-"+profile)

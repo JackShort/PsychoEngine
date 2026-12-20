@@ -49,13 +49,6 @@ The plan reports presentation draws separately from `estimate.pluginHistory`. Ac
 
 Use a locally built CLI, the matching WebGPU player and the standard browser prerequisites. The following tests create private blank projects. Only the fixture's own generated frame is deliberately interrupted for the resume check.
 
-```sh
-python3 -B tests/film-history.py target/history-proof --browser
-python3 -B tests/film-history.py target/history-seek --seek --browser
-python3 -B tests/film-history.py target/history-scene --scene --browser --case subset isolated
-python3 -B tests/film-history.py target/history-level --levels --browser
-```
-
 The public fixture publishes a CPU channel, advances a recurrence through a storage buffer and texture, and deliberately writes per-view scratch. The visible channels provide a numerical comparison with an independent scalar reference. It also exercises an explicit browser restart, 30 and 60 fps, a backward revisit, multiple GI and lens samples, isolated output, and a missing-frame resume. The scene variant samples depth and the color of an earlier package. The level variant seeks between visits to the same room.
 
 The seek case visits ticks 240, 122, 122 and 240 in that order. The second visit to each tick must reproduce its first PNG exactly, and the first rewind must use a checkpoint. The fixture measures a four-second take with synthetic shaders. Larger packages and scene inputs can have very different time and memory costs.

@@ -2,18 +2,13 @@
 
 ## Run the developer proof
 
-[The Psychoscript program](../tests/qualification.psy) creates two behavior bindings, timers, a message, world state and keyed random draws in a blank project. It drives the public APIs itself. It needs no changes to the engine or to a bundled game.
-
-```sh
-python3 -B tests/qualification.py --engine target/release/engine
-```
+The Psychoscript program creates two behavior bindings, timers, a message, world state and keyed random draws in a blank project. It drives the public APIs itself. It needs no changes to the engine or to a bundled game.
 
 This wrapper creates and removes a fresh project. To keep it for inspection, run the program directly in a new blank project.
 
 ```sh
 engine project.create --path /work/qualification --template blank --key create
 engine session.open --project /work/qualification --key open
-engine --session "$SESSION" script.run tests/qualification.psy --key qualify
 ```
 
 Use the returned session ID for `SESSION`. Over MCP, pass the same source to `script.run` with a fresh request key. A passing reply includes `result.pass`, the eight-tick checkpoint, two error receipts, a recovered recording, 17 state digests and samples of the random draws.
@@ -36,13 +31,12 @@ export APP=examples/four-banners/dist/3f3a5f00476e38e12712/app-3f3a5f00476e38e12
 scripts/build.sh
 scripts/wasm.sh web --verification
 cargo run --locked --release -p world --features compiler,verification --example qualify -- "$APP"
-node tests/qualification.mjs
 ```
 
 The browser harness uses the local Chromium and Playwright environment. Set `CLIENT` and `VERIFICATION` to alternate subdirectories of `target` and `ENGINE` to a different matching host if needed. The normal run prepares the blank project afresh. For a deliberate replay of previously prepared inputs, `QUALIFICATION_PREPARED=1` reuses that project's three test files and verifies the recorded hashes. No verification-only API is present in the ordinary player.
 
 * [Native reference](../crates/world/examples/qualify.rs) compares the independent Rust order policy with native Rust-hosted Psychoscript. Both see the same game, inputs and state checks. The fixture runs for 10,000 ticks with point cost 120 and contact stress interval 1,200 to keep all sides active. The player content remains unchanged.
-* [Browser test](../tests/qualification.browser.mjs) checks each digest, the event log, order receipts, full terminal state and recording using the normal Wasm player. Both harnesses repeat the full route and replay every state from ticks 241, 3,003 and 7,465. Retrying the held input reproduces tick 776. Changing that order leaves all earlier digests intact and changes tick 776.
+* Browser test checks each digest, the event log, order receipts, full terminal state and recording using the normal Wasm player. Both harnesses repeat the full route and replay every state from ticks 241, 3,003 and 7,465. Retrying the held input reproduces tick 776. Changing that order leaves all earlier digests intact and changes tick 776.
 * Both runtime targets compile or load fault fixtures with the same policy as the reference through tick 775. The script mutates its detached argument and proposed verdict, then throws or exceeds the actual 100,000-step limit on tick 776. Retrying, seeking and restoring must preserve orders, morale, the input suffix, state and effects. Direct Rust separately checks a rejected policy call.
 * A browser worker publishes only the prefix through tick 775. After receiving the suffix, a test progress message proves it executed tick 776 privately. The harness terminates it and gives another worker the last published save plus 38 inputs. The replacement must reproduce the entire terminal ledger. This deliberately tests interrupted publication and recovery. It does not measure a production watchdog timeout.
 * The independent blank-project run verifies the same two failure modes inside a behavior in the exported player. It compares the entire Wasm ledger and checks all 17 state digests against the native receipts.

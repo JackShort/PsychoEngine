@@ -228,7 +228,7 @@ def session(p,installed,reduced,export):
         data=p.temp/"recording.json"
         guestbuild.write(data,replay)
         env=dict(p.env,CLIENT=str(base),TRACE=str(SDK/"target/debug/examples/trace"))
-        out=subprocess.run(["node",SDK/"tests/trace.mjs",base,data],env=env,text=True,
+        out=subprocess.run(["node",SDK/"tests/plugins/trace.mjs",base,data],env=env,text=True,
                            capture_output=True,timeout=180)
         assert out.returncode==0 and digest in out.stdout,(out.stdout,out.stderr[-1200:])
         report.update(trace=out.stdout.strip(),build=p.build)

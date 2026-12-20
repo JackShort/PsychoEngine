@@ -1,6 +1,6 @@
 // This comparison harness comes from the operator's CLI installation. It
 // launches only the two sealed games passed by the local fork command.
-import {serve,openGPU,observe,initFixture} from '../../tests/harness.mjs'
+import {serve,openGPU,observe,initFixture} from '../../tests/runtime/harness.mjs'
 import {createHash} from 'node:crypto'
 import {writeFile,readFile} from 'node:fs/promises'
 import path from 'node:path'

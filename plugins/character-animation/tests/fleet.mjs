@@ -2,7 +2,7 @@ import {strict as check} from 'node:assert'
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const root=path.resolve(process.argv[2])
 const info=JSON.parse(await readFile(path.join(root,'fleet.json')))
 const client='app-'+info.build

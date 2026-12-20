@@ -7,7 +7,7 @@ import {createRequire} from "node:module"
 import {join,resolve} from "node:path"
 import {pathToFileURL} from "node:url"
 const kit=process.env.VFX_SDK||process.env.ENGINE_HOME
-const {fixture}=await import(kit?pathToFileURL(join(kit,"tests/harness.mjs")).href:"../../../tests/harness.mjs")
+const {fixture}=await import(kit?pathToFileURL(join(kit,"tests/runtime/harness.mjs")).href:"../../../tests/runtime/harness.mjs")
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?join(process.env.NODE_LIB,"pngjs"):"pngjs")
 const [prev,next,destination,profile]=process.argv.slice(2)
 const fixedProducts=!process.argv.includes("--conservative")

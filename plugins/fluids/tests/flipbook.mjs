@@ -10,7 +10,7 @@ const root=resolve(process.argv[2])
 const load=async name=>JSON.parse(await readFile(resolve(root,name+'.json')))
 const author=await load('author'),spatial=await load('spatial')
 assert.equal(spatial.source.build,author.build)
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const client='app-'+author.build
 const ticks=Array.from({length:16},(_,i)=>44+i*10)
 const reference=await load('samples')

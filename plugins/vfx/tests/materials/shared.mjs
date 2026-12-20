@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import {readFile,writeFile} from "node:fs/promises"
 import {join} from "node:path"
 import {pathToFileURL} from "node:url"
-const {fixture}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/runtime/harness.mjs")))
 const [root,profile]=process.argv.slice(2)
 const {games,release}=JSON.parse(await readFile(join(root,"transitions.json")))
 const result={profile,release,views:{}}

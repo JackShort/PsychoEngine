@@ -758,10 +758,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // interface runs without being drawn.
       let stereo=!camera.stereo.is_empty();
       if stereo&&(!camera.views.is_empty()||self.film.is_some()){return Err(err("stereo replaces views and needs a live presentation"))}
-      let lenses=if stereo{
+      let (xr_rig,lenses)=if stereo{
           camera.optics=None;
-          crate::stereo::place(&camera.stereo,camera.eye,camera.target).map_err(err)?
-      }else{std::mem::take(&mut camera.views)};
+          let rig=crate::stereo::Rig::from_camera(camera.eye,camera.target,camera.stereo[0].floor_offset).map_err(err)?;
+          let lenses=rig.place(&camera.stereo,camera.eye,camera.target).map_err(err)?;
+          (Some(rig),lenses)
+      }else{(None,std::mem::take(&mut camera.views))};
       if let Some(first)=lenses.first(){
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
       }
@@ -1006,13 +1008,31 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
          self.encode_live_view(game, &mut commands, destination, lv)?;
       }
-      if !offline&&let (Some(layer),Some(destination))=(&mut self.overlay,&display){
+      if !offline&&self.overlay.is_some()&&let Some(destination)=&display{
          journal.add(Pass::Overlay);
+         let ts=self.clock.as_ref().filter(|_|camera.debug==0).map(|c|c.render(10));
          // UI and pointer projection use the stable camera after temporal resolve.
          // Only scene-depth reads need the current jitter in texture coordinates.
+         let mut layer=self.overlay.take().unwrap();
          layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];
-         layer.hidden=stereo;
-         layer.record(game,&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,interface_clip.to_cols_array(),camera.alpha,self.clock.as_ref().filter(|_|camera.debug==0).map(|c|c.render(10)))?;
+         let outcome=if self.ports.is_empty(){
+            layer.hidden=false;
+            layer.record(game,&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,interface_clip.to_cols_array(),camera.alpha,ts)
+         }else{
+            let views:JsResult<Vec<_>>=lenses.iter().enumerate().map(|(k,l)|{
+               let target=self.view_targets(k)?;
+               let dims=target.dimensions();
+               let optic=l.optic(dims[0]as f32,dims[1]as f32);
+               Ok(crate::ui::OverlayView{vp:(optic.proj*optic.view).to_cols_array(),port:self.ports[k],depth:&target.depth.view,
+                  depth_offset:if k==0{[jitter.x*0.5,-jitter.y*0.5]}else{[0.,0.]}})
+            }).collect();
+            match views{
+               Ok(views)=>layer.record_views(game,&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,&views,stereo,xr_rig.as_ref(),camera.alpha,ts),
+               Err(e)=>Err(e),
+            }
+         };
+         self.overlay=Some(layer);
+         outcome?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1))}else{None};
       self.queue.submit([commands.finish()]);

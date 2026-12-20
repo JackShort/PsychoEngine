@@ -60,10 +60,6 @@ The test authoring script creates two rooms with different geometry using the sa
 
 At tick 7 the earlier film worker drew the wrong opening room and the level-aware film worker drew the committed room. Both frames use the same build, take, player module, shot, camera and optical seed. The center changed from a box occupying 8,580 pixels to the intended sphere occupying 5,437 pixels. The earlier worker also treated the two mutually exclusive subjects as simultaneously visible in its bounds test and failed to match sealed triangle geometry. The new test checks 20 delivered frames and 22 views, including a restart, a return visit, reverse playback, a dissolve and an invalid focus target. Each center ID count matched the isolated visibility result for its level. The motion pass was zero across cuts.
 
-```sh
-python3 -B tests/film-levels.py --engine target/release/engine --out target/room-proof
-```
-
 A second check used a private copy of Witchlight build `864141c44e881b38530e` and its original `ascent` route. The game transferred to the summit on tick 301. Six 640 × 360 frames exercised wood → summit → wood, using the named head joint for focus. Geometry residency changed from 58 pages to 61 and back, with 32, 31 and 32 material layers. The visible character covered 7,363–8,110 pixels. The two evaluations of the same forest frame matched in every object-ID pixel. The private project retains the rendered media.
 
 For this second test, place a private project copy with that build in `OUT/project` and run the same test with `--out OUT --witchlight 864141c44e881b38530e`. Set `ENGINE_CINEMA_CLIENT` to the new player directory when using a build that predates this capability.
@@ -73,7 +69,3 @@ For this second test, place a private project copy with that build in `OUT/proje
 The ledger regression replays all 20 states of the synthetic two-room take against disposable copies of the stored visit list. The earlier verifier accepted incorrect room IDs, omitted restarts, extra visits and missing visit lists when tick digests still matched. The current verifier rejects all four changes plus an out-of-order visit. Both the original and restored copies pass. The room at tick 8 is still `azure`, and that restart must count as a fresh visit.
 
 Use the following after completing the synthetic test. This path needs only the native worker. It creates a temporary project copy and leaves the original files intact.
-
-```sh
-python3 -B tests/film-levels.py --engine target/release/engine --out target/room-proof --ledger-only
-```

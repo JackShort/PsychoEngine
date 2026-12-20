@@ -4,7 +4,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
-const {serve,openGPU}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {serve,openGPU}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const folder=resolve(process.argv[2]),dest=resolve(folder,'standalone')
 const read=async name=>JSON.parse(await readFile(resolve(folder,name+'.json')))
 const record=await read('route'), model=await read('recipe')

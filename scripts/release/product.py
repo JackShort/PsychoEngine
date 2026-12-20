@@ -220,7 +220,7 @@ def product_paths(root):
     for lib in ("scene.psy","characters.psy","diagnostics.psy","district.psy","walk.psy","play.css","play.jsx"):
         name = "examples/programs/lib/" + lib
         yield name, safe_source(root,name)
-    for name in (["tools/preview.mjs"]+["tests/"+x+".mjs" for x in RUNTIME]+["docs/"+x+".md" for x in DOCUMENTS]):
+    for name in (["tools/preview.mjs"]+["tests/runtime/"+x+".mjs" for x in RUNTIME]+["docs/"+x+".md" for x in DOCUMENTS]):
         yield name,safe_source(root,name)
 
 def allow_common(key):

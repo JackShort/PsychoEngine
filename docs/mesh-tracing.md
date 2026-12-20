@@ -206,7 +206,6 @@ cargo test --locked -p player shapes_and_placements
 cargo test --locked -p player ray_query_probe_shader
 cargo test --locked -p player reference_shader
 python3 scripts/author.py tests/fixtures/mesh-tracing.psy --out target/mesh-tracing
-node tests/mesh-tracing.mjs target/mesh-tracing
 ```
 
 The Rust checks build hierarchies and compare a CPU walk of the packed rows, written to match the shader, with a brute-force test of every triangle, for placed, scaled, rotated and mirrored models. They check that a cooked plan survives the manifest's text, fits only the triangles it describes and gives the same rows as a build, that a package cooked before plans existed still loads, and that the shaders' probe lanes and use bits match the Rust constants. They check the escape links of every subtree, the inside test of closed and open models, the packing of colour, emission and sides, the build time and size of a 60,000-triangle model, instance offsets after assembly, row budgets, which scenery is covered, which model parts are traced and that their proxies are flagged, that flagged proxies keep their emission, and the profile settings and overrides.
@@ -215,7 +214,6 @@ The [fixture](../tests/fixtures/mesh-tracing.psy) has five rows. A hollow pipe, 
 
 ```sh
 python3 scripts/author.py tests/fixtures/bench-courtyard.psy --out target/bench-courtyard
-node tests/mesh-tracing.mjs target/mesh-tracing target/bench-courtyard
 ```
 
 The same extra folders get the reference comparison described under [Path-traced reference](#path-traced-reference), at every camera the scene stages, with `REFERENCE_SAMPLES` paths a pixel (default 1,024). Results go to `mesh-tracing.json` in the first folder, with screenshots in its `mesh-tracing-standard` and `mesh-tracing-compact` folders, and for each staged camera the tone-mapped reference and traced frame as `reference-<camera>-reference.png` and `reference-<camera>-traced.png` in the scene's folder.
@@ -224,7 +222,6 @@ The native comparison needs the desktop player beside the engine:
 
 ```sh
 ./scripts/build.sh && scripts/native.sh
-python3 tests/ray_queries.py target/bench-courtyard target/v030-showcase
 ```
 
 It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent. Results go to `target/ray-queries/ray-queries.json`.

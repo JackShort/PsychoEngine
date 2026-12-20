@@ -5,7 +5,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
-const {fixture,openGPU,serve}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture,openGPU,serve}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex')
 const read=async path=>JSON.parse(await readFile(path))
 async function match(record,route,folder){

@@ -603,11 +603,63 @@ struct Item {
     node: usize,
     material: Option<sdf::Path>,
     skeleton: Option<sdf::Path>,
+    animation: Option<sdf::Path>,
 }
 struct Skeleton {
     names: BTreeMap<String, usize>,
     nodes: Vec<usize>,
     binds: Vec<Mat4>,
+}
+struct UsdBlendKey {
+    name: String,
+    weight: f64,
+    point_indices: Option<Vec<usize>>,
+    offsets: Vec<Vec3>,
+    normal_offsets: Option<Vec<Vec3>>,
+}
+struct UsdBlendChannel {
+    name: String,
+    thresholds: Vec<f64>,
+}
+struct MeshBlend {
+    node: usize,
+    skeleton: Option<String>,
+    animation: Option<sdf::Path>,
+    channels: Vec<UsdBlendChannel>,
+}
+
+/// Interpolate between progressive in-between targets on the corresponding side
+/// of the implicit zero key (matching FBX progressive blend shape semantics).
+fn effective_progressive(keys: &[f64], weight: f64, out: &mut [f32]) {
+    out.fill(0.);
+    if weight == 0. || keys.is_empty() {
+        return;
+    }
+    let zero = keys.partition_point(|&x| x < 0.);
+    let (start, step, end) = if weight > 0. {
+        (zero as isize, 1, keys.len() as isize)
+    } else {
+        (zero as isize - 1, -1, -1)
+    };
+    if start == end {
+        let first = if weight > 0. { keys.len() - 1 } else { 0 };
+        out[first] = (weight / keys[first]) as f32;
+        return;
+    }
+    let mut to = start;
+    while to + step != end && keys[to as usize].abs() <= weight.abs() {
+        to += step;
+    }
+    let a = if to == start {
+        0.
+    } else {
+        keys[(to - step) as usize]
+    };
+    let t = ((weight - a) / (keys[to as usize] - a)) as f32;
+    if to != start {
+        out[(to - step) as usize] = 1. - t;
+    }
+    out[to as usize] = t;
 }
 
 struct Scene<'a> {
@@ -620,6 +672,7 @@ struct Scene<'a> {
     items: Vec<Item>,
     rigs: Vec<(sdf::Path, usize, Option<sdf::Path>)>,
     skeletons: BTreeMap<String, Skeleton>,
+    blends: Vec<MeshBlend>,
     skins: BTreeMap<(String, Vec<usize>, [u32; 16]), usize>,
     looks: BTreeMap<String, Look>,
     names: BTreeMap<String, String>,
@@ -817,6 +870,7 @@ impl<'a> Scene<'a> {
                             node,
                             material: state.material.clone(),
                             skeleton: state.skeleton.clone(),
+                            animation: state.animation.clone(),
                         });
                     } else if kind == "Skeleton" {
                         self.rigs
@@ -1665,17 +1719,9 @@ impl<'a> Scene<'a> {
                 skin = Some(index);
                 influences = Some((joints, weights, width, constant, count));
             }
-            if self
-                .read(prim, "skel:blendShapes")?
-                .as_ref()
-                .and_then(tokens)
-                .is_some_and(|shapes| !shapes.is_empty())
-            {
-                source
-                    .warnings
-                    .insert("Blend shapes are omitted from the USD stage.".to_string());
-            }
         }
+        let (blend_keys, blend_channels) =
+            self.read_blend_shapes(source, prim, &label, points.len())?;
 
         // Without authored normals a subdivision cage is smooth and a
         // polygon mesh is faceted.
@@ -1705,6 +1751,8 @@ impl<'a> Scene<'a> {
             remap: HashMap<[u32; 5], u32>,
             vertices: Vec<ModelVertex>,
             indices: Vec<u32>,
+            points: Vec<usize>,
+            base_normals: Vec<Vec3>,
         }
         let mut parts = looks
             .iter()
@@ -1712,6 +1760,8 @@ impl<'a> Scene<'a> {
                 remap: HashMap::new(),
                 vertices: vec![],
                 indices: vec![],
+                points: vec![],
+                base_normals: vec![],
             })
             .collect::<Vec<_>>();
         let mut outline = Vec::new();
@@ -1813,14 +1863,70 @@ impl<'a> Scene<'a> {
                     part.remap.insert(key, known);
                     part.indices.push(known);
                     part.vertices.push(vertex);
+                    if !blend_keys.is_empty() {
+                        part.points.push(point);
+                        part.base_normals.push(normal);
+                    }
                 }
             }
         }
+        if !blend_keys.is_empty() {
+            let total_vertices: usize = parts.iter().map(|p| p.vertices.len()).sum();
+            source.check_morph_budget(blend_keys.len(), total_vertices)?;
+            source.register_morphs(item.node, blend_keys.iter().map(|k| (k.name.as_str(), 0.)))?;
+            self.blends.push(MeshBlend {
+                node: item.node,
+                skeleton: item.skeleton.as_ref().map(|p| p.as_str().to_string()),
+                animation: item.animation.clone(),
+                channels: blend_channels,
+            });
+        }
+        let sparse_maps: Vec<Option<HashMap<usize, usize>>> = blend_keys
+            .iter()
+            .map(|k| {
+                k.point_indices.as_ref().map(|ids| {
+                    ids.iter()
+                        .enumerate()
+                        .map(|(slot, &pt)| (pt, slot))
+                        .collect()
+                })
+            })
+            .collect();
         for (part, look) in parts.into_iter().zip(&looks) {
+            let targets = if !blend_keys.is_empty() && !part.indices.is_empty() {
+                let mut rows = Vec::with_capacity(blend_keys.len());
+                for (key, sparse) in blend_keys.iter().zip(&sparse_maps) {
+                    let mut row = Vec::with_capacity(part.vertices.len());
+                    for (&pt, &base_n) in part.points.iter().zip(&part.base_normals) {
+                        let slot = match sparse {
+                            Some(map) => map.get(&pt).copied(),
+                            None => Some(pt),
+                        };
+                        let mut d = RawDelta::default();
+                        if let Some(i) = slot {
+                            d.position = key.offsets[i];
+                            if let Some(n_offs) = &key.normal_offsets {
+                                let rest = base_n.normalize_or(Vec3::Y);
+                                let n_delta = if left { -n_offs[i] } else { n_offs[i] };
+                                let shaped = (base_n + n_delta).normalize_or(rest);
+                                d.normal = shaped - rest;
+                            }
+                        }
+                        row.push(d);
+                    }
+                    if key.normal_offsets.is_none() && normals.is_none() {
+                        morph::generate_normals(&part.vertices, &part.indices, &mut row);
+                    }
+                    rows.push(row);
+                }
+                rows
+            } else {
+                vec![]
+            };
             source.add(RawPiece {
                 tress: None,
                 vertices: part.vertices,
-                targets: vec![],
+                targets,
                 indices: part.indices,
                 node: Some(item.node),
                 skin,
@@ -1830,91 +1936,358 @@ impl<'a> Scene<'a> {
         Ok(())
     }
 
-    /// One `SkelAnimation` as a clip on the joints of one skeleton.
-    fn clip(&mut self, source: &mut Source, skeleton: &str, path: &sdf::Path) -> Result<()> {
-        let prim = self.prim(path)?;
-        let label = Self::label(&prim);
-        let joints = self
-            .read(&prim, "joints")?
+    fn read_blend_shapes(
+        &mut self,
+        source: &mut Source,
+        prim: &usd::Prim,
+        label: &str,
+        point_count: usize,
+    ) -> Result<(Vec<UsdBlendKey>, Vec<UsdBlendChannel>)> {
+        let shape_names = self
+            .read(prim, "skel:blendShapes")?
             .as_ref()
             .and_then(tokens)
             .unwrap_or_default();
-        ensure!(
-            joints.len() <= MAX_NODES,
-            "animation {label} has more than {MAX_NODES} joints"
-        );
-        let nodes = {
-            let skeleton = &self.skeletons[skeleton];
-            joints
-                .iter()
-                .map(|name| skeleton.names.get(name).map(|&j| skeleton.nodes[j]))
-                .collect::<Vec<_>>()
-        };
-        if nodes.iter().any(Option::is_none) {
-            source.warnings.insert(format!(
-                "Animation {label} names joints its skeleton lacks. Those tracks are omitted."
-            ));
+        let target_paths = prim
+            .relationship("skel:blendShapeTargets")
+            .targets()
+            .map_err(fail)?;
+        if shape_names.is_empty() && target_paths.is_empty() {
+            return Ok((vec![], vec![]));
         }
+        if self.settings["morphs"].as_bool() == Some(false) {
+            source
+                .warnings
+                .insert("Morphs disabled by settings. Geometry uses the base shape.".into());
+            return Ok((vec![], vec![]));
+        }
+        ensure!(
+            shape_names.len() == target_paths.len(),
+            "mesh {label} lists {} blendShapes but {} blendShapeTargets",
+            shape_names.len(),
+            target_paths.len()
+        );
+        ensure!(
+            shape_names.len() <= MAX_MORPH_TARGETS,
+            "mesh {label} lists more than {MAX_MORPH_TARGETS} blend shapes"
+        );
+        let limit = world::visual::MORPH_LIMIT as f64;
+        let mut keys = Vec::new();
+        let mut channels = Vec::new();
+        for (shape_name, target_path) in shape_names.into_iter().zip(target_paths) {
+            if source
+                .morph_keep
+                .as_ref()
+                .is_some_and(|keep| !keep.contains(&shape_name))
+            {
+                continue;
+            }
+            let bs = self.prim(&target_path)?;
+            let bs_label = Self::label(&bs);
+            ensure!(
+                self.kind(&bs)? == "BlendShape",
+                "mesh {label} blendShapeTarget {bs_label} is not a BlendShape prim"
+            );
+            let point_indices = match self.read(&bs, "pointIndices")?.as_ref().and_then(ints) {
+                Some(raw) => {
+                    ensure!(
+                        raw.len() <= point_count,
+                        "blend shape {bs_label} has more pointIndices than mesh points"
+                    );
+                    let mut out = Vec::with_capacity(raw.len());
+                    for idx in raw {
+                        ensure!(
+                            idx >= 0 && (idx as usize) < point_count,
+                            "blend shape {bs_label} has a pointIndex outside the mesh"
+                        );
+                        out.push(idx as usize);
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let expected = point_indices.as_ref().map_or(point_count, Vec::len);
+            let offsets = self
+                .read(&bs, "offsets")?
+                .as_ref()
+                .and_then(triples)
+                .with_context(|| format!("blend shape {bs_label} is missing offsets"))?;
+            ensure!(
+                offsets.len() == expected,
+                "blend shape {bs_label} has {} offsets, expected {expected}",
+                offsets.len()
+            );
+            ensure!(
+                offsets
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs().max_element() <= 1e10),
+                "blend shape {bs_label} has nonfinite or out-of-range offsets"
+            );
+            let normal_offsets = match self.read(&bs, "normalOffsets")? {
+                Some(v) => {
+                    let list = triples(&v).with_context(|| {
+                        format!("blend shape {bs_label} has invalid normalOffsets")
+                    })?;
+                    ensure!(
+                        list.len() == expected,
+                        "blend shape {bs_label} has {} normalOffsets, expected {expected}",
+                        list.len()
+                    );
+                    ensure!(
+                        list.iter()
+                            .all(|n| n.is_finite() && n.abs().max_element() <= 1e6),
+                        "blend shape {bs_label} has nonfinite normalOffsets"
+                    );
+                    Some(list)
+                }
+                None => None,
+            };
+            let mut channel_keys = Vec::new();
+            let mut inbetweens = bs
+                .authored_attributes_in_namespace("inbetweens")
+                .map_err(fail)?;
+            inbetweens.sort_by(|a, b| a.name().cmp(b.name()));
+            for attr in inbetweens {
+                let attr_name = attr.name();
+                if attr_name.ends_with(":normalOffsets") {
+                    continue;
+                }
+                let Some(sub) = attr_name.strip_prefix("inbetweens:") else {
+                    continue;
+                };
+                if sub.is_empty() || sub.contains(':') {
+                    continue;
+                }
+                let weight = attr
+                    .metadata::<vt::Value>("weight")
+                    .map_err(fail)?
+                    .as_ref()
+                    .and_then(number)
+                    .with_context(|| {
+                        format!("blend shape {bs_label} inbetween {sub} is missing weight metadata")
+                    })?;
+                ensure!(
+                    weight.is_finite()
+                        && weight != 0.
+                        && (weight - 1.).abs() > 1e-6
+                        && (-limit..=limit).contains(&weight),
+                    "blend shape {bs_label} inbetween {sub} has an invalid weight"
+                );
+                let inb_offsets = self
+                    .read(&bs, attr_name)?
+                    .as_ref()
+                    .and_then(triples)
+                    .with_context(|| {
+                        format!("blend shape {bs_label} inbetween {sub} is missing offsets")
+                    })?;
+                ensure!(
+                    inb_offsets.len() == expected,
+                    "blend shape {bs_label} inbetween {sub} has {} offsets, expected {expected}",
+                    inb_offsets.len()
+                );
+                ensure!(
+                    inb_offsets
+                        .iter()
+                        .all(|v| v.is_finite() && v.abs().max_element() <= 1e10),
+                    "blend shape {bs_label} inbetween {sub} has nonfinite offsets"
+                );
+                let inb_normals = match self.read(&bs, &format!("{attr_name}:normalOffsets"))? {
+                    Some(v) => {
+                        let list = triples(&v).with_context(|| {
+                            format!(
+                                "blend shape {bs_label} inbetween {sub} has invalid normalOffsets"
+                            )
+                        })?;
+                        ensure!(
+                            list.len() == expected,
+                            "blend shape {bs_label} inbetween {sub} has {} normalOffsets, expected {expected}",
+                            list.len()
+                        );
+                        ensure!(
+                            list.iter()
+                                .all(|n| n.is_finite() && n.abs().max_element() <= 1e6),
+                            "blend shape {bs_label} inbetween {sub} has nonfinite normalOffsets"
+                        );
+                        Some(list)
+                    }
+                    None => None,
+                };
+                channel_keys.push(UsdBlendKey {
+                    name: format!("{shape_name}:{sub}"),
+                    weight,
+                    point_indices: point_indices.clone(),
+                    offsets: inb_offsets,
+                    normal_offsets: inb_normals,
+                });
+            }
+            channel_keys.push(UsdBlendKey {
+                name: shape_name.clone(),
+                weight: 1.0,
+                point_indices,
+                offsets,
+                normal_offsets,
+            });
+            channel_keys.sort_by(|a, b| a.weight.total_cmp(&b.weight));
+            for pair in channel_keys.windows(2) {
+                ensure!(
+                    pair[1].weight - pair[0].weight > 1e-6,
+                    "blend shape {bs_label} has duplicate inbetween weights"
+                );
+            }
+            let thresholds = channel_keys.iter().map(|k| k.weight).collect();
+            channels.push(UsdBlendChannel {
+                name: shape_name,
+                thresholds,
+            });
+            keys.extend(channel_keys);
+            ensure!(
+                keys.len() <= MAX_MORPH_TARGETS,
+                "mesh {label} exceeds {MAX_MORPH_TARGETS} blend shape targets"
+            );
+        }
+        Ok((keys, channels))
+    }
+
+    /// One `SkelAnimation` as a clip on the joints and/or blend shapes it drives.
+    fn clip(
+        &mut self,
+        source: &mut Source,
+        skeleton: Option<&str>,
+        path: &sdf::Path,
+    ) -> Result<()> {
+        let prim = self.prim(path)?;
+        let label = Self::label(&prim);
         let rate = Some(self.stage.time_codes_per_second())
             .filter(|rate| rate.is_finite() && *rate > 0.)
             .unwrap_or(24.);
         type Track = Vec<(f64, Vec<[f32; 4]>)>;
         let mut tracks = Vec::<(Path, Track)>::new();
-        for (name, target) in [
-            ("translations", Path::Translation),
-            ("rotations", Path::Rotation),
-            ("scales", Path::Scale),
-        ] {
-            let attribute = prim.attribute(name);
-            let mut samples = attribute.time_samples().map_err(fail)?.unwrap_or_default();
-            if samples.is_empty() {
-                match attribute.get::<vt::Value>().map_err(fail)? {
-                    Some(value) => samples.push((f64::NAN, value)),
-                    None => continue,
+        let mut nodes = Vec::new();
+        if let Some(skeleton) = skeleton {
+            let joints = self
+                .read(&prim, "joints")?
+                .as_ref()
+                .and_then(tokens)
+                .unwrap_or_default();
+            ensure!(
+                joints.len() <= MAX_NODES,
+                "animation {label} has more than {MAX_NODES} joints"
+            );
+            nodes = {
+                let skeleton = &self.skeletons[skeleton];
+                joints
+                    .iter()
+                    .map(|name| skeleton.names.get(name).map(|&j| skeleton.nodes[j]))
+                    .collect::<Vec<_>>()
+            };
+            if nodes.iter().any(Option::is_none) {
+                source.warnings.insert(format!(
+                    "Animation {label} names joints its skeleton lacks. Those tracks are omitted."
+                ));
+            }
+            for (name, target) in [
+                ("translations", Path::Translation),
+                ("rotations", Path::Rotation),
+                ("scales", Path::Scale),
+            ] {
+                let attribute = prim.attribute(name);
+                let mut samples = attribute.time_samples().map_err(fail)?.unwrap_or_default();
+                if samples.is_empty() {
+                    match attribute.get::<vt::Value>().map_err(fail)? {
+                        Some(value) => samples.push((f64::NAN, value)),
+                        None => continue,
+                    }
+                }
+                let mut track = Track::with_capacity(samples.len());
+                for (time, value) in &samples {
+                    if matches!(value, vt::Value::ValueBlock) {
+                        continue;
+                    }
+                    let values = if target == Path::Rotation {
+                        rotations(value)
+                            .map(|list| {
+                                list.into_iter()
+                                    .map(|q| {
+                                        let q = Quat::from_array(q);
+                                        (q.is_finite() && q.length() > 1e-4)
+                                            .then(|| q.normalize().to_array())
+                                    })
+                                    .collect::<Option<Vec<_>>>()
+                                    .with_context(|| {
+                                        format!(
+                                            "animation {label} has a zero or nonfinite rotation"
+                                        )
+                                    })
+                            })
+                            .transpose()?
+                    } else {
+                        triples(value)
+                            .map(|list| list.into_iter().map(|v| v.extend(0.).to_array()).collect())
+                    };
+                    let values = values
+                        .filter(|list: &Vec<[f32; 4]>| list.len() == joints.len())
+                        .with_context(|| {
+                            format!(
+                                "animation {label} has {name} that do not match its {} joints",
+                                joints.len()
+                            )
+                        })?;
+                    track.push((*time, values));
+                }
+                if !track.is_empty() {
+                    tracks.push((target, track));
                 }
             }
-            let mut track = Track::with_capacity(samples.len());
+        }
+        // Optional animated blend shape weights.
+        let anim_shapes = self
+            .read(&prim, "blendShapes")?
+            .as_ref()
+            .and_then(tokens)
+            .unwrap_or_default();
+        let mut weight_track = Vec::<(f64, Vec<f32>)>::new();
+        if !anim_shapes.is_empty() {
+            ensure!(
+                anim_shapes.len() <= MAX_MORPH_ROWS,
+                "animation {label} lists too many blendShapes"
+            );
+            let attr = prim.attribute("blendShapeWeights");
+            let mut samples = attr.time_samples().map_err(fail)?.unwrap_or_default();
+            if samples.is_empty() {
+                if let Some(value) = attr.get::<vt::Value>().map_err(fail)? {
+                    samples.push((f64::NAN, value));
+                }
+            }
+            let limit = world::visual::MORPH_LIMIT;
             for (time, value) in &samples {
                 if matches!(value, vt::Value::ValueBlock) {
                     continue;
                 }
-                let values = if target == Path::Rotation {
-                    rotations(value)
-                        .map(|list| {
-                            list.into_iter()
-                                .map(|q| {
-                                    let q = Quat::from_array(q);
-                                    (q.is_finite() && q.length() > 1e-4)
-                                        .then(|| q.normalize().to_array())
-                                })
-                                .collect::<Option<Vec<_>>>()
-                                .with_context(|| {
-                                    format!("animation {label} has a zero or nonfinite rotation")
-                                })
-                        })
-                        .transpose()?
-                } else {
-                    triples(value)
-                        .map(|list| list.into_iter().map(|v| v.extend(0.).to_array()).collect())
-                };
-                let values = values
-                    .filter(|list: &Vec<[f32; 4]>| list.len() == joints.len())
+                let list = floats(value)
+                    .filter(|v| v.len() == anim_shapes.len())
                     .with_context(|| {
                         format!(
-                            "animation {label} has {name} that do not match its {} joints",
-                            joints.len()
+                            "animation {label} has blendShapeWeights that do not match its {} blendShapes",
+                            anim_shapes.len()
                         )
                     })?;
-                track.push((*time, values));
-            }
-            if !track.is_empty() {
-                tracks.push((target, track));
+                ensure!(
+                    list.iter().all(|w| (-limit..=limit).contains(w)),
+                    "animation {label} has an invalid or out-of-range blendShapeWeight"
+                );
+                weight_track.push((*time, list));
             }
         }
         // Clip time starts at the stage start, or at the first sample.
         let first = tracks
             .iter()
             .filter_map(|(_, track)| track.first().map(|s| s.0).filter(|t| t.is_finite()))
+            .chain(
+                weight_track
+                    .first()
+                    .map(|s| s.0)
+                    .filter(|t| t.is_finite()),
+            )
             .fold(f64::INFINITY, f64::min);
         let origin = if self.stage.has_authored_time_code_range() {
             self.stage.start_time_code()
@@ -1958,6 +2331,119 @@ impl<'a> Scene<'a> {
                             (time, values[j])
                         }),
                 )?;
+            }
+        }
+        if !weight_track.is_empty() {
+            let mut shape_index = BTreeMap::new();
+            for (idx, name) in anim_shapes.iter().enumerate() {
+                shape_index.entry(name.as_str()).or_insert(idx);
+            }
+            let mut raw_samples: Vec<(f32, &Vec<f32>)> = Vec::with_capacity(weight_track.len());
+            for (tc, vals) in &weight_track {
+                let t = if tc.is_finite() {
+                    (((tc - origin) / rate) as f32).max(0.)
+                } else {
+                    0.
+                };
+                ensure!(
+                    t.is_finite() && (0.0..=86_400.).contains(&t),
+                    "animation {label} has an invalid blendShapeWeights time"
+                );
+                if raw_samples.last().is_some_and(|(prev, _)| *prev == t) {
+                    raw_samples.pop();
+                }
+                raw_samples.push((t, vals));
+            }
+            let eval_raw = |time: f32, slot: usize| -> f64 {
+                let i = raw_samples.partition_point(|(t, _)| *t <= time);
+                if i == 0 {
+                    return raw_samples[0].1[slot] as f64;
+                }
+                if i >= raw_samples.len() {
+                    return raw_samples[raw_samples.len() - 1].1[slot] as f64;
+                }
+                let (t0, v0) = (raw_samples[i - 1].0, raw_samples[i - 1].1[slot] as f64);
+                let (t1, v1) = (raw_samples[i].0, raw_samples[i].1[slot] as f64);
+                let dt = (t1 - t0) as f64;
+                if dt <= 1e-9 {
+                    v1
+                } else {
+                    v0 + (v1 - v0) * ((time - t0) as f64 / dt).clamp(0., 1.)
+                }
+            };
+            let limit = world::visual::MORPH_LIMIT;
+            for blend in &self.blends {
+                let matches = blend.animation.as_ref() == Some(path)
+                    || (blend.animation.is_none()
+                        && skeleton.is_some()
+                        && blend.skeleton.as_deref() == skeleton);
+                if !matches {
+                    continue;
+                }
+                let Some(rest) = source.rig.morphs.get(&blend.node) else {
+                    continue;
+                };
+                let width = rest.len();
+                let mapped: Vec<Option<usize>> = blend
+                    .channels
+                    .iter()
+                    .map(|ch| shape_index.get(ch.name.as_str()).copied())
+                    .collect();
+                if mapped.iter().all(Option::is_none) {
+                    continue;
+                }
+                let mut times: Vec<f32> = raw_samples.iter().map(|(t, _)| *t).collect();
+                let mut crossings = Vec::new();
+                for (ch, &slot) in blend.channels.iter().zip(&mapped) {
+                    let (Some(slot), true) = (slot, ch.thresholds.len() >= 2) else {
+                        continue;
+                    };
+                    for ab in raw_samples.windows(2) {
+                        let (t0, w0) = (ab[0].0, ab[0].1[slot] as f64);
+                        let (t1, w1) = (ab[1].0, ab[1].1[slot] as f64);
+                        for &k in ch.thresholds.iter().chain(std::iter::once(&0.)) {
+                            if w0.min(w1) < k && k < w0.max(w1) {
+                                crossings
+                                    .push(t0 + (t1 - t0) * ((k - w0) / (w1 - w0)) as f32);
+                                ensure!(
+                                    crossings.len() <= MAX_KEYS,
+                                    "too many progressive USD blend shape crossings"
+                                );
+                            }
+                        }
+                    }
+                }
+                if !crossings.is_empty() {
+                    times.extend(crossings);
+                    times.sort_by(f32::total_cmp);
+                    times.dedup();
+                }
+                let sample_count = source.weight_budget(blend.node, times.len(), Curve::Linear)?;
+                let mut values = vec![0.; sample_count];
+                for (&time, row) in times.iter().zip(values.chunks_exact_mut(width)) {
+                    let mut offset = 0;
+                    for (ch, &slot) in blend.channels.iter().zip(&mapped) {
+                        let end = offset + ch.thresholds.len();
+                        if let Some(slot) = slot {
+                            let w = eval_raw(time, slot);
+                            effective_progressive(&ch.thresholds, w, &mut row[offset..end]);
+                            ensure!(
+                                row[offset..end]
+                                    .iter()
+                                    .all(|v| (-limit..=limit).contains(v)),
+                                "animation {label} produces an out-of-range progressive morph weight"
+                            );
+                        }
+                        offset = end;
+                    }
+                }
+                if values
+                    .chunks_exact(width)
+                    .all(|r| r.iter().zip(rest).all(|(&v, t)| v == t.weight))
+                {
+                    continue;
+                }
+                source.weight_track(&mut clip, blend.node, Curve::Linear, &times, &values)?;
             }
         }
         if !clip.channels.is_empty() {
@@ -2014,6 +2500,7 @@ impl Source {
             items: vec![],
             rigs: vec![],
             skeletons: BTreeMap::new(),
+            blends: vec![],
             skins: BTreeMap::new(),
             looks: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -2031,14 +2518,31 @@ impl Source {
         for item in &items {
             scene.mesh(self, item)?;
         }
-        // Skeletal animation: one clip per skeleton and animation source.
-        let mut pairs = Vec::new();
+        // Skeletal & blend-shape animation: one clip per (skeleton, animationSource).
+        let mut pairs: Vec<(Option<String>, sdf::Path)> = Vec::new();
+        let mut seen_pairs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
         for (path, _, animation) in &rigs {
             if let Some(animation) = animation {
                 let prim = scene.prim(animation)?;
                 if scene.kind(&prim)? == "SkelAnimation" {
-                    pairs.push((path.as_str().to_string(), animation.clone()));
+                    let skel = Some(path.as_str().to_string());
+                    if seen_pairs.insert((skel.clone(), animation.as_str().to_string())) {
+                        pairs.push((skel, animation.clone()));
+                    }
                 }
+            }
+        }
+        let blend_anims: Vec<(Option<String>, sdf::Path)> = scene
+            .blends
+            .iter()
+            .filter_map(|b| Some((b.skeleton.clone(), b.animation.clone()?)))
+            .collect();
+        for (skel, animation) in blend_anims {
+            let prim = scene.prim(&animation)?;
+            if scene.kind(&prim)? == "SkelAnimation"
+                && seen_pairs.insert((skel.clone(), animation.as_str().to_string()))
+            {
+                pairs.push((skel, animation));
             }
         }
         let labels = pairs
@@ -2048,7 +2552,7 @@ impl Source {
         let selected = Source::select_clips(settings, labels.iter().map(String::as_str))?;
         for ((skeleton, animation), chosen) in pairs.iter().zip(selected) {
             if chosen {
-                scene.clip(self, skeleton, animation)?;
+                scene.clip(self, skeleton.as_deref(), animation)?;
             }
         }
         // Composition is lazy, so its problems are known only now.

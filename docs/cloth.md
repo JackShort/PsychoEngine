@@ -72,13 +72,7 @@ Inspect `quality` for the fixed step, projection count, number of pins, peak axi
 
 ## Measurement on a private body
 
-The [authoring test](../tests/model_drape.py) requires a prepared +Z biped with `spine_03` and `walk_inplace`. It reads the local asset and prepares a fresh private fixture without an acquisition or export. It checks the public Psychoscript call, probes the actual posed triangles to set collar depth, compares preview and publication, and records native checkpoints. The [browser test](../tests/model-drape.mjs) reads the built WebGPU player.
-
-```sh
-python3 tests/model_drape.py --prepared "$PREPARED_BODY" --out target/drape-proof
-node tests/model-drape.mjs target/drape-proof
-node tests/model-drape.mjs target/drape-proof --compact
-```
+The authoring test requires a prepared +Z biped with `spine_03` and `walk_inplace`. It reads the local asset and prepares a fresh private fixture without an acquisition or export. It checks the public Psychoscript call, probes the actual posed triangles to set collar depth, compares preview and publication, and records native checkpoints. The browser test reads the built WebGPU player.
 
 In a local run on the licensed walking character, an initial 117 mm collar offset had 64 intersecting garment triangles at bind. Probing outward found clear samples at 165 mm. The final offset included a 4 mm allowance. The 513-vertex panel had 2,799 constraints and used 660 steps. At 80 phase checks the largest stretch was 2.34%, compression 2.95% and seam error below 0.000001 m. The prepared panel occupied 319,427 bytes before packaging.
 
@@ -88,12 +82,8 @@ At seven matched walking poses with and without the flutter layer, there were ze
 
 Crowd capes and fitted saddle cloths use a separate low-cost path. The same metric patterns generate folds and differentiate the surface. Two weighted pose rows per garment respond to gait, travel, direction and wind, leaving the collar or belt fixed. The existing skin palettes carry these rows through the main, shadow, visibility and previous-pose paths. The stock materials reuse the installed cotton and leather when available. Camera cuts and replays need no extra simulation history.
 
-Run [the matched camera test](../tests/model-cloth.mjs) twice against the same private battle content, choosing the previous and candidate `--client` directories. Pass `--compact=true` to test the other profile.
+Run the matched camera test twice against the same private battle content, choosing the previous and candidate `--client` directories. Pass `--compact=true` to test the other profile.
 
-```sh
-node tests/model-cloth.mjs --root=target --content=demo --client=client --out=target/cloth-study
-```
-
-At tick 193 on a staged Four Banners build, the previous and candidate clients had the same gameplay digest, actor IDs, 200 soldiers, 40 mounts, eight vehicles, 272 palettes and 1,679,872 palette bytes. The overview used five actor draws and 202,960 triangles in each. The close rear view kept 14 draws and increased submitted triangles from 1,090,025 to 1,094,373. Reported geometry memory increased 6,008 bytes. The standard rear visible cape's unit normal spread rose from 0.178 to 0.474. The saddle blanket stayed visible in both cameras, wind changed the hem and the rider's seat, stirrup and rein errors remained zero. A jittered [motion sweep](../tests/motion-sweep.mjs) on staged content also passed its roster, contact, temporal and replay assertions with 13,739 hoof and 40,483 boot samples.
+At tick 193 on a staged Four Banners build, the previous and candidate clients had the same gameplay digest, actor IDs, 200 soldiers, 40 mounts, eight vehicles, 272 palettes and 1,679,872 palette bytes. The overview used five actor draws and 202,960 triangles in each. The close rear view kept 14 draws and increased submitted triangles from 1,090,025 to 1,094,373. Reported geometry memory increased 6,008 bytes. The standard rear visible cape's unit normal spread rose from 0.178 to 0.474. The saddle blanket stayed visible in both cameras, wind changed the hem and the rider's seat, stirrup and rein errors remained zero. A jittered motion sweep on staged content also passed its roster, contact, temporal and replay assertions with 13,739 hoof and 40,483 boot samples.
 
 The stock changes require no new downloads or asset pages. The tested candidate's Brotli-compressed Wasm was 33,770 bytes larger than the reference, including concurrent engine changes. These counters describe the sampled builds. Use the release startup and frame benchmark for timing qualification.

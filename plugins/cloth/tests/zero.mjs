@@ -2,7 +2,7 @@ import {readFile,writeFile} from "node:fs/promises"
 import {pathToFileURL} from "node:url"
 import assert from "node:assert/strict"
 import path from "node:path"
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const dir=path.resolve(process.argv[2])
 const app=JSON.parse(await readFile(path.join(dir,"baked.json")))
 const client="app-"+app.build

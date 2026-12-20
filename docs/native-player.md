@@ -210,19 +210,19 @@ The same thing by hand, for an exported game:
 
 **A played session.** In a scripted window run, a `record` step writes the inputs so far with the digest they led to. Feeding that recording back as an inline route, with `expect.digest` set to the window's digest, shows that a headless run given only the window's inputs reaches the same state.
 
-**The test.** `tests/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured. Last, it plays a positional continuous voice under `graphMix.spatial` and checks its pitch in the captured mix.
+**The test.** `tests/e2e/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured. Last, it plays a positional continuous voice under `graphMix.spatial` and checks its pitch in the captured mix.
 
-`tests/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
+`tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
-`tests/desktop_stream.py` does the same for the 4,096-cell world of `tests/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays.
+`tests/e2e/desktop_stream.py` does the same for the 4,096-cell world of `tests/e2e/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays.
 
 ```sh
-./scripts/with-env python3 -B tests/desktop_stream.py --engine target/release/engine --client target/client
+./scripts/with-env python3 -B tests/e2e/desktop_stream.py --engine target/release/engine --client target/client
 ```
 
 ```sh
-./scripts/with-env python3 -B tests/desktop_player.py --client target/client
-./scripts/with-env python3 -B tests/desktop_player.py --client target/client --browser
+./scripts/with-env python3 -B tests/e2e/desktop_player.py --client target/client
+./scripts/with-env python3 -B tests/e2e/desktop_player.py --client target/client --browser
 ```
 
 `--browser` adds the Chromium runner to the route comparison. `DESKTOP_WINDOW=0` skips the part that opens a window, for a machine without a display. `DESKTOP_PLAYER` names another player binary and `DESKTOP_PROOF` a file for the JSON report.

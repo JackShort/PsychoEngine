@@ -84,9 +84,15 @@ fn describe(name: &str, compiled: &Compiled, clips: Option<&Motion>) -> Value {
             row
         })
         .collect();
+    let inertialize_transitions = graph
+        .transitions
+        .iter()
+        .filter(|t| t.mode == world::visual::TransitionMode::Inertialize)
+        .count();
     let mut row = json!({"id":name,"entry":graph.entry,"parameters":graph.parameters,
         "states":states,"blends":graph.blends,"events":graph.events,
-        "transitions":graph.transitions.len(),"clips":compiled.clips(),
+        "transitions":graph.transitions.len(),"inertializeTransitions":inertialize_transitions,
+        "clips":compiled.clips(),
         "digest":world::fingerprint(graph)});
     if let Some(clips) = clips {
         let missing: Vec<&str> = compiled
@@ -211,6 +217,14 @@ mod tests {
 
         let again = edit(&mut p, "animation.set", &request).unwrap();
         assert!(again["previous"].is_string());
+        // Inertialization transition mode validates and is reported in describe.
+        let mut inert = request.clone();
+        inert["value"]["transitions"][0]["mode"] = json!("inertialize");
+        let res = edit(&mut p, "animation.set", &inert).unwrap();
+        assert_eq!(res["graph"]["inertializeTransitions"], 1);
+        inert["value"]["transitions"][0]["mode"] = json!("snap");
+        assert!(edit(&mut p, "animation.set", &inert).is_err());
+
         let removed = edit(&mut p, "animation.remove", &json!({"id":"hero"})).unwrap();
         assert_eq!(removed["graphs"], 0);
         assert!(edit(&mut p, "animation.remove", &json!({"id":"hero"})).is_err());

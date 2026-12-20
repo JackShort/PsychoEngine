@@ -1,6 +1,6 @@
 // Repeat one fixed-tick HDR frame with all diagnostic lights overridden to
 // empty, then allow the lamps stream. No scene, camera or time input changes.
-import {fixture} from "../../../tests/harness.mjs"
+import {fixture} from "../../../tests/runtime/harness.mjs"
 import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {resolve,join} from "node:path"
 import assert from "node:assert/strict"

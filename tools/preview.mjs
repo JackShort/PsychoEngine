@@ -6,7 +6,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import {createHash} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
-import {initFixture,listenLocal,openGPU} from '../tests/harness.mjs'
+import {initFixture,listenLocal,openGPU} from '../tests/runtime/harness.mjs'
 
 const dir=process.argv[2], channel=path.basename(dir)
 const engineRoot=fileURLToPath(new URL('..',import.meta.url))
@@ -82,7 +82,7 @@ async function loadScene(q){
       if(!url.startsWith(prefix))return route.abort()
       const name=url.slice(prefix.length)
       if(name==='mix.mjs'){
-        return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'tests/cinema-mix.mjs')),contentType:'text/javascript'})
+        return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'tests/runtime/cinema-mix.mjs')),contentType:'text/javascript'})
       }
       if(name==='manifest.json'){
         return route.fulfill({body:manifest,contentType:'application/json'})

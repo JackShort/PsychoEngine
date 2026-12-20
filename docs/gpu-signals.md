@@ -51,12 +51,7 @@ A graph’s `plugin.inspect` estimate exposes `normalBytesPerPixel`, `idBytesPer
 
 ## Reproduce
 
-The [public fixture](../tests/gpu-signals.py) builds the same scene with every subset of the three optional inputs. A compute pass records eight locations in its own buffer. A separate post pass turns the signals into a scene-linear color. [Browser assertions](../tests/gpu-signals.mjs) compare those values with the engine's own independent signed-normal, object ID and material ID views, inspect actual stage reads and writes, and repeat from another camera.
-
-```sh
-python3 -B tests/gpu-signals.py target/opaque-check --browser
-python3 -B tests/gpu-live.py target/opaque-check
-```
+The public fixture builds the same scene with every subset of the three optional inputs. A compute pass records eight locations in its own buffer. A separate post pass turns the signals into a scene-linear color. Browser assertions compare those values with the engine's own independent signed-normal, object ID and material ID views, inspect actual stage reads and writes, and repeat from another camera.
 
 ### Measured result
 

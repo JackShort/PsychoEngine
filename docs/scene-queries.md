@@ -61,12 +61,11 @@ From the engine directory, use a native host, trace executable and exported clie
 ```sh
 cargo build --locked -p engine --bin engine
 cargo build --locked -p world --features compiler --example trace
-python3 -B tests/navigation_sdk.py --client target/client
 ```
 
 [The authoring program](../tests/fixtures/navigation_sdk.psy) runs through `script.run` on a blank project. It links an irregular collision mesh and a landing with a moving platform. A sensor closes a gate. The bound controller waits until its saved route, ray, sphere sweep and speculative capsule motion agree about the obstruction. The world receives the behavior's verification message, reopens the gate and rechecks the route.
 
-[The test](../tests/navigation_sdk.py) inspects committed navigation through MCP, restores native checkpoints on the platform and at the gate, then compares every native and exported Wasm ledger. [The player check](../tests/navigation_sdk.mjs) replays both saves and seeks across the route. The player runs in Node without rendering.
+The test inspects committed navigation through MCP, restores native checkpoints on the platform and at the gate, then compares every native and exported Wasm ledger. The player check replays both saves and seeks across the route. The player runs in Node without rendering.
 
 In the 360-tick fixture the courier climbed 0.60 m with a short downhill section. It spent 57 ticks riding and missed support on zero ticks. The sensor fired at tick 225, the obstructed route appeared on tick 226, the route cleared on tick 252 and arrival was observed on tick 356.
 

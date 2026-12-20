@@ -112,8 +112,7 @@ The controlled interruption test ran the actual Wasm bank and worklet at 44.1, 4
 
 ```sh
 cargo test -p world audio::
-python3 -B tests/continuous-audio.py --engine target/release/engine --client target/client --browser
-python3 -B tests/audio.py --engine target/release/engine --client target/client --browser
+python3 -B tests/plugins/audio.py --engine target/release/engine --client target/client --browser
 ```
 
 **Verified 2026-12-16.** The release 179 fixture installed a data-only DSP plugin through the public API. It checked denial without grants, replayed two ramps and a named start and stop, and recovered the exact suffix starting at tick 20. The 48,800 native PCM frames and browser Wasm PCM had the same SHA-256. Rendering 127-frame packets and mixing the same source in the offline film adapter produced zero maximum absolute difference in both comparisons. The muted 44.1 kHz live worklet measured a 0.343 peak, one edit, one stop, no pending or late commands and no dropped voices. Physical speaker output remains unmeasured.

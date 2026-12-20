@@ -54,7 +54,7 @@ def parity(p):
     root=next(p.dist.rglob("world.json")).parent
     env=dict(p.env,TRACE=str(SDK/"target/debug/examples/trace"),CLIENT=str(root))
     baseline=json.loads(rec.read_text())
-    native=subprocess.run(["node",SDK/"tests/trace.mjs",root,rec],
+    native=subprocess.run(["node",SDK/"tests/plugins/trace.mjs",root,rec],
         text=True,env=env,capture_output=True,timeout=480)
     assert native.returncode==0,native.stderr[-2000:]
     assert baseline["digest"] in native.stdout,native.stdout

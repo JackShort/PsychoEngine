@@ -6,7 +6,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import os from 'node:os'
 import {createHash} from 'node:crypto'
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const root=resolve(process.argv[2]),advance=Number(process.argv[3]||3)
 const target=resolve(root,'gpu-'+advance+'.json')
 const src=JSON.parse(await readFile(resolve(root,'native.json')))

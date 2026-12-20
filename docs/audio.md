@@ -144,5 +144,5 @@ For embedded clients, instantiate `world::audio::Bank` in Rust or `new SoundBank
 
 ## Checks
 
-Run `cargo test --locked -p world --features compiler --lib audio` and `cargo test --locked -p engine --lib audio`. The first includes the spatial models, a determinism check and a measured two-room scene under `audio::acoustics`. With a built engine, trace example and web client, `python3 -B tests/audio.py --client target/client --browser` authors this example through public commands. It checks graph rejection and transaction rollback, sample capture, replay isolation, native/Wasm parity, worker playback, a local WAV, a moving film listener, exact seek, room decay and late or oversubscribed cues. The browser runs muted.
+Run `cargo test --locked -p world --features compiler --lib audio` and `cargo test --locked -p engine --lib audio`. The first includes the spatial models, a determinism check and a measured two-room scene under `audio::acoustics`. With a built engine, trace example and web client, `python3 -B tests/plugins/audio.py --client target/client --browser` authors this example through public commands. It checks graph rejection and transaction rollback, sample capture, replay isolation, native/Wasm parity, worker playback, a local WAV, a moving film listener, exact seek, room decay and late or oversubscribed cues. The browser runs muted.
 

@@ -7,7 +7,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createRequire} from 'node:module'
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?resolve(process.env.NODE_LIB,'pngjs'):'pngjs')
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const folder=resolve(process.argv[2])
 const record=JSON.parse(await readFile(resolve(folder,'route.json')))
 const client='app-'+record.build,root=resolve(folder,record.build)

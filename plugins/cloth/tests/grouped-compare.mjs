@@ -70,7 +70,7 @@ async function paired(){
  console.log("Paired CPU",report.directMs.p50,report.groupedMs.p50,report.pairedDeltaMs.p50,report.cheaper)
 }
 async function graphical(){
- const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+ const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
  const selected=reference.placements.find(row=>row.kind==="horse").partner
  const actor=reference.placements.find(row=>row.entity===selected)
  const report={scope:"Read actual WebGPU buffers at submitted views of the animated controller",receipts,profiles:{}}

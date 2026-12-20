@@ -170,7 +170,7 @@ pub static INDEX: LazyLock<Vec<Value>>=LazyLock::new(||{
     recipe["sourceDigest"]=json!(world::fingerprint(&(DOOR,CHECK)));
     recipe["expected"]=json!({"pass":true,"tick":10,"reach":{"tick":10,"value":3}});
     recipe["related"]=json!(["component.Body","hook.onTrigger","rule.physics.invalid","run.until","run.measure"]);
-    recipe["verification"]=json!({"suite":"tests/reference.py","recheck":"Run both sources on a fresh blank revision after a schema or runtime change."});
+    recipe["verification"]=json!({"suite":"tests/e2e/reference.py","recheck":"Run both sources on a fresh blank revision after a schema or runtime change."});
     entries.push(recipe);
     entries
 });

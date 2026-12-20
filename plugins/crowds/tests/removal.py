@@ -12,7 +12,7 @@ def empty(p):
 
 def bare(p,revision):
     # Public SDK fixtures supply a procedural character and a real navigation challenge.
-    sys.path.insert(0,str(Path(environ['ENGINE_HOME'])/"tests"))
+    sys.path.insert(0,str(Path(environ['ENGINE_HOME'])/"tests/plugins"))
     from engine_fixture import sample
     from model_locomotion import robot
     prepared=p.call("models.prepare",base=revision,requestKey="robot",**robot())

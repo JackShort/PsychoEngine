@@ -2,7 +2,7 @@
 
 A project defines its controls, components, events, behavior bindings and visual interface. The Rust runtime validates write requests and advances fixed ticks at 60 Hz. The authoring VM submits async tool calls. A gameplay module returns synchronous handlers. Its only persistent data is engine-owned state, references, timers, inputs, messages, components and random streams.
 
-See [shared libraries](libraries.md) for reusable gameplay functions and the inventory, ability, dialogue and quest kit.
+See [shared libraries](libraries.md) for reusable gameplay functions and the inventory, ability, dialogue and quest kit, and [Composable Scene Graph](scene-graph.md) for nested multi-entity prefabs, hierarchy traversal, `sendUp`/`sendDown` events, and uniform subtree simulation.
 
 ## Build a working example
 
@@ -10,7 +10,7 @@ Run these from the engine directory after building the CLI and Wasm player. Choo
 
 ```sh
 python3 scripts/author.py tests/fixtures/echo.psy --out target/example-echo --browser
-python3 tests/sdk.py --folder target/gate-12
+python3 tests/e2e/sdk.py --folder target/gate-12
 ```
 
 The [project](../tests/fixtures/echo.psy) binds one pressure-plate behavior to two pads. Its [game script](../tests/fixtures/echo.game.psy) records motion, allocates a copy and sends it the path. A [rewind behavior](../tests/fixtures/echo.modules/rewind.psy) consumes positions in reverse, holds for a configurable duration and expires. The [interface](../tests/fixtures/echo.ui/game.jsx) shows the remaining time and the state of each pad. The project's scripts own the rule for opening the gate. Hold Space, move right with D, stop on the far switch and release Space.
@@ -73,6 +73,15 @@ Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the settin
 - Change an actor's animation through the Animation or presentation data, respond to markers, and use `c.sound(cue, options)` for timestamped playback. `c.emitSound` supplies NPC hearing. The simulation never needs permission to open an audio device.
 - A reload may supply `migrate(state, fromVersion, version)` and `onReload(c)`. Migrations must be pure. A failed migration leaves the active simulation and input ledger in place. Keep both module revisions when replaying an epoch change.
 
+### Composable Scene Graph (`sdk.sceneGraph`)
+
+Set `game.play.sdk.sceneGraph: true` (or `game.play.sdk.version >= 2`) to opt in to uniform subtree simulation while keeping existing v1 games and recordings bit-identical. When enabled:
+
+- Child entities compose authoritative world transforms top-down from their parent chain and host live `Driver` behaviors, kinematic/static `Body` colliders & sensors, `Light`s, and `Emitter`s uniformly. Writes to a child's `Transform` are applied in parent-relative local space.
+- Behavior contexts expose deterministic read-only tree traversal (`c.parent()`, `c.children()`, `c.ancestors()`, `c.descendants()`, `c.findChild(nameOrTag)`) over the frozen tick view, and behaviors automatically have control over descendants in their own subtree without hardcoded entity IDs.
+- Hierarchy-scoped events bubble up ancestors via `c.sendUp(name, data, options)` and broadcast deterministically down descendants via `c.sendDown(name, data, { maxDepth, tags })`, subject to the same schema and publish/subscribe checks as `c.send` / `c.emit`.
+- Prefab pools backed by nested prefab trees (`prefab.define` with `tree` + `prefab.pool`) reserve multi-entity subtrees; `c.spawn(pool, pose, overrides)` atomically activates the entire hierarchy with per-node overrides and returns the root handle, while `c.destroy()` atomically retires the whole subtree. See [Composable Scene Graph](scene-graph.md) for full details and examples.
+
 ### Spawning in a batch
 
 The engine processes owners in stable order. A later owner's lifecycle hooks, timers, messages, contacts, animation markers or decisions can consume a pool slot before its update. When a module can spawn, the scheduler can therefore split `onBatch` at these boundaries. Iterate over every supplied row in order. Tick-only rows can run together. Do not derive identity from the number of callbacks or the size of a batch.
@@ -116,7 +125,7 @@ Use at most eight named aggregate paths with eight segments each, 32 component c
 
 ### Continue a page across transports
 
-Keep the same run, committed tick, filters, field order and limit when continuing `play.actors` with a returned `cursor`. The order of object properties in JSON can change when switching between CLI, MCP and Psychoscript. Array order and the values still matter. If the game advances, start a new query. The [transport regression](../tests/cursor-order.py) checks all 24 orders and stale cursors.
+Keep the same run, committed tick, filters, field order and limit when continuing `play.actors` with a returned `cursor`. The order of object properties in JSON can change when switching between CLI, MCP and Psychoscript. Array order and the values still matter. If the game advances, start a new query. The transport regression checks all 24 orders and stale cursors.
 
 ## Debug and verify
 

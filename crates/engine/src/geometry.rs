@@ -11,7 +11,9 @@ mod collision;
 mod examples;
 pub(crate) use examples::apply as example;
 mod instances;
+mod interior;
 mod layers;
+mod pcg;
 mod recipes;
 pub(crate) use layers::{after as terrain_after, before as terrain_before};
 use recipes::{Product, Recipe};
@@ -179,12 +181,13 @@ pub fn inspect_at(
     }
     if op == "geometry.inspect" {
         let name = id(a.text("id")?)?;
-        if p.scene
-            .recipes
-            .get(&recipes::key(name))
-            .is_some_and(|v| v["kind"] == "instances" || v["kind"] == "collision")
-        {
-            return instances::inspect(p, revision, name, a);
+        if let Some(rec) = p.scene.recipes.get(&recipes::key(name)) {
+            if rec["kind"] == "interior" {
+                return interior::inspect(p, revision, name, a);
+            }
+            if matches!(rec["kind"].as_str(), Some("instances" | "collision" | "pcg")) {
+                return instances::inspect(p, revision, name, a);
+            }
         }
         return recipes::inspect(p, revision, a);
     }
@@ -260,16 +263,20 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
         "geometry.layer" => layers::edit(p, a),
         "geometry.generate" => recipes::generate(p, a),
         "geometry.instance" => instances::generate(p, a),
+        "geometry.pcg" => pcg::generate(p, a),
+        "geometry.interior" => interior::generate(p, a),
         "geometry.remove" => {
             let name = id(a.text("id")?)?;
-            if p.scene
+            match p
+                .scene
                 .recipes
                 .get(&recipes::key(name))
-                .is_some_and(|v| v["kind"] == "instances" || v["kind"] == "collision")
+                .and_then(|v| v["kind"].as_str())
             {
-                instances::remove(p, name)
-            } else {
-                recipes::remove(p, name)
+                Some("interior") => interior::remove(p, name),
+                Some("pcg") => pcg::remove(p, name),
+                Some("instances" | "collision") => instances::remove(p, name),
+                _ => recipes::remove(p, name),
             }
         }
         _ => bail!("Unknown geometry edit {op}"),

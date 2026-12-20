@@ -4,7 +4,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
-const {fixture,serve,openGPU}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture,serve,openGPU}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const folder=resolve(process.argv[2]??'meridian')
 const loadJson=async name=>JSON.parse(await readFile(resolve(folder,name+'.json')))
 const record=await loadJson('route'), commands=await loadJson('commands')

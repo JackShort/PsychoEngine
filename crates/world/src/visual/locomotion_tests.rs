@@ -416,3 +416,47 @@ fn incomplete_clip_sets_do_not_cycle_in_place_or_repeatedly_brake() {
         "walk"
     );
 }
+
+#[test]
+fn motion_matching_inertialize_cut_replaces_double_blend_and_replays() {
+    let tracks = Motion::from([
+        ("idle".into(), clip(Gait::Idle, 0., [0., 0.])),
+        ("walk".into(), clip(Gait::Cycle, 0., [0., 1.2])),
+    ]);
+    let mut p = crate::fixtures::example();
+    p.game.armies.clear();
+    p.game.play = Some(crate::Play::default());
+    p.game.terrain = Some(crate::Terrain::default());
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.scene = serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"actor","name":"Actor","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"idle"}}}
+    ]})).unwrap();
+    p.assets.insert(
+        "rig".into(),
+        serde_json::from_value(json!({"format":"model","source":"rig.model","license":"Test","digest":"test","settings":{"motion":tracks}})).unwrap(),
+    );
+    let src = r#"function step(f){
+        const v=f.tick<10?[0,0,0]:[0,0,1.2]
+        return {actors:{actor:{animation:{locomotion:{enabled:true,mode:"match",transitionMode:"inertialize",fade:0.2,velocity:v,grounded:false}}}}}
+    } return {step}"#;
+    p.scripts.insert(p.game.rules.clone(), src.into());
+    let mut run = crate::Run::new(&p, &crate::cook_rules(src).unwrap(), 119, 0).unwrap();
+    run.advance(12).unwrap();
+    let anim = run.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap();
+    assert_eq!(run.state.play.as_ref().unwrap().poses["actor"].clip.as_deref(), Some("walk"));
+    assert!(anim.transition.is_none(), "inertialize must not keep a crossfade transition");
+    assert!(anim.inertialize.is_some(), "expected active inertialize decay");
+    assert_eq!(anim.locomotion.as_ref().unwrap().decision.as_ref().unwrap().transition_mode, TransitionMode::Inertialize);
+    let saved = run.recording();
+    run.advance(25).unwrap();
+    assert!(run.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().inertialize.is_none());
+    let digest = run.state.digest();
+    run.seek(8).unwrap();
+    run.advance(29).unwrap();
+    assert_eq!(run.state.digest(), digest);
+    run.restore(&saved).unwrap();
+    run.advance(25).unwrap();
+    assert_eq!(run.state.digest(), digest);
+}

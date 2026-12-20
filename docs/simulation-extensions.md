@@ -19,17 +19,15 @@ Start in the engine directory with the developer environment on PATH. Rust needs
 ```sh
 cargo build -p engine --bin engine
 cargo build -p world --features compiler --example trace
-python3 -B tests/extensions.py
 ```
 
 For browser verification use a portable player built from the same revision. The fixture exports an isolated blank project through public tools, compares every native and Wasm state, restores and seeks in the sealed player, then runs the actual exported game in Chromium.
 
 ```sh
-EXTENSIONS_PROOF=target/extensions-proof python3 -B tests/extensions.py \
   --engine target/release/engine --client target/client --browser
 ```
 
-The fixture downloads nothing. It retrieves source bindings through `plugin.inspect`, compiles [an ordinary Rust guest](../tests/fixtures/extensions.rs) and supplies the resulting bytes to `plugin.install`. The [world script](../tests/fixtures/extensions.psy) and [entity behavior](../tests/fixtures/extensions_watch.psy) exercise both immediate and queued calls. See [the public authoring and verification code](../tests/extensions.py) for the complete manifest, setup and refusal checks.
+The fixture downloads nothing. It retrieves source bindings through `plugin.inspect`, compiles [an ordinary Rust guest](../tests/fixtures/extensions.rs) and supplies the resulting bytes to `plugin.install`. The [world script](../tests/fixtures/extensions.psy) and [entity behavior](../tests/fixtures/extensions_watch.psy) exercise both immediate and queued calls. See the public authoring and verification code for the complete manifest, setup and refusal checks.
 
 Two dynamic chassis each have four local lift probes. The guest rotates and offsets the probes, samples atmosphere and terrain, casts against a raised mesh, computes point velocities from angular motion and applies damped world-space forces. A second guest pass constrains the distance between chassis through opposing impulses. Their shared render channel contains position and tick followed by velocity and gain for each chassis. The host knows none of these field names or formulas.
 
@@ -313,4 +311,4 @@ An extension can reserve less than `limits.fuel` for a method or hook. The VM en
 
 The system total includes each declared hook once. A `systemFuel` key without a matching hook fails validation. Script reservations include each method call, including repeated calls, with a separate ceiling of 64 calls. Use `plugin.test` to compare `cost.fuel` and `cost.fuelLimit` for each method, or the same fields under `hooks[t].prePhysics`, `hooks[t].animation` and `hooks[t].postPhysics`. A provider checks remaining capacity against the selected method limit and charges consumed fuel in its separate query budget. Exhaustion aborts the transaction. The memory, transfer, host-call and output bounds still apply.
 
-`cargo test -p world --features compiler --lib plugins` exercises phase order, read isolation, stale and malformed module rejection, effect authority, budget exhaustion, failed post-hook rollback, level transfer and replay. `python3 -B tests/extensions_header.py` checks the generated C layouts for drift. The full public fixture measured matching byte-for-byte ledgers across 181 states, exact seek and restore, rejection of changed grants, module digest and fuel limits in the sealed player, and 64 live output bytes from the two moving chassis. With the example's 2.2 m target their final distance error was below 0.001 m. This verifies the example and its exercised paths. It does not guarantee cross-platform determinism for arbitrary guest arithmetic.
+`cargo test -p world --features compiler --lib plugins` exercises phase order, read isolation, stale and malformed module rejection, effect authority, budget exhaustion, failed post-hook rollback, level transfer and replay. `python3 -B tests/unit/extensions_header.py` checks the generated C layouts for drift. The full public fixture measured matching byte-for-byte ledgers across 181 states, exact seek and restore, rejection of changed grants, module digest and fuel limits in the sealed player, and 64 live output bytes from the two moving chassis. With the example's 2.2 m target their final distance error was below 0.001 m. This verifies the example and its exercised paths. It does not guarantee cross-platform determinism for arbitrary guest arithmetic.

@@ -120,4 +120,4 @@ Status contains the current `sample` when loaded. Samples include track values a
 
 ## Verification
 
-Run `./scripts/with-env node --test tests/embed.test.mjs` for the bridge, worker dispatch and lifecycle tests. Run `./scripts/with-env node tests/embed-browser.mjs /absolute/path/to/spatial/export` on a WebGPU machine with Playwright. That test injects a single draw failure in the browser to exercise device recovery and checks resize, quality change, rejection of an unknown parameter, playback across a sequence marker and teardown. It leaves the export untouched.
+Run `./scripts/with-env node --test tests/unit/embed.test.mjs` for the bridge, worker dispatch and lifecycle tests. Run `./scripts/with-env node tests/embed-browser.mjs /absolute/path/to/spatial/export` on a WebGPU machine with Playwright. That test injects a single draw failure in the browser to exercise device recovery and checks resize, quality change, rejection of an unknown parameter, playback across a sequence marker and teardown. It leaves the export untouched.

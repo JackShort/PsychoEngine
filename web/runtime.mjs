@@ -408,7 +408,7 @@ function nextMaterial(){
 // sky) with smaller renderer targets. Standard and Compact pass no tier, so
 // their Renderer.connect call is the same as before the Mobile tier existed.
 // Declared here, inside the part of this file that
-// tests/material-queue.test.mjs runs on its own.
+// tests/unit/material-queue.test.mjs runs on its own.
 function reduced(){return quality==='compact'||quality==='mobile'}
 function connectOptions(){
   const options=quality==='mobile'?{...rendererOptions,tier:'mobile'}:rendererOptions

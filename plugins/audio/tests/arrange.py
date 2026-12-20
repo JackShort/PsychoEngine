@@ -202,7 +202,7 @@ def portable(p,run,marks,schedule,client,browser):
     replay=p.out/"recording.json"
     save(replay,expected)
     summary=json.loads(subprocess.check_output(
-        ["node",HOME/"tests/navigation_sdk.mjs",base,replay,json.dumps(marks)]))
+        ["node",HOME/"tests/plugins/navigation_sdk.mjs",base,replay,json.dumps(marks)]))
     print("portable state and seek",summary["digest"],flush=True)
     summary.update(build=build,playerSha256=digest((base/"player_bg.wasm").read_bytes()))
     ref=p.out/"web.json"

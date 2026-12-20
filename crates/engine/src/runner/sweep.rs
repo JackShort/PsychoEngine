@@ -205,9 +205,10 @@ impl Programs {
 }
 
 /// A variant kept as an experimental run: the ledger run.fork would store.
-struct Ledger {
-    revision: String,
-    data: Vec<u8>,
+#[derive(Clone)]
+pub(super) struct Ledger {
+    pub(super) revision: String,
+    pub(super) data: Vec<u8>,
 }
 struct Outcome {
     report: Value,
@@ -412,14 +413,18 @@ fn execute(shared: &Shared, workers: usize, progress: &mut dyn FnMut(usize, usiz
     slots.into_iter().map(|slot| slot.context("a sweep worker stopped before reporting")).collect()
 }
 
-/// A finished sweep, not yet visible to the session.
+/// A finished sweep or playtest, not yet visible to the session.
 pub(crate) struct Output {
     report: Value,
     parent: String,
-    /// Ledgers by variant index, present when the request asked to persist.
+    playtest: bool,
+    /// Ledgers by variant or finding index, present when the request asked to persist.
     ledgers: Option<Vec<(usize, Ledger)>>,
 }
 impl Output {
+    pub(super) fn from_playtest(report: Value, ledgers: Option<Vec<(usize, Ledger)>>) -> Self {
+        Self { report, parent: String::new(), playtest: true, ledgers }
+    }
     /// Record the result inside the caller's transaction. Persisted variants
     /// become experimental runs of the session, all of them or none.
     pub(crate) fn publish(mut self, sql: &rusqlite::Connection, s: &Session) -> Result<Value> {
@@ -430,10 +435,18 @@ impl Output {
         for (i, ledger) in ledgers {
             let id = store::token(sql, "run")?;
             sql.execute("insert into runs(id,session,revision,data) values(?,?,?,?)", params![id, s.id, ledger.revision, ledger.data])?;
-            self.report["variants"][i]["run"] = json!(id);
+            if self.playtest {
+                self.report["findings"][i]["reproducer"]["run"] = json!(id);
+            } else {
+                self.report["variants"][i]["run"] = json!(id);
+            }
             ids.push(id);
         }
-        store::event(sql, OP, &s.actor, &json!({"run":self.parent,"runs":ids,"experiment":true}))?;
+        if self.playtest {
+            store::event(sql, super::qa_playtest::OP, &s.actor, &json!({"runs":ids,"experiment":true}))?;
+        } else {
+            store::event(sql, OP, &s.actor, &json!({"run":self.parent,"runs":ids,"experiment":true}))?;
+        }
         self.report["persisted"] = json!(ids);
         Ok(self.report)
     }
@@ -499,7 +512,7 @@ impl Prepared {
         let report = json!({"mode":mode,"run":self.parent,"base":self.base,"probes":self.plan.probes.len(),"every":self.plan.every,
             "count":rows.len(),"failed":failed,"work":self.plan.work,"variants":rows,
             "execution":{"workers":workers,"wallMs":wall,"workerBytes":self.bytes}});
-        Ok(Output { report, parent: self.parent, ledgers })
+        Ok(Output { report, parent: self.parent, playtest: false, ledgers })
     }
 }
 pub(super) fn dispatch(db: &Db, s: &Session, a: &Value) -> Result<Value> {

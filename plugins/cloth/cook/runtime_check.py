@@ -16,7 +16,7 @@ if not args.expect:parser.error("Supply the pin for the SDK or set PIN")
 if lab in report.parents or runtime in report.parents or report.exists():
     parser.error("Choose a fresh report path outside both packages")
 report.parent.mkdir(parents=True,exist_ok=True)
-sys.path.insert(0,str(runtime/"tests"))
+sys.path.insert(0,str(runtime/"tests/plugins"))
 from verify import add, guestbuild, verify_sdk, ROOT
 from numerics import actor, probe, method, banner, sail, mantle, curtain, mesh_net, prepare, sheet
 from examples.yard.assets import curved

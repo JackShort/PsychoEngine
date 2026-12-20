@@ -43,17 +43,9 @@ A common current pose does not imply a common motion vector. Two actors convergi
 
 ## Exercise the public route
 
-```sh
-python3 -B tests/visual_samples.py --engine target/release/engine --client target/client --browser
-```
-
 This creates a blank project, prepares two articulated models, places 240 independent drivers, sets eight phases per rig through Psychoscript, converges them, hides and restores one actor, and separates the phases again. It checks two native replays, verifies a web export, and compares nine checkpoints in Standard and Compact with native simulation. The browser test also restores the first save and repeats the route.
 
 For a direct A/B check, put two players and a sealed asset directory beneath one private test root. `reference` and `candidate` each contain `player.js` and `player_bg.wasm`.
-
-```sh
-node tests/visual_samples.mjs --root=target/check --content=app --reference=reference --client=candidate --actors=240 --out=target/check/report
-```
 
 The paired comparison covered five locally prepared model routes without modifying their scripts, plugin modules or placements. Each route ran both profiles in Chromium with WebGPU at 640 × 360. All 60 observations matched the prior player on authoritative state, audit clocks and submission counts. The rendered object IDs, material IDs, depths and motion vectors matched byte for byte. Every observed frame had 240 visible placements, 3,840 submitted parts and 23,040 triangles.
 

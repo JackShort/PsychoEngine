@@ -3,7 +3,7 @@ import {readFile,writeFile, mkdir} from 'node:fs/promises'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const read=async file=>JSON.parse(await readFile(file))
 const compact=Boolean(process.env.COMPACT), profile=compact?'compact':'standard'
 const width=compact?640:896,height=width*9/16

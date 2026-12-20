@@ -270,7 +270,7 @@ fn browser(db:&Db,build:&str,input:&Value,blobs:&mut Vec<Blob>)->Result<Value>{
     let outcome=(||->Result<Value>{
         let root=pack::root().canonicalize()?;
         let mut child=crate::browser::command()?.current_dir(&root)
-            .arg(root.join("tests/measure.mjs")).arg(&dir).arg(&path)
+            .arg(root.join("tests/runtime/measure.mjs")).arg(&dir).arg(&path)
             .stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::piped()).spawn()
             .context("browser diagnostics require Node.js and Playwright")?;
         let mut stdin=child.stdin.take().unwrap();

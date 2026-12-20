@@ -146,12 +146,10 @@ A pin supports up to 16 methods, a method up to 64 fields per direction, a field
 Build the host and browser player from matching sources. Use a fresh private test directory. The fixture compiles only the two reviewed C sources in this tree. It creates a dedicated test policy and state directory and discards any inherited native policy or daemon address. No installed settings, packages or network access are required.
 
 ```sh
-python3 -B tests/native_extensions.py --engine target/debug/engine --out target/native-proof
-node tests/native-extensions.mjs target/native-proof
 cargo test --locked -p engine --lib native_extensions::
 cargo test --locked -p world --features compiler --lib exchange::tests
 ```
 
-The [public API test](../tests/native_extensions.py) exercises operator denials, omitted grants, a substituted binary, idempotent retries, staging and rollback, revocation and delivery. The [fault fixture](../tests/native-fixture.c) demonstrates timeout, refusal, incorrect framing, nonfinite or out-of-range output, differing repeats, failed close, trailing data and failed exit. All nine failures must preserve the earlier revision and proof. A deliberate subtracting Wasm method must also fail parity. The [browser test](../tests/native-extensions.mjs) checks the exported WebGPU actor, baked values, gameplay digest, seek and restore without a native host.
+The public API test exercises operator denials, omitted grants, a substituted binary, idempotent retries, staging and rollback, revocation and delivery. The fault fixture demonstrates timeout, refusal, incorrect framing, nonfinite or out-of-range output, differing repeats, failed close, trailing data and failed exit. All nine failures must preserve the earlier revision and proof. A deliberate subtracting Wasm method must also fail parity. The browser test checks the exported WebGPU actor, baked values, gameplay digest, seek and restore without a native host.
 
 The macOS arm64 check completed 147 public requests, including 39 expected denials and all nine rollback cases. Build `4cf9d714b60a168a0604` verified 21 files. Three native and Wasm query cases agreed on every output word. The native comparison used six calls, five resets, 528 input bytes and 436 output bytes. Chromium 147 with Apple Metal on the Compact profile reproduced native digests at ticks 1, 27 and 61. The translated marker covered 3,801, 3,372 and 3,934 ID pixels respectively at 512 × 320. Seeking to 27 and replaying to 61 restored the same digests and serialized state. The fixture writes `proof.json` and `browser.json` inside the selected output directory.

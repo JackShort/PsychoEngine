@@ -22,7 +22,7 @@ return sample.rows
 
 The input is scene-linear sRGB with D65 white. One scene unit is one metre. `uv` ranges from the upper left `[0,0]` to the lower right `[1,1]`. Depth is positive along the optical axis. Supply a camera ID to inherit its settings. Use `level` to select another scene. Supply `exposure` when comparing a time-varying environment. Omitting samples returns a four-point gray ramp.
 
-Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlights before final clamping. Pass `headroom`, from 1 to 64, to predict an [HDR display](hdr-output.md) that reaches that multiple of SDR white. Each row then adds `encoded`, the extended sRGB values the surface receives with SDR white at 1, and `atPeak`, which channels reach the headroom. The default, 1, is the SDR picture. The API predicts a single sample after spatial filters. Bloom, sharpening, depth gathering, noise and UI need more information than one pixel contains. For a strict comparison set `bloom`, `sharpen` and `grain` to zero, omit lens blur and use a post-reconstruction HDR sample from the same frame. The [measurement test](../tests/grading.mjs) uses `resolvedPixels` to read that history.
+Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlights before final clamping. Pass `headroom`, from 1 to 64, to predict an [HDR display](hdr-output.md) that reaches that multiple of SDR white. Each row then adds `encoded`, the extended sRGB values the surface receives with SDR white at 1, and `atPeak`, which channels reach the headroom. The default, 1, is the SDR picture. The API predicts a single sample after spatial filters. Bloom, sharpening, depth gathering, noise and UI need more information than one pixel contains. For a strict comparison set `bloom`, `sharpen` and `grain` to zero, omit lens blur and use a post-reconstruction HDR sample from the same frame. The measurement test uses `resolvedPixels` to read that history.
 
 ## Controls
 
@@ -69,9 +69,6 @@ On a display with headroom above SDR white, the player can present highlights br
 
 ```sh
 python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
-node tests/grading.mjs target/grade-study
-python3 tests/grading.py target/grade-study
-python3 tests/grade-film.py target/grade-study
 ```
 
 The fixture checks a bracketed gray ramp and colored panels. It measures the change in edge energy when shifting focus, exercises interpolated camera controls and compares two three-frame film plans against the same replay.

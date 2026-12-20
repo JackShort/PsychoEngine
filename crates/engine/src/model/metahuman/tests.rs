@@ -773,3 +773,178 @@ fn the_import_works_through_asset_import_and_the_models_commands() {
     assert!((weight("eyeBlinkLeft") - 1.).abs() < 1e-6 && weight("mouthFrownLeft").abs() < 1e-6);
     assert!(prep::character::character(dir, &p, "rev", &json!({"id":"hero-actor","expressions":{"snarl":1.0}})).is_err());
 }
+
+fn synthetic_dna_builder() -> dna::synthetic::Builder {
+    // Raw controls:
+    // 0: CTRL_expressions_jawOpen -> normalized "jawOpen"
+    // 1: CTRL_expressions_mouthSmileL -> normalized "mouthSmileLeft"
+    // 2: CTRL_expressions_eyeBlinkL -> normalized "eyeBlinkLeft"
+    // PSD column 3 = raw[1] * raw[2] (mouthSmileLeft * eyeBlinkLeft)
+    dna::synthetic::Builder {
+        name: "AriaFace".into(),
+        translation_unit: 0, // cm -> m
+        rotation_unit: 0,    // deg -> rad
+        lod_count: 8,
+        gui_controls: vec!["CTRL_L_mouth_smile.ty".into()],
+        raw_controls: vec![
+            "CTRL_expressions_jawOpen".into(),
+            "CTRL_expressions_mouthSmileL".into(),
+            "CTRL_expressions_eyeBlinkL".into(),
+        ],
+        joints: vec![names::JAW.into(), "FACIAL_L_LipCorner".into()],
+        blend_shapes: vec![
+            "head_lod0_mesh__jaw_open".into(),
+            "head_lod0_mesh__c7_BraiseIn_Bdown__browInnerRaise_L".into(),
+        ],
+        // GUI[0] (0..1) -> Raw[1] (mouthSmileLeft) with slope 1, cut 0
+        conditionals: vec![(0, 1, 0., 1., 1., 0.)],
+        psd_count: 1,
+        // PSD row 3 = raw[1] * raw[2]
+        psds: vec![(3, 1, 1.), (3, 2, 1.)],
+        // Joint group: jawOpen (input 0) translates FACIAL_C_Jaw by (0, -1.0 cm, 0)
+        // and rotates rx = -20 deg.
+        // Output attr IDs for joint 0: ty = 1, rx = 3.
+        joint_groups: vec![(
+            vec![0],
+            vec![1, 3],
+            vec![-1.0, -20.0],
+            vec![0],
+        )],
+        // Raw[0] -> head_lod0_mesh__jaw_open (0)
+        // PSD[3] -> head_lod0_mesh__c7_BraiseIn_Bdown__browInnerRaise_L (1)
+        blend_channels: vec![(0, 0), (3, 1)],
+    }
+}
+
+#[test]
+fn dna_compiler_reads_v21_and_v22_and_evaluates_corrective_expressions_end_to_end() {
+    let builder = synthetic_dna_builder();
+    let v21 = builder.encode_v21();
+    let v22 = builder.encode_v22();
+
+    // Direct compilation matches identically between v2.1 and v2.2 binary layouts.
+    let c21 = dna::CompiledDna::compile("Aria/head.dna", &v21).unwrap();
+    let c22 = dna::CompiledDna::compile("Aria/head.dna", &v22).unwrap();
+    assert_eq!(c21.version, "2.1");
+    assert_eq!(c22.version, "2.2");
+    assert_eq!(c21.conditionals, c22.conditionals);
+    assert_eq!(c21.raw_rules, c22.raw_rules);
+    assert_eq!(c21.psd_rules, c22.psd_rules);
+    assert_eq!(c21.referenced_shapes, c22.referenced_shapes);
+    assert_eq!(c21.referenced_joints, c22.referenced_joints);
+
+    // End-to-end MetaHuman ZIP import with real binary `.dna` (v2.2).
+    let mut files = Fixture {
+        poses: false,
+        named_shapes: true,
+        ..Default::default()
+    }
+    .files();
+    files.insert("Aria/head.dna".into(), v22);
+    let package = cook(&fixture::pack(&files), json!({})).unwrap();
+    let report = &package.report["metahuman"];
+    assert!(!mentions(&report["dropped"], "Aria/head.dna"));
+    assert!(mentions(&report["mapped"], "DNA Aria/head.dna (v2.2): compiled 3 expression rules"));
+    let dna_rep = &report["face"]["dna"][0];
+    assert_eq!(dna_rep["compiledRules"], 3);
+    assert_eq!(dna_rep["conditionalRules"], 1);
+    assert_eq!(dna_rep["rawRules"], 1);
+    assert_eq!(dna_rep["psdRules"], 1);
+    assert_eq!(dna_rep["morphDrives"], 2);
+    assert_eq!(dna_rep["jointDrives"], 1);
+
+    // Survives binary package encode/read round-trip intact.
+    let encoded = package.encode().unwrap();
+    let decoded = Package::read(&encoded).unwrap();
+    let rig = &decoded.imported.model.rig;
+    assert_eq!(rig.expressions.len(), 3);
+    rig.validate(&decoded.imported.stream.keys).unwrap();
+
+    // Both DNA-referenced corrective morphs were retained automatically under shapes="auto".
+    let node = face_node(&decoded);
+    let jaw_corr = rig.morph_index(node, "head_lod0_mesh__jaw_open").expect("DNA jaw corrective kept");
+    let psd_corr = rig
+        .morph_index(node, "head_lod0_mesh__c7_BraiseIn_Bdown__browInnerRaise_L")
+        .expect("DNA PSD corrective kept");
+    let jaw_idx = rig.node_index(names::JAW).unwrap();
+    let jaw_parent = rig.nodes[jaw_idx].parent.unwrap();
+    let rest_pose = rest(&decoded);
+    let (_, rest_jaw_q, rest_jaw_t) =
+        (rest_pose.world[jaw_parent].inverse() * rest_pose.world[jaw_idx])
+            .to_scale_rotation_translation();
+
+    // Drive GUI slider CTRL_L_mouth_smile.ty = 0.8 + morph eyeBlinkLeft = 0.5 + raw jawOpen = 0.5.
+    let mut controls = BTreeMap::new();
+    controls.insert("CTRL_L_mouth_smile.ty".into(), 0.8);
+    controls.insert("jawOpen".into(), 0.5);
+    let anim = world::visual::Animation {
+        morphs: vec![world::visual::MorphControl {
+            node: rig.nodes[node].name.clone(),
+            target: "eyeBlinkLeft".into(),
+            weight: 0.5,
+            mix: 1.,
+        }],
+        expressions: Some(Box::new(world::visual::evaluator::Expressions {
+            controls,
+            rules: vec![],
+            use_rig: true,
+        })),
+        ..Default::default()
+    };
+    let mut posed = Pose::default();
+    let stats = rig.controlled(
+        &decoded.imported.stream.keys,
+        world::visual::evaluator::Playback {
+            clip: None,
+            seconds: 0.,
+            speed: 1.,
+            looping: true,
+            animation: Some(&anim),
+            model: Mat4::IDENTITY,
+        },
+        &mut posed,
+    );
+    assert_eq!(stats.unresolved, 0);
+    assert_eq!(stats.expressions, 3); // 2 morph drives + 1 joint drive
+    let w = posed.weights(Some(node));
+    assert!((w[jaw_corr] - 0.5).abs() < 1e-5, "jaw corrective {}", w[jaw_corr]);
+    assert!((w[psd_corr] - 0.4).abs() < 1e-5, "PSD smile*blink corrective {}", w[psd_corr]);
+
+    // Verify arc-preserving jaw rotation (-10 deg around X) and cm->m translation (-0.005 m Y).
+    let expected_q = (rest_jaw_q * Quat::from_rotation_x((-10.0f32).to_radians())).normalize();
+    let (_, actual_q, actual_t) = (posed.world[jaw_parent].inverse() * posed.world[jaw_idx])
+        .to_scale_rotation_translation();
+    assert!(
+        actual_q.angle_between(expected_q) < 1e-4,
+        "jaw rot angle diff {}",
+        actual_q.angle_between(expected_q)
+    );
+    assert!(
+        actual_t.distance(rest_jaw_t + Vec3::new(0., -0.005, 0.)) < 1e-5,
+        "jaw translation {actual_t:?} vs rest {rest_jaw_t:?}"
+    );
+
+    // Malformed binary `.dna` inputs are rejected with clear errors.
+    for (label, bad) in [
+        ("truncated", v21[..16].to_vec()),
+        ("missing AND", v21[..v21.len() - 3].to_vec()),
+        ("bad version", {
+            let mut b = v21.clone();
+            b[5] = 0;
+            b[6] = 99;
+            b
+        }),
+        ("oob section", {
+            let mut b = builder.encode_v22();
+            let last = b.len() - 4;
+            b[19..23].copy_from_slice(&(u32::MAX / 2).to_be_bytes());
+            let _ = last;
+            b
+        }),
+    ] {
+        assert!(
+            dna::CompiledDna::compile("bad.dna", &bad).is_err(),
+            "malformed DNA ({label}) was unexpectedly accepted"
+        );
+    }
+}

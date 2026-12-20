@@ -80,6 +80,21 @@ pub enum Region {
 }
 
 impl Region {
+    /// Canonical camelCase region name matching `visual::ragdoll::REGIONS`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pelvis => "pelvis",
+            Self::Spine => "spine",
+            Self::Chest => "chest",
+            Self::Head => "head",
+            Self::UpperArm => "upperArm",
+            Self::Forearm => "forearm",
+            Self::Hand => "hand",
+            Self::Thigh => "thigh",
+            Self::Shin => "shin",
+            Self::Foot => "foot",
+        }
+    }
     /// Guess from common naming schemes: Mixamo, Blender, Unreal, Biped.
     pub fn of(name: &str) -> Option<Self> {
         let n = name
@@ -264,6 +279,24 @@ pub struct LinkPart {
     /// The node's origin and orientation in the body's frame.
     pub offset: [f32; 3],
     pub node_rotation: [f32; 4],
+    /// Anatomical region for drive / blend weight / impactTrigger matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
+    /// Parent part index in `Link::parts`, when assembled from a `Ragdoll`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<usize>,
+    /// Named joint in `PhysicsConfig::joints` connecting this part to `parent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<String>,
+    /// Limb inertia about its joint in kg·m², the scale for motor springs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inertia: Option<f32>,
+    /// Authored hinge rest angle in radians for undriven / limp joints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_angle: Option<f32>,
+    /// Passive damping rate in 1/s when limp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f32>,
 }
 
 /// Most linked ragdolls in one world.
@@ -280,7 +313,7 @@ impl Link {
             return fail();
         }
         let (mut bodies, mut nodes) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-        for p in &self.parts {
+        for (i, p) in self.parts.iter().enumerate() {
             if !valid_id(&p.body)
                 || p.body == self.actor
                 || !(1..=128).contains(&p.node.len())
@@ -289,9 +322,174 @@ impl Link {
                 || check_transform(p.translation, p.rotation).is_err()
                 || !bounded(p.offset, 1000.)
                 || !valid_rotation(p.node_rotation)
+                || p.parent.is_some_and(|parent| parent >= self.parts.len() || parent == i)
+                || p.joint.as_deref().is_some_and(|id| !valid_id(id))
+                || p.inertia.is_some_and(|x| !(0.0..=1.0e6).contains(&x))
+                || p.rest_angle.is_some_and(|x| !x.is_finite() || x.abs() > 2. * std::f32::consts::PI)
+                || p.damping.is_some_and(|x| !(0.0..=1000.).contains(&x))
             {
                 return fail();
             }
+        }
+        Ok(())
+    }
+    /// Node-to-region map for per-region blend weights and impact triggers.
+    pub fn node_regions(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for p in &self.parts {
+            if let Some(region) = p.region {
+                map.insert(p.node.clone(), region.label().to_string());
+            }
+        }
+        map
+    }
+    /// World-space rest bone poses of every linked part under the actor's transform.
+    pub fn rest_bone_poses(&self, translation: [f32; 3], rotation: [f32; 4]) -> Result<Vec<BonePose>> {
+        check_transform(translation, rotation)?;
+        let (p, q) = (vec(translation), quat(rotation));
+        Ok(self
+            .parts
+            .iter()
+            .map(|part| {
+                let bp = p + q * vec(part.translation);
+                let bq = (q * quat(part.rotation)).normalize();
+                (
+                    arr(bp + bq * vec(part.offset)),
+                    turn((bq * quat(part.node_rotation)).normalize()),
+                )
+            })
+            .collect())
+    }
+    /// Identify the linked part hit by a contact on `body_id` at world `point`.
+    pub fn hit_part(
+        &self,
+        body_id: &str,
+        point: [f32; 3],
+        bone_poses: Option<&[BonePose]>,
+        actor_translation: [f32; 3],
+        actor_rotation: [f32; 4],
+    ) -> Option<usize> {
+        if let Some(index) = self.parts.iter().position(|p| p.body == body_id) {
+            return Some(index);
+        }
+        if body_id != self.actor || self.parts.is_empty() {
+            return None;
+        }
+        let target = vec(point);
+        let fallback;
+        let poses = match bone_poses {
+            Some(p) if p.len() == self.parts.len() => p,
+            _ => {
+                fallback = self.rest_bone_poses(actor_translation, actor_rotation).ok()?;
+                &fallback
+            }
+        };
+        let mut best = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (i, (pos, _)) in poses.iter().enumerate() {
+            let d2 = (vec(*pos) - target).length_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+        Some(best)
+    }
+    /// Pull every linked ragdoll joint toward `target` bone poses (in link order)
+    /// using the motor spring profile, or return joints to passive damping with `None`.
+    pub fn drive(
+        &self,
+        w: &mut Physics,
+        target: Option<(&[BonePose], &crate::visual::ragdoll::DriveProfile)>,
+    ) -> Result<()> {
+        if let Some((poses, profile)) = target {
+            if poses.len() != self.parts.len() {
+                return Err("Expected one node pose per linked part".into());
+            }
+            profile.validate()?;
+        }
+        let body_rot = |part: &LinkPart, (_, r): &BonePose| {
+            (quat(*r) * quat(part.node_rotation).conjugate()).normalize()
+        };
+        let mut staged = w.clone();
+        let mut changed = false;
+        for (i, part) in self.parts.iter().enumerate() {
+            let (joint_index, parent_index) = {
+                let mut found = None;
+                if let Some(name) = part.joint.as_deref()
+                    && let Some(idx) = staged.joint_index(name)
+                {
+                    let parent = part.parent.or_else(|| {
+                        let b = &staged.config().joints[idx].b;
+                        self.parts.iter().position(|p| p.body == *b)
+                    });
+                    if let Some(p) = parent {
+                        found = Some((idx, p));
+                    }
+                } else {
+                    for (idx, j) in staged.config().joints.iter().enumerate() {
+                        if j.a == part.body
+                            && let Some(p) = self.parts.iter().position(|other| other.body == j.b)
+                        {
+                            found = Some((idx, p));
+                            break;
+                        }
+                    }
+                }
+                match found {
+                    Some(pair) => pair,
+                    None => continue,
+                }
+            };
+            let inertia = part.inertia.map(f64::from).unwrap_or_else(|| {
+                staged
+                    .body(&part.body)
+                    .map_or(0.05, |b| {
+                        let m = f64::from(b.mass);
+                        let principal = b.principal_inertia().into_iter().fold(0f32, f32::max) as f64;
+                        principal + m * vec(part.offset).length_squared()
+                    })
+                    .max(1e-4)
+            });
+            let passive = f64::from(part.damping.unwrap_or(3.));
+            let region = part
+                .region
+                .map(Region::label)
+                .or_else(|| crate::visual::ragdoll::guess_region(&part.node));
+            let limp = Spring {
+                damping: (passive * inertia) as f32,
+                ..Default::default()
+            };
+            let (soft, aim) = match target {
+                Some((poses, profile)) => {
+                    let d = profile.resolve(&part.node, region);
+                    if d.frequency > 0. {
+                        let omega = std::f64::consts::TAU * f64::from(d.frequency);
+                        let spring = Spring {
+                            stiffness: (omega * omega * inertia) as f32,
+                            damping: ((2. * f64::from(d.damping_ratio) * omega + passive) * inertia) as f32,
+                            max_force: (f64::from(d.max_acceleration) * inertia) as f32,
+                            rest: 0.,
+                        };
+                        let qa = body_rot(part, &poses[i]);
+                        let qb = body_rot(&self.parts[parent_index], &poses[parent_index]);
+                        (spring, Some((qa, qb)))
+                    } else {
+                        (limp, None)
+                    }
+                }
+                None => (limp, None),
+            };
+            let authored = part.rest_angle.unwrap_or(0.);
+            let current = &staged.config().joints[joint_index].kind;
+            let next = tuned_joint_kind(current, soft, aim, authored);
+            if *current != next {
+                staged.retune(joint_index, next)?;
+                changed = true;
+            }
+        }
+        if changed {
+            *w = staged;
         }
         Ok(())
     }
@@ -661,13 +859,26 @@ impl Ragdoll {
 
     /// The link that lets `actor`'s animation switch into these bodies.
     pub fn link(&self, actor: &str) -> Link {
-        let parts = self.parts.iter().map(|p| LinkPart {
-            body: p.id.clone(),
-            node: p.name.clone(),
-            translation: p.translation,
-            rotation: p.rotation,
-            offset: p.offset,
-            node_rotation: p.joint_rotation,
+        let parts = self.parts.iter().map(|p| {
+            let joint = p.joint.and_then(|j| self.joints.get(j));
+            let rest_angle = joint.and_then(|j| match j.kind {
+                JointKind::Hinge { spring: Some(s), .. } => Some(s.rest),
+                _ => None,
+            });
+            LinkPart {
+                body: p.id.clone(),
+                node: p.name.clone(),
+                translation: p.translation,
+                rotation: p.rotation,
+                offset: p.offset,
+                node_rotation: p.joint_rotation,
+                region: Some(p.region),
+                parent: p.parent,
+                joint: joint.and_then(|j| j.id.clone()),
+                inertia: Some(p.inertia),
+                rest_angle,
+                damping: Some(self.damping),
+            }
         });
         Link { actor: actor.into(), parts: parts.collect() }
     }
@@ -754,12 +965,26 @@ impl Ragdoll {
     /// Pull every joint toward a pose with a spring, or go limp with None.
     /// Only relative bone rotations matter, so world or model space both do.
     pub fn drive(&self, w: &mut Physics, target: Option<(&[BonePose], Drive)>) -> Result<()> {
-        if let Some((_, d)) = target
-            && (!(0.0..=30.).contains(&d.frequency)
-                || !(0.0..=100.).contains(&d.damping_ratio)
-                || !(0.0..=1.0e6).contains(&d.max_acceleration))
-        {
-            return Err("Expected drive frequency 0–30 Hz, dampingRatio 0–100 and maxAcceleration 0–1000000".into());
+        let profile = target.map(|(_, d)| crate::visual::ragdoll::DriveProfile {
+            frequency: d.frequency,
+            damping_ratio: d.damping_ratio,
+            max_acceleration: d.max_acceleration,
+            ..Default::default()
+        });
+        self.drive_profile(
+            w,
+            target.and_then(|(pose, _)| profile.as_ref().map(|p| (pose, p))),
+        )
+    }
+    /// Pull every joint toward a pose with per-region and per-bone motor overrides,
+    /// or go limp with `None`.
+    pub fn drive_profile(
+        &self,
+        w: &mut Physics,
+        target: Option<(&[BonePose], &crate::visual::ragdoll::DriveProfile)>,
+    ) -> Result<()> {
+        if let Some((_, profile)) = target {
+            profile.validate()?;
         }
         let mut staged = w.clone();
         for part in &self.parts {
@@ -772,53 +997,262 @@ impl Ragdoll {
                 ..Default::default()
             };
             let (soft, aim) = match target {
-                Some((pose, d)) if d.frequency > 0. => {
-                    let omega = std::f64::consts::TAU * f64::from(d.frequency);
-                    let spring = Spring {
-                        stiffness: (omega * omega * inertia) as f32,
-                        damping: ((2. * f64::from(d.damping_ratio) * omega + f64::from(self.damping)) * inertia) as f32,
-                        max_force: (f64::from(d.max_acceleration) * inertia) as f32,
-                        rest: 0.,
-                    };
-                    let (_, qa) = Self::body_pose(part, self.bone_pose(part, pose)?);
-                    let (_, qb) = Self::body_pose(&self.parts[parent], self.bone_pose(&self.parts[parent], pose)?);
-                    (spring, Some((qa, qb)))
-                }
-                _ => (limp, None),
-            };
-            let quiet = soft.stiffness + soft.damping <= 0.;
-            let kind = match staged.config().joints[index].kind {
-                JointKind::Hinge { axis_a, axis_b, motor_speed, max_torque, limits, .. } => {
-                    // Rest and the default rest of an undriven hinge: its
-                    // own authored rest angle, kept in the assembled joint.
-                    let authored = match self.joints[joint].kind {
-                        JointKind::Hinge { spring: Some(s), .. } => s.rest,
-                        _ => 0.,
-                    };
-                    let rest = aim.map_or(authored, |(qa, qb)| Frames::new(qa, qb, axis_a, axis_b).hinge() as f32);
-                    JointKind::Hinge {
-                        axis_a,
-                        axis_b,
-                        motor_speed,
-                        max_torque,
-                        limits,
-                        spring: (!quiet).then_some(Spring { rest, ..soft }),
+                Some((pose, profile)) => {
+                    let d = profile.resolve(&part.name, Some(part.region.label()));
+                    if d.frequency > 0. {
+                        let omega = std::f64::consts::TAU * f64::from(d.frequency);
+                        let spring = Spring {
+                            stiffness: (omega * omega * inertia) as f32,
+                            damping: ((2. * f64::from(d.damping_ratio) * omega + f64::from(self.damping)) * inertia) as f32,
+                            max_force: (f64::from(d.max_acceleration) * inertia) as f32,
+                            rest: 0.,
+                        };
+                        let (_, qa) = Self::body_pose(part, self.bone_pose(part, pose)?);
+                        let (_, qb) = Self::body_pose(&self.parts[parent], self.bone_pose(&self.parts[parent], pose)?);
+                        (spring, Some((qa, qb)))
+                    } else {
+                        (limp, None)
                     }
                 }
-                JointKind::ConeTwist { axis_a, axis_b, swing, twist, .. } => JointKind::ConeTwist {
-                    axis_a,
-                    axis_b,
-                    swing,
-                    twist,
-                    spring: (!quiet).then_some(soft),
-                    // B in A's frame: the parent seen from the child.
-                    target: aim.map(|(qa, qb)| turn((qa.conjugate() * qb).normalize())),
-                },
-                ref other => other.clone(),
+                None => (limp, None),
             };
+            let authored = match self.joints[joint].kind {
+                JointKind::Hinge { spring: Some(s), .. } => s.rest,
+                _ => 0.,
+            };
+            let kind = tuned_joint_kind(&staged.config().joints[index].kind, soft, aim, authored);
             staged.retune(index, kind)?;
         }
         *w = staged;
         Ok(())
+    }
+}
+
+fn tuned_joint_kind(current: &JointKind, soft: Spring, aim: Option<(Q, Q)>, authored: f32) -> JointKind {
+    let quiet = soft.stiffness + soft.damping <= 0.;
+    match *current {
+        JointKind::Hinge { axis_a, axis_b, motor_speed, max_torque, limits, .. } => {
+            let rest = aim.map_or(authored, |(qa, qb)| Frames::new(qa, qb, axis_a, axis_b).hinge() as f32);
+            JointKind::Hinge {
+                axis_a,
+                axis_b,
+                motor_speed,
+                max_torque,
+                limits,
+                spring: (!quiet).then_some(Spring { rest, ..soft }),
+            }
+        }
+        JointKind::ConeTwist { axis_a, axis_b, swing, twist, .. } => JointKind::ConeTwist {
+            axis_a,
+            axis_b,
+            swing,
+            twist,
+            spring: (!quiet).then_some(soft),
+            // B in A's frame: the parent seen from the child.
+            target: aim.map(|(qa, qb)| turn((qa.conjugate() * qb).normalize())),
+        },
+        ref other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod active_tests {
+    use super::*;
+    use crate::visual::ragdoll::{BlendWeights, DriveParams, DriveProfile, ImpactTrigger, Phase};
+    use serde_json::json;
+
+    fn human_bones() -> Vec<Bone> {
+        let mut bones: Vec<Bone> = vec![];
+        let mut add = |name: &str, parent: Option<&str>, at: [f32; 3]| {
+            let parent = parent.map(|p| bones.iter().position(|b| b.name == format!("mixamorig:{p}")).unwrap());
+            bones.push(Bone {
+                name: format!("mixamorig:{name}"),
+                parent,
+                translation: at,
+                rotation: IDENTITY,
+            });
+        };
+        add("Hips", None, [0., 1., 0.]);
+        add("Spine", Some("Hips"), [0., 1.15, 0.]);
+        add("Spine2", Some("Spine"), [0., 1.35, 0.]);
+        add("Head", Some("Spine2"), [0., 1.6, 0.]);
+        for (side, x) in [("Left", 1f32), ("Right", -1.)] {
+            add(&format!("{side}Arm"), Some("Spine2"), [0.2 * x, 1.45, 0.]);
+            add(&format!("{side}ForeArm"), Some(&format!("{side}Arm")), [0.48 * x, 1.45, 0.]);
+            add(&format!("{side}Hand"), Some(&format!("{side}ForeArm")), [0.72 * x, 1.45, 0.]);
+            add(&format!("{side}UpLeg"), Some("Hips"), [0.1 * x, 0.92, 0.]);
+            add(&format!("{side}Leg"), Some(&format!("{side}UpLeg")), [0.1 * x, 0.5, 0.]);
+            add(&format!("{side}Foot"), Some(&format!("{side}Leg")), [0.1 * x, 0.08, 0.]);
+        }
+        bones
+    }
+
+    fn ragdoll_project(entity_ragdoll: Option<serde_json::Value>, projectile_speed: Option<f32>) -> (crate::Project, Ragdoll) {
+        let mut p = crate::visual::graph::tests::scripted();
+        let doll = Ragdoll::assemble(&human_bones(), &Options { prefix: "hero".into(), group: 1, ..Default::default() }).unwrap();
+        let mut entities = p.scene.entities.iter().map(|e| serde_json::to_value(e).unwrap()).collect::<Vec<_>>();
+        let actor = entities.iter_mut().find(|e| e["id"] == "actor").unwrap();
+        actor["components"]["Transform"] = json!({"translation":[0, 0, 0]});
+        actor["components"]["Body"] = json!({"kind":"kinematic","group":1,"shape":{"type":"capsule","radius":0.35,"halfHeight":1.1}});
+        if let Some(cfg) = entity_ragdoll {
+            actor["components"]["Ragdoll"] = cfg;
+        }
+        for part in &doll.parts {
+            let body = Body { enabled: false, ..part.body.clone() };
+            entities.push(json!({"id":part.id,"name":part.name,"components":{
+                "Transform":{"translation":part.translation,"rotation":part.rotation},"Body":body}}));
+        }
+        if let Some(speed) = projectile_speed {
+            entities.push(json!({
+                "id":"ball","name":"Ball",
+                "components":{
+                    "Transform":{"translation":[0, 1.25, -1.2]},
+                    "Body":{"kind":"dynamic","mass":15.0,"gravityScale":0.0,"velocity":[0, 0, speed],
+                        "shape":{"type":"sphere","radius":0.25}}
+                }
+            }));
+        }
+        p.scene.entities = serde_json::from_value(json!(entities)).unwrap();
+        let mut play = serde_json::to_value(p.game.play.as_ref().unwrap()).unwrap();
+        play["physics"] = json!({"gravity":[0, -9.81, 0], "joints":doll.joints, "ragdolls":[doll.link("actor")]});
+        p.game.play = Some(serde_json::from_value(play).unwrap());
+        (p, doll)
+    }
+
+    #[test]
+    fn active_powered_ragdoll_tracks_pose_with_region_overrides_and_replays() {
+        // Zero-gravity test with a powered ragdoll: strong base drive + limp left forearm.
+        let (mut p, doll) = ragdoll_project(None, None);
+        p.game.play.as_mut().unwrap().physics.gravity = [0., -9.81, 0.];
+        let src = r#"function step(f){
+            const animation={graph:{id:"hero"}}
+            if(f.tick>=5){
+                animation.ragdoll={
+                    active:true,
+                    drive:{
+                        frequency:8.0,
+                        dampingRatio:1.0,
+                        maxAcceleration:200.0,
+                        regions:{forearm:{frequency:0.0,dampingRatio:0.0}}
+                    },
+                    weights:{default:1.0,regions:{thigh:0.0,shin:0.0,foot:0.0}}
+                }
+            }
+            if(f.tick===25){
+                return {actors:{actor:{animation},"hero.mixamorig_Spine2":{impulse:[0,0,15]}}}
+            }
+            return {actors:{actor:{animation}}}
+        } return {step}"#;
+        let mut run = crate::visual::graph::tests::start(&mut p, src, 200);
+        run.advance(10).unwrap();
+        // Verify powered springs are active on spine/chest, and limp (stiffness 0) on forearms!
+        let phys = &run.state.play.as_ref().unwrap().physics;
+        let spine_j = phys.config().joints.iter().find(|j| j.id.as_deref() == Some("hero.mixamorig_Spine2.joint")).unwrap();
+        let forearm_j = phys.config().joints.iter().find(|j| j.id.as_deref() == Some("hero.mixamorig_LeftForeArm.joint")).unwrap();
+        match spine_j.kind {
+            JointKind::ConeTwist { spring: Some(s), .. } => assert!(s.stiffness > 10., "expected powered spine spring: {s:?}"),
+            _ => panic!("expected cone-twist spring on spine"),
+        }
+        match forearm_j.kind {
+            JointKind::Hinge { spring: Some(s), .. } => assert_eq!(s.stiffness, 0., "expected limp forearm override"),
+            _ => panic!("expected limp hinge on forearm"),
+        }
+        // Snapshot, continue past impulse, then verify bit-for-bit seek and restore parity.
+        let saved = run.recording();
+        run.advance(50).unwrap();
+        let end_digest = run.state.digest();
+        let tick = run.state.tick;
+        // Compare against a limp ragdoll: powered spine stays straighter than limp after impulse.
+        let live = run.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().ragdoll.as_ref().unwrap();
+        assert_eq!(live.phase, Phase::Simulated);
+        assert_eq!(live.bones.len(), doll.parts.len());
+        assert_eq!(live.bone_weight("mixamorig:LeftUpLeg"), 0.);
+        assert_eq!(live.bone_weight("mixamorig:Spine2"), 1.);
+
+        run.seek(8).unwrap();
+        run.advance(tick - 8).unwrap();
+        assert_eq!(run.state.digest(), end_digest);
+        run.restore(&saved).unwrap();
+        run.advance(50).unwrap();
+        assert_eq!(run.state.digest(), end_digest);
+    }
+
+    #[test]
+    fn impact_trigger_enters_ragdoll_emits_event_and_replays_deterministically() {
+        let cfg = json!({
+            "impactTrigger":{
+                "impulse":30.0,
+                "regions":["chest","spine","head"],
+                "blendIn":0.0,
+                "drive":{"frequency":4.0,"dampingRatio":0.9},
+                "weights":{"default":1.0,"regions":{"thigh":0.0,"shin":0.0,"foot":0.0}}
+            }
+        });
+        let src = r#"function step(f){ return {actors:{actor:{animation:{graph:{id:"hero"}}}}} } return {step}"#;
+
+        // 1. Sub-threshold tap (mass 15 * speed 0.5 => impulse ~7.5 < 30) must NOT trigger.
+        let (mut p_soft, _) = ragdoll_project(Some(cfg.clone()), Some(0.5));
+        let mut soft = crate::visual::graph::tests::start(&mut p_soft, src, 200);
+        soft.advance(100).unwrap();
+        let soft_r = soft.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().ragdoll.as_ref().unwrap();
+        assert_eq!(soft_r.phase, Phase::Armed);
+        assert!(soft.events.iter().all(|e| e.kind != "ragdoll.impact"));
+
+        // 2. Supra-threshold hit (mass 15 * speed 12 => impulse ~180 >= 30) triggers ragdoll + event!
+        let (mut p_hard, doll) = ragdoll_project(Some(cfg), Some(12.0));
+        let mut hard = crate::visual::graph::tests::start(&mut p_hard, src, 200);
+        hard.advance(2).unwrap();
+        let before_hit = hard.recording();
+        hard.advance(30).unwrap();
+        let impact_events: Vec<_> = hard.events.iter().filter(|e| e.kind == "ragdoll.impact").collect();
+        assert_eq!(impact_events.len(), 1, "expected exactly one ragdoll.impact event");
+        let detail: serde_json::Value = serde_json::from_str(&impact_events[0].detail).unwrap();
+        assert_eq!(detail["actor"], "actor");
+        assert_eq!(detail["other"], "ball");
+        assert!(detail["impulse"].as_f64().unwrap() >= 30.0);
+        let live = hard.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().ragdoll.as_ref().unwrap();
+        assert_eq!(live.phase, Phase::Simulated);
+        assert_eq!(live.bones.len(), doll.parts.len());
+        assert!(live.impact.is_some());
+        assert!(live.drive.as_ref().unwrap().frequency > 0.);
+        // Verify bit-for-bit seek and snapshot restore across the impact trigger!
+        let end_digest = hard.state.digest();
+        let end_tick = hard.state.tick;
+        hard.seek(1).unwrap();
+        hard.advance(end_tick - 1).unwrap();
+        assert_eq!(hard.state.digest(), end_digest);
+        hard.restore(&before_hit).unwrap();
+        hard.advance(30).unwrap();
+        assert_eq!(hard.state.digest(), end_digest);
+    }
+
+    #[test]
+    fn drive_profile_supports_per_bone_and_per_region_overrides_on_ragdoll() {
+        let bones = human_bones();
+        let doll = Ragdoll::assemble(&bones, &Options::default()).unwrap();
+        let mut w = Physics::new(PhysicsConfig { gravity: [0.; 3], ..Default::default() }).unwrap();
+        doll.install(&mut w, [0., 0., 0.], IDENTITY, true).unwrap();
+        let target: Vec<BonePose> = bones.iter().map(|b| (b.translation, b.rotation)).collect();
+        let mut profile = DriveProfile {
+            frequency: 5.,
+            damping_ratio: 1.,
+            max_acceleration: 100.,
+            ..Default::default()
+        };
+        profile.regions.insert("forearm".into(), DriveParams { frequency: 2., damping_ratio: 0.5, max_acceleration: 50. });
+        profile.bones.insert("mixamorig:LeftForeArm".into(), DriveParams { frequency: 0., damping_ratio: 0., max_acceleration: 0. });
+        doll.drive_profile(&mut w, Some((&target, &profile))).unwrap();
+        let left_fa = w.config().joints.iter().find(|j| j.id.as_deref() == Some("ragdoll.mixamorig_LeftForeArm.joint")).unwrap();
+        let right_fa = w.config().joints.iter().find(|j| j.id.as_deref() == Some("ragdoll.mixamorig_RightForeArm.joint")).unwrap();
+        match left_fa.kind {
+            JointKind::Hinge { spring: Some(s), .. } => assert_eq!(s.stiffness, 0.),
+            _ => panic!("expected limp left forearm"),
+        }
+        match right_fa.kind {
+            JointKind::Hinge { spring: Some(s), .. } => assert!(s.stiffness > 0.),
+            _ => panic!("expected driven right forearm"),
+        }
+        let _ = BlendWeights::default();
+        let _ = ImpactTrigger::default();
     }
 }

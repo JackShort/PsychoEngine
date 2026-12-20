@@ -387,10 +387,6 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 
 `tests/character_payload.py` writes such a file, with a head, hair cards and both attributes, imports it and checks the report. Use it as the pattern for an exporter:
 
-```sh
-python3 -B tests/character_payload.py --engine ./pe --keep target/example-character.glb
-```
-
 [Scattering and cavity maps](#skin) have a slot in skin's relief map. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. Region masks and wrinkle maps have no slot:
 
 - A mask over skin would drive a second layer such as makeup. The [two-layer blend](#two-layer-blend) puts its mask in the same relief map, but the program for skin does not draw the second layer.
@@ -404,7 +400,6 @@ Read `metrics.graphics.surfaceFamilies` on the presented player. Counts refer to
 
 ```sh
 python3 scripts/author.py tests/fixtures/shading.psy --out target/light-stage --browser
-REPORT=target/light-stage FRAMES=target/light-stage-view W=1280 H=720 node tests/shading.mjs
 ```
 
 The script compares the seven families with a second row of standard surfaces under matching lights. The camera switches with Space. It checks the actual family counts, samples 14,071 pixels per surface at this resolution and verifies that all six specialised layers alter the image. Indirect light and spatial variation can affect even the control surface. The measurement detects a missing response and cannot certify an exact BRDF.

@@ -60,15 +60,22 @@ pub(super) struct Selection {
     pub keep: Vec<String>,
     pub standard: usize,
     pub correctives: usize,
+    pub dna_correctives: usize,
     pub dropped: usize,
 }
-pub(super) fn select(shapes: &[String], mode: &str) -> Selection {
+pub(super) fn select(
+    shapes: &[String],
+    mode: &str,
+    dna_shapes: Option<&BTreeSet<String>>,
+) -> Selection {
     let mut out = Selection {
         keep: vec![],
         standard: 0,
         correctives: 0,
+        dna_correctives: 0,
         dropped: 0,
     };
+    let mut dna_keep = vec![];
     let mut rest = vec![];
     for name in shapes {
         match classify(name) {
@@ -78,16 +85,26 @@ pub(super) fn select(shapes: &[String], mode: &str) -> Selection {
             }
             Shape::Corrective => {
                 out.correctives += 1;
-                if mode == "all" {
+                if mode != "none" && dna_shapes.is_some_and(|set| set.contains(name)) {
+                    out.dna_correctives += 1;
+                    dna_keep.push(name.clone());
+                } else if mode == "all" {
                     rest.push(name.clone());
                 }
             }
-            _ if mode != "none" => rest.push(name.clone()),
+            _ if mode != "none" => {
+                if dna_shapes.is_some_and(|set| set.contains(name)) {
+                    dna_keep.push(name.clone());
+                } else {
+                    rest.push(name.clone());
+                }
+            }
             _ => {}
         }
     }
     let room = MAX_MORPH_TARGETS.saturating_sub(out.keep.len());
-    out.keep.extend(rest.into_iter().take(room));
+    out.keep
+        .extend(dna_keep.into_iter().chain(rest).take(room));
     out.dropped = shapes.len() - out.keep.len();
     out
 }

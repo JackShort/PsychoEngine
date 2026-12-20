@@ -51,7 +51,7 @@ if(!process.argv.includes('--browser-only')){
 }
 
 if(!process.argv.includes('--browser')&&!process.argv.includes('--browser-only'))process.exit(0)
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const compact=process.argv.includes('--compact')
 const read=async f=>JSON.parse(await readFile(f,'utf8'))
 const contact=process.argv.includes('--contact')

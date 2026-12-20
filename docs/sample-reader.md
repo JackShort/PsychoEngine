@@ -51,10 +51,6 @@ To play a finite source, set a graph `duration` in seconds, omit `continuous` an
 
 A [version 1 DSP library](continuous-audio.md) may embed readers and expose rate as a control. It cannot open a file itself. A consuming graph resolves the input from its project and requires the normal `audio.dsp` grant. For a low-level host, inspect a compiled `Bank` and bind each required WAV once with Rust `bind_sample(id, bytes)` or Wasm `bindSample(id, bytes)`. Bind all inputs before starting a voice.
 
-```sh
-python3 -B tests/sample-reader.py --engine target/release/engine --client target/client --browser
-```
-
 The fixture authors one stereo signal with loud guard samples outside its crop. It tests exact loop boundaries, a bad crop, missing data, a DSP library, rate automation, 137-frame stream packets, the film mixer, a 44.1 kHz device context and rejection of a changed delivery file.
 
 

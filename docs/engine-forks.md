@@ -54,7 +54,7 @@ Make source changes under `$FORK/edit`. Call `status` again. Read `patch` and as
 
 ## Verified local run
 
-[The test client](../tests/forks.py) changed only the bloom filter in the isolated renderer. The upstream and edited browser builds used different Wasm modules and produced visibly different captures. Each pair matched within the same version. Native and Wasm checkpoint digests survived restore, seek, pin and rollback.
+The test client changed only the bloom filter in the isolated renderer. The upstream and edited browser builds used different Wasm modules and produced visibly different captures. Each pair matched within the same version. Native and Wasm checkpoint digests survived restore, seek, pin and rollback.
 
 | Standard 1280 × 720 | Original | Modified |
 |---|---:|---:|
@@ -68,6 +68,5 @@ Make source changes under `$FORK/edit`. Call `status` again. Read `patch` and as
 This short ABBA run checks comparison mechanics. It does not establish a sustained speedup. Both builds used a fixed view of the same recording. The final tick remains on screen for the samples beyond the short route.
 
 ```sh
-./scripts/with-env python3 -B tests/forks.py "$PWD/target/repeat-fork" \
   --project "$PROJECT" --engine ./engine
 ```

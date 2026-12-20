@@ -82,8 +82,9 @@ def fingerprint(args):
     resources = hashes(HOME, [
         *list((HOME/"web").rglob("*.mjs")),*list((HOME/"tools/live").rglob("*.mjs")),
         HOME/"scripts/author.py",
-        *(HOME/"tests"/f for f in ("audio.py","harness.mjs","gpu_fixture.py","engine_fixture.py",
-            "sound-events.mjs","sound-events.py","cinema-mix.mjs","navigation_sdk.mjs"))])
+        *(HOME/"tests/runtime"/f for f in ("harness.mjs","cinema-mix.mjs")),
+        *(HOME/"tests/plugins"/f for f in ("audio.py","gpu_fixture.py","engine_fixture.py",
+            "sound-events.mjs","sound-events.py","navigation_sdk.mjs"))])
     identity = dict(engine=binary(args.engine),player=sha(args.client/"player_bg.wasm"),
                     glue=sha(args.client/"player.js"),packageFiles=release,resourceFiles=resources,
                     testFiles=runner,version=catalog["version"])

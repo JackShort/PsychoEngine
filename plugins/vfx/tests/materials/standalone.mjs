@@ -6,7 +6,7 @@ import {join} from "node:path"
 import {pathToFileURL} from "node:url"
 import {createHash} from "node:crypto"
 import {createRequire} from "node:module"
-const {serve,openGPU,observe}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/harness.mjs")))
+const {serve,openGPU,observe}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/runtime/harness.mjs")))
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?join(process.env.NODE_LIB,"pngjs"):"pngjs")
 const [root,profile]=process.argv.slice(2)
 const dir=join(root,"standalone",profile)

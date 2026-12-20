@@ -109,6 +109,11 @@ impl Tree {
             if let Some(v) = n.attr("aria-description") {
                 row["description"] = json!(v)
             }
+            if let Some(v) = n.attr("xr") {
+                row["xr"] = json!(v)
+            } else if n.attr("onPress") == Some("xr") || n.attr("action") == Some("xr") {
+                row["xr"] = json!("enter")
+            }
             if let Some(v) = &n.edit_value {
                 row["value"] = json!(v)
             }

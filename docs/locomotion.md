@@ -139,7 +139,7 @@ The graph evaluates one phase per eligible clip. It continues the current phase 
 
 ## Verification
 
-Run `python3 tests/model_locomotion.py` with a built release host, web client and the local WebGPU test dependencies. It authors a 16-joint character, tests retargeting onto a shorter model, combines an upper-body layer with gaze, hand IK and feet, and compares CLI, Psychoscript and MCP selections. An optional `--prepared path/to/character.asset.json` uses a previously authorized, local character with idle, walk and run clips. The test copies its prepared record and model binary into a temporary project and never acquires an asset. For the paired crowd telemetry see [Geometry and motion sweep](motion-sweep.md).
+Run `python3 tests/plugins/model_locomotion.py` with a built release host, web client and the local WebGPU test dependencies. It authors a 16-joint character, tests retargeting onto a shorter model, combines an upper-body layer with gaze, hand IK and feet, and compares CLI, Psychoscript and MCP selections. An optional `--prepared path/to/character.asset.json` uses a previously authorized, local character with idle, walk and run clips. The test copies its prepared record and model binary into a temporary project and never acquires an asset. For the paired crowd telemetry see [Geometry and motion sweep](motion-sweep.md).
 
 The following timings used a release host. Each row averages 16 outgoing phases with 64 native timing iterations per phase. The positions and velocities are outgoing versus incoming landmarks before crossfade.
 
@@ -171,7 +171,6 @@ The local prepared witch exposed clipping at the ball of the foot while its cali
 ```sh
 CONTACT_APP="$APP" CONTACT_MODEL=walker CONTACT_STRICT=1 \
   cargo test --locked -p art --features cook --test plant_surfaces -- --ignored --nocapture
-node tests/model-locomotion.mjs "$FIXTURE_DIR" --toes
 ```
 
 On the prepared witch content from `877c49866221c5455350`, each pass sampled 549 indexed poses across five clips and 941 full-weight foot contacts. The maximum ankle error stayed at 0.000731 mm. The table counts foot observations whose lowest qualifying vertex crossed each threshold.
@@ -195,7 +194,6 @@ To compare two already exported projects with replay receipts, run the following
 ```sh
 for version in baseline candidate; do
   for profile in standard compact; do
-    python3 -B tests/motion_contacts.py --engine "$ENGINE" "target/$version" ascent witch "$profile" \
       "target/$version-contact/$profile" --shots 36,65,110,159,201,231,316,411,474,532
   done
 done

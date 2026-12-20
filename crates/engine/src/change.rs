@@ -16,9 +16,35 @@ fn normalized(p:&Project)->Result<Value>{
             ensure!(map.insert(id.to_string(),entry.clone()).is_none(),"duplicate ID {id}");
         }
         v[section][name]=Value::Object(map);v[section][ord]=json!(order);
-    }Ok(v)
+    }
+    if let Some(instances)=v["scene"].get_mut("instances").and_then(Value::as_object_mut){
+        for inst in instances.values_mut(){
+            let mut set_map=Map::new();
+            if let Some(arr)=inst.get("removed").and_then(Value::as_array){
+                for item in arr{
+                    if let Some(k)=item.as_str(){set_map.insert(k.to_string(),json!(true));}
+                }
+            }
+            inst["removed"]=Value::Object(set_map);
+            if inst.get("overrides").is_none(){inst["overrides"]=Value::Object(Map::new());}
+        }
+    }
+    Ok(v)
 }
 fn project(mut v:Value)->Result<Project>{
+    if let Some(instances)=v["scene"].get_mut("instances").and_then(Value::as_object_mut){
+        for inst in instances.values_mut(){
+            if let Some(obj)=inst.get("removed").and_then(Value::as_object){
+                let mut keys:Vec<String>=obj.iter().filter(|(_,val)|val.as_bool().unwrap_or(false)).map(|(k,_)|k.clone()).collect();
+                keys.sort();
+                if keys.is_empty(){inst.as_object_mut().unwrap().remove("removed");}
+                else{inst["removed"]=json!(keys);}
+            }
+            if inst.get("overrides").and_then(Value::as_object).is_some_and(Map::is_empty){
+                inst.as_object_mut().unwrap().remove("overrides");
+            }
+        }
+    }
     for (section,name,ord) in [("game","armies","seating"),("scene","entities","entityOrder")]{
         let ids=v[section].as_object_mut().unwrap().remove(ord).context("order missing")?;
         let map=v[section][name].as_object_mut().context("records missing")?;
@@ -121,5 +147,48 @@ pub fn merge(base:&Project,ours:&Project,theirs:&Project)->Result<Project>{
         let mut e=p.scene.entities.last().unwrap().clone();e.id=id.into();p.scene.entities.push(e)
     }
     let both=merge(&b,&a,&c).unwrap();assert_eq!(both.scene.entities.len(),b.scene.entities.len()+2);
+ }
+ #[test]fn nested_prefab_overrides_and_tombstones_three_way_merge(){
+    let mut base=crate::project::template("blank").unwrap();
+    crate::author::patch(&mut base,"scene.patch",&json!({"ops":[
+        {"op":"prefab.define","prefab":"door","tree":{
+            "children":{
+                "left":{"at":[-0.5,1,0],"components":{"Visual":{"kind":"box","color":"#445566"}}},
+                "lamp":{"at":[0,2,0],"components":{"Light":{"color":"#ffffff","lumens":100,"radius":4}}},
+                "badge":{"at":[0,1.4,0],"components":{"Visual":{"kind":"box","color":"#aaaaaa"}}},
+                "plaque":{"at":[0,1.0,0],"components":{"Visual":{"kind":"box","color":"#bbbbbb"}}}
+            }
+        }},
+        {"op":"prefab.instantiate","prefab":"door","id":"door_a","at":[2,0,0]}
+    ]})).unwrap();
+    let mut ours=base.clone();
+    crate::author::patch(&mut ours,"scene.patch",&json!({"ops":[
+        {"op":"set","entity":"door_a--left","component":"Visual","field":"color","value":"#112233"},
+        {"op":"remove","entity":"door_a--badge"}
+    ]})).unwrap();
+    let mut theirs=base.clone();
+    crate::author::patch(&mut theirs,"scene.patch",&json!({"ops":[
+        {"op":"set","entity":"door_a--lamp","component":"Light","field":"lumens","value":220},
+        {"op":"remove","entity":"door_a--plaque"}
+    ]})).unwrap();
+    let rows=diff(&base,&ours).unwrap();
+    assert!(rows.iter().any(|r|r["path"].as_str().unwrap_or("").contains("/scene/instances/door_a/removed/badge")));
+    let merged=merge(&base,&ours,&theirs).unwrap();
+    assert!(merged.validate().is_ok(), "{:?}", merged.issues());
+    assert_eq!(merged.by_id("door_a--left").unwrap().components.visual.as_ref().unwrap().color,"#112233");
+    assert_eq!(merged.by_id("door_a--lamp").unwrap().components.light.as_ref().unwrap().lumens,220.);
+    assert!(merged.by_id("door_a--badge").is_none());
+    assert!(merged.by_id("door_a--plaque").is_none());
+    let inst=&merged.scene.instances["door_a"];
+    assert_eq!(inst.removed,BTreeSet::from(["badge".to_string(),"plaque".to_string()]));
+    assert_eq!(inst.overrides["left"]["Visual"]["color"],"#112233");
+    assert_eq!(inst.overrides["lamp"]["Light"]["lumens"],220.0);
+    // Conflicting edits on the same child light color produce a merge conflict.
+    let mut conflict_l=base.clone();
+    let mut conflict_r=base.clone();
+    crate::author::patch(&mut conflict_l,"scene.patch",&json!({"ops":[{"op":"set","entity":"door_a--lamp","component":"Light","field":"color","value":"#ff0000"}]})).unwrap();
+    crate::author::patch(&mut conflict_r,"scene.patch",&json!({"ops":[{"op":"set","entity":"door_a--lamp","component":"Light","field":"color","value":"#0000ff"}]})).unwrap();
+    let err=merge(&base,&conflict_l,&conflict_r).unwrap_err();
+    assert!(format!("{err:#}").contains("merge_conflict"),"{err:#}");
  }
 }

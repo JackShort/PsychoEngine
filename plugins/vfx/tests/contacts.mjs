@@ -1,6 +1,6 @@
 // Read the renderer's committed contact points at tick 2 on both sides
 // of a restore. Shader work and extra draws cannot change the simulation.
-import {fixture} from "../../../tests/harness.mjs"
+import {fixture} from "../../../tests/runtime/harness.mjs"
 import {readFile,writeFile} from "node:fs/promises"
 import {resolve,join} from "node:path"
 import assert from "node:assert/strict"

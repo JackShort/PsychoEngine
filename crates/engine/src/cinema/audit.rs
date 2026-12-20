@@ -126,9 +126,9 @@ fn image_runner(p: &Plan) -> String {
         &renderer["profile"],
         &hashes["player_bg.wasm"],
         &hashes["player.js"],
-        &hashes["tests/harness.mjs"],
-        &hashes["tests/cinema-worker.mjs"],
-        &hashes["tests/cinema-runtime.mjs"],
+        &hashes["tests/runtime/harness.mjs"],
+        &hashes["tests/runtime/cinema-worker.mjs"],
+        &hashes["tests/runtime/cinema-runtime.mjs"],
     ))
 }
 fn mix_runner(src: &Source) -> Result<String> {
@@ -137,7 +137,7 @@ fn mix_runner(src: &Source) -> Result<String> {
     Ok(world::fingerprint(&(
         &p.engine,
         &p.seal,
-        &hashes["tests/cinema-mix.mjs"],
+        &hashes["tests/runtime/cinema-mix.mjs"],
         &hashes["web/audio.mjs"],
         &hashes["web/audio-graphs.mjs"],
         &hashes["player.js"],

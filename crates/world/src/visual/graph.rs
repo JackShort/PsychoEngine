@@ -150,6 +150,9 @@ pub struct Transition {
     pub blend: f32,
     #[serde(default, skip_serializing_if = "Curve::is_default")]
     pub curve: Curve,
+    /// `"blend"` (default crossfade) or `"inertialize"` (single-pose velocity-preserving decay).
+    #[serde(default, skip_serializing_if = "TransitionMode::is_default")]
+    pub mode: TransitionMode,
     /// Where the destination starts, as a share of one play.
     #[serde(default, skip_serializing_if = "zero")]
     pub offset: f32,
@@ -590,7 +593,7 @@ pub struct Fade {
     pub curve: Curve,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enter {
     pub state: String,
@@ -598,6 +601,8 @@ pub struct Enter {
     pub blend: f32,
     #[serde(default)]
     pub offset: f32,
+    #[serde(default, skip_serializing_if = "TransitionMode::is_default")]
+    pub mode: TransitionMode,
 }
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -670,6 +675,7 @@ impl Request {
                     state,
                     blend: 0.,
                     offset: 0.,
+                    mode: TransitionMode::Blend,
                 },
                 EnterInput::Full(enter) => enter,
             };
@@ -712,6 +718,9 @@ pub struct Machine {
     pub ended: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fades: Vec<Fade>,
+    /// Active velocity-preserving inertialization decay (no fading sources evaluated).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inertialize: Option<Box<Inertialize>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub samples: Vec<Sample>,
     /// Markers the destination state passed during the last step.
@@ -735,11 +744,21 @@ struct Track<'g> {
     from: f64,
     to: f64,
     seconds: f32,
+    /// Effective clip playback rate in clip seconds per real second.
+    clip_rate: f32,
 }
 
 impl<'g> Track<'g> {
     /// Convert an interval of the state clock to this clip's seconds.
-    fn new(serial: u32, looping: bool, from: f64, to: f64, clock: f32, part: Part<'g>) -> Self {
+    fn new(
+        serial: u32,
+        looping: bool,
+        from: f64,
+        to: f64,
+        clock: f32,
+        clip_rate: f32,
+        part: Part<'g>,
+    ) -> Self {
         let scale = part.seconds as f64;
         Self {
             serial,
@@ -748,8 +767,21 @@ impl<'g> Track<'g> {
             from: from * scale,
             to: to * scale,
             seconds: (clock as f64 * scale) as f32,
+            clip_rate,
             part,
         }
+    }
+}
+
+fn part_clip_rate(source: &Source<'_>, part: &Part<'_>, rate: f32) -> f32 {
+    if source.phased {
+        if source.period > 0. {
+            (rate * source.speed * part.seconds / source.period).clamp(0., 64.)
+        } else {
+            0.
+        }
+    } else {
+        (rate * source.speed).clamp(0., 64.)
     }
 }
 
@@ -817,6 +849,7 @@ impl Machine {
         state: &str,
         offset: f32,
         tick: u32,
+        rate: f32,
     ) -> Result<()> {
         let source = graph.source(state, &self.params, clips)?;
         self.state = state.into();
@@ -826,8 +859,13 @@ impl Machine {
         self.clock = source.start(offset);
         self.ended = source.ended(self.clock);
         let at = self.clock as f64;
-        for part in source.parts {
-            let mut track = Track::new(self.serial, source.looping, at, at, self.clock, part);
+        let looping = source.looping;
+        let parts: Vec<_> = {
+            let rates: Vec<f32> = source.parts.iter().map(|p| part_clip_rate(&source, p, rate)).collect();
+            source.parts.into_iter().zip(rates).collect()
+        };
+        for (part, clip_rate) in parts {
+            let mut track = Track::new(self.serial, looping, at, at, self.clock, clip_rate, part);
             track.entered = true;
             tracks.push(track);
         }
@@ -852,21 +890,26 @@ impl Machine {
             let extra = self.fades.len() - MAX_FADES;
             self.fades.drain(..extra);
         }
+        if self.inertialize.as_deref_mut().is_some_and(|i| !i.step()) {
+            self.inertialize = None;
+        }
         let mut tracks = Vec::new();
         let mut entered = false;
         let mut progress = 0.;
         if self.state.is_empty() {
             graph.check(clips)?;
-            self.enter_state(graph, clips, &mut tracks, &graph.graph.entry, 0., tick)?;
+            self.enter_state(graph, clips, &mut tracks, &graph.graph.entry, 0., tick, rate)?;
             entered = true;
         } else {
             for fade in &mut self.fades {
                 let source = graph.source(&fade.state, &self.params, clips)?;
                 let (from, to) = source.advance(&mut fade.clock, &mut fade.cycles, rate);
                 fade.elapsed = advance(fade.elapsed, 1.);
-                for mut part in source.parts {
+                let looping = source.looping;
+                let rates: Vec<f32> = source.parts.iter().map(|p| part_clip_rate(&source, p, rate)).collect();
+                for (mut part, clip_rate) in source.parts.into_iter().zip(rates) {
                     part.fires = false;
-                    tracks.push(Track::new(fade.serial, source.looping, from, to, fade.clock, part));
+                    tracks.push(Track::new(fade.serial, looping, from, to, fade.clock, clip_rate, part));
                 }
             }
             if let Some(done) = self.fades.iter().rposition(|f| f.elapsed >= f.duration) {
@@ -876,8 +919,10 @@ impl Machine {
             let (from, to) = source.advance(&mut self.clock, &mut self.cycles, rate);
             self.ended = source.ended(self.clock);
             progress = source.progress(self.clock, self.cycles);
-            for part in source.parts {
-                tracks.push(Track::new(self.serial, source.looping, from, to, self.clock, part));
+            let looping = source.looping;
+            let rates: Vec<f32> = source.parts.iter().map(|p| part_clip_rate(&source, p, rate)).collect();
+            for (part, clip_rate) in source.parts.into_iter().zip(rates) {
+                tracks.push(Track::new(self.serial, looping, from, to, self.clock, clip_rate, part));
             }
         }
 
@@ -885,7 +930,7 @@ impl Machine {
             if !graph.graph.states.contains_key(&enter.state) {
                 return Err(format!("graph {} has no state {}", self.id, enter.state));
             }
-            Some((enter.state, enter.blend, Curve::Smooth, enter.offset))
+            Some((enter.state, enter.blend, Curve::Smooth, enter.offset, enter.mode))
         } else if entered {
             None
         } else {
@@ -903,30 +948,72 @@ impl Machine {
                         self.params.insert(c.parameter.clone(), Param::Bool(false));
                     }
                 }
-                (t.to.clone(), t.blend, t.curve, t.offset)
+                (t.to.clone(), t.blend, t.curve, t.offset, t.mode)
             })
         };
         // The state that played through this tick, when another replaces it.
         let mut left = None;
-        if let Some((to, blend, curve, offset)) = jump {
+        if let Some((to, blend, curve, offset, mode)) = jump {
             left = Some((self.serial, self.state.clone()));
-            if blend > 0. {
-                if self.fades.len() == MAX_FADES {
-                    self.fades.remove(0);
+            if blend > 0. && mode == TransitionMode::Inertialize {
+                // Capture outgoing pose boundary, drop all fading clips so only
+                // the destination clip evaluates on subsequent frames.
+                let old_weights = self.weights();
+                let mut from_cut = Vec::new();
+                for track in &tracks {
+                    let share = old_weights
+                        .iter()
+                        .find(|(s, _)| *s == track.serial)
+                        .map_or(0., |(_, w)| *w)
+                        * track.part.share;
+                    if share > 0. {
+                        from_cut.push(CutSample {
+                            clip: Some(track.part.clip.into()),
+                            seconds: track.seconds,
+                            rate: track.clip_rate,
+                            looping: track.looping,
+                            weight: share,
+                            scaled: false,
+                        });
+                    }
                 }
-                self.fades.push(Fade {
-                    state: std::mem::take(&mut self.state),
-                    serial: self.serial,
-                    cycles: self.cycles,
-                    clock: self.clock,
-                    elapsed: 0.,
-                    duration: blend,
-                    curve,
-                });
-            } else {
                 self.fades.clear();
+                let before_enter = tracks.len();
+                self.enter_state(graph, clips, &mut tracks, &to, offset, tick, rate)?;
+                let to_cut: Vec<CutSample> = tracks[before_enter..]
+                    .iter()
+                    .filter(|t| t.part.share > 0.)
+                    .map(|t| CutSample {
+                        clip: Some(t.part.clip.into()),
+                        seconds: t.seconds,
+                        rate: t.clip_rate,
+                        looping: t.looping,
+                        weight: t.part.share,
+                        scaled: false,
+                    })
+                    .collect();
+                let prior = self.inertialize.take();
+                self.inertialize = Some(Inertialize::chain(prior, self.serial, blend, from_cut, to_cut));
+            } else {
+                if blend > 0. {
+                    if self.fades.len() == MAX_FADES {
+                        self.fades.remove(0);
+                    }
+                    self.fades.push(Fade {
+                        state: std::mem::take(&mut self.state),
+                        serial: self.serial,
+                        cycles: self.cycles,
+                        clock: self.clock,
+                        elapsed: 0.,
+                        duration: blend,
+                        curve,
+                    });
+                } else {
+                    self.fades.clear();
+                    self.inertialize = None;
+                }
+                self.enter_state(graph, clips, &mut tracks, &to, offset, tick, rate)?;
             }
-            self.enter_state(graph, clips, &mut tracks, &to, offset, tick)?;
         }
 
         let weights = self.weights();
@@ -1030,12 +1117,23 @@ impl Machine {
     /// boundary and each share moves from its previous value.
     pub(super) fn subframe(&mut self, old: Option<&Self>, t: f32) {
         let old = old.filter(|o| o.id == self.id);
+        self.inertialize = Inertialize::subframe_from(
+            self.inertialize.as_deref(),
+            old.and_then(|o| o.inertialize.as_deref()),
+            t,
+        );
+        let cut = self
+            .inertialize
+            .as_deref()
+            .is_some_and(|i| i.serial == self.serial && i.elapsed == 0.);
         for s in &mut self.samples {
             s.seconds -= s.step * (1. - t);
-            let before = old
-                .and_then(|o| o.samples.iter().find(|p| p.key == s.key))
-                .map_or(0., |p| p.weight);
-            s.weight = before + (s.weight - before) * t;
+            if !cut {
+                let before = old
+                    .and_then(|o| o.samples.iter().find(|p| p.key == s.key))
+                    .map_or(0., |p| p.weight);
+                s.weight = before + (s.weight - before) * t;
+            }
         }
     }
 }

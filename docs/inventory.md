@@ -105,7 +105,6 @@ Measured with `sdk.invoke` on the example catalog: `add` and `transfer` about 1,
 
 ```sh
 ./scripts/with-env cargo test --locked -p engine --lib kit::gameplay
-./scripts/with-env python3 tests/inventory.py --browser
 ```
 
 The Rust tests cover stacking, partial adds, both capacity limits, equipment swaps, a swap refused by a full pack, player reach, the typed-state schema, catalog faults, rejected sections, and a save slot restoring the inventory inside a run that then replays by recording and by seeking. The Python check runs 22 commands through `sdk.invoke`, then replays the same series in a sealed build on the native and browser runners and compares the final state, the restored slot and the event count. It needs `target/release/engine` and the WebAssembly player from `scripts/build.sh`.

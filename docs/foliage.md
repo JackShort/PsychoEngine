@@ -14,11 +14,6 @@ The initial selection has a 52 KiB raw allowance per scenery package, charged in
 
 Use `tests/foliage.mjs` on a private Four Banners build. The arguments below assume `build` holds its build ID and `root` points to the folder containing the `app-` directory.
 
-```sh
-node tests/foliage.mjs --root="$root" --client="app-$build" --content="app-$build" --out=target/foliage-check
-node tests/foliage.mjs --root="$root" --client="app-$build" --content="app-$build" --compact=1 --out=target/foliage-check
-```
-
 The first probe reproduces the [motion sweep](motion-sweep.md#streaming-coverage). Four rotations, another time at wind 1.55 and a still-air control give 15 observations per subject. The test holds simulation at tick zero and reads GPU object and material IDs at 512 × 320. It loads imports first on one fresh player and canopy first on another. Both orders must converge. A pixel qualifies for the main count if its distance from the resident silhouette edge is greater than five pixels in the Chebyshev metric. The report includes two- and nine-pixel checks as well as the full silhouette, exterior pixels and submitted instance triangles.
 
 For a paired comparison add `--reference=target/foliage-before` using the same web player, scene, gameplay bytecode and detail pages. The comparison requires identical fully loaded masks and triangle counts. Every view must have no increase at any interior threshold, in uncovered area or in excess pixels. At least one interior count must improve.
@@ -64,10 +59,6 @@ Each affected near tree submitted 268 more triangles while waiting for details. 
 These samples cannot guarantee coverage at arbitrary angles. A software check on 448 unseen synthetic views found 413 deep misses before and 252 after, normalized to a height of 320 px. A further test applied the chosen cards to all 16 placements at 24 views each. Deep misses fell from 68 to 47 on each profile. All 16 placements improved in aggregate over 5 px.
 
 Run `cargo test -j1 -p art --features cook refinement::foliage::` for eligibility, opacity, projection and budget checks. Use fresh output directories for each sweep with the commands above. Add `--sectors=17` for both upload orders, then `--sectors=23 --reverse=0 --material=0` for the one-order stress test. The independent check replaces 23 with 19. The geometry check below reads the two app directories directly.
-
-```sh
-node tests/foliage-source.mjs "$root/$before" "$root/$after" beech
-```
 
 Here `before` and `after` are app directories relative to `root`. The last argument selects a masked prototype by name. The source check verifies that the original UV islands remain complete and that every new triangle comes from the same detail page.
 
@@ -134,9 +125,7 @@ Save the report from `tests/foliage.mjs`. The lighting probe uses its camera pos
 If you have the two clients and scenery under the same test root, use the following from `engine/`.
 
 ```sh
-node tests/foliage-light.mjs --root="$root" --content="$content" --client="$before" \
   --cameras=target/foliage-report/standard.json --out=target/leaf-before
-node tests/foliage-light.mjs --root="$root" --content="$content" --client="$after" \
   --cameras=target/foliage-report/standard.json --out=target/leaf-after \
   --baseline=target/leaf-before
 ```
@@ -272,19 +261,13 @@ do
   then
     content=$after
   fi
-  node tests/foliage.mjs --root="$root" --client="$client" --content="$content" \
     --compact="$small" --sectors=17 --out="$d/$side"
 done
-node tests/foliage-coverage.mjs "$d/before/$profile.json" "$d/after/$profile.json"
 
-node tests/foliage.mjs --root="$root" --client="$client" --content="$before" \
   --compact="$small" --out="$d/cameras"
-node tests/foliage-light.mjs --root="$root" --client="$client" --content="$before" \
   --compact="$small" --cameras="$d/cameras/$profile.json" --ids=15,16,17,18 --zoom=.32,0 --out="$d/lit-before"
-node tests/foliage-light.mjs --root="$root" --client="$client" --content="$after" \
   --compact="$small" --cameras="$d/cameras/$profile.json" --ids=15,16,17,18 --zoom=.32,0 \
   --baseline="$d/lit-before" --out="$d/lit-after"
-node tests/foliage-response.mjs "$d/lit-before" "$d/lit-after" 51
 ```
 
 The coverage comparator requires every recorded row to match, including both page orders and every interior threshold. Use `--sectors=23 --reverse=0 --material=0` on both capture commands for the older one-order stress case. The light comparator checks camera, game digest, object and material mask, geometry counts and image hashes before computing display-referred luma statistics. The optional last argument selects the material ID for a separate mean and standard deviation. The other statistics include the entire frame, including buildings and sky.

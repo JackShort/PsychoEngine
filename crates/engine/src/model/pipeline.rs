@@ -55,6 +55,11 @@ pub fn compressed_gltf(bytes: &[u8]) -> bool {
 pub fn check_gltf(bytes: &[u8]) -> Result<()> {
     gltf_scene::check_document(bytes)
 }
+#[cfg(feature = "test-hooks")]
+pub fn convert_for_test(file: &str, bytes: &[u8], settings: &Value) -> Result<()> {
+    let _ = convert(file, bytes, settings)?;
+    Ok(())
+}
 type Files = BTreeMap<String, Vec<u8>>;
 
 const MAX_TRIANGLES: usize = 3_000_000;

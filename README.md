@@ -230,13 +230,14 @@ cargo install --locked wasm-bindgen-cli --version 0.2.130
 ### Run checks
 
 ```sh
-./scripts/with-env cargo test --locked --workspace --no-fail-fast
-node --test tests/cadence.mjs tests/resolution.mjs tests/gi-cost.test.mjs tests/live-worker.test.mjs tests/arcade-unit.mjs tests/storage.mjs
-python3 tests/reference.py
-./scripts/with-env python3 tests/agent.py --socket --browser
-./scripts/with-env python3 tests/sdk.py --folder target/sdk-validation
-./scripts/with-env node tests/delivery.mjs <collection-dir> target/delivery-proof
+./scripts/check.sh              # Tier 1: Clippy correctness + strict contract lints, Rust tests, CPU Node/Python suites, manifest & privacy checks
+./scripts/check.sh --verify     # Isolated verify/ workspace: property-based (PBT) and stateful model-based (MBT) suites with shrinking
+./scripts/check.sh --headless   # Tier 1 + verify/ + release engine/Wasm build + headless CLI/MCP/daemon/SDK checks
+./scripts/check.sh --gpu        # Tier 3: hardware WebGPU / Playwright browser acceptance suites
+python3 -B scripts/run-tests.py --list --tier unit-node --tier unit-py --tier e2e
 ```
+
+Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`, `harbour/`, `weather/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Cargo tests default `ENGINE_STATE` into `target/test-state` via [.cargo/config.toml](.cargo/config.toml) so local runs stay isolated from live sessions. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
 
 Use fresh output directories for independent runs. The default Rust suite excludes a slow optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
 

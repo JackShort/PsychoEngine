@@ -6,7 +6,7 @@ import {pathToFileURL} from "node:url"
 import assert from "node:assert/strict"
 
 const sdk=process.env.ENGINE_HOME
-const {fixture}=await import(pathToFileURL(join(sdk,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(sdk,"tests/runtime/harness.mjs")))
 const root=resolve(process.argv[2])
 const read=async p=>JSON.parse(await readFile(p,"utf8"))
 const digest=buf=>createHash("sha256").update(buf).digest("hex")

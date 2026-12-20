@@ -1,12 +1,28 @@
 //! Device-independent draw list. Images and glyphs share a bounded atlas.
 use crate::{
     package::Package,
-    tree::{Box2, Node},
+    panel::Panel,
+    tree::{Box2, Node, ViewProjection},
     *,
 };
+use std::rc::Rc;
+
 pub const EDGE: u32 = 2048;
 pub const MAX_QUADS: usize = 16384;
 pub type Quad = [[f32; 4]; 8];
+
+/// Subset of interface nodes to include in a draw pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawFilter {
+    /// Emit all visible nodes (single-view default).
+    All,
+    /// Emit only world-anchored (`world={[x,y,z]}`), world-surface (`surface={...}`),
+    /// and diegetic 3D headset panel nodes (per-eye stereo and per-view multi-view).
+    WorldOnly,
+    /// Emit only 2D screen-space overlay nodes (drawn once over split-screen views).
+    ScreenOnly,
+}
+
 pub struct Patch {
     pub origin: [u32; 2],
     pub size: [u32; 2],
@@ -128,13 +144,16 @@ impl Atlas {
         self.glyphs.insert(key, tile);
         Some(tile)
     }
-    fn push(
+    #[allow(clippy::too_many_arguments)]
+    fn push_raw(
         &mut self,
-        n: &Node,
         b: Box2,
+        matrix: glam::Affine2,
+        depth: f32,
+        clip: Box2,
         src: Option<Box2>,
-        mut color: Color,
-        mut edge: Color,
+        color: Color,
+        edge: Color,
         radius: f32,
         width: f32,
     ) {
@@ -145,16 +164,9 @@ impl Atlas {
         if b.width <= 0. || b.height <= 0. {
             return;
         }
-        color[3] *= n.alpha;
-        edge[3] *= n.alpha;
-        let x = n.matrix.matrix2.x_axis;
-        let y = n.matrix.matrix2.y_axis;
-        let t = n.matrix.translation;
-        let (depth, clip) = if let Some(panel) = &n.panel {
-            (-((MAX_QUADS + 1 - panel.index) as f32), n.panel_clip)
-        } else {
-            (n.depth.unwrap_or(-1.), n.clip)
-        };
+        let x = matrix.matrix2.x_axis;
+        let y = matrix.matrix2.y_axis;
+        let t = matrix.translation;
         self.quads.push([
             b.coords(),
             [x.x, y.x, t.x, depth],
@@ -166,9 +178,85 @@ impl Atlas {
             [radius, width, if src.is_some() { 1. } else { 0. }, 0.],
         ])
     }
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        n: &Node,
+        matrix: glam::Affine2,
+        node_clip: Box2,
+        node_depth: Option<f32>,
+        panels: &[Rc<Panel>],
+        diegetic_bands: &[[f32; 2]],
+        b: Box2,
+        src: Option<Box2>,
+        mut color: Color,
+        mut edge: Color,
+        radius: f32,
+        width: f32,
+    ) {
+        if b.width <= 0. || b.height <= 0. {
+            return;
+        }
+        color[3] *= n.alpha;
+        edge[3] *= n.alpha;
+        if let Some(panel) = &n.panel {
+            if panel.diegetic && diegetic_bands.len() >= 2 {
+                let transformed = b.transformed(matrix);
+                let x_min = transformed.x;
+                let x_max = transformed.x + transformed.width;
+                for (strip_idx, &[s0, s1]) in diegetic_bands.iter().enumerate() {
+                    if x_max <= s0 || x_min >= s1 {
+                        continue;
+                    }
+                    if panels.get(strip_idx).is_some_and(|p| p.hidden.is_some()) {
+                        continue;
+                    }
+                    let strip_clip = n.panel_clip.intersect(Box2 {
+                        x: s0,
+                        y: -1e5,
+                        width: s1 - s0,
+                        height: 2e5,
+                    });
+                    if strip_clip.area() <= 0. {
+                        continue;
+                    }
+                    let depth = -((MAX_QUADS + 1 - strip_idx) as f32);
+                    self.push_raw(b, matrix, depth, strip_clip, src, color, edge, radius, width);
+                }
+                return;
+            }
+            let depth = -((MAX_QUADS + 1 - panel.index) as f32);
+            self.push_raw(b, matrix, depth, n.panel_clip, src, color, edge, radius, width);
+        } else {
+            self.push_raw(
+                b,
+                matrix,
+                node_depth.unwrap_or(-1.),
+                node_clip,
+                src,
+                color,
+                edge,
+                radius,
+                width,
+            );
+        }
+    }
     // Crop in local coordinates, including the corresponding glyph UVs.
     // The same clip then works on rotated boxes and projected panels.
-    fn letter(&mut self, n: &Node, mut b: Box2, mut source: Box2, color: Color, mut exact: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn letter(
+        &mut self,
+        n: &Node,
+        matrix: glam::Affine2,
+        node_clip: Box2,
+        node_depth: Option<f32>,
+        panels: &[Rc<Panel>],
+        diegetic_bands: &[[f32; 2]],
+        mut b: Box2,
+        mut source: Box2,
+        color: Color,
+        mut exact: bool,
+    ) {
         if n.field.is_some() {
             let clip = b.intersect(n.content);
             if clip.area() == 0. {
@@ -184,13 +272,38 @@ impl Atlas {
                 b = clip;
             }
         }
-        let index = self.quads.len();
-        self.push(n, b, Some(source), color, [0.; 4], 0., 0.);
-        if exact && let Some(q) = self.quads.get_mut(index) {
-            q[7][2] = 3.;
+        let start = self.quads.len();
+        self.push(
+            n,
+            matrix,
+            node_clip,
+            node_depth,
+            panels,
+            diegetic_bands,
+            b,
+            Some(source),
+            color,
+            [0.; 4],
+            0.,
+            0.,
+        );
+        if exact {
+            for q in &mut self.quads[start..] {
+                q[7][2] = 3.;
+            }
         }
     }
-    fn sprite(&mut self, n: &Node, key: &str) {
+    #[allow(clippy::too_many_arguments)]
+    fn sprite(
+        &mut self,
+        n: &Node,
+        matrix: glam::Affine2,
+        node_clip: Box2,
+        node_depth: Option<f32>,
+        panels: &[Rc<Panel>],
+        diegetic_bands: &[[f32; 2]],
+        key: &str,
+    ) {
         let Some(tile) = self.images.get(key) else {
             self.dropped += 1;
             return;
@@ -221,43 +334,160 @@ impl Atlas {
                         width: x[i + 1] - x[i],
                         height: y[j + 1] - y[j],
                     };
-                    self.push(n, rect(x, y), Some(rect(u, v)), tint, [0.; 4], 0., 0.)
+                    self.push(
+                        n,
+                        matrix,
+                        node_clip,
+                        node_depth,
+                        panels,
+                        diegetic_bands,
+                        rect(x, y),
+                        Some(rect(u, v)),
+                        tint,
+                        [0.; 4],
+                        0.,
+                        0.,
+                    )
                 }
             }
         } else {
-            self.push(n, b, Some(source), tint, [0.; 4], n.paint.radius, 0.)
+            self.push(
+                n,
+                matrix,
+                node_clip,
+                node_depth,
+                panels,
+                diegetic_bands,
+                b,
+                Some(source),
+                tint,
+                [0.; 4],
+                n.paint.radius,
+                0.,
+            )
         }
     }
-    fn process(&mut self, s: &Surface) -> bool {
+    fn push_reticle(
+        &mut self,
+        s: &Surface,
+        panels: &[Rc<Panel>],
+        diegetic_bands: &[[f32; 2]],
+    ) {
+        let Some(hit) = &s.router.input.ray_hit else {
+            return;
+        };
+        let panel_idx = if hit.panel == crate::panel::DIEGETIC_ID && !diegetic_bands.is_empty() {
+            let x = hit.local[0];
+            diegetic_bands
+                .iter()
+                .position(|b| x >= b[0] && x <= b[1])
+                .or(Some(0))
+        } else {
+            panels
+                .iter()
+                .find(|p| p.id == hit.panel && !p.diegetic)
+                .map(|p| p.index)
+        };
+        let Some(idx) = panel_idx else { return };
+        let Some(panel) = panels.get(idx) else { return };
+        if panel.hidden.is_some() {
+            return;
+        }
+        let r = 7.0;
+        let rect = Box2 {
+            x: hit.local[0] - r,
+            y: hit.local[1] - r,
+            width: r * 2.0,
+            height: r * 2.0,
+        };
+        let depth = -((MAX_QUADS + 1 - idx) as f32);
+        self.push_raw(
+            rect,
+            glam::Affine2::IDENTITY,
+            depth,
+            panel.extent(),
+            None,
+            [1.0, 1.0, 1.0, 0.95],
+            [0.08, 0.14, 0.20, 0.95],
+            r,
+            2.0,
+        );
+    }
+    fn process(
+        &mut self,
+        s: &Surface,
+        view_proj: Option<&ViewProjection>,
+        filter: DrawFilter,
+    ) -> bool {
         self.quads.clear();
         self.text = 0;
         self.dropped = 0;
+        let panels: &[Rc<Panel>] = match view_proj {
+            Some(vp) => &vp.panels,
+            None => &s.tree.panels,
+        };
+        let empty_bands: &[[f32; 2]] = &[];
+        let diegetic_bands: &[[f32; 2]] = match view_proj {
+            Some(vp) => &vp.diegetic_bands,
+            None => s
+                .tree
+                .diegetic
+                .as_ref()
+                .map_or(empty_bands, |d| d.bands.as_slice()),
+        };
         let mut packed = true;
         for &ix in &s.tree.order {
             let n = &s.tree.nodes[ix];
-            if !n.visible {
+            let is_spatial = n.panel.is_some() || n.world_root;
+            match filter {
+                DrawFilter::All => {}
+                DrawFilter::WorldOnly if !is_spatial => continue,
+                DrawFilter::ScreenOnly if is_spatial => continue,
+                _ => {}
+            }
+            let (visible, matrix, node_clip, node_depth) = match view_proj {
+                Some(vp) => {
+                    let vn = &vp.nodes[ix];
+                    (vn.visible, vn.matrix, vn.clip, vn.depth)
+                }
+                None => (n.visible, n.matrix, n.clip, n.depth),
+            };
+            if !visible {
                 continue;
             }
             let p = &n.paint;
             if p.bg[3] > 0. || p.gradient.is_some() || p.border_width > 0. {
-                let index = self.quads.len();
-                self.push(n, n.local, None, p.bg, p.border, p.radius, p.border_width);
+                let start = self.quads.len();
+                self.push(
+                    n,
+                    matrix,
+                    node_clip,
+                    node_depth,
+                    panels,
+                    diegetic_bands,
+                    n.local,
+                    None,
+                    p.bg,
+                    p.border,
+                    p.radius,
+                    p.border_width,
+                );
                 // A solid quad does not need an atlas region. Reuse that slot
                 // for the other color stop and keep the submission size fixed.
-                if let Some((degrees, mut end)) = p.gradient
-                    && let Some(q) = self.quads.get_mut(index)
-                {
+                if let Some((degrees, mut end)) = p.gradient {
                     end[3] *= n.alpha;
-                    q[4] = end;
-                    q[7][3] = degrees + 1.;
+                    for q in &mut self.quads[start..] {
+                        q[4] = end;
+                        q[7][3] = degrees + 1.;
+                    }
                 }
             }
             if let Some(src) = n.attr("src") {
-                self.sprite(n, src)
+                self.sprite(n, matrix, node_clip, node_depth, panels, diegetic_bands, src)
             }
             let Some(para) = &n.paragraph else { continue };
             let text = &p.text;
-            let m = n.matrix.matrix2;
+            let m = matrix.matrix2;
             let axis_aligned = n.panel.is_none()
                 && (m.x_axis.x - 1.).abs() < 1e-5
                 && m.x_axis.y.abs() < 1e-5
@@ -278,16 +508,8 @@ impl Atlas {
                 (desired_px, key_q, axis_aligned && desired_px < 320., scale)
             };
             let whole = gauge(text.size);
-            let tx = if axis_aligned {
-                n.matrix.translation.x
-            } else {
-                0.
-            };
-            let ty = if axis_aligned {
-                n.matrix.translation.y
-            } else {
-                0.
-            };
+            let tx = if axis_aligned { matrix.translation.x } else { 0. };
+            let ty = if axis_aligned { matrix.translation.y } else { 0. };
             let content = n.content;
             if let Some(field) = &n.field {
                 // The contrast preference trades the translucent wash for a
@@ -300,7 +522,20 @@ impl Atlas {
                 };
                 for &band in &field.bands {
                     let color = if field.composing() { p.color } else { marked };
-                    self.push(n, band, None, color, [0.; 4], 0., 0.);
+                    self.push(
+                        n,
+                        matrix,
+                        node_clip,
+                        node_depth,
+                        panels,
+                        diegetic_bands,
+                        band,
+                        None,
+                        color,
+                        [0.; 4],
+                        0.,
+                        0.,
+                    );
                 }
             }
             let mut y = content.y;
@@ -333,7 +568,20 @@ impl Atlas {
                         width: icon.size[0],
                         height: icon.size[1],
                     };
-                    self.push(n, b, Some(source), tint, [0.; 4], 0., 0.);
+                    self.push(
+                        n,
+                        matrix,
+                        node_clip,
+                        node_depth,
+                        panels,
+                        diegetic_bands,
+                        b,
+                        Some(source),
+                        tint,
+                        [0.; 4],
+                        0.,
+                        0.,
+                    );
                 }
                 for g in &line.glyphs {
                     if self.quads.len() >= MAX_QUADS {
@@ -366,6 +614,11 @@ impl Atlas {
                     if let Some((offset, color)) = p.shadow {
                         self.letter(
                             n,
+                            matrix,
+                            node_clip,
+                            node_depth,
+                            panels,
+                            diegetic_bands,
                             Box2 {
                                 x: snap_x(b.x + offset[0]),
                                 y: snap_y(b.y + offset[1]),
@@ -385,6 +638,11 @@ impl Atlas {
                         };
                         self.letter(
                             n,
+                            matrix,
+                            node_clip,
+                            node_depth,
+                            panels,
+                            diegetic_bands,
                             Box2 {
                                 x: b.x + shift,
                                 ..b
@@ -394,28 +652,85 @@ impl Atlas {
                             exact && desired_px >= 18.,
                         )
                     }
-                    self.letter(n, b, tile.region, ink, exact);
+                    self.letter(
+                        n,
+                        matrix,
+                        node_clip,
+                        node_depth,
+                        panels,
+                        diegetic_bands,
+                        b,
+                        tile.region,
+                        ink,
+                        exact,
+                    );
                     self.text += 1;
                 }
                 y += line.height;
             }
             if let Some(caret) = n.field.as_ref().and_then(|f| f.caret) {
-                self.push(n, caret, None, p.color, [0.; 4], 0., 0.);
+                self.push(
+                    n,
+                    matrix,
+                    node_clip,
+                    node_depth,
+                    panels,
+                    diegetic_bands,
+                    caret,
+                    None,
+                    p.color,
+                    [0.; 4],
+                    0.,
+                    0.,
+                );
             }
+        }
+        if filter != DrawFilter::ScreenOnly {
+            self.push_reticle(s, panels, diegetic_bands);
         }
         packed
     }
     pub fn prepare(&mut self, s: &Surface) -> Result<()> {
+        self.prepare_filtered(s, DrawFilter::All)
+    }
+    pub fn prepare_filtered(&mut self, s: &Surface, filter: DrawFilter) -> Result<()> {
         self.pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
         self.panels.clear();
-        self.panels
-            .extend(s.tree.panels.iter().rev().map(|p| p.uniform()));
+        if filter != DrawFilter::ScreenOnly {
+            self.panels
+                .extend(s.tree.panels.iter().rev().map(|p| p.uniform()));
+        }
         if self.source != s.package.digest {
             self.reset(&s.package)?
         }
-        if !self.process(s) {
+        if !self.process(s, None, filter) {
             self.reset(&s.package)?;
-            self.process(s);
+            self.process(s, None, filter);
+        }
+        Ok(())
+    }
+    /// Prepare quads and panel uniforms reprojected for a specific stereo eye or
+    /// multi-view camera without mutating `s.tree`.
+    pub fn prepare_for_view(
+        &mut self,
+        s: &Surface,
+        vp: [f32; 16],
+        view_logical: [f32; 2],
+        filter: DrawFilter,
+    ) -> Result<()> {
+        self.pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
+        let projected = s.tree.reproject_for_view(vp, view_logical);
+        self.panels.clear();
+        if filter != DrawFilter::ScreenOnly {
+            self.panels
+                .extend(projected.panels.iter().rev().map(|p| p.uniform()));
+        }
+        if self.source != s.package.digest {
+            self.reset(&s.package)?
+        }
+        if !self.process(s, Some(&projected), filter) {
+            self.reset(&s.package)?;
+            self.process(s, Some(&projected), filter);
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 // Use a committed waterfall. Change only diagnostic camera light inputs.
 // No object reaches into the package or rewrites its shader.
-import {fixture} from '../../../tests/harness.mjs'
+import {fixture} from '../../../tests/runtime/harness.mjs'
 import {strict as check} from 'node:assert'
 import {createHash} from 'node:crypto'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'

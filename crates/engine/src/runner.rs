@@ -8,10 +8,26 @@ use world::{Run,Recording,Project,Command,PLAYER_NONE,Pos};
 mod observe;
 mod journal;
 mod profile;
+mod qa_check;
+mod qa_playtest;
 mod sweep;
-pub(crate) use sweep::background as sweep_job;
+mod triage;
+pub(crate) fn sweep_job(db:&Db,s:&Session,args:&Value,progress:&mut dyn FnMut(usize,usize)->Result<()>)->Result<sweep::Output>{
+    if args["base"]["kind"]==qa_playtest::OP{
+        qa_playtest::background(db,s,args,progress)
+    }else{
+        sweep::background(db,s,args,progress)
+    }
+}
+pub fn qa_check(db:&Db,s:&Session,a:&Value)->Result<Value>{qa_check::run(db,s,a)}
+pub fn qa_playtest(db:&Db,s:&Session,a:&Value)->Result<Value>{qa_playtest::dispatch(db,s,a)}
+pub fn profile_triage(db:&Db,s:&Session,a:&Value)->Result<Value>{triage::dispatch(db,s,a)}
 #[cfg(test)]
 mod sweep_tests;
+#[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
+mod triage_tests;
 #[derive(Serialize,Deserialize)]
 struct Saved{
     #[serde(default)] origin:Option<String>,

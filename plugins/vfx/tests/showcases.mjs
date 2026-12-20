@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import {readFile,writeFile} from "node:fs/promises"
 import {resolve} from "node:path"
-import {fixture} from "../../../tests/harness.mjs"
+import {fixture} from "../../../tests/runtime/harness.mjs"
 
 for(const name of ["industrial-blast","trace-mark"]){
   const out=resolve(process.argv[2],name)

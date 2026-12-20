@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
 import os from 'node:os'
 const root=resolve(process.argv[2])
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const get=async f=>JSON.parse(await readFile(resolve(root,f+'.json'),'utf8'))
 const a=await get('author'),samples=await get('lights')
 const client='app-'+a.build

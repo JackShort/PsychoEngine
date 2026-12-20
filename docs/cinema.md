@@ -66,7 +66,7 @@ A multiplayer authority can provide the same film source. Ask `network.recording
 
 ### Select a build in Psychoscript
 
-`studio().film.sequence(shots, options)` and `film.shot(options)` retain the revision at construction. Without an explicit target, later scene edits leave these bound shots on that revision. Unbound `film.estimate` and `film.preview` use the current studio revision. An explicit `build` on either a shot or a call selects its own revision. Setting both `revision` and `build` asks the engine to verify the pair. A mismatch fails before rendering. `render.capture` and `render.sweep` follow the same rule for explicit builds. See the [two-revision test](../tests/studio-pins.py).
+`studio().film.sequence(shots, options)` and `film.shot(options)` retain the revision at construction. Without an explicit target, later scene edits leave these bound shots on that revision. Unbound `film.estimate` and `film.preview` use the current studio revision. An explicit `build` on either a shot or a call selects its own revision. Setting both `revision` and `build` asks the engine to verify the pair. A mismatch fails before rendering. `render.capture` and `render.sweep` follow the same rule for explicit builds. See the two-revision test.
 
 ## Time and tracks
 
@@ -286,7 +286,7 @@ The delivery receipt records decoder delay handling. With audio it also contains
 
 ## Local review page
 
-Run `node tests/cinema-review.mjs "$PROJECT" "$PLAN"` after generating a preview or master. Open the printed HTML file locally. It uses relative links to files beside the source project. It does not copy or upload footage. The page checks the frame receipt digests, original mix and any encoded movies. Run `film.verify` for the complete media check.
+Run `node tests/plugins/cinema-review.mjs "$PROJECT" "$PLAN"` after generating a preview or master. Open the printed HTML file locally. It uses relative links to files beside the source project. It does not copy or upload footage. The page checks the frame receipt digests, original mix and any encoded movies. Run `film.verify` for the complete media check.
 
 Use the shot names, sequence markers, arrow keys or transport buttons to select frames. Choose **Source PNG** to inspect the exact original image behind a movie frame. Select a point on the charts to see the exposure-adjusted linear luminance, mean irradiance and peak audio level. Each chart uses the ordered set of rendered frames. Gaps and cuts break the light and irradiance curves. A focus target and error appear where the sequence supplies a measurement. Links open the selected frame receipt, image and EXR passes.
 
@@ -306,26 +306,13 @@ The worker requires Node.js, Playwright and a Chromium build with WebGPU. The pr
 
 Set a local free-space reserve in whole GiB with `ENGINE_CINEMA_RESERVE_GIB`, default 1. At UHD keep additional room for the readback buffer, temporary writes and platform swap. For timing tests `ENGINE_CINEMA_DELAY_MS` can add up to 250 milliseconds per sample without changing frame times. Resolution, geometry, take length, GPU limits and readback all affect throughput.
 
-```sh
-node tests/cinema.mjs
-node tests/cinema.mjs --browser
-node tests/cinema.mjs --webm --mp4
-node tests/cinema.mjs --uhd-codec
-```
-
 These checks use a private Periastron workspace. Set `CINEMA_BUILD` to reuse a particular local build, `ENGINE_BIN` for a different worker executable, and `CINEMA_REPORT` to retain the result. The CPU check drives the public CLI, `examples/programs/cinema-check.psy` and MCP with `--tools sequence,film`. The browser check also renders a scripted actor override, checks a rational frame clock and all pass formats, verifies local sound and a separate stem, compares a one-frame stereo extract across a gain ramp with the same samples in the full mix, temporarily withholds one test pass, resumes, compares an isolated frame and exercises an unavailable encoder. Its generated private timeline makes the repair test independent of a user's masters. For a short delivery preflight, `--uhd-codec` renders four 3840 × 2160 frames with one sample each, delivers an MP4 at full size and a 1280 × 720 WebM, then checks both decoded copies against the original audio clock.
 
-Run [the interruption test](../tests/cinema-recovery.mjs) with `node tests/cinema-recovery.mjs`. It cancels a private four-frame job during the third pass, checks its first two staged passes through MCP and damages one staged image without changing its size. It checks that resume preserves the intact beauty files and PCM without rewriting them, then identifies a changed renderer before launch. Add `--archive` to also scan selected frames of the saved Four Banners master without writing to the film directory. Set `CINEMA_RECOVERY_REPORT` for a report file.
+Run the interruption test with `node tests/cinema-recovery.mjs`. It cancels a private four-frame job during the third pass, checks its first two staged passes through MCP and damages one staged image without changing its size. It checks that resume preserves the intact beauty files and PCM without rewriting them, then identifies a changed renderer before launch. Add `--archive` to also scan selected frames of the saved Four Banners master without writing to the film directory. Set `CINEMA_RECOVERY_REPORT` for a report file.
 
 For the Four Banners acceptance film, run `examples/programs/cinema-arch.psy` with `input.build` in a private workspace. Preserve the returned `source`. Run `cinema-sheet.psy` with `input.source`, then `cinema-review.psy` with the same source, `input.masks: true` and `input.renderRail: true` for the ordered cut samples, separate camera revisions, visibility, collision and fit tests. `tests/cinema-check.mjs` independently reads the paired masks. Return to the original source for `cinema-render.psy`. Without `input.queue: true` that program only creates the full 24-second UHD plan.
 
 The fixture runner drives those same programs from a private session. Start with planning or inspection. The last command launches a complete offline job.
-
-```sh
-node tests/cinema-arch.mjs
-node tests/cinema-arch.mjs --preview
-ENGINE_CINEMA_RESERVE_GIB=11 node tests/cinema-arch.mjs --master
-```
 
 Use `CINEMA_PROJECT`, `CINEMA_REVISION` and `CINEMA_BUILD` together to target a particular project snapshot. The fixture uses a new camera and take ID for each run. Preview checks 192 two-subject rail frames, an infeasible variation, a controlled obstruction and a separate collision. It decodes the masks and checks the original sheet and repeated time samples. Each run writes its output under `target/cinema-arch/`. The browser check writes `preview.html` and the master adds `index.html` for local review. Use `CINEMA_REPORT` for an extra report copy.
 
@@ -339,7 +326,7 @@ The master test is resource intensive. At 3840 × 2160 it renders 576 full frame
 | --- | --- |
 | Direction | The [Psychoscript programs](../examples/programs/cinema-arch.psy) ran through the public CLI. The MCP retry returned the original job and receipt. Two evaluations of frame 364 around a seek to frame 143 returned the same pose. All eight preview samples matched the master's pose and clock, including both sides of each cut. The preview queued zero master jobs. |
 | Separate camera revision | Both riders fit the requested 5% safe rectangle at 50 mm for all 192 frames at 640 × 360. Constraining the rail produced 192 infeasible frames. The worker decoded 400 paired masks. A green standard reduced the companion's visible silhouette to 11.6% at frame 185. Framing alone does not guarantee visibility. |
-| Deliberate obstruction | The masks showed that `tree_8` obscured part or all of the rider in [336, 347). It was the dominant occluder in [336, 346). A separate camera collision test reported contact with the arch proxy near frame 336.35. The final master used the original camera revision. |
+| Deliberate obstruction | The masks showed that `tree_8` obscured part or all of the rider in 336, 347). It was the dominant occluder in [336, 346). A separate camera collision test reported contact with the arch proxy near frame 336.35. The final master used the original camera revision. |
 | Images | 576 PNGs at 3840 × 2160 and 24 fps. Each frame also has linear half-float beauty, direct and indirect EXRs. The two diffuse passes precede atmospheric and display effects. The verifier checked 2,889 files totaling 48,153,069,925 bytes. |
 | Sampling | Each integrated pass used 8 temporal × 4 spatial samples and 8 warm-up draws. The job recorded 55,296 integrated samples and 13,824 warm-up draws, with 96 GI rays per probe and 4096-pixel shadows. |
 | World and tracking | All 1,441 states including tick zero agreed with the headless take. The roster retained 200 people, 40 horses and eight siege models. The 85 mm shot reached the tracked rider at frame 364 with zero measured focus error. |
@@ -362,12 +349,10 @@ Run `node tests/cinema-record.mjs` to check the recorded results under `tests/re
 To rebuild the local page after moving the project or clearing the build cache, run the following from the engine directory. This reads the archived project without a simulation worker or an encoder.
 
 ```sh
-PLAN=$(node -p "require('./tests/records/g11.json').master.plan")
-node tests/cinema-review.mjs examples/four-banners "$PLAN" \
-  target/cinema-review/under-the-arch.html tests/records/g11.json
+node tests/plugins/cinema-review.mjs examples/four-banners "$PLAN" \
 ```
 
-Use the [fixture runner](../tests/cinema-arch.mjs) for a new production from source. A new engine, player, camera or build changes the plan fingerprint. Compare the resulting metrics under the declared rendering and timing conditions.
+Use the [fixture runner for a new production from source. A new engine, player, camera or build changes the plan fingerprint. Compare the resulting metrics under the declared rendering and timing conditions.
 
 ### Reopen an existing production
 

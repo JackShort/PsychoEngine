@@ -194,6 +194,9 @@ impl Service{
             "script.run"=>{
                 let agent=self.clone();program::execute(&db,&s,&a,Arc::new(move|name,input|agent.call(name,input)))
             },
+            "qa.check"=>runner::qa_check(&db,&s,&a),
+            "qa.playtest"=>runner::qa_playtest(&db,&s,&a),
+            "profile.triage"=>runner::profile_triage(&db,&s,&a),
             _ if cmd.effect=="run"=>runner::mutate(&db,&s,op,&a),
             _ if op.starts_with("run.")||matches!(op,"journey.inspect"|"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings")||op.starts_with("battle.")&&cmd.effect=="read"||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
             _ if matches!(cmd.effect,"edit"|"preview")=>{
@@ -309,7 +312,17 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         _ if op.starts_with("plugin.")=>crate::plugins::inspect(p,rev,op,a),
         "geometry.query"|"geometry.sample"=>crate::geometry::inspect_at(&db.root,crate::levels::scope(p,a)?.as_ref(),rev,op,a),
         _ if op.starts_with("geometry.")=>crate::geometry::inspect_at(&db.root,p,rev,op,a),
-        "prefab.list"=>Ok(json!({"revision":rev,"prefabs":p.scene.prefabs,"instances":p.scene.instances.iter().map(|(k,v)|json!({"entity":k,"prefab":v.prefab})).collect::<Vec<_>>() })),
+        "prefab.list"=>{
+            let scene_val=serde_json::to_value(&p.scene)?;
+            let instances=p.scene.instances.iter().map(|(k,v)|{
+                let mut row=json!({"entity":k,"prefab":v.prefab});
+                if !v.nodes.is_empty(){row["nodes"]=json!(v.nodes);}
+                if !v.overrides.is_empty(){row["overrides"]=json!(v.overrides);}
+                if !v.removed.is_empty(){row["removed"]=json!(v.removed);}
+                row
+            }).collect::<Vec<_>>();
+            Ok(json!({"revision":rev,"prefabs":scene_val["prefabs"],"instances":instances}))
+        },
         "script.read"=>Ok(json!({"revision":rev,"id":a["id"],"source":p.scripts.get(a.text("id")?).context("unknown script")?})),
         "route.list"=>Ok(json!({"revision":rev,"routes":p.routes.values().collect::<Vec<_>>()})),
         "kit.list"|"kit.describe"|"kit.bundle"=>crate::kit::inspect(p,op,a),

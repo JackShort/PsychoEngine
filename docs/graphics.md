@@ -25,9 +25,4 @@ Request `parts:["passes","renderer"]` with `runtime.query` from an attached deve
 
 Inspect `graphics.stages[].timing` for measured GPU milliseconds and the submission frame associated with the completed sample. A missing or pending timer includes a reason. Do not assign delayed timestamps to the newest frame. Keep static cost estimates separate from measurements. Use [the profiling guide](profiling.md) for full-route budgets.
 
-```sh
-python3 tests/graphics.py --folder target/preflight
-python3 tests/transients.py --out target/allocations
-```
-
 The first check exercises the public interfaces, invalid replacements and actual browser output. The second uses a four-pass chain, compares reference and pooled captures and attaches to the live renderer. At 960 × 544 the test saved 8,355,840 bytes across two textures. All 522,240 pixels, including alpha, matched at threshold zero. This figure applies to that chain. It does not estimate savings for a game with no custom passes.
