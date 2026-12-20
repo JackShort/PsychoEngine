@@ -275,8 +275,9 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 ## Limits and what was checked
 
 - Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
-- Windows: the player type-checks for `x86_64-pc-windows-gnu` from a Mac. It has not been linked or run. The Zig link wrapper that [cross-builds the CLI](cross-build.md) does not accept the export list of the `player` library's DLL form, nor the import libraries of the `windows` and `winapi` crates, so a link needs a Windows toolchain.
-- Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs the ALSA and udev development packages.
+- Windows: the player builds and links for `x86_64-pc-windows-gnu` from a Mac through [the cross-build](cross-build.md). It imports only system DLLs. It has not run.
+- Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
+- [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
 - An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble, split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream and live occlusion are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on. The clipboard works on macOS only.
 - One window and no fullscreen switch in the shell. Use the system's own fullscreen control.

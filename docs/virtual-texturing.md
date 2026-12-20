@@ -68,7 +68,7 @@ Parallax moves a relief material's reads by up to the height divided by the cosi
 
 **Several views.** Every view of a frame adds its requests to the same bits: the first view clears them, each view gathers its own pixels with the same rotation, and the last view starts the readback. A split screen therefore asks for what every view sees.
 
-**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session. `tests/virtual_texturing.py --levels` covers this path. Its game opens in a hall with no streamed material and changes level to a vault whose two walls stream 4096 tiles.
+**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session. `tests/virtual_texturing.py --levels` covers this path. Its game opens in a hall with no streamed material and changes level to a vault whose two walls stream 4096 tiles. A live material swap that brings in tiles adds the attachment the same way. `tests/virtual_texturing.py --swap` covers both live paths. The development host passes page requests through, and a swap drops the pages of the build it leaves.
 
 **Requests.** Every wanted tile brings its coarser ancestors. The missing ones are ordered coarsest first, since a coarse tile also stands in for every finer one below it. `Renderer.virtualRequests()` lists up to eight pages, each with a mask of the tiles it should deliver.
 
@@ -154,6 +154,22 @@ The centre of the terrain view, from the array alone and with every tile:
 
 **Desktop player.** `tests/virtual_texturing.py --desktop` exports the first project natively and plays it in a 960 × 540 window on an Apple M3 Max with Metal: Standard, BC7, 1690 × 950 internal pixels at a 1920 × 1080 surface. Forty frames into play the starting view, both walls 6 m away, wanted 205 tiles and held all 205, from 16 pages and 7,583,360 uploaded bytes, with no eviction. The feedback pass took 0.094 and 0.118 ms by timestamp query in two runs. Frames held the display's 16.7 ms. The renderer's memory estimate was 266,396,024 bytes.
 
+**Live swaps.** `tests/virtual_texturing.py --swap` builds two projects in the development host and swaps each live in a Chromium session.
+
+* **Model swap.** The walls GLB cooked at 512 is replaced by the same GLB at 4096 with `models.swap`.
+* **Material swap.** A grid surface on a plate is replaced by the same surface at 4096 with `runtime.apply`, which plans it as a material swap.
+
+Each swap goes forward, back and forward again:
+
+| Swap | 512 | 4096 | 512 again | 4096 again |
+| --- | --- | --- | --- | --- |
+| Model | disabled, no feedback | 23 tiles resident of 23 wanted, from 3 page deliveries | disabled, cache emptied, attachment kept | 23 of 23, 4 deliveries |
+| Material | disabled, no feedback | 16 of 16, 2 deliveries | disabled, cache emptied, attachment kept | 16 of 16, 2 deliveries |
+
+No tile was missing once settled, and no page failed. The cache was 65,253,888 bytes whenever it was allocated.
+
+Before this round both swaps were broken. The development host refused page names, so a model swap asked for 31 tiles and received none. A material swap rebound the old surface programs, so it reported the 512 array with no feedback.
+
 ## Limits
 
 * Blended materials keep whole pyramids at 2048 or below. An opaque streamed material drawn see-through, for example while it fades, writes no feedback either. It samples tiles that other surfaces asked for and otherwise its array.
@@ -161,7 +177,7 @@ The centre of the terrain view, from the array alone and with every tile:
 * A parallax shift longer than a tile asks for its two ends and nothing between. The largest height, 63.75 mm, can move reads by about 320 mm at a grazing view, which crosses two finest tiles of a 4096 map spread over 4 m. Reads between take the nearest coarser resident tile unless neighbouring pixels asked for theirs.
 * Terrain requests leave out the forward pass's warp of the main ground layers, up to a tenth of their repeat. The tiles around a warped read are usually wanted by neighbouring pixels.
 * Compact and Mobile have no cache. Their 256 arrays hold every material whole.
-* A level or model replacement that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. The level fixture changes level once. A live model replacement that first brings tiles is covered by the build and review only.
+* A level change, live model swap or material swap that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. Rolling back keeps the feedback attachment and empties the cache. Swaps were tested in Chromium only, not in the desktop player.
 * When skin light and all three plugin signals fill the forward attachments, feedback is left out and virtual layers draw their arrays.
 * A cooked model, tiles included, must fit in 24 MiB.
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
@@ -182,6 +198,7 @@ node --test tests/virtual-pages.test.mjs
 python3 -B tests/virtual_texturing.py
 python3 -B tests/virtual_texturing.py --desktop
 python3 -B tests/virtual_texturing.py --levels --desktop
+python3 -B tests/virtual_texturing.py --swap
 ```
 
-The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
+The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. `--swap` builds the two swap projects and swaps them live in Chromium through the development host, and writes `swap.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
