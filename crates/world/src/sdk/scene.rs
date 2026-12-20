@@ -81,6 +81,7 @@ struct Scene {
     tick: u32,
     physics: Physics,
     poses: Map<String, Presentation>,
+    owns_poses: bool,
     npc: Option<crate::npc::Storage>,
     generations: Map<String, u32>,
     extensions: Option<Barrier>,
@@ -114,13 +115,22 @@ impl<'a> Guard<'a> {
             if slot.is_some() {
                 return Err("nested SDK scene dispatch".into());
             }
+            let has_extensions = !game.extensions.is_empty();
+            let (poses, owns_poses, extensions) = if has_extensions {
+                let snapshot = game.poses.clone();
+                let ext = Barrier::take(game, &stage, seed);
+                (snapshot, false, ext)
+            } else {
+                (std::mem::take(&mut game.poses), true, None)
+            };
             *slot = Some(Scene {
                 tick,
                 weather: game.weather(&stage).clone(),
-                extensions: Barrier::take(game, &stage, seed),
+                extensions,
                 stage,
                 physics: std::mem::take(&mut game.physics),
-                poses: std::mem::take(&mut game.poses),
+                poses,
+                owns_poses,
                 npc: game.npc.take(),
                 generations,
                 navigation: game.navigation.take(),
@@ -140,8 +150,10 @@ impl<'a> Guard<'a> {
         if let Some(barrier) = scene.extensions {
             barrier.restore(game)
         }
+        if scene.owns_poses {
+            game.poses = scene.poses;
+        }
         game.physics = scene.physics;
-        game.poses = scene.poses;
         game.npc = scene.npc;
         game.navigation = scene.navigation;
         Some(scene.reservation)
