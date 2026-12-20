@@ -175,7 +175,7 @@ impl Renderer {
         if local {
             out.image("localRadiance", &self.steady.transport.reflection_map, true)
         }
-        for (id, img) in shadows.iter().zip(&self.steady.shadow) {
+        for (id, img) in shadows.iter().zip(self.steady.shadow.iter()) {
             out.image(id, img, false)
         }
         for (id, img) in [

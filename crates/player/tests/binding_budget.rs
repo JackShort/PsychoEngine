@@ -1,0 +1,178 @@
+//! What every pass that shades lights binds, per entry point and stage,
+//! against WebGPU's portable per-stage defaults: 16 sampled textures, 16
+//! samplers, 8 storage buffers, 4 storage textures and 12 uniform buffers
+//! of at most 64 KiB each. Run with `--nocapture` for the table that
+//! docs/binding-budget.md reproduces.
+#[path = "../src/materials/link.rs"]
+mod detail;
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+use std::collections::BTreeMap;
+
+const PRECISION: &str = "alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;";
+
+fn lit(src: &str) -> String {
+    [
+        PRECISION,
+        include_str!("../src/shaders/global.wgsl"),
+        world::extension_gpu::illumination::NATIVE_LOCAL,
+        world::extension_gpu::illumination::NATIVE_SUN,
+        include_str!("../src/shaders/trace.wgsl"),
+        src,
+    ]
+    .join("\n")
+}
+fn forward(tiles: bool) -> String {
+    let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), true);
+    let main = detail::link_virtual(main, tiles);
+    lit(&[main.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"))
+}
+fn image_formation() -> String {
+    [
+        PRECISION,
+        include_str!("../src/shaders/global.wgsl"),
+        world::extension_gpu::illumination::NATIVE_LOCAL,
+        include_str!("../src/shaders/air.wgsl"),
+        world::water::WGSL,
+        include_str!("../src/shaders/water.wgsl"),
+        include_str!("../src/shaders/screen.wgsl"),
+    ]
+    .join("\n")
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct Counts {
+    pub sampled: usize,
+    pub samplers: usize,
+    pub storage: usize,
+    pub storage_textures: usize,
+    pub uniforms: usize,
+    /// Largest uniform buffer in bytes.
+    pub largest_uniform: u32,
+}
+/// Per entry point and stage, what it binds, with each binding's kind.
+fn survey(name: &str, src: &str) -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
+    let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+    let mut layouter = naga::proc::Layouter::default();
+    layouter.update(module.to_ctx()).unwrap();
+    let mut out = BTreeMap::new();
+    for (index, entry) in module.entry_points.iter().enumerate() {
+        let reads = info.get_entry_point(index);
+        let mut c = Counts::default();
+        let mut list = vec![];
+        for (h, g) in module.global_variables.iter() {
+            let Some(binding) = g.binding.as_ref() else { continue };
+            if reads[h].is_empty() {
+                continue;
+            }
+            let kind = match (&module.types[g.ty].inner, g.space) {
+                (naga::TypeInner::Image { class: naga::ImageClass::Storage { .. }, .. }, _) => {
+                    c.storage_textures += 1;
+                    "storage texture".to_string()
+                }
+                (naga::TypeInner::Image { dim, arrayed, class, .. }, _) => {
+                    c.sampled += 1;
+                    let depth = matches!(class, naga::ImageClass::Depth { .. });
+                    format!("{}{:?}{}", if depth { "depth " } else { "" }, dim, if *arrayed { " array" } else { "" })
+                }
+                (naga::TypeInner::Sampler { comparison }, _) => {
+                    c.samplers += 1;
+                    if *comparison { "comparison sampler" } else { "sampler" }.to_string()
+                }
+                (_, naga::AddressSpace::Uniform) => {
+                    c.uniforms += 1;
+                    let size = layouter[g.ty].size;
+                    c.largest_uniform = c.largest_uniform.max(size);
+                    format!("uniform {size} B")
+                }
+                (_, naga::AddressSpace::Storage { access }) => {
+                    c.storage += 1;
+                    let size = layouter[g.ty].size;
+                    let write = access.contains(naga::StorageAccess::STORE);
+                    format!("storage{} {}", if write { " read-write" } else { "" }, if size == 0 { "runtime".into() } else { format!("{size} B+") })
+                }
+                _ => "other".to_string(),
+            };
+            list.push((binding.binding, format!("{} {kind}", g.name.clone().unwrap_or_default())));
+        }
+        list.sort();
+        out.insert(format!("{name}/{}:{:?}", entry.name, entry.stage), (c, list));
+    }
+    out
+}
+fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
+    let mut out = BTreeMap::new();
+    out.extend(survey("forward", &forward(false)));
+    out.extend(survey("forward+tiles", &forward(true)));
+    out.extend(survey("probes", &lit(include_str!("../src/shaders/probes.wgsl"))));
+    // Native probe updates trace through the adapter's ray queries
+    // (shader_source::link_ray_query), which add two bindings.
+    let walk = "fn mesh_trace(o:vec3f";
+    let probes = lit(include_str!("../src/shaders/probes.wgsl"));
+    assert_eq!(probes.matches(walk).count(), 1);
+    let traced = ["enable wgpu_ray_query;", &probes.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
+    out.extend(survey("probes+rays", &traced));
+    out.extend(survey("image", &image_formation()));
+    out.extend(survey(
+        "live",
+        &lit(&[include_str!("../src/shaders/main.wgsl"), include_str!("../src/shaders/diagnostic_live.wgsl")].join("\n")),
+    ));
+    out
+}
+
+#[test]
+fn print_the_binding_table() {
+    for (name, (c, list)) in all() {
+        if list.is_empty() {
+            continue;
+        }
+        println!("{name}: {c:?}");
+        for (binding, what) in list {
+            println!("    {binding:>3} {what}");
+        }
+    }
+}
+
+/// WebGPU's portable per-stage defaults hold for every entry point.
+#[test]
+fn every_entry_fits_the_portable_limits() {
+    for (name, (c, _)) in all() {
+        assert!(c.sampled <= 16, "{name}: {c:?}");
+        assert!(c.samplers <= 16, "{name}: {c:?}");
+        assert!(c.storage <= 8, "{name}: {c:?}");
+        assert!(c.storage_textures <= 4, "{name}: {c:?}");
+        assert!(c.uniforms <= 12, "{name}: {c:?}");
+        assert!(c.largest_uniform <= 65536, "{name}: {c:?}");
+    }
+}
+
+/// Every pass that reads the lamp book also reads the lamp tables and the
+/// light profiles: render.rs binds the three together.
+#[test]
+fn lamp_book_tables_and_profiles_bind_together() {
+    for (name, (_, list)) in all() {
+        let has = |b: u32| list.iter().any(|(n, _)| *n == b);
+        if has(44) || has(45) || has(46) {
+            assert!(has(44) && has(45) && has(46), "{name}: {list:?}");
+        }
+    }
+}
+
+/// Headroom kept for what comes next: the forward surface shaders leave
+/// four of their sixteen textures free with every material feature on, and
+/// no uniform binding is more than three quarters full.
+#[test]
+fn forward_keeps_four_textures_free() {
+    let all = all();
+    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "diagnostic_shaded"] {
+        let (c, _) = &all[&format!("forward+tiles/{entry}:Fragment")];
+        assert!(c.sampled <= 12, "{entry}: {c:?}");
+    }
+    let (c, _) = &all["forward+tiles/transparent:Fragment"];
+    assert!(c.sampled <= 14, "transparent: {c:?}");
+    for (name, (c, _)) in &all {
+        assert!(c.largest_uniform < 65536 * 3 / 4, "{name}: {c:?}");
+    }
+}

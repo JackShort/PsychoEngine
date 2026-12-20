@@ -143,29 +143,59 @@ pub struct Camera {
     /// Focal length in pixels.
     pub focal: f32,
 }
+/// One tile's view: `LampEntry` in sources.wgsl, which unpacks the tile
+/// word into the atlas rectangle. Tiles and the atlas edge are powers of
+/// two and every origin a multiple of 16 texels, so the shader rebuilds
+/// the rectangle exactly as `rect` computes it.
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct View {
     pub clip: Mat4,
+    /// Origin in 16-texel steps in bits 0 to 23, then the base-two
+    /// logarithms of the atlas edge and of the tile edge.
+    pub tile: u32,
+    pub near: f32,
+    pub far: f32,
+    /// Tangent of the half angle.
+    pub tan: f32,
+}
+impl View {
+    pub fn new(clip: Mat4, tile: &Tile, edge: u32, near: f32, far: f32, half: f32) -> Self {
+        assert!(edge.is_power_of_two() && tile.size.is_power_of_two() && edge < 1 << 16);
+        assert!(tile.x % 16 == 0 && tile.y % 16 == 0 && tile.x < edge && tile.y < edge);
+        let word = tile.x >> 4 | (tile.y >> 4) << 12 | edge.trailing_zeros() << 24 | tile.size.trailing_zeros() << 28;
+        Self { clip, tile: word, near, far, tan: half.tan() }
+    }
     /// Atlas UV origin and size.
-    pub rect: Vec4,
+    pub fn rect(&self) -> Vec4 {
+        let size = (1u32 << (self.tile >> 28)) as f32;
+        let at = |shift: u32| ((self.tile >> shift & 0xfff) << 4) as f32;
+        vec4(at(0), at(12), size, size) / (1u32 << (self.tile >> 24 & 15)) as f32
+    }
     /// Tile texels, near and far planes, tangent of the half angle.
-    pub lens: Vec4,
+    pub fn lens(&self) -> Vec4 {
+        vec4((1u32 << (self.tile >> 28)) as f32, self.near, self.far, self.tan)
+    }
 }
 /// The shader's directory of views. Matches `LampBook` in sources.wgsl.
-/// The area highlight table and the light profile gains ride at its end,
-/// written once: they add no binding to the passes that read local lights.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Book {
     pub faces: [[u32; 4]; FACE_ROWS],
     pub views: [View; VIEWS],
+}
+pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
+/// Tables the lamp shaders read, written once: `LampTables` in sources.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Tables {
+    /// The area highlight table (area.wgsl).
     pub lobes: [[u32; 4]; LOBE_CELLS],
     /// Intensity of each photometric profile layer over a uniform source of
     /// the same flux, 4π over its solid angle; one for a projected layer.
     pub gains: [[f32; 4]; world::light_profile::MAX_PROFILES / 4],
 }
-pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
+pub const TABLE_BYTES: usize = std::mem::size_of::<Tables>();
 mod lobe {
     include!("area_lobe_table.rs");
 }
@@ -357,11 +387,7 @@ impl Plan {
             slots_used: 0,
             cache: false,
             modes: [0; MAX_LAMPS],
-            book: {
-                let mut book: Box<Book> = bytemuck::zeroed_box();
-                book.lobes = lobe_cells();
-                book
-            },
+            book: bytemuck::zeroed_box(),
             views: 0,
             requested: 0,
             hits: 0,
@@ -786,12 +812,7 @@ impl Plan {
             let v = self.views;
             let index = e.key.lamp * 6 + e.key.face as usize;
             self.book.faces[index / 8][index / 2 % 4] |= (v as u32 + 1) << (16 * (index % 2));
-            let edge = self.edge as f32;
-            self.book.views[v] = View {
-                clip: e.key.clip,
-                rect: vec4(tile.x as f32, tile.y as f32, tile.size as f32, tile.size as f32) / edge,
-                lens: vec4(tile.size as f32, e.near, e.range, e.half.tan()),
-            };
+            self.book.views[v] = View::new(e.key.clip, &tile, self.edge, e.near, e.range, e.half);
             self.views += 1;
         }
         self.slots_used = slot;
@@ -902,7 +923,9 @@ mod tests {
             views += 1;
             let view = p.book.views[v as usize - 1];
             let t = e.tile.unwrap();
-            assert_eq!(view.rect * p.edge as f32, vec4(t.x as f32, t.y as f32, t.size as f32, t.size as f32));
+            let rect = vec4(t.x as f32, t.y as f32, t.size as f32, t.size as f32) / p.edge as f32;
+            assert_eq!(view.rect().to_array().map(f32::to_bits), rect.to_array().map(f32::to_bits));
+            assert_eq!(view.lens(), vec4(t.size as f32, e.near, e.range, e.half.tan()));
             let origin = Vec4::from_array(lights[e.key.lamp].pos_radius).truncate();
             let projected = view.clip.project_point3(origin + e.axis);
             assert!(projected.truncate().length() < 1e-5 && (0.0..1.).contains(&projected.z));
@@ -1339,6 +1362,9 @@ mod lobe_tests {
             assert!(c[4] > 0. && c[4] < 1.3 && c[5] >= 0. && c[5] <= c[4] && c[6] <= c[4] * 1.001, "{c:?}");
         }
         assert_eq!(BOOK_BYTES % 16, 0);
-        assert!(BOOK_BYTES <= 65536, "the book must fit one uniform binding");
+        assert_eq!(TABLE_BYTES % 16, 0);
+        // A quarter of each uniform binding stays free for what comes next.
+        assert!(BOOK_BYTES < 65536 * 3 / 4, "{BOOK_BYTES}");
+        assert!(TABLE_BYTES < 65536 * 3 / 4, "{TABLE_BYTES}");
     }
 }

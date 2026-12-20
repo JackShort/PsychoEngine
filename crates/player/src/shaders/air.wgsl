@@ -39,12 +39,12 @@ fn air_sun_shadow(p:vec3f)->f32{
     let c0=f.sun_near*vec4f(p,1.);
     let uv0=c0.xy/max(c0.w,.000001)*vec2f(.5,-.5)+.5;
     if all(uv0>vec2f(.008))&&all(uv0<vec2f(.992))&&c0.z>=0.&&c0.z<=1.{
-        return textureSampleCompareLevel(sun_shadow_near,local_filter,uv0,c0.z-.0012);
+        return textureSampleCompareLevel(sun_shadows,local_filter,uv0,0,c0.z-.0012);
     }
     let c1=f.sun_far*vec4f(p,1.);
     let uv1=c1.xy/max(c1.w,.000001)*vec2f(.5,-.5)+.5;
     if all(uv1>vec2f(.008))&&all(uv1<vec2f(.992))&&c1.z>=0.&&c1.z<=1.{
-        return textureSampleCompareLevel(sun_shadow_far,local_filter,uv1,c1.z-.0022);
+        return textureSampleCompareLevel(sun_shadows,local_filter,uv1,1,c1.z-.0022);
     }
     return 1.;
 }

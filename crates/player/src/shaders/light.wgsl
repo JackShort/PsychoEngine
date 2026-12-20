@@ -3,6 +3,9 @@
 @group(0) @binding(2) var oe_shadow_b:texture_depth_2d;
 @group(0) @binding(3) var oe_shadow_compare:sampler_comparison;
 @group(0) @binding(37) var sun_distant:texture_depth_2d_array;
+// The near and far cascades as layers 0 and 1 (sun_pair.rs). Plugins read
+// them as oe_shadow_a and oe_shadow_b, which native passes leave unbound.
+@group(0) @binding(39) var sun_pair:texture_depth_2d_array;
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
    // bit 0 = valid, bits 1..15 = ray count, bits 16..31 = age frames.
@@ -84,7 +87,7 @@ fn sun_clip(i:u32)->mat4x4f{
    return f.sun_wide[i-2u];
 }
 fn sun_side(i:u32)->f32{
-   if i<2u{return f32(textureDimensions(oe_shadow_a).x);}
+   if i<2u{return f32(textureDimensions(sun_pair).x);}
    return f32(textureDimensions(sun_distant).x);
 }
 // Texel size, clip depth span and centre depth of a cascade. The detail
@@ -96,15 +99,13 @@ fn sun_pitch(i:u32)->f32{
 fn sun_span(i:u32)->f32{return f.cascade_depth[select(i,0u,i==SUN_DETAIL)];}
 fn sun_mid(i:u32)->f32{return f.cascade_mid[select(i,0u,i==SUN_DETAIL)];}
 fn sun_compare(i:u32,uv:vec2f,z:f32)->f32{
-   if i==0u{return textureSampleCompareLevel(oe_shadow_a,oe_shadow_compare,uv,z);}
-   if i==1u{return textureSampleCompareLevel(oe_shadow_b,oe_shadow_compare,uv,z);}
+   if i<2u{return textureSampleCompareLevel(sun_pair,oe_shadow_compare,uv,i32(i),z);}
    return textureSampleCompareLevel(sun_distant,oe_shadow_compare,uv,i32(i)-2,z);
 }
 fn sun_depth(i:u32,uv:vec2f)->f32{
    let side=sun_side(i);
    let at=clamp(vec2i(uv*side),vec2i(0),vec2i(i32(side)-1));
-   if i==0u{return textureLoad(oe_shadow_a,at,0);}
-   if i==1u{return textureLoad(oe_shadow_b,at,0);}
+   if i<2u{return textureLoad(sun_pair,at,i32(i),0);}
    return textureLoad(sun_distant,at,i32(i)-2,0);
 }
 // Sunflower points: even coverage of a disk for any tap count.
@@ -156,12 +157,30 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    }
    return lit/f32(f.cascade.z);
 }
+// oe_sun_cascade_sample in sun.wgsl, step for step, on the native pair.
+fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacing:f32)->f32{
+    let ndl=clamp(dot(n,sun),0.,1.);
+    let q=p+n*(.68-.44*ndl)*spacing+sun*spacing*.34;
+    let coord=clip*vec4f(q,1.);
+    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
+    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
+    if !wide{return sun_compare(i,uv,coord.z);}
+    let inv=vec2f(1.)/vec2f(textureDimensions(sun_pair));
+    let r=1.15*inv;
+    let d0=vec2f(.3827,-.9239)*r;
+    let d1=vec2f(.9239,.3827)*r;
+    let a=sun_compare(i,uv+d0,coord.z);
+    let b=sun_compare(i,uv-d0,coord.z);
+    let c=sun_compare(i,uv+d1,coord.z);
+    let e=sun_compare(i,uv-d1,coord.z);
+    return (a+b+c+e)*.25;
+}
 // `wide` asks for the profile's filtered lookup. Probe updates pass false.
 fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    let filtered=wide&&f.settings.x==0u;
    let soft=filtered&&f.cascade.z>0u;
    if i<2u&&!soft{
-      return oe_sun_cascade_sample(i==0u,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);
+      return sun_pair_sample(i,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);
    }
    let spacing=sun_pitch(i);
    let ndl=sat(dot(n,f.sun.xyz));

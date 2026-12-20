@@ -52,7 +52,7 @@ Plugins that read lights through `oe_source_power` see the plain cone (see Limit
 
 ## Storage and cost
 
-The profiles that a project's lights name, up to 32 sorted by asset ID, become layers of one sRGB texture array, which the shaders sample through four texel loads. The array takes binding 45 and needs no sampler. A project without profiles binds one dark texel. Each layer's multiplier rides at the end of the local shadow book, the uniform that already holds the shadow views and the area highlight table, so it costs no binding of its own.
+The profiles that a project's lights name, up to 32 sorted by asset ID, become layers of one sRGB texture array, which the shaders sample through four texel loads. The array takes binding 45 and needs no sampler. A project without profiles binds one dark texel. Each layer's multiplier is stored in the lamp tables at binding 46, the uniform that also holds the area highlight table.
 
 | Profile | Texels a side | Memory per profile | Most memory |
 | --- | --- | --- | --- |
@@ -61,7 +61,7 @@ The profiles that a project's lights name, up to 32 sorted by asset ID, become l
 
 Each lit pixel pays this for each profiled spot that reaches it: one frame built from the beam, an `atan2` and an `acos` (or a divide for a projected profile), four texel loads and a bilinear blend. In the fixture, three profiled spots cover most of a 960 × 540 view. On an Apple M3 Max the forward pass took 1.97 ms with profiles and 1.99 ms without in the standard profile, and 1.29 ms against 1.34 ms in the compact one. The difference is inside the GPU clock's noise.
 
-A build carries each profile's map in `world.json`: about 22 KB for a grey profile and 66 KB for a coloured image.
+A build carries each profile's map in `world.json`: about 22 KB for a grey profile and 66 KB for a coloured image. It keeps every profile that a scene light names, or a light in a prefab that a streamed world stamps while it runs. A streamed region's lamps then find their layers as any other light does.
 
 ## Switch it off for one draw
 
@@ -102,4 +102,3 @@ With proxy visibility the mapped spot's floor changes by 0 percent. On the gobo,
 - The photometric map is grey. Colour comes only from a projected image.
 - A project holds at most 32 profiles. The lights of any beyond the first 32 by asset ID shine with their plain cone.
 - A profile is project data. Gameplay cannot change or read it, and it stays out of driven state hashes.
-- Lights inside prefabs that a streamed world stamps while it runs are not scanned for profiles.

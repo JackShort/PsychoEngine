@@ -93,7 +93,7 @@ Highlights integrate the engine's own specular lobe over the source as a linearl
 cargo run --release -p player --example fit_area_lobe > crates/player/src/area_lobe_table.rs
 ```
 
-The table rides at the end of the local shadow book as half floats and is written once. It adds no texture or binding, so the busiest forward shader still samples 13 of its 16 textures. The book takes 61,440 of a uniform binding's 65,536 bytes.
+The table is stored as half floats in the lamp tables, a uniform at binding 46 that is written once and also holds the light profile gains. It adds no texture. The tables take 9,344 bytes and the shadow view book 44,032, each under three quarters of a uniform binding's 65,536 bytes: see [binding budget](binding-budget.md).
 
 A rectangle integrates over its panel. A tube integrates over a ribbon along its axis turned to face the receiver. The ribbon widens toward its ends so that it subtends what the isotropic line of the tube's diffuse light does. The result is divided by the diffuse light of the same corners and multiplied by the light's radiance, so its shadow, window and power carry over. The Fresnel factor is Schlick's at the half vector of the direction from which the lobe meets the source. As the source covers more of the lobe, it moves to the table's mean over the lobe. A fixed mean gave the rough floor 22 percent too much highlight, because at a grazing view most of the mean comes from the lobe's far tail. A metal's result is bounded by the clamped reflectance. On an anisotropic surface the source is squeezed across the reflected ray by the lobe's stretch, which keeps the lobe's energy.
 

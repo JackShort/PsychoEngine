@@ -12,6 +12,11 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     let mut out=p.scene.entities.iter().filter(|e|e.components.prop.as_ref().and_then(|v|v.asset.as_deref())==Some(id)||e.components.visual.as_ref().is_some_and(|v|v.uses(id))).map(|e|e.id.clone()).collect::<Vec<_>>();
     // A spot light shaped by a photometric or projected profile.
     out.extend(p.scene.entities.iter().filter(|e|e.components.light.as_ref().and_then(|l|l.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|e|format!("light:{}",e.id)));
+    // The same in a prefab that a streamed world stamps while it runs: the
+    // sealed world keeps those prefabs (project::cook_for).
+    let stamps=p.game.play.as_ref().and_then(|v|v.levels.as_ref()?.cells.as_ref()?.stream.as_ref()).map(|s|&s.stamps[..]).unwrap_or_default();
+    let stamped=stamps.iter().map(|s|s.prefab.as_str()).collect::<BTreeSet<_>>();
+    out.extend(stamped.into_iter().filter(|k|p.scene.prefabs.get(*k).and_then(|c|c.light.as_ref()?.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|k|format!("prefab:{k}/light")));
     if let Some(surface)=&p.game.terrain().surfaces{out.extend(surface.users(id))}
     out.extend(crate::geometry::collision_users(p,id));
     if let Some(play)=&p.game.play{
@@ -288,5 +293,38 @@ pub fn inspect(root:&Path,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         let rows=p.assets.iter().filter(|(k,v)|a.opt("search").is_none_or(|s|k.contains(s)||v.author.contains(s)||v.format==s))
           .map(|(name,v)|json!({"id":name,"digest":v.digest,"format":v.format,"bytes":v.bytes,"distribute":v.distribute,"license":v.license,"users":users(p,name)})).collect();
         page(rows,rev,a)
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A profile that only a stamped prefab's light names is used: sealing
+    /// keeps it for the lamps the streamed world places.
+    #[test]
+    fn stamped_prefab_lights_use_their_profiles() {
+        let lamp = json!({"Transform":{"translation":[0,4,0]},
+            "Light":{"color":"#ffffff","lumens":1000,"radius":8,"spot":{"direction":[0,-1,0],"inner":30,"outer":40},"profile":{"asset":"beam"}}});
+        let stamps = json!([{"id":"lamps","prefab":"lamp","count":1,"seed":1}]);
+        let cells = json!({"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+            "stream":{"extent":{"min":[-1,0,-1],"max":[1,0,1]},"assign":true,
+                "budget":{"maxLive":9,"loadsPerTick":4,"maxEntities":256,"maxParked":8},"stamps":stamps}});
+        let asset = json!({"digest":"0".repeat(64),"format":"profile","source":"","license":"CC0","author":"test","distribute":true,"bytes":1});
+        let mut p: Project = serde_json::from_value(json!({
+            "game":{"schema":1,"id":"lamps","name":"Lamps","scene":"lamps","seed":1,"tickLimit":100,"armies":[],"rules":"main",
+                "terrain":{"form":"flat","water":"dry"},"environment":{},
+                "play":{"state":{},"levels":{"version":1,"initial":"start","shared":["hero"],"scenes":{"start":{}},"cells":cells}}},
+            "scene":{"schema":1,"scene":"lamps","prefabs":{"lamp":lamp},"entities":[
+                {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,1,0]}}}]},
+            "assets":{"beam":asset},
+            "scripts":{"main":""},
+        }))
+        .unwrap();
+        assert_eq!(users(&p, "beam"), ["prefab:lamp/light"]);
+        // A prefab no stamp places is not part of the sealed world.
+        p.game.play.as_mut().unwrap().levels.as_mut().unwrap().cells.as_mut().unwrap().stream.as_mut().unwrap().stamps.clear();
+        assert!(users(&p, "beam").is_empty());
     }
 }

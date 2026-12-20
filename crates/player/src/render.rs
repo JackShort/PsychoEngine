@@ -156,7 +156,7 @@ struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
-    fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
+    fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
     shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
@@ -177,7 +177,7 @@ fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials
     if p.signals.feedback{
         // Virtual layers: page table, tile cache, layer table and filter.
         let (pages,cache)=maps.tiles.views();
-        inputs.extend([tex(40,pages),tex(41,cache),buf(42,&maps.tiles.table),sample(43,&maps.tiles.sampler)]);
+        inputs.extend([buf(40,pages),tex(41,cache),buf(42,&maps.tiles.table),sample(43,&maps.tiles.sampler)]);
     }
     group(d,pass,&inputs)
 }
@@ -193,16 +193,16 @@ impl SteadyBindings{
     let t=&r.transport;
     let gi=std::array::from_fn(|i|{
         #[allow(unused_mut)]
-        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+        let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)];
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),sample(34,&p.shadow_filter)];
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
     });
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
-        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)];
+        let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
@@ -269,9 +269,9 @@ impl Targets{
     let u=&r.uniform;
     std::array::from_fn(|i|group(d,&p.compose,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
-        tex(8,&r.shadow[0].view),tex(25,&r.shadow[1].view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
+        tex(8,&r.shadow.view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
         buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),sample(34,&p.shadow_filter)
     ]))
  }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
@@ -347,7 +347,7 @@ impl Targets{
     let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
-    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
+    let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
     let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact);
     let dust=group(d,&p.dust,&[buf(0,u),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,&r.dome.view),sample(23,&p.tile)]);
@@ -567,7 +567,7 @@ impl Renderer{
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=tier.sun_shadow();
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
-      let shadow=[Image::new(&device,"near sun",shadow_size,shadow_size,DEPTH),Image::new(&device,"far sun",shadow_size,shadow_size,DEPTH)];
+      let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
       let noise=grain_map(&device,&queue);
       let mut cast=Cast::new(&game.project);
       let actors=[("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{

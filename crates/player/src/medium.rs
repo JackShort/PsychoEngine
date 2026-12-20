@@ -47,7 +47,7 @@ impl Grid {
         p: &ComputePipeline,
         u: &Buffer,
         t: &Transport,
-        shadow: &[Image; 2],
+        shadow: &crate::sun_pair::SunPair,
         local: &local_shadow::Atlas,
         filter: &w::Sampler,
         sampler: &w::Sampler,
@@ -59,8 +59,7 @@ impl Grid {
                 &[
                     buf(0, u),
                     sample(4, sampler),
-                    tex(8, &shadow[0].view),
-                    tex(25, &shadow[1].view),
+                    tex(8, &shadow.view),
                     buf(13, &t.acceleration),
                     buf(28, &t.lights),
                     buf(29, &t.cluster_words),
@@ -69,6 +68,7 @@ impl Grid {
                     tex(33, &local.image.view),
                     buf(44, &local.book),
                     tex(45, &local.profiles.view),
+                    buf(46, &local.tables),
                     sample(34, filter),
                 ],
             )
