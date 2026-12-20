@@ -222,53 +222,55 @@ impl Parser<'_> {
             };
             props.push(format!("{}:{value}", quote(&name)));
         };
-        while !closed {
-            if self.i >= self.s.len() {
-                return self.err(&format!("unclosed <{tag}> from {span}"));
-            }
-            if self.take("</") {
-                let ending = if self.has(">") {
-                    String::new()
+        if !closed {
+            loop {
+                if self.i >= self.s.len() {
+                    return self.err(&format!("unclosed <{tag}> from {span}"));
+                }
+                if self.take("</") {
+                    let ending = if self.has(">") {
+                        String::new()
+                    } else {
+                        self.name()?
+                    };
+                    self.ws();
+                    if !self.take(">") || tag != ending {
+                        return self.err(&format!("expected </{tag}> for {span}"));
+                    }
+                    break;
+                }
+                if self.has("<") {
+                    children.push(self.element(depth + 1)?);
+                    continue;
+                }
+                if self.take("{") {
+                    let expr = self.code(true, depth + 1)?;
+                    if !expr.trim().is_empty()
+                        && !(expr.trim().starts_with("/*") && expr.trim().ends_with("*/"))
+                    {
+                        children.push(format!("({expr})"))
+                    }
+                    continue;
+                }
+                let start = self.i;
+                while self.i < self.s.len() && !matches!(self.ch(), b'{' | b'<') {
+                    self.i += 1
+                }
+                let strval = self.text(start);
+                let text = if strval.contains('\n') {
+                    strval.split_whitespace().collect::<Vec<_>>().join(" ")
                 } else {
-                    self.name()?
+                    strval
                 };
-                self.ws();
-                if !self.take(">") || tag != ending {
-                    return self.err(&format!("expected </{tag}> for {span}"));
+                if !text.is_empty() {
+                    children.push(quote(
+                        &text
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&amp;", "&")
+                            .replace("&nbsp;", "\u{a0}"),
+                    ))
                 }
-                break;
-            }
-            if self.has("<") {
-                children.push(self.element(depth + 1)?);
-                continue;
-            }
-            if self.take("{") {
-                let expr = self.code(true, depth + 1)?;
-                if !expr.trim().is_empty()
-                    && !(expr.trim().starts_with("/*") && expr.trim().ends_with("*/"))
-                {
-                    children.push(format!("({expr})"))
-                }
-                continue;
-            }
-            let start = self.i;
-            while self.i < self.s.len() && !matches!(self.ch(), b'{' | b'<') {
-                self.i += 1
-            }
-            let strval = self.text(start);
-            let text = if strval.contains('\n') {
-                strval.split_whitespace().collect::<Vec<_>>().join(" ")
-            } else {
-                strval
-            };
-            if !text.is_empty() {
-                children.push(quote(
-                    &text
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&amp;", "&")
-                        .replace("&nbsp;", "\u{a0}"),
-                ))
             }
         }
         Ok(format!(
