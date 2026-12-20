@@ -10,6 +10,20 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all="camelCase")]
 pub enum Shadow { #[default] Proxy, Map, None }
 
+/// A spot's distribution: an imported `profile` asset, photometric (an IES
+/// file) or projected (an image), turned `roll` degrees about the beam from
+/// the entity's local X axis. See world::light_profile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub asset: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.
+}
+
 fn forward() -> [f32; 3] {
     [0., 0., -1.]
 }
@@ -117,7 +131,7 @@ impl Light {
     /// Visibility algorithms belong to the renderer. Keep the authored mode in
     /// the project, outside driven state, replay hashes and script observations.
     pub(crate) fn runtime(&self) -> Self {
-        Self { shadow: None, ..self.clone() }
+        Self { shadow: None, profile: None, ..self.clone() }
     }
 
     pub fn edit(&mut self, c: LightEdit) -> Result<()> {

@@ -87,6 +87,7 @@ impl Lamps {
                         spot: spot.clone(),
                         shadow: None,
                         source: None,
+                        profile: None,
                         when_complete: None,
                         emissive: None,
                     };
