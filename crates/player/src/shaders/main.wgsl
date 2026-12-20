@@ -1614,7 +1614,14 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    }
    // A traced hit replaces the box-projected probes. A miss keeps them.
    // An iris drops this reflection for its cornea's, so it traces no ray.
-   let traced_env=traced_environment(v.p,gn,reflected,spec_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
+   // One traced ray stands for a narrow lobe. An anisotropic lobe is as
+   // wide along its stretch as gloss_lobe makes it, so the trace fades for
+   // it as for a rough one and the probes give its reflection. One ray
+   // there, nearly the same for a whole column of the surface, catches a
+   // small bright source in scattered pixels at full strength.
+   var trace_rough=spec_rough;
+   if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
+   let traced_env=traced_environment(v.p,gn,reflected,trace_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
    let local_env=traced_env+local_environment(v.p,reflected,spec_rough)*(1.-traced_env.a);
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
