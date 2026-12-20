@@ -233,7 +233,7 @@ A shot whose source time runs backwards cannot be served by one forward replay. 
 | --- | --- |
 | `audio.render`, `SoundBank.mix` and `world::audio::render` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
 | Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same Rust code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
-| Graph sounds in a network session | The same as live play. Each peer measures occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
+| Graph sounds in a network session | The same as live play, in both deterministic lockstep and server-projected (`mode: "projected"`) rooms. Each peer compiles the player WebAssembly module once for the Rust `AudioWorklet` and measures live raycast occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
 | Graph sounds in film | The same renderer, offline. Occlusion is measured shot by shot from a second replay of the take, except during reverse shots. |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
