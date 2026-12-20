@@ -35,6 +35,7 @@ return {
 | `weak` | High-frequency motor, 0 to 1. Defaults to 0. |
 | `ticks` | Duration in 60 Hz ticks, 1 to 300. Required. |
 | `seat` | Zero-based local seat, 0 to 3. Omit it to reach every controller in use. |
+| `hand` | Optional WebXR hand target: `"left"`, `"right"`, or `"both"`. Routes to the matching WebXR controller's `gamepad.hapticActuators[0].pulse` (and falls back to connected gamepads when omitted or `"both"`). |
 
 A tick accepts up to eight requests. An unknown field, a value out of range or a ninth request rejects the tick like any other invalid step result, and nothing from that tick is committed.
 
@@ -44,7 +45,7 @@ The page plays an event on the controllers of the named seat. It plays only cues
 
 In a network game the seat is the peer's seat number. A cue with a seat shakes the controllers of that peer only. A cue without one reaches every peer.
 
-Rumble uses the browser's `vibrationActuator.playEffect("dual-rumble")`, or the older `hapticActuators[0].pulse` when that is all a browser has. A controller with neither is counted under `unsupported` and skipped.
+Rumble uses the browser's `vibrationActuator.playEffect("dual-rumble")`, or `hapticActuators[0].pulse` on WebXR controllers and older browsers. During an active WebXR session, cues carrying `hand` (`"left"`, `"right"`, or `"both"`) pulse the matching headset controller(s). A controller with neither interface is counted under `unsupported` and skipped.
 
 Limits of this version:
 
@@ -84,7 +85,7 @@ Work is split like this:
 
 The sun cascades and the probe volume are placed once for all views. With one view they follow its target, as before. With several, they are centred between the targets and the near cascade grows until it reaches every target, up to the far cascade's 148 metres. Two views far apart therefore get coarser sun shadows than one view alone.
 
-Interface nodes anchored in the world follow a single camera, so they are hidden while views are set. Screen-space interface is drawn once over the whole display.
+World-anchored interface nodes (`world={[x,y,z]}` and `surface={...}` panels) are projected and rendered into every view using each view's exact view-projection matrix, viewport, and scene depth texture. In split screen, screen-space HUD is still drawn once over the whole display; in stereo WebXR, flat 2D screen-space HUD is skipped during active play and projected onto a diegetic 3D headset panel whenever a menu, pause screen, dialog, or result screen is open.
 
 Without `views`, `draw` takes the original single-view path. A frame with views cannot be combined with a film (offline) scene, and a render extension package draws only one view.
 
@@ -150,7 +151,7 @@ The list holds up to four views and is committed with the tick, like `camera`, s
 | 3 | Two by two, the fourth corner left dark |
 | 4 | Two by two |
 
-While views are shown, interface nodes anchored in the world are hidden, because they follow one camera. The rest of the interface is drawn once over the whole display, so per-player panels belong in the game's own layout. `inspect().metrics.presented.views` gives each view's display rectangle.
+While views are shown, world-anchored interface nodes (`world={[x,y,z]}` and `surface={...}` panels) render cleanly into every split-screen view using each view's own camera projection and depth buffer. Screen-space interface is drawn once over the whole display, so per-player HUD panels belong in the game's own layout. `inspect().metrics.presented.views` gives each view's display rectangle.
 
 A rumble request with a zero-based `seat` reaches only that player's controllers. `seat: 1` is player two, so in the example below player two's button shakes only player two's controller.
 
@@ -166,37 +167,69 @@ Limits of this version:
 
 ## Stereo (WebXR)
 
-A portable game can show its camera in a WebXR headset. No headset was attached while this was built. Everything below was tested with a simulated headset in desktop Chromium, as described under [What has not run on a device](#what-has-not-run-on-a-device).
+A portable game can run full interactive VR in a WebXR headset with 6DoF controllers, articulated hand tracking, per-hand haptics, `local-floor` room-scale standing height, and diegetic 3D stereo UI. No physical headset was attached while this was built. Everything below was verified in unit tests and with simulated headsets and controllers in headless Chromium, as described under [What has not run on a device](#what-has-not-run-on-a-device).
 
-### Entering and leaving
+### Entering, comfort, and keeping VR alive across menus
 
-Browsers open a headset session only after a user gesture. A game offers a button that sends the platform command:
+Browsers require a user gesture to open a WebXR session. Offer a button that triggers the `xr` platform command:
 
-```js
-command("xr")              // open a session
-command("xr", {exit: true}) // close it
+```jsx
+<button id="enter-vr" xr="enter" onPress="xr">Enter VR</button>
 ```
 
-`ui.game.display.xr` tells the interface whether the browser reports an immersive headset (`supported`) and whether a session is open (`active`). A page that embeds the player can call `enterXR()` and `exitXR()` from the player module instead. `inspect().xr` reports support, the last error and the session's frame counts.
+```js
+command("xr")                              // open a session (keeps VR alive across menu/pause/result)
+command("xr", {exit: true})                // close the session
+command("xr", {recenter: true})            // recenter horizontal position and heading (preserves local-floor height)
+command("xr", {snapTurn: 1, angleDeg: 30}) // immediate comfort snap-turn (+1 right, -1 left)
+command("xr", {comfort: {snapTurn: true, snapAngleDeg: 30}})
+command("xr", {diegetic: {mode: "auto", distance: 1.5, width: 1.5, curvatureRadius: 2.0, segments: 8}})
+```
 
-A session opens only during play or replay. The 2D interface is not drawn in the headset, so pausing, a result screen or the menu ends the session and the page draws as before. Keys, controllers and the interface's logic keep working while the headset is in use, so Escape still pauses.
+To guarantee user-gesture validity when entering VR from portable UI (whose events normally round-trip through the worker), buttons carrying `xr="enter"`, `onPress="xr"`, or `action="xr"` are pre-flighted synchronously inside the browser's trusted `pointerup`, `keydown` (`Enter`/`Space`), or assistive `click` handler while transient user activation is still live. If a dynamic `command("xr")` ever hits a strict browser gesture rejection (`SecurityError` / `NotAllowedError`), the player marks `display.xr.pending = true` (`inspect().xr.pendingGesture`) and automatically consumes the next trusted gesture within 5 seconds.
+
+`ui.game.display.xr` exposes `{supported, active, space, diegetic, hands, pending}` to JSX views. An embedding page can also call `enterXR(options)`, `exitXR()`, and `recenterXR()` directly from `web/platform.mjs`. `inspect().xr` reports support, active space, diegetic panel pose, comfort settings, active laser pointer, errors, and session frame/haptic counters.
+
+Sessions stay open across `menu`, `playing`, `paused`, `replay`, and `result` phases. Pausing or opening a dialog never kicks the player out of VR: the portable JSX interface is automatically projected onto a **diegetic 3D curved or planar headset panel** anchored 1.5 m in front of the viewer (with level horizon) at pause/menu entry. Set `diegetic.curvatureRadius: 0` for a flat panel, `diegetic.follow: "head"` to follow head yaw, or `diegetic.mode: "always"` / `"off"`.
+
+### 6DoF controllers, hand tracking, haptics, and deterministic replay
+
+On each XR frame `web/xr.mjs` reads `session.inputSources` in the active reference space (with comfort origin/yaw offsets applied):
+
+- **6DoF poses**: left and right controller target-ray (`aim`) and `grip` poses (`position` and unit quaternion `orientation`), plus head pose (`head`).
+- **Controller inputs**: `Gamepad` thumbstick axes, analog `trigger` and `squeeze` (`0..1`), button bitmask (`buttons`), and WebXR `selectstart`/`selectend`/`squeezestart`/`squeezeend` events (`select`, `squeezePressed`).
+- **WebXR Hand Tracking**: when `"hand-tracking"` is exposed by the runtime, extracts `wrist`, `thumb-tip`, and `index-finger-tip` 6DoF poses plus thumb-to-index `pinch` strength (`0..1`) with Schmitt-trigger `pinching` hysteresis (`>= 0.72` engage, `<= 0.45` release).
+- **Per-hand haptics**: gameplay `rumble` requests with `hand: "left" | "right" | "both"` route through `web/input.mjs` (`Haptics`) to each matching controller's `gamepad.hapticActuators[0].pulse(intensity, durationMs)`.
+
+`web/input.mjs` (`XrInput`) quantizes every XR pose and axis (0.1 mm position, 1/10000 unit quaternion, 1/1000 analog levels) and pipes `xr` through the normal fixed-step simulation input journal (`crates/world/src/arcade/xr.rs`):
+
+- `f.xr` inside `step(f)` exposes `{space, yawOffset, head, left, right}` with normalized `aim.forward`, `grip`, `trigger`, `squeeze`, `thumbstick`, `buttons`, `select`, `squeezePressed`, `pressed`/`released` edges, and `hand` (`wrist`, `thumbTip`, `indexTip`, `pinch`, `pinching`).
+- `f.input` also receives normalized left-stick movement (`moveX`, `moveY`), right-stick look (`lookX`, `lookY`, or discrete comfort `xrSnapTurn` when `comfort.snapTurn` is enabled), right trigger/grip/A mapped to actions 0/1, left trigger/grip/X mapped to actions 2/3, and normalized XR axes (`xrLeftTrigger`, `xrRightTrigger`, `xrLeftSqueeze`, `xrRightSqueeze`, `xrLeftPinch`, `xrRightPinch`, `xrLeftStickX/Y`, `xrRightStickX/Y`).
+- Non-XR games omit `xr` completely so their state serialization and digests are untouched. XR sessions record every quantized XR snapshot in the deterministic input journal, replaying and restoring bit-for-bit across native and Wasm.
+
+### 3D laser-pointer interaction in VR
+
+While a diegetic panel or world-space UI is active in VR, `XrInput` emits `xrRay` pointer and wheel events from the active input source:
+
+1. **Controller aim ray** (`device: "xr-controller"`): uses the dominant controller's `targetRaySpace`; pressing trigger or `select` on the opposite hand automatically switches the dominant laser hand.
+2. **Hand pinch ray** (`device: "xr-hand"`): uses the tracked hand's aim ray with pinch engage/release driving press/click/drag.
+3. **Gaze cursor fallback** (`device: "xr-gaze"`): when a diegetic panel is open with no controllers or hands present, casts from the head pose forward vector.
+
+The secondary controller button (`B` on right / `Y` on left, bit 5) sends `Back` to toggle pause/resume, and thumbstick Y scrolls scrollable containers under the active ray. `crates/interface/src/pick.rs` performs deterministic 3D ray-vs-surface intersection against curved/planar diegetic panels, world-space `surface={...}` panels, and `world={[x,y,z]}` billboards (respecting backface culling and committed terrain/physics occlusion) and renders a per-eye reticle quad at the hit point.
 
 ### How a frame reaches the headset
 
 The session exists on the page, and the WebGPU device lives in the game worker. A WebXR session cannot be moved to a worker, and wgpu cannot request an XR-compatible adapter. The WebXR/WebGPU binding (`XRGPUBinding`) therefore cannot be used, and the player takes this path instead:
 
-1. On each headset frame the page reads the viewer pose. Each eye becomes a position, an orientation and frustum edges, taken from the eye's projection matrix.
-2. The worker draws the eyes side by side as views of one frame, at the size of the headset's WebGL layer up to 4096 pixels on a side. The scene is resolved within a budget like the page's and then upscaled.
-3. The worker copies the picture through a 2D canvas into an `ImageBitmap` and sends it to the page. The page's own canvas keeps the frame as a mirror.
-4. The page uploads the picture to a WebGL 2 texture and copies it into the session's layer. The copy flips the picture, because WebGL rows start at the bottom.
+1. On each headset frame the page reads the viewer pose and `session.inputSources`. Each eye becomes a position, an orientation, frustum tangents, display rect, and optional `floorOffset`.
+2. The worker transforms any XR-space diegetic panel and `xrRay` pointer events through the same world-space stereo `Rig`, draws every eye side by side as views of one frame (including per-eye world-anchored and diegetic 3D UI), and copies the result into an `ImageBitmap` (keeping the page canvas as a mirror).
+3. The page uploads the picture to a WebGL 2 texture and flips it into the session's `XRWebGLLayer`.
 
-The page asks for a new picture only after the last one arrives. A slow frame shows the previous picture again, and the headset's compositor corrects only for head rotation since that picture was drawn.
+The page asks for a new picture only after the last one arrives. The 2D canvas transfer step works around a Chromium 147 crash when uploading a bitmap taken from a WebGPU canvas into WebGL.
 
-The 2D canvas step works around a Chromium 147 crash. Uploading a bitmap taken from a WebGPU canvas into WebGL kills the page.
+### Reference spaces (`local-floor` with `local` fallback)
 
-### Where the eyes are
-
-The session's `local` reference space is placed at the game camera's eye and turned to the camera's heading. Its up direction stays the world's up, so the horizon is level whatever the camera's pitch or roll, and the head's own pose is added to it. Each eye looks at the camera's focus distance. A spring arm on the camera still places it before the eyes are added.
+`Stereo.start` requests `"local"` as required and `"local-floor"` + `"hand-tracking"` as optional features. It acquires `"local-floor"` first for room-scale standing height (setting `floorOffset = 1.6` m so standing eye height aligns with `camera.eye`, while crouching lowers the viewpoint naturally) and falls back automatically to `"local"` (`floorOffset = 0`) if the runtime does not support `"local-floor"`. The reference space origin is turned to the camera's horizontal heading so the horizon stays level regardless of camera pitch or roll.
 
 The renderer's `stereo` draw option takes one entry per eye, up to four. It replaces `views`:
 
@@ -206,28 +239,26 @@ The renderer's `stereo` draw option takes one entry per eye, up to four. It repl
 | `orientation` | Unit quaternion `[x, y, z, w]` in the reference space. |
 | `tangents` | Frustum edges at unit distance: left, right, bottom, top. |
 | `rect` | Left, top, width and height of the eye's part of the picture, as fractions. |
+| `floorOffset` | Optional standing floor offset in metres (`-10..=10`, default `0`; `1.6` for `local-floor`). |
 
-A headset frame has no depth of field and no motion blur, whatever the grade asks for. Interface nodes anchored in the world are hidden, as for any frame with several views.
+A headset frame has no depth of field and no motion blur, whatever the grade asks for. World-anchored (`world={[x,y,z]}`), `surface={...}`, and diegetic 3D panels render into every eye using each eye's exact projection matrix and scene depth texture.
 
 ### What has not run on a device
 
-These were tested only with a simulated `navigator.xr` and `XRWebGLLayer` in headless Chromium 147 on Apple Metal, with fixed eye poses:
+These were tested in unit tests and with simulated `navigator.xr`, `XRInputSource`, `XRHand`, and `XRWebGLLayer` objects in headless Chromium on Apple Metal, not on physical headset hardware:
 
-- a real headset's poses, projections, frame rate and latency, and how comfortable the result is;
-- the browser's consent prompt, and whether the user gesture behind `command("xr")` is still valid when the command reaches the page;
-- the upload of the worker's picture into a real headset layer, on Quest Browser or another headset browser;
-- cost at headset resolutions, for example two 1832 by 1920 eyes.
-
-Headset controllers are not read. WebXR input sources are not mapped to game input, so a player in the headset uses the keyboard or a gamepad.
+- real headset tracking latency, optical distortion, and comfort at 72–120 Hz;
+- real device consent prompts and WebXR `hand-tracking` joint fidelity on Quest Browser / VisionOS / SteamVR;
+- GPU cost at native headset resolutions (for example two 1832 by 1920 eyes).
 
 ## Tests
 
 Run these from the repository root. `./scripts/with-env` finds the local Node, Playwright and Chromium.
 
 ```bash
-./scripts/with-env cargo test --locked -p world --lib -- arcade::haptics arcade::seats
-./scripts/with-env cargo test --locked -p interface --lib controls
-./scripts/with-env cargo test --locked -p player --lib -- lens stereo
+./scripts/with-env cargo test --locked -p world --lib arcade::
+./scripts/with-env cargo test --locked -p interface --features compiler
+./scripts/with-env cargo test --locked -p player --lib -- lens stereo ui
 ./scripts/with-env node --test tests/pads.test.mjs tests/xr.test.mjs
 ```
 
@@ -240,7 +271,7 @@ The browser tests need the player built into `target/client` and three web expor
 ./scripts/with-env node tests/stereo.mjs
 ```
 
-`tests/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard` and compares each eye with the same eye drawn alone.
+`tests/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard`, compares each eye with the same eye drawn alone, verifies `local-floor` standing alignment vs crouch displacement, checks eye/floorOffset validation, and exercises deterministic 6DoF XR controller/hand input on `Game.controls`.
 
 `tests/view-baseline.mjs` compares single-view images and timing with an earlier build. Build that build's player into `target/client-baseline` first, then save its images and compare.
 
@@ -269,7 +300,7 @@ REPORT=target/split ./scripts/with-env node tests/split.mjs
 ./scripts/with-env python3 -B tests/desktop_split.py --out target/desktop-split
 ```
 
-`tests/headset.mjs` opens a simulated headset session on the same export. It checks the eye layout, that the layer holds the worker's picture upright, that the 2D interface stays out of it, that input still reaches the game, and that pausing closes the session.
+`tests/headset.mjs` opens a simulated `local-floor` headset session with 6DoF right controller and left articulated hand on the same export. It checks eye layout, upright layer presentation, 6DoF trigger gameplay input, pausing via controller B without closing VR, aiming the laser pointer at the curved diegetic 3D panel's Resume button to return to play with zero keyboard/mouse, and clean `exitXR()`.
 
 ```bash
 REPORT=target/split ./scripts/with-env node tests/headset.mjs
