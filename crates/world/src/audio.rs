@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod bank;
+pub mod codec;
 mod dsp;
 mod graph;
 mod sample;

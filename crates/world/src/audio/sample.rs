@@ -1,11 +1,19 @@
 //! Immutable PCM shared by voices that name the same project file.
 //! Only the host resolves asset IDs. No path appears in a graph.
+use super::codec::{self, StreamAsset};
 use super::graph::Op;
 use super::*;
 use std::sync::Arc;
 const MAX_FILES: usize = 32;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES: usize = 48 * 1024 * 1024;
 const MAX_TIME: u32 = 180;
+
+#[derive(Debug)]
+enum Backing {
+    Pcm16(Box<[u8]>),
+    Stream(Arc<StreamAsset>),
+}
 
 #[derive(Debug)]
 pub(super) struct Pcm {
@@ -13,13 +21,41 @@ pub(super) struct Pcm {
     channels: u16,
     pub frames: u32,
     encoded: usize,
-    data: Box<[u8]>,
+    backing: Backing,
 }
 impl Pcm {
-    fn decode(src: &[u8]) -> Result<Self> {
+    pub(super) fn is_stream(&self) -> bool {
+        matches!(self.backing, Backing::Stream(_))
+    }
+    pub(super) fn codec_name(&self) -> &'static str {
+        match &self.backing {
+            Backing::Pcm16(_) => "pcm16",
+            Backing::Stream(asset) => asset.info.codec.as_str(),
+        }
+    }
+    pub(super) fn pcm_bytes(&self) -> usize {
+        match &self.backing {
+            Backing::Pcm16(data) => data.len(),
+            Backing::Stream(asset) => {
+                let win = asset.info.frames.min(asset.info.rate * codec::WINDOW);
+                (win * asset.info.channels * 2) as usize
+            }
+        }
+    }
+    pub(super) fn decode(src: &[u8]) -> Result<Self> {
+        if let Some(asset) = codec::parse_stream(src)? {
+            let info = asset.info;
+            return Ok(Self {
+                hz: info.rate as u32,
+                channels: info.channels as u16,
+                frames: info.frames as u32,
+                encoded: src.len(),
+                backing: Backing::Stream(Arc::new(asset)),
+            });
+        }
         if src.len() > MAX_BYTES || src.len() < 12 || &src[..4] != b"RIFF" || &src[8..12] != b"WAVE"
         {
-            return Err("sample needs a PCM16 WAV no larger than 8 MiB".into());
+            return Err("sample needs a PCM16 WAV (<= 8 MiB) or cooked stream (<= 24 MiB)".into());
         }
         let word = |p| u16::from_le_bytes([src[p], src[p + 1]]);
         let num = |p| u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
@@ -71,25 +107,57 @@ impl Pcm {
             channels,
             frames,
             encoded: src.len(),
-            data: data.into(),
+            backing: Backing::Pcm16(data.into()),
         })
     }
-    #[inline]
-    fn at(&self, frame: u32) -> Vec2 {
-        let i = 2 * frame as usize * self.channels as usize;
-        let read = |k: usize| {
-            f32::from(i16::from_le_bytes([self.data[k], self.data[k + 1]])) * (1. / 32768.)
-        };
-        let left = read(i);
-        vec2(
-            left,
-            if self.channels == 1 {
-                left
-            } else {
-                read(i + 2)
-            },
-        )
+    /// Decode all frames into stereo `Vec2` samples (for bounded IR loading).
+    pub(super) fn decode_all(&self, max_frames: usize) -> Result<Vec<Vec2>> {
+        let count = (self.frames as usize).min(max_frames);
+        let mut out = Vec::with_capacity(count);
+        match &self.backing {
+            Backing::Pcm16(data) => {
+                for frame in 0..count {
+                    out.push(read_pcm16(data, self.channels, frame as u32));
+                }
+            }
+            Backing::Stream(asset) => {
+                let n = asset.info.channels as usize;
+                let mut block_buf = Vec::new();
+                let blocks = (count as u64).div_ceil(asset.info.block_frames) as u32;
+                for b in 0..blocks {
+                    asset.decode_block(b, &mut block_buf)?;
+                    for pair in block_buf.chunks_exact(n) {
+                        if out.len() >= count {
+                            break;
+                        }
+                        let l = f32::from(pair[0]) * (1. / 32768.);
+                        let r = if n == 1 {
+                            l
+                        } else {
+                            f32::from(pair[1]) * (1. / 32768.)
+                        };
+                        out.push(vec2(l, r));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
+}
+
+#[inline]
+fn read_pcm16(data: &[u8], channels: u16, frame: u32) -> Vec2 {
+    let i = 2 * frame as usize * channels as usize;
+    let read = |k: usize| f32::from(i16::from_le_bytes([data[k], data[k + 1]])) * (1. / 32768.);
+    let left = read(i);
+    vec2(
+        left,
+        if channels == 1 {
+            left
+        } else {
+            read(i + 2)
+        },
+    )
 }
 
 impl Bank {
@@ -134,7 +202,7 @@ impl Bank {
                     if file == id {
                         return Err(format!("sample {id} is already bound"));
                     }
-                    files.insert(file, pcm.encoded);
+                    files.insert(file.as_str(), (pcm.encoded, pcm.is_stream()));
                 } else if file == id {
                     pending.push((clip, *start, *end));
                 }
@@ -143,11 +211,26 @@ impl Bank {
         if pending.is_empty() {
             return Err(format!("unreferenced sample {id}"));
         }
-        if data.len() > MAX_BYTES - files.values().sum::<usize>() {
-            return Err("sample files exceed 8 MiB per bank".into());
-        }
-
         let pcm = Arc::new(Pcm::decode(data).map_err(|e| format!("sample {id}: {e}"))?);
+        if pcm.is_stream() {
+            let used: usize = files
+                .values()
+                .filter(|(_, stream)| *stream)
+                .map(|(n, _)| *n)
+                .sum();
+            if data.len() > MAX_STREAM_BYTES.saturating_sub(used) {
+                return Err("streamed sample files exceed 48 MiB per bank".into());
+            }
+        } else {
+            let used: usize = files
+                .values()
+                .filter(|(_, stream)| !*stream)
+                .map(|(n, _)| *n)
+                .sum();
+            if data.len() > MAX_BYTES.saturating_sub(used) {
+                return Err("sample files exceed 8 MiB per bank".into());
+            }
+        }
         for &(_, start, end) in &pending {
             let end = end.unwrap_or(pcm.frames);
             if start >= end || end > pcm.frames {
@@ -174,8 +257,13 @@ impl Bank {
                 }
                 let v = if let Some(p) = clip.get() {
                     bytes += p.encoded;
-                    json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
-                        "bytes":p.encoded,"pcmBytes":p.data.len()})
+                    let mut entry = json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
+                        "bytes":p.encoded,"pcmBytes":p.pcm_bytes()});
+                    if p.is_stream() {
+                        entry["stream"] = json!(true);
+                        entry["codec"] = json!(p.codec_name());
+                    }
+                    entry
                 } else {
                     ready = false;
                     Value::Null
@@ -185,9 +273,14 @@ impl Bank {
         }
         (!files.is_empty()).then(|| {
             json!({"ready":ready,"files":files,"bytes":bytes,
-            "limits":{"bytes":MAX_BYTES,"files":MAX_FILES,"seconds":MAX_TIME}})
+            "limits":{"bytes":MAX_BYTES,"streamBytes":MAX_STREAM_BYTES,"files":MAX_FILES,"seconds":MAX_TIME,"streamSeconds":codec::MAX_SECONDS}})
         })
     }
+}
+
+struct BlockSlot {
+    block: u32,
+    samples: Vec<i16>,
 }
 
 // Fixed-point cursor with 48,000 × 2²⁰ units per source frame. Integer
@@ -202,10 +295,26 @@ pub(super) struct Head {
     position: u64,
     looping: bool,
     wraps: u64,
+    /// Two-slot decoded block cache for windowed streamed sample readers.
+    /// Avoids thrashing across block boundaries during 4-point interpolation.
+    cache: Option<[BlockSlot; 2]>,
+    next_slot: usize,
 }
 impl Head {
     pub fn new(pcm: Arc<Pcm>, start: u32, end: Option<u32>, looping: bool) -> Self {
         let size = end.unwrap_or(pcm.frames) - start;
+        let cache = pcm.is_stream().then(|| {
+            [
+                BlockSlot {
+                    block: u32::MAX,
+                    samples: Vec::new(),
+                },
+                BlockSlot {
+                    block: u32::MAX,
+                    samples: Vec::new(),
+                },
+            ]
+        });
         Self {
             pcm,
             start,
@@ -214,10 +323,12 @@ impl Head {
             position: 0,
             looping,
             wraps: 0,
+            cache,
+            next_slot: 0,
         }
     }
     #[inline]
-    fn read(&self, i: i32) -> Vec2 {
+    fn read(&mut self, i: i32) -> Vec2 {
         let n = self.size as i32;
         let index = if (0..n).contains(&i) {
             i
@@ -226,7 +337,42 @@ impl Head {
         } else {
             i.clamp(0, n - 1)
         };
-        self.pcm.at(self.start + index as u32)
+        let frame = self.start + index as u32;
+        match &self.pcm.backing {
+            Backing::Pcm16(data) => read_pcm16(data, self.pcm.channels, frame),
+            Backing::Stream(asset) => {
+                let block = (u64::from(frame) / asset.info.block_frames) as u32;
+                let within = (u64::from(frame) % asset.info.block_frames) as usize;
+                let ch = asset.info.channels as usize;
+                let slots = self.cache.as_mut().expect("stream head cache");
+                let slot = if slots[0].block == block {
+                    0
+                } else if slots[1].block == block {
+                    1
+                } else {
+                    let target = self.next_slot;
+                    self.next_slot ^= 1;
+                    if asset.decode_block(block, &mut slots[target].samples).is_ok() {
+                        slots[target].block = block;
+                    } else {
+                        slots[target].block = u32::MAX;
+                        return Vec2::ZERO;
+                    }
+                    target
+                };
+                let samples = &slots[slot].samples;
+                let base = within * ch;
+                let left = f32::from(samples[base]) * (1. / 32768.);
+                vec2(
+                    left,
+                    if ch == 1 {
+                        left
+                    } else {
+                        f32::from(samples[base + 1]) * (1. / 32768.)
+                    },
+                )
+            }
+        }
     }
     pub fn next(&mut self, rate: f32, pitch: f32) -> Vec2 {
         if self.position >= self.span {
