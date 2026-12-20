@@ -305,6 +305,10 @@ commands!{
  "animation.set" "stage" "edit" "base id value:object" => "revision details:object" "Create or replace a named play.animation.graphs entry: a state machine with parameters, entry, states, 1D and 2D blend trees, clip events and ordered transitions with conditions, exit times and blend seconds. Actors bind it from gameplay with animation.graph. See docs/animation-graph.md.";
  "animation.remove" "stage" "edit" "base id" => "revision details:object" "Remove one animation graph. An actor that still requests it fails its next tick.";
  "animation.inspect" "read" "read" "revision? id? value?:object model?" => "revision graphs:array verdict" "Check stored animation graphs or an inline value. List states, outgoing transitions, parameters and referenced clips. Name a model asset to verify that it has every clip.";
+ "npc.policy.set" "stage" "edit" "base id value:object" => "revision details:object" "Create or replace a named play.npc.policies entry: a declarative state/utility policy with entry, modes (minTicks, timeout, cooldown, priority, interrupt, interruptible, utility score terms) and ordered transitions (from, to, when, onTimeout, interrupt). Evaluated deterministically on decideEvery ticks with automatic npc::Trace emission. See docs/npc.md.";
+ "npc.policy.remove" "stage" "edit" "base id" => "revision details:object" "Remove one named NPC policy from play.npc.policies.";
+ "npc.policy.inspect" "read" "read" "revision? id? value?:object" => "revision policies:array verdict" "Inspect stored play.npc.policies and entity inline Policy components, or validate an inline value without storing it. Reports modes, transitions, bound agents and any undeclared fact keys.";
+ "npc.spots" "read" "read" "revision? run? level? query:object" => "revision tick:integer type candidates:array evaluated:integer passed:integer returned:integer" "Run a deterministic scored spatial query (type: spots) against an authored revision or a committed simulation run. Supports navRing, navGrid, spots and actors generators with reachable, pathCost, coverFrom, lineOfSight, exposure, distance, facing/dot and spacing criteria. See docs/npc.md and docs/scene-queries.md.";
  "water.configure" "stage" "edit" "base level? value:object" => "revision details:object" "Set terrain.hydrology with {bodies,dry?}. Add ocean, lake, river or waterfall surfaces, current, waves, drag and attached dry decks. Optionally target one level.";
  "water.clear" "stage" "edit" "base level?" => "revision details:object" "Remove terrain.hydrology and restore the terrain's fallback water mode. Optionally target one level.";
  "water.inspect" "read" "read" "revision? level?" => "revision configured:boolean limits:object providers:object" "Read the authored hydrology, fallback mode and selected replacement slots, clock, GPU limits and cosmetic channels.";
@@ -376,7 +380,7 @@ fn schema(fields:&str,extra:bool)->Value{
     }
     json!({"type":"object","properties":props,"required":required,"additionalProperties":extra})
 }
-pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","army.set","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.remove","geometry.layer","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","water.configure","water.clear","audio.set","audio.remove","animation.set","animation.remove","navigation.configure","navigation.clear"];
+pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","army.set","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.remove","geometry.layer","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","water.configure","water.clear","audio.set","audio.remove","animation.set","animation.remove","npc.policy.set","npc.policy.remove","navigation.configure","navigation.clear"];
 impl Command{
     pub fn session(&self)->bool{!self.grant.is_empty()}
     pub fn input(&self)->Value{
@@ -461,6 +465,7 @@ impl Command{
         if self.name.starts_with("native."){crate::native_extensions::guide::example(self.name,&mut example);}
         if self.name.starts_with("audio."){crate::audio::example(self.name,&mut example);}
         if self.name.starts_with("animation."){crate::animation::example(self.name,&mut example);}
+        if self.name.starts_with("npc."){crate::npc::example(self.name,&mut example);}
         if self.name.starts_with("water."){crate::water::example(self.name,&mut example);}
         if self.name.starts_with("level."){crate::levels::example(self.name,&mut example);}
         if crate::packages::operation(self.name){crate::packages::example(self.name,&mut example);}
@@ -486,6 +491,7 @@ pub fn search(a:&Value)->Result<Value>{
     if tokens.iter().any(|w|["timeline","cutscene","sequence","keyframe","keyframes","scrub"].contains(w)){tokens.extend(["sequence","film","shot","timeline"])}
     if tokens.iter().any(|w|["blender","gltf","glb","fbx","lightmap","rig","skeleton"].contains(w)){tokens.extend(["model","models","import","prepare","uv"])}
     if tokens.iter().any(|w|["vfx","particle","particles","fire","smoke","explosion","ocean","cloth","destruction","fluids","vehicles","crowds","vegetation","atmosphere","package","packages"].contains(w)){tokens.extend(["package","plugin","emitter"])}
+    if tokens.iter().any(|w|["ai","npc","policy","eqs","cover","spot","spots","claim","flank","flanking","squad","utility"].contains(w)){tokens.extend(["npc","policy","spots","claim"])}
     let mut ranks=vec![];
     let kind=a.opt("kind");
     for cmd in COMMANDS.iter().filter(|_|kind.is_none_or(|k|k=="operation")){
@@ -527,7 +533,7 @@ pub fn script_allowed(name:&str)->bool{
     !matches!(name,"script.run"|"script.submit"|"project.create"|"session.open"|"session.list"|"session.close")
 }
 pub fn guide(topic:&str)->Result<Value>{
-    let sections=["start","preview","directing","diagnostics","psychoengine","authoring","scripts","gameplay","ui","lighting","ground","particles","graphics","replay","build","network","cinema","evidence","kits","coordinates","access","fab","geometry","models","plugins","native","packages","levels","water","audio","navigation"];
+    let sections=["start","preview","directing","diagnostics","psychoengine","authoring","scripts","gameplay","ui","lighting","ground","particles","graphics","replay","build","network","cinema","evidence","kits","coordinates","access","fab","geometry","models","plugins","native","packages","levels","water","audio","navigation","npc"];
     let text=match topic{
         "directing"=>include_str!("../skills/psychoengine/references/directing.md"),
         "diagnostics"=>include_str!("../skills/psychoengine/references/diagnostics.md"),
@@ -552,6 +558,7 @@ pub fn guide(topic:&str)->Result<Value>{
         "water"=>crate::water::GUIDE,
         "audio"=>crate::audio::GUIDE,
         "navigation"=>crate::navigation::GUIDE,
+        "npc"=>crate::npc::GUIDE,
         "plugins"=>crate::plugins::GUIDE,
         "native"=>crate::native_extensions::guide::GUIDE,
         "packages"=>crate::packages::GUIDE,

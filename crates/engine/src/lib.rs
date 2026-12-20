@@ -17,6 +17,7 @@ pub mod levels;
 pub mod water;
 pub mod animation;
 pub mod audio;
+pub mod npc;
 pub mod registry;
 pub mod toolset;
 pub mod program;

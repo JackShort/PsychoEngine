@@ -28,9 +28,9 @@ const SYMBOLS:&[Symbol]=&[
  ("cancel","(key: string): void","Cancel this owner's timer. A cancellation records whether a timer existed.","c.cancel('close')"),
  ("send","(target: Target, name: string, data?: unknown, binding?: string): void","Send a schema-checked event to a binding or world for the next dispatch. Use a valid handle and matching publish and subscribe declarations.","c.send('world','weight',{player:true,copy:false})"),
  ("emit","(name: string, data?: unknown): void","Broadcast an SDK message to declared subscribers. Data defaults to null.","c.emit('expired')"),
- ("scene","<Q extends SceneQuery | readonly [SceneQuery, ...SceneQuery[]] | readonly SceneQuery[]>(query: Q): SceneReply<Q>","Read the committed physics and navigation view immediately. Use ray, sweep, overlap, terrain, water, atmosphere, controller previewMove, route or routeCheck. Batches preserve order. Behaviors need Transform and Body reads, except terrain and atmosphere samples which require only Transform. Up to 64 items per tick including request. Use change with navigate to follow a goal, then read Body.navigation for obstructions.","c.scene({type:'previewMove',actor:c.me,value:{displacement:[0.2,0,0]}})"),
+ ("scene","<Q extends SceneQuery | readonly [SceneQuery, ...SceneQuery[]] | readonly SceneQuery[]>(query: Q): SceneReply<Q>","Read the committed physics, navigation and scored-spot view immediately. Use ray, sweep, overlap, terrain, water, atmosphere, controller previewMove, route, routeCheck or spots. Batches preserve order. Behaviors need Transform and Body reads, except terrain and atmosphere samples which require only Transform. Up to 64 items per tick including request. Use change with navigate to follow a goal, then read Body.navigation for obstructions.","c.scene({type:'previewMove',actor:c.me,value:{displacement:[0.2,0,0]}})"),
  ("extension","(id: string): SimulationExtension","Access an installed simulation-v2 plugin. Declare its ID in behavior.plugins. Read components with read or members and queue a validated patch with write. methods.name(args) reads the current tick. Command methods take (key,args) and return via results[key] on the next tick. Get declared names from plugin.inspect.","c.extension('fields').methods.sample({point:[2,3]})"),
- ("request","(key: string, query: Data): void","Enqueue a physics, terrain, path, reachability or sight request. Points are metres. Up to 64 requests per tick including scene. Read c.results[key] next tick.","c.request('floor',{type:'terrain',point:[2,3]})"),
+ ("request","(key: string, query: Data): void","Enqueue a physics, terrain, path, reachability, sight, route or scored spots request. Points are metres. Up to 64 requests per tick including scene. Read c.results[key] next tick.","c.request('cover',{type:'spots',actor:c.me,from:{kind:'spots',tags:['cover'],unclaimed:true},criteria:[{kind:'coverFrom',from:'player',filter:true}]})"),
  ("event","(kind: string, detail?: unknown): void","Append a game.* telemetry event. Limit 64 events per step and 1 KiB per payload.","c.event('opened',{entity:'door'})"),
  ("sound","(cue: string, options?: Data): void","Schedule an audible cue. Limit 32 sounds per tick, 512 bytes each. This is separate from NPC hearing.","c.sound('footstep',{gain:0.7})"),
  ("soundClock","(): { tick:number, sample:number, samplesPerTick:number, rate:number }","Return the simulation mix clock at the start of this tick. Schedule a cue or event with sample or offsetSamples.","const start=c.soundClock().sample"),
@@ -49,6 +49,8 @@ const SYMBOLS:&[Symbol]=&[
  ("shareFact","(key: string, to: string): void","Share an existing fact subject to the NPC profile and permissions.","c.shareFact('lastSeen','watcher')"),
  ("emitSound","(category: string, intensity?: number, options?: Data): void","Emit an inaudible gameplay stimulus for nearby listening agents. Intensity defaults to one.","c.emitSound('step',0.8)"),
  ("decide","(selected: string, options?: Data): void","Record a behavior choice with named conditions and rejected alternatives.","c.decide('wait',{rejected:['follow']})"),
+ ("claimSpot","(spot: string, options?: { priority?: number, leaseTicks?: number, preempt?: boolean }): void","Reserve a declared or entity-owned Spot deterministically with generation-safe ownership, optional lease duration and priority tie-breaking.","c.claimSpot('cover_west',{priority:5,leaseTicks:120})"),
+ ("releaseSpot","(spot?: string): void","Release one claimed spot, or omit spot to release all spots held by this actor.","c.releaseSpot('cover_west')"),
 ];
 const RULES:&[(&str,&str,&str)]=&[
  ("physics.invalid","Use a nonzero body layer and positive shape size. Sphere radius and box half extents must be 0.001–1000 metres. A collision mesh needs a static or kinematic body.","component.Body"),
@@ -72,6 +74,7 @@ const RULES:&[(&str,&str,&str)]=&[
  ("prefab.binding","The named prefab and the scene instance must both exist.","scene.query"),
  ("asset.reference","Import the source and assign an existing logical asset ID in the same revision.","asset.import"),
  ("scene.capacity","Split or merge groups to stay within the format limits of 96 groups and 1,024 members.","scene.query"),
+ ("npc.invalid","Check entity Policy and Spot components: Policy belongs on a root Driver or Body with either policy or inline; Spot IDs must be unique with nonzero facing, capacity 1–32 and valid tags.","component.Policy"),
 ];
 const ERRORS:&[(&str,&str)]=&[
  ("validation_failed","Inspect issues[].rule and path, then describe rule.<code>. Preview a corrected scene.patch with dryRun."),

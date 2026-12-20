@@ -128,7 +128,7 @@ For a 3D agent pursuing a [navigation goal](navigation.md), request `fields:["np
 
 ## SDK behavior bindings
 
-A behavior with `read:["Npc"]` receives its owner's observation as `c.npc`. Its binding has no direct access to another owner's private facts. Grant `write:["Npc"]` to submit owner-scoped `remember`, `forget`, `shareFact`, `decide` and `emitSound` intents. The world policy can still read the aggregate and return changes from `step`.
+A behavior with `read:["Npc"]` receives its owner's observation as `c.npc`, including `c.npc.policy` (when a declarative policy is attached) and `c.npc.claims`. Its binding has no direct access to another owner's private facts. Grant `write:["Npc"]` to submit owner-scoped `remember`, `forget`, `shareFact`, `decide`, `emitSound`, `claimSpot` and `releaseSpot` intents. The world policy can still read the aggregate and return changes from `step`.
 
 ```js
 function choose(c) {
@@ -148,9 +148,75 @@ return {
 
 Declare the `alert` fact as `boolean` for this module. Decision callbacks follow `decideEvery` independently of the binding's ordinary `interval`. With `batch:true`, each invocation groups up to 128 owners of a shared module in stable order. When a batch handler is absent the SDK uses the individual handler. All callbacks read the same frozen world. Effects commit after the pass. Validated commands cannot impersonate another owner.
 
+## Declarative NPC policies
+
+A declarative policy is a flat, strictly validated state and utility machine modeled on [animation graphs](animation-graph.md). Store shared policies under `game.play.npc.policies` with `npc.policy.set` (or `scene.patch`), or attach a `Policy` component directly to any root actor entity for self-contained NPC prefabs without global ID wiring.
+
+```json
+[
+  {"op":"npc.policy.set","id":"sentry","value":{
+    "entry":"patrol",
+    "modes":{
+      "patrol":{"data":{"speed":1.5}},
+      "chase":{"minTicks":30,"cooldown":60,"data":{"speed":4.0}},
+      "search":{"timeout":180,"data":{"speed":2.0}},
+      "flee":{"interrupt":true,"priority":10,"score":[
+        {"fact":"health","range":[0,100],"curve":"inverse","weight":1.4}
+      ]}
+    },
+    "transitions":[
+      {"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"spotted"},
+      {"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}]},
+      {"from":"search","to":"patrol","onTimeout":true}
+    ]
+  }}
+]
+```
+
+Attach a policy either through `game.play.npc.agents.<id>.policy` or directly on an entity:
+
+```json
+{"op":"create","id":"guard","at":[0,1,0],"components":{
+  "Driver":{},
+  "Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},
+  "Policy":{"policy":"sentry","profile":"observer","targets":["player"],"team":"north"}
+}}
+```
+
+Entities can also carry an `"inline"` policy object instead of `"policy"` (and omit `"profile"` to use the default perception profile), keeping prefabs self-contained.
+
+| Policy field | Meaning |
+| --- | --- |
+| `entry` | Initial mode name. Can be overridden per entity via `Policy.entry`. |
+| `modes` | 1 to 64 named modes. Optional `minTicks` (hysteresis lock), `timeout` (60 Hz ticks before `onTimeout`), `cooldown` (ticks before re-entry after leaving), `priority` (±1,000,000), `interrupt` (may break `minTicks`), `interruptible` (default true), `baseScore`, `stayBonus`, `data` (up to 1 KiB exposed to Psychoscript) and up to 8 utility `score` terms. |
+| `transitions` | Up to 256 ordered edges (`from` mode or `"*"`, destination `to`, `when` with up to 8 conditions, optional `onTimeout`, `interrupt`, `priority`, `reason`). Evaluated by `(priority desc, declaration order)`; at most one transition fires per decision tick. |
+
+Conditions and utility `score` terms read frozen perception sensors (`hasVisible`, `visibleCount`, `nearestVisibleDistance`, `maxVisibleExposure`, `hasProximity`, `proximityCount`, `nearestProximityDistance`, `hasHeard`, `heardCount`, `maxHeardIntensity`, `nearestHeardDistance`, `hasClaim`, `claimCount`, `ticksInMode`, with optional `category`, `target` or `tag` filters) or typed `facts` (`value`, `exists`, `confidence`, `age`). Utility curves (`linear`, `inverse`, `smooth`, `quadratic`, `step`) use portable IEEE arithmetic (`+`, `-`, `*`, `/`) for bit-identical native and WebAssembly evaluation.
+
+On each `decideEvery` tick, the engine evaluates the policy against frozen `Observation` + `facts`, updates the compact saved cursor exposed on `f.npc.agents.<id>.policy` and SDK `c.npc.policy` (`mode`, `since`, `ticksInMode`, `serial`, `previousMode`, `reason`, `score`, `cooldowns`, `scores`, `data`), and **automatically records an `npc::Trace`** (`selected`, `reason`, `conditions`, `rejected`, `inputs`). Psychoscript owns action execution (navigation, animation, claims) and can still submit an explicit `npc.decisions` / `c.decide` override on any tick. Author and verify policies with `npc.policy.set`, `npc.policy.inspect` (checking declared facts and bound agents), and `npc.policy.remove`.
+
+## Entity-owned claimable spots and 3D squad slots
+
+Attach a `Spot` component to any entity in local space (`offset`, `facing`, `tags`, `capacity`, `leaseTicks`, `snapToNav`, `navProfile`, `snapRadius`, `enabled`), or declare spots in `game.play.npc.spots`. Entity-owned spots inherit their owning entity's live or static world transform hierarchy, so moving squad leaders, vehicles and nested cover-bunker prefabs carry their slots automatically. When `snapToNav: true` and `play.navigation` is configured, each spot's world position snaps onto the 3D navigation mesh (`snapped` and `navValid` flags).
+
+Reserve and release spots deterministically through `npc.claims` / `npc.releases` in world `step(f)` or `c.claimSpot(spot, {priority, leaseTicks, preempt})` / `c.releaseSpot(spot?)` in SDK behaviors:
+
+- Ownership is generation-safe (`Handle {world, id, generation}`): retiring or recycling a pooled actor automatically releases its claims.
+- Leases expire deterministically at `claimedAt + leaseTicks` before observation on that tick. Re-claiming an already held spot renews its lease without consuming extra capacity.
+- Simultaneous contention resolves deterministically by highest `priority`, then ascending stable actor ID.
+- Active claims are exposed on `f.npc.agents.<id>.claims`, `c.npc.claims` (with updated world `position` and `facing`), and `f.npc.spots`. Declarative policies can directly test `{"sensor":"hasClaim","tag":"cover"}`.
+
+## Scored spatial queries (`type: "spots"`)
+
+Evaluate composable EQS-style candidate generation and scoring through `f.request(key, {type:"spots", ...})`, `c.request(key, ...)`, immediate `c.scene({type:"spots", ...})`, non-SDK `queries`, or offline/live inspection with `npc.spots`:
+
+- **Generators (`from`):** `navRing` (concentric navmesh-snapped rings using portable arithmetic), `navGrid` (row-major navmesh-snapped grid), `spots` (claimable spots filtered by `tags`, `unclaimed`, `includeOwned`, `owner`, `maxDistance`, `requireNavValid`), and `actors` (filtered by `tag`, `team`, `excludeSelf`, `maxDistance`).
+- **Criteria (`criteria`, up to 16):** `reachable` and `pathCost` (against `navigation::walk`), `coverFrom` and `lineOfSight` (against `physics::QueryIndex`), `exposure` (against the deterministic `npc` light model), `distance`, `facing`/`dot` (target flanking via `of` or spot alignment via `to`), and `spacing` (clearance from allies and optional `includeClaimedSpots`). Each criterion supports hard filtering (`filter: true`) and weighted scoring (`weight`).
+- **Determinism & budgets:** Bounded by `maxCandidates` (1–64), `limit` (1–32), `navBudget` (1–4096 shared A* expansions) and 256 rays per query. Ties break deterministically by total score descending, stable ID ascending, quantized millimetre position, then generator index. Each returned candidate includes a per-criterion `breakdown`.
+
 ## Bounds and verification
 
-A plan supports up to 64 profiles, 512 agents, 512 named targets, 65,536 directed target pairs, 32 local lamps and 64 fact keys. A tick allows 2,048 NPC intents, 2,048 total sharing recipients, 64 emitted sounds and 512 decisions. The NPC view has a 1 MiB limit. The SDK additionally meters its complete frame and invocations. Use selective targets, lower `maxSignals` and staggered intervals for crowds.
+A plan supports up to 64 profiles, 512 agents, 512 named targets, 65,536 directed target pairs, 32 local lamps, 64 fact keys, 64 named policies (64 modes and 256 transitions each) and 512 claimable spots (capacity 1–32 each). A tick allows 2,048 NPC intents, 2,048 total sharing recipients, 64 emitted sounds and 512 decisions. The NPC view has a 1 MiB limit. The SDK additionally meters its complete frame and invocations. Use selective targets, lower `maxSignals` and staggered intervals for crowds.
 
-Run `cargo test -p world --lib npc` for generation safety, visibility, controlled sharing, transaction rollback, replay and batch equivalence. Run `python3 tests/npc.py --engine target/debug/engine` for the executable example, actor inspection through CLI, MCP and Psychoscript, snapshot restoration and verified recording replay. Add `--client target/client --trace target/debug/examples/trace` to exercise a built WebAssembly player against the native state ledger.
+Run `cargo test --locked -p world --features compiler --lib npc` for generation safety, visibility, controlled sharing, declarative policies, interrupts, utility scoring, automatic traces, scored `spots` queries, claimable spots, world-transform inheritance, 3D navmesh squad slots, transaction rollback, replay and batch equivalence. Run `cargo test --locked -p engine --lib npc::` for `npc.policy.*`, offline/live `npc.spots` and MCP toolsets. Run `python3 tests/npc.py --engine target/debug/engine` for the executable example, actor inspection through CLI, MCP and Psychoscript, snapshot restoration and verified recording replay. Add `--client target/client --trace target/debug/examples/trace` to exercise a built WebAssembly player against the native state ledger.
 

@@ -302,6 +302,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         _ if key.starts_with("navigation.")=>return crate::navigation::edit(p,key,op),
         _ if key.starts_with("audio.")=>return crate::audio::edit(p,key,op),
         _ if key.starts_with("animation.")=>return crate::animation::edit(p,key,op),
+        _ if key.starts_with("npc.")=>return crate::npc::edit(p,key,op),
         _ if key.starts_with("water.")=>{
             let mut result=crate::water::edit(p,key,op)?;
             if let Some(previous)=terrain_before{result["geometry"]=crate::geometry::terrain_after(p,key,op,previous)?}
@@ -317,7 +318,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
     Ok(json!({"op":key}))
 }
 pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
-    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("water.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||op=="prefab.instantiate"||op=="prefab.define"||op=="scene.generate"{
+    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("water.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("npc.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||op=="prefab.instantiate"||op=="prefab.define"||op=="scene.generate"{
         let mut v=args.clone();v["op"]=if op=="scene.generate"{json!("scatter")}else{json!(op)};
         return apply(p,&v)
     }

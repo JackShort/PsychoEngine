@@ -27,7 +27,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Decal","Player","Walkable","Goal","Interaction","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Decal","Policy","Spot","Player","Walkable","Goal","Interaction","Custom"];
 
 fn deformation_schema() -> Value {
     let span = json!({
@@ -122,6 +122,28 @@ pub fn component(name:&str)->Result<Value>{
         "Decal"=>("presentation",json!({"size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.01,64.,"metres: width, depth along the local -Y projection, length")},
             "color":color,"opacity":range(0.,1.,"linear, default 1"),"shape":{"type":"string","enum":["box","disc"],"default":"box"},
             "edge":range(0.,1.,"fraction of the footprint that fades at the rim, default 0.1"),"roughness":range(0.,1.,"replaces the surface roughness")}),json!(["size","color"])),
+        "Policy"=>("simulation",json!({
+            "policy":{"type":"string","description":"Named policy in play.npc.policies. Mutually exclusive with inline."},
+            "inline":{"type":"object","description":"Self-contained declarative policy object ({entry, modes, transitions}) carried directly by this entity or prefab."},
+            "profile":{"type":"string","description":"Perception profile in play.npc.profiles (defaults to a standard profile if omitted)."},
+            "targets":{"type":"array","items":{"type":"string"},"description":"Target actor IDs observed by this NPC."},
+            "team":{"type":"string","description":"Named team for fact sharing and spacing queries."},
+            "phase":{"type":"integer","minimum":0,"maximum":35999,"description":"Explicit scheduling phase tick offset."},
+            "entry":{"type":"string","description":"Optional entry mode override."},
+            "enabled":{"type":"boolean","default":true,"description":"Enable or disable automatic policy evaluation."}
+        }),json!([])),
+        "Spot"=>("simulation",json!({
+            "id":{"type":"string","description":"Optional explicit spot ID (defaults to entity ID)."},
+            "offset":point,
+            "facing":point,
+            "tags":{"type":"array","maxItems":16,"items":{"type":"string"},"description":"Semantic tags for filtering in spots queries (e.g. cover, formation, flank)."},
+            "capacity":{"type":"integer","minimum":1,"maximum":32,"default":1,"description":"Max concurrent claimants."},
+            "leaseTicks":{"type":"integer","minimum":1,"maximum":36000,"description":"Default claim lease duration in 60 Hz ticks."},
+            "snapToNav":{"type":"boolean","default":false,"description":"Snap resolved world position onto the 3D navmesh."},
+            "navProfile":{"type":"string","description":"Navmesh profile used when snapToNav is true (defaults to walk)."},
+            "snapRadius":range(0.05,32.,"metres, default 2"),
+            "enabled":{"type":"boolean","default":true,"description":"Whether this spot is active for queries and claiming."}
+        }),json!([])),
         "Emitter"=>("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color,
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",

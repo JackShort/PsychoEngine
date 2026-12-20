@@ -46,6 +46,35 @@ interface RouteInfo { from:Vec3, to:Vec3, budget:number, expansions:number, visi
 type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
 interface RouteCheck { valid:boolean, changed:boolean, meshRevision:string, navigationRevision?:string, fromIndex?:number, invalidatedAt?:number|null, reason:string|null, blocked?:Obstruction|null }
 interface AtmosphereSample { from:Vec3, to:Vec3, tick:number, provider:{owner:string,channel:string,tick:number|null,active:boolean}|null, sample:{weight:number,density:number,extinction:number,wind:number,clouds:number,rain:number,snow:number,direct:number,ambient:number}, altitudeM:number, solar:Vec3, lunar:Vec3, primary:"sun"|"moon",shadowDirection:Vec3,direct:Vec3,ambientGain:number,solarVisibility:number,phase:number,moonVisibility:number,solarDepth:Vec3,solarTransmission:Vec3,aerial:[number,number,number,number],clearDepth:number,clearTransmittance:number,transmittance:number }
+type SpotsTargetRef = Vec3 | Target
+type SpotsGenerator =
+  | {kind:"navRing", center?:SpotsTargetRef, minRadius?:number, maxRadius:number, rings?:number, spokes?:number, snapToNav?:boolean, snapRadius?:number, startAngleDeg?:number}
+  | {kind:"navGrid", center?:SpotsTargetRef, halfExtent:number, spacing?:number, snapToNav?:boolean, snapRadius?:number}
+  | {kind:"spots", tags?:string[], unclaimed?:boolean, includeOwned?:boolean, owner?:string, maxDistance?:number, requireNavValid?:boolean}
+  | {kind:"actors", tag?:string, team?:string, excludeSelf?:boolean, maxDistance?:number, includeHidden?:boolean}
+type SpotsCriterion =
+  | {kind:"reachable", name?:string, from?:SpotsTargetRef, maxCost?:number, filter?:boolean, weight?:number}
+  | {kind:"pathCost", name?:string, from?:SpotsTargetRef, min?:number, max?:number, prefer?:number, filter?:boolean, weight?:number}
+  | {kind:"coverFrom", name?:string, from?:SpotsTargetRef, fromList?:SpotsTargetRef[], any?:boolean, offset?:number, targetOffset?:number, layer?:number, mask?:number, terrain?:boolean, filter?:boolean, weight?:number}
+  | {kind:"lineOfSight", name?:string, to:SpotsTargetRef, want?:boolean, offset?:number, targetOffset?:number, layer?:number, mask?:number, terrain?:boolean, filter?:boolean, weight?:number}
+  | {kind:"exposure", name?:string, min?:number, max?:number, prefer?:number, offset?:number, filter?:boolean, weight?:number}
+  | {kind:"distance", name?:string, to?:SpotsTargetRef, min?:number, max?:number, prefer?:number, planar?:boolean, filter?:boolean, weight?:number}
+  | {kind:"facing"|"dot", name?:string, of?:Target, to?:SpotsTargetRef, direction?:Vec3, min?:number, max?:number, prefer?:number, planar?:boolean, filter?:boolean, weight?:number}
+  | {kind:"spacing", name?:string, team?:string, tag?:string, includeClaimedSpots?:boolean, min?:number, max?:number, prefer?:number, planar?:boolean, filter?:boolean, weight?:number}
+interface SpotsQuery {
+  type:"spots", actor?:Target, origin?:Vec3, from:SpotsGenerator, criteria?:SpotsCriterion[],
+  limit?:number, maxCandidates?:number, navProfile?:string, navBudget?:number, eyeHeight?:number, includeRejected?:boolean
+}
+interface SpotsCriterionScore { name:string, kind:string, passed:boolean, score:number, weighted:number, raw?:number, blocker?:string, nearest?:string }
+interface SpotsCandidate {
+  rank:number, id?:string, owner?:string, position:Vec3, facing?:Vec3, tags?:string[],
+  claimed?:number, capacity?:number, available?:number, score:number, breakdown:SpotsCriterionScore[]
+}
+interface SpotsRejected { id?:string, position:Vec3, reason:string, breakdown:SpotsCriterionScore[] }
+interface SpotsReport {
+  type:"spots", origin:Vec3, evaluated:number, passed:number, returned:number,
+  expansions:number, rays:number, budgetExhausted:boolean, candidates:SpotsCandidate[], rejected?:SpotsRejected[]
+}
 type SceneQuery =
   | {type:"atmosphere",point:Vec3,to?:Vec3}
   | {type:"ray", origin:Vec3, direction:Vec3, distance:number, filter?:SceneFilter}
@@ -56,11 +85,13 @@ type SceneQuery =
   | {type:"previewMove", actor:Target, value:CharacterMove}
   | ({type:"route", to:Vec3, profile?:string, budget?:number} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
   | {type:"routeCheck", ticket:RouteTicket, fromIndex?:number}
+  | SpotsQuery
 type SceneReply<Q> = Q extends readonly SceneQuery[] ? { [I in keyof Q]:SceneReply<Q[I]> }
   : Q extends {type:"atmosphere"} ? AtmosphereSample
   : Q extends {type:"terrain"} ? TerrainSample : Q extends {type:"water"} ? WaterSample|null
   : Q extends {type:"previewMove"} ? Movement : Q extends {type:"route"} ? RouteResult
-  : Q extends {type:"routeCheck"} ? RouteCheck : SceneHit[]
+  : Q extends {type:"routeCheck"} ? RouteCheck
+  : Q extends {type:"spots"} ? SpotsReport : SceneHit[]
 /** Spot cone angles are half angles in degrees. The default local axis is [0,0,-1]. */
 interface LightSpot { direction?:Vec3, inner:number, outer:number }
 /** Set point to true to clear an existing cone. Shadow mode is fixed by the authored Light. */
@@ -126,9 +157,25 @@ interface GameContext extends GameplayCalls, BatchFrame {
   owner:string, version:number, fromVersion:number, state:Data, results:Data, timers:TimerEvent[],
   due:TimerEvent[], messages:Message[], pressed:Record<string,boolean>, released:Record<string,boolean>, weather:Weather
 }
+interface NpcPolicyCursor {
+  policy:string, mode:string, since:number, ticksInMode:number, serial:number,
+  previousMode?:string, reason?:string, score?:number, cooldowns:Record<string,number>,
+  scores?:Record<string,number>, data?:unknown
+}
+interface NpcClaimedSpot {
+  spot:string, owner?:string, position:Vec3, facing:Vec3, tags?:string[],
+  priority?:number, claimedAt:number, expires?:number, snapped:boolean, navValid:boolean
+}
+interface NpcClaimHolder { spot:string, holder:Handle, priority?:number, claimedAt:number, expires?:number }
+interface NpcResolvedSpot {
+  id:string, owner?:string, position:Vec3, facing:Vec3, tags?:string[],
+  capacity:number, claimed:number, available:number, holders:NpcClaimHolder[],
+  enabled:boolean, active:boolean, snapped:boolean, navValid:boolean
+}
 interface NpcObservation {
   profile:string, team?:string, sense:boolean, decide:boolean, senseTick:number|null,
-  visible:Data[], proximity:Data[], heard:Data[], facts:Record<string,Data>
+  visible:Data[], proximity:Data[], heard:Data[], facts:Record<string,Data>,
+  policy?:NpcPolicyCursor, claims:NpcClaimedSpot[]
 }
 interface BehaviorContext extends GameContext {
   id:string, binding:string, me:Handle, params:Data, started:boolean, active:boolean, enabled:boolean,
@@ -148,7 +195,7 @@ interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
   joints?:Record<string,JointReading>,
   params?:Data, triggers?:RuntimeTrigger[],
-  noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[]},
+  noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>},
   plugins?:Record<string,{plugin:string,value:number,output:number[]}>
 }
 interface DisplayGrade {
@@ -177,6 +224,8 @@ interface NpcChanges {
   decisions?:{agent:string,selected:string,reason?:string,inputs?:Data,
     conditions?:{name:string,passed:boolean,value?:unknown,expected?:unknown}[],
     rejected?:(string|{name:string,reason:string})[]}[]
+  claims?:{agent:string,spot:string,priority?:number,leaseTicks?:number,preempt?:boolean}[]
+  releases?:{agent:string,spot?:string}[]
 }
 /** Optional presentation-only spring arm for the spatial gameplay camera. */
 interface CameraArm {

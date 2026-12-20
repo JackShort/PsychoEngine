@@ -169,6 +169,13 @@ impl Service{
                 let p=store::read(&db.sql,&rev)?;
                 crate::ui::inspect(&db,&p,&rev,op,&a,Some(run))
             },
+            "npc.spots" if a.opt("run").is_some()=>{
+                s.require("execute")?;
+                let (rev,run)=runner::read_only_take(&db,&s,a.text("run")?)?;
+                ensure!(a.opt("revision").is_none_or(|r|r==rev),"requested revision does not match run");
+                let p=store::read(&db.sql,&rev)?;
+                crate::npc::spots(&p,&rev,&a,Some(run))
+            },
             "plugin.tools"=>crate::packages::cook::discover(self,&db,&s,&a),
             "plugin.cook"=>crate::packages::cook::dispatch(self,&db,&s,&a),
             "audio.render"=>crate::audio::render(&db,&s,&a),
@@ -303,6 +310,8 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         "water.sample"|"water.inspect"=>crate::water::authored(p,rev,op,a),
         "audio.inspect"=>crate::audio::inspect(&db.root,p,rev,a),
         "animation.inspect"=>crate::animation::inspect(p,rev,a),
+        "npc.policy.inspect"=>crate::npc::policy_inspect(p,rev,a),
+        "npc.spots"=>crate::npc::spots(p,rev,a,None),
         _ if op.starts_with("level.")=>crate::levels::inspect(p,rev,op,a),
         "plugin.documents"=>crate::packages::cook::documents(p,rev,a),
         "plugin.deformation.inspect"=>crate::plugins::deformation::inspect(&db.root,p,rev,a),
