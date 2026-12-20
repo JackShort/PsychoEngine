@@ -214,8 +214,7 @@ impl Stages {
                 let t = &s.transport;
                 let last = ((r.frames - 1) % 2) as usize;
                 list.extend([
-                    tex(1, &s.shadow[0].view),
-                    tex(2, &s.shadow[1].view),
+                    tex(39, &s.shadow.view),
                     tex(37, &s.distant.image.view),
                     sample(3, &p.shadow_filter),
                     buf(28, &t.lights),

@@ -6,7 +6,8 @@
 @group(0) @binding(5) var history:texture_2d<f32>;
 @group(0) @binding(6) var bloom:texture_2d<f32>;
 @group(0) @binding(7) var contact_map:texture_2d<u32>;
-@group(0) @binding(8) var sun_shadow_near:texture_depth_2d;
+// The near and far sun cascades as layers 0 and 1 (sun_pair.rs).
+@group(0) @binding(8) var sun_shadows:texture_depth_2d_array;
 @group(0) @binding(9) var contact_out:texture_storage_2d<r32uint,write>;
 @group(0) @binding(10) var bloom_in_a:texture_2d<f32>;
 @group(0) @binding(11) var bloom_in_b:texture_2d<f32>;
@@ -23,7 +24,6 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(20) var dof_far_tex:texture_2d<f32>;
 @group(0) @binding(21) var dof_tile_out:texture_storage_2d<r32float,write>;
 @group(0) @binding(24) var dof_tile_in:texture_2d<f32>;
-@group(0) @binding(25) var sun_shadow_far:texture_depth_2d;
 @group(0) @binding(26) var<storage,read> gi_probes:array<SSRProbe>;
 @group(0) @binding(35) var vel_out:texture_storage_2d<rgba16float,write>;
 var<workgroup> hist_local:array<atomic<u32>,64>;
@@ -277,7 +277,7 @@ fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
    let sc=f.sun_near*vec4f(p+gn*(.55*f.grade.z)+f.sun.xyz*(.35*f.grade.z),1.);
    let suv=sc.xy/max(sc.w,.000001)*vec2f(.5,-.5)+.5;
    if all(suv>vec2f(.005))&&all(suv<vec2f(.995))&&sc.z>=0.&&sc.z<=1.{
-      if textureSampleCompareLevel(sun_shadow_near,local_filter,suv,sc.z)<.18{return 1.;}
+      if textureSampleCompareLevel(sun_shadows,local_filter,suv,0,sc.z)<.18{return 1.;}
    }
    let steps=select(8,5,f.settings.x!=0u);
    let reach=clamp(d*.032,.16,.58);

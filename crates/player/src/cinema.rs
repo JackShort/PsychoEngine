@@ -91,10 +91,7 @@ impl Renderer {
         self.clock = None;
         let d = &self.device;
         if self.steady.shadow[0].width != shadows {
-            self.steady.shadow = [
-                Image::new(d, "near sun", shadows, shadows, DEPTH),
-                Image::new(d, "far sun", shadows, shadows, DEPTH)
-            ];
+            self.steady.shadow = crate::sun_pair::SunPair::new(d, shadows);
             self.bind = SteadyBindings::new(d, &self.program, &self.steady);
             self.targets.rebind_steady(d, &self.program, &self.steady);
             // A film can choose a different atlas size from the new player's

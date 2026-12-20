@@ -342,8 +342,7 @@ impl LiveInspector {
                 let t = &s.transport;
                 let last = ((r.frames) % 2) as usize;
                 list.extend([
-                    tex(1, &s.shadow[0].view),
-                    tex(2, &s.shadow[1].view),
+                    tex(39, &s.shadow.view),
                     sample(3, &p.shadow_filter),
                     buf(28, &t.lights),
                     buf(29, &t.cluster_words),
