@@ -1,0 +1,70 @@
+# Sun detail cascade
+
+The near sun cascade is sized to the view, at least 18 m across. At 2,048 texels its texel is 8.8 mm, several pixels wide on a surface a metre or two from the camera. The detail cascade adds a finer map for that part of the view: a square 8 m across, redrawn every frame. It closes most of the gap to virtual shadow maps at close range, without their page tables.
+
+| Profile | Sun map side | Near cascade texel, at its smallest | Detail cascade texel |
+| --- | --- | --- | --- |
+| Standard | 2,048 | 8.8 mm | 3.9 mm |
+| Compact | 1,024 | 17.6 mm | 7.8 mm |
+| Mobile | 768 | 23.4 mm | 10.4 mm |
+
+## How it works
+
+The square sits half its width ahead of the camera along the view, or on the focus when the focus is nearer. A camera looking down at the ground close by therefore keeps that ground inside it. It snaps to its own texel grid like the other cascades, so static shadows do not shimmer as the camera moves.
+
+The detail depth is the third layer of the distant cascades' depth array, at binding 37, so it adds no binding. It draws the near pair's casters through the near depth pipelines, with the near cascade's depth reach of 118 m towards the sun.
+
+A sunlit surface inside the square reads the detail cascade first. It blends into the near cascade and the ones beyond across the square's outer 12 percent. Probe updates, traced hits and the far side of skin skip it.
+
+With soft shadows, the blocker search and the largest disk keep the near cascade's limits in metres: a 0.5 m search, or 24 near texels where that is less. A wide penumbra therefore keeps its width across the square's border, and only the smallest disk, 1.15 texels, shrinks with the texel. The compact profile keeps its single comparison.
+
+## Measured at close range
+
+The [fixture](../tests/fixtures/sun-detail.psy) stands a thin wall 0.5 m tall on a white floor under a sun 50° up. A camera 1.16 m over the floor looks straight down through a 30° view at 960 × 540, where one pixel covers 1.15 mm of floor. Edges are 10 to 90 percent widths along lines of floor points 1 mm apart.
+
+| | Standard, near cascade | Standard, detail | Compact, near cascade | Compact, detail |
+| --- | --- | --- | --- | --- |
+| Texel on the floor | 8.8 mm | 3.9 mm | 17.6 mm | 7.8 mm |
+| Pixels across one texel | 7.6 | 3.4 | 15.3 | 6.8 |
+| Hard edge (fixed comparison) | 26 mm, 22.6 px | 11 mm, 9.6 px | 19 mm, 16.5 px | 8 mm, 6.9 px |
+| Edge at the wall's foot, soft shadows | 16 mm, 13.9 px | 10 mm, 8.7 px | 14 mm, 12.2 px | 6 mm, 5.2 px |
+| Penumbra half a metre below the caster, soft shadows | 38 mm | 38 mm | | |
+
+The compact profile has no soft filter, so its rows are both fixed comparisons. In each profile the open floor and the inside of the shadow stay within 2 percent of the near cascade's.
+
+## Costs
+
+The layer takes 16 MiB in the standard profile, 4 MiB in the compact one and 2.25 MiB in the mobile one. Each frame draws the near pair's casters once more. That is the near cascade's own depth pass again, since nothing culls casters to the smaller square.
+
+In the fixture's one-wall scene on an Apple M3 Max, the median reading was 0.13 ms. Single readings rose to 0.6 ms as the GPU changed its clock. Reading the extra cascade changed the forward pass by +0.04 ms in both profiles, inside the clock's noise.
+
+## Switch it off for one draw
+
+`shading: {sunDetail: false}` shades from the near cascade as before and skips the detail pass.
+
+- `renderer.report().shading.sunDetail` says whether the switch was on.
+- `shading.sunShadows.detail` gives the width, the texel, whether this frame drew it, its bytes and its timing when timestamps are available.
+
+## Verification
+
+```bash
+cargo test --locked -p player cascades
+cargo test --locked -p player quality
+python3 scripts/author.py tests/fixtures/sun-detail.psy --out target/sun-detail --browser
+node tests/sun-detail.mjs target/sun-detail
+```
+
+The Rust tests place the square and check its texel, and check that the switch is on in every profile and can be turned off. The fixture runs in both profiles and requires:
+
+- the detail texel under half the near texel on screen;
+- hard edges, and the edge at the wall's foot, narrower than 0.65 times the near cascade's;
+- the wide penumbra within 20 percent of the near cascade's width;
+- light and shadow away from the edges unchanged within 2 percent;
+- no renderer errors.
+
+## Limits
+
+- One square of fixed width, not a virtual shadow map. Beyond 4 m from its centre a surface gets the near cascade's texel. The square follows the first view only. Other views of a split screen get it where they overlap that view, and the near cascade elsewhere.
+- Turning the camera moves the square, and with it the band where the detail fades into the near cascade. A surface crossing that band can show a slight change in edge sharpness.
+- The detail cascade holds casters within the near pair's list and its 118 m reach towards the sun.
+- With soft shadows the smallest penumbra is 1.15 detail texels, 4.5 mm in the standard profile, whatever the gap to the caster.

@@ -41,7 +41,60 @@ fn lamp_list(p:vec3f)->LampList{
     return LampList(cell>>8u,cell&255u);
 }
 fn lamp_at(list:LampList,i:u32)->u32{return clusters[list.start+i];}
-fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd);}
+// Spot light profiles (light_profiles.rs): a photometric map of intensity
+// about the beam, or an image projected through the cone, one layer each.
+// cone.z carries 64 × (2 × layer + projected + 1) above the shape, and the
+// frame's angle about the beam in art::scene::basis (Radiance::profile).
+// Every native path to a lamp's power comes here: surfaces with maps,
+// proxies or no shadow, probe updates, traced hits and the medium. The
+// lamp's power is the plain spot's. A photometric layer trades the cone's
+// normalization for its gain in the book, so the lamp sends its lumens
+// through the profile, and switching profiles off restores the plain spot.
+@group(0) @binding(45) var light_profiles:texture_2d_array<f32>;
+const LIGHT_PROFILE_BIT:u32=2048u;
+fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
+    let k=u32(max(0.,floor(light.cone.z*.125)));
+    let code=k>>3u;
+    if code==0u||light.cone.x<=0.||(f.shading.x&LIGHT_PROFILE_BIT)==0u{return vec3f(1.);}
+    let z=light.direction.xyz;
+    let s=select(-1.,1.,z.z>=0.);
+    let a=-1./(s+z.z);
+    let b=z.x*z.y*a;
+    let angle=light.cone.z-8.*f32(k);
+    let x=vec3f(1.+s*z.x*z.x*a,s*b,-s*z.x)*cos(angle)+vec3f(b,s+z.y*z.y*a,-z.y)*sin(angle);
+    let l=vec3f(dot(-wi,x),dot(-wi,cross(x,z)),dot(-wi,z));
+    let projected=(code&1u)==0u;
+    var uv:vec2f;
+    if projected{
+        // The image fills the square around the cone, its top towards the
+        // frame's second axis.
+        let reach=sqrt(max(0.,1.-light.direction.w*light.direction.w))/max(light.direction.w,1e-4);
+        uv=.5+.5*vec2f(l.x,-l.y)/(max(l.z,1e-4)*reach);
+    }else{
+        // Horizontal angle across, angle from the axis down.
+        uv=vec2f(atan2(l.y,l.x)*(.5/PI),acos(clamp(l.z,-1.,1.))/PI);
+    }
+    // Bilinear from four loads, so no pass needs a sampler for it. The
+    // horizontal angle wraps; everything else stops at the edge texel.
+    let n=vec2i(textureDimensions(light_profiles));
+    let t=uv*vec2f(n)-.5;
+    let o=vec2i(floor(t));
+    let w=t-floor(t);
+    let layer=i32((code-1u)>>1u);
+    var c:array<vec3f,4>;
+    for(var i=0;i<4;i++){
+        var q=o+vec2i(i&1,i>>1u);
+        q.x=select(clamp(q.x,0,n.x-1),((q.x%n.x)+n.x)%n.x,!projected);
+        q.y=clamp(q.y,0,n.y-1);
+        c[i]=textureLoad(light_profiles,q,layer,0).rgb;
+    }
+    let shape=mix(mix(c[0],c[1],w.x),mix(c[2],c[3],w.x),w.y);
+    if projected{return shape;}
+    // art::scene::Radiance::local's spot normalization, undone.
+    let cone=min(2./(1.-(light.direction.w+light.cone.x)*.5),32.);
+    return shape*(lamp_book.gains[layer>>2u][layer&3]/cone);
+}
+fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd)*lamp_profile(light,wi);}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
     return lamp_visibility(index,light,p,n,false);
 }
@@ -50,7 +103,8 @@ fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
 // fixed layers through oe_lamp_visibility instead.
 struct LampView { clip:mat4x4f, rect:vec4f, lens:vec4f } // atlas UV origin and size; tile texels, near, far, tan(half angle)
 // faces: a 16-bit view + 1 per lamp face. lobes: area.wgsl's highlight table.
-struct LampBook { faces:array<vec4u,192>, views:array<LampView,512>, lobes:array<vec4u,576> }
+// gains: light profile layers' photometric gains (light_profiles.rs).
+struct LampBook { faces:array<vec4u,192>, views:array<LampView,512>, lobes:array<vec4u,576>, gains:array<vec4f,8> }
 @group(0) @binding(44) var<uniform> lamp_book:LampBook;
 const LOCAL_SOFT_BIT:u32=256u;
 const LOCAL_MAPS_BIT:u32=1024u;
@@ -61,7 +115,7 @@ fn lamp_view(index:u32,face:u32)->u32{
 // Radius of the disc or sphere the soft filter assumes for a source. Matches
 // world::illumination::Source::penumbra_radius.
 fn lamp_source_radius(light:OESceneLamp)->f32{
-    let kind=u32(max(0.,floor(light.cone.z*.125)));
+    let kind=u32(max(0.,floor(light.cone.z*.125)))&7u;
     if kind==1u{return sqrt(4.*light.direction.w*light.cone.w/PI);}
     if kind==2u{return light.direction.w+light.cone.w;}
     if kind==3u{return light.cone.w;}

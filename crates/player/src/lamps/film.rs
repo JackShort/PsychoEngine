@@ -87,6 +87,7 @@ impl Lamps {
                         spot: spot.clone(),
                         shadow: None,
                         source: None,
+                        profile: None,
                         when_complete: None,
                         emissive: None,
                     };
@@ -141,6 +142,7 @@ mod tests {
                     local: Mat4::IDENTITY,
                 },
                 light,
+                profile: None,
             });
         }
         lamps

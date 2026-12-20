@@ -267,6 +267,8 @@ pub struct Light {
     #[serde(default,skip_serializing_if="Option::is_none")] pub scattering:Option<f32>,
     /// Size and shape of the emitter. A point light without one.
     #[serde(default,skip_serializing_if="Option::is_none")] pub source:Option<crate::illumination::Source>,
+    /// A spot's photometric or projected distribution, from a profile asset.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub profile:Option<crate::illumination::Profile>,
     /// Optional source of the switch and the lamp mesh to drive with it.
     #[serde(default,rename="whenComplete",skip_serializing_if="Option::is_none")] pub when_complete:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub emissive:Option<String>,
@@ -441,6 +443,7 @@ impl Project {
                 check(l.scattering.is_none_or(|g|(0.0..=4.).contains(&g)),"light.scattering",id,"Use an in-scattering gain in 0–4");
                 check(l.spot.as_ref().is_none_or(|s|s.valid()),"light.spot",id,"Use a nonzero local direction and 0 ≤ inner < outer ≤ 89 degrees");
                 if let Some(Err(message))=l.source.as_ref().map(|s|s.check(l.radius,l.spot.is_some())){check(false,"light.source",id,message)}
+                check(l.profile.as_ref().is_none_or(|q|l.spot.is_some()&&q.roll.is_finite()&&q.roll.abs()<=360.&&self.assets.get(&q.asset).is_some_and(|a|a.format=="profile")),"light.profile",id,"A profile needs a spot light, a roll within ±360° and an imported profile asset");
                 check(valid_color(&l.color)&&(0.1..=100.).contains(&l.radius)&&(0.0..=200000.).contains(&l.lumens),"light.range",id,"Invalid light units");
             }
             if let Some(d)=&c.collider{check(d.radius>0.&&d.radius<=40.,"collider.radius",id,"Radius outside (0,40]")}

@@ -103,7 +103,33 @@ impl Radiance{
     }
  }
  /// Kind of emitter: 0 point, then the `SHAPE_` constants.
- pub fn shape_kind(&self)->u32{(self.cone[2]*0.125).floor().max(0.) as u32}
+ pub fn shape_kind(&self)->u32{(self.cone[2]*0.125).floor().max(0.) as u32&7}
+ /// Give a spot light profile `layer`, photometric or projected, turned
+ /// `roll` degrees about the beam from the transform's local X towards
+ /// cross(X, beam): counterclockwise seen from above for a downlight. Packs above
+ /// the shape: `cone[2]` = 64 × (2 × layer + projected + 1) + 8 × kind +
+ /// the frame's angle about the beam in `basis`, which the shaders and the
+ /// plugin ABI's shape readers leave alone. The power stays the plain
+ /// spot's: sources.wgsl trades the cone's normalization for the
+ /// profile's gain from the local shadow book.
+ pub fn profile(&mut self,m:Mat4,layer:u32,projected:bool,roll:f32){
+    if self.cone[0]<=0.||layer>=64{return}
+    let axis=Vec3::from_slice(&self.direction[..3]);
+    let (b1,b2)=basis(axis);
+    let x=m.transform_vector3(Vec3::X).normalize_or(b1);
+    let tangent=(x-axis*x.dot(axis)).normalize_or(b1);
+    // A positive roll turns C0 towards C90: from the frame's first axis
+    // towards its second, cross(x, axis), as sources.wgsl builds them.
+    let angle=(tangent.dot(b2).atan2(tangent.dot(b1))-roll.to_radians()).rem_euclid(std::f32::consts::TAU);
+    let code=2*layer+projected as u32+1;
+    self.cone[2]=64.*code as f32+8.*self.shape_kind() as f32+angle.min(6.2831);
+ }
+ /// The profile `profile` packed: layer, projected, angle about the beam.
+ pub fn profile_code(&self)->Option<(u32,bool,f32)>{
+    let k=(self.cone[2]*0.125).floor().max(0.) as u32;
+    let code=k>>3;
+    (code>0).then(||((code-1)/2,(code-1)%2==1,self.cone[2]-8.*k as f32))
+ }
 }
 pub const SHAPE_RECT:u32=1;
 pub const SHAPE_TUBE:u32=2;
@@ -260,6 +286,37 @@ mod tests{
     let point:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100})).unwrap();
     assert_eq!(Radiance::local(&point,Mat4::IDENTITY).shape_kind(),0);
     assert_eq!(serde_json::to_value(Radiance::local(&point,Mat4::IDENTITY)).unwrap().as_object().unwrap().len(),2);
+ }
+ #[test]fn profiles_pack_above_the_shape_with_their_frame(){
+    let light:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":8,"lumens":1000,
+        "spot":{"inner":20,"outer":60,"direction":[0,-1,0]},"source":{"kind":"sphere","radius":0.05}})).unwrap();
+    let turn=Quat::from_rotation_y(0.4);
+    let m=Mat4::from_rotation_translation(turn,vec3(0.,3.,0.));
+    let mut lamp=Radiance::local(&light,m);
+    lamp.profile(m,5,true,30.);
+    assert_eq!(lamp.shape_kind(),SHAPE_SPHERE);
+    let (layer,projected,angle)=lamp.profile_code().unwrap();
+    assert_eq!((layer,projected),(5,true));
+    // The frame's first axis is local X, turned 30 degrees about the beam
+    // towards the second, as sources.wgsl unpacks it.
+    let axis=Vec3::from_slice(&lamp.direction[..3]);
+    let (b1,b2)=basis(axis);
+    let x=b1*angle.cos()+b2*angle.sin();
+    let local_x=turn*Vec3::X;
+    let y=local_x.cross(axis);
+    assert!(x.distance(local_x*30f32.to_radians().cos()+y*30f32.to_radians().sin())<1e-3,"{x}");
+    // The lamp keeps the plain spot's power: the shader scales it by the
+    // profile only while profiles are on.
+    let mut lamp=Radiance::local(&light,m);
+    let plain=lamp.color_watts;
+    lamp.profile(m,63,false,0.);
+    assert_eq!((lamp.profile_code().unwrap().0,lamp.profile_code().unwrap().1,lamp.shape_kind()),(63,false,SHAPE_SPHERE));
+    assert_eq!(lamp.color_watts,plain);
+    // A point light takes no profile.
+    let point:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100})).unwrap();
+    let mut lamp=Radiance::local(&point,Mat4::IDENTITY);
+    lamp.profile(Mat4::IDENTITY,0,false,0.);
+    assert!(lamp.profile_code().is_none());
  }
  #[test]fn malformed_emergency_spans_cannot_alias_other_draws(){
     let mut g=Geometry::default();

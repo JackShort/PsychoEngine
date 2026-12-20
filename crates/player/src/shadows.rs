@@ -153,14 +153,17 @@ pub struct View {
     pub lens: Vec4,
 }
 /// The shader's directory of views. Matches `LampBook` in sources.wgsl.
-/// The area highlight table rides at its end, written once: it adds no
-/// binding to the passes that read local lights.
+/// The area highlight table and the light profile gains ride at its end,
+/// written once: they add no binding to the passes that read local lights.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Book {
     pub faces: [[u32; 4]; FACE_ROWS],
     pub views: [View; VIEWS],
     pub lobes: [[u32; 4]; LOBE_CELLS],
+    /// Intensity of each photometric profile layer over a uniform source of
+    /// the same flux, 4π over its solid angle; one for a projected layer.
+    pub gains: [[f32; 4]; world::light_profile::MAX_PROFILES / 4],
 }
 pub const BOOK_BYTES: usize = std::mem::size_of::<Book>();
 mod lobe {

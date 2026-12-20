@@ -54,6 +54,7 @@ mod gpu;mod lighting;mod traced;
 #[cfg(not(target_arch="wasm32"))]mod ray_query;
 mod debug_draw;
 mod lamps;
+mod light_profiles;
 mod quality;mod cascades;mod decals;
 mod skin;
 mod shadows;
