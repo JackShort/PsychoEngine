@@ -1,9 +1,207 @@
 //! Non-blocking optional pass timestamps. Query results are drained in short batches.
 //! Every resolve slot has a 256-byte aligned offset. No image copy or CPU wait is required.
 use crate::{gpu::empty, shared::Shared};
+use serde_json::{Value, json};
 use wgpu::{self as w, Buffer, BufferUsages as B, Device, QuerySet};
 const BATCH: u32 = 32;
 const PAIRS: u32 = 10;
+pub(crate) const PASS_NAMES: [&str; PAIRS as usize] = [
+    "culling",
+    "shadowNear",
+    "shadowFar",
+    "giUpdate",
+    "forward",
+    "pyramid",
+    "atmosphere",
+    "reconstruct",
+    "bloom",
+    "transfer",
+];
+/// Ratio of summed pass durations to total frame GPU span above which passes
+/// are flagged as overlapping on device (e.g. Metal TBDR / async queues).
+pub(crate) const OVERLAP_THRESHOLD: f32 = 1.15;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PassTiming {
+    pub name: &'static str,
+    pub start_ms: f32,
+    pub end_ms: f32,
+    pub raw_ms: f32,
+    pub exclusive_ms: f32,
+    pub attributed_ms: f32,
+    pub attributed_share: f32,
+    pub watermark_delta_ms: f32,
+    pub overlapped_ms: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameTimingSummary {
+    pub frame: u32,
+    pub total_ms: f32,
+    pub pass_sum_ms: f32,
+    pub union_ms: f32,
+    pub overlap_ms: f32,
+    pub overlap_ratio: f32,
+    pub union_overlap_ratio: f32,
+    pub overlapped: bool,
+    pub interface_ms: Option<f32>,
+    pub passes: Vec<PassTiming>,
+}
+
+/// Sweep-line analysis over core GPU pass intervals `[start_ms, end_ms]`
+/// relative to frame start. Computes exact non-overlapping union duration,
+/// exclusive time, equal-share attributed time (whose sum equals `union_ms`),
+/// and submission-order completion watermark delta.
+pub(crate) fn analyze_frame_passes(
+    frame: u32,
+    total_ms: f32,
+    intervals: [Option<(f32, f32)>; PAIRS as usize],
+    interface_ms: Option<f32>,
+) -> FrameTimingSummary {
+    let mut active: Vec<(usize, f32, f32)> = Vec::with_capacity(PAIRS as usize);
+    let mut pass_sum_ms = 0.0f32;
+    for (idx, item) in intervals.iter().enumerate() {
+        if let Some((a, b)) = *item
+            && a.is_finite()
+            && b.is_finite()
+            && b >= a
+        {
+            active.push((idx, a, b));
+            pass_sum_ms += b - a;
+        }
+    }
+
+    let mut points: Vec<f32> = Vec::with_capacity(active.len() * 2);
+    for &(_, a, b) in &active {
+        points.push(a);
+        points.push(b);
+    }
+    points.sort_by(f32::total_cmp);
+    points.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+
+    let mut union_ms = 0.0f32;
+    let mut exclusive = [0.0f32; PAIRS as usize];
+    let mut attributed = [0.0f32; PAIRS as usize];
+    let mut members: Vec<usize> = Vec::with_capacity(active.len());
+
+    for seg in points.windows(2) {
+        let (t0, t1) = (seg[0], seg[1]);
+        let dt = t1 - t0;
+        if dt <= 0.0 {
+            continue;
+        }
+        let mid = t0 + 0.5 * dt;
+        members.clear();
+        for &(idx, a, b) in &active {
+            if a <= mid && b >= mid {
+                members.push(idx);
+            }
+        }
+        if members.is_empty() {
+            continue;
+        }
+        union_ms += dt;
+        let share = dt / members.len() as f32;
+        if members.len() == 1 {
+            exclusive[members[0]] += dt;
+        }
+        for &idx in &members {
+            attributed[idx] += share;
+        }
+    }
+
+    let mut watermark = 0.0f32;
+    let mut passes = Vec::with_capacity(active.len());
+    for &(idx, a, b) in &active {
+        let raw_ms = (b - a).max(0.0);
+        let exclusive_ms = exclusive[idx];
+        let attributed_ms = attributed[idx];
+        let attributed_share = if union_ms > 0.0 {
+            attributed_ms / union_ms
+        } else {
+            0.0
+        };
+        let watermark_delta_ms = (b - watermark).max(0.0);
+        watermark = watermark.max(b);
+        passes.push(PassTiming {
+            name: PASS_NAMES[idx],
+            start_ms: a,
+            end_ms: b,
+            raw_ms,
+            exclusive_ms,
+            attributed_ms,
+            attributed_share,
+            watermark_delta_ms,
+            overlapped_ms: (raw_ms - exclusive_ms).max(0.0),
+        });
+    }
+
+    let overlap_ms = (pass_sum_ms - union_ms).max(0.0);
+    let overlap_ratio = if total_ms > 0.0 {
+        pass_sum_ms / total_ms
+    } else {
+        0.0
+    };
+    let union_overlap_ratio = if union_ms > 0.0 {
+        pass_sum_ms / union_ms
+    } else {
+        0.0
+    };
+    FrameTimingSummary {
+        frame,
+        total_ms,
+        pass_sum_ms,
+        union_ms,
+        overlap_ms,
+        overlap_ratio,
+        union_overlap_ratio,
+        overlapped: overlap_ratio > OVERLAP_THRESHOLD,
+        interface_ms,
+        passes,
+    }
+}
+
+impl FrameTimingSummary {
+    pub(crate) fn to_json(&self) -> Value {
+        let passes: Vec<Value> = self
+            .passes
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "startMs": p.start_ms,
+                    "endMs": p.end_ms,
+                    "rawMs": p.raw_ms,
+                    "exclusiveMs": p.exclusive_ms,
+                    "attributedMs": p.attributed_ms,
+                    "attributedShare": p.attributed_share,
+                    "watermarkDeltaMs": p.watermark_delta_ms,
+                    "overlappedMs": p.overlapped_ms,
+                })
+            })
+            .collect();
+        let mut out = json!({
+            "frame": self.frame,
+            "unit": "ms",
+            "source": "timestamp-query",
+            "totalMs": self.total_ms,
+            "passSumMs": self.pass_sum_ms,
+            "unionMs": self.union_ms,
+            "overlapMs": self.overlap_ms,
+            "overlapRatio": self.overlap_ratio,
+            "unionOverlapRatio": self.union_overlap_ratio,
+            "overlapped": self.overlapped,
+            "interfaceMs": self.interface_ms,
+            "passes": passes,
+        });
+        if self.overlapped {
+            out["note"] = json!(
+                "Core pass timestamps overlap on GPU (passSumMs exceeds totalMs). Use attributedMs, attributedShare, watermarkDeltaMs, or profile.forward toggle deltas instead of summing rawMs."
+            );
+        }
+        out
+    }
+}
 // Ten core passes, UI, four authored passes, particles, volumetric lighting.
 // Preserve the original public trace row layout. Align the next block.
 const TIMELINE_QUERIES: u32 = 34;
@@ -29,6 +227,7 @@ pub(crate) struct Timer {
     extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
     lighting: Shared<[Option<(u32, f32)>; LIGHTING_PAIRS]>,
     ready: Shared<Vec<f32>>,
+    summary: Shared<Option<FrameTimingSummary>>,
     detail: Option<Shared<Vec<f64>>>,
 }
 impl Timer {
@@ -54,6 +253,7 @@ impl Timer {
             frames: vec![],
             period: q.get_timestamp_period(),
             ready: Shared::default(),
+            summary: Shared::default(),
             detail: None,
             overlay: Shared::default(),
             extensions: Shared::default(),
@@ -106,6 +306,7 @@ impl Timer {
         let extensions = self.extensions.clone();
         let lighting = self.lighting.clone();
         let result = self.ready.clone();
+        let summary = self.summary.clone();
         let detail = self.detail.clone();
         let self_period = f64::from(self.period);
         let scale = self.period / 1_000_000.;
@@ -129,8 +330,11 @@ impl Timer {
                 };
                 let mut end = t(2 * PAIRS as usize - 1);
                 let (ui0, ui1) = (t(2 * PAIRS as usize), t(2 * PAIRS as usize + 1));
+                let mut ui_ms = None;
                 if ui0 >= start && ui1 > ui0 {
-                    *overlay.borrow_mut() = Some((n, (ui1 - ui0) as f32 * scale));
+                    let ms = (ui1 - ui0) as f32 * scale;
+                    *overlay.borrow_mut() = Some((n, ms));
+                    ui_ms = Some(ms);
                     end = end.max(ui1);
                 }
                 for (i, slot) in extensions.borrow_mut().iter_mut().enumerate() {
@@ -180,16 +384,22 @@ impl Timer {
                 if list.len() >= 12 * 512 {
                     list.drain(..12 * 32);
                 }
+                let total_ms = (end - start) as f32 * scale;
                 list.push(n as f32);
-                list.push((end - start) as f32 * scale);
+                list.push(total_ms);
+                let mut intervals = [None; PAIRS as usize];
                 for i in 0..PAIRS as usize {
                     let (a, b) = interval(i);
+                    if a != 0 && a >= start && b >= a {
+                        intervals[i] = Some(((a - start) as f32 * scale, (b - start) as f32 * scale));
+                    }
                     list.push(if a != 0 && b >= a {
                         (b - a) as f32 * scale
                     } else {
                         f32::NAN
                     });
                 }
+                *summary.borrow_mut() = Some(analyze_frame_passes(n, total_ms, intervals, ui_ms));
             }
             drop(view);
             reader.unmap();
@@ -242,5 +452,84 @@ impl Timer {
     }
     pub fn drain(&self) -> Vec<f32> {
         std::mem::take(&mut self.ready.borrow_mut())
+    }
+    /// Latest resolved frame's overlap-aware pass summary. Non-destructive and
+    /// does not drain `ready`.
+    pub fn report(&self) -> Value {
+        match self.summary.borrow().as_ref() {
+            Some(s) => s.to_json(),
+            None => json!({"unavailable": "No completed GPU timestamp batch yet."}),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequential_passes_have_unit_overlap_and_exact_attribution() {
+        let mut intervals = [None; PAIRS as usize];
+        intervals[0] = Some((0.0, 1.0));
+        intervals[1] = Some((1.0, 3.0));
+        intervals[4] = Some((3.0, 9.0));
+        intervals[9] = Some((9.0, 10.0));
+        let s = analyze_frame_passes(64, 10.0, intervals, Some(0.5));
+        assert!(!s.overlapped);
+        assert!((s.overlap_ratio - 1.0).abs() < 1e-5);
+        assert!((s.union_ms - 10.0).abs() < 1e-5);
+        assert!((s.overlap_ms - 0.0).abs() < 1e-5);
+        assert_eq!(s.passes.len(), 4);
+        for p in &s.passes {
+            assert!((p.raw_ms - p.exclusive_ms).abs() < 1e-5);
+            assert!((p.raw_ms - p.attributed_ms).abs() < 1e-5);
+            assert!((p.raw_ms - p.watermark_delta_ms).abs() < 1e-5);
+            assert!(p.overlapped_ms.abs() < 1e-5);
+        }
+        let share_sum: f32 = s.passes.iter().map(|p| p.attributed_share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-5);
+        assert!(s.to_json().get("note").is_none());
+    }
+
+    #[test]
+    fn metal_style_overlapping_passes_flag_overlap_and_isolate_watermark() {
+        // Mirrors Apple M3 Max Metal 3 overlap where downstream passes open early
+        // while forward is still draining, inflating raw pass sum > 3x total GPU time.
+        let mut intervals = [None; PAIRS as usize];
+        intervals[0] = Some((0.0, 1.0)); // culling
+        intervals[4] = Some((1.0, 60.0)); // forward: 59 ms
+        intervals[6] = Some((5.0, 61.0)); // atmosphere: 56 ms raw, 1 ms tail
+        intervals[7] = Some((8.0, 63.0)); // reconstruct: 55 ms raw, 2 ms tail
+        intervals[9] = Some((10.0, 65.0)); // transfer: 55 ms raw, 2 ms tail
+        let s = analyze_frame_passes(128, 65.0, intervals, None);
+        assert!(s.overlapped);
+        assert!((s.pass_sum_ms - 226.0).abs() < 1e-4);
+        assert!((s.union_ms - 65.0).abs() < 1e-4);
+        assert!(s.overlap_ratio > 3.4);
+        let attr_sum: f32 = s.passes.iter().map(|p| p.attributed_ms).sum();
+        assert!((attr_sum - s.union_ms).abs() < 1e-4);
+        let share_sum: f32 = s.passes.iter().map(|p| p.attributed_share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-4);
+        let by_name = |n: &str| s.passes.iter().find(|p| p.name == n).unwrap();
+        assert!((by_name("forward").watermark_delta_ms - 59.0).abs() < 1e-4);
+        assert!((by_name("atmosphere").watermark_delta_ms - 1.0).abs() < 1e-4);
+        assert!((by_name("reconstruct").watermark_delta_ms - 2.0).abs() < 1e-4);
+        assert!((by_name("transfer").watermark_delta_ms - 2.0).abs() < 1e-4);
+        let json = s.to_json();
+        assert_eq!(json["overlapped"], true);
+        assert!(json["note"].as_str().unwrap().contains("profile.forward"));
+    }
+
+    #[test]
+    fn gaps_between_passes_keep_union_below_total() {
+        let mut intervals = [None; PAIRS as usize];
+        intervals[0] = Some((0.0, 2.0));
+        intervals[4] = Some((5.0, 10.0));
+        let s = analyze_frame_passes(32, 12.0, intervals, None);
+        assert!(!s.overlapped);
+        assert!((s.union_ms - 7.0).abs() < 1e-5);
+        assert!((s.pass_sum_ms - 7.0).abs() < 1e-5);
+        let attr_sum: f32 = s.passes.iter().map(|p| p.attributed_ms).sum();
+        assert!((attr_sum - 7.0).abs() < 1e-5);
     }
 }

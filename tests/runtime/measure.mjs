@@ -11,10 +11,10 @@ const {operation,args,route,recording}=JSON.parse(fs.readFileSync(0,'utf8'))
 const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json')))
 if(args.build!==manifest.build)throw Error('Build pin does not match manifest')
 const folder='app-'+manifest.build
-const release=operation==='profile.measure', cost=operation==='gi.cost'
+const release=operation==='profile.measure', cost=operation==='gi.cost', forward=operation==='profile.forward'
 const profile=args.profile||'standard', compact=profile==='compact'
-const width=args.width??(operation==='gi.measure'?560:(release||cost)&&!compact?1920:1280)
-const height=args.height??(operation==='gi.measure'?324:(release||cost)&&!compact?1080:720)
+const width=args.width??(operation==='gi.measure'?560:(release||cost||forward)&&!compact?1920:1280)
+const height=args.height??(operation==='gi.measure'?324:(release||cost||forward)&&!compact?1080:720)
 const report={
   verdict:'unavailable',runner:'browser',operation,profile,build:manifest.build,
   module:manifest.files['player_bg.wasm'].sha256,
@@ -116,11 +116,14 @@ try{
     await page.goto(server.url)
     if(operation==='route.play')await trial()
     else{
-      const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:cost?(args.scale??1):1})
+      const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:(cost||forward)?(args.scale??1):1})
       Object.assign(report,{adapter:info.adapter,startup:info})
       if(cost){
         const {measureLighting}=await import('./gi-cost.mjs')
         await measureLighting({args,page,report,camera})
+      }else if(forward){
+        const {measureForward}=await import('./forward-cost.mjs')
+        await measureForward({args,page,report,camera})
       }else if(operation==='view.diagnose'){
         const {diagnose}=await import('./diagnostics-view.mjs')
         await diagnose({args,recording,page,report,snap,shots,output,folder,manifest})

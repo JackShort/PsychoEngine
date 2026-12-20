@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {pacingSummary} from '../runtime/profile.mjs'
+import {pacingSummary,passOverlapSummary} from '../runtime/profile.mjs'
 
 function timing(id,hz,interval,busy=0,held=0){
   const row=Array(18).fill(0)
@@ -63,4 +63,41 @@ test('gaps exclude resets, missing rows, inconsistent exchanges and rate changes
   assert.equal(a.resumed.n,0)
   assert.equal(b.inputGap.n,0)
   assert.equal(b.replyGap.p95,null)
+})
+test('passOverlapSummary detects Metal-style overlap and computes non-overlapping pass shares',()=>{
+  // Sequential frames: sum == total, not overlapped.
+  const seq=[
+    [1,10,1,1,1,1,4,0.5,0.5,0.5,0.2,0.3],
+    [2,10,1,1,1,1,4,0.5,0.5,0.5,0.2,0.3],
+  ]
+  const s=passOverlapSummary(seq)
+  assert.equal(s.available,true)
+  assert.equal(s.overlapped,false)
+  assert.equal(s.overlappedFrames,0)
+  assert.ok(Math.abs(s.overlapRatio.p50-1)<1e-6)
+  // Metal 3 overlapping frames: pass sum > 3x total GPU time.
+  const metal=[
+    [10,65,1,2,2,3,59,1,56,55,1,55],
+    [11,66,1,2,2,3,60,1,57,56,1,56],
+  ]
+  const m=passOverlapSummary(metal,[{
+    timing:{
+      frame:11,totalMs:66,passSumMs:236,unionMs:66,overlapRatio:236/66,overlapped:true,
+      passes:[
+        {name:'forward',rawMs:60,exclusiveMs:5,attributedMs:25,attributedShare:25/66,watermarkDeltaMs:59},
+        {name:'atmosphere',rawMs:57,exclusiveMs:0,attributedMs:14,attributedShare:14/66,watermarkDeltaMs:1},
+        {name:'transfer',rawMs:56,exclusiveMs:2,attributedMs:14,attributedShare:14/66,watermarkDeltaMs:2},
+      ],
+    },
+  }])
+  assert.equal(m.overlapped,true)
+  assert.equal(m.overlappedFrames,2)
+  assert.ok(m.overlapRatio.p50>3.5)
+  const shareSum=m.passes.reduce((acc,p)=>acc+p.meanShare,0)
+  assert.ok(Math.abs(shareSum-1)<1e-6)
+  const normMsSum=m.passes.reduce((acc,p)=>acc+p.meanNormalizedMs,0)
+  assert.ok(Math.abs(normMsSum-65.5)<1e-6)
+  assert.equal(m.intervals.snapshots,1)
+  assert.equal(m.intervals.passes[0].name,'forward')
+  assert.equal(m.intervals.passes[0].watermarkDeltaMs.p50,59)
 })

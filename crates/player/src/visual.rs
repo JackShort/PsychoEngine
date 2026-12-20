@@ -531,6 +531,9 @@ struct Stats {
     culled: usize,
     high: usize,
     triangles: usize,
+    opaque_triangles: usize,
+    transparent_triangles: usize,
+    shadow_triangles: usize,
     shadow: usize,
     transparent: usize,
     /// Visible glass pieces in the transparent batch.
@@ -1145,6 +1148,7 @@ impl Planner {
                         if response.blend || opacity < 0.9999 || transmission > 0. {
                             self.transparent.pending.push(item);
                             self.stats.transparent += 1;
+                            self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
@@ -1162,6 +1166,7 @@ impl Planner {
                             self.stats.programs[program as usize] += 1;
                         } else {
                             self.stats.programs[program as usize] += 1;
+                            self.stats.opaque_triangles += count as usize / 3;
                             self.opaque.pending.push(item);
                         }
                         self.stats.submitted += 1;
@@ -1207,6 +1212,7 @@ impl Planner {
                             program: Program::Plain,
                         });
                         self.stats.shadow += 1;
+                        self.stats.shadow_triangles += count as usize / 3;
                     }
                     for layer in 0..2 {
                         if distant[layer] && casts {
@@ -1775,9 +1781,24 @@ impl Visuals {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
     }
+    pub fn opaque_triangles(&self) -> usize {
+        self.planner.stats.opaque_triangles + self.cuts.as_ref().map_or(0, Cuts::triangles)
+    }
+    pub fn transparent_triangles(&self) -> usize {
+        self.planner.stats.transparent_triangles
+    }
+    pub fn opaque_draws(&self) -> usize {
+        self.planner.opaque.draws.len() + self.planner.jobs.rows.iter().filter(|v| v.instance.is_some()).count()
+    }
+    pub fn transparent_draws(&self) -> usize {
+        self.planner.transparent.draws.len()
+    }
     pub fn report(&self) -> Value {
         let p = &self.planner;
         let s = &p.stats;
+        let opaque_triangles = self.opaque_triangles();
+        let opaque_draws = self.opaque_draws();
+        let transparent_draws = self.transparent_draws();
         let mut report=json!({"entities":p.roots.len(),"models":p.models.len(),"visible":s.visible,"hidden":s.hidden,
             "materialDemand":p.demand.report(),
             "surfaceFamilies":world::shading::FAMILIES.into_iter().zip(s.families).collect::<std::collections::BTreeMap<_,_>>(),
@@ -1791,11 +1812,16 @@ impl Visuals {
             "morphBytes":self.deltas.size(),"morphUpload":p.morphs.rows.len()*16,
             "fades":s.fades,"layers":s.layers,"lookTargets":s.look,"ikChains":s.ik,"unresolvedTargets":s.unresolved,
             "footPlants":s.plants,"maxPlantError":s.plant_error,
-            "draws":p.opaque.draws.len()+p.transparent.draws.len()+p.jobs.rows.iter().filter(|v|v.instance.is_some()).count(),"shadowDraws":p.shadow.draws.len(),
+            "draws":opaque_draws+transparent_draws,"shadowDraws":p.shadow.draws.len(),
             "refinement":self.cuts.as_ref().map(Cuts::report),
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
+        report["opaqueTriangles"]=json!(opaque_triangles);
+        report["transparentTriangles"]=json!(s.transparent_triangles);
+        report["shadowTriangles"]=json!(s.shadow_triangles);
+        report["opaqueDraws"]=json!(opaque_draws);
+        report["transparentDraws"]=json!(transparent_draws);
         report["residency"]=self.residency_report();
         report["clusterAdvice"]=self.advice.clone();
         // Opaque pieces by forward program, and those that draw clusters.

@@ -671,7 +671,8 @@ async function render(data) {
     lens.fov *= normal(data.fovScale ?? 1,.6,1.5)
     if (data.reducedMotion) lens.roll=0
   }
-  const opts = {...lens, ...sample?.lighting, scale, alpha,
+  const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
+  const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
   // Headset eyes sit at the game camera, after the spring arm has placed it.
@@ -711,7 +712,7 @@ async function render(data) {
      // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
-     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,probes:snapshot.lighting,
+     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])

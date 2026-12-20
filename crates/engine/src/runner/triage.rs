@@ -956,8 +956,8 @@ fn build_remediation(
                 savings_ratio = 0.35;
                 advice.push(json!({
                     "action": "reduce_forward_overdraw",
-                    "summary": "Isolate forward pass overdraw and dynamic light count",
-                    "detail": "Inspect offending draws with runtime.capture({measureDraw}) and view.diagnose cost buffer; reduce overlapping transparent layers, dynamic lights, or enable adaptive resolution scale.",
+                    "summary": "Attribute forward cost with profile.forward and inspect overdraw/lights",
+                    "detail": "Run profile.forward to isolate meshTracing, softShadows, localSoftShadows, sunDetail, ambientOcclusion and lightClusters deltas; check localLightShadowModes and view.diagnose cost buffer for overdraw.",
                 }));
             }
             "gpu.atmosphere" | "gpu.volumeLighting" => {
@@ -1580,7 +1580,12 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             gpu_pass_names.insert(k.clone());
         }
     }
-    let mut gpu_children = Vec::new();
+    let gpu_total_stats = if !snap.gpu_total_by_step.is_empty() {
+        Some(AggStats::from_samples(&snap.gpu_total_by_step.values().copied().collect::<Vec<_>>()))
+    } else {
+        snap.aggregate_stats.get("gpu.total").copied()
+    };
+    let mut gpu_pass_rows = Vec::new();
     let mut gpu_pass_sum = 0.0f64;
     for pass in &gpu_pass_names {
         let series = snap.gpu_passes.get(pass);
@@ -1597,9 +1602,44 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             continue;
         }
         gpu_pass_sum += stats.mean;
+        gpu_pass_rows.push((pass.clone(), series, stats));
+    }
+    let gpu_frame_mean = gpu_total_stats.map(|s| s.mean).unwrap_or(gpu_pass_sum);
+    let gpu_overlap_ratio = if gpu_frame_mean > 0.0 {
+        gpu_pass_sum / gpu_frame_mean
+    } else {
+        0.0
+    };
+    let gpu_overlapped = gpu_overlap_ratio > 1.15;
+    let mut gpu_children = Vec::new();
+    for (pass, series, stats) in gpu_pass_rows {
         let empty = BTreeMap::new();
         let (corr, share) = correlate(series.unwrap_or(&empty), stats);
-        let (est, rem) = build_remediation(pass, "gpu_pass", stats.mean, corr, None, &snap.hints);
+        let (est, rem) = build_remediation(&pass, "gpu_pass", stats.mean, corr, None, &snap.hints);
+        let norm_share = if gpu_pass_sum > 0.0 {
+            stats.mean / gpu_pass_sum
+        } else {
+            0.0
+        };
+        let norm_ms = gpu_frame_mean * norm_share;
+        let evidence = if gpu_overlapped {
+            json!({
+                "samples": stats.count,
+                "overlapped": true,
+                "overlapRatio": round3(gpu_overlap_ratio),
+                "normalizedShare": round4(norm_share),
+                "nonOverlappingMs": round3(norm_ms),
+                "overlapNote": "Pass sums exceed total GPU frame time (device overlap). Use nonOverlappingMs or profile.forward for attribution."
+            })
+        } else {
+            json!({
+                "samples": stats.count,
+                "overlapped": false,
+                "normalizedShare": round4(norm_share),
+                "nonOverlappingMs": round3(norm_ms),
+                "overlapNote": "GPU passes may overlap on device"
+            })
+        };
         candidates.insert(
             pass.clone(),
             Candidate {
@@ -1614,7 +1654,7 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
                 spike_correlation: corr,
                 spike_share_pct: share,
                 estimated_savings_ms: est,
-                evidence: json!({"samples": stats.count, "overlapNote": "GPU passes may overlap on device"}),
+                evidence,
                 remediation: rem,
             },
         );
@@ -1634,6 +1674,8 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             "p50Ms": round3(stats.p50),
             "p95Ms": round3(stats.p95),
             "maxMs": round3(stats.max),
+            "normalizedShare": round4(norm_share),
+            "nonOverlappingMs": round3(norm_ms),
             "shareOfBudget": round3(stats.mean / budget_ms * 100.0),
             "samples": stats.count,
             "children": [],
@@ -1674,26 +1716,32 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             "children": ext_nodes,
         }));
     }
-    if !gpu_children.is_empty() || !snap.gpu_total_by_step.is_empty() || snap.aggregate_stats.contains_key("gpu.total") {
-        let gpu_stats = if !snap.gpu_total_by_step.is_empty() {
-            AggStats::from_samples(&snap.gpu_total_by_step.values().copied().collect::<Vec<_>>())
-        } else if let Some(s) = snap.aggregate_stats.get("gpu.total") {
-            *s
-        } else {
-            AggStats {
-                count: 1,
-                mean: gpu_pass_sum,
-                p50: gpu_pass_sum,
-                p95: gpu_pass_sum,
-                max: gpu_pass_sum,
-            }
-        };
+    let mut gpu_overlap_summary = None;
+    if !gpu_children.is_empty() || gpu_total_stats.is_some() {
+        let gpu_stats = gpu_total_stats.unwrap_or(AggStats {
+            count: 1,
+            mean: gpu_pass_sum,
+            p50: gpu_pass_sum,
+            p95: gpu_pass_sum,
+            max: gpu_pass_sum,
+        });
         let gpu_self = (gpu_stats.mean - gpu_pass_sum).max(0.0);
+        if !gpu_children.is_empty() {
+            gpu_overlap_summary = Some(json!({
+                "totalMs": round3(gpu_stats.mean),
+                "passSumMs": round3(gpu_pass_sum),
+                "overlapRatio": round3(gpu_overlap_ratio),
+                "overlapped": gpu_overlapped,
+            }));
+        }
         root_children.push(json!({
             "name": "gpu.frame",
             "category": "gpu",
             "totalMs": round3(gpu_stats.mean),
             "selfMs": round3(gpu_self),
+            "passSumMs": round3(gpu_pass_sum),
+            "overlapRatio": round3(gpu_overlap_ratio),
+            "overlapped": gpu_overlapped,
             "p50Ms": round3(gpu_stats.p50),
             "p95Ms": round3(gpu_stats.p95),
             "maxMs": round3(gpu_stats.max),
@@ -1838,6 +1886,7 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             "p95BudgetPct": round3(overall_stats.p95 / budget_ms * 100.0),
             "spikeCount": spike_steps.len(),
             "estimatedTop3SavingsMs": round3(total_est_savings),
+            "gpuOverlap": gpu_overlap_summary,
         },
         "callTree": call_tree,
         "flamegraph": flamegraph,

@@ -787,6 +787,33 @@ impl Renderer{
        report["tier"]=self.tier.report();
        report["virtualTexture"]=self.virtual_report();
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
+       let proxy_mesh_tracing=self.quality.has(quality::MESH_TRACING)&&r.transport.traced.tree>0;
+       let shadow_modes=r.local.plan.shadow_modes_report(proxy_mesh_tracing);
+       report["localShadows"]["shadowModes"]=shadow_modes.clone();
+       report["localLightShadowModes"]=shadow_modes;
+       report["sunCascadeRefresh"]=r.distant.refresh_report();
+       let (vis_opaque,inst_opaque,actor_opaque,static_opaque)=r.world.opaque_triangles(&r.cast);
+       let opaque_triangles=vis_opaque+inst_opaque+actor_opaque+static_opaque;
+       let transparent_triangles=r.world.transparent_triangles();
+       let [iw,ih,_,_]=self.targets.dimensions();
+       let internal_pixels=u64::from(iw)*u64::from(ih);
+       report["opaqueTriangles"]=json!(opaque_triangles);
+       report["overdraw"]=json!({
+           "opaqueTriangles":opaque_triangles,
+           "opaqueBreakdown":{"visuals":vis_opaque,"instanced":inst_opaque,"actors":actor_opaque,"staticResident":static_opaque},
+           "transparentTriangles":transparent_triangles,
+           "opaqueDraws":r.world.opaque_draws(&r.cast),
+           "transparentDraws":r.world.transparent_draws(),
+           "internalPixels":internal_pixels,
+           "opaqueTrianglesPerPixel":if internal_pixels>0{opaque_triangles as f64/internal_pixels as f64}else{0.0},
+           "depthPrepass":self.journal.has_depth_prepass(),
+           "transparentSeparatePass":self.journal.has_refraction()||self.journal.has_subsurface(),
+           "note":"Submitted triangle density and depth-prepass state without GPU readback; use view.diagnose cost buffer for exact per-pixel raster overdraw."
+       });
+       report["timing"]=match &self.clock{
+           Some(clock)=>clock.report(),
+           None=>json!({"unavailable":"GPU timestamp queries unavailable on this adapter."}),
+       };
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}

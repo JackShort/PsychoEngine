@@ -174,14 +174,38 @@ impl Resources{
     self.peak_error=self.peak_error.max(self.max_extent);
     self.requests.sort();
  }
+ pub fn opaque_triangles(&self,cast:&Cast)->(usize,usize,usize,usize){
+     let visuals=self.visuals.as_ref().map_or(0,|v|v.opaque_triangles());
+     let instanced=self.instances.triangles+self.instances.cuts.as_ref().map_or(0,|c|c.triangles());
+     let actors=self.parts.iter().zip(cast.ranges.iter()).map(|(p,r)|(p.len()/3)*r.len()).sum();
+     let static_resident=self.index_count/3;
+     (visuals,instanced,actors,static_resident)
+ }
+ pub fn transparent_triangles(&self)->usize{
+     self.visuals.as_ref().map_or(0,|v|v.transparent_triangles())
+ }
+ pub fn opaque_draws(&self,cast:&Cast)->usize{
+     let visuals=self.visuals.as_ref().map_or(0,|v|v.opaque_draws());
+     let actors=self.parts.iter().zip(cast.ranges.iter()).filter(|(p,r)|!p.is_empty()&&!r.is_empty()).count();
+     let static_draw=usize::from(!self.ranges.is_empty());
+     visuals+self.instances.draws+actors+static_draw
+ }
+ pub fn transparent_draws(&self)->usize{
+     self.visuals.as_ref().map_or(0,|v|v.transparent_draws())
+ }
  pub fn report(&self)->Value{
+     let visual_opaque=self.visuals.as_ref().map_or(0,|v|v.opaque_triangles());
+     let instanced_triangles=self.instances.triangles+self.instances.cuts.as_ref().map_or(0,|c|c.triangles());
+     let transparent_triangles=self.transparent_triangles();
      json!({"modelGeneration":self.model_generation,"visuals":self.visuals.as_ref().map(|v|v.report()),"pages":self.manifest.pages.len(),"resident":self.resident,"requested":self.pending_pages(),"clusters":self.ranges.len(),
        "prototypeRefinement":self.instances.cuts.as_ref().map(|v|v.report()),
        "residency":self.visuals.as_ref().map(|v|v.residency_report()),
        "residentPageBytes":self.manifest.pages.iter().filter(|p|self.resident.contains(&p.id)).map(|p|p.bytes).sum::<usize>(),
        "instances":self.instances.count,"visibleInstances":self.instances.draws,"fineInstances":self.instances.fine,
-       "instancedTriangles":self.instances.triangles+self.instances.cuts.as_ref().map_or(0,|c|c.triangles()),
+       "instancedTriangles":instanced_triangles,
        "directInstancedTriangles":self.instances.triangles,
+       "opaqueTriangles":visual_opaque+instanced_triangles+self.index_count/3,
+       "transparentTriangles":transparent_triangles,
        "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.bytes,
        "parentCandidates":self.pending,"projectedDiameter":self.max_extent,"peakMissDiameter":self.peak_error,"missingCandidates":self.misses,"frames":self.checks})
  }

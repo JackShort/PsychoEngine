@@ -324,6 +324,27 @@ fn validate_lighting_trial(a:&Value)->Result<()>{
     ensure!(a.int("width",1920)?<=3840&&a.int("height",1080)?<=2160,"GI timing is limited to 3840x2160");
     Ok(())
 }
+fn validate_forward_trial(a:&Value)->Result<()>{
+    let n=a.int("pairs",8)?;
+    ensure!((4..=64).contains(&n)&&n.is_multiple_of(2),"forward timing needs an even 4 to 64 pairs");
+    let scale=a.get("scale").map_or(Some(1.0),Value::as_f64).context("expected a numeric scale")?;
+    ensure!((0.46..=1.0).contains(&scale),"forward scale must be 0.46 to 1.0");
+    ensure!(a.int("width",1920)?<=3840&&a.int("height",1080)?<=2160,"forward timing is limited to 3840x2160");
+    if let Some(features)=a.get("features"){
+        let list=features.as_array().context("expected an array of shading feature names")?;
+        ensure!(!list.is_empty()&&list.len()<=16,"specify 1 to 16 shading features");
+        for item in list{
+            let name=item.as_str().context("feature names must be strings")?;
+            ensure!(matches!(name,
+                "meshTracing"|"softShadows"|"localSoftShadows"|"ambientOcclusion"|"sunDetail"|"lightClusters"
+                |"shadowCascades"|"localShadowMaps"|"areaLights"|"lightProfiles"|"refraction"|"decals"
+                |"subsurface"|"strands"|"occlusionMaps"|"parallax"|"anisotropy"|"decalMaps"|"eyes"
+                |"layerBlend"|"skinMaps"|"vertexTangents"|"wrinkles"
+            ),"unknown shading feature {name}");
+        }
+    }
+    Ok(())
+}
 pub fn validate_workload(a:&Value)->Result<()>{
     if let Some(hz)=a.get("frameLimit"){
         ensure!(matches!(hz.as_u64(),Some(30|40|60|90|120)),"profile frameLimit must be 30, 40, 60, 90 or 120");
@@ -387,6 +408,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     for dim in ["width","height"]{ensure!((64..=4096).contains(&a.int(dim,720)?),"capture dimension must be 64 to 4096 pixels")}
     if op=="profile.measure"{validate_workload(a)?;}
     if op=="gi.cost"{validate_lighting_trial(a)?;}
+    if op=="profile.forward"{validate_forward_trial(a)?;}
     let mut clean=a.clone();
     let obj=clean.as_object_mut().unwrap();
     obj.remove("session");obj.remove("requestKey");
@@ -435,7 +457,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let meta=json!({"operation":op,"build":a["build"],"verdict":result["verdict"],"profile":result["profile"],"captures":result["captures"]});
     let doc=Blob::make(db,"application/json",&serde_json::to_vec(&result)?,meta)?;
     let mut summary=json!({"evidence":doc.id});
-    for k in ["verdict","runner","revision","build","profile","tick","route","checks","status","image","captures","cause","reason","error","visibleFraction","occluders","metrics","pacing","summary","browser","adapter","viewport","probe","geometry"]{
+    for k in ["verdict","runner","revision","build","profile","tick","route","checks","status","image","captures","cause","reason","error","visibleFraction","occluders","metrics","pacing","gpuPasses","qualityRelief","breakdown","baseline","counters","explainedGpuMs","residualGpuMs","summary","browser","adapter","viewport","probe","geometry"]{
         if let Some(v)=result.get(k){
             if v.to_string().len()<=32768{summary[k]=v.clone()}
         }
@@ -478,6 +500,16 @@ fn sweep_comparison_requires_matching_clocks_and_camera(){
     b.as_object_mut().unwrap().remove("capture");
     assert_eq!(compare_sweep(&b,&b,&mut fields)["matched"],false);
     assert!(fields.contains(&"missingCaptureMetadata"));
+}
+#[test]
+fn forward_trial_validates_pairs_scale_and_feature_names(){
+    assert!(validate_forward_trial(&json!({})).is_ok());
+    assert!(validate_forward_trial(&json!({"pairs":8,"scale":0.66,"features":["meshTracing","softShadows","sunDetail"]})).is_ok());
+    assert!(validate_forward_trial(&json!({"pairs":7})).is_err());
+    assert!(validate_forward_trial(&json!({"pairs":2})).is_err());
+    assert!(validate_forward_trial(&json!({"scale":0.2})).is_err());
+    assert!(validate_forward_trial(&json!({"features":["notARealToggle"]})).is_err());
+    assert!(validate_forward_trial(&json!({"features":[]})).is_err());
 }
 #[test]
 fn measurement_accepts_only_public_fixed_cadences(){

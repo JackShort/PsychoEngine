@@ -1,6 +1,89 @@
-// Browser pacing policy. A decision affects only the spatial render targets.
-// Never change the projection, sampling budget, population, clock or UI scale.
+// Browser pacing policy. Decisions affect only spatial render targets and
+// optional shading relief in auto mode. Never change the projection, sampling
+// budget, population, clock or UI scale.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
+// Ordered optional shading relief steps, least noticeable first. Activated only
+// in auto mode once adaptive scale is already at its floor and GPU p90 stays
+// persistently far over budget. Compact/Mobile already omit meshTracing and
+// soft shadows, so their ladder skips those no-op steps.
+export const QUALITY_TIERS={
+  standard:[
+    {label:'full',disabled:[],shading:{}},
+    {label:'no-mesh-tracing',disabled:['meshTracing'],shading:{meshTracing:false}},
+    {label:'no-sun-detail',disabled:['meshTracing','sunDetail'],shading:{meshTracing:false,sunDetail:false}},
+    {label:'hard-shadows',disabled:['meshTracing','sunDetail','softShadows','localSoftShadows'],shading:{meshTracing:false,sunDetail:false,softShadows:false,localSoftShadows:false}},
+    {label:'no-ambient-occlusion',disabled:['meshTracing','sunDetail','softShadows','localSoftShadows','ambientOcclusion'],shading:{meshTracing:false,sunDetail:false,softShadows:false,localSoftShadows:false,ambientOcclusion:false}},
+  ],
+  low:[
+    {label:'full',disabled:[],shading:{}},
+    {label:'no-sun-detail',disabled:['sunDetail'],shading:{sunDetail:false}},
+    {label:'no-ambient-occlusion',disabled:['sunDetail','ambientOcclusion'],shading:{sunDetail:false,ambientOcclusion:false}},
+  ],
+}
+export class QualityController {
+  constructor(profile='standard',{demoteRatio=1.8,demoteWindows=2,promoteWindows=6}={}){
+    this.low=profile==='compact'||profile==='mobile'
+    this.tiers=this.low?QUALITY_TIERS.low:QUALITY_TIERS.standard
+    this.demoteRatio=demoteRatio
+    this.demoteWindows=demoteWindows
+    this.promoteWindows=promoteWindows
+    this.tier=0
+    this.history=[]
+    this.clear()
+  }
+  get maxTier(){return this.tiers.length-1}
+  get active(){return this.tier>0}
+  get label(){return this.tiers[this.tier].label}
+  get disabled(){return this.tiers[this.tier].disabled}
+  get shading(){return this.tier>0?{...this.tiers[this.tier].shading}:null}
+  resetWindow(){
+    this.slow=0
+    this.fast=0
+  }
+  clear(){
+    this.tier=0
+    this.last=null
+    this.resetWindow()
+  }
+  evaluate({frame,p90,samples,drops,memory,timed,atFloor,gpuBudget,interval}){
+    if(!timed||!atFloor){
+      this.resetWindow()
+      return
+    }
+    const demoteBudget=gpuBudget*this.demoteRatio
+    const promoteBudget=Math.min(gpuBudget*.65,interval*.88)
+    this.last={frame,p90,samples,drops,memory,demoteBudget,promoteBudget,tier:this.tier,label:this.label}
+    if(p90>demoteBudget){
+      this.slow++;this.fast=0
+    }else if(this.tier>0&&!memory&&p90<promoteBudget&&(drops===null||drops<.04)){
+      this.fast++;this.slow=0
+    }else{
+      this.resetWindow()
+    }
+    let next=this.tier,reason=null
+    if(this.slow>=this.demoteWindows&&this.tier<this.maxTier){
+      next=this.tier+1;reason='gpu relief'
+    }else if(this.fast>=this.promoteWindows&&this.tier>0){
+      next=this.tier-1;reason='relief headroom'
+    }
+    if(next===this.tier)return
+    const fromTier=this.tier,fromLabel=this.tiers[fromTier].label
+    this.tier=next
+    this.resetWindow()
+    const entry=this.tiers[this.tier]
+    const change={kind:'relief',frame,p90,samples,drops,memory,demoteBudget,promoteBudget,
+      fromTier,toTier:this.tier,fromLabel,toLabel:entry.label,label:entry.label,
+      disabled:entry.disabled.slice(),shading:{...entry.shading},reason}
+    this.history.push(change)
+    if(this.history.length>32)this.history.shift()
+    return change
+  }
+  report(){
+    return {active:this.active,tier:this.tier,maxTier:this.maxTier,label:this.label,
+      disabled:this.disabled.slice(),shading:{...this.tiers[this.tier].shading},
+      demoteRatio:this.demoteRatio,last:this.last,history:this.history.slice()}
+  }
+}
 export class Resolution {
   constructor(profile='standard',mode='auto'){
     // Mobile paces like Compact and starts lower. The renderer also caps its
@@ -14,8 +97,12 @@ export class Resolution {
     this.scale=this.start
     this.history=[]
     this.mode='auto'
+    this.relief=new QualityController(profile)
     this.reset()
     this.configure(mode)
+  }
+  get shading(){
+    return this.mode==='auto'?this.relief.shading:null
   }
   reset(frame=0){
     this.boundary=frame
@@ -24,6 +111,7 @@ export class Resolution {
     this.gpu=[]
     this.intervals=[]
     this.last=null
+    this.relief?.resetWindow()
   }
   configure(mode,frame=0){
     if(mode==='auto'){
@@ -32,6 +120,7 @@ export class Resolution {
     }else if(typeof mode==='number'&&mode>=.46&&mode<=1){
       this.mode=this.scale=mode
     }else return false
+    this.relief?.clear()
     this.reset(frame)
     return true
   }
@@ -71,6 +160,25 @@ export class Resolution {
     this.gpu=[]
     this.intervals=[]
     this.windows++
+    const atFloor=this.scale<=this.floor+1e-6
+    if(this.relief.active){
+      const reliefChange=this.relief.evaluate({frame,p90,samples:xs.length,drops,memory,timed,atFloor:true,gpuBudget:this.gpuBudget,interval})
+      this.fast=this.slow=0
+      if(!reliefChange)return
+      const change={...this.last,...reliefChange,from:this.scale,to:this.scale}
+      this.reset(frame)
+      return change
+    }
+    if(atFloor){
+      const reliefChange=this.relief.evaluate({frame,p90,samples:xs.length,drops,memory,timed,atFloor:true,gpuBudget:this.gpuBudget,interval})
+      if(reliefChange){
+        const change={...this.last,...reliefChange,from:this.scale,to:this.scale}
+        this.reset(frame)
+        return change
+      }
+    }else{
+      this.relief.resetWindow()
+    }
     if(memory||(timed?p90>this.gpuBudget:drops>.16)){
       this.slow++;this.fast=0
     }else if(timed&&p90<promotionBudget&&(drops===null||drops<.04)){
@@ -81,7 +189,7 @@ export class Resolution {
     const factor=timed?Math.sqrt(this.gpuBudget*.88/p90):.90
     const next=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):goal
     if(next===this.scale)return
-    const change={...this.last,from:this.scale,to:next,
+    const change={kind:'scale',...this.last,from:this.scale,to:next,
       reason:memory?'memory':!pressure?'headroom':timed?'gpu':'missed frames'}
     this.scale=next
     this.history.push(change)
@@ -90,7 +198,7 @@ export class Resolution {
     return change
   }
   report(){
-    return {mode:this.mode,scale:this.scale,last:this.last,history:this.history.slice(),targetMs:this.ms}
+    return {mode:this.mode,scale:this.scale,last:this.last,history:this.history.slice(),targetMs:this.ms,relief:this.relief.report()}
   }
 }
 // A display opportunity is a browser animation callback. The fixed tick clock

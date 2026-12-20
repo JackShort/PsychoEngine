@@ -40,6 +40,88 @@ function deliveryGaps(rows){
   return {inputGap:dist(inputs),replyGap:dist(replies),resumed:dist(resumed)}
 }
 
+export function passOverlapSummary(gpu,buffers=[]){
+  const passCols=columns.gpu.slice(2)
+  const totals=[],sums=[],ratios=[]
+  const rawByPass=Object.fromEntries(passCols.map(k=>[k,[]]))
+  const shareByPass=Object.fromEntries(passCols.map(k=>[k,[]]))
+  const normByPass=Object.fromEntries(passCols.map(k=>[k,[]]))
+  let overlappedFrames=0
+  for(const row of gpu){
+    const total=row[1]
+    if(!Number.isFinite(total)||total<=0)continue
+    let sum=0
+    const finite=[]
+    for(let i=0;i<passCols.length;i++){
+      const v=row[2+i]
+      if(Number.isFinite(v)&&v>=0){
+        sum+=v
+        finite.push([passCols[i],v])
+        rawByPass[passCols[i]].push(v)
+      }
+    }
+    if(sum<=0)continue
+    const ratio=sum/total
+    totals.push(total)
+    sums.push(sum)
+    ratios.push(ratio)
+    if(ratio>1.15)overlappedFrames++
+    for(const [name,v] of finite){
+      const share=v/sum
+      shareByPass[name].push(share)
+      normByPass[name].push(total*share)
+    }
+  }
+  const overlapRatio=dist(ratios)
+  const overlapped=(overlapRatio.p50??0)>1.15||(overlapRatio.p95??0)>1.25
+  const mean=xs=>xs.length?xs.reduce((a,b)=>a+b,0)/xs.length:null
+  const passes=passCols.map(name=>({
+    name,
+    raw:dist(rawByPass[name]),
+    meanShare:mean(shareByPass[name]),
+    meanNormalizedMs:mean(normByPass[name]),
+    normalizedShare:dist(shareByPass[name]),
+    normalizedMs:dist(normByPass[name]),
+  })).filter(p=>p.raw.n>0).sort((a,b)=>(b.meanNormalizedMs??0)-(a.meanNormalizedMs??0))
+  // Aggregate exact sweep-line interval attribution from renderer.report().timing when present.
+  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0)
+  let intervals=null
+  if(timedSnapshots.length){
+    const byPass=new Map()
+    for(const snap of timedSnapshots){
+      for(const p of snap.passes){
+        let entry=byPass.get(p.name)
+        if(!entry){entry={raw:[],exclusive:[],attributed:[],share:[],watermark:[]};byPass.set(p.name,entry)}
+        entry.raw.push(p.rawMs);entry.exclusive.push(p.exclusiveMs);entry.attributed.push(p.attributedMs)
+        entry.share.push(p.attributedShare);entry.watermark.push(p.watermarkDeltaMs)
+      }
+    }
+    intervals={
+      snapshots:timedSnapshots.length,
+      totalMs:dist(timedSnapshots.map(t=>t.totalMs)),
+      unionMs:dist(timedSnapshots.map(t=>t.unionMs)),
+      overlapRatio:dist(timedSnapshots.map(t=>t.overlapRatio)),
+      passes:[...byPass.entries()].map(([name,v])=>({
+        name,rawMs:dist(v.raw),exclusiveMs:dist(v.exclusive),attributedMs:dist(v.attributed),
+        attributedShare:dist(v.share),watermarkDeltaMs:dist(v.watermark),
+      })).sort((a,b)=>(b.watermarkDeltaMs.p50??0)-(a.watermarkDeltaMs.p50??0)),
+    }
+  }
+  return {
+    available:totals.length>0,
+    frames:totals.length,
+    totalMs:dist(totals),
+    passSumMs:dist(sums),
+    overlapRatio,
+    overlappedFrames,
+    overlappedFraction:totals.length?overlappedFrames/totals.length:0,
+    overlapped,
+    passes,
+    ...(intervals&&{intervals}),
+    ...(overlapped&&{note:'Sum of raw GPU pass durations exceeds total GPU frame time (async/TBDR pass overlap). Use normalizedMs, intervals.attributedMs/watermarkDeltaMs, or profile.forward to attribute per-feature cost.'}),
+  }
+}
+
 export function pacingSummary(frames,gpu){
   if(!frames.length||!frames.every(row=>row.length>=23&&Number.isFinite(row[18])&&row[18]>0&&Number.isFinite(row[19])&&row[19]>0))
     return {available:false,reason:'Player did not record per-frame pacing'}
@@ -258,10 +340,12 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
      const state=await inspect()
      checks.push({assert:'player.errors',observed:[...state.errors,...(state.failure?[state.failure]:[])],pass:!state.errors.length&&!state.failure})
      report.resolution=state.metrics.resolution
+     report.qualityRelief=state.metrics.qualityRelief??state.metrics.resolution?.relief??null
      report.cadence=state.metrics.cadence??null
      report.finish={tick:state.tick,phase:state.phase,frame:state.metrics.presented}
   }
   report.pacing=pacingSummary(frames,gpu)
+  report.gpuPasses=passOverlapSummary(gpu,peaks)
   if(frameLimit!=='auto'){
     const caps=report.pacing.groups?.map(group=>group.targetHz)??[]
     checks.push({assert:'frameLimit',expected:frameLimit,observed:{mode:report.cadence?.mode??null,caps},

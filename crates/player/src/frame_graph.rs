@@ -53,6 +53,9 @@ impl Journal {
     pub fn has_subsurface(&self) -> bool {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::Subsurface))
     }
+    pub fn has_depth_prepass(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::Depth))
+    }
     pub fn add(&mut self, pass: Pass) {
         self.order[self.used] = pass;
         self.used += 1;

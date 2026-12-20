@@ -383,6 +383,17 @@ pub(super) fn summary(out: &Value, summary: &mut Value) {
             .filter(|(k,_)|!matches!(k.as_str(),"clusters"|"pages"))
             .map(|(k,v)|(k.clone(),v.clone())).collect());
     }
+    if let Some(frame)=out.get("frame").and_then(Value::as_object){
+        let mut forward=serde_json::Map::new();
+        for key in ["opaqueTriangles","overdraw","localLightShadowModes","sunCascadeRefresh","timing"]{
+            if let Some(v)=frame.get(key){
+                forward.insert(key.to_string(),v.clone());
+            }
+        }
+        if !forward.is_empty(){
+            summary["forwardStats"]=Value::Object(forward);
+        }
+    }
 }
 
 pub(super) fn records(db: &Db, a: &Value) -> Result<Value> {

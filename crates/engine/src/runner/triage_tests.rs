@@ -377,7 +377,7 @@ return { step }
     let direct = load_from_chrome_trace("direct", &trace_doc)?;
     assert!(direct.gpu_passes.contains_key("gpu.atmosphere"));
 
-    // Verify MCP `profile` domain includes `profile.triage` (3 commands: measure, compare, triage).
+    // Verify MCP `profile` domain includes `profile.triage` and `profile.forward` (4 commands: measure, forward, compare, triage).
     let toolsets = lab.call("toolset.list", json!({}))?;
     let prof_domain = toolsets["domains"]
         .as_array()
@@ -385,6 +385,43 @@ return { step }
         .iter()
         .find(|d| d["domain"] == "profile")
         .expect("profile domain missing");
-    assert_eq!(prof_domain["count"], 3);
+    assert_eq!(prof_domain["count"], 4);
     Ok(())
+}
+
+#[test]
+fn triage_flags_gpu_pass_overlap_and_reports_normalized_shares() {
+    let mut snap = ProfileSnapshot {
+        id: "metal_overlap".into(),
+        source_kind: "profile.measure",
+        default_budget_ms: 16.667,
+        step_unit: "frame",
+        ..Default::default()
+    };
+    for f in 0u64..8 {
+        snap.overall_by_step.insert(f, 65.0);
+        snap.gpu_total_by_step.insert(f, 65.0);
+        snap.gpu_passes.entry("gpu.forward".into()).or_default().insert(f, 59.0);
+        snap.gpu_passes.entry("gpu.atmosphere".into()).or_default().insert(f, 56.0);
+        snap.gpu_passes.entry("gpu.reconstruct".into()).or_default().insert(f, 55.0);
+        snap.gpu_passes.entry("gpu.transfer".into()).or_default().insert(f, 55.0);
+    }
+    let out = analyze(&snap, Some(16.667), 10).report;
+    let overlap = &out["summary"]["gpuOverlap"];
+    assert_eq!(overlap["overlapped"], true);
+    assert!(overlap["overlapRatio"].as_f64().unwrap() > 3.4);
+    let gpu_frame = out["callTree"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "gpu.frame")
+        .unwrap();
+    assert_eq!(gpu_frame["overlapped"], true);
+    let share_sum: f64 = gpu_frame["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["normalizedShare"].as_f64().unwrap())
+        .sum();
+    assert!((share_sum - 1.0).abs() < 1e-3, "share_sum={share_sum}");
 }

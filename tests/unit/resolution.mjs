@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution,Cadence} from '../../web/resolution.mjs'
+import {Resolution,Cadence,QualityController,QUALITY_TIERS} from '../../web/resolution.mjs'
 
 function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz}={}){
    const gpu=[]
@@ -76,4 +76,109 @@ test('Mobile paces like Compact from a lower start and leaves the others unchang
   assert.equal(standard.scale,.88)
   for(const key of ['low','ms','gpuBudget','memoryBudget','floor'])assert.equal(mobile[key],compact[key],key)
   assert.deepEqual([new Cadence('mobile').base,new Cadence('compact').base,new Cadence().base],[30,30,60])
+})
+test('quality relief activates only at scale floor under severe sustained GPU pressure',()=>{
+  const r=new Resolution('standard')
+  assert.equal(r.shading,null)
+  assert.equal(r.report().relief.active,false)
+  assert.equal(r.report().relief.tier,0)
+  // Drop scale down to floor (0.88 -> 0.72 -> 0.66) with severe 65 ms GPU pressure.
+  let frame=0
+  const step=(cost,opts)=>{const out=window(r,frame,cost,opts);frame+=32;return out}
+  assert.equal(step(65),undefined)
+  const s1=step(65)
+  assert.equal(s1.kind,'scale')
+  assert.equal(s1.to,.72)
+  assert.equal(r.shading,null)
+  assert.equal(step(65),undefined)
+  const s2=step(65)
+  assert.equal(s2.kind,'scale')
+  assert.equal(s2.to,.66)
+  assert.equal(r.shading,null)
+  // Mild over-budget (16 ms > 12 ms, but <= 1.8 * 12 = 21.6 ms) NEVER triggers relief.
+  for(let i=0;i<6;i++)assert.equal(step(16),undefined)
+  assert.equal(r.relief.tier,0)
+  assert.equal(r.shading,null)
+  // Severe sustained pressure (> 21.6 ms for 2 windows) steps down the relief ladder in order.
+  const expected=[
+    ['no-mesh-tracing',{meshTracing:false}],
+    ['no-sun-detail',{meshTracing:false,sunDetail:false}],
+    ['hard-shadows',{meshTracing:false,sunDetail:false,softShadows:false,localSoftShadows:false}],
+    ['no-ambient-occlusion',{meshTracing:false,sunDetail:false,softShadows:false,localSoftShadows:false,ambientOcclusion:false}],
+  ]
+  for(let t=0;t<expected.length;t++){
+    assert.equal(step(50),undefined)
+    const change=step(50)
+    assert.equal(change.kind,'relief')
+    assert.equal(change.reason,'gpu relief')
+    assert.equal(change.fromTier,t)
+    assert.equal(change.toTier,t+1)
+    assert.equal(change.label,expected[t][0])
+    assert.deepEqual(change.shading,expected[t][1])
+    assert.deepEqual(r.shading,expected[t][1])
+    assert.equal(r.scale,.66)
+  }
+  // Already at max tier: further pressure does not emit spurious transitions.
+  for(let i=0;i<4;i++)assert.equal(step(50),undefined)
+  assert.equal(r.relief.tier,4)
+  assert.equal(r.report().relief.history.length,4)
+  // Hysteresis band (e.g. 14 ms: below 21.6 ms demote, above 7.8 ms promote) holds steady without thrashing.
+  for(let i=0;i<8;i++)assert.equal(step(14),undefined)
+  assert.equal(r.relief.tier,4)
+  // Headroom (< 7.8 ms for 6 windows) promotes relief back to tier 0 BEFORE promoting scale above floor.
+  for(let t=4;t>0;t--){
+    for(let i=0;i<5;i++)assert.equal(step(5),undefined)
+    const up=step(5)
+    assert.equal(up.kind,'relief')
+    assert.equal(up.reason,'relief headroom')
+    assert.equal(up.fromTier,t)
+    assert.equal(up.toTier,t-1)
+    assert.equal(r.scale,.66)
+  }
+  assert.equal(r.relief.tier,0)
+  assert.equal(r.shading,null)
+  // Only after relief is fully cleared does scale promote above 0.66.
+  for(let i=0;i<5;i++)assert.equal(step(5),undefined)
+  const scaleUp=step(5)
+  assert.equal(scaleUp.kind,'scale')
+  assert.equal(scaleUp.reason,'headroom')
+  assert.equal(scaleUp.to,.71)
+})
+test('fixed scale, light load, missing timestamps and compact ladder obey invariants',()=>{
+  // Fixed scale never activates relief even under 80 ms GPU time.
+  const locked=new Resolution('standard',.66)
+  for(let i=0;i<10;i++)assert.equal(window(locked,i*32,80),undefined)
+  assert.equal(locked.shading,null)
+  assert.equal(locked.relief.tier,0)
+  // Light load (~10.9 ms, like dist/web) never touches floor or relief.
+  const light=new Resolution('standard')
+  for(let i=0;i<12;i++)window(light,i*32,10.9)
+  assert.equal(light.scale,.88)
+  assert.equal(light.shading,null)
+  assert.equal(light.relief.active,false)
+  assert.equal(light.report().relief.history.length,0)
+  // Compact ladder skips standard-only meshTracing/softShadows no-ops.
+  const compact=new Resolution('compact')
+  assert.equal(compact.relief.maxTier,QUALITY_TIERS.low.length-1)
+  let frame=0
+  const cstep=cost=>{const out=window(compact,frame,cost);frame+=32;return out}
+  cstep(60);cstep(60) // .73 -> .60
+  cstep(60);cstep(60) // .60 -> .58 floor
+  assert.equal(compact.scale,.58)
+  cstep(60)
+  const r1=cstep(60) // > 1.8 * 24 = 43.2 ms
+  assert.equal(r1.kind,'relief')
+  assert.deepEqual(r1.shading,{sunDetail:false})
+  cstep(60)
+  const r2=cstep(60)
+  assert.deepEqual(r2.shading,{sunDetail:false,ambientOcclusion:false})
+  // Switching to fixed scale clears any active relief immediately.
+  assert.equal(compact.configure(.8,frame),true)
+  assert.equal(compact.shading,null)
+  assert.equal(compact.relief.tier,0)
+  // Direct QualityController rejects untimed windows and non-floor windows.
+  const qc=new QualityController('standard')
+  assert.equal(qc.evaluate({frame:32,p90:80,samples:32,drops:0,memory:false,timed:false,atFloor:true,gpuBudget:12,interval:16.7}),undefined)
+  assert.equal(qc.evaluate({frame:64,p90:80,samples:32,drops:0,memory:false,timed:true,atFloor:false,gpuBudget:12,interval:16.7}),undefined)
+  assert.equal(qc.tier,0)
 })

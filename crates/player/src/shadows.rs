@@ -315,6 +315,12 @@ pub struct Plan {
     pub resizes: u32,
     /// The atlas grew this frame: tiles that pressure shrank may grow.
     regrow: bool,
+    /// Per-frame active local light shadow mode tallies: [proxy, map, none].
+    pub mode_counts: [usize; 3],
+    pub total_lamps: usize,
+    pub active_lamps: usize,
+    pub inactive_lamps: usize,
+    pub maps_enabled: bool,
 }
 fn face_axis(k: u32) -> Vec3 {
     [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z][k as usize]
@@ -405,6 +411,11 @@ impl Plan {
             resize: None,
             resizes: 0,
             regrow: false,
+            mode_counts: [0; 3],
+            total_lamps: 0,
+            active_lamps: 0,
+            inactive_lamps: 0,
+            maps_enabled: true,
         }
     }
     /// Draw slots that one frame may need.
@@ -436,6 +447,10 @@ impl Plan {
         self.updates.clear();
         self.compositions.clear();
         self.exports.clear();
+        self.mode_counts = [0; 3];
+        self.total_lamps = 0;
+        self.active_lamps = 0;
+        self.inactive_lamps = 0;
     }
     /// Plan one frame. `wind` invalidates every static draw, as wind moves
     /// terrain cards. `maps` false keeps every tile but has the shader use
@@ -454,6 +469,25 @@ impl Plan {
         plugins: bool,
     ) {
         self.reset_frame();
+        self.maps_enabled = maps;
+        self.total_lamps = lamps.len().min(MAX_LAMPS);
+        for (k, light) in lamps.iter().take(MAX_LAMPS).enumerate() {
+            if light.color_watts[3] <= 0. {
+                self.inactive_lamps += 1;
+                continue;
+            }
+            self.active_lamps += 1;
+            let configured = if overrides {
+                Shadow::Proxy
+            } else {
+                self.ids.get(k).map_or(Shadow::Proxy, |(_, m)| *m)
+            };
+            match configured {
+                Shadow::None => self.mode_counts[2] += 1,
+                Shadow::Map if maps && !skip => self.mode_counts[1] += 1,
+                _ => self.mode_counts[0] += 1,
+            }
+        }
         if overrides || skip {
             self.clear();
             return;
@@ -848,6 +882,20 @@ impl Plan {
             }
         }
     }
+    pub fn shadow_modes_report(&self, proxy_uses_mesh_tracing: bool) -> Value {
+        json!({
+            "total": self.total_lamps,
+            "active": self.active_lamps,
+            "inactive": self.inactive_lamps,
+            "proxy": self.mode_counts[0],
+            "map": self.mode_counts[1],
+            "none": self.mode_counts[2],
+            "mappedViews": self.views,
+            "fallbackFaces": self.requested.saturating_sub(self.views),
+            "mapsEnabled": self.maps_enabled,
+            "proxyUsesMeshTracing": proxy_uses_mesh_tracing,
+        })
+    }
     /// Texels across a face of this frame's views at 1 m from the light.
     pub fn report(&self) -> Value {
         let assigned = self.entries.iter().filter(|e| e.tile.is_some()).map(|e| {
@@ -869,6 +917,7 @@ impl Plan {
             "culled":self.culled,"evicted":self.evicted,"staticCache":self.cache,
             "freeTexels":free,"usedTexels":(self.edge as u64).pow(2)-free,
             "pluginLayers":self.legacy.iter().flatten().count(),
+            "shadowModes":self.shadow_modes_report(false),
             "assignments":assigned,"depthFormat":"Depth32Float",
             "bias":"world normal and source offsets proportional to texel width"})
     }
@@ -1191,6 +1240,33 @@ mod tests {
         assert_eq!(p.legacy, layers);
         let (lamp, face) = layers[0].unwrap();
         assert_eq!(p.legacy_slots[lamp][face as usize], 1);
+    }
+    #[test]
+    fn shadow_modes_report_counts_proxy_map_none_and_inactive_lamps() {
+        let mut p = plan(
+            &[("mapped", Shadow::Map), ("proxied", Shadow::Proxy), ("unshadowed", Shadow::None), ("off", Shadow::Map)],
+            Tier::Standard,
+        );
+        let mut off = lamp(4.);
+        off.color_watts[3] = 0.;
+        let lights = [lamp(0.), lamp(1.), lamp(2.), off, lamp(3.)];
+        run(&mut p, &lights, &[], &[]);
+        let modes = p.shadow_modes_report(true);
+        assert_eq!(modes["total"], 5);
+        assert_eq!(modes["active"], 4);
+        assert_eq!(modes["inactive"], 1);
+        assert_eq!(modes["map"], 1);
+        assert_eq!(modes["proxy"], 2);
+        assert_eq!(modes["none"], 1);
+        assert_eq!(modes["mapsEnabled"], true);
+        assert_eq!(modes["proxyUsesMeshTracing"], true);
+        // Turning local shadow maps off counts the mapped lamp as falling back to proxy.
+        p.plan(&lights, &camera(), &[], &[], false, false, false, false, false);
+        let fallback = p.shadow_modes_report(false);
+        assert_eq!(fallback["map"], 0);
+        assert_eq!(fallback["proxy"], 3);
+        assert_eq!(fallback["mapsEnabled"], false);
+        assert_eq!(fallback["proxyUsesMeshTracing"], false);
     }
 }
 

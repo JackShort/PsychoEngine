@@ -20,6 +20,12 @@ pub(super) struct Distant {
     /// Layers to draw this frame.
     pub due: [bool; LAYERS],
     pub plan: Plan,
+    frames: u32,
+    near_draws: u32,
+    far_draws: u32,
+    detail_draws: u32,
+    distant_draws: [u32; DISTANT],
+    last_skip: bool,
 }
 impl Distant {
     pub fn new(d: &Device, side: u32) -> Self {
@@ -60,6 +66,12 @@ impl Distant {
             valid: [false; LAYERS],
             due: [false; LAYERS],
             plan: Plan::new(false, false, false, false),
+            frames: 0,
+            near_draws: 0,
+            far_draws: 0,
+            detail_draws: 0,
+            distant_draws: [0; DISTANT],
+            last_skip: false,
         }
     }
     pub fn bytes(&self) -> usize {
@@ -83,6 +95,12 @@ impl Distant {
     pub fn prepare(&mut self, q: &Queue, f: &mut Frame, plan: Plan, center: Vec3, detail: Vec3, sun: Vec3, frame: u32, fresh: bool, skip: bool) {
         self.plan = plan;
         self.due = [false; LAYERS];
+        self.frames = self.frames.saturating_add(1);
+        self.last_skip = skip;
+        if !skip {
+            self.near_draws = self.near_draws.saturating_add(1);
+            self.far_draws = self.far_draws.saturating_add(1);
+        }
         let side = self.image.width;
         for layer in 0..plan.distant {
             if skip || !plan.due(layer, frame, fresh || !self.valid[layer]) {
@@ -92,6 +110,7 @@ impl Distant {
             self.clip[layer] = cascades::matrix(center, sun, width, side, cascades::reach(width));
             self.valid[layer] = true;
             self.due[layer] = true;
+            self.distant_draws[layer] = self.distant_draws[layer].saturating_add(1);
         }
         // The detail cascade shares the near pair's depth reach, so the
         // near pair's span and centre depth serve it in shading.
@@ -101,6 +120,7 @@ impl Distant {
             self.clip[DETAIL] = cascades::matrix(detail, sun, DETAIL_WIDTH, side, 118.);
             self.valid[DETAIL] = true;
             self.due[DETAIL] = true;
+            self.detail_draws = self.detail_draws.saturating_add(1);
         }
         // A layer with no depth yet is left out rather than read as open sky.
         let ready = (0..plan.distant).take_while(|&layer| self.valid[layer]).count();
@@ -143,10 +163,44 @@ impl Distant {
             b[layer].draw(&mut pass, geo, p, cast, (!detail).then_some(layer));
         }
     }
+    pub fn refresh_report(&self) -> Value {
+        let mut last_layers = Vec::with_capacity(LAYERS + 2);
+        if !self.last_skip && self.frames > 0 {
+            last_layers.push("near");
+            last_layers.push("far");
+        }
+        for (layer, name) in ["distant0", "distant1"].into_iter().enumerate().take(self.plan.distant) {
+            if self.due[layer] {
+                last_layers.push(name);
+            }
+        }
+        if self.due[DETAIL] {
+            last_layers.push("detail");
+        }
+        let total_passes = u64::from(self.near_draws)
+            + u64::from(self.far_draws)
+            + u64::from(self.detail_draws)
+            + self.distant_draws.iter().map(|&n| u64::from(n)).sum::<u64>();
+        let intervals = &[1, 1, self.plan.interval[0], self.plan.interval[1]][..self.plan.count() as usize];
+        json!({
+            "frames": self.frames,
+            "nearDraws": self.near_draws,
+            "farDraws": self.far_draws,
+            "detailDraws": self.detail_draws,
+            "distantDraws": &self.distant_draws[..self.plan.distant],
+            "totalCascadePasses": total_passes,
+            "passesPerFrame": if self.frames > 0 { total_passes as f64 / f64::from(self.frames) } else { 0.0 },
+            "lastFramePasses": last_layers.len(),
+            "lastFrameLayers": last_layers,
+            "intervals": intervals,
+            "detailInterval": if self.plan.detail { 1 } else { 0 },
+        })
+    }
     pub fn report(&self, near: f32, side: u32, clock: Option<&crate::timing::Timer>) -> Value {
         let mut report = cascades::report(&self.plan, near, side, self.image.width);
         report["bytes"] = json!(self.bytes());
         report["drawnLayers"] = json!((0..DISTANT).filter(|&l| self.due[l]).collect::<Vec<_>>());
+        report["refresh"] = self.refresh_report();
         if self.plan.detail {
             report["detail"]["drawn"] = json!(self.due[DETAIL]);
             report["detail"]["bytes"] = json!((self.image.width * self.image.width * 4) as usize + std::mem::size_of::<Frame>());
