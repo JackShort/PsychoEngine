@@ -3,7 +3,8 @@
 // is a set of 128-texel tiles with 4-texel borders in one cache. A page table
 // entry names the finest resident tile at or above its own level; zero means
 // none is resident and the array answers. See materials/tiles.rs.
-@group(0) @binding(40) var vt_pages:texture_2d<u32>;
+// The page table's width in entries, then its rows.
+@group(0) @binding(40) var<storage,read> vt_pages:array<u32>;
 @group(0) @binding(41) var vt_cache:texture_2d_array<f32>;
 // Per slot: page table row, source edge (zero for an ordinary layer),
 // first feedback bit, virtual levels. Then per slot its relief height in
@@ -42,7 +43,7 @@ fn virtual_at(slot:u32,p:vec2f,level:u32,ds:vec2f,dt:vec2f)->VirtualAt{
     let count=t0>>level;
     let w=fract(p);
     let tile=min(vec2u(w*f32(count)),vec2u(count-1u));
-    let entry=textureLoad(vt_pages,vec2u(2u*t0-((2u*t0)>>level)+tile.x,info.x+tile.y),0).x;
+    let entry=vt_pages[1u+(info.x+tile.y)*vt_pages[0]+2u*t0-((2u*t0)>>level)+tile.x];
     if (entry>>31u)==0u{ return VirtualAt(false,vec2f(0.),vec2f(0.),vec2f(0.)); }
     let held=(entry>>16u)&15u;
     let local=fract(w*f32(t0>>held));

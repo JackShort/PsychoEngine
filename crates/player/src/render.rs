@@ -177,7 +177,7 @@ fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials
     if p.signals.feedback{
         // Virtual layers: page table, tile cache, layer table and filter.
         let (pages,cache)=maps.tiles.views();
-        inputs.extend([tex(40,pages),tex(41,cache),buf(42,&maps.tiles.table),sample(43,&maps.tiles.sampler)]);
+        inputs.extend([buf(40,pages),tex(41,cache),buf(42,&maps.tiles.table),sample(43,&maps.tiles.sampler)]);
     }
     group(d,pass,&inputs)
 }

@@ -339,8 +339,8 @@ pub(crate) struct Tiles {
     budget: usize,
     cache: Option<(w::Texture, w::TextureView)>,
     empty: w::TextureView,
-    pages: w::Texture,
-    pages_view: w::TextureView,
+    /// Binding 40: the page table's width, then its rows.
+    pages: w::Buffer,
     pub table: w::Buffer,
     pub sampler: w::Sampler,
     bits: w::Buffer,
@@ -385,8 +385,9 @@ impl Tiles {
         let state = Residency::new(layers, side)?;
         let format_gpu = super::texture_format(format);
         let empty = array_view(&texture(d, "virtual tiles (none)", w::Extent3d { width: 4, height: 4, depth_or_array_layers: 2 }, format_gpu));
-        let pages = texture(d, "virtual page table", w::Extent3d { width: state.width, height: state.rows.max(1), depth_or_array_layers: 1 }, w::TextureFormat::R32Uint);
-        let pages_view = pages.create_view(&Default::default());
+        let mut table = vec![0u32; 1 + (state.width * state.rows.max(1)) as usize];
+        table[0] = state.width;
+        let pages = crate::gpu::upload(d, "virtual page table", w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST, &table);
         let usage = w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
         let active = state.active();
         let gather = active.then(|| {
@@ -403,7 +404,6 @@ impl Tiles {
             cache: None,
             empty,
             pages,
-            pages_view,
             table: crate::gpu::upload(d, "virtual layers", w::BufferUsages::UNIFORM, &state.table()),
             sampler: d.create_sampler(&w::SamplerDescriptor {
                 label: Some("virtual tiles"),
@@ -439,10 +439,11 @@ impl Tiles {
         if !self.active() {
             return 0;
         }
-        (self.state.width * self.state.rows) as usize * 4 + self.state.words as usize * 4 * (1 + DEPTH) + MAX_LAYERS * 20
+        (1 + self.state.width * self.state.rows) as usize * 4 + self.state.words as usize * 4 * (1 + DEPTH) + MAX_LAYERS * 20
     }
-    pub fn views(&self) -> (&w::TextureView, &w::TextureView) {
-        (&self.pages_view, self.cache.as_ref().map_or(&self.empty, |c| &c.1))
+    /// The page table and the tile cache.
+    pub fn views(&self) -> (&w::Buffer, &w::TextureView) {
+        (&self.pages, self.cache.as_ref().map_or(&self.empty, |c| &c.1))
     }
     fn allocate(&mut self, d: &w::Device) -> bool {
         if self.cache.is_some() || self.state.side == 0 {
@@ -544,12 +545,9 @@ impl Tiles {
             let t0 = e.edge / tiled::TILE;
             let width = self.state.width;
             let start = (e.row * width) as usize;
-            q.write_texture(
-                w::TexelCopyTextureInfo { texture: &self.pages, mip_level: 0, origin: w::Origin3d { x: 0, y: e.row, z: 0 }, aspect: w::TextureAspect::All },
-                bytemuck::cast_slice(&self.state.mirror[start..start + (t0 * width) as usize]),
-                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
-                w::Extent3d { width: e.region(), height: t0, depth_or_array_layers: 1 },
-            );
+            // Whole rows: the slot owns them, and the columns past its
+            // region stay as the mirror holds them.
+            q.write_buffer(&self.pages, 4 * (1 + start as u64), bytemuck::cast_slice(&self.state.mirror[start..start + (t0 * width) as usize]));
         }
         rebind
     }
