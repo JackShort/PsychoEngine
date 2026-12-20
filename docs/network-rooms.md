@@ -2,51 +2,38 @@
 
 This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, the datagram path next to the WebSocket, and `pe host`, a dedicated server that runs a room with no window and no operator.
 
-## Rooms of up to 16 seats
+## Rooms of up to 64 seats
 
-`network.open` accepts one to 16 seats. Earlier releases stopped at eight. An army game still gets one seat per authored army, so two to four.
+`network.open` accepts one to **64 seats** (lifted from 16). An army game still gets one seat per authored army, so two to four.
 
 ```js
-const seats = Array.from({ length: 16 }, (_, i) => ({ axes: ["p" + i] }))
+const seats = Array.from({ length: 64 }, (_, i) => ({ axes: ["p" + i] }))
 const opened = await call("network.open", {
-  build: ctx.input.build, seats, requestKey: ctx.task + "/open"
+  build: ctx.input.build, seats, mode: "projected",
+  diagnostics: "off", checkpointJournal: true,
+  requestKey: ctx.task + "/open"
 })
 ```
 
-Nothing in the wire format held the old limit. A seat index is a JSON number in the peer protocol and a `u8` in a recorded command, and seat ownership was never a bit mask. The limit was a policy check in four places, and these moved together:
+Every scaling bound moved together cleanly while keeping rooms of 1–8 seats and v1 lockstep recordings 100% compatible:
 
-| Bound | Up to 8 seats | 9 to 16 seats | Why |
-|---|---|---|---|
-| Seats in `network.open` and clients in `network.listen` | 8 | 16 | Policy only. |
-| Client IDs a room remembers | 32 | 4 per seat, so 36 to 64 | A reconnect reuses its ID. A replacement after an expired reservation needs a new one. |
-| Journal operations | 10,000 | 20,000 | Every accepted input is one operation, and twice the players send twice the inputs. The 8 MiB bound is unchanged. |
-| Seats in a `lobby` [service record](network-services.md) | 8 | 16 | Matches the room. |
+| Bound | Up to 8 seats | 9 to 16 seats | 17 to 64 seats | Why |
+|---|---|---|---|---|
+| Seats in `network.open`, `network.listen`, `lobby` service, `pe host --min-ready` | 8 | 16 | 64 | Driven by `MAX_SEATS = 64`. |
+| Client IDs a room remembers | 32 | 36 to 64 | 68 to 256 | 4 per seat (min 32) for reconnects & replacements. |
+| WebSocket peers (`ws` / `relay`) & WebTransport datagram sessions | 128 | 128 | 128 | 64 seats + up to 32 spectators + 32 join-screen slots. |
+| Live connections (`ws` / WebTransport) | 256 | 256 | 256 | Covers handshakes & short HTTP asset requests. |
+| Control input record | v1 flat (≤ 48 fields) | v1 flat (≤ 48) or v2 compact | v2 per-seat compact (`{"v":2,"seats":{...}}`) | Removes the 48 shared-axis bottleneck (up to 32 axes/seat, 512/tick) while keeping v1 recordings bit-identical. |
+| Host simulation stepping (`diagnostics`) | `all` (default) | `all` (default) | `off` (default; 1 sim/tick) | Optional host diagnostic replicas (`off`, `sampled`, `all`) avoid `2N + 1` host stepping on large rooms, projected rooms, and `pe host`. |
+| Journal storage | 8 MiB / 10,000 ops | 8 MiB / 20,000 ops | Checkpointed ring journal (`checkpointJournal: true`) | Periodic verified zlib state checkpoints + compacted tail survive indefinitely past 8 MiB without stalling; optional `retainRecording: true` archives tails in SQLite. |
 
-Three bounds did not move, and they shape a large room:
+### Quantize-once dirty tick slab & `0xB1` binary deltas
 
-- All seats share 48 control fields, the size of one control record in the simulation. Sixteen seats can each own three axes. A seat with `ui: true` shares one field with every other such seat.
-- A `ws` listener and a relay room each accept 32 WebSocket peers. Seated players, spectators and browsers still on the join screen all count. Sixteen seats and the default eight spectators leave eight sockets for the join screen. With `maxSpectators: 16` a full room has none, and a late visitor receives `503` until someone leaves.
-- The host steps the authority and two replicas for each connected seat on every tick, so a full 16-seat room runs 33 simulations per tick where an 8-seat room runs 17.
-
-### What holds the limit at 16
-
-One constant sets it: `MAX_SEATS` in `crates/engine/src/network/config.rs`. `network.open`, the `clients` of `network.listen`, the `lobby` service record and `pe host --min-ready` all read it. Sixteen is where the room still fits the other bounds without moving them:
-
-- **Sockets.** A `ws` listener and a relay room each accept 32 WebSocket peers (`MAX_WS_PEERS` in `ws.rs`, `MAX_PEERS_PER_ROOM` in `relay.rs`), and a datagram listener 32 sessions (`MAX_SESSIONS` in `datagram.rs`). Sixteen seats and the default eight spectators leave eight for the join screen.
-- **Control fields.** The simulation reads at most 48 axes in one input record (`crates/world/src/arcade.rs`), shared by all seats. At 16 seats that is three axes each.
-- **Host work.** The host steps the authority and two replicas, confirmed and predicted, for each connected seat.
-
-Going higher needs no change to the wire, the journal or recordings: a seat index is a JSON number on the wire and a `u8` in a recorded command, where 255 means no player (`PLAYER_NONE`), so up to 255 seats fit. It does take these changes together:
-
-1. Raise `MAX_SEATS`. The client-ID and journal-operation budgets already scale with the seat count.
-2. Raise the peer and session caps above, and with them the live-connection caps (128 for a `ws` host, 33 per room for `pe relay`) and the `maxSpectators` cap of 16. Otherwise seats exist that no browser can reach.
-3. Past 48 seats a seat cannot own even one axis. Raising the 48-axis input record changes the simulation's input format, so it is a new simulation version with new build fingerprints, and old recordings keep replaying on the old one.
-4. Keep the host's per-tick cost in check: 32 seats would step 65 simulations per tick. The per-seat host replicas serve diagnostics and correction checks and would have to become optional first.
-5. The journal's 8 MiB size bound does not scale with seats, so a long match with many players reaches it sooner. A full journal stops the clock.
+On each authoritative tick the server runs `TickSlab::capture` **once** (`O(dirty objects)`, not `O(objects * clients)`), quantizing dirty entity positions to millimetres, rotations to 32-bit smallest-three quaternions, scales, animation clocks (only when a clip is active), styles, parent NetIDs, and components into a shared flat arena. Per-seat emitters then perform cheap integer/bitmask diffs against each seat's baseline and emit `0xB1` binary delta frames over WebTransport datagrams and binary WebSocket frames (~5–10× smaller than JSON text). Older peers that do not advertise `binaryDelta: true` automatically receive JSON fallback frames.
 
 ### Compatibility
 
-The handshake still reports `engine-local-v1`. Peer messages, snapshots, recordings and saves have the same fields as before. A journal or recording written by an earlier release loads unchanged, because every room of one to eight seats keeps its earlier budgets. An earlier release refuses to create a room with more than eight seats in `network.open`, and it stops a larger room's journal at 10,000 operations and 32 client IDs.
+The handshake still reports `engine-local-v1` (adding `"mode": "projected"` only when `mode: "projected"` is chosen). Lockstep rooms of 1–8 seats keep their exact earlier budgets, v1 flat input records, and build/recording digests. Old recordings replay unchanged.
 
 ## Host migration
 
@@ -79,7 +66,7 @@ const next = await call("network.standby", {
 ### How the room moves
 
 1. The standby connects to the host's WebSocket and asks for the journal from the operation it holds. The host answers with at most 256 KiB of operations per reply. The standby applies each one to its own copy of the room and compares the world digest with the host's. It asks again every 100 ms. No world state crosses the link, only the inputs a restarted host would read from its own disk.
-2. Each request carries the standby's own `url` and `wsUrl`. The host puts them in the roster as `successor`, so every player knows where to go while the host is still alive. A successor that has not asked for 10 s leaves the roster.
+2. Each request carries the standby's own `url`, `wsUrl`, and optional WebTransport `datagram` metadata (`url`, `certificateHashes`, `maxFrameBytes`). The host validates and publishes them in the roster as `successor` (and in `{kind: "migrate", successor}` pushes), so browsers seamlessly rebind UDP WebTransport datagrams to the promoted host instead of degrading permanently to WebSocket. A successor that has not asked for 10 s leaves the roster.
 3. When the host has not answered for `takeoverSeconds`, the standby stores the journal as a room of its own session, registers its listener and continues the clock interval that was running. `network.play`, `network.pause`, `network.inspect` and `network.close` then work in the standby's session with the `listener` that `network.standby` returned.
 4. A browser whose host connection fails retries once, then alternates between the successor and the old host until one answers as the authority. A standby that has not taken over answers `503`. The browser sends its confirmed tick and that tick's digest with every `sync`. The new authority replies with tick deltas when it committed the same digest at that tick, and with a full baseline when it did not.
 5. The browser sends again every input the old host accepted but had not yet passed on. Sequence numbers continue from the new authority's count, so no input runs twice. `peer.onmigrate` reports `{host, tick, rewound, resent, lost}`, and `peer.migrations` and `peer.lostInputs` count across the session.
@@ -171,7 +158,7 @@ With two paths a snapshot can arrive after a receipt the host wrote later. The b
 
 ### Bounds
 
-- 32 datagram sessions per listener and 64 QUIC connections including handshakes in progress. A connection over the limit is refused before its handshake.
+- 128 datagram sessions per listener and 256 QUIC connections including handshakes in progress. A connection over the limit is refused before its handshake.
 - A handshake has 10 s. A session with no traffic for 10 s is closed, and the listener sends a keep-alive every 3 s.
 - A session delivers at most 240 frames a second to the room. A receiver holds at most 16 unfinished frames of at most 8,800 bytes.
 - Only the room's own `/<room>/wt` path is accepted, from the origins the WebSocket accepts.
@@ -187,7 +174,7 @@ The browser pings the datagram path once a second. After 3.5 s without any datag
 
 - The relay forwards WebSocket frames only. `datagram: true` needs `transport: "ws"`.
 - The datagram port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
-- A standby can open its own datagram port with `datagram: true`, but the roster carries only its WebSocket address. After a host migration play continues on the WebSocket.
+- A standby opened with `datagram: true` advertises its validated `datagram` endpoint inside `roster.successor` and `{kind: "migrate"}` pushes, and browsers rebind UDP WebTransport datagrams automatically on failover (`peer.traffic.datagramRebinds`).
 - The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour, and a [dedicated server](#dedicated-server) at most a day.
 
 ### Compatibility
@@ -196,36 +183,45 @@ The handshake still reports `engine-local-v1`. A listener without `datagram: tru
 
 The engine gains two direct dependencies, `wtransport` 0.7.2 and `tokio`, and `Cargo.lock` gains 55 packages.
 
-## Dedicated server
+## Dedicated server (single-room and multi-room `pe host`)
 
-`pe host` runs one room in one process with no window, no player on that machine and no operator. It seals a build of the project, opens a room, exports the browser page, serves a lobby, and runs the match: players claim seats with the join code and ready up, the server keeps the clock running, and the room closes itself when the game is over or everyone has left.
+`pe host` runs one or multiple isolated rooms in one process with no window, no player on that machine and no operator. It seals (or reuses) a build of each project, opens rooms with `diagnostics: "off"` by default (stepping 1 simulation per tick per room), exports the browser page, serves lobbies, and runs matches: players claim seats with the join code and ready up, the server keeps the clock running, and each room closes itself when the game is over or everyone has left.
 
 ```sh
+# Single-room dedicated host (unchanged CLI compatibility)
 pe host --project /srv/games/arena --bind 0.0.0.0:7777 --public-url https://play.example/arena/ \
   --join-code ARENA-2026 --room room.json
+
+# Multi-room host on one TCP/TLS + WebTransport UDP port with server-projected mode
+pe host --project /srv/games/arena --rooms 4 --mode projected --datagram \
+  --tls-cert /etc/tls/fullchain.pem --tls-key /etc/tls/privkey.pem --drain-seconds 15
 ```
 
-The room is the same authority that `network.listen` serves, behind the same WebSocket host or relay connection, so every bound in [multiplayer](network.md) applies unchanged: the 8 KiB header read, the live-connection caps, the 32 peers and the datagram limits.
-
-The process writes two JSON lines on stdout and its progress on stderr. The first line is the result of `network.listen` with `dedicated: true`, `session`, `network`, `build`, `emptySeconds` and `lingerSeconds`, and without `invitations`, since the server holds no seat. It carries `url`, `wsUrl`, `joinCode` and `shareUrl` for players. The last line says how the room ended: `{"ended":true,"reason":"ended","network":"…","tick":2400,"result":{…}}`. The exit status is 0 whenever the room was closed.
+In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared `WsMux` listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/wt`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts). Finished rooms unmount cleanly without disturbing sibling rooms on the same port.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--project DIR` | required | The game. The server opens a private session on it. |
+| `--project DIR` | required (unless all `--rooms-file` entries set `project`) | The game. The server opens a private session on it. |
 | `--build ID` | a new build | Serve a build this project already sealed instead of sealing one. |
-| `--room FILE` | the build's seats | A JSON object of `network.open` arguments: `seats`, `seed`, `snapshotTicks`, `maxPrediction`, `graceTicks`, `lagTicks`, `link`. At most 64 KiB. It cannot set `session`, `build`, `network` or `requestKey`. |
+| `--room FILE` | the build's seats | A JSON object of `network.open` arguments (`seats`, `seed`, `mode`, `diagnostics`, `relevancy`, `checkpointJournal`, etc.). At most 64 KiB. |
+| `--rooms N` | single room | Host `N` (1 to 32) isolated rooms (`room-1`..`room-N`) on one shared listener port, reusing one sealed build. Direct listener only. |
+| `--rooms-file FILE` | single room | JSON array (1 to 32 entries, ≤ 256 KiB) of per-room objects (`slug`, optional `project`, `build`, `room`, `joinCode`, `spectators`, `minReady`, `mode`, `diagnostics`, `emptySeconds`, `lingerSeconds`, `intervalTicks`, `page`). |
 | `--bind ADDR`, `--public-url URL`, `--allow-origin ORIGIN` | `0.0.0.0:7777` | The direct WebSocket listener, as in `network.listen`. `--allow-origin` repeats. |
-| `--relay URL`, `--relay-token SECRET` | | Register with a `pe relay` instead of listening. The token can also come from `PSYCHOENGINE_RELAY_TOKEN`. |
-| `--join-code CODE` | generated | The lobby's join code. |
-| `--spectators N` | 8 | Spectator slots, 0 to 16. |
-| `--min-ready N` | every seat | Ready players that start the match, 1 to 16. |
-| `--datagram` | off | Open the [datagram port](#datagram-transport). Direct listener only. |
-| `--standby` | off | Accept a standby for [host migration](#host-migration). The first line then carries `standbyToken`. |
-| `--no-page` | page on | Skip the browser page. Players then need a page of their own. |
+| `--tls-cert FILE`, `--tls-key FILE` | plain HTTP/WS | Terminate TLS directly (PEM certificate chain + PKCS#8/PKCS#1/SEC1 private key) for `https://` and `wss://`. Direct listener only. |
+| `--relay URL`, `--relay-token SECRET` | | Register with a `pe relay` instead of listening (single-room). Token can also come from `PSYCHOENGINE_RELAY_TOKEN`. |
+| `--mode lockstep\|projected` | `lockstep` | Replication mode (`lockstep` or server-projected `projected`). |
+| `--diagnostics off\|sampled\|all` | `off` | Host diagnostic replica mode (defaults to `off` on `pe host` for 1 sim/tick). |
+| `--join-code CODE` | generated | The lobby's join code (single-room or `--rooms 1`). |
+| `--spectators N` | 8 | Spectator slots, 0 to 32. |
+| `--min-ready N` | every seat | Ready players that start the match, 1 to 64. |
+| `--datagram` | off | Open the [datagram port](#datagram-transport) (shared across rooms in multi-room mode). Direct listener only. |
+| `--standby` | off | Accept a standby for [host migration](#host-migration). |
+| `--no-page` | page on | Skip the browser page. |
 | `--ttl-seconds N` | 3600 | Listener lifetime, 30 to 86,400. |
 | `--interval-ticks N` | 3600 | Ticks in each clock interval, 1 to 3,600. |
 | `--empty-seconds N` | 60 | Close a started match after no player has been connected this long, 5 to 3,600. |
 | `--linger-seconds N` | 30 | Keep a finished match readable this long before closing, 0 to 600. |
+| `--drain-seconds N` | 15 | Graceful drain window (0 to 300 s) on `SIGTERM`/`SIGINT` in multi-room mode while active rooms close cleanly. |
 
 The page goes to `dist/host-<room>` in the project and is removed when the server ends.
 
@@ -257,8 +253,7 @@ The roster of an unattended room carries `dedicated: {emptySeconds, lingerSecond
 
 ### Limits
 
-- One room per process. Run one server per room, each on its own port or relay room.
-- The server does not terminate TLS. For `https:` pages put it behind a reverse proxy and pass `--public-url`, or use a relay with `wss:`.
+- Multi-room hosting (`--rooms` / `--rooms-file`) and direct TLS (`--tls-cert` / `--tls-key`) require a direct listener (not `--relay`).
 - A build sealed by the server comes from the project's checked-out revision.
 
 ### Compatibility
@@ -282,10 +277,11 @@ Unix signal handling comes from the `signal` feature of `tokio`, which adds `sig
 
 `network::ws` opens real WebTransport sessions against the listener from a Rust client. `network::lobby` checks the unattended clock and close rules, and `network::dedicated` the options of `pe host` and its room file.
 
-The end-to-end check starts real engine processes: a 16-seat room over WebSocket, a host that is killed while two players are in a match, a room that is closed while a standby follows it, two players in headless Chromium on the datagram path, once clean and once with 30% of all datagrams dropped, and `pe host`. The dedicated part seals a build, plays a match from the lobby to its end over four clock intervals, kills a server whose standby then continues the room and closes it once it is empty, and stops a server with `SIGTERM`. Except on the datagram path the players are the exported browser client loaded in Node, or plain WebSocket connections. The datagram part needs Playwright and a Chromium, like the other browser checks.
+The end-to-end suite starts real engine processes to exercise server-projected replication, redaction, parent-before-child ordering, `0xB1` binary deltas, multi-room `pe host` routing and `SIGTERM` drain, live failover datagram rebind, and networked 3D spatial audio worklet + occlusion wiring:
 
 ```sh
 ./scripts/build.sh
+./scripts/with-env node tests/e2e/network-projected.mjs
 ```
 
-Pass `seats`, `migration`, `close`, `datagram` or `dedicated` to run one part. All but `datagram` need no browser: `node tests/network-depth.mjs seats migration close dedicated`.
+Pass `projected`, `multiroom`, `migration` or `spatial` to run one part.

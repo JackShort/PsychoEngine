@@ -1,17 +1,187 @@
-//! Optimistic append of input journal operations. Replaying a network run
-//! happens outside the project transaction and checks the authority digest.
+//! Optimistic append of input journal operations with periodic verified
+//! checkpoint compaction (ring journal). Replaying a network run happens
+//! outside the project transaction and checks the authority digest.
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rusqlite::{OptionalExtension, params};
-#[derive(Serialize, Deserialize, PartialEq)]
+use std::io::{Read as _, Write as _};
+
+const JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHECKPOINT_UNCOMPRESSED: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct ActionRecord {
     op: String,
     args: Value,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerCheckpoint {
+    id: String,
+    seat: usize,
+    generation: u32,
+    next: u32,
+    ack: u32,
+    last_requested: u32,
+    last_arrival: u32,
+    last_processed: u32,
+    status: Option<u32>,
+    interest: Interest,
+    link: Impairment,
+}
+
+/// Verified authoritative state checkpoint folded into the ring journal so
+/// long or 64-seat matches never stall at the 8 MiB journal blob ceiling.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalCheckpoint {
+    tick: u32,
+    base_ops: usize,
+    digest: String,
+    state_zlib_b64: String,
+    peers: Vec<PeerCheckpoint>,
+    controllers: Vec<u8>,
+    wire_clock: u32,
+    interventions: u32,
+    closed: bool,
+    compactions: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Document {
     config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<JournalCheckpoint>,
     log: Vec<ActionRecord>,
     digest: String,
+}
+
+impl Document {
+    fn base_ops(&self) -> usize {
+        self.checkpoint.as_ref().map_or(0, |c| c.base_ops)
+    }
+    fn total_ops(&self) -> usize {
+        self.base_ops() + self.log.len()
+    }
+    fn compactions(&self) -> u32 {
+        self.checkpoint.as_ref().map_or(0, |c| c.compactions)
+    }
+}
+
+fn capture_checkpoint(room: &Room, base_ops: usize, prev_compactions: u32) -> Result<JournalCheckpoint> {
+    sim(room.server.run.state.invariant())?;
+    let raw_state = serde_json::to_vec(&room.server.run.state)?;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw_state)?;
+    let compressed = enc.finish()?;
+    let state_zlib_b64 = STANDARD.encode(&compressed);
+    let peers = room
+        .peers
+        .values()
+        .map(|p| PeerCheckpoint {
+            id: p.id.clone(),
+            seat: p.seat,
+            generation: p.generation,
+            next: p.next,
+            ack: p.ack,
+            last_requested: p.last_requested,
+            last_arrival: p.last_arrival,
+            last_processed: p.last_processed,
+            status: p.status,
+            interest: p.interest.clone(),
+            link: p.upstream.link,
+        })
+        .collect();
+    Ok(JournalCheckpoint {
+        tick: room.tick(),
+        base_ops,
+        digest: room.server.run.state.digest(),
+        state_zlib_b64,
+        peers,
+        controllers: room.server.controllers.clone(),
+        wire_clock: room.clock,
+        interventions: room.interventions,
+        closed: room.closed,
+        compactions: prev_compactions + 1,
+    })
+}
+
+fn restore_checkpoint(
+    config: &Config,
+    source: &Source,
+    cp: &JournalCheckpoint,
+) -> Result<Room> {
+    let compressed = STANDARD
+        .decode(&cp.state_zlib_b64)
+        .context("invalid checkpoint base64")?;
+    let mut decoder = ZlibDecoder::new(&compressed[..]);
+    let mut raw = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_CHECKPOINT_UNCOMPRESSED as u64 + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() <= MAX_CHECKPOINT_UNCOMPRESSED,
+        "checkpoint state exceeds size limit"
+    );
+    let state: State = serde_json::from_slice(&raw)?;
+    let mut room = Room::new(config.clone(), source)?;
+    sim(world::network_view::restore_verified_state(
+        &mut room.server.run,
+        state,
+        &cp.digest,
+    ))?;
+    room.server.commits.clear();
+    room.server.commits_base_tick = cp.tick;
+    room.server.controllers = cp.controllers.clone();
+    room.clock = cp.wire_clock;
+    room.interventions = cp.interventions;
+    room.closed = cp.closed;
+    let mut active_replicas = 0usize;
+    for pc in &cp.peers {
+        let with_replicas = config.has_diagnostic_replica(pc.seat, active_replicas);
+        if with_replicas && pc.status.is_none() {
+            active_replicas += 1;
+        }
+        let peer = Peer::from_checkpoint(
+            pc.id.clone(),
+            pc.seat,
+            pc.generation,
+            pc.next,
+            pc.ack,
+            pc.last_requested,
+            pc.last_arrival,
+            pc.last_processed,
+            pc.status,
+            pc.interest.clone(),
+            pc.link,
+            config,
+            &room.server,
+            with_replicas,
+        )?;
+        room.server.processed.insert(pc.id.clone(), pc.ack);
+        room.peers.insert(pc.id.clone(), peer);
+    }
+    room.recapture_slab();
+    Ok(room)
+}
+
+fn rebuild_room(doc: &Document, source: &Source) -> Result<Room> {
+    let mut room = if let Some(cp) = &doc.checkpoint {
+        restore_checkpoint(&doc.config, source, cp)?
+    } else {
+        Room::new(doc.config.clone(), source)?
+    };
+    for entry in &doc.log {
+        room.apply(source, &entry.op, &entry.args)?;
+    }
+    ensure!(
+        doc.digest == room.server.run.state.digest(),
+        "authority replay differs from the committed network record"
+    );
+    Ok(room)
 }
 
 pub(super) struct Network {
@@ -20,6 +190,8 @@ pub(super) struct Network {
     pub room: Room,
     source: Source,
     document: Document,
+    /// Cumulative logical journal bytes archived/compacted across checkpoints (diagnostics).
+    pub compacted_bytes: u64,
 }
 impl Network {
     fn start(db: &Db, s: &Session, a: &Value) -> Result<Self> {
@@ -29,6 +201,7 @@ impl Network {
         let room = Room::new(config.clone(), &source)?;
         let document = Document {
             config,
+            checkpoint: None,
             log: vec![],
             digest: room.server.run.state.digest(),
         };
@@ -38,6 +211,7 @@ impl Network {
             room,
             source,
             document,
+            compacted_bytes: 0,
         })
     }
     pub fn load(db: &Db, s: &Session, id: &str) -> Result<Self> {
@@ -54,20 +228,14 @@ impl Network {
         let (version, bytes) = row.context("unknown network or wrong session")?;
         let document: Document = serde_json::from_slice(&bytes)?;
         let source = Source::read(db, &document.config.build, false)?;
-        let mut room = Room::new(document.config.clone(), &source)?;
-        for entry in &document.log {
-            room.apply(&source, &entry.op, &entry.args)?;
-        }
-        ensure!(
-            document.digest == room.server.run.state.digest(),
-            "authority replay differs from the committed network record"
-        );
+        let room = rebuild_room(&document, &source)?;
         Ok(Self {
             id: id.into(),
             version,
             room,
             source,
             document,
+            compacted_bytes: 0,
         })
     }
     pub fn refresh(&mut self, db: &Db, s: &Session) -> Result<()> {
@@ -77,8 +245,6 @@ impl Network {
             |r| r.get(0),
         )?;
         if version != self.version {
-            // Browser peers may receive many requests between CLI edits.
-            // Apply just the missing suffix of the session journal.
             let (version, bytes): (u32, Vec<u8>) = db.sql.query_row(
                 "select version,document from network_rooms where id=? and session=?",
                 params![self.id, s.id],
@@ -86,23 +252,90 @@ impl Network {
             )?;
             let next: Document = serde_json::from_slice(&bytes)?;
             ensure!(
-                version as usize == next.log.len() + 1
-                    && next.log.starts_with(&self.document.log)
+                version as usize == next.total_ops() + 1
                     && world::fingerprint(&next.config)
                         == world::fingerprint(&self.document.config),
                 "network journal prefix changed"
             );
-            for entry in &next.log[self.document.log.len()..] {
-                self.room.apply(&self.source, &entry.op, &entry.args)?;
+            if next.base_ops() == self.document.base_ops()
+                && next.log.starts_with(&self.document.log)
+            {
+                // Fast path: apply only the missing suffix of the session journal.
+                for entry in &next.log[self.document.log.len()..] {
+                    self.room.apply(&self.source, &entry.op, &entry.args)?;
+                }
+                ensure!(
+                    self.room.server.run.state.digest() == next.digest,
+                    "network replay diverged"
+                );
+            } else {
+                // Another writer compacted the ring journal into a newer verified checkpoint.
+                ensure!(
+                    next.base_ops() >= self.document.base_ops(),
+                    "network journal prefix changed"
+                );
+                self.room = rebuild_room(&next, &self.source)?;
             }
-            ensure!(
-                self.room.server.run.state.digest() == next.digest,
-                "network replay diverged"
-            );
             self.document = next;
             self.version = version;
         }
         Ok(())
+    }
+    fn maybe_compact(&mut self, sql_archive: Option<&rusqlite::Connection>) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&self.document)?;
+        if !self.room.config.checkpoint_journal {
+            ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 8 MiB");
+            return Ok(bytes);
+        }
+        let byte_limit = self.room.config.effective_checkpoint_bytes();
+        let op_limit = self.room.config.effective_checkpoint_ops();
+        if bytes.len() < byte_limit && self.document.log.len() < op_limit {
+            return Ok(bytes);
+        }
+        // Compact only at quiescent boundaries where no proposals are still in flight
+        // or queued for future ticks, so restoring the checkpoint reproduces every
+        // subsequent tick bit-for-bit.
+        let quiescent = self.room.server.scheduled.is_empty()
+            && self
+                .room
+                .peers
+                .values()
+                .all(|p| p.upstream.pending() == 0 && p.downstream.pending() == 0);
+        if !quiescent {
+            ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 8 MiB");
+            return Ok(bytes);
+        }
+        // Optionally archive compacted operations for full recording export before pruning tail.
+        if self.room.config.retain_recording
+            && let Some(sql) = sql_archive
+            && !self.document.log.is_empty()
+        {
+            sql.execute_batch(
+                "create table if not exists network_journal_archive(
+                 room text not null, base_op integer not null, ops blob not null,
+                 primary key(room, base_op))",
+            )?;
+            let tail_bytes = serde_json::to_vec(&self.document.log)?;
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&tail_bytes)?;
+            let compressed = enc.finish()?;
+            sql.execute(
+                "insert or replace into network_journal_archive values(?,?,?)",
+                params![self.id, self.document.base_ops() as i64, compressed],
+            )?;
+        }
+        let new_base = self.document.total_ops();
+        let cp = capture_checkpoint(&self.room, new_base, self.document.compactions())?;
+        self.compacted_bytes += bytes.len() as u64;
+        self.document.checkpoint = Some(cp);
+        self.document.log.clear();
+        self.room.server.trim_commits(256);
+        let compacted = serde_json::to_vec(&self.document)?;
+        ensure!(
+            compacted.len() <= JOURNAL_MAX_BYTES,
+            "room journal exceeds 8 MiB"
+        );
+        Ok(compacted)
     }
     fn identify(&self, mut result: Value) -> Value {
         result["network"] = json!(self.id);
@@ -110,6 +343,14 @@ impl Network {
         result["revision"] = json!(self.room.config.revision);
         result["tick"] = json!(self.room.tick());
         result["version"] = json!(self.version);
+        if self.document.compactions() > 0 {
+            result["journal"] = json!({
+                "compactions": self.document.compactions(),
+                "baseOps": self.document.base_ops(),
+                "tailOps": self.document.log.len(),
+                "totalOps": self.document.total_ops(),
+            });
+        }
         result["measurement"] =
             json!("native authoritative and independent client simulations, explicit 60 Hz ticks");
         result
@@ -132,10 +373,12 @@ impl Network {
         let result = if op == "network.open" {
             self.room.overview()
         } else {
-            ensure!(
-                self.document.log.len() < self.room.config.journal_operations(),
-                "network input journal is full"
-            );
+            if !self.room.config.checkpoint_journal {
+                ensure!(
+                    self.document.log.len() < self.room.config.journal_operations(),
+                    "network input journal is full"
+                );
+            }
             let mut args = a.clone();
             for name in ["session", "requestKey", "version", "network"] {
                 args.as_object_mut().unwrap().remove(name);
@@ -148,8 +391,7 @@ impl Network {
             data
         };
         self.document.digest = self.room.server.run.state.digest();
-        let bytes = serde_json::to_vec(&self.document)?;
-        ensure!(bytes.len() <= 8 * 1024 * 1024, "room journal exceeds 8 MiB");
+        let bytes = self.maybe_compact(Some(&db.sql))?;
         self.version += 1;
         store::once(&db.sql, &s.actor, op, a, |sql| {
             store::check_active(sql, s)?;
@@ -203,13 +445,18 @@ impl Network {
     }
     /// The journal past `after` operations, for a standby host. One reply
     /// carries about `budget` bytes of operations and says whether more wait.
-    /// The digest is present only when the reply reaches the end.
+    /// If the host compacted past `after`, the verified checkpoint is sent so
+    /// the standby jumps straight to `baseOps` and replays the compacted tail.
     pub fn replicate(&self, after: usize, budget: usize) -> Result<Value> {
-        let total = self.document.log.len();
+        let base = self.document.base_ops();
+        let total = self.document.total_ops();
         ensure!(after <= total, "the standby is ahead of this journal");
+        let send_checkpoint = after < base && self.document.checkpoint.is_some();
+        let start_from = if send_checkpoint { base } else { after };
+        let tail_offset = start_from.saturating_sub(base);
         let mut entries = Vec::new();
         let mut bytes = 0;
-        for entry in &self.document.log[after..] {
+        for entry in &self.document.log[tail_offset..] {
             let value = serde_json::to_value(entry)?;
             bytes += value.to_string().len();
             entries.push(value);
@@ -217,14 +464,19 @@ impl Network {
                 break;
             }
         }
-        let to = after + entries.len();
-        let mut out = json!({"network":self.id,"from":after,"entries":entries,"total":total,
+        let to = start_from + entries.len();
+        let mut out = json!({"network":self.id,"from":start_from,"entries":entries,"total":total,
             "more":to < total,"closed":self.room.closed,"tick":self.room.tick()});
         if to == total {
             out["digest"] = json!(self.document.digest);
         }
         if after == 0 {
             out["config"] = serde_json::to_value(&self.document.config)?;
+        }
+        if send_checkpoint
+            && let Some(cp) = &self.document.checkpoint
+        {
+            out["checkpoint"] = serde_json::to_value(cp)?;
         }
         Ok(out)
     }
@@ -233,8 +485,8 @@ impl Network {
     pub fn adopt(db: &Db, s: &Session, replica: Replica) -> Result<Self> {
         ensure!(!replica.room.closed, "the host closed this room");
         let bytes = serde_json::to_vec(&replica.document)?;
-        ensure!(bytes.len() <= 8 * 1024 * 1024, "room journal exceeds 8 MiB");
-        let version = replica.document.log.len() as u32 + 1;
+        ensure!(bytes.len() <= JOURNAL_MAX_BYTES, "room journal exceeds 8 MiB");
+        let version = replica.document.total_ops() as u32 + 1;
         let tx = store::transaction(&db.sql)?;
         store::check_active(&tx, s)?;
         tx.execute_batch(
@@ -260,6 +512,7 @@ impl Network {
             room: replica.room,
             source: replica.source,
             document: replica.document,
+            compacted_bytes: 0,
         })
     }
     /// End the room from inside its own listener.
@@ -284,7 +537,13 @@ impl Network {
                     && !army.name.trim().is_empty()
                 {
                     army.name.clone()
-                } else if seat.entities.len() == 1 {
+                } else if seat.entities.len() == 1
+                    && (self.room.config.mode != ReplicationMode::Projected
+                        || world::network_view::effective_entity_visibility(
+                            &self.source.project,
+                            &seat.entities[0],
+                        ) == world::network_view::Visibility::All)
+                {
                     format!("Seat {} · {}", i + 1, seat.entities[0])
                 } else {
                     format!("Seat {}", i + 1)
@@ -336,6 +595,7 @@ impl Replica {
             room,
             document: Document {
                 config,
+                checkpoint: None,
                 log: vec![],
                 digest,
             },
@@ -350,8 +610,6 @@ impl Replica {
         let source = Source::read(db, &config.build, true)
             .context("build this room's sealed build in the standby project first")?;
         let id = error::id(update.text("network")?)?;
-        // A takeover stores the room here. Refuse now, not at the takeover,
-        // when this is the host's own project or an earlier copy of the room.
         let held = db
             .sql
             .query_row("select 1 from network_rooms where id=?", [id], |_| Ok(()))
@@ -363,25 +621,38 @@ impl Replica {
         Self::new(id, config, source)
     }
     pub fn operations(&self) -> usize {
-        self.document.log.len()
+        self.document.total_ops()
     }
-    /// Apply the next contiguous operations. Any error leaves a replica that
-    /// must be discarded, since a room cannot undo part of a batch.
+    /// Apply the next contiguous operations (or jump to a verified checkpoint
+    /// when the host compacted past this standby's cursor).
     pub fn extend(&mut self, update: &Value) -> Result<()> {
         ensure!(
             update["network"] == self.id.as_str(),
             "the standby stream changed rooms"
         );
         let from = update["from"].as_u64().context("missing journal cursor")? as usize;
-        ensure!(
-            from == self.document.log.len(),
-            "the standby stream skipped or repeated operations"
-        );
+        if let Some(cp_val) = update.get("checkpoint").filter(|v| !v.is_null()) {
+            let cp: JournalCheckpoint = serde_json::from_value(cp_val.clone())?;
+            ensure!(
+                from == cp.base_ops && cp.base_ops >= self.document.base_ops(),
+                "invalid standby checkpoint cursor"
+            );
+            self.room = restore_checkpoint(&self.document.config, &self.source, &cp)?;
+            self.document.checkpoint = Some(cp);
+            self.document.log.clear();
+        } else {
+            ensure!(
+                from == self.document.total_ops(),
+                "the standby stream skipped or repeated operations"
+            );
+        }
         let entries: Vec<ActionRecord> = serde_json::from_value(update["entries"].clone())?;
-        ensure!(
-            from + entries.len() <= self.room.config.journal_operations(),
-            "network input journal is full"
-        );
+        if !self.room.config.checkpoint_journal {
+            ensure!(
+                self.document.log.len() + entries.len() <= self.room.config.journal_operations(),
+                "network input journal is full"
+            );
+        }
         for entry in entries {
             self.room.apply(&self.source, &entry.op, &entry.args)?;
             self.document.log.push(entry);
@@ -497,6 +768,7 @@ impl Network {
             room: replica.room,
             source: replica.source,
             document: replica.document,
+            compacted_bytes: 0,
         }
     }
     /// What `mutate` does to the room and its journal, without the store.
@@ -507,6 +779,7 @@ impl Network {
             args,
         });
         self.document.digest = self.room.server.run.state.digest();
+        let _ = self.maybe_compact(None)?;
         self.version += 1;
         Ok(result)
     }
@@ -548,10 +821,10 @@ mod tests {
         let first = host.replicate(0, budget).unwrap();
         let config = serde_json::from_value(first["config"].clone()).unwrap();
         let mut replica =
-            Replica::new("net_host", config, scripted_source(AXIS_SCRIPT)).unwrap();
+            Replica::new(&host.id, config, scripted_source(AXIS_SCRIPT)).unwrap();
         replica.extend(&first).unwrap();
         let mut replies = 1;
-        while replica.operations() < host.document.log.len() {
+        while replica.operations() < host.document.total_ops() {
             let next = host.replicate(replica.operations(), budget).unwrap();
             assert!(next.get("config").is_none());
             replica.extend(&next).unwrap();
@@ -580,7 +853,7 @@ mod tests {
         for (id, peer) in &host.room.peers {
             let copy = &replica.room.peers[id];
             assert_eq!((copy.seat, copy.generation, copy.next), (peer.seat, peer.generation, peer.next));
-            assert_eq!(copy.confirmed.state.digest(), peer.confirmed.state.digest());
+            assert_eq!(copy.confirmed_digest(), peer.confirmed_digest());
         }
 
         // Only a partial reply omits the digest, and a reply never runs past the end.
@@ -591,6 +864,89 @@ mod tests {
         let end = host.replicate(total, 200).unwrap();
         assert_eq!(end["entries"], json!([]));
         assert_eq!(end["digest"], json!(host.document.digest));
+    }
+
+    #[test]
+    fn checkpointed_ring_journal_survives_past_8_mib_and_reconstructs_exact_digest() {
+        // Use a 64-seat room with diagnostics: off and checkpoint compaction enabled.
+        // We push > 9 MiB of cumulative uncompacted journal traffic (padded UI events / 64-seat
+        // inputs) through a room with a 256 KiB compaction threshold and prove:
+        //  1. Every serialized Document stays well below 8 MiB (never stalls!).
+        //  2. Cumulative journal bytes exceed 8 MiB (> 9 MiB) with multiple checkpoints.
+        //  3. Rebuilding a fresh Room from the compacted Document produces the EXACT server digest
+        //     and peer sequence watermarks, and a standby catches up from the verified checkpoint.
+        let source = scripted_source(AXIS_SCRIPT);
+        let mut seats = axis_seats(64);
+        for s in &mut seats {
+            s.ui = true;
+        }
+        let mut config = scripted_config(&source, seats);
+        config.diagnostics = DiagnosticsMode::Off;
+        config.compact_inputs = true;
+        config.checkpoint_journal = true;
+        config.checkpoint_bytes = 256 * 1024;
+        let mut host = Network::scripted("net_ring64", config, source);
+        let handshake = host.room.config.handshake();
+        for seat in 0..64 {
+            host.record(
+                "network.join",
+                json!({"client": format!("p-{seat}"), "seat": seat, "handshake": handshake}),
+            )
+            .unwrap();
+        }
+        let pad = "x".repeat(3800);
+        let mut raw_ops_bytes = 0usize;
+        let mut round = 0u32;
+        // Generate > 9 MiB of raw journal operations across all 64 seats!
+        while raw_ops_bytes < 9 * 1024 * 1024 {
+            for seat in 0..64 {
+                let client = format!("p-{seat}");
+                let s_seq = host.room.peers[&client].next;
+                let args = json!({
+                    "client": client,
+                    "sequence": s_seq,
+                    "input": { format!("p{seat}"): ((round + seat as u32) % 4) as f64 * 0.25, "uiEvents": [{"kind": "note", "pad": pad}] }
+                });
+                raw_ops_bytes += args.to_string().len();
+                host.record("network.input", args).unwrap();
+            }
+            host.record("network.advance", json!({"ticks": 1, "settle": true}))
+                .unwrap();
+            round += 1;
+        }
+        host.record("network.advance", json!({"ticks": 2, "settle": true}))
+            .unwrap();
+
+        let on_disk = serde_json::to_vec(&host.document).unwrap();
+        assert!(
+            on_disk.len() < JOURNAL_MAX_BYTES,
+            "compacted journal blob ({} B) must stay below 8 MiB",
+            on_disk.len()
+        );
+        assert!(
+            host.compacted_bytes > JOURNAL_MAX_BYTES as u64,
+            "expected > 8 MiB of cumulative compacted traffic, got {} B",
+            host.compacted_bytes
+        );
+        assert!(
+            host.document.compactions() >= 30,
+            "expected multiple checkpoints, got {}",
+            host.document.compactions()
+        );
+
+        // Full rebuild from serialized compacted document reproduces exact digest & peer cursors!
+        let parsed: Document = serde_json::from_slice(&on_disk).unwrap();
+        let rebuilt = rebuild_room(&parsed, &scripted_source(AXIS_SCRIPT)).unwrap();
+        assert_eq!(rebuilt.tick(), host.room.tick());
+        assert_eq!(rebuilt.server.run.state.digest(), host.document.digest);
+        assert_eq!(rebuilt.peers.len(), 64);
+        assert_eq!(rebuilt.peers["p-0"].next, host.room.peers["p-0"].next);
+
+        // A standby catching up from op 0 jumps via the verified checkpoint to the exact digest!
+        let (standby, _) = follow(&host, 256 * 1024);
+        assert_eq!(standby.room.tick(), host.room.tick());
+        assert_eq!(standby.room.server.run.state.digest(), host.document.digest);
+        assert_eq!(standby.operations(), host.document.total_ops());
     }
 
     #[test]

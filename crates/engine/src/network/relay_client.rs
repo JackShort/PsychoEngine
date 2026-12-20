@@ -497,8 +497,19 @@ impl HostTransport for RelayHost {
         if cids.is_empty() {
             return false;
         }
-        let body_str = std::str::from_utf8(&reply.body).unwrap_or("{}");
         let mut delivered = false;
+        if reply.content_type == host::BINARY_DELTA_MIME {
+            for cid in cids {
+                let mut framed = Vec::with_capacity(4 + reply.body.len());
+                framed.extend_from_slice(&cid.to_be_bytes());
+                framed.extend_from_slice(&reply.body);
+                if self.out_tx.try_send(OutFrame::Binary(framed)).is_ok() {
+                    delivered = true;
+                }
+            }
+            return delivered;
+        }
+        let body_str = std::str::from_utf8(&reply.body).unwrap_or("{}");
         for cid in cids {
             let frame = format!("{{\"type\":\"push\",\"cid\":{cid},\"body\":{body_str}}}");
             if self.out_tx.try_send(OutFrame::Text(frame)).is_ok() {

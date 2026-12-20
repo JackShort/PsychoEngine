@@ -1,21 +1,90 @@
 use super::*;
 
-/// A seat index travels as a JSON number and as `Command.seat: u8`, so the
-/// count is a policy bound, not a wire format. Sixteen seats plus the default
-/// eight spectators still fit the 32 WebSocket peers a listener or relay room
-/// accepts, and three axes per seat fit the 48 fields of one control record.
-pub(super) const MAX_SEATS: usize = 16;
+/// A seat index travels as a JSON number and as `Command.seat: u8`, so up to
+/// 255 seats fit on the wire. Sixty-four seats pair cleanly with versioned
+/// per-seat compact input records, optional host diagnostic replicas, and
+/// scaled WebSocket/relay/WebTransport session limits.
+pub const MAX_SEATS: usize = 64;
 /// Rooms of up to this many seats keep the journal and client-history
 /// budgets that rooms had before larger rooms existed.
 const BASE_SEATS: usize = 8;
+/// Rooms larger than this default to `diagnostics: "off"` so the authority
+/// steps 1 simulation per tick instead of 2N + 1.
+pub(super) const DIAGNOSTICS_AUTO_OFF_SEATS: usize = 16;
+pub(super) const DEFAULT_DIAGNOSTICS_SAMPLE: usize = 4;
+pub(super) const DEFAULT_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum ReplicationMode {
+    /// Deterministic lockstep/rollback (`engine-local-v1`), 100% compatible with v1 recordings.
+    #[default]
+    Lockstep,
+    /// Server-Projected Replication: per-seat visibility redaction,
+    /// spatial relevancy, dormancy, priority byte budgets & parent-before-child deltas.
+    Projected,
+}
+
+impl ReplicationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lockstep => "lockstep",
+            Self::Projected => "projected",
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == Self::Lockstep
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum DiagnosticsMode {
+    /// Step confirmed + predicted replicas for every connected seat (classic default for <= 16 seats).
+    #[default]
+    All,
+    /// Step diagnostic replicas only for the first `diagnostics_sample` seats.
+    Sampled,
+    /// Step ONLY the 1 authoritative simulation per tick (default for `pe host`, rooms > 16 seats, and projected mode).
+    Off,
+}
+
+impl DiagnosticsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Sampled => "sampled",
+            Self::Off => "off",
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == Self::All
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+fn default_diagnostics_sample() -> usize {
+    DEFAULT_DIAGNOSTICS_SAMPLE
+}
+fn is_default_sample(v: &usize) -> bool {
+    *v == DEFAULT_DIAGNOSTICS_SAMPLE
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Seat {
     pub axes: Vec<String>,
     pub entities: Vec<String>,
     pub ui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Config {
@@ -33,7 +102,37 @@ pub(super) struct Config {
     pub grace_ticks: u32,
     pub lag_ticks: u32,
     pub link: Impairment,
+    #[serde(default, skip_serializing_if = "ReplicationMode::is_default")]
+    pub mode: ReplicationMode,
+    #[serde(default, skip_serializing_if = "DiagnosticsMode::is_default")]
+    pub diagnostics: DiagnosticsMode,
+    #[serde(
+        default = "default_diagnostics_sample",
+        skip_serializing_if = "is_default_sample"
+    )]
+    pub diagnostics_sample: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevancy: Option<world::network_view::RelevancyConfig>,
+    /// When true, authority composes versioned v2 per-seat compact input records
+    /// lifting the shared 48-axis ceiling to 64 seats / 512 axes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compact_inputs: bool,
+    /// Enable periodic verified checkpoint compaction in the room journal so
+    /// long or 64-seat matches never stall at the 8 MiB journal blob ceiling.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub checkpoint_journal: bool,
+    /// Retain compressed archived inputs across journal checkpoints so
+    /// `network.recording` can still export the full match from tick 0.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retain_recording: bool,
+    /// Optional byte threshold that triggers journal checkpoint compaction (0 = default 4 MiB).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub checkpoint_bytes: usize,
+    /// Optional op-count threshold that triggers journal checkpoint compaction (0 = journal_operations()).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub checkpoint_ops: usize,
 }
+
 pub(super) struct Source {
     pub project: Project,
     pub code: Vec<u8>,
@@ -65,6 +164,14 @@ impl Config {
         let seed = a.int("seed", source.project.game.seed)?;
         let run = source.run(seed)?;
         let battle = run.state.sides > 0;
+        let mode: ReplicationMode = a
+            .get("mode")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("mode must be \"lockstep\" or \"projected\"")?
+            .unwrap_or(ReplicationMode::Lockstep);
+        let explicit_compact = a.flag("compactInputs");
         let mut seats: Vec<Seat> = if let Some(v) = a.get("seats") {
             serde_json::from_value(v.clone())?
         } else if battle {
@@ -129,7 +236,47 @@ impl Config {
         if run.state.walker.is_some() {
             ensure!(seats.len() == 1, "the authored walker has one seat");
         }
-        validate_seats(&seats, &run.state)?;
+        let compact_inputs =
+            validate_seats_with_mode(&seats, &run.state, mode, explicit_compact)?;
+        let diagnostics: DiagnosticsMode = if let Some(v) = a.get("diagnostics") {
+            serde_json::from_value(v.clone())
+                .context("diagnostics must be \"off\", \"sampled\", or \"all\"")?
+        } else if seats.len() > DIAGNOSTICS_AUTO_OFF_SEATS || mode == ReplicationMode::Projected {
+            DiagnosticsMode::Off
+        } else {
+            DiagnosticsMode::All
+        };
+        let diagnostics_sample = a.int("diagnosticsSample", DEFAULT_DIAGNOSTICS_SAMPLE as u32)? as usize;
+        ensure!(
+            (1..=16).contains(&diagnostics_sample),
+            "diagnosticsSample must be 1–16"
+        );
+        let relevancy: Option<world::network_view::RelevancyConfig> = a
+            .get("relevancy")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        if let Some(rel) = &relevancy {
+            sim(rel.validate())?;
+        }
+        let checkpoint_journal = a
+            .get("checkpointJournal")
+            .and_then(Value::as_bool)
+            .unwrap_or(seats.len() > DIAGNOSTICS_AUTO_OFF_SEATS || mode == ReplicationMode::Projected);
+        let retain_recording = a
+            .get("retainRecording")
+            .and_then(Value::as_bool)
+            .unwrap_or(mode == ReplicationMode::Lockstep && seats.len() <= DIAGNOSTICS_AUTO_OFF_SEATS);
+        let checkpoint_bytes = a.int("checkpointBytes", 0)? as usize;
+        ensure!(
+            checkpoint_bytes == 0 || (4096..=6 * 1024 * 1024).contains(&checkpoint_bytes),
+            "checkpointBytes must be 0 or 4096–6291456"
+        );
+        let checkpoint_ops = a.int("checkpointOps", 0)? as usize;
+        ensure!(
+            checkpoint_ops <= 200_000,
+            "checkpointOps must be 0–200000"
+        );
         let bounded = |name: &str, default, lo, hi| -> Result<u32> {
             let n = a.int(name, default)?;
             ensure!((lo..=hi).contains(&n), "{name} must be {lo}–{hi} ticks");
@@ -155,6 +302,15 @@ impl Config {
             grace_ticks: bounded("graceTicks", 180, 1, 1800)?,
             lag_ticks: bounded("lagTicks", 24, 0, 120)?,
             link,
+            mode,
+            diagnostics,
+            diagnostics_sample,
+            relevancy,
+            compact_inputs,
+            checkpoint_journal,
+            retain_recording,
+            checkpoint_bytes,
+            checkpoint_ops,
         })
     }
     /// Client IDs a room remembers, connected or not: four per seat, and
@@ -162,14 +318,50 @@ impl Config {
     pub fn client_history(&self) -> usize {
         (self.seats.len() * 4).max(BASE_SEATS * 4)
     }
-    /// Journal operations a room accepts. Each input is one operation, so a
-    /// room past eight seats gets a second 10,000. The 8 MiB bound is fixed.
+    /// Journal operations a room accepts before compaction (or ceiling when checkpointing is off).
     pub fn journal_operations(&self) -> usize {
         10_000 * self.seats.len().div_ceil(BASE_SEATS).max(1)
     }
+    pub fn effective_checkpoint_bytes(&self) -> usize {
+        if self.checkpoint_bytes > 0 {
+            self.checkpoint_bytes
+        } else {
+            DEFAULT_CHECKPOINT_BYTES
+        }
+    }
+    pub fn effective_checkpoint_ops(&self) -> usize {
+        if self.checkpoint_ops > 0 {
+            self.checkpoint_ops
+        } else {
+            self.journal_operations()
+        }
+    }
+    /// Whether the host should allocate confirmed+predicted diagnostic replicas for this seat index.
+    pub fn has_diagnostic_replica(&self, seat: usize, active_replica_count: usize) -> bool {
+        if self.mode == ReplicationMode::Projected {
+            return false;
+        }
+        match self.diagnostics {
+            DiagnosticsMode::Off => false,
+            DiagnosticsMode::All => true,
+            DiagnosticsMode::Sampled => {
+                seat < self.diagnostics_sample && active_replica_count < self.diagnostics_sample
+            }
+        }
+    }
     pub fn handshake(&self) -> Value {
-        json!({"protocol":PROTOCOL,"version":world::ENGINE_API,"simulation":self.simulation,
-            "build":self.build,"manifestSha256":self.seal,"tickRate":world::HZ})
+        let mut hs = json!({
+            "protocol": PROTOCOL,
+            "version": world::ENGINE_API,
+            "simulation": self.simulation,
+            "build": self.build,
+            "manifestSha256": self.seal,
+            "tickRate": world::HZ
+        });
+        if self.mode == ReplicationMode::Projected {
+            hs["mode"] = json!("projected");
+        }
+        hs
     }
 }
 
@@ -291,9 +483,21 @@ pub(super) fn seat_count(seats: usize) -> Result<()> {
     );
     Ok(())
 }
+#[allow(dead_code)]
 pub(super) fn validate_seats(seats: &[Seat], state: &State) -> Result<()> {
+    validate_seats_with_mode(seats, state, ReplicationMode::Lockstep, false)?;
+    Ok(())
+}
+pub(super) fn validate_seats_with_mode(
+    seats: &[Seat],
+    state: &State,
+    mode: ReplicationMode,
+    explicit_compact: bool,
+) -> Result<bool> {
     seat_count(seats.len())?;
-    let mut axes = BTreeSet::new();
+    let allow_shared_names = explicit_compact || mode == ReplicationMode::Projected;
+    let mut global_axes = BTreeSet::new();
+    let mut total_axes = 0usize;
     let mut owners = BTreeSet::new();
     let mut ui = false;
     for seat in seats {
@@ -305,16 +509,32 @@ pub(super) fn validate_seats(seats: &[Seat], state: &State) -> Result<()> {
             state.play.is_some() || seat.axes.is_empty() && !seat.ui,
             "axes and UI belong to scripted scenes"
         );
+        if let Some(team) = &seat.team {
+            ensure!(world::valid_id(team), "invalid seat team {team:?}");
+        }
+        ensure!(
+            seat.axes.len() <= world::network_view::MAX_SEAT_AXES,
+            "at most {} axes per seat",
+            world::network_view::MAX_SEAT_AXES
+        );
         if seat.ui {
             ui = true;
         }
+        let mut seat_axes = BTreeSet::new();
         for axis in &seat.axes {
             ensure!(
                 world::valid_id(axis)
-                    && !matches!(axis.as_str(), "uiEvents" | "params" | "triggers")
-                    && axes.insert(axis),
+                    && !matches!(axis.as_str(), "uiEvents" | "params" | "triggers" | "v" | "seats")
+                    && seat_axes.insert(axis),
                 "invalid or multiply assigned axis {axis}"
             );
+            if !allow_shared_names {
+                ensure!(
+                    global_axes.insert(axis),
+                    "invalid or multiply assigned axis {axis}"
+                );
+            }
+            total_axes += 1;
         }
         for id in &seat.entities {
             ensure!(
@@ -324,11 +544,14 @@ pub(super) fn validate_seats(seats: &[Seat], state: &State) -> Result<()> {
             ensure!(pose(state, id).is_some(), "unknown network entity {id}");
         }
     }
+    let needs_compact = allow_shared_names
+        || total_axes + usize::from(ui) > world::network_view::MAX_V1_FIELDS;
     ensure!(
-        axes.len() + usize::from(ui) <= 48,
-        "at most 48 control fields across all seats"
+        total_axes <= world::network_view::MAX_TOTAL_AXES,
+        "at most {} control fields across all seats",
+        world::network_view::MAX_TOTAL_AXES
     );
-    Ok(())
+    Ok(needs_compact)
 }
 pub(super) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     glam::Vec3::from_array(a).distance(b.into())
