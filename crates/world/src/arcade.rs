@@ -483,6 +483,17 @@ impl Arcade{
         let mut physics=Physics::new(config.physics.clone())?;
         let mut poses=BTreeMap::new();
         let mut locals=BTreeMap::new();
+        for e in &p.scene.entities{
+            if let Some(cfg)=&e.components.ragdoll{cfg.validate().map_err(|err|format!("{}.Ragdoll: {err}",e.id))?;}
+        }
+        let init_ragdoll=|id:&str,c:&Components|->Option<crate::visual::Animation>{
+            c.ragdoll.as_ref().and_then(crate::visual::ragdoll::Ragdoll::from_config).map(|mut r|{
+                if let Some(link)=config.physics.ragdolls.iter().find(|l|l.actor==id){
+                    r.node_regions=link.node_regions();
+                }
+                crate::visual::Animation{ragdoll:Some(Box::new(r)),..Default::default()}
+            })
+        };
         if stage.hierarchy.enabled{
             let by_id:BTreeMap<&str,&Entity>=p.scene.entities.iter().map(|e|(e.id.as_str(),e)).collect();
             for id in &stage.hierarchy.order{
@@ -506,7 +517,8 @@ impl Arcade{
                     (t,rotation,c.transform.scale)
                 };
                 if let Some(b)=&c.body{physics.insert(&e.id,b,t,rotation)?;}
-                let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
+                let animation=init_ragdoll(&e.id,c);
+                let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),animation,translation:t,rotation,scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
                     clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
                 pose.validate()?;
                 poses.insert(e.id.clone(),pose);
@@ -549,7 +561,8 @@ impl Arcade{
                     (t,rotation,c.transform.scale)
                 };
                 if let Some(b)=&c.body{physics.insert(&e.id,b,t,rotation)?;}
-                let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
+                let animation=init_ragdoll(&e.id,c);
+                let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),animation,translation:t,rotation,scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
                     clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
                 pose.validate()?;
                 poses.insert(e.id.clone(),pose);
@@ -650,32 +663,168 @@ impl Arcade{
         c.snap=true;
         self.apply(id,c)
     }
+    /// Evaluate a linked actor's animated bones without its ragdoll overlay,
+    /// so active ragdoll motor springs track the pure animated pose.
+    fn animated_ragdoll_bones(&mut self,model:&crate::physics::animated::Model,actor:&str,tick:u32)->Result<Vec<physics::ragdoll::BonePose>>{
+        let saved=self.poses.get_mut(actor).and_then(|p|p.animation.as_mut()).and_then(|a|a.ragdoll.take());
+        let result=model.bones(&self.poses,tick);
+        if let Some(r)=saved && let Some(a)=self.poses.get_mut(actor).and_then(|p|p.animation.as_mut()){
+            a.ragdoll=Some(r);
+        }
+        result
+    }
+    fn has_active_drive_springs(&self,link:&physics::ragdoll::Link)->bool{
+        link.parts.iter().any(|p|{
+            let found=p.joint.as_deref()
+                .and_then(|name|self.physics.config().joints.iter().find(|j|j.id.as_deref()==Some(name)))
+                .or_else(||self.physics.config().joints.iter().find(|j|j.a==p.body&&link.parts.iter().any(|o|o.body==j.b)));
+            found.is_some_and(|j|matches!(j.kind,
+                physics::JointKind::Hinge{spring:Some(s),..}|physics::JointKind::ConeTwist{spring:Some(s),..} if s.stiffness>0.))
+        })
+    }
     /// Switch each linked ragdoll's bodies on when its actor's animation starts
     /// a ragdoll and off when it lets go. See physics::ragdoll::Link. A bound
     /// model starts the bodies on its animated bones, moving as they moved
-    /// since the last tick, and an unbound one from the rest pose.
+    /// since the last tick, and an unbound one from the rest pose. Active
+    /// ragdolls with a `drive` profile pull their joints toward the animated pose.
     fn switch_ragdolls(&mut self,stage:&Stage,tick:u32,locks:&crate::Locks)->Result<()>{
         let models=stage.ragdoll_models.as_ref().map_err(Clone::clone)?;
         for link in self.physics.config().ragdolls.clone(){
             if locks.actors.contains(&link.actor){continue}
-            let pose=self.poses.get(&link.actor).ok_or_else(||format!("ragdolls.{}: unknown actor",link.actor))?;
-            let simulated=pose.animation.as_ref().and_then(|a|a.ragdoll.as_deref()).is_some_and(|r|r.phase==crate::visual::ragdoll::Phase::Simulated);
-            let (at,turn,unit)=(pose.translation,pose.rotation,pose.scale.iter().all(|s|(s-1.).abs()<=0.001));
-            match(simulated,link.live(&self.physics)?){
+            let (at,turn,unit,simulated,drive,need_regions)={
+                let pose=self.poses.get(&link.actor).ok_or_else(||format!("ragdolls.{}: unknown actor",link.actor))?;
+                let r=pose.animation.as_ref().and_then(|a|a.ragdoll.as_deref());
+                let simulated=r.is_some_and(|r|r.phase==crate::visual::ragdoll::Phase::Simulated);
+                let drive=r.and_then(|r|r.drive.clone()).filter(crate::visual::ragdoll::DriveProfile::is_active);
+                let need_regions=r.is_some_and(|r|r.node_regions.is_empty()&&!r.weights.is_default());
+                (pose.translation,pose.rotation,pose.scale.iter().all(|s|(s-1.).abs()<=0.001),simulated,drive,need_regions)
+            };
+            if need_regions && let Some(r)=self.poses.get_mut(&link.actor).and_then(|p|p.animation.as_mut()).and_then(|a|a.ragdoll.as_deref_mut()){
+                r.node_regions=link.node_regions();
+            }
+            let live=link.live(&self.physics)?;
+            match(simulated,live){
                 (true,false)=>{
                     if !unit{return Err(format!("ragdolls.{}: a ragdoll actor needs unit scale",link.actor))}
                     let started=if let Some(model)=models.get(&link.actor){
-                        let (now,before)=(model.bones(&self.poses,tick)?,model.bones(&self.previous,tick-1)?);
+                        let now=self.animated_ragdoll_bones(model,&link.actor,tick)?;
+                        let before=model.bones(&self.previous,tick.saturating_sub(1))?;
                         link.enter(&mut self.physics,&now,&before)
                     }else{
                         let velocity=self.physics.pose(&link.actor).map_or([0.;3],|b|b.velocity);
                         link.start(&mut self.physics,at,turn,velocity)
                     };
-                    started.map_err(|e|format!("ragdolls.{}: {e}",link.actor))?
+                    started.map_err(|e|format!("ragdolls.{}: {e}",link.actor))?;
                 }
-                (false,true)=>link.stop(&mut self.physics).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?,
+                (false,true)=>{
+                    if self.has_active_drive_springs(&link){
+                        link.drive(&mut self.physics,None).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?;
+                    }
+                    link.stop(&mut self.physics).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?;
+                }
                 _=>{}
             }
+            if simulated && link.live(&self.physics)?{
+                if let Some(profile)=drive{
+                    let target=if let Some(model)=models.get(&link.actor){
+                        self.animated_ragdoll_bones(model,&link.actor,tick)?
+                    }else{
+                        link.rest_bone_poses(at,turn)?
+                    };
+                    link.drive(&mut self.physics,Some((&target,&profile))).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?;
+                }else if self.has_active_drive_springs(&link){
+                    link.drive(&mut self.physics,None).map_err(|e|format!("ragdolls.{}: {e}",link.actor))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Evaluate declarative `impactTrigger` rules against deterministic contact
+    /// impulses from this physics tick, auto-entering ragdoll and emitting
+    /// `ragdoll.impact` events.
+    fn check_ragdoll_impacts(&mut self,stage:&Stage,tick:u32,locks:&crate::Locks,step:&mut Step)->Result<()>{
+        if self.physics.events().is_empty()||locks.has("animation"){return Ok(())}
+        let armed:Vec<(String,crate::visual::ragdoll::ImpactTrigger)>=self.poses.iter()
+            .filter(|(id,_)|!locks.actors.contains(*id))
+            .filter_map(|(id,pose)|{
+                let r=pose.animation.as_ref()?.ragdoll.as_deref()?;
+                if r.phase==crate::visual::ragdoll::Phase::Simulated{return None}
+                Some((id.clone(),r.impact_trigger.clone()?))
+            }).collect();
+        if armed.is_empty(){return Ok(())}
+        let models=stage.ragdoll_models.as_ref().map_err(Clone::clone)?;
+        let links=self.physics.config().ragdolls.clone();
+        let events=self.physics.events().to_vec();
+        for (actor_id,trigger) in armed{
+            let link=links.iter().find(|l|l.actor==actor_id);
+            let (at,turn,unit)={
+                let pose=&self.poses[&actor_id];
+                (pose.translation,pose.rotation,pose.scale.iter().all(|s|(s-1.).abs()<=0.001))
+            };
+            let animated=if let (Some(_),Some(model))=(link,models.get(&actor_id)){
+                Some(self.animated_ragdoll_bones(model,&actor_id,tick)?)
+            }else{None};
+            let mut best:Option<(f32,usize,Option<usize>,Option<String>,Option<String>,String,[f32;3],[f32;3])>=None;
+            for (ei,c) in events.iter().enumerate(){
+                if c.sensor||c.phase==ContactPhase::End||c.impulse<trigger.impulse{continue}
+                let (mine,other,sign)=if c.a==actor_id||link.is_some_and(|l|l.parts.iter().any(|p|p.body==c.a)){
+                    (&c.a,&c.b,1.0f32)
+                }else if c.b==actor_id||link.is_some_and(|l|l.parts.iter().any(|p|p.body==c.b)){
+                    (&c.b,&c.a,-1.0f32)
+                }else{continue};
+                let (part_idx,node,region)=if let Some(link)=link{
+                    let idx=link.hit_part(mine,c.point,animated.as_deref(),at,turn);
+                    let node=idx.map(|i|link.parts[i].node.clone());
+                    let region=idx.and_then(|i|link.parts[i].region.map(|r|r.label().to_string())
+                        .or_else(||crate::visual::ragdoll::guess_region(&link.parts[i].node).map(String::from)));
+                    (idx,node,region)
+                }else{(None,None,None)};
+                if !trigger.matches(node.as_deref(),region.as_deref()){continue}
+                let normal=[c.normal[0]*sign,c.normal[1]*sign,c.normal[2]*sign];
+                if best.as_ref().is_none_or(|b|c.impulse>b.0){
+                    best=Some((c.impulse,ei,part_idx,node,region,other.clone(),c.point,normal));
+                }
+            }
+            let Some((impulse,_,part_idx,node,region,other,point,normal))=best else{continue};
+            let record=crate::visual::ragdoll::ImpactRecord{
+                tick,impulse,other:other.clone(),node:node.clone(),region:region.clone(),point,normal,
+            };
+            if let Some(r)=self.poses.get_mut(&actor_id).and_then(|p|p.animation.as_mut()).and_then(|a|a.ragdoll.as_deref_mut()){
+                r.trigger_impact(&trigger,record.clone());
+                if let Some(link)=link && r.node_regions.is_empty(){
+                    r.node_regions=link.node_regions();
+                }
+            }
+            if let Some(link)=link{
+                if !unit{return Err(format!("ragdolls.{actor_id}: a ragdoll actor needs unit scale"))}
+                if !link.live(&self.physics)?{
+                    let started=if let (Some(now),Some(model))=(animated.as_ref(),models.get(&actor_id)){
+                        let before=model.bones(&self.previous,tick.saturating_sub(1))?;
+                        link.enter(&mut self.physics,now,&before)
+                    }else{
+                        let velocity=self.physics.pose(&actor_id).map_or([0.;3],|b|b.velocity);
+                        link.start(&mut self.physics,at,turn,velocity)
+                    };
+                    started.map_err(|e|format!("ragdolls.{actor_id}: {e}"))?;
+                }
+                if trigger.impulse_scale>0. && let Some(pi)=part_idx{
+                    let scale=(impulse*trigger.impulse_scale).min(1.0e5);
+                    let push=[normal[0]*scale,normal[1]*scale,normal[2]*scale];
+                    if push.iter().all(|v|v.is_finite()){
+                        let _=self.physics.apply(&link.parts[pi].body,BodyAction::Impulse(push));
+                    }
+                }
+                let drive=self.poses.get(&actor_id).and_then(|p|p.animation.as_ref()).and_then(|a|a.ragdoll.as_deref())
+                    .and_then(|r|r.drive.clone()).filter(crate::visual::ragdoll::DriveProfile::is_active);
+                if let Some(profile)=drive{
+                    let target=if let Some(now)=animated{now}else{link.rest_bone_poses(at,turn)?};
+                    link.drive(&mut self.physics,Some((&target,&profile))).map_err(|e|format!("ragdolls.{actor_id}: {e}"))?;
+                }
+            }
+            step.events.push(Event::new(tick,"ragdoll.impact",None,None,None,&json!({
+                "actor":actor_id,"other":record.other,"node":record.node,"region":record.region,
+                "impulse":record.impulse,"point":record.point,"normal":record.normal
+            }).to_string()));
         }
         Ok(())
     }
@@ -1053,6 +1202,7 @@ impl State{
                 target.rotation=body.rotation;
             }
             game.sync_hierarchy_after_physics(stage)?;
+            game.check_ragdoll_impacts(stage,tick,&locks,&mut step)?;
             if !game.physics.config().ragdolls.is_empty(){
                 crate::visual::ragdoll::supply(&mut game.poses,&physics::ragdoll::Bones(&game.physics),&locks)?;
             }

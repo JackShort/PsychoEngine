@@ -735,3 +735,72 @@ fn a_scripted_blend_replays_identically_after_seek() {
     run.advance(73).unwrap();
     assert_eq!(run.state.digest(), digest);
 }
+
+#[test]
+fn graph_inertialize_transitions_avoid_double_clip_evaluation_and_replay_exact() {
+    let mut g = hero();
+    for t in g["transitions"].as_array_mut().unwrap() {
+        t["mode"] = json!("inertialize");
+    }
+    let compiled = Compiled::new(serde_json::from_value(g).unwrap()).unwrap();
+    let clips = motion();
+    let (rig, keys) = rig();
+    let mut m = Machine { id: "hero".into(), ..Default::default() };
+
+    // Play idle for 20 ticks, then trigger speed > 0.1 -> inertialize into walk (0.2 s).
+    for tick in 1..=20 {
+        m.step(&compiled, &clips, tick, 1.).unwrap();
+    }
+    let pose_before = x(&rig, &keys, &Animation { graph: Some(Box::new(m.clone())), ..Default::default() });
+    m.params.insert("speed".into(), Param::Number(1.));
+    m.step(&compiled, &clips, 21, 1.).unwrap();
+
+    // Only the destination clip is in `samples` and `fades` is empty (no double clip evaluation!).
+    assert_eq!(m.state, "walk");
+    assert!(m.fades.is_empty());
+    assert_eq!(m.samples.len(), 1);
+    assert_eq!(m.samples[0].clip, "walk");
+    assert!(m.inertialize.is_some());
+
+    let anim_at_cut = Animation { graph: Some(Box::new(m.clone())), ..Default::default() };
+    let mut eval_pose = Pose::default();
+    let stats = rig.controlled(
+        &keys,
+        Playback {
+            clip: None,
+            seconds: 0.,
+            speed: 1.,
+            looping: true,
+            animation: Some(&anim_at_cut),
+            model: glam::Mat4::IDENTITY,
+        },
+        &mut eval_pose,
+    );
+    // Exact C0 continuity at the cut instant with zero fades!
+    assert_eq!((stats.fades, stats.inertialized), (0, 1));
+    assert!((eval_pose.world[0].w_axis.x - pose_before).abs() < 0.05, "before {pose_before} vs cut {}", eval_pose.world[0].w_axis.x);
+
+    // Interrupt mid-decay into jump (chaining inertialization) and verify replay from snapshot!
+    let snapshot = serde_json::to_string(&m).unwrap();
+    for tick in 22..=26 {
+        m.step(&compiled, &clips, tick, 1.).unwrap();
+    }
+    m.params.insert("jump".into(), Param::Bool(true));
+    m.step(&compiled, &clips, 27, 1.).unwrap();
+    assert_eq!(m.state, "jump");
+    assert!(m.fades.is_empty());
+    assert!(m.inertialize.as_ref().unwrap().prior.is_some());
+
+    for tick in 28..=60 {
+        m.step(&compiled, &clips, tick, 1.).unwrap();
+    }
+    let end_hash = crate::fingerprint(&m);
+    let mut restored: Machine = serde_json::from_str(&snapshot).unwrap();
+    for tick in 22..=60 {
+        if tick == 27 {
+            restored.params.insert("jump".into(), Param::Bool(true));
+        }
+        restored.step(&compiled, &clips, tick, 1.).unwrap();
+    }
+    assert_eq!(crate::fingerprint(&restored), end_hash);
+}

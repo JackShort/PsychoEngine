@@ -16,6 +16,8 @@ pub struct MatchCost {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Selection {
     pub mode: SearchMode,
+    #[serde(default, skip_serializing_if = "TransitionMode::is_default")]
+    pub transition_mode: TransitionMode,
     pub clip: String,
     pub kind: Gait,
     pub frame: usize,
@@ -507,6 +509,7 @@ impl MotionIndex {
         };
         Ok(Selection {
             mode: q.mode,
+            transition_mode: q.transition_mode,
             clip: b.name.into(),
             kind: b.clip.kind,
             frame: b.frame,

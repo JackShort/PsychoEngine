@@ -158,6 +158,8 @@ pub struct Rig {
     pub clips: Vec<Clip>,
     #[serde(default, skip_serializing_if = "MorphGroups::is_empty")]
     pub morphs: MorphGroups,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expressions: Vec<ExpressionRule>,
 }
 #[derive(Default, Debug)]
 pub struct Pose {
@@ -170,6 +172,7 @@ pub struct Pose {
     pub starts: Vec<usize>,
     pub morphs: MorphWeights,
     scratch_morphs: MorphWeights,
+    pub(super) inertial_cache: super::inertialize::InertialCache,
 }
 impl Rig {
     pub fn is_empty(&self) -> bool {
@@ -180,6 +183,7 @@ impl Rig {
     }
     pub fn validate(&self, keys: &[Key]) -> Result<(), String> {
         self.validate_morphs()?;
+        self.validate_expressions()?;
         if self.nodes.len() > MAX_NODES
             || self.skins.len() > MAX_NODES
             || self.clips.len() > 256
@@ -297,7 +301,7 @@ impl Rig {
         self.compose(out, 0);
         self.palette(out);
     }
-    fn locals(
+    pub(super) fn locals(
         &self,
         keys: &[Key],
         clip: Option<usize>,
@@ -333,7 +337,7 @@ impl Rig {
             }
         }
     }
-    fn compose(&self, out: &mut Pose, first: usize) {
+    pub(super) fn compose(&self, out: &mut Pose, first: usize) {
         out.world.truncate(first);
         for (node, local) in self.nodes[first..].iter().zip(&out.local[first..]) {
             let m = node
@@ -388,7 +392,7 @@ impl Rig {
         let fallback;
         let a = if let Some(a) = animation {
             a
-        } else if blend.active() {
+        } else if blend.active() || !self.expressions.is_empty() {
             fallback = crate::visual::Animation::default();
             &fallback
         } else {
@@ -455,6 +459,15 @@ impl Rig {
         }
         if graph.is_none() {
             append(clip, time, looping, weight, out, &mut stats);
+        }
+        // Apply single-pose velocity-preserving inertialization decay if active.
+        let inertial = a
+            .graph
+            .as_deref()
+            .and_then(|g| g.inertialize.as_deref())
+            .or(a.inertialize.as_deref());
+        if let Some(cut) = inertial {
+            self.apply_inertialize(keys, cut, speed, out, &mut stats);
         }
         for layer in &a.layers {
             if layer.weight <= 0. {
@@ -562,6 +575,7 @@ impl Rig {
                 stats.unresolved += 1
             }
         }
+        self.apply_expressions(out, a.expressions.as_deref(), &mut stats);
         blend.apply(&mut out.local, false);
         self.compose(out, 0);
         if blend.base {
@@ -571,7 +585,11 @@ impl Rig {
         if let Some(gait) = gait {
             self.plant(out, gait, model, &mut stats);
         }
-        if !a.look.is_empty() || !a.ik.is_empty() {
+        if !a.look.is_empty()
+            || !a.ik.is_empty()
+            || a.fbik.is_some()
+            || !a.constraints.is_empty()
+        {
             let inverse = model.inverse();
             for aim in &a.look {
                 if aim.weight <= 0. {
@@ -596,6 +614,12 @@ impl Rig {
                 } else {
                     stats.unresolved += 1
                 }
+            }
+            if let Some(fbik) = a.fbik.as_deref() {
+                self.solve_fbik(out, fbik, inverse, &mut stats);
+            }
+            if !a.constraints.is_empty() {
+                self.apply_constraints(out, &a.constraints, inverse, &mut stats);
             }
         }
         if blend.apply(&mut out.local, true) {
@@ -648,23 +672,26 @@ impl Rig {
             if order.get(next).is_some_and(|o| o.0 == i) {
                 let bone = &ragdoll.bones[order[next].1];
                 next += 1;
-                let local = &mut out.local[i];
-                let space = parent.to_scale_rotation_translation().1;
-                let target = space.conjugate() * frame * Quat::from_array(bone.rotation);
-                local.rotation = Quat::from_array(local.rotation)
-                    .slerp(target, weight)
-                    .normalize()
-                    .to_array();
-                if let Some(p) = bone.translation {
-                    let p = parent
-                        .inverse()
-                        .transform_point3(inverse.transform_point3(Vec3::from_array(p)));
-                    if p.is_finite() {
-                        local.translation =
-                            Vec3::from_array(local.translation).lerp(p, weight).to_array();
+                let bw = (weight * ragdoll.bone_weight(&bone.node)).clamp(0., 1.);
+                if bw > 0. {
+                    let local = &mut out.local[i];
+                    let space = parent.to_scale_rotation_translation().1;
+                    let target = space.conjugate() * frame * Quat::from_array(bone.rotation);
+                    local.rotation = Quat::from_array(local.rotation)
+                        .slerp(target, bw)
+                        .normalize()
+                        .to_array();
+                    if let Some(p) = bone.translation {
+                        let p = parent
+                            .inverse()
+                            .transform_point3(inverse.transform_point3(Vec3::from_array(p)));
+                        if p.is_finite() {
+                            local.translation =
+                                Vec3::from_array(local.translation).lerp(p, bw).to_array();
+                        }
                     }
+                    stats.ragdoll += 1;
                 }
-                stats.ragdoll += 1;
             }
             let m = node
                 .matrix
@@ -756,7 +783,7 @@ impl Rig {
 }
 
 impl Local {
-    fn mix(self, to: Self, w: f32) -> Self {
+    pub(super) fn mix(self, to: Self, w: f32) -> Self {
         let blend =
             |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), w).to_array();
         Self {
@@ -782,10 +809,14 @@ pub struct PoseStats {
     pub plants: usize,
     pub pelvis_drop: f32,
     pub morphs: usize,
+    pub expressions: usize,
     pub fades: usize,
     pub layers: usize,
     pub look: usize,
     pub ik: usize,
+    pub fbik: usize,
+    pub constraints: usize,
+    pub inertialized: usize,
     pub unresolved: usize,
     pub missing_clips: usize,
     /// Bones driven by a supplied physics pose.
@@ -799,6 +830,9 @@ impl Rig {
     pub fn compatible_rest(&self, next: &Self) -> Result<(), String> {
         if self.morphs != next.morphs {
             return Err("morph target names, nodes or rest weights changed".into());
+        }
+        if self.expressions != next.expressions {
+            return Err("expression rules changed".into());
         }
         if self.nodes.len() != next.nodes.len() || self.skins.len() != next.skins.len() {
             return Err(format!(

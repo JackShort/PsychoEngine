@@ -1038,3 +1038,184 @@ fn public_asset_import_converts_a_usdz_package() {
     assert_eq!(r["asset"]["format"], "model");
     assert_eq!(r["report"]["clips"].as_array().unwrap().len(), 1);
 }
+
+/// A face mesh with dense and sparse `BlendShape` targets, `normalOffsets`,
+/// an in-between target (`inbetweens:half` at weight 0.5), and animated
+/// `SkelAnimation.blendShapeWeights` (no skeleton required).
+const FACE_BLENDS: &str = r#"#usda 1.0
+(
+    endTimeCode = 24
+    metersPerUnit = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+def SkelRoot "HeadRoot" (
+    prepend apiSchemas = ["SkelBindingAPI"]
+)
+{
+    rel skel:animationSource = </HeadRoot/Talk>
+
+    def Mesh "Face" (
+        prepend apiSchemas = ["SkelBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        uniform token[] skel:blendShapes = ["smile", "blink"]
+        rel skel:blendShapeTargets = [</HeadRoot/Face/Smile>, </HeadRoot/Face/Blink>]
+
+        def BlendShape "Smile"
+        {
+            uniform vector3f[] offsets = [(0, 0, 0), (0, 0.5, 0), (0, 1.0, 0), (0, 0, 0)]
+            uniform vector3f[] normalOffsets = [(0, 0, 0), (0, 1, 0), (0, 1, 0), (0, 0, 0)]
+            point3f[] inbetweens:half = [(0, 0, 0), (0, 0.1, 0.2), (0, 0.2, 0.2), (0, 0, 0)] (
+                weight = 0.5
+            )
+        }
+
+        def BlendShape "Blink"
+        {
+            uniform int[] pointIndices = [2, 3]
+            uniform vector3f[] offsets = [(0, -0.4, 0), (0, -0.4, 0)]
+        }
+    }
+
+    def SkelAnimation "Talk"
+    {
+        uniform token[] blendShapes = ["smile", "blink"]
+        float[] blendShapeWeights.timeSamples = {
+            0: [0, 0],
+            24: [1, 0.5],
+        }
+    }
+}
+"#;
+
+#[test]
+fn blend_shapes_inbetweens_sparse_indices_and_animated_weights() {
+    let options = json!({"mergeStatic": false});
+    let package = convert("face.usda", FACE_BLENDS.as_bytes(), &options).unwrap();
+    assert!(!warned(&package, "Blend shapes are omitted"));
+    // Binary `.usdc` crate matches `.usda` identically.
+    let bin = convert("face.usdc", &binary(FACE_BLENDS), &options).unwrap();
+    same(&package, &bin);
+
+    let model = &package.imported.model;
+    let stream = fine(&package);
+    let face_node = model.rig.node_index("Face").unwrap();
+    let names: Vec<&str> = model.rig.morphs[&face_node]
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(names, ["smile:half", "smile", "blink"]);
+
+    // Verify cooked delta positions on the vertex at (1, 1, 0) (point 2).
+    let piece = model.pieces.iter().find(|p| p.node == Some(face_node)).unwrap();
+    let span = piece.morph.as_ref().expect("cooked morph span");
+    assert_eq!(span.scales.len(), 3);
+    let mut pose = Pose::default();
+    let eval_point2 = |seconds: f32, pose: &mut Pose| -> (Vec3, Vec<f32>) {
+        model
+            .rig
+            .sample(&package.imported.stream.keys, Some(0), seconds, false, pose);
+        let weights = pose.weights(Some(face_node)).to_vec();
+        let v_idx = (0..span.vertices as usize)
+            .find(|&i| {
+                let p = Vec3::from_array(stream.vertices[span.vertex as usize + i].pos);
+                p.abs_diff_eq(Vec3::new(1., 1., 0.), 1e-4)
+            })
+            .unwrap();
+        let mut pos = Vec3::from_array(stream.vertices[span.vertex as usize + v_idx].pos);
+        for (ti, &w) in weights.iter().enumerate() {
+            let delta = stream.deltas[span.first as usize + ti * span.vertices as usize + v_idx];
+            pos += delta.displacement(span.scales[ti]) * w;
+        }
+        (pos, weights)
+    };
+
+    // At t = 0: rest pose.
+    let (p0, w0) = eval_point2(0.0, &mut pose);
+    assert_eq!(w0, [0., 0., 0.]);
+    assert!(p0.abs_diff_eq(Vec3::new(1., 1., 0.), 1e-3), "{p0:?}");
+
+    // At t = 0.5 (exact inbetween threshold crossing smile=0.5, blink=0.25):
+    // smile:half = 1.0 (+(0, 0.2, 0.2)), smile = 0.0, blink = 0.25 (+(0, -0.1, 0)).
+    let (p_mid, w_mid) = eval_point2(0.5, &mut pose);
+    assert!(
+        (w_mid[0] - 1.0).abs() < 1e-4
+            && w_mid[1].abs() < 1e-4
+            && (w_mid[2] - 0.25).abs() < 1e-4,
+        "mid weights {w_mid:?}"
+    );
+    assert!(p_mid.abs_diff_eq(Vec3::new(1., 1.1, 0.2), 1e-3), "{p_mid:?}");
+
+    // At t = 0.75 (smile=0.75 => 0.5*half + 0.5*full, blink=0.375):
+    let (p_3q, w_3q) = eval_point2(0.75, &mut pose);
+    assert!(
+        (w_3q[0] - 0.5).abs() < 1e-4
+            && (w_3q[1] - 0.5).abs() < 1e-4
+            && (w_3q[2] - 0.375).abs() < 1e-4,
+        "3q weights {w_3q:?}"
+    );
+    assert!(
+        p_3q.abs_diff_eq(Vec3::new(1., 1.0 + 0.1 + 0.5 - 0.15, 0.1), 1e-3),
+        "{p_3q:?}"
+    );
+
+    // At t = 1.0 (smile=1.0 => full, blink=0.5 => -0.2):
+    let (p1, w1) = eval_point2(1.0, &mut pose);
+    assert!(
+        w1[0].abs() < 1e-4 && (w1[1] - 1.0).abs() < 1e-4 && (w1[2] - 0.5).abs() < 1e-4,
+        "end weights {w1:?}"
+    );
+    assert!(p1.abs_diff_eq(Vec3::new(1., 1.8, 0.0), 1e-3), "{p1:?}");
+
+    // settings.morphs = false disables blend shapes cleanly with a warning.
+    let off = convert(
+        "face.usda",
+        FACE_BLENDS.as_bytes(),
+        &json!({"mergeStatic": false, "morphs": false}),
+    )
+    .unwrap();
+    assert!(off.imported.model.rig.morphs.is_empty());
+    assert!(warned(&off, "Morphs disabled by settings"));
+
+    // Malformed BlendShape targets and weight counts are rejected cleanly.
+    for (from, to, reason) in [
+        (
+            "uniform int[] pointIndices = [2, 3]",
+            "uniform int[] pointIndices = [2, 99]",
+            "pointIndex outside the mesh",
+        ),
+        (
+            "uniform vector3f[] offsets = [(0, -0.4, 0), (0, -0.4, 0)]",
+            "uniform vector3f[] offsets = [(0, -0.4, 0)]",
+            "has 1 offsets, expected 2",
+        ),
+        (
+            "weight = 0.5",
+            "weight = 0",
+            "has an invalid weight",
+        ),
+        (
+            "24: [1, 0.5],",
+            "24: [1, 0.5, 0.2],",
+            "do not match its 2 blendShapes",
+        ),
+        (
+            "24: [1, 0.5],",
+            "24: [99, 0.5],",
+            "out-of-range blendShapeWeight",
+        ),
+    ] {
+        let bad = FACE_BLENDS.replace(from, to);
+        let err = message("face.usda", bad.as_bytes());
+        assert!(err.contains(reason), "{reason}: {err}");
+    }
+}
