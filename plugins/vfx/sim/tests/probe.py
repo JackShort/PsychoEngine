@@ -9,7 +9,7 @@ SDK = Path(os.environ["VFX_SDK"]).resolve() if os.environ.get("VFX_SDK") else RO
 if SDK != ROOT:
     import hashlib
     assert hashlib.sha256((SDK/"sdk.json").read_bytes()).hexdigest() == os.environ["VFX_SDK_SHA256"]
-sys.path.insert(0,str(SDK/"tests"))
+sys.path.insert(0,str(SDK/"tests/plugins"))
 from engine_fixture import fixture
 
 def key(s):

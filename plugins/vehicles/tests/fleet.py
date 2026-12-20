@@ -108,7 +108,7 @@ def record(p,report):
     assert resumed["digest"]==recording["digest"]
     print("Native",recording["digest"],flush=True)
     base=next(p.dist.rglob("world.json")).parent
-    output=subprocess.run(["node",SDK/"tests/trace.mjs",base,p.temp/"recording.json"],
+    output=subprocess.run(["node",SDK/"tests/plugins/trace.mjs",base,p.temp/"recording.json"],
         env=dict(p.env,TRACE=str(SDK/"target/debug/examples/trace"),CLIENT=str(base)),
         text=True,capture_output=True,timeout=300)
     assert output.returncode==0 and recording["digest"] in output.stdout,output.stderr[-1600:]

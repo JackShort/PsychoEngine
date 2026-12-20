@@ -1,5 +1,5 @@
 // Verify the offline report with no engine or HTTP server.
-import {openGPU} from "../../../tests/harness.mjs"
+import {openGPU} from "../../../tests/runtime/harness.mjs"
 import {strict as assert} from "node:assert"
 import {readFile} from "node:fs/promises"
 import {pathToFileURL} from "node:url"

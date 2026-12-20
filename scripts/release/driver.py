@@ -112,7 +112,7 @@ def tests(out):
     require(suite[:2]==["node","--test"],"Review the web test command")
     run(*suite)
     for test in ["cross_build","release_licenses","release_driver"]:
-        run(*PY,"tests/"+test+".py")
+        run(*PY,"tests/unit/"+test+".py")
     write(out/"checked.json",encode({"workspace":True,"web":suite[2:],"tests":["cross_build","release_licenses","release_driver"]}))
 
 def compile_targets(out, args, host):
@@ -133,7 +133,7 @@ def compile_targets(out, args, host):
             result = json.loads(read(*cmd))
             require(result["sha256"]==sha(binary) and result["triple"]==TRIPLES[target],
                     "Cross-build receipt and native file disagree")
-        info = json.loads(read(*PY,"tests/cross_build.py","--inspect",target,binary))
+        info = json.loads(read(*PY,"tests/unit/cross_build.py","--inspect",target,binary))
         info["ran"] = target == host
         if info["ran"]:
             require(json.loads(read(binary,"version"))["version"]==args.version,"Wrong native version")

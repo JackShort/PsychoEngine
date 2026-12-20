@@ -1,6 +1,6 @@
 // Independently rebuild the ordered strips and inspect all 2,048 GPU
 // neighbors and cumulative lengths, including unused rows after a drain.
-import {fixture} from "../../../tests/harness.mjs"
+import {fixture} from "../../../tests/runtime/harness.mjs"
 import {readFile,writeFile} from "node:fs/promises"
 import {createHash} from "node:crypto"
 import assert from "node:assert/strict"

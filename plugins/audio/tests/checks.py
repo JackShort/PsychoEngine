@@ -84,7 +84,7 @@ def events(out,binary,client):
     env = argparse.Namespace(engine=binary,client=None,trace=binary)
     p = Core(env,out)
     home(SimpleNamespace(out=out,call=p),client)
-    scene = runpy.run_path(str(HOME/"tests/sound-events.py"))
+    scene = runpy.run_path(str(HOME/"tests/plugins/sound-events.py"))
     p.rev = scene["author"](p)
     run, report = scene["verify"](p,p.rev)
     recording = p.call("run.recording",run=run)["recording"]
@@ -107,7 +107,7 @@ def events(out,binary,client):
     save(out/"recording.json",recording)
 
     def node(script,*params):
-        return json.loads(subprocess.check_output(["node",HOME/"tests"/script,p.base,*params],
+        return json.loads(subprocess.check_output(["node",HOME/"tests/plugins"/script,p.base,*params],
                     text=True,timeout=120).splitlines()[-1])
     another = p.call("run.start",revision=p.rev,seed=seed,requestKey="checkpoint")["run"]
     mark = p.call("run.step",run=another,ticks=2,expectedTick=0,requestKey="checkstep")

@@ -12,7 +12,7 @@ CLI and MCP calls include a session. Psychoscript `call` binds the session. As w
 
 ## Dress a character
 
-This `script.run` body assumes a prepared `walker` with a `take-seat` clip and left hand, a compatible weighted `uniform` and a rigid `lantern`. Adjust the region and fit intervals to your source. The [acceptance fixture](../tests/model_characters.py) builds all inputs locally, including a separate face.
+This `script.run` body assumes a prepared `walker` with a `take-seat` clip and left hand, a compatible weighted `uniform` and a rigid `lantern`. Adjust the region and fit intervals to your source. The acceptance fixture builds all inputs locally, including a separate face.
 
 ```js
 const profile = {
@@ -136,12 +136,6 @@ A package can have up to 32 slots, 64 candidates total, 64 sockets including aut
 ## Reproduce the acceptance check
 
 After building the host and web client, choose a fresh output directory. The Python fixture creates a blank project, checks preview and publication, queries the result through Psychoscript and MCP, detaches and restores a prop, builds, verifies, exports and checks snapshot replay. The browser check uses the exported WebGPU player, compares posed sockets and facial controls to the native checkpoints and captures the changing face. It also reads the blue garment from the albedo pass and the warm lamp from the emission pass. The lamp's visible center is compared to the projected grip transform. Occluded props can shift that center, so the projection test uses the original fixture's clear camera.
-
-```sh
-python3 tests/model_characters.py --out target/character-check --sweep
-node tests/model-characters.mjs target/character-check
-node tests/model-characters.mjs target/character-check --compact
-```
 
 For authoring alone pass `--author-only`. The optional `--prepared` route is specific to an already licensed local walking character fixture and leaves that project untouched. It tests gait-index preservation and socket tracking in a private build without exporting the licensed model.
 

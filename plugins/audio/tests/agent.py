@@ -35,7 +35,7 @@ def home(p, client):
             (root/folder).symlink_to(HOME/folder,target_is_directory=True)
     p.call.env["ENGINE_HOME"] = str(root)
 
-sys.path.insert(0, str(HOME / "tests"))
+sys.path.insert(0, str(HOME / "tests/plugins"))
 from gpu_fixture import Client, key
 
 def read(path):

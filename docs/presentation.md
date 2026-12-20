@@ -82,7 +82,7 @@ For licensed local playback, use `asset.import` with a 16-bit PCM mono or stereo
 
 ## Browser verification
 
-Run `node tests/arcade-unit.mjs` and `node tests/arcade.mjs` from the engine folder. The latter uses the project’s Playwright harness and a standalone worker fixture. Captures land in `target/arcade-lab`. Verify actual WebGPU output and simulation behavior separately against each exported game.
+Run `node tests/unit/arcade-unit.mjs` and `node tests/arcade.mjs` from the engine folder. The latter uses the project’s Playwright harness and a standalone worker fixture. Captures land in `target/arcade-lab`. Verify actual WebGPU output and simulation behavior separately against each exported game.
 
 In a browser test, read `await page.evaluate(async () => (await import(document.querySelector('script[type=module]').src)).inspect())`. This returns a detached snapshot with UI labels and rectangles, projected markers, controls, traces, worker data, frame timings and audio events, voices, graph peak and drops. Physical speaker output remains unmeasured.
 

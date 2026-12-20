@@ -6,7 +6,7 @@ import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 
 const [sdk,folder,profile='standard']=process.argv.slice(2)
-const {fixture}=await import(pathToFileURL(path.resolve(sdk,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.resolve(sdk,'tests/runtime/harness.mjs')))
 const read=async name=>JSON.parse(await readFile(path.join(folder,name+'.json')))
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
 const write=(name,data)=>writeFile(path.join(out,name+'.json'),JSON.stringify(data,null,2)+'\n')

@@ -146,10 +146,6 @@ let outgoing = mix(background, lit, transmission);
 
 Build the native engine and `world` example `trace` with the compiler enabled. Build the web player with `scripts/wasm.sh web`. Then run the following from the engine root in the configured browser environment.
 
-```sh
-python3 -B tests/atmosphere.py --engine target/release/engine --client target/client --browser
-```
-
 The public-tools test starts from a blank project. It inspects procedural radiance with all three integration budgets. A short Psychoscript sequence changes the sun and fog over reflective water. A constant field publisher supplies two typed cells, then withdraws its bytes. The test removes that provider and replays the original sequence. An invalid value, a competing provider and a missing grant exercise the rejection paths.
 
 Output lands in `target/atmosphere-proof` by default. Set `ATMOSPHERE_PROOF` to change the folder. `inspection.json` contains sky predictions, `runs.json` contains native state observations and replay results and the per-profile `report.json` files pair screenshots with actual HDR regions, probe coefficients, shadow coverage, shaft measurements and a continuous 21-frame crossing through mist. `view.diagnose` exposes `airVisibility` on the same visible surfaces as `shadow`. Use `view.buffer` to read linear `shadow`, `cloud`, `clearAir` and `coverage` components. The public API returns CPU observations without launching a browser when the test omits `--browser`.

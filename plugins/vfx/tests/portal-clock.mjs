@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {createRequire} from 'node:module'
 import {readFile,writeFile} from 'node:fs/promises'
 import {join,resolve} from 'node:path'
-import {fixture} from '../../../tests/harness.mjs'
+import {fixture} from '../../../tests/runtime/harness.mjs'
 
 const [dir]=process.argv.slice(2)
 const base=resolve(dir),motion=join(base,'motion')

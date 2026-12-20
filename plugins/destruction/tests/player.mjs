@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {join,resolve} from "node:path"
 import {pathToFileURL} from "node:url"
-const {serve,openGPU,observe}=await import(pathToFileURL(join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {serve,openGPU,observe}=await import(pathToFileURL(join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const dir=resolve(process.argv[2])
 const web=join(dir,"web"),out=join(dir,"player")
 const manifest=JSON.parse(await readFile(join(web,"manifest.json"),"utf8"))

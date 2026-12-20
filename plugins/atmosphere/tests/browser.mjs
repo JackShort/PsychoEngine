@@ -6,7 +6,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
 const folder=resolve(process.argv[2])
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex')
 const exists=file=>access(file).then(()=>true,()=>false)
 const results={}

@@ -1,6 +1,6 @@
 // Inspect real WebGPU storage and match committed states, including
 // repeated views, nonuniform presentation intervals, restore, and drain.
-import {fixture} from '../../../tests/harness.mjs'
+import {fixture} from '../../../tests/runtime/harness.mjs'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import {resolve,join} from 'node:path'
 import assert from 'node:assert/strict'

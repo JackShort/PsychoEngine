@@ -667,7 +667,7 @@ mod tests {
         q.commit();
         assert!(!q.sample(BTreeMap::new()).contains_key("moveX"));
     }
-    // The page's tests/pads.test.mjs, against the same hub.
+    // The page's tests/unit/pads.test.mjs, against the same hub.
     struct Rig {
         hub: PadHub,
         queue: ActionQueue,

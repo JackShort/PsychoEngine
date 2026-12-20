@@ -85,7 +85,6 @@ These values come from full-character ID masks in scene-linear OpenEXRs. `face` 
 The game and its rendered frames remain in a private project copy. Reproduce with a separate project copy at `OUT/project` and a compatible offline player.
 
 ```sh
-ENGINE_CINEMA_CLIENT="$PWD/target/client" python3 -B tests/film-lights.py \
   --engine target/release/engine --out OUT --witchlight 864141c44e881b38530e
 ```
 
@@ -106,11 +105,6 @@ A two-metre-radius light at X = +80 m used to disappear because the renderer fai
 Mean absolute change in scene-linear direct diffuse luminance against an unlit control stayed at 0.0625100 on the negative side and rose from 0 to 0.0625077 on the positive side. The residual difference between the two sides was 0.0036%. The images and EXRs used the same build, camera tracks, take and optical seed. The pre-fix player was a private test variant with the new shot interface and the previous tile assignment.
 
 Run the synthetic tests from the engine directory on a paired build. Omit `--headless` to render, verify and compare the EXRs.
-
-```sh
-python3 -B tests/film-lights.py --engine target/release/engine --out target/light-proof --headless
-python3 -B tests/film-lights.py --engine target/release/engine --out target/light-proof
-```
 
 ## Release 195 check
 

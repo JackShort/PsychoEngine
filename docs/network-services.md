@@ -57,11 +57,10 @@ A change supports up to 64 KiB, a provider document up to 4 MiB, an apply result
 
 ## Verification
 
-[The public integration test](../tests/network-services.mjs) ran release host 151c against temporary After Hours build `5fa58aa9842fb082eabb`. A write survived session renewal. Read-only access and a duplicate seat were rejected. Concurrent local processes committed two different device proposals based on version 1. One advanced to version 2, the other created a conflict. The test changed the current head, rejected a stale resolution, chose the incoming proposal against the latest head and verified version 4 after a replay. It checked the package before and after publication, fetched the actual manifest over local HTTP, and compared the final CLI and MCP reports. All 18 operation records were settled. Two simulated device IDs and independent local connections exercised conflict semantics. A second run on release host `e50390a2eb6b` reproduced the same delivery hash and all queue, lobby, save and conflict results. Both runs used local storage and loopback HTTP.
+The public integration test ran release host 151c against temporary After Hours build `5fa58aa9842fb082eabb`. A write survived session renewal. Read-only access and a duplicate seat were rejected. Concurrent local processes committed two different device proposals based on version 1. One advanced to version 2, the other created a conflict. The test changed the current head, rejected a stale resolution, chose the incoming proposal against the latest head and verified version 4 after a replay. It checked the package before and after publication, fetched the actual manifest over local HTTP, and compared the final CLI and MCP reports. All 18 operation records were settled. Two simulated device IDs and independent local connections exercised conflict semantics. A second run on release host `e50390a2eb6b` reproduced the same delivery hash and all queue, lobby, save and conflict results. Both runs used local storage and loopback HTTP.
 
 ```sh
 cargo test --offline -p engine --lib network::services
-NETWORK_SERVICE_REPORT=target/network-services.json node tests/network-services.mjs
 ```
 
 Set `NETWORK_SERVICE_PROJECT` and `NETWORK_SERVICE_BUILD` to point at an existing After Hours checkout and sealed build. With no overrides, the test creates a build in the example project. It uses a new service namespace and removes its own temporary delivery package when complete.

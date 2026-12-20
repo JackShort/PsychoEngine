@@ -4,7 +4,7 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 const [sdk,folder,mode='both'] = process.argv.slice(2)
-const {fixture}=await import(pathToFileURL(path.resolve(sdk,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.resolve(sdk,'tests/runtime/harness.mjs')))
 const read=async name=>JSON.parse(await readFile(path.join(folder,name+'.json')))
 const receipt=await read('author')
 const inputs=await read('inputs')

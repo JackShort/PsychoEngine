@@ -94,7 +94,6 @@ Measured with `sdk.invoke` on a 2.3 KiB section: `write` about 2,000 steps, `loa
 
 ```sh
 ./scripts/with-env cargo test --locked -p engine --lib kit::gameplay
-./scripts/with-env python3 tests/saves.py --browser
 ```
 
 The Rust tests install the kit on a blank project and cover rejected requests, the typed store schema, section migration, document checks, a save and load inside one run, a document carried into a second run, and replay by recording and by seeking. The Python check repeats the detached calls through `sdk.invoke`, plays the example route on the native and browser runners, and moves a document between two CLI runs. It needs `target/release/engine` and the WebAssembly player from `scripts/build.sh`. Omit `--browser` to skip the browser runner.

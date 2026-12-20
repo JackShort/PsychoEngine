@@ -117,7 +117,7 @@ def qualify(folder):
     p.call("workspace.sync",base=rev,requestKey="sync")
     dist=p.export(rev)
     base=next(dist.rglob("world.json")).parent
-    trace=subprocess.run(["node",SDK/"tests/trace.mjs",base,folder/"recording.json"],capture_output=True,
+    trace=subprocess.run(["node",SDK/"tests/plugins/trace.mjs",base,folder/"recording.json"],capture_output=True,
         text=True,timeout=150,env=dict(p.env,TRACE=str(SDK/"target/debug/examples/trace"),CLIENT=str(base)))
     assert trace.returncode==0 and rec["digest"] in trace.stdout,trace.stderr[-1100:]
     print(trace.stdout,flush=True)

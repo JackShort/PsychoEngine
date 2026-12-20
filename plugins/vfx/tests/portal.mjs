@@ -1,6 +1,6 @@
 // Exercise a sealed game with one continuing guest. Each comparison starts
 // from the same committed checkpoint, sends only input and waits 60 ticks.
-import {fixture} from '../../../tests/harness.mjs'
+import {fixture} from '../../../tests/runtime/harness.mjs'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import {resolve,join} from 'node:path'
 import {createHash} from 'node:crypto'

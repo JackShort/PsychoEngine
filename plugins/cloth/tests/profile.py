@@ -10,7 +10,7 @@ from pathlib import Path
 import os
 import subprocess
 
-KIT=Path(os.environ["ENGINE_HOME"])/"tests"
+KIT=Path(os.environ["ENGINE_HOME"])/"tests/plugins"
 PROJECTS=("demo","baked","muster","independent")
 MODES=("standard","compact")
 

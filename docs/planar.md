@@ -32,6 +32,4 @@ Use `ui.test` with `run` and `alpha` to query the camera center, ordered sprites
 
 ```sh
 python3 scripts/author.py tests/fixtures/plane.psy --out target/plane-example --browser
-python3 tests/plane.py target/plane-example --browser
-W=960 H=576 REPORT=target/plane-example node tests/plane.mjs
 ```

@@ -61,7 +61,6 @@ The [Psychoscript fixture](../tests/fixtures/levels_collision.psy) builds a blan
 ```sh
 cargo test -p world --features compiler --lib levels
 cargo build -p world --features compiler --example trace
-CELLS_COLLISION_REPORT=target/cells-collision-proof python3 -B tests/levels_collision.py --engine target/release/engine --client target/client --browser
 ```
 
 Use matching host and player builds. Omit `--browser` for the native and Node checks. Omit both `--client target/client` and `--browser` for native checks only. The test compares every ledger state from tick 0 through 240, restores snapshots around both activations and seeks the exported player. In Chromium, it holds the incoming scenery response at tick 120. Frames continue presenting while the actor stands against the wall on the neighboring deck. The test releases the response and checks both handoffs against the native run. A separate control disables collision with the same visual scenery and confirms that the ray no longer hits the wall and that the destination on the deck is off the walk mesh. `CELLS_COLLISION_REPORT` selects where to write `report.json` and the two browser captures, `waiting.png` and `home.png`.

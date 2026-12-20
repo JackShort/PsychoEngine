@@ -108,7 +108,6 @@ Build the CLI and browser player, then run the public integration check.
 cargo build -p engine --bin engine
 cargo build -p world --features compiler --example trace
 scripts/wasm.sh web
-python3 tests/levels.py --client target/client --browser
 ```
 
 The check authors this example in a temporary project through Psychoscript, CLI and MCP. It adds the [integer plugin](plugins.md), compares every native and Wasm state through 155 ticks and tests five Wasm refusals. Chromium plays the exported game with delayed and damaged responses. The check compares rendered pixels, verifies held and cancelled transitions, rolls back a failed restore, checks a saved camera and replays through the level cut. It also tests `runtime.capture`, browser routes and a pinned `view.diagnose` at tick 5. Omit `--browser` for the native and Wasm checks alone. Run `python3 -B tests/navigation_levels.py --client target/client` to cross while a navigation search is still pending. It checks the new floor elevation, stable handle, route ticket invalidation and replay of both searches.

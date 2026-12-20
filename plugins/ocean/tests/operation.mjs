@@ -6,7 +6,7 @@ import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 
 const [root,out]=process.argv.slice(2)
-const {initFixture,openGPU,serve}=await import(pathToFileURL(join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {initFixture,openGPU,serve}=await import(pathToFileURL(join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const {scenarios,points}=JSON.parse(await readFile(join(out,'native.json')))
 const sdk=process.env.ENGINE_HOME
 const hash=x=>createHash('sha256').update(x).digest("hex")

@@ -111,11 +111,8 @@ Present times are medians of three readings. One surface image is 16,588,800 byt
 ```sh
 cargo test --locked -p world grading
 cargo test --locked -p player --lib output
-node --test tests/support.test.mjs
+node --test tests/unit/support.test.mjs
 python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
-node tests/hdr-output.mjs target/grade-study
-python3 tests/hdr_output.py target/grade-study
-node tests/settings-output.mjs
 ```
 
 The Rust tests cover the transform below and above each knee, gamma and contrast in HDR, the choice of mode, the display range, and decoding a read-back surface. The support test covers the stored choice and the display range a page sends. `tests/settings-output.mjs` checks the battle page's settings choice. `tests/hdr-output.mjs` writes `hdr/summary.json` and `hdr/display.json` to the fixture folder. `tests/hdr_output.py` reads `display.json` and writes `hdr/prediction.json`.

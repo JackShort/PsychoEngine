@@ -60,9 +60,4 @@ Declare `maxDisplacementMm` from 1 through 1,000,000. Pick a conservative radius
 
 Run with fresh, separate output directories. The GPU checks need a WebGPU browser. All inputs are original, generated test geometry.
 
-```sh
-python3 -B tests/gpu-deformation.py target/vertex-probe --engine ./engine --browser
-python3 -B tests/gpu-vertex-lod.py target/vertex-detail --engine ./engine --browser
-```
-
-[The executable example](../tests/gpu-deformation.py) includes a complete manifest and WGSL. It moves a culled placement six metres, compares a CPU control, checks both shader inputs and diagnostic outputs, and removes the plugin. [The detail example](../tests/gpu-vertex-lod.py) cooks a separate pair of world-space ranges from the public geometry tables. [The film test](../tests/film_deformation.py) independently decodes the exported EXR passes at 24 and 60 fps.
+The executable example includes a complete manifest and WGSL. It moves a culled placement six metres, compares a CPU control, checks both shader inputs and diagnostic outputs, and removes the plugin. The detail example cooks a separate pair of world-space ranges from the public geometry tables. The film test independently decodes the exported EXR passes at 24 and 60 fps.

@@ -277,8 +277,8 @@ This approach favors repeatability for local tests. Long histories increase reco
 | Independent worlds and ownership | The pilot and systems operator ran separate copies of Periastron build `2717501c74fa07d693db`. Both inspected the same seat assignments. The pilot's speculative tick 1 included `moveX = 900` in fixed-point controls. The field was absent on the authority. |
 | Prediction and reconciliation | The pilot's first input was delayed nine transport ticks. The native client recorded four corrections and a maximum position error of 0.538 m. Both clients matched the server at confirmed tick 16 before any injected fault. |
 | Earliest committed difference | [The Psychoscript check](../examples/programs/network-check.psy) shifted one private replica by 0.125 m at tick 18. The engine identified system `presentation`, entity `flight`, component `Transform`, field `translation.x` and pointer `/play/poses/flight/translation/0`. The repaired mismatch remained inspectable. All three worlds agreed again at tick 28, including the command and event ledgers. Repeating the same requests reproduced the result. |
-| Late arrival and interpolation | [The independent diagnostics check](../tests/network-diagnostics.mjs) used build `8073bb80a8873e974601`. One mismatch occurred at tick 5 and was observed first. Another occurred at tick 3 and arrived at tick 11. Comparison correctly chose tick 3. Both clients converged at tick 20. The measured midpoint of a remote pose was within 0.00000003 m of the arithmetic midpoint. |
-| Seeded impairment and traffic | [The 600-tick test](../tests/network-traffic.mjs) applied three ticks of latency, two of jitter and 15% loss in both directions. Browser clients submitted 34 and 25 actions. Their simulated links dropped 48 and 35 state packets. Clients recorded 54 and 47 corrections with zero full-recording fallbacks during ordinary checkpoint repairs. Both reached the same server digest and recording. |
+| Late arrival and interpolation | The independent diagnostics check used build `8073bb80a8873e974601`. One mismatch occurred at tick 5 and was observed first. Another occurred at tick 3 and arrived at tick 11. Comparison correctly chose tick 3. Both clients converged at tick 20. The measured midpoint of a remote pose was within 0.00000003 m of the arithmetic midpoint. |
+| Seeded impairment and traffic | The 600-tick test applied three ticks of latency, two of jitter and 15% loss in both directions. Browser clients submitted 34 and 25 actions. Their simulated links dropped 48 and 35 state packets. Clients recorded 54 and 47 corrections with zero full-recording fallbacks during ordinary checkpoint repairs. Both reached the same server digest and recording. |
 | Browser replicas | Two independent Chromium 147.0.7727.15 contexts lost and retried one reply, recovered after a 186-tick gap and matched at tick 346. Repeated sync delivered no duplicate events. Their verified recording drove a three-frame film preview. |
 | Army seats | Four independent browser clients controlled Four Banners build `e56d81e897269b7c99b7`. One reconnected with generation 2. Five orders were confirmed through tick 48 with matching recording integrity. The read-only peer view retained the full scene. |
 
@@ -286,7 +286,7 @@ The reported traffic separates simulated packet sizes from actual HTTP applicati
 
 ### Exported multiplayer games
 
-On December 16, 2026, the [public game test](../tests/network-games.mjs) ran the same [Psychoscript launch program](../examples/programs/network-game.psy) for five projects. It used the CLI and the direct MCP `network_verify` tool, loaded each resulting package in independent Chromium 147.0.7727.15 contexts and played through the shipped controls. The host was release 148. Each sealed source included the Web146 player.
+On December 16, 2026, the public game test ran the same [Psychoscript launch program](../examples/programs/network-game.psy) for five projects. It used the CLI and the direct MCP `network_verify` tool, loaded each resulting package in independent Chromium 147.0.7727.15 contexts and played through the shipped controls. The host was release 148. Each sealed source included the Web146 player.
 
 | Game and build | Browser result |
 | --- | --- |
@@ -300,15 +300,9 @@ All 13 clients converged with zero committed mismatches and zero duplicate audio
 
 A separate native transport trial confirmed two inputs through tick 25. Repeated input, disconnect and rejoin requests returned their original receipts. Reconnection invalidated the previous invitation. Across 24 local TCP exchanges the client sent 7,293 JSON bytes and received 30,521 bytes. Wall time from request setup to connection end measured 0.736 ms median and 2.945 ms at the 95th percentile. These local observations do not predict internet latency.
 
-The game tests also exposed a pre-existing single-player HUD defect. An absolutely positioned text sibling of a top-level screen occupied the viewport. The interface now measures that text at its intrinsic size. The [single-player regression](../tests/network-caption.mjs) loaded a fresh, separate After Hours build `5fa58aa9842fb082eabb` using Web150. It delivered the same synthetic audio event twice through the ordinary mixer. One caption appeared in a 136 × 33 box inside the game's 800 × 454 viewport. Earlier sealed games retain their earlier UI runtime until rebuilt. The opt-in network player renders its own accessible caption region.
+The game tests also exposed a pre-existing single-player HUD defect. An absolutely positioned text sibling of a top-level screen occupied the viewport. The interface now measures that text at its intrinsic size. The single-player regression loaded a fresh, separate After Hours build `5fa58aa9842fb082eabb` using Web150. It delivered the same synthetic audio event twice through the ordinary mixer. One caption appeared in a 136 × 33 box inside the game's 800 × 454 viewport. Earlier sealed games retain their earlier UI runtime until rebuilt. The opt-in network player renders its own accessible caption region.
 
 Run the following from the engine root. The first check needs Node only. Pass `--source` to additionally compare the network shell with the captured revision. The live test accepts `NETWORK_BUILD`, `NETWORK_SECOND_BUILD`, `NETWORK_BATTLE_BUILD`, `NETWORK_QUEST_BUILD` and `NETWORK_HORROR_BUILD` to pin the five builds in table order. With no overrides, it builds current projects. The test removes only its own temporary packages.
-
-```sh
-node tests/network-games-record.mjs
-NETWORK_GAMES_REPORT=target/network-games/report.json node tests/network-games.mjs --all --morale
-node tests/network-caption.mjs "$AFTER_HOURS_BUILD"
-```
 
 ### Broader scope and remaining work
 
@@ -325,9 +319,8 @@ node tests/network-caption.mjs "$AFTER_HOURS_BUILD"
 | Independent single-player and network exports | Verified locally | Five standalone games omit the network runtime. The optional browser packages reuse their cooked assets, interface and audio. Local multiplayer requires a separate active host. No public service or host credential ships in a game. |
 | Optional services | Verified with [local adapters](network-services.md) | Identity labels, occupied lobby seats, scores, verified content delivery, a persistent queue and divergent saves from two local device IDs are covered. Public identity, cloud infrastructure, distributed trust and external recording delivery remain unavailable. |
 
-Use `node tests/network-record.mjs` to check the recorded results using Node alone. The [public integration suite](../tests/network.mjs) covers the CLI, Psychoscript, MCP and browser peer protocol. Run the CPU subset with no flags. For the full local test, use a compatible game build and browser player.
+Use `node tests/network-record.mjs` to check the recorded results using Node alone. The public integration suite covers the CLI, Psychoscript, MCP and browser peer protocol. Run the CPU subset with no flags. For the full local test, use a compatible game build and browser player.
 
 ```sh
 NETWORK_REPORT=target/network-check.json \
-  node tests/network.mjs --render --realtime --battle-peers --traffic
 ```

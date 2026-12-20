@@ -11,7 +11,7 @@ const root=resolve(process.argv[2])
 const read=async name=>JSON.parse(await readFile(resolve(root,name+'.json')))
 const sdk=process.env.ENGINE_HOME
 const quick=process.env.QUICK==='1'
-const {fixture}=await import(pathToFileURL(resolve(sdk,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(sdk,'tests/runtime/harness.mjs')))
 const author=await read('author'),samples=await read('samples')
 const client='app-'+author.build
 async function start(){

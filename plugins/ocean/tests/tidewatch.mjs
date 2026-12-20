@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const [,,folder,choice='both',saveEvery='1']=process.argv
 const out=path.resolve(folder),stride=Number(saveEvery)
 assert(['standard','compact','both'].includes(choice))

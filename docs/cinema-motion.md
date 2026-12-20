@@ -49,7 +49,7 @@ Rendering a stabilized shot requires a player with `filmStabilizationVersion()`.
 
 ## Reproducible camera study
 
-The [CLI fixture](../tests/film-motion.py) makes a new project with a dial, asymmetric hands and one gold marker. A seven-frame hold moves the lens 18 cm along a horizontal rail 3 m above the dial. A separate take follows a moving sphere forward and backward. The fixture uses the public Psychoscript example, short-form direction, a version 1 sequence, the offline WebGPU renderer, headless inspection and native and in-browser stereo.
+The CLI fixture makes a new project with a dial, asymmetric hands and one gold marker. A seven-frame hold moves the lens 18 cm along a horizontal rail 3 m above the dial. A separate take follows a moving sphere forward and backward. The fixture uses the public Psychoscript example, short-form direction, a version 1 sequence, the offline WebGPU renderer, headless inspection and native and in-browser stereo.
 
 | Legacy shutter at frame 2 | Transport at frame 2 |
 | --- | --- |
@@ -71,10 +71,6 @@ The centre of the moving camera was measured with a zero-lumen fixture so that t
 At 1280 × 800 and 8 × 2 samples, rendering frames 2–3 and then seeking directly to frame 3 produced byte-identical PNG, beauty EXR, motion and object ID passes using 128-row and 41-row readback stripes. The small and large versions passed pose comparison. On the same local device, omitting stabilization retained every frame digest, listener hash and all 14,000 stereo PCM frames from release 195. An older renderer correctly rejected a stabilized request. These measurements apply to this sequence and renderer pair.
 
 Run with a matching built engine, web player and muted Chromium harness. Use an isolated output directory.
-
-```sh
-python3 -B tests/film-motion.py --engine target/release/engine --out target/motion-check
-```
 
 For a backward comparison, first run with the older matching binary, client and engine home plus `--baseline-only`. Use the same output directory with the new engine home, host and `ENGINE_CINEMA_CLIENT`. Add `--legacy-player PATH` to check the rejection. Use `--headless` to check the contracts and listener calculations without requesting a GPU render.
 

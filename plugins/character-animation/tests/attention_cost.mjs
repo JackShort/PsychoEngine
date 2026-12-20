@@ -84,7 +84,7 @@ function measure(){
 }
 let result,host
 if(browser){
-  const tools=await import(pathToFileURL(join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+  const tools=await import(pathToFileURL(join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
   const server=await tools.serve(info[0].app,{fixture:true})
   const instance=await tools.openGPU()
   try{

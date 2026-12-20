@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {join} from "node:path"
 import {pathToFileURL} from "node:url"
-const {serve,openGPU,observe}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/harness.mjs")))
+const {serve,openGPU,observe}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/runtime/harness.mjs")))
 const [root,profile]=process.argv.slice(2)
 const folder=join(root,"launch",profile)
 await mkdir(folder,{recursive:true})

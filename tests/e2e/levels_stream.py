@@ -1,0 +1,150 @@
+"""A generated streamed world of 4,096 cells through the public agent tools.
+
+The hero walks to a cell 26 cells away that is unloaded when the goal is
+set. No script requests a level. The run is checked for continuous travel,
+measured per tick, exported, replayed under WebAssembly and optionally
+played in a browser with far ground and stand-ins.
+"""
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import sys as _sys; _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
+from engine_fixture import fixture, ROOT
+
+SIZE = 32
+WIDTH = 64
+GOAL = [24, 0, 9]
+
+SCRIPT = """return {step(f){
+  const h=f.actors.hero,p=h.translation,nav=h.navigation,s=f.level.stream
+  const state={cell:s.focus,live:s.live.length,pending:s.pending.length,rebases:s.rebases,changes:s.changes,
+    origin:s.origin,status:nav?nav.status:'none',long:nav&&nav.longRange?nav.longRange.status:'none'}
+  return {camera:{eye:[p[0]-9,p[1]+6.5,p[2]+11],target:[p[0],p[1]+1,p[2]],fov:55},
+    actors:{hero:{navigate:{to:[4,0,-3],cell:%s,speed:14,acceptance:0.4}}},state,ui:state}
+}}""" % json.dumps(GOAL)
+
+
+def author(project):
+    c = project.call
+    half = WIDTH // 2
+    extent = {"min": [-half, 0, -half], "max": [half - 1, 0, half - 1]}
+    stamps = [
+        {"id": "crate", "prefab": "crate", "count": 3, "seed": 4, "margin": 2, "spacing": 3, "yaw": True, "skipInitial": True},
+        {"id": "pillar", "prefab": "pillar", "count": 1, "chance": 0.35, "seed": 7, "margin": 4, "skipInitial": True},
+        {"id": "cart", "prefab": "cart", "count": 1, "chance": 0.12, "seed": 8, "margin": 3},
+    ]
+    cells = {"size": SIZE, "origins": {"start": [0, 0, 0]}, "focus": "hero",
+             "terrain": {"segments": 16, "seed": 9, "relief": 1.2, "ridges": 10},
+             "stream": {"extent": extent, "assign": True, "stamps": stamps,
+                        "budget": {"maxLive": 25, "loadsPerTick": 4, "maxEntities": 4096, "maxParked": 64},
+                        "far": {"cells": 24, "standins": 2048}}}
+    play = {"state": {}, "physics": {"gravity": [0, -9.81, 0]},
+            "navigation": {"bounds": [-16, -16, 16, 16], "cell": 1, "expansionsPerTick": 4096}}
+
+    def solid(half, color, y, body=True):
+        out = {"Transform": {"translation": [0, y, 0]},
+               "Visual": {"kind": "box", "size": [2 * v for v in half], "color": color}}
+        if body:
+            out["Body"] = {"kind": "static", "shape": {"type": "box", "halfExtents": half}}
+        return out
+    ops = [
+        {"op": "game.set", "field": "play", "value": play},
+        {"op": "game.set", "field": "tickLimit", "value": 20000},
+        {"op": "terrain.configure", "value": {"form": "flat", "water": "dry"}},
+        {"op": "set", "entity": "camera", "component": "Transform", "field": "translation", "value": [-9, 7, 11]},
+        {"op": "set", "entity": "camera", "component": "Camera", "field": "target", "value": [0, 1, 0]},
+        {"op": "create", "id": "hero", "at": [0, 0.9, 0], "components": {
+            "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}},
+            "Driver": {}, "Visual": {"kind": "capsule", "size": [0.6, 1.8, 0.6], "color": "#E04A2F"}}},
+        {"op": "create", "id": "well", "at": [6, 0.5, -5], "components": {
+            "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [1, 0.5, 1]}},
+            "Visual": {"kind": "cylinder", "size": [2, 1, 2], "color": "#7A7F88"}}},
+        {"op": "prefab.define", "prefab": "crate", "components": solid([0.6, 0.6, 0.6], "#A0703C", 0.6)},
+        {"op": "prefab.define", "prefab": "pillar", "components": solid([0.8, 4, 0.8], "#D8D2C4", 4)},
+        {"op": "prefab.define", "prefab": "cart", "components": {**solid([0.6, 0.5, 1.1], "#2F7FC8", 0.5, False), "Driver": {}}},
+        {"op": "script.set", "id": "game", "source": SCRIPT},
+        {"op": "level.configure", "value": {"version": 1, "initial": "start", "shared": ["camera", "hero"],
+                                             "references": ["hero"], "scenes": {"start": {}}, "cells": cells}},
+    ]
+    rev = c("scene.patch", base=c("session.attach")["revision"], ops=ops, requestKey="atlas")["revision"]
+    started = time.perf_counter()
+    layout = c("level.inspect")
+    inspectMs = (time.perf_counter() - started) * 1000
+    assert layout["stream"] and layout["cells"] == WIDTH * WIDTH, layout["cells"]
+    opening = layout["opening"]
+    assert {r["name"] for r in opening["live"]} >= {"start"}
+    assert all(r["reason"] in ("near", "retained") for r in opening["live"])
+    page = c("level.inspect", limit=5)
+    assert page["catalog"]["total"] == WIDTH * WIDTH and page["catalog"]["truncated"]
+    far = c("level.inspect", id="c%d_0_%d" % tuple(GOAL[::2]), at=[0, 0, 0])
+    assert far["entities"] >= 3 and far["live"]["live"]
+    members = c("level.members", id="c%d_0_%d" % tuple(GOAL[::2]))
+    assert all(r["stamped"] for r in members["rows"])
+    return rev, {"cells": layout["cells"], "opening": len(opening["live"]), "inspectMs": round(inspectMs, 1)}
+
+
+def simulate(project, rev):
+    c = project.call
+    run = c("run.start", revision=rev, seat=0, requestKey="start")["run"]
+    tick, samples, seen = 0, [], set()
+    while tick < 6000:
+        started = time.perf_counter()
+        c("run.step", run=run, expectedTick=tick, ticks=300, requestKey="go%d" % tick)
+        elapsed = time.perf_counter() - started
+        tick += 300
+        play = c("play.inspect", run=run)
+        s = play["state"]
+        stream = play["level"]["stream"]
+        seen.add(s["cell"])
+        # Each engine call replays the saved recording before it steps, so
+        # it simulates every tick so far.
+        samples.append({"tick": tick, "callMs": round(elapsed * 1000), "msPerSimulatedTick": round(elapsed * 1000 / tick, 3), "cell": s["cell"],
+                        "live": s["live"], "pending": s["pending"], "rebases": s["rebases"],
+                        "status": s["status"], "long": s["long"], "parked": len(stream["parked"])})
+        assert play["level"]["id"] == "start"
+        if s["status"] == "arrived":
+            break
+    final = samples[-1]
+    assert final["status"] == "arrived", samples
+    assert final["cell"] == "c%d_0_%d" % tuple(GOAL[::2])
+    assert len(seen) >= 12 and final["rebases"] >= 10, (seen, final)
+    cost = [v["msPerSimulatedTick"] for v in samples[3:]]
+    return run, {"ticks": tick, "cellsSeen": len(seen), "rebases": final["rebases"], "samples": samples,
+                 "msPerSimulatedTick": {"max": max(cost), "mean": round(sum(cost) / len(cost), 3)}}
+
+
+def exercise(project, graphical):
+    rev, authored = author(project)
+    run, travel = simulate(project, rev)
+    report = dict(authored=authored, travel=travel)
+    out = Path(os.environ.get("STREAM_REPORT", project.temp / "evidence"))
+    out.mkdir(parents=True, exist_ok=True)
+    if project.client:
+        project.export(rev)
+        index = json.loads((project.base / "levels.json").read_text())["stream"]
+        assert index["cells"] == WIDTH * WIDTH and len(index["pages"]) == (WIDTH // 16) ** 2
+        packages = list((project.base / "stream" / "cells").glob("*.json"))
+        pages = list((project.base / "stream" / "pages").glob("*.json"))
+        assert len(packages) == WIDTH * WIDTH and len(pages) == len(index["pages"])
+        report["packages"] = {"cells": len(packages), "pages": len(pages),
+                              "cellBytes": sum(p.stat().st_size for p in packages),
+                              "pageBytes": sum(p.stat().st_size for p in pages)}
+        report["ledger"] = project.compare(run)
+    if os.environ.get("STREAM_DIST"):
+        shutil.copytree(project.dist, os.environ["STREAM_DIST"], dirs_exist_ok=True)
+    if graphical:
+        proc = subprocess.run(["node", ROOT / "tests" / "levels_stream_browser.mjs", project.dist, out],
+                              env=project.env, text=True, capture_output=True, cwd=ROOT, timeout=600)
+        assert not proc.returncode, (proc.stdout[-1200:], proc.stderr[-4000:])
+        report["player"] = json.loads(proc.stdout.strip().splitlines()[-1])
+    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+if __name__ == "__main__":
+    with fixture("stream") as (game, browser):
+        print(json.dumps(exercise(game, browser), indent=2))

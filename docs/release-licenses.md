@@ -10,7 +10,7 @@ Run these commands in the engine workspace with Python 3.9 or newer, the matchin
 python3 -B scripts/release_licenses.py --target aarch64-apple-darwin target/local-release/licenses
 python3 -B scripts/release_licenses.py --verify --target aarch64-apple-darwin target/local-release/licenses
 python3 -B scripts/release_licenses.py --verify --strict target/local-release/licenses
-python3 -B tests/release_licenses.py --matrix
+python3 -B tests/unit/release_licenses.py --matrix
 ```
 
 The default assembly target is the native Rust host. Use the release triple for cross builds. Supported release targets are `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu`. All include `wasm32-unknown-unknown`. Verification uses the recorded target by default. Pass an explicit target to check the intended archive.
@@ -123,7 +123,7 @@ Unsupported cases, including absent declarations or missing toolchain notices, r
 
 ### Native linkage
 
-Supply the platform-specific JSON inspection of the final executable in the format emitted by `tests/cross_build.py --inspect`. The collector checks the architecture, byte count, digest, platform label and format. The candidate inventory must match the Cargo lock, Rust toolchain and its standard-library notice hashes. Review the actual linker inputs separately.
+Supply the platform-specific JSON inspection of the final executable in the format emitted by `tests/unit/cross_build.py --inspect`. The collector checks the architecture, byte count, digest, platform label and format. The candidate inventory must match the Cargo lock, Rust toolchain and its standard-library notice hashes. Review the actual linker inputs separately.
 
 For a fresh Linux or Windows link, set `PSYCHOENGINE_LINK_EVIDENCE_DIR` to an absolute private path with no existing target subdirectory. The cross-build driver repeats the final link with a linker map and extraction trace. It requires a byte-identical executable and records hashes in `match.json`. A cached binary skips the linker. Compare the recorded digest to the extracted executable before relying on any map. Keep maps, command logs, assessments, local paths and private review files outside the release.
 

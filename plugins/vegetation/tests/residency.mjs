@@ -2,7 +2,7 @@ import {readFile,writeFile} from 'node:fs/promises'
 import {pathToFileURL} from 'node:url'
 import path from 'node:path'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const site=path.resolve(process.argv[2])
 const book=JSON.parse(await readFile(site+"/species.json"))
 const oak=book.specimens.find(x=>x.variant===0&&x.age===1)

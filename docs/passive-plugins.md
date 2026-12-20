@@ -6,7 +6,7 @@ A scripted game keeps its `game.play` host. A game driven by an existing control
 
 Call `plugin.inspect` and read `mode`. It reports `available` before a controller has any plugins, `passive` when a controller has an extension host and `scripted` for an ordinary scripted scene. With a simulation-v2 guest installed, call `plugin.subjects`. Its filters are `type` (`authored` or `controller`), `kind`, `entity`, `source` and `plugin`. Page with `limit` and `cursor`. An authored scene root uses its entity ID. A controller row includes a stable entity ID and numeric ABI key, source, part, asset, type, kind, object tag and optional partner ID. An empty asset means the logical actor has no authenticated rig.
 
-This Psychoscript program assumes a guest named `observe` with a component named `Track`. The [public example](../tests/plugin-subjects.py) creates the guest and runs both kinds of controller.
+This Psychoscript program assumes a guest named `observe` with a component named `Track`. The public example creates the guest and runs both kinds of controller.
 
 ```js
 const bindings = {}
@@ -40,7 +40,6 @@ Installing, updating and removing packages uses [normal package operations](plug
 
 ```sh
 cargo build --locked -p world --example trace
-python3 -B tests/plugin-subjects.py --engine target/release/engine --client target/client
 ```
 
-The two fixtures step through a duel with 24 controller actors and a walking scene with one. They check input, prior and current roots, publication, restore, a late guest failure, removal and a return to the original project tree. With `--client` the test also exports each game and compares every native ledger state with WebAssembly. [Guest source](../tests/fixtures/subjects.rs) · [Roster example](../tests/plugin_ensemble.py)
+The two fixtures step through a duel with 24 controller actors and a walking scene with one. They check input, prior and current roots, publication, restore, a late guest failure, removal and a return to the original project tree. With `--client` the test also exports each game and compares every native ledger state with WebAssembly. [Guest source](../tests/fixtures/subjects.rs) · Roster example

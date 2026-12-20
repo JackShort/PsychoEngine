@@ -4,7 +4,7 @@ import path from "node:path"
 import {readFile,writeFile} from "node:fs/promises"
 import {pathToFileURL} from "node:url"
 import {cpus,platform,release} from "node:os"
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const folder=path.resolve(process.argv[2]), dest=path.join(folder,"cost-controls")
 const cases=["bare","idle","garments","flags","sparse","muster","independent","demo","baked"]
 const observed=JSON.parse(await readFile(path.join(folder,"measurements.json")))

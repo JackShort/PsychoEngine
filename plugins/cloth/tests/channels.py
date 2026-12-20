@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import sys
 
-sys.path.insert(0,str(Path(os.environ["ENGINE_HOME"])/"tests"))
+sys.path.insert(0,str(Path(os.environ["ENGINE_HOME"])/"tests/plugins"))
 from film_deformation import read_exr
 
 WIDTH,HEIGHT=560,350

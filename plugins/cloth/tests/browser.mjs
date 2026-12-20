@@ -6,7 +6,7 @@ import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {pathToFileURL} from "node:url"
 
 const {fixture,serve,openGPU,observe}=await import(
-    pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+    pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const dir=path.resolve(process.argv[2])
 const input=async name=>JSON.parse(await readFile(path.join(dir,name+".json")))
 const write=async (name,data)=>writeFile(path.join(dir,name+".json"),JSON.stringify(data,null,2)+"\n")

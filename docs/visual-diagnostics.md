@@ -140,7 +140,7 @@ Use a matching browser player and CLI build. The browser harness needs Node, Pla
 ```sh
 cargo test --locked -p engine diagnostics
 cargo test --locked -p player --test diagnostics
-python3 tests/visual_diagnostics.py --engine target/debug/engine --out target/inspection-check
+python3 tests/plugins/visual_diagnostics.py --engine target/debug/engine --out target/inspection-check
 ```
 
 The test authors and animates a skinned character behind a foreground screen in a new blank project. It verifies the occluder and projected denominator with raw depth and ID samples, audits joint positions and navigation, checks an authored ground gap, tests mismatched ticks, and compares the retained state and camera before and after capture. It exercises MCP pixel reads and a Psychoscript light study with passing and deliberately failing material references. Review `proof.json`, `sheet.png` and `lights.png` in the chosen output directory. These are private test outputs and stay outside the exported game.

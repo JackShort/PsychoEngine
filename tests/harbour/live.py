@@ -212,7 +212,7 @@ if __name__ == "__main__":
         out = job / "live"
     if not a.prepare:
         result = proof(p, build, out)
-        subprocess.run(["node", "tests/standalone.mjs", p.root / "dist/web"],
+        subprocess.run(["node", "tests/plugins/standalone.mjs", p.root / "dist/web"],
                        cwd=gb.sdk_root(p.binary), env=p.env, timeout=150, check=True)
         gb.write(out / "live.json", dict(result, standalone=True))
         print("Verified live instance and standalone export", build)

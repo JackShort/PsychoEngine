@@ -149,11 +149,11 @@ def main():
         portable=data("portable")
         recipient=portable/"recipient"
         for key,report,script in [("lit","effect",HERE/"standalone.mjs"),
-                                  ("base","restored",sdk/"tests/particles.mjs")]:
+                                  ("base","restored",sdk/"tests/plugins/particles.mjs")]:
             run(key,["node",script],W="1000",H="640",REPORT=str(recipient/report),FRAMES=str(portable/key))
         if (recipient/"effect/author.json").exists():
             export=json.loads((recipient/"effect/author.json").read_bytes())["export"]
-            run("loss",["node",sdk/"tests/shipping.mjs",export,portable/"loss.json",portable/"recovered.png"])
+            run("loss",["node",sdk/"tests/plugins/shipping.mjs",export,portable/"loss.json",portable/"recovered.png"])
         run("film",[sys.executable,"-B",HERE/"portal-film.py",data("portal"),"--engine",entry])
         run("clocks",["node",HERE/"portal-clock.mjs",data("portal")])
     if args.phase in ("all","report") and not failures:

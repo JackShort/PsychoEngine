@@ -1,0 +1,261 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
+import {gameControls, mount} from '../../web/embed.mjs'
+
+const build = '0123456789abcdef0123'
+const manifest = {build, schema: 1, kind: 'local-webgpu', files: {'runtime.mjs': {path: 'app-' + build + '/runtime.mjs'}}}
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('direct and worker Game controls share the ABI and preserve rejected input', async () => {
+  const calls = []
+  const game = {
+    describe_params: () => '{"params":{"fuse":"float"}}',
+    set_param(name, json) {
+      if (name !== 'fuse') throw Error('unknown parameter')
+      calls.push([name, json])
+      return 81
+    },
+    set_param_preview(name, json) { calls.push(['preview',name,json]) },
+    clear_param_preview(name) { calls.push(['clear',name]) },
+    trigger(name, json) { calls.push([name, json]); return 82 }
+  }
+  const control = gameControls(game)
+  assert.equal((await control.describeParams()).params.fuse,'float')
+  assert.equal(await control.setParam('fuse',0.125),81)
+  await assert.rejects(control.setParam('fuse', NaN), /finite/)
+  await assert.rejects(control.setParam('fuse', undefined), /JSON/)
+  await assert.rejects(control.setParam('other',1), /unknown parameter/)
+  await assert.rejects(gameControls({}).describeParams(), /does not support/)
+  assert.equal(await control.trigger('flash'),82)
+  assert.deepEqual(calls, [['fuse','0.125'], ['flash','null']])
+  await control.setParamPreview('fuse',0.6)
+  await control.clearParamPreview('fuse')
+  await control.clearParamPreview()
+  assert.deepEqual(calls.slice(-3), [['preview','fuse','0.6'],['clear','fuse'],['clear','']])
+
+  const runtime = await readFile(new URL('../../web/runtime.mjs', import.meta.url),'utf8')
+  const source = [
+    'const self={},messages=[],postMessage=d=>messages.push(d)',
+    runtime.replace("'./embed.mjs'",JSON.stringify(new URL('../../web/embed.mjs',import.meta.url).href)),
+    'export async function request(game,data){g=game;self.onmessage({data});await work;return messages.pop()}'
+  ].join('\n')
+  const {request} = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
+  const ask=(method,...args)=>request(game,{op:'embed',id:4,method,args})
+  assert.deepEqual(await ask('setParam','fuse',0.4), {type:'embedResult',id:4,value:81})
+  assert.match((await ask('constructor')).error,/Unsupported/)
+  assert.match((await ask('setParam','other',2)).error,/unknown parameter/)
+  assert.equal((await ask('setParamPreview','fuse',0.8)).type, 'embedResult')
+  assert.deepEqual(calls.at(-1), ['preview','fuse','0.8'])
+  assert.equal((await ask('clearParamPreview')).error, undefined)
+  assert.deepEqual(calls.at(-1), ['clear',''])
+  assert.equal((await ask('trigger','flash',{n:1})).value,82)
+  assert.deepEqual(calls.at(-1), ['flash','{"n":1}'])
+  assert.match((await ask('sequence',{op:'status'})).error,/sequence_status/)
+})
+
+test('sequence requests call the corresponding Wasm exports with typed arguments', async () => {
+  // Only record the ABI calls. Timing and interpolation belong to Wasm.
+  const calls=[]
+  const api=gameControls(new Proxy({}, {get:(_,method)=>(...args)=>{
+    calls.push([method,...args])
+    return '{"native":true}'
+  }}))
+  const doc={version:1,shots:[{id:'opening',range:[0,24]}]}
+  for(const request of [
+    {op:'load',sequence:doc},{op:'play'},{op:'pause'},{op:'status'},
+    {op:'seek',frame:2.5},{op:'seek',seconds:.25},{op:'speed',rate:-1},
+    {op:'loop',looping:true},{op:'step',seconds:.5},{op:'clear'}
+  ])assert.deepEqual(await api.sequence(request),{native:true})
+  assert.deepEqual(calls,[
+    ['load_sequence',JSON.stringify(doc)],['sequence_play'],['sequence_pause'],['sequence_status'],
+    ['sequence_seek_frame',2.5],['sequence_seek',.25],['sequence_set_speed',-1],
+    ['sequence_set_looping',true],['sequence_step',.5],['sequence_clear'],['sequence_status']
+  ])
+  await assert.rejects(api.sequence({op:'seek',frame:1,seconds:.2}),/exactly one/)
+  await assert.rejects(api.sequence({op:'seek'}),/exactly one/)
+  await assert.rejects(api.sequence({op:'step',seconds:NaN}),/finite/)
+  await assert.rejects(api.sequence({op:'loop',looping:1}),/boolean/)
+  await assert.rejects(api.sequence({op:'reset'}),/Unknown/)
+})
+
+test('worker draws native samples, advances only one clock, and emits crossed cues once', async () => {
+  const runtime=await readFile(new URL('../../web/runtime.mjs', import.meta.url),'utf8')
+  const source=[
+    'const self={},messages=[],postMessage=data=>messages.push(data)',
+    runtime,
+    'export {syncSequence,messages,render}',
+    'export function setup(game,draw){',
+    '  g=game; renderer={draw,matrix:()=>new Float32Array(16),cpu:()=>[],frame_number:()=>1}',
+    '  source={game:{play:true}};width=320;height=180;scale=1',
+    '  wasm={memory:{buffer:new ArrayBuffer(0)}}',
+    '}'
+  ].join('\n')
+  const worker=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))
+  const sample={alpha:.25,seconds:3.2,frame:76.8,shot:'opening',camera:{fov:45},
+    lighting:{fog:.02},cues:[{cue:'impact'}],markers:[],triggers:[]}
+  const calls=[], draws=[]
+  const status={loaded:true,playing:false,sample}
+  worker.setup({
+    sequence_step:dt=>calls.push(['step',dt]),sequence_status:()=>JSON.stringify(status),
+    advance_profiled:n=>calls.push(['advance',n]),ended:()=>false,tick:()=>1,
+    positions:()=>new Float32Array(),hud:()=>'{"play":true}',events:()=>'[]'
+  },(_,raw)=>{draws.push(JSON.parse(raw));return true})
+  const frame=(speed=1)=>worker.render({sequence:1,camera:{fov:90},time:99,menu:true,
+    speed,elapsed:.125,width:320,height:180,scale:1,deferDetail:true})
+  worker.syncSequence('load',status)
+  await frame()
+  assert.equal(draws[0].fov,45)
+  assert.equal(draws[0].seconds,3.2)
+  assert.equal(draws[0].alpha,.25)
+  assert.equal(draws[0].fog,.02)
+  worker.syncSequence('play',{...status,playing:true})
+  await frame(0)
+  assert.deepEqual(calls,[])
+  await frame(2)
+  await frame()
+  assert.deepEqual(calls,[['step',.25]])
+  const events=worker.messages.filter(d=>d.type==='sequence')
+  assert.equal(events.length,1)
+  assert.equal(events[0].finished,true)
+  assert.deepEqual(events[0].cues,sample.cues)
+  worker.syncSequence('clear',{loaded:false})
+  await frame()
+  assert.equal(draws.at(-1).fov,90)
+  assert.deepEqual(calls.at(-1),['advance',7])
+})
+
+function browser(t) {
+  const callbacks = new Map()
+  const log = []
+  let worker, observer, key = 0
+  const host = {clientWidth:400, clientHeight:225,append(canvas){this.child=canvas}}
+  const globals = {
+    document: {baseURI:'https://local.test/',createElement(){
+      return {style:{},transferControlToOffscreen(){return {}},remove(){delete host.child}}
+    }},
+    fetch: async url => {
+      assert.equal(url.href, 'https://local.test/game/manifest.json')
+      return {ok:true,json:async()=>manifest}
+    },
+    Worker: class {
+      constructor(url) { worker=this; this.url=url }
+      postMessage(data) { log.push(data) }
+      terminate() { this.closed=true }
+    },
+    devicePixelRatio:2,
+    ResizeObserver: class {
+      constructor(cb) { observer=this; this.notify=cb }
+      observe(el) { assert.equal(el,host) }
+      disconnect() { this.closed=true }
+    },
+    requestAnimationFrame(cb) { callbacks.set(++key,cb);return key },
+    cancelAnimationFrame(id) { callbacks.delete(id) }
+  }
+  for (const [name,value] of Object.entries(globals)) {
+    const saved = Object.getOwnPropertyDescriptor(globalThis,name)
+    Object.defineProperty(globalThis,name,{configurable:true,value})
+    t.after(()=>saved ? Object.defineProperty(globalThis,name,saved) : delete globalThis[name])
+  }
+  return {
+    host,log,callbacks,
+    get worker(){return worker},get observer(){return observer},
+    send(type,fields={}) { worker.onmessage({data:{type,...fields}}) },
+    draw(time=10) {
+      assert.equal(callbacks.size,1)
+      const [id,cb] = callbacks.entries().next().value
+      callbacks.delete(id)
+      cb(time)
+      return log.at(-1)
+    }
+  }
+}
+
+test('rendered readiness, bounded frame queue, quality, resize, device recovery and teardown', async t => {
+  const b=browser(t)
+  const lost=[]
+  const player=mount(b.host,{url:'/game',readyWhen:'detail',speed:0,onDeviceLost:e=>lost.push(e.tick)})
+  t.after(()=>player.destroy())
+  let ready=false
+  player.ready.then(()=>{ready=true})
+  await settle()
+  assert.equal(b.worker.url.href,'https://local.test/game/app-'+build+'/runtime.mjs')
+  assert.equal(b.log[0].width,800)
+  assert.equal(b.log[0].quality,'standard')
+  b.send('ready',{embed:1,build,device:'gpu'})
+  assert.equal(b.draw().speed,0)
+  assert.equal(b.callbacks.size,0)
+  b.send('skip')
+  b.draw()
+  b.send('frame',{frame:1,detail:false})
+  await settle()
+  assert.equal(ready,false)
+  b.draw()
+  b.send('frame',{frame:2,detail:true,tick:0})
+  assert.deepEqual(await player.ready,{build,device:'gpu',quality:'standard',frame:2,tick:0})
+  const quality=player.setQuality('compact')
+  await settle()
+  const {id}=b.log.at(-1)
+  b.send('recovered',{quality:'compact',id})
+  assert.equal(await quality,'compact')
+  await assert.rejects(player.setQuality('ultra'),/compact/)
+  assert.equal(player.resize(1000,500).width,1366)
+  b.observer.notify()
+  assert.equal(b.draw().height,683)
+  b.send('recovering',{tick:7})
+  assert.deepEqual(lost,[7])
+  assert.equal(b.callbacks.size,0)
+  b.send('recovered',{quality:'compact'})
+  player.resize()
+  b.host.clientWidth=350
+  b.observer.notify()
+  player.setSpeed(1)
+  const frame=b.draw(3000)
+  assert.equal(frame.width,700)
+  assert.equal(frame.speed,1)
+  assert.equal(frame.elapsed,0)
+  player.setActive(false)
+  b.send('frame')
+  assert.equal(b.callbacks.size,0)
+  player.setActive(true)
+  const a=player.setParam('fuse',0.2), c=player.trigger('flash')
+  await settle()
+  const [first,second]=b.log.slice(-2)
+  assert.deepEqual(first.args,['fuse',0.2])
+  assert.equal(second.method,'trigger')
+  b.send('embedResult',{id:second.id,value:512})
+  b.send('embedResult',{id:first.id,error:'unbound'})
+  assert.equal(await c,512)
+  await assert.rejects(a,/unbound/)
+  const unresolved=player.sequence({op:'status'})
+  await settle()
+  player.destroy()
+  player.destroy()
+  await assert.rejects(unresolved,/destroyed/)
+  await assert.rejects(player.describeParams(),/destroyed/)
+  assert.ok(b.worker.closed && b.observer.closed)
+  assert.equal(b.callbacks.size,0)
+  assert.equal(b.host.child,undefined)
+})
+
+test('cancellation while fetching, fatal worker error, and remounting', async t => {
+  const b=browser(t)
+  const canceled=mount(b.host,{url:'/game'})
+  canceled.destroy()
+  await assert.rejects(canceled.ready,/destroyed/)
+  assert.equal(b.worker,undefined)
+  const fail=mount(b.host,{url:'/game'})
+  await settle()
+  b.send('error',{reason:'device_lost'})
+  await assert.rejects(fail.ready,/device_lost/)
+  assert.ok(b.worker.closed && b.observer.closed)
+  assert.equal(b.host.child,undefined)
+  const next=mount(b.host,{url:'/game'})
+  await settle()
+  b.send('ready',{build})
+  b.draw()
+  b.send('frame',{tick:1,frame:1})
+  await next.ready
+  await assert.rejects(next.describeParams(),/does not support/)
+  next.destroy()
+})

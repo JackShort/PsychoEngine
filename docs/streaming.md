@@ -102,7 +102,7 @@ Measured on the development machine with a release build. The world is 64 × 64 
 
 A live-set change rebuilds the whole region: stage, physics and the joined navigation layer. This costs about 1 ms per live cell and dominates the tick budget during travel. Warm workers keep tile bakes off the tick.
 
-The agent test's 4,096-cell world (`tests/levels_stream.py`) gives these figures:
+The agent test's 4,096-cell world (`tests/e2e/levels_stream.py`) gives these figures:
 
 | Quantity | Value |
 | --- | --- |
@@ -122,12 +122,12 @@ Each engine call replays the saved recording before it steps, so a call's wall t
 ```sh
 ./scripts/with-env cargo test --locked -p world --features compiler --lib levels::stream
 ./scripts/with-env cargo test --locked -p world --features compiler --lib levels
-python3 -B tests/levels_stream.py --engine target/release/engine --client target/client
-./scripts/with-env python3 -B tests/desktop_stream.py --engine target/release/engine --client target/client
-CHROMIUM=/usr/bin/chromium python3 -B tests/levels_stream.py --engine target/release/engine --client target/client --browser
+python3 -B tests/e2e/levels_stream.py --engine target/release/engine --client target/client
+./scripts/with-env python3 -B tests/e2e/desktop_stream.py --engine target/release/engine --client target/client
+CHROMIUM=/usr/bin/chromium python3 -B tests/e2e/levels_stream.py --engine target/release/engine --client target/client --browser
 ./scripts/with-env cargo test --release --locked -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
 ```
 
 The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p world --features compiler --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it and replays the recording natively and under WebAssembly. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
 
-`tests/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).
+`tests/e2e/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).

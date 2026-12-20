@@ -55,41 +55,41 @@ run_headless() {
   ./scripts/build.sh
 
   echo "==> [headless] reference recipe & schema check"
-  ./scripts/with-env python3 -B tests/reference.py
+  ./scripts/with-env python3 -B tests/e2e/reference.py
 
   echo "==> [headless] daemon socket CLI + MCP acceptance (native)"
-  ./scripts/with-env python3 -B tests/agent.py --socket
+  ./scripts/with-env python3 -B tests/e2e/agent.py --socket
 
   echo "==> [headless] SDK native acceptance"
   sdk_dir=$(mktemp -d "$ROOT/target/sdk-headless-XXXXXX")
   trap 'rm -rf "$sdk_dir"' EXIT INT TERM
-  ./scripts/with-env python3 -B tests/sdk.py --native --folder "$sdk_dir"
+  ./scripts/with-env python3 -B tests/e2e/sdk.py --native --folder "$sdk_dir"
   rm -rf "$sdk_dir"
   trap - EXIT INT TERM
 
   if [ -d "$ROOT/target/demo" ]; then
     echo "==> [headless] Native <-> Wasm parity check"
-    ./scripts/with-env node tests/parity.mjs target/demo
+    ./scripts/with-env node tests/e2e/parity.mjs target/demo
   fi
 }
 
 run_gpu() {
   echo "==> [gpu] daemon socket CLI + MCP + browser acceptance"
-  ./scripts/with-env python3 -B tests/agent.py --socket --browser
+  ./scripts/with-env python3 -B tests/e2e/agent.py --socket --browser
 
   echo "==> [gpu] live play/edit Playwright + WebGPU test"
-  ./scripts/with-env node --test tests/live-play-edit.test.mjs
+  ./scripts/with-env node --test tests/e2e/live-play-edit.test.mjs
 
   echo "==> [gpu] SDK browser acceptance"
   sdk_dir=$(mktemp -d "$ROOT/target/sdk-gpu-XXXXXX")
   trap 'rm -rf "$sdk_dir"' EXIT INT TERM
-  ./scripts/with-env python3 -B tests/sdk.py --folder "$sdk_dir"
+  ./scripts/with-env python3 -B tests/e2e/sdk.py --folder "$sdk_dir"
   rm -rf "$sdk_dir"
   trap - EXIT INT TERM
 
   if [ -d "$ROOT/target/play" ]; then
     echo "==> [gpu] browser smoke test"
-    ./scripts/with-env node tests/browser.mjs
+    ./scripts/with-env node tests/plugins/browser.mjs
   fi
 }
 

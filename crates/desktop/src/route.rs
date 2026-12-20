@@ -1,5 +1,5 @@
 //! Headless route playback for parity checks. This is the trial that
-//! `tests/measure.mjs` runs in a browser, on the sealed files of the same
+//! `tests/runtime/measure.mjs` runs in a browser, on the sealed files of the same
 //! build, through the same `player::Game` the window uses.
 use crate::bundle::{self, Bundle, Res};
 use serde_json::{Value, json};

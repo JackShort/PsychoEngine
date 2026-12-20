@@ -29,7 +29,7 @@ The read-only response reports a total volume of 1/3 m³, centroid `[0.5,0.5,0]`
 
 The automatic mass frame uses one uniform density. Each part contributes in proportion to its volume. Parallel-axis terms preserve the distances between parts and the chosen pivot. An assembly with dense ballast or a hollow shell can supply its own [principal moments and frame](mass-frames.md). Buoyancy checks each part’s centroid against the water footprint, clips the part to its local surface plane and weights the result by its volume share. Hydrology also applies forces at the submerged centroids. The default flat-water model uses just the aggregate submerged fraction.
 
-The [public fixture](../tests/compound.py) checks a pair of one-metre cubes at local x = ±3 m. The pivot at x = 53 m lies on dry ground. One cube sits half submerged in a basin at x = 50 m and the other is dry. A quarter of the total volume is submerged, so `buoyancy:4` balances gravity. With terrain collision disabled to isolate the water force, the frame stayed at y = 0 through tick 140. An identical dry control at x = 65 m fell 26.70 m.
+The public fixture checks a pair of one-metre cubes at local x = ±3 m. The pivot at x = 53 m lies on dry ground. One cube sits half submerged in a basin at x = 50 m and the other is dry. A quarter of the total volume is submerged, so `buoyancy:4` balances gravity. With terrain collision disabled to isolate the water force, the frame stayed at y = 0 through tick 140. An identical dry control at x = 65 m fell 26.70 m.
 
 ## Bounds and contact policy
 
@@ -99,11 +99,11 @@ int32_t read_parts(uint32_t id, uint32_t ranges[16][4]) {
 }
 ```
 
-The [C11 test](../tests/compound-c11.py) fetches the public header over MCP, compiles this reader to WebAssembly, installs it and compares the returned words against the `geometry.compound` report. Run `python3 -B tests/compound-c11.py --engine target/release/engine` with a Wasm-capable Clang and either `wasm-ld` or the linker included with Rust. Development host 201 returned all three ranges exactly.
+The C11 test fetches the public header over MCP, compiles this reader to WebAssembly, installs it and compares the returned words against the `geometry.compound` report. Run `python3 -B tests/compound-c11.py --engine target/release/engine` with a Wasm-capable Clang and either `wasm-ld` or the linker included with Rust. Development host 201 returned all three ranges exactly.
 
 In a cast with `scene.query`, set `Query.shape = COMPOUND` and `Query.ignore` to a component-bound compound body. The query borrows that geometry at the proposed pose and excludes its source from hits. Target bodies need no such binding.
 
-This guest checks the topology of three eight-vertex solids, then sweeps the assembly past the centre sphere to the sphere under the right post. The `prePhysics` system changes the mass from 5 to 6 kg on tick 3, preserving automatic inertia. The `measure` query reads the committed result. See [the executable fixture](../tests/compound.py) for component bindings, grants, imports and method definitions.
+This guest checks the topology of three eight-vertex solids, then sweeps the assembly past the centre sphere to the sphere under the right post. The `prePhysics` system changes the mass from 5 to 6 kg on tick 3, preserving automatic inertia. The `measure` query reads the committed result. See the executable fixture for component bindings, grants, imports and method definitions.
 
 ```rust
 #![no_std]
@@ -157,7 +157,7 @@ Native 201 and web 200 passed all 11 state checks through tick 140, with 10 rest
 
 ## Release two bodies that share a seam
 
-The [release test](../tests/compound-release.py) pairs two L-shaped solids on a stepped seam. Each starts as a separate, awake dynamic body with zero gravity and continuous collision detection enabled. One solid is rotated 180° in the other’s local XY plane. Both are then turned about world Y. Their bounding boxes intersect and their interiors remain disjoint. The test repeats the arrangement at 0.01×, 1× and 10×, giving overall widths of 4 cm, 4 m and 40 m.
+The release test pairs two L-shaped solids on a stepped seam. Each starts as a separate, awake dynamic body with zero gravity and continuous collision detection enabled. One solid is rotated 180° in the other’s local XY plane. Both are then turned about world Y. Their bounding boxes intersect and their interiors remain disjoint. The test repeats the arrangement at 0.01×, 1× and 10×, giving overall widths of 4 cm, 4 m and 40 m.
 
 Run `python3 -B tests/compound-release.py --engine target/release/engine --client target/client --browser`. In the 201 and 200 run, all three pairs registered contact on tick 1 and remained stationary through tick 12. The metre-scale control using enclosing boxes shifted 0.394 m per body. Equal and opposite central impulses on tick 13 sent the assemblies apart. The largest position error at tick 60 was below 0.052 mm. Reversing the velocities on tick 61 produced a new contact and a positive impact impulse for every pair on tick 108. All nine state checks and eight restore continuations matched in Node and Chromium through tick 120.
 
@@ -166,7 +166,6 @@ Run `python3 -B tests/compound-release.py --engine target/release/engine --clien
 Use two matching-platform native release executables. Replace the first path below with the earlier build.
 
 ```sh
-python3 -B tests/physics-legacy.py --baseline /path/to/earlier/engine \
     --engine target/release/engine --pairs 12 --mixed
 ```
 

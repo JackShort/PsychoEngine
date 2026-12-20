@@ -6,7 +6,7 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import {pathToFileURL} from 'node:url'
 import path from 'node:path'
 
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const dir=path.resolve(process.argv[2])
 const load=async key=>JSON.parse(await readFile(path.join(dir,key+'.json')))
 const receipt=await load('preview'),input=await load('inputs'),collection=await load('collection')

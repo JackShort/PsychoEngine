@@ -119,7 +119,6 @@ Measured with `sdk.invoke` on the example catalog: `notify` about 730 steps, `ex
 
 ```sh
 ./scripts/with-env cargo test --locked -p engine --lib kit::gameplay
-./scripts/with-env python3 tests/quests.py --browser
 ```
 
 The Rust tests cover prerequisites, stage hand-over, capped counts, optional and failure objectives, repeat runs, abandonment, the time limit, journal rows, the typed-state schema, catalog faults, rejected sections, and a save slot restoring quests inside a run that then replays by recording and by seeking. The Python check runs 24 commands through `sdk.invoke`, then replays the same series in a sealed build on the native and browser runners and compares the final state, the restored slot and every event count. It needs `target/release/engine` and the WebAssembly player from `scripts/build.sh`.

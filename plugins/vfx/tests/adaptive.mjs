@@ -1,6 +1,6 @@
 // Read back the actual published GPU flags, opacity and IDs and compare
 // to same-tick PS observations. Restore an earlier checkpoint across tiers.
-import {fixture} from "../../../tests/harness.mjs"
+import {fixture} from "../../../tests/runtime/harness.mjs"
 import {readFile,writeFile} from "node:fs/promises"
 import {createHash} from "node:crypto"
 import assert from "node:assert/strict"

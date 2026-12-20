@@ -3,7 +3,7 @@
 import path from 'node:path'
 import {measure} from './metrics.mjs'
 import {pathToFileURL} from 'node:url'
-const {exercise}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/device.mjs')).href)
+const {exercise}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/plugins/device.mjs')).href)
 const text=(s,id)=>s.ui.semantics.find(n=>n.id===id)?.name
 const read=(s,id)=>parseFloat(text(s,id))
 await exercise(async({capture,click,phase,wait,tick,key,down,up,check,inspect,page,reload})=>{

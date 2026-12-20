@@ -40,9 +40,8 @@ Use an Apple Silicon Mac for this paired fixture. Run the native and Wasm builds
 
 ```sh
 python3 -B scripts/release/trial.py target/previous
-python3 -B tests/release_fixture.py target/test-releases target/previous target/release/engine target/client
-python3 -B tests/distribution.py prepare target/test-releases "$CACHE" target/install-proof --previous 0.1.0-rc.1
-python3 -B tests/distribution.py browser target/test-releases "$CACHE" target/install-proof --previous 0.1.0-rc.1
+python3 -B tests/e2e/distribution.py prepare target/test-releases "$CACHE" target/install-proof --previous 0.1.0-rc.1
+python3 -B tests/e2e/distribution.py browser target/test-releases "$CACHE" target/install-proof --previous 0.1.0-rc.1
 ```
 
 The tests create an empty home, initialize MCP, create a blank game, verify the source registry, grant Phase and Ocean, confirm MCP reports the new tools, sample a wave, build a small interactive scene through Psychoscript, simulate it and export a standalone game. The browser check sends real input, compares the presented frame and simulation tick, rolls back while the game is running, attaches to the same instance, then tests the standalone export for development endpoints. It uses managed Node, Playwright and Chrome from the selected cache. Keep any session IDs, development captures and machine paths in the local proof folder.

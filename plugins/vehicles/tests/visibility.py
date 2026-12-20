@@ -3,7 +3,7 @@ from pathlib import Path
 import os,sys
 root=Path(__file__).resolve().parents[1]
 stock=root
-sys.path.insert(0,str(stock/'tests'))
+sys.path.insert(0,str(stock/'tests/plugins'))
 from showcase import with_libraries,resolve,install,guestbuild as gb
 source="""
 const play=(await call("project.inspect")).game.play

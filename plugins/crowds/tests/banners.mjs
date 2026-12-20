@@ -4,7 +4,7 @@ import os from "node:os"
 import {resolve} from "node:path"
 import {pathToFileURL} from "node:url"
 import assert from "node:assert/strict"
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const dir=resolve(process.argv[2])
 const read=name=>JSON.parse(fs.readFileSync(resolve(dir,name+".json")))
 const report=read("native"),rec=read("recording")

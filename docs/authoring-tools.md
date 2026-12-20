@@ -6,7 +6,7 @@ A package can ship a **pure Wasm tool** that reads explicitly selected data, val
 
 Interactive `script.run` and queued `script.submit` resolve the same installed methods, release bytes and private library for a given actor, service root and state directory. A job stores its submitting namespace with the revision and grants. Use `plugin.package.list` and `plugin.tools` in the program, then pass the locked SHA-256 to `plugin.cook`. The job can use its installed packages without reading a checkout outside its project. The service still restricts new path-based operations in the job to that project. A different actor or service root has its own cache.
 
-[The worker test](../tests/worker_namespace.py) checks both root configurations, job retries, library lookup and path access. Jobs queued before namespace recording continue to use their original project-scoped resolution.
+The worker test checks both root configurations, job retries, library lookup and path access. Jobs queued before namespace recording continue to use their original project-scoped resolution.
 
 ## Package contract
 

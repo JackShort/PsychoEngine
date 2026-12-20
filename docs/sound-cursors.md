@@ -76,10 +76,6 @@ Films schedule only the playing intervals in the replay. Each shot enters at the
 
 ## Reproduction
 
-```sh
-python3 -B tests/sound-cursors.py target/clock-proof --browser --long --film
-```
-
 Use a fresh output directory. The test authorizes an original, generated 30-second WAV with 72 timed bursts and no external media. It exercises the public CLI, an SDK behavior and a direct rules module, a restricted Wasm guest, simultaneous graph and WAV sources, checkpoint restoration, rewind and the sealed browser player. The muted browser checks exact guest bytes against the independent native snapshot and measures rendered PCM against the source timing.
 
 ## Measured result

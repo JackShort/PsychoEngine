@@ -41,8 +41,4 @@ The [Psychoscript recipe](../examples/programs/camera-arm.psy) converts a clean,
 
 For a regression test, use a [real gameplay recording](gameplay-recording.md) with an obstructed camera in one continuous shot. Open the session containing its sealed build, then run this test using that same state directory.
 
-```sh
-python3 -B tests/camera_arm.py PATH_TO_CLI SESSION_ID TAKE_DIRECTORY
-```
-
 The test checks the take's timeline digest and build pin, exact preservation of the pivot and sight direction, rate limits, a deliberately impossible minimum, and rejected malformed input. It requires a track with at least one hit and a feasible correction. Mixed camera modes should be separated before planning.

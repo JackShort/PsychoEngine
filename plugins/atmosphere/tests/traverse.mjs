@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {pathToFileURL} from 'node:url'
 import path from 'node:path'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const W=896,H=504,FPS=24,count=144
 const hex=v=>Buffer.from(v.toString(16).padStart(Math.ceil(v.toString(16).length/2)*2,'0'),'hex')
 const cat=(...args)=>Buffer.concat(args)

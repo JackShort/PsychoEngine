@@ -90,11 +90,10 @@ A single guest invocation may read up to 65,536 navigation rows in pages of 128,
 From the engine checkout with a matched CLI and browser player, Rust's wasm32 target, the browser harness and a fresh output directory, run the following commands.
 
 ```sh
-python3 -B tests/extensions_header.py
-python3 -B tests/controllers.py target/controllers --browser
+python3 -B tests/unit/extensions_header.py
 ```
 
-The [CLI fixture](../tests/controllers.py) retrieves the public SDK, compiles a [standalone guest](../tests/fixtures/controllers.rs), installs it in a blank project and exports a sealed build. The [browser comparison](../tests/controllers.mjs) loads the exported player and checks both the committed game digest and the guest's published bytes. No external service is used.
+The CLI fixture retrieves the public SDK, compiles a [standalone guest](../tests/fixtures/controllers.rs), installs it in a blank project and exports a sealed build. The browser comparison loads the exported player and checks both the committed game digest and the guest's published bytes. No external service is used.
 
 On release pair 175 the fixture moved 256 kinematic bodies in alternating 32- and 64-member pages. It checked two profiles, two 128-cell live pages, 1,840 directed edges and a moving door. The wider profile could not use that aperture. The guest's static and live revisions matched the public navigation query. The first actor's reported displacement, grounded state, support and hits matched Psychoscript through collision and release. The native test exercised 39 refusals including two plugins attempting a combined 257 moves and a competing scripted route. Chromium matched 16 native digest checks and 13 guest packets, including restoration and rewind.
 

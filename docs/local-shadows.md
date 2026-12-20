@@ -62,7 +62,7 @@ The [actor fixture](../tests/fixtures/local-actor.psy) walks the original walkin
 
 ### Plugin layers
 
-[GPU extensions](extension-gpu.md#read-scene-lighting) keep their interface: the same twelve matrices, four-bit layer slots for the first 64 lamps and a depth array of fixed layers. Each frame in which a face changes, the renderer copies the most important valid faces into those layers, nearest texel. It copies only while an extension reads local lights. A plugin therefore sees at most 256 texels per face in the standard profile and 128 in the compact one, and the hard comparison. The [plugin lighting check](../tests/illumination.mjs) reads them in the browser: its mapped lights fill all 12 layers at 256 texels in the standard profile and all 6 at 128 in the compact one.
+[GPU extensions](extension-gpu.md#read-scene-lighting) keep their interface: the same twelve matrices, four-bit layer slots for the first 64 lamps and a depth array of fixed layers. Each frame in which a face changes, the renderer copies the most important valid faces into those layers, nearest texel. It copies only while an extension reads local lights. A plugin therefore sees at most 256 texels per face in the standard profile and 128 in the compact one, and the hard comparison. The plugin lighting check reads them in the browser: its mapped lights fill all 12 layers at 256 texels in the standard profile and all 6 at 128 in the compact one.
 
 ## Soft local shadows
 
@@ -173,13 +173,9 @@ cargo test --locked -p player --test wgsl
 cargo test --locked -p world illumination
 cargo test --locked -p art scene
 python3 scripts/author.py tests/fixtures/shadows.psy --out target/shadow-study --browser
-node tests/shadows.mjs target/shadow-study
+node tests/plugins/shadows.mjs target/shadow-study
 python3 scripts/author.py tests/fixtures/local-depth.psy --out target/local-depth --browser
-node tests/local-depth.mjs target/local-depth
 python3 scripts/author.py tests/fixtures/local-actor.psy --out target/local-actor --browser
-node tests/local-actor.mjs target/local-actor
-python3 -B tests/illumination.py target/lamp-test
-node tests/illumination.mjs target/lamp-test
 ```
 
 The Rust checks cover the allocator's splits and merges, coverage sizing and culling, growing and shrinking the atlas with tiles carried over, reuse, actor composition over the static cache, priority under pressure, spot, override and parking cases, rectangle faces, plugin layers, source validation, editing, interpolation and packing, the highlight table against quadrature, and shader validation. The shadow fixture measures linear light at the centre of a panel. Its moving mesh has `gi: false`, so the transport hierarchy cannot supply its silhouette. It checks reuse after a colour change, updates after moves, and that all 13 faces hold tiles larger than the earlier layers.
@@ -196,7 +192,6 @@ Each qualifying leaf may use one spare 48-byte row in the existing 8,192-row hie
 
 ```sh
 python3 scripts/author.py tests/fixtures/beam.psy --out target/tilted-support
-node tests/beam.mjs target/tilted-support
 ```
 
 The fixture compares an inclined beam with a clear light path, a distant control, a real obstruction and a return to the first pose. It samples the direct term in both graphics profiles.

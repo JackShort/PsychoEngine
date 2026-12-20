@@ -5,7 +5,7 @@ import {pathToFileURL} from 'node:url'
 import {resolve} from 'node:path'
 import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const folder=resolve(process.argv[2]),root=resolve(process.argv[3])
 const receipt=JSON.parse(await readFile(resolve(folder,'source.json')))
 const alpine=receipt.name==='mountain'

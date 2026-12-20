@@ -153,6 +153,6 @@ What this touches in playback: `web/audio.mjs` gains `streamInfo`, `streamFrames
 cargo test --locked -p engine --lib audio::stream
 cargo test --locked -p engine --lib audio::isolated
 cargo test --locked -p engine --lib audio::budget
-node tests/audio-stream.mjs
-node tests/pcm-source.mjs
+node tests/unit/audio-stream.mjs
+node tests/unit/pcm-source.mjs
 ```

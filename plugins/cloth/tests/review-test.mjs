@@ -1,7 +1,7 @@
 import {pathToFileURL} from "node:url"
 import assert from "node:assert/strict"
 import path from "node:path"
-const {openGPU,observe,serve}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {openGPU,observe,serve}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const server=await serve(path.resolve(process.argv[2]))
 const browser=await openGPU()
 try{

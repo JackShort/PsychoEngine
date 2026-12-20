@@ -1,12 +1,12 @@
 // Unified multi-device v0.2.0 rendering benchmark & visual regression runner.
-// Uses existing PsychoEngine WebGPU harness (tests/harness.mjs + tests/gi-cost.mjs).
+// Uses existing PsychoEngine WebGPU harness (tests/runtime/harness.mjs + tests/runtime/gi-cost.mjs).
 // Runs identically on Apple Metal and Linux Vulkan (AMD RDNA / etc.) over SSH.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
-import {fixture} from '../tests/harness.mjs'
-import {analyze} from '../tests/gi-cost.mjs'
+import {fixture} from '../tests/runtime/harness.mjs'
+import {analyze} from '../tests/runtime/gi-cost.mjs'
 
 const opts=Object.fromEntries(process.argv.slice(2).map(a=>a.replace(/^--/,'').split('=')))
 const root=path.resolve(opts.root??'target')
