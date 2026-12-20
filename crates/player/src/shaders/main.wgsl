@@ -285,16 +285,19 @@ struct ModelJoint{current:mat4x4f,old:mat4x4f}
 // The upper 24 bits hold a 1-based row offset in the dynamic prefix.
 // Displacements are signed normalized 16-bit pairs, shared across instances.
 @group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
-struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f}
+// `wrinkle` is skin's four wrinkle region weights as signed bytes, from the
+// last word of the morph row's header; zero with no row.
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32}
 /*OE_STREAM_FUNCTIONS*/
 fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
-    var result=ShapeSample(v.pos,v.norm.xyz,v.pos);
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
     if row==0u {return result;}
     let head=(row-1u)*4u;
     let vertex=(index-model_deltas[head])*3u;
     let count=model_deltas[head+1u];
+    result.wrinkle=model_deltas[head+3u];
     for(var i=0u;i<count;i++){
         let base=head+(i+1u)*4u;
         let first=model_deltas[base]+vertex;
@@ -399,8 +402,12 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
     o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
-    // Skin stores thickness in the same byte and needs no direction.
-    if coating(instance.refs.z).family==3u{o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),0.,0.);}
+    // Skin stores thickness in the same byte and needs no direction. Its
+    // wrinkle weights ride in the rest, two bytes to a whole number, which
+    // every pixel of the piece reads back exactly.
+    if coating(instance.refs.z).family==3u{
+        o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+    }
     /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z;
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -923,6 +930,7 @@ const SHADE_EYES=1048576u;
 const SHADE_LAYER_BLEND=2097152u;
 const SHADE_SKIN_MAPS=4194304u;
 const SHADE_VERTEX_TANGENTS=8388608u;
+const SHADE_WRINKLES=16777216u;
 // Parallax search steps, fewest and most, then steps towards the sun, and
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
@@ -1073,6 +1081,25 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         out.layer=second-1u;
         out.axis.w*=1.-out.blend;
     }
+    return out;
+}
+// Skin's wrinkle maps are its normal map with the face stretched and with it
+// compressed, at the slots bytes 1 and 2 of its link word name. Four regions
+// in its relief map lay them over the face, each as far as its signed weight
+// asks: stretched above zero, compressed below. See relief::regions.
+fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
+    let weights=unpack4x8snorm(u32(round(packed.x))|(u32(round(packed.y))<<16u));
+    let link=relief_link(slot);
+    if (link&255u)==0u||all(weights==vec4f(0.)){return bump;}
+    let held=baked((link&255u)-1u,uv,max(length(ds),length(dt)));
+    let regions=vec4f(held.base.rg,held.alpha,held.roughness);
+    let stretch=sat(dot(regions,max(weights,vec4f(0.))));
+    let squeeze=sat(dot(regions,max(-weights,vec4f(0.))));
+    let stretched=(link>>8u)&255u;
+    let compressed=(link>>16u)&255u;
+    var out=bump;
+    if stretch>0.&&stretched>0u&&surfaces.layer[stretched-1u].x>0.{out=mix(out,baked_grad(stretched-1u,uv,ds,dt).detail,stretch);}
+    if squeeze>0.&&compressed>0u&&surfaces.layer[compressed-1u].x>0.{out=mix(out,baked_grad(compressed-1u,uv,ds,dt).detail,squeeze);}
     return out;
 }
 // The mesh format is a pipeline constant. Scenery and cast use packed
@@ -1319,6 +1346,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            veil=sample.alpha;
            base*=sample.base;
            var bump=sample.detail;
+           if living&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
            rough*=sample.roughness;
            metal*=sample.metal;
            if detail.blend>0.{

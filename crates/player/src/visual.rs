@@ -139,6 +139,18 @@ impl SkinRegion {
 
 /// A weighted vertex lies in the convex hull of the contributing joints'
 /// transformed bind points. A union of per-joint boxes encloses the pose.
+/// Per blend shape of a piece with wrinkle maps, how far it stretches or
+/// compresses each wrinkle region; empty when none would.
+fn wrinkles(p: &Piece, m: &Model) -> Vec<[f32; 4]> {
+    if p.material.stretched_map.is_none() && p.material.compressed_map.is_none() {
+        return vec![];
+    }
+    let targets = p.node.and_then(|n| m.rig.morphs.get(&n)).map_or(&[][..], Vec::as_slice);
+    if targets.iter().all(|t| t.wrinkle == [0.; 4]) {
+        return vec![];
+    }
+    targets.iter().map(|t| t.wrinkle).collect()
+}
 struct Volume {
     rest: Bounds,
     shapes: Option<Box<Shapes>>,
@@ -154,7 +166,7 @@ impl Volume {
         };
         let mut volume = Self {
             rest,
-            shapes: p.morph.as_ref().map(|span| Shapes::new(span, stream)),
+            shapes: p.morph.as_ref().map(|span| Shapes::new(span, stream, wrinkles(p, m))),
             bones: vec![],
             occluders: vec![],
             coverage: 1.,
@@ -643,7 +655,7 @@ impl Planner {
                 }
             }
             for piece in &m.pieces {
-                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map, piece.material.layer_map]
+                for layer in [piece.material.texture, piece.material.emissive_map, piece.material.relief_map, piece.material.layer_map, piece.material.stretched_map, piece.material.compressed_map]
                     .into_iter()
                     .flatten()
                 {
@@ -1068,7 +1080,7 @@ impl Planner {
                         } else {
                             part.previous_morphs[&piece.node.unwrap()].as_slice()
                         };
-                        self.morphs.append(shapes.span(part.high), now, previous)
+                        self.morphs.append(shapes.span(part.high), now, previous, shapes.wrinkle(now))
                     } else {
                         0
                     };

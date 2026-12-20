@@ -7,13 +7,18 @@ pub(super) struct Shapes {
     low: MorphSpan,
     high: Option<MorphSpan>,
     ranges: Vec<Bounds>,
+    /// Per target, how far it stretches or compresses each of skin's four
+    /// wrinkle regions. Empty when the piece has no wrinkle maps.
+    wrinkles: Vec<[f32; 4]>,
 }
 impl Shapes {
-    pub(super) fn new(span: &MorphSpan, stream: &Stream) -> Box<Self> {
+    pub(super) fn new(span: &MorphSpan, stream: &Stream, wrinkles: Vec<[f32; 4]>) -> Box<Self> {
+        debug_assert!(wrinkles.is_empty() || wrinkles.len() == span.scales.len());
         let mut shapes = Box::new(Self {
             low: span.clone(),
             high: None,
             ranges: vec![Bounds::default(); span.scales.len()],
+            wrinkles,
         });
         shapes.include(span, stream);
         shapes
@@ -44,6 +49,20 @@ impl Shapes {
         } else {
             &self.low
         }
+    }
+
+    /// Each wrinkle region's weight under these target weights, clamped to
+    /// -1..1 and packed as four signed bytes: stretched above zero,
+    /// compressed below. Match `wrinkled` in main.wgsl.
+    pub(super) fn wrinkle(&self, weights: &[f32]) -> u32 {
+        let mut sum = [0f32; 4];
+        for (&w, regions) in weights.iter().zip(&self.wrinkles) {
+            for (s, r) in sum.iter_mut().zip(regions) {
+                *s += w * r;
+            }
+        }
+        let byte = |v: f32| ((v.clamp(-1., 1.) * 127.).round() as i8) as u8 as u32;
+        sum.iter().enumerate().fold(0, |word, (i, &v)| word | byte(v) << (8 * i))
     }
 
     /// The signed Minkowski sum encloses every possible weighted vertex.
@@ -91,7 +110,9 @@ impl MorphRows {
     pub(super) fn size(&self, deltas: usize) -> usize {
         self.capacity * 16 + deltas * std::mem::size_of::<MorphDelta>()
     }
-    pub(super) fn append(&mut self, span: &MorphSpan, current: &[f32], previous: &[f32]) -> u32 {
+    /// The header's last word holds skin's wrinkle region weights; see
+    /// `Shapes::wrinkle`.
+    pub(super) fn append(&mut self, span: &MorphSpan, current: &[f32], previous: &[f32], wrinkle: u32) -> u32 {
         let at = self.rows.len();
         debug_assert_eq!(span.scales.len(), current.len());
         debug_assert_eq!(current.len(), previous.len());
@@ -100,7 +121,7 @@ impl MorphRows {
                 continue;
             }
             if self.rows.len() == at {
-                self.rows.push([span.vertex, 0, span.vertices, 0]);
+                self.rows.push([span.vertex, 0, span.vertices, wrinkle]);
             }
             self.rows[at][1] += 1;
             let first = self.size(span.target(i).start) / 4;
@@ -117,5 +138,26 @@ impl MorphRows {
         } else {
             ((at + 1) as u32) << 8
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wrinkle_weights_ride_in_the_last_word_of_the_morph_header() {
+        let span = MorphSpan { vertex: 4, vertices: 2, first: 0, scales: vec![1.; 2] };
+        let stream = Stream { deltas: vec![MorphDelta::default(); 4], ..Default::default() };
+        let shapes = Shapes::new(&span, &stream, vec![[1., 0., 0., 0.5], [0., -1., 0., 0.5]]);
+        // Half of the first and all of the second, clamped to one.
+        let word = shapes.wrinkle(&[0.5, 1.]);
+        assert_eq!(word.to_le_bytes(), [64, (-127i8) as u8, 0, 95]);
+        assert_eq!(shapes.wrinkle(&[4., 0.]).to_le_bytes(), [127, 0, 0, 127]);
+        let mut rows = MorphRows { rows: vec![], capacity: 8 };
+        assert_eq!(rows.append(&span, &[0.5, 1.], &[0., 0.], word), 1 << 8);
+        assert_eq!(rows.rows[0], [4, 2, 2, word]);
+        // A piece without wrinkle maps holds none, and no weight, no row.
+        assert_eq!(Shapes::new(&span, &stream, vec![]).wrinkle(&[1., 1.]), 0);
+        assert_eq!(rows.append(&span, &[0., 0.], &[0., 0.], word), 0);
     }
 }
