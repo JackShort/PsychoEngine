@@ -20,7 +20,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `refraction` | Bent, blurred and tinted view through glass, and the opaque scene reflected in smooth glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
 | `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
-| `meshTracing` | Probe rays and glossy reflections traced against static mesh triangles; `false` keeps the box proxies. See [traced meshes](mesh-tracing.md) | `indirectMs` and `forwardMs` of the passes that trace |
+| `meshTracing` | Probe rays, glossy reflections and proxy lamp shadows traced against static mesh triangles; `false` keeps the box proxies. See [traced meshes](mesh-tracing.md) | `indirectMs` and `forwardMs` of the passes that trace |
 | `localShadowMaps` | [Local shadow atlas](local-shadows.md#shadow-atlas); `false` sends every mapped light to proxy visibility | `localShadows.timings`, one entry per depth stage |
 | `localSoftShadows` | [Soft local shadows](local-shadows.md#soft-local-shadows) for lights with a source; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `areaLights` | [Rectangle and tube lights](local-shadows.md#area-lights); `false` lights them as points at their centres | none of its own: compare `forwardMs` with and without it |

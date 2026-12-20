@@ -205,6 +205,9 @@ pub const TRACE_BASE:u32=rigid::ROWS as u32;
 /// Uses of the traced geometry in `Frame::mesh`.
 pub const TRACE_PROBES:u32=1;
 pub const TRACE_REFLECTIONS:u32=2;
+pub const TRACE_LAMPS:u32=4;
+/// Threads that share one probe's rays in update_probes (probes.wgsl).
+pub const PROBE_LANES:u32=16;
 pub struct Transport{
  rigid:rigid::Records,pub traced:Traced,
  pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
@@ -356,7 +359,7 @@ impl Transport{
     self.traced.active=trace;
     f.mesh[0]=rigid::ROWS as u32;
     f.mesh[1]=if trace{self.traced.tree}else{0};
-    f.mesh[2]=if trace{TRACE_PROBES|TRACE_REFLECTIONS}else{0};
+    f.mesh[2]=if trace{TRACE_PROBES|TRACE_REFLECTIONS|TRACE_LAMPS}else{0};
     let relight=self.bright!=lights;
     if relight||changed{
         self.history=4;
@@ -471,6 +474,16 @@ impl Transport{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn shaders_share_the_probe_lanes_and_trace_uses(){
+    let probes=include_str!("shaders/probes.wgsl");
+    assert!(probes.contains(&format!("const PROBE_LANES={PROBE_LANES}u;")));
+    // Groups of lanes must not straddle a workgroup of 64 threads.
+    assert!(64%PROBE_LANES==0&&probes.contains("@compute @workgroup_size(64) fn update_probes"));
+    let walk=include_str!("shaders/trace_walk.wgsl");
+    for (name,bit) in [("MESH_PROBES",TRACE_PROBES),("MESH_REFLECTIONS",TRACE_REFLECTIONS),("MESH_LAMPS",TRACE_LAMPS)]{
+       assert!(walk.contains(&format!("const {name}={bit}u;")),"{name}");
+    }
+ }
  #[test]fn covered_proxies_stay_occluders_and_keep_their_glow(){
     // Traced probe rays skip a leaf whose glow is negative and decode the
     // glow as max(w,-1-w). Lamp visibility reads the bounds alone.

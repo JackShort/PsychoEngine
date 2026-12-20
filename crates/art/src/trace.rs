@@ -9,6 +9,10 @@
 //! them in the same storage buffer after the box rows and the WebGPU
 //! baseline needs no extra binding. See docs/mesh-tracing.md.
 use crate::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+
+mod cook;
+pub use cook::*;
 
 /// Three vectors of four floats, the GPU `OESceneNode`.
 pub type Row = [f32; 12];
@@ -228,9 +232,45 @@ impl Model {
     pub fn build(triangles: &[Triangle]) -> Self {
         let items: Vec<Bounds> = triangles.iter().map(Triangle::bounds).collect();
         let (nodes, order) = hierarchy(&items, LEAF_TRIANGLES);
-        let (start, total) = rows_of(&nodes, 1);
+        Self::emit(triangles, &nodes, &order)
+    }
+    /// The shape `build` chooses, to ship in a package. None past 65,536
+    /// triangles or for a leaf of more than 255.
+    pub fn plan(triangles: &[Triangle]) -> Option<Plan> {
+        if triangles.is_empty() || triangles.len() > Plan::MAX_TRIANGLES {
+            return None;
+        }
+        let items: Vec<Bounds> = triangles.iter().map(Triangle::bounds).collect();
+        let (nodes, order) = hierarchy(&items, LEAF_TRIANGLES);
+        let shape = nodes.iter().map(|n| u8::try_from(n.count).ok()).collect::<Option<Vec<u8>>>()?;
+        Some(Plan { shape, order: order.into_iter().map(|i| i as u16).collect() })
+    }
+    /// The tree of a cooked shape over these triangles, in linear time.
+    /// Bounds come from the triangles, so it equals `build`'s tree for the
+    /// triangles it was cooked from and is still exact for any others.
+    /// None when the plan cannot describe them.
+    pub fn with_plan(triangles: &[Triangle], plan: &Plan) -> Option<Self> {
+        let n = triangles.len();
+        if n == 0 || plan.order.len() != n {
+            return None;
+        }
+        let mut seen = vec![false; n];
+        for &i in &plan.order {
+            if std::mem::replace(seen.get_mut(i as usize)?, true) {
+                return None;
+            }
+        }
+        let items: Vec<Bounds> = triangles.iter().map(Triangle::bounds).collect();
+        let order: Vec<u32> = plan.order.iter().map(|&i| i as u32).collect();
+        let mut nodes = Vec::with_capacity(plan.shape.len());
+        let (mut at, mut first) = (0, 0);
+        refit(&plan.shape, &order, &items, &mut nodes, &mut at, &mut first, 0)?;
+        (at == plan.shape.len() && first as usize == n).then(|| Self::emit(triangles, &nodes, &order))
+    }
+    fn emit(triangles: &[Triangle], nodes: &[Node], order: &[u32]) -> Self {
+        let (start, total) = rows_of(nodes, 1);
         let mut rows = Vec::with_capacity(total as usize);
-        for n in &nodes {
+        for n in nodes {
             // An interior node has kind zero. A leaf's kind is its count.
             rows.push(node_row(&n.bounds, start[n.escape as usize], n.count as f32));
             for &i in &order[n.first as usize..(n.first + n.count) as usize] {
@@ -241,6 +281,113 @@ impl Model {
     }
     pub fn bounds(&self) -> Bounds {
         self.rows.first().map_or(Bounds::EMPTY, |r| Bounds { lo: Vec3::new(r[0], r[1], r[2]), hi: Vec3::new(r[4], r[5], r[6]) })
+    }
+}
+
+/// Rebuild the nodes of a cooked shape depth first, taking each leaf's
+/// bounds from its items and each interior node's from its children.
+fn refit(shape: &[u8], order: &[u32], items: &[Bounds], nodes: &mut Vec<Node>, at: &mut usize, first: &mut u32, depth: u32) -> Option<Bounds> {
+    if depth > DEPTH {
+        return None;
+    }
+    let count = *shape.get(*at)? as u32;
+    *at += 1;
+    let index = nodes.len();
+    nodes.push(Node { bounds: Bounds::EMPTY, first: *first, count, escape: 0 });
+    let bounds = if count > 0 {
+        let end = *first + count;
+        let b = order.get(*first as usize..end as usize)?.iter().fold(Bounds::EMPTY, |b, &i| b.union(items[i as usize]));
+        *first = end;
+        b
+    } else {
+        let left = refit(shape, order, items, nodes, at, first, depth + 1)?;
+        left.union(refit(shape, order, items, nodes, at, first, depth + 1)?)
+    };
+    nodes[index].bounds = bounds;
+    nodes[index].escape = nodes.len() as u32;
+    Some(bounds)
+}
+
+/// The cooked shape of a model tree without its bounds: for each node depth
+/// first, zero for an interior node or the count of a leaf, and the
+/// triangles in leaf order. About 2.7 bytes a triangle against 80 for the
+/// rows. A package carries it as base64 in its manifest.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PlanText", into = "PlanText")]
+pub struct Plan {
+    pub shape: Vec<u8>,
+    pub order: Vec<u16>,
+}
+impl Plan {
+    pub const MAX_TRIANGLES: usize = 1 << 16;
+}
+#[derive(Serialize, Deserialize)]
+struct PlanText {
+    nodes: usize,
+    triangles: usize,
+    tree: String,
+}
+impl From<Plan> for PlanText {
+    fn from(p: Plan) -> Self {
+        let mut bytes = p.shape.clone();
+        bytes.extend(p.order.iter().flat_map(|i| i.to_le_bytes()));
+        Self { nodes: p.shape.len(), triangles: p.order.len(), tree: base64::encode(&bytes) }
+    }
+}
+impl TryFrom<PlanText> for Plan {
+    type Error = String;
+    fn try_from(t: PlanText) -> Result<Self, String> {
+        // A binary tree with a triangle in every leaf has fewer than twice
+        // as many nodes as triangles.
+        if t.triangles == 0 || t.triangles > Self::MAX_TRIANGLES || t.nodes >= 2 * t.triangles {
+            return Err("invalid traced tree size".into());
+        }
+        let bytes = base64::decode(&t.tree).ok_or("invalid traced tree text")?;
+        if bytes.len() != t.nodes + 2 * t.triangles {
+            return Err("invalid traced tree length".into());
+        }
+        let (shape, order) = bytes.split_at(t.nodes);
+        Ok(Self { shape: shape.to_vec(), order: order.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() })
+    }
+}
+mod base64 {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    pub fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() { ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+            }
+        }
+        out
+    }
+    pub fn decode(text: &str) -> Option<Vec<u8>> {
+        let text = text.as_bytes();
+        if text.len() % 4 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(text.len() / 4 * 3);
+        for (k, chunk) in text.chunks(4).enumerate() {
+            let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+            if pad > 2 || (pad > 0 && k + 1 != text.len() / 4) {
+                return None;
+            }
+            let mut n = 0u32;
+            for (i, &c) in chunk[..4 - pad].iter().enumerate() {
+                let v = match c {
+                    b'A'..=b'Z' => c - b'A',
+                    b'a'..=b'z' => c - b'a' + 26,
+                    b'0'..=b'9' => c - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return None,
+                };
+                n |= (v as u32) << (18 - 6 * i);
+            }
+            out.extend(n.to_be_bytes()[1..4 - pad].iter());
+        }
+        Some(out)
     }
 }
 
@@ -592,5 +739,73 @@ mod tests {
         assert!(m.rows.len() < 5 * soup.len() / 2);
         // Unoptimized test builds are several times slower than release.
         assert!(ms < 3000., "{ms} ms");
+        // Fitting the cooked shape is linear and gives the same rows.
+        let plan = Model::plan(&soup).unwrap();
+        let start = std::time::Instant::now();
+        let fitted = Model::with_plan(&soup, &plan).unwrap();
+        let fit = start.elapsed().as_secs_f64() * 1e3;
+        eprintln!("fitted in {fit:.0} ms");
+        assert!(fitted.rows == m.rows && fit < ms);
+    }
+
+    #[test]
+    fn cooked_shapes_survive_text_and_fit_only_what_they_describe() {
+        let mut d = Dice::new(11);
+        let soup: Vec<Triangle> = (0..900)
+            .map(|_| {
+                let a = vec3(d.f(-8., 8.), d.f(0., 4.), d.f(-8., 8.));
+                Triangle { points: [a, a + vec3(d.f(0., 1.), 0., 0.), a + vec3(0., d.f(0., 1.), 0.2)], albedo: Vec3::splat(0.4), emission: 0., two_sided: true }
+            })
+            .collect();
+        let plan = Model::plan(&soup).unwrap();
+        assert!(plan.shape.len() < 2 * soup.len() && plan.order.len() == soup.len());
+        let text = serde_json::to_value(&plan).unwrap();
+        assert_eq!(text["triangles"], 900);
+        assert!(text["tree"].as_str().unwrap().len() < 4 * soup.len());
+        let back: Plan = serde_json::from_value(text.clone()).unwrap();
+        assert_eq!(back, plan);
+        assert_eq!(Model::with_plan(&soup, &back).unwrap().rows, Model::build(&soup).rows);
+        // Text that disagrees with its sizes is refused when read.
+        let mut bad = text.clone();
+        bad["nodes"] = (plan.shape.len() + 1).into();
+        assert!(serde_json::from_value::<Plan>(bad).is_err());
+        let mut bad = text;
+        bad["tree"] = "not base64!".into();
+        assert!(serde_json::from_value::<Plan>(bad).is_err());
+        // A plan for other triangles of the same count still makes an exact
+        // tree: the traversal finds what brute force finds.
+        let other: Vec<Triangle> = soup.iter().map(|t| Triangle { points: t.points.map(|p| vec3(-p.z, p.y + 1., p.x)), ..*t }).collect();
+        let tree = Model::with_plan(&other, &plan).unwrap();
+        let (rows, top) = place(&[(tree, Mat4::IDENTITY, Vec3::ONE)]);
+        let (exact, top2) = place(&[(Model::build(&other), Mat4::IDENTITY, Vec3::ONE)]);
+        for _ in 0..300 {
+            let o = vec3(d.f(-10., 10.), d.f(-1., 6.), d.f(-10., 10.));
+            let dir = vec3(d.f(-1., 1.), d.f(-1., 1.), d.f(-1., 1.)).normalize_or(Vec3::X);
+            let a = trace(&rows, 0, top, o, dir, 1e-4, 100.).map(|h| h.t);
+            let b = trace(&exact, 0, top2, o, dir, 1e-4, 100.).map(|h| h.t);
+            assert_eq!(a.is_some(), b.is_some());
+            if let (Some(a), Some(b)) = (a, b) {
+                assert!((a - b).abs() < 1e-4);
+            }
+        }
+        // Plans that cannot describe the triangles are refused.
+        assert!(Model::with_plan(&soup[..899], &plan).is_none());
+        let mut twice = plan.clone();
+        twice.order[1] = twice.order[0];
+        assert!(Model::with_plan(&soup, &twice).is_none());
+        let mut short = plan.clone();
+        short.shape.pop();
+        assert!(Model::with_plan(&soup, &short).is_none());
+        let mut long = plan.clone();
+        long.shape.push(1);
+        assert!(Model::with_plan(&soup, &long).is_none());
+        // Interior nodes all the way down overflow the depth, not the stack.
+        let deep = Plan { shape: vec![0; 1000], order: (0..900).collect() };
+        assert!(Model::with_plan(&soup, &deep).is_none());
+        for bytes in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
+            assert_eq!(base64::decode(&base64::encode(bytes)).unwrap(), bytes);
+        }
+        assert_eq!(base64::encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64::encode(b"fo"), "Zm8=");
     }
 }

@@ -1101,7 +1101,7 @@ impl Renderer{
         r.local.record(e,geo,p,&b.local,&r.cast,timer);
     }
     journal.add(Pass::Bounce);
-    dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32+r.transport.reflection_rays).div_ceil(64),1,compute(3));
+    dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));
     }
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.

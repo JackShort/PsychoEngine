@@ -98,10 +98,12 @@ for(const compact of [false,true]){
       check.equal(report.enabled,true)
       check.equal(report.scene.available,true)
       check.equal(report.scene.representation,'two-level triangle hierarchy in compute')
-      // Two grounds, two pipes, two caps, the floor and the panel: eight
-      // static parts placing two models, a box and a pipe.
-      check.equal(report.scene.instances,8)
+      // Four grounds, four pipes, two caps, a wall, the floor and the
+      // panel: thirteen static parts placing two models, a box and a pipe,
+      // whose tree shapes come cooked in the package.
+      check.equal(report.scene.instances,13)
       check.equal(report.scene.models,2)
+      check.equal(report.scene.cookedTrees,2)
       check(report.scene.triangles>=48*8&&report.scene.bytes>0,'The pipe must be traced as triangles')
       const lum=k=>luminance(leak.points[k].traced)
       check(kept.entry>1.5&&kept.middle>2&&kept.side>1.25,'A hollow pipe must not go dark inside its solid box proxy')
@@ -128,6 +130,45 @@ for(const compact of [false,true]){
         check(v.traced<.03*luminance(leak.points.open.traced),'A sealed pipe must stay dark: '+k)
       }
       check(shut.middle.traced<.5*luminance(leak.points.middle.traced),'Sealing the pipe must darken its middle')
+    }
+
+    // Lamps with proxy shadows at night. A lamp on the axis outside one
+    // open end of a pipe lights a wall beyond the other end through the
+    // hollow, where the ring of proxy boxes blocks light that passes near
+    // the pipe's wall. Inside a pipe, a lamp must not light the ground
+    // beside it through the wall. Boxes draw first, so the screenshots
+    // show the traced shadows.
+    const intoView={eye:[-9.5,2,120],target:[0,.6,120],fov:45}
+    const intoSpots={middle:[0,.17,120],entry:[-3.2,.17,120],near:[-8.4,.04,122.6]}
+    const into=await measure(page,intoView,{boxes,traced:{}},
+      Object.fromEntries(Object.entries(intoSpots).map(([k,p])=>[k,project(intoView,p)])))
+    await page.screenshot({path:join(output,'lamp-into.png')})
+    const outView={eye:[2,4,128],target:[8.4,2,120],fov:50}
+    // Light to `corner` and `rim` leaves the hollow next to the wall,
+    // through proxy boxes 3 and 7 of the ring; `axis` passes the channel.
+    const outSpots={corner:[8.39,3.58,118.7],rim:[8.39,3.23,121.78],axis:[8.39,2.04,120]}
+    const out=await measure(page,outView,{boxes,traced:{}},
+      Object.fromEntries(Object.entries(outSpots).map(([k,p])=>[k,project(outView,p)])))
+    await page.screenshot({path:join(output,'lamp-through.png')})
+    const overView={eye:[0,9,172],target:[0,0,160],fov:60}
+    const overSpots={beside:[0,.04,163.6],beyond:[8.5,.04,160]}
+    const over=await measure(page,overView,{boxes,traced:{}},
+      Object.fromEntries(Object.entries(overSpots).map(([k,p])=>[k,project(overView,p)])))
+    await page.screenshot({path:join(output,'lamp-inside.png')})
+    const lit=points=>Object.fromEntries(Object.entries(points).map(([k,v])=>[k,{traced:luminance(v.traced),boxes:luminance(v.boxes)}]))
+    const lamps={into:lit(into.points),through:lit(out.points),inside:lit(over.points)}
+    row.lamps={luminance:lamps,gpuMs:{into:into.gpu,through:out.gpu,inside:over.gpu}}
+    console.log(profile,'lamp luminance',round(lamps))
+    if(compact){
+      for(const group of Object.values(lamps))for(const v of Object.values(group))check(Math.abs(v.traced/v.boxes-1)<.01,'Compact must shadow lamps with box proxies either way')
+    }else{
+      const {into:o,through:t,inside:i}=lamps
+      check(t.corner.traced>2.5*t.corner.boxes&&t.rim.traced>2.5*t.rim.boxes,'Lamp light must pass through the whole hollow of a pipe')
+      check(Math.abs(t.axis.traced/t.axis.boxes-1)<.25,'Lamp light along the open channel must pass either way')
+      check(o.middle.traced>=.9*o.middle.boxes&&o.entry.traced>=.9*o.entry.boxes,'The inside of the pipe must keep its lamp light')
+      check(Math.abs(o.near.traced/o.near.boxes-1)<.15,'Ground the pipe does not hide must keep its lamp light')
+      check(i.beside.traced<1.5*i.beside.boxes+.002,'A lamp inside a pipe must not light the ground through its wall')
+      check(i.beyond.traced>=.9*i.beyond.boxes,'Lamp light leaving the open end must reach the ground beyond it')
     }
 
     // Reflection: a red panel hangs above the frame over a mirror floor.
