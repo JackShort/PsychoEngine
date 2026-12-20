@@ -59,7 +59,71 @@ The solver uses three spectral bands at 650, 550 and 450 nm. Molecular extinctio
 
 The azimuth integral interpolates from three angular positions per row and applies the directional phase at each texel. The lookup uses elevation and angular distance from the dominant source. Off-axis secondary sources receive a lower-order azimuth estimate. Below-horizon directions clamp to the low row. The real-time height cache uses canonical two-metre bins. Direct light always uses the actual observer altitude and Offline also integrates the sky at that altitude. The table uploads only on invalidation. It adds no sky file to startup downloads. The analytic disks use a 0.00465 radian radius and a pixel footprint. Disk highlights are limited for display, with incident energy preserved for shading.
 
-The baseline `fog` scalar multiplies 0.0015 m⁻¹ near the ground and a uniform 0.0011 m⁻¹. Rain multiplies both by `1 + 0.65 × rain`. Snow adds 0.008 m⁻¹ at full cover. A field can supply additional uniform extinction. The viewer samples free air once, then the shader integrates the exponential height term over each segment. Finite ellipsoid volumes are separate. Each samples density at its moving centre. Light shafts use a screen-depth march and cloud shadows estimate the primary light's chord through each volume. They are view and resolution dependent.
+The baseline `fog` scalar multiplies 0.0015 m⁻¹ near the ground and a uniform 0.0011 m⁻¹. Rain multiplies both by `1 + 0.65 × rain`. Snow adds 0.008 m⁻¹ at full cover. A field can supply additional uniform extinction. The viewer samples free air once, then the shader integrates the exponential height term over each segment. Finite ellipsoid volumes are separate. Each samples density at its moving centre. Light shafts sample both the sun cascades and the volumetric cloud shadow map (`cloud_shadow(p)`), which also folds in the primary light's chord through finite volumes.
+
+## Planet-scale volumetric clouds
+
+Set `environment.clouds` to a scalar `0–1` coverage (backward-compatible shorthand) or author a declarative cloud object on `environment.clouds` (normalized into `environment.atmosphere.clouds`) or `environment.atmosphere.clouds` directly. Clear-sky scenes (`coverage = 0`, `cirrus = 0`) and authored panorama/constant skies (unless `enabled: true` is set explicitly) stay on a zero-cost dormant fast path with no LUT allocation, no shadow bake and no raymarch dispatches.
+
+```js
+const value = {
+  ...game.environment,
+  clouds: {
+    baseAltitude: 1200,
+    thickness: 2200,
+    planetRadius: 6371000,
+    coverage: 0.68,
+    cloudType: 0.62,
+    density: 1.1,
+    detail: 0.72,
+    erosion: 0.48,
+    curl: 0.42,
+    anvil: 0.35,
+    cirrus: 0.35,
+    cirrusAltitude: 9200,
+    multiScatter: 0.72,
+    silverLining: 0.58,
+    wind: [18, 6],
+    evolution: 0.25,
+    seed: 42,
+    shadows: { strength: 0.85, reach: 2400 }
+  }
+}
+```
+
+| Field | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `baseAltitude`, `thickness` | 1,200 / 2,000 m | 50–30,000 / 100–20,000 m | Cloud deck floor above sea level and vertical slab thickness |
+| `planetRadius` | `optics.planetRadiusM` (6,371,000 m) | 20,000–50,000,000 m | Curved-planet shell radius (supports Earth scale and stylized small planets) |
+| `coverage` | inherits `weather.clouds` | 0–1 | Macro sky fraction; composes cleanly with `weather.clouds` and `atmosphere.field` |
+| `cloudType` | 0.55 | 0–1 | Continuous strata profile: stratus (0) → stratocumulus → cumulus → cumulonimbus (1) |
+| `density` | 1.0 | 0–4 | Optical extinction scale |
+| `detail`, `erosion`, `curl` | 0.65 / 0.45 / 0.40 | 0–1 | High-frequency 3D Worley detail, edge erosion and horizontal curl shear |
+| `anvil` | 0.30 | 0–1 | Upper-tropopause cumulonimbus anvil spread |
+| `cirrus`, `cirrusAltitude` | 0 / 9,000 m | 0–1 / 1,000–40,000 m | High-altitude wispy ice-crystal deck coverage and shell altitude |
+| `multiScatter`, `silverLining` | 0.68 / 0.55 | 0–1 | Multi-octave Beer–Powder energy conservation and forward Henyey–Greenstein lobe |
+| `wind`, `evolution`, `seed` | [14, 5] / 0.20 / 42 | ±200 m/s / 0–4 / u32 | Advection velocity, vertical boiling speed and deterministic noise seed |
+| `shadows.strength`, `shadows.reach` | 0.82 / 2,400 m | 0–1 / 256–20,000 m | Sun-aligned 2D cloud shadow attenuation and half-width around view focus |
+| `enabled` | auto | bool | Explicit override (required to layer volumetric clouds over an authored panorama/constant sky) |
+
+Live weather edits (`weather.set`) also accept optional `cloudType`, `cloudDensity` and `cirrus` fields alongside `clouds`, and simulation determinism is preserved: GPU temporal cloud buffers never feed back into simulation state.
+
+### Procedural LUTs, raymarching and coupling
+
+On first activation, the renderer bakes deterministic tileable GPU textures directly on the device with zero external downloads:
+
+| Resource | Format | Standard | Compact / Mobile |
+| --- | --- | --- | --- |
+| 3D Base Shape LUT (Perlin–Worley + 3-octave Worley FBM) | `Rgba8Unorm` | 128³ (8 MiB) | 64³ (1 MiB) |
+| 3D Detail Erosion + Curl LUT | `Rgba8Unorm` | 32³ (128 KiB) | 32³ (128 KiB) |
+| 2D Weather / Macro Coverage + Cirrus LUT | `Rgba8Unorm` | 256² (256 KiB) | 128² (64 KiB) |
+| 2D Volumetric Cloud Shadow Map (transmittance, base/top altitude, tau) | `Rgba16Float` | 256² (512 KiB) | 128² (128 KiB) |
+| Cloud-coupled Sky Reflection Dome | `Rgba16Float` | 128 × 64 (64 KiB) | 64 × 32 (16 KiB) |
+
+- **All camera altitudes & 3D depth intersection:** Cancellation-free curved-sphere shell intersection supports ground views below the deck, true 3D fly-through inside the cloud layer, high-altitude views looking down from mountain peaks or aircraft, and orbital heights (100+ km). Half-resolution `cloud_trace` and `cloud_resolve` read full-resolution scene depth and composite with depth-aware bilateral upsampling in `compose`, so terrain, towers and vehicles pierce the clouds without silhouette haloing. Each multi-view / stereo eye owns its own half-res temporal history while sharing the LUTs, shadow map and sky dome.
+- **Temporal reprojection & deterministic offline path:** Interactive frames use a 2×2 Bayer update pattern with weighted 3D cloud-depth reprojection, silhouette/disocclusion detection, 3×3 neighborhood variance clamping and exact camera-cut reset (`reset` discards stale history bit for bit). Offline film captures (`cinema`) and diagnostics bypass temporal reprojection and run the full deterministic 84-step raymarch.
+- **Shadows, god rays and sky/GI coupling:** `cloud_shadow_bake` marches optical depth along `f.sun` into a texel-snapped sun-aligned shadow map read by forward surfaces, water, DDGI probes, the path-traced reference and `inject_medium` (creating cloud-filtered crepuscular sun shafts). When procedural sky and clouds are both active, `cloud_sky_bake` composites the cloud deck into the reflection sky dome (`@binding(22)`) and the sky solver projects overcast bounce into the 9-band diffuse spherical harmonics (`sky_diffuse`).
+- **Inspection & diagnostics:** `sky.inspect` includes `clouds` (`resolved`, `overcastFactor`, `meanTransmittance`). Renderer reports expose `atmosphere.clouds` (`active`, `temporal`, `shadowActive`, `skyCoupled`, `resolution`, `shadowMapSize`, `skyDomeSize`, `bytes`, `timing.gpuMs`). `view.diagnose` and `view.buffer` expose the `"cloud"` channel (`radiance`, `transmittance`, `depthKm`, `opacity`).
 
 ## Read live weather and visibility
 

@@ -2,7 +2,7 @@
 
 WebGPU guarantees each shader stage 16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures and 12 uniform buffers of at most 65,536 bytes each. It also guarantees a render pipeline 16 vertex attribute locations. A browser may offer more, but the player asks for no more than these defaults, so every pass must fit them on every device. This page lists what each pass that shades light binds and where the headroom is.
 
-`crates/player/tests/binding_budget.rs` links each pass's shader as the player does and lets naga list what every entry point reads. Run it with `-- --nocapture` to print the full table. The test fails if any entry point exceeds a portable limit, if a forward surface shader samples more than 12 textures with every material feature on, if transparent glass samples more than 14, or if any uniform binding is more than three quarters full.
+`crates/player/tests/binding_budget.rs` links each pass's shader as the player does and lets naga list what every entry point reads. Run it with `-- --nocapture` to print the full table. The test fails if any entry point exceeds a portable limit, if a forward surface shader samples more than 13 textures with every material feature on (3 free after volumetric cloud shadows take one freed slot), if transparent glass samples more than 15, if any cloud compute pass uses storage buffers or more than 8 sampled textures, or if any uniform binding is more than three quarters full.
 
 ```
 cargo test --locked -p player --test binding_budget -- --nocapture
@@ -14,16 +14,22 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 
 | Entry point | Sampled textures | Samplers | Storage buffers | Storage textures | Uniform buffers | Largest uniform |
 |---|---|---|---|---|---|---|
-| Forward `surface`, no tiles | 12 → 11 | 4 | 4 | 0 | 3 → 4 | 61,568 → 44,032 B |
-| Forward `surface` and its model, relief and eye variants, tiles | 14 → 12 | 5 | 4 → 5 | 0 | 4 → 5 | 61,568 → 44,032 B |
-| Forward `transparent`, tiles | 16 → 14 | 6 | 4 → 5 | 0 | 4 → 5 | 61,568 → 44,032 B |
-| Coverage (tile feedback), tiles | 5 → 4 | 2 | 0 → 1 | 0 | 3 | 4,320 B |
-| Probe update (web) | 6 → 5 | 3 | 7 | 1 | 2 → 3 | 61,568 → 44,032 B |
-| Probe update (native, ray queries) | 6 → 5 | 3 | 8 | 1 | 2 → 3 | 61,568 → 44,032 B |
-| Image formation `compose` | 10 → 9 | 3 | 5 | 0 | 2 → 3 | 61,568 → 44,032 B |
-| Medium `inject_medium` | 5 → 4 | 2 | 3 | 1 | 2 → 3 | 61,568 → 44,032 B |
-| Contact shadows `contact_half` | 2 | 1 | 0 | 1 | 1 | 4,320 B |
-| Live diagnostic `live_shaded` | 10 → 9 | 4 | 4 | 0 | 4 → 5 | 61,568 → 44,032 B |
+| Forward `surface`, no tiles | 12 | 4 | 4 | 0 | 4 | 44,032 B |
+| Forward `surface` and its model, relief and eye variants, tiles | 13 | 5 | 5 | 0 | 5 | 44,032 B |
+| Forward `transparent`, tiles | 15 | 6 | 5 | 0 | 5 | 44,032 B |
+| Coverage (tile feedback), tiles | 4 | 2 | 1 | 0 | 3 | 4,448 B |
+| Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
+| Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
+| Image formation `compose` | 12 | 3 | 5 | 0 | 3 | 44,032 B |
+| Medium `inject_medium` | 5 | 3 | 3 | 1 | 3 | 44,032 B |
+| Contact shadows `contact_half` | 2 | 1 | 0 | 1 | 1 | 4,448 B |
+| Live diagnostic `live_shaded` | 10 | 4 | 4 | 0 | 5 | 44,032 B |
+| Clouds `cloud_bake_shape` / `detail` / `weather` | 0 | 0 | 0 | 1 | 1 | 16 B |
+| Clouds `cloud_shadow_bake` | 3 | 1 | 0 | 1 | 1 | 4,448 B |
+| Clouds `cloud_sky_bake` | 4 | 1 | 0 | 1 | 1 | 4,448 B |
+| Clouds `cloud_trace` | 6 | 2 | 0 | 2 | 1 | 4,448 B |
+| Clouds `cloud_resolve` | 5 | 1 | 0 | 2 | 1 | 4,448 B |
+| Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 4,448 B |
 
 The vertex, coverage and depth-only entry points read at most 2 storage buffers and 4 textures, so none of these limits constrains them.
 
@@ -33,7 +39,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 
 | Binding | Name | Kind | Holds | Size | Also read by |
 |---|---|---|---|---|---|
-| 0 | `f` | uniform | The frame: camera, sun, cascades, counts and settings | 4,320 B | every pass |
+| 0 | `f` | uniform | The frame: camera, sun, cascades, clouds, counts and settings | 4,448 B | every pass |
 | 0, 1, 2 of group 1 | `scene_color`, `scene_depth`, `scene_filter` | texture, depth texture, sampler | The opaque scene that glass refracts | the internal target | transparent only |
 | 3 | `oe_shadow_compare` | comparison sampler | Sun cascade filter. The same sampler object as 34 | | probes, live |
 | 6 | `field` | storage | Irradiance probes | 64 B a probe | probes (with 7, the next field), live |
@@ -42,7 +48,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 10, 11 | `materials_rgb`, `materials_orm` | 2D arrays | Material colour and response layers (materials.rs) | per project | coverage (10), live |
 | 12 | `surfaces` | uniform | Material table | 2,048 B | coverage, live |
 | 13 | `nodes` | storage | Proxy hierarchy for traced shadows and rays | 48 B a node | probes, compose, medium, live |
-| 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama with mips | per sky | probes, compose, live |
+| 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds |
 | 28, 29 | `lights`, `clusters` | storage | Lamp records and the cluster words that list them | 64 B a lamp, up to 256 | probes, compose, medium, live |
 | 32 | `local_radiance` | 2D array | Reflection probe faces, six layers a box | 20² (10²) × 8 B a face | probes write it, live |
 | 33, 34 | `local_depth`, `local_filter` | depth array, comparison sampler | The local shadow atlas | up to 4096² (2048², 1024²) × 4 B | probes, compose, medium, live, contact (34) |
@@ -54,8 +60,10 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 44 | `lamp_book` | uniform | Local shadow views: 192 rows of face entries, then 512 views of 80 bytes | 44,032 B | probes, compose, medium, live |
 | 45 | `light_profiles` | 2D array | Spot light profiles, read by texel loads | 128² (64²) × 4 B a layer | probes, compose, medium, live |
 | 46 | `lamp_tables` | uniform | The area highlight table and the profile gains, written once | 9,344 B | probes, compose, medium, live |
+| 47 | `cloud_shadow_map` | 2D texture | Sun-aligned volumetric cloud shadow map (transmittance, base/top alt, optical depth); 1×1 white stand-in when dormant | 256² (128²) × 8 B | probes, compose, medium, live, reference |
+| 48, 49 | `cloud_color`, `cloud_meta` | 2D textures | Half-res temporally resolved volumetric clouds (radiance + transmittance) and bilateral depth metadata; read via `textureLoad` | half-res × 8 B each | compose only |
 
-Native probe updates add the acceleration structure at 58 and its rows at 59. Image formation also reads the scene, motion, depth and contact targets, the integrated medium, the water records and the probes at 26, which give compose its 5 storage buffers and 9 textures.
+Native probe updates add the acceleration structure at 58 and its rows at 59 (staying at 8/8 storage buffers; volumetric cloud shadows add zero storage buffers). Image formation also reads the scene, motion, depth and contact targets, the integrated medium, the water records, the probes at 26, `cloud_shadow_map` at 47 and the half-res cloud buffers at 48–49, which give `compose` its 5 storage buffers and 12 sampled textures (4 free). The standalone volumetric cloud compute passes (`shaders/clouds.wgsl`) bind at most 6 sampled textures, 2 samplers, 0 storage buffers and 2 storage textures.
 
 ## What changed
 
