@@ -17,6 +17,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `ambientOcclusion` | Horizon ambient occlusion | `traceMs` (shared with the sun contact shadow), `filterMs` |
 | `lightClusters` | Light clusters; `false` selects the earlier fixed grid | `forwardMs`, `indirectMs`, `composeMs` of the whole passes that evaluate lamps |
 | `shadowCascades` | Distant sun cascades; `false` keeps the near and far pair | `sunShadows.timing.distant`, one depth pass per cascade drawn |
+| `sunDetail` | [Detail sun cascade](sun-detail.md), finer than the near one, over the near part of the view; `false` shades from the near cascade | `sunShadows.detail.timing`, its depth pass |
 | `softShadows` | Sun shadow edges that widen with distance from the caster; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `refraction` | Bent, blurred and tinted view through glass, and the opaque scene reflected in smooth glass; `false` selects straight blending | `transparentMs` of the pass that draws every transparent surface |
 | `decals` | Projected decals; `false` leaves every surface unpainted | none of its own: `forwardMs` of the pass that paints and shades every opaque surface |
@@ -24,6 +25,7 @@ r.draw(game, JSON.stringify({eye, target, fov, shading: {ambientOcclusion: false
 | `localShadowMaps` | [Local shadow atlas](local-shadows.md#shadow-atlas); `false` sends every mapped light to proxy visibility | `localShadows.timings`, one entry per depth stage |
 | `localSoftShadows` | [Soft local shadows](local-shadows.md#soft-local-shadows) for lights with a source; `false` selects the fixed comparison | none of its own: compare `forwardMs` with and without it |
 | `areaLights` | [Rectangle and tube lights](local-shadows.md#area-lights); `false` lights them as points at their centres | none of its own: compare `forwardMs` with and without it |
+| `lightProfiles` | [Photometric and projected spot profiles](light-profiles.md); `false` gives each spot its plain cone | none of its own: compare `forwardMs` with and without it |
 | `decalMaps` | Textured decals; `false` paints each with its flat colour | none of its own, as `decals` |
 
 The sun settings report under `shading.sunShadows`. Clusters, soft shadows and decals share the timing of the passes that evaluate them. When glass is in view, transparent surfaces draw in a pass of their own, so `forwardMs` then leaves out the lamps, shadows and decals of blended surfaces, which count in `transparentMs`.
@@ -96,7 +98,7 @@ A distant cascade keeps the light view it was last drawn with until its next tur
 
 Casters were collected within about 140 m of the eye. Each distant cascade now collects its own list: every caster within the cascade's half diagonal of the focus, which leaves a margin past the sphere for a tall caster outside it. With distant cascades on, the near and far pair also takes casters by distance from the focus, so a camera far from its focus leaves no unshadowed ring around it.
 
-The two layers take 32 MiB in the standard profile and 8 MiB in the compact one. On an integrated Radeon 890M the courtyard scene drew one distant layer in 0.15 ms. At the standard refresh rates that averages to about 0.11 ms per frame. Reading four cascades instead of two took the forward pass from 3.00 ms to 3.06 ms at 1280 × 720.
+The two layers take 32 MiB in the standard profile and 8 MiB in the compact one. A third layer of the same array holds the [detail cascade](sun-detail.md), an 8 m square over the near part of the view. On an integrated Radeon 890M the courtyard scene drew one distant layer in 0.15 ms. At the standard refresh rates that averages to about 0.11 ms per frame. Reading four cascades instead of two took the forward pass from 3.00 ms to 3.06 ms at 1280 × 720.
 
 ## Soft sun shadows
 
