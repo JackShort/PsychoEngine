@@ -46,7 +46,12 @@ fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
 // A model's vertex tangent in the plane of the surface, and its handedness
 // in w; zero w holds none. shade_surface sets it for each pixel.
 var<private> vertex_frame:vec4f;
-// The unit tangent and bitangent of the vertex frame around `n`.
+// A model's maps follow glTF: X along +U and Y up the image, toward -V. The
+// frame from screen gradients runs along -U and -V, since dpdy points down
+// the screen, so a model turns X over; scenery's own tiles were made for the
+// frame as it is.
+var<private> gltf_frame:bool;
+// The unit tangent and bitangent, up the image, of the vertex frame around `n`.
 fn frame_axes(n:vec3f)->mat2x3f{
     let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
     return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
@@ -64,7 +69,8 @@ fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
     let tangent=a*s.x+b*t.x;
     let bitangent=a*s.y+b*t.y;
     let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
-    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*delta.x+bitangent*delta.y)*inv);
+    let along=select(delta.x,-delta.x,gltf_frame);
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*along+bitangent*delta.y)*inv);
 }
 fn axis_uv(p:vec3f,n:vec3f)->vec2f{
     if abs(n.y)>.84{return p.xz;}
@@ -1053,8 +1059,9 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let held=baked(relief,out.uv,span);
     if (features&SHADE_OCCLUSION_MAPS)!=0u{out.occlusion=held.base.r;}
     if (features&SHADE_ANISOTROPY)!=0u&&held.roughness>.004&&layer.family<=1u{
-        // The direction is in the texture's frame, as a normal map's is.
-        var t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x+normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
+        // The direction is in the texture's frame, as a normal map's is: X
+        // along +U and Y up the image.
+        var t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x-normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
         if vertex_frame.w!=0.{t=frame_axes(gn)*held.detail.xy;}
         out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
     }
@@ -1093,6 +1100,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // fragment path can avoid varying quad footprints at tiny silhouettes.
    if v.pos.w<=0. { discard; }
    vertex_frame=vec4f(0.);
+   gltf_frame=model_slot;
    if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let gn=normalize(v.n+vec3f(1e-15));
        let along=v.tangent.xyz-gn*dot(gn,v.tangent.xyz);

@@ -1,6 +1,8 @@
 //! Vertex tangents. A model vertex carries a unit tangent along the
 //! texture's +U in the plane of its normal, and a handedness that turns
-//! `cross(normal, tangent)` toward +V. Normal maps and anisotropy read that
+//! `cross(normal, tangent)` toward -V, up the image, as glTF has it: a normal
+//! map's red runs along the tangent and its green along that bitangent, and
+//! so do an anisotropy direction's. Normal maps and anisotropy read that
 //! frame, which varies smoothly across triangles, in place of the U and V
 //! directions of each triangle on its own.
 //!
@@ -116,7 +118,8 @@ pub fn generate(vertices: &mut [ModelVertex], indices: &[u32]) -> usize {
         let n = normal(v);
         let t = sum[c][side] - n * sum[c][side].dot(n);
         if t.length_squared() > 1e-12 {
-            v.tangent = encode(t, if side == 0 { 1. } else { -1. });
+            // cross(n, t) along +V needs the handedness that turns it over.
+            v.tangent = encode(t, if side == 0 { -1. } else { 1. });
             filled += 1;
         }
     }
@@ -168,10 +171,10 @@ mod tests {
             // A seam vertex sees one side, whose chord runs half a segment off.
             let close = if s == 0 || s == 24 { (std::f32::consts::PI / 24.).cos() - 0.002 } else { 0.999 };
             assert!(t.dot(east) > close, "vertex {i}: {t} against {east}");
-            // +V runs down from the north pole, which cross(n, t) must match.
+            // +V runs down from the north pole; the bitangent runs up.
             let n = normal(v);
-            let south = n.cross(t) * w;
-            assert!(south.y < 0. || r == 6, "vertex {i}: {south}");
+            let north = n.cross(t) * w;
+            assert!(north.y > 0. || r == 6, "vertex {i}: {north}");
         }
     }
 
@@ -189,8 +192,9 @@ mod tests {
         let (t, w) = decode(plain[0].tangent).unwrap();
         let (tm, wm) = decode(mirrored[0].tangent).unwrap();
         assert!(t.dot(Vec3::X) > 0.999 && tm.dot(Vec3::NEG_X) > 0.999);
-        // +V runs along +Z, where cross(+Y, +X) points the other way.
-        assert_eq!((w, wm), (-1., 1.));
+        // +V runs along +Z; cross(+Y, +X) already points the other way, up
+        // the image.
+        assert_eq!((w, wm), (1., -1.));
         // A tangent already there is kept.
         let mut authored = quad(1.).0;
         authored[0].tangent = encode(Vec3::Z, -1.);

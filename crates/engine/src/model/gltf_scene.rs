@@ -869,13 +869,12 @@ fn primitive(
         .zip(uv)
         .map(|((p, n), uv)| ModelVertex::new(p, n, uv))
         .collect::<Vec<_>>();
-    // glTF's bitangent, cross(normal, tangent) times W, runs toward -V. The
-    // forward shader reads a normal map's green along +V, so the handedness
-    // turns over. Vertices without a usable tangent get one when stored.
+    // Stored as glTF has it: the bitangent, cross(normal, tangent) times W,
+    // runs up the image. Vertices without a usable tangent get one when stored.
     if let Some(tangents) = read.read_tangents().filter(|_| authored_frame) {
         for (v, t) in vertices.iter_mut().zip(tangents) {
             if t.iter().all(|x| x.is_finite()) {
-                v.tangent = art::visual::tangent::encode(Vec3::new(t[0], t[1], t[2]), -t[3]);
+                v.tangent = art::visual::tangent::encode(Vec3::new(t[0], t[1], t[2]), t[3]);
             }
         }
     }

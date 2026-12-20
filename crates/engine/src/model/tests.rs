@@ -546,7 +546,7 @@ fn tangent_cards(tangent: Option<[f32; 4]>, nodes: Value) -> Vec<u8> {
 }
 
 /// Every vertex's tangent runs along its triangles' +U, and the handedness
-/// turns cross(normal, tangent) toward their +V.
+/// turns cross(normal, tangent) toward their -V, up the image.
 fn assert_tangents_follow_texture(g: &Stream) {
     use art::visual::tangent::decode;
     for tri in g.indices.chunks_exact(3) {
@@ -561,7 +561,7 @@ fn assert_tangents_follow_texture(g: &Stream) {
             let (t, w) = decode(x.tangent).expect("a tangent on every vertex");
             let n = Vec3::new(x.normal[0] as f32, x.normal[1] as f32, x.normal[2] as f32).normalize();
             assert!(t.dot(along_u) > 0.99, "tangent {t} against +U {along_u}");
-            assert!(n.cross(t).dot(along_v) * w > 0.99, "handedness {w} against +V {along_v}");
+            assert!(n.cross(t).dot(along_v) * w < -0.99, "handedness {w} against +V {along_v}");
         }
     }
 }
@@ -581,9 +581,9 @@ fn tangents_are_generated_kept_when_authored_and_turn_with_mirrored_nodes() {
     let merged = convert("cards.glb", &tangent_cards(None, pair), &json!({})).unwrap();
     assert_eq!(merged.imported.model.pieces.len(), 1);
     assert_tangents_follow_texture(&merged.imported.stream);
-    // An authored tangent is kept, even one that does not follow +U, with
-    // glTF's handedness turned to the texture's +V.
-    let authored = convert("cards.glb", &tangent_cards(Some([0., 1., 0., 1.]), one), &json!({})).unwrap();
+    // An authored tangent is kept as glTF has it, even one that does not
+    // follow +U.
+    let authored = convert("cards.glb", &tangent_cards(Some([0., 1., 0., -1.]), one), &json!({})).unwrap();
     for v in &authored.imported.stream.vertices {
         assert_eq!(decode(v.tangent), Some((Vec3::Y, -1.)));
     }
