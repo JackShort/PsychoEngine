@@ -628,7 +628,7 @@ fn stream_plays_a_finite_cue_once_as_the_offline_mixer_renders_it() {
     assert!(wide.chunks(20).all(|f| f[..10].iter().all(|x| *x == 0.)));
     assert!(wide.chunks(20).any(|f| f[14].abs() > 0.01) && wide.chunks(20).skip(3100).any(|f| f[14] != f[15]));
     for (i, f) in wide.chunks(20).enumerate() {
-        let sum = vec2(f[10..].iter().step_by(2).sum(), f[11..].iter().skip(0).step_by(2).sum());
+        let sum = vec2(f[10..].iter().step_by(2).sum(), f[11..].iter().step_by(2).sum());
         assert!((sum - live[i]).abs().max_element() < 1e-6, "{i}");
     }
 
