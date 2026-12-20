@@ -33,9 +33,7 @@ The eleven domain packages below (part of the [catalog](CATALOG.md)'s fourteen f
 | [Destruction](plugins/destruction/README.md) | Fracture, support paths, physical separation and debris |
 | [Fluids](plugins/fluids/README.md) | Fluid volumes, transfers, gas transport and effects |
 
-[Harbour](tests/harbour/README.md) installs the nine simulation packages from Ocean through Fluids in one project with [explicit budgets](tests/harbour/project.json). Its headless and browser checks cover a moving sail, changing weather, a blocked pier and a water transfer. The separate `harbour` group in [compositions.json](compositions.json) exercises installation, export, seek and restore against the generated archives in a blank project.
-
-The [eleven-package route](tests/harbour/README.md#eleven-active-packages) adds a live waterfall and a changing sound to that fixture. Its checks compare the native run with both browser rendering profiles and the exported audio graph.
+The `harbour` group in [compositions.json](compositions.json) exercises multi-package installation, export, seek and restore against the generated archives in a blank project.
 
 ## Register the official registry
 
