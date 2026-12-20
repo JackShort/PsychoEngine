@@ -417,10 +417,17 @@ impl Rig {
 
         for rule in rig_slice.iter().chain(rt_slice.iter()) {
             let activation = rule.evaluate_activation(&values);
-            values.insert(rule.name.clone(), activation);
             if activation.abs() <= 1e-7 {
                 continue;
             }
+            values
+                .entry(rule.name.clone())
+                .and_modify(|prev| {
+                    if activation.abs() > prev.abs() {
+                        *prev = activation;
+                    }
+                })
+                .or_insert(activation);
             for m in &rule.morphs {
                 let mut hit = false;
                 match m.node.as_deref() {
