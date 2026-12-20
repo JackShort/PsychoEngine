@@ -55,6 +55,44 @@ class CrossBuild(unittest.TestCase):
             run.assert_not_called()
         self.assertFalse(self.lab.exists())
 
+    def test_desktop_player_plans_and_a_check_links_nothing(self):
+        def inspect(cmd):
+            if cmd == ["rustc", "-vV"]:
+                return "release: 1.99.0\ncommit-hash: " + "a"*40 + "\nhost: aarch64-apple-darwin"
+            if cmd[0] == "rustc":
+                return str(self.root)
+            return "test"
+        with mock.patch.object(cross.sys, "platform", "darwin"), \
+             mock.patch.object(cross.shutil, "which", return_value="/bin/test"), \
+             mock.patch.object(cross, "read", side_effect=inspect), \
+             mock.patch.object(cross, "has_std", return_value=True):
+            p = cross.plan(self.options(WIN, "--package", "desktop"))
+            self.assertEqual(p["command"][1], "build")
+            self.assertEqual(p["command"][-4:], ["-p", "desktop", "--bin", "psychoengine-player"])
+            self.assertTrue(p["artifact"].endswith("psychoengine-player.exe"))
+            self.assertEqual(p["stubbed"], [])
+            p = cross.plan(self.options(LINUX, "--package", "desktop", "--check"))
+            self.assertEqual((p["command"][1], p["mode"]), ("check", "check"))
+            self.assertEqual(p["stubbed"], ["alsa", "libudev"])
+            # Stubs never reach a build that links, nor the engine.
+            self.assertEqual(cross.plan(self.options(LINUX, "--package", "desktop"))["stubbed"], [])
+            self.assertEqual(cross.plan(self.options(LINUX, "--check"))["stubbed"], [])
+            self.assertEqual(cross.plan(self.options(LINUX))["command"][-4:], ["-p", "engine", "--bin", "engine"])
+        with self.assertRaises(SystemExit):
+            cross.parse(["--target", LINUX, "--output", "x", "--check", "--dry-run"])
+
+    def test_pkgconfig_stub_answers_only_for_stubbed_libraries(self):
+        def code(*args):
+            with mock.patch.object(cross.sys, "stdout", io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as stop:
+                    cross.stub_pkgconfig(*args)
+            return stop.exception.code, out.getvalue()
+        self.assertEqual(code("--libs", "--cflags", "alsa"), (0, ""))
+        self.assertEqual(code("--modversion", "libudev"), (0, "0.0.0-stub\n"))
+        self.assertEqual(code("--libs", "openssl")[0], 1)
+        self.assertEqual(code("--libs", "alsa", "x11")[0], 1)
+        self.assertEqual(code("--libs")[0], 1)
+
     def test_known_headers_and_wrong_cpu(self):
         path = self.root / "pe"
         for key, cpu in ((ARM, 0x100000c), (INTEL, 0x1000007)):

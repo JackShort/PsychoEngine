@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build one native CLI binary in a private Mac cross-build cache.
+"""Build one native CLI binary, or the desktop player, in a private Mac cross-build cache.
 
 No global rustup change, installation, signing identity, bundling or publishing.
 Stdout is one JSON record. Tool progress goes to stderr.
@@ -31,6 +31,11 @@ TARGETS = {
     "linux-x64": ("x86_64-unknown-linux-musl", "x86_64-linux-musl"),
     "windows-x64": ("x86_64-pc-windows-gnu", "x86_64-windows-gnu"),
 }
+# Workspace package and executable for each --package.
+PACKAGES = {"engine": ("engine", "engine"), "desktop": ("desktop", "psychoengine-player")}
+# System libraries the desktop player's Linux dependencies look up through
+# pkg-config at build time. A Mac has neither, so a type-check answers for them.
+STUB_LIBRARIES = ("alsa", "libudev")
 REGISTRY = "index.crates.io-1949cf8c6b5b557f"
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -275,12 +280,15 @@ def plan(args):
         tools.update(sdk=read(["xcrun", "--sdk", "macosx", "--show-sdk-path"]),
                      deployment=os.environ.get("MACOSX_DEPLOYMENT_TARGET", "11.0"))
     output = args.output.absolute()
-    binary = "engine.exe" if args.target == "windows-x64" else "engine"
-    command = ["cargo", "build", "--locked", "--offline", "--release", "--jobs", str(args.jobs),
-               "--target", target, "-p", "engine", "--bin", "engine"]
+    package, name = PACKAGES[args.package]
+    binary = name + ".exe" if args.target == "windows-x64" else name
+    # A check type-checks and runs build scripts but links nothing.
+    command = ["cargo", "check" if args.check else "build", "--locked", "--offline", "--release",
+               "--jobs", str(args.jobs), "--target", target, "-p", package, "--bin", name]
     return {
-        "target": args.target, "triple": target, "host": host,
-        "mode": "dryRun" if args.dry_run else "prepare" if args.prepare_only else "build",
+        "target": args.target, "triple": target, "host": host, "package": args.package,
+        "mode": "dryRun" if args.dry_run else "prepare" if args.prepare_only else "check" if args.check else "build",
+        "stubbed": list(STUB_LIBRARIES) if args.check and args.package == "desktop" and args.target == "linux-x64" else [],
         "tools": tools, "command": command, "jobs": args.jobs, "output": str(output),
         "lab": str(LAB), "artifact": str(LAB / "cargo-target" / target / "release" / binary),
         "std": {"ready": ready, "root": str(root), "component": pin},
@@ -338,6 +346,11 @@ def environment(p):
         arch = "arm64" if p["target"] == "macos-arm64" else "x86_64"
         cc = wrapper(bindir, "cc", [linker, "-arch", arch, *remap])
         cxx = wrapper(bindir, "c++", [read(["xcrun", "--find", "clang++"]), "-arch", arch, *remap])
+    if p.get("stubbed"):
+        # Only for a check, which links nothing: report the libraries present
+        # with no flags. A real build needs the target's development packages.
+        env["PKG_CONFIG"] = wrapper(bindir, "pkg-config-stub", [sys.executable, "-B", str(Path(__file__).resolve()), "_pkgconfig"])
+        env["PKG_CONFIG_ALLOW_CROSS"] = "1"
     env["CC_" + suffix] = cc
     env["CXX_" + suffix] = cxx
     env["CARGO_TARGET_" + suffix.upper() + "_LINKER"] = linker
@@ -414,6 +427,15 @@ def run_zig(path, arch, tool, *args):
     os.execv(path, [path, tool, "-target", arch, *args])
 
 
+def stub_pkgconfig(*args):
+    """Answer pkg-config for the stubbed libraries only, with empty flags."""
+    names = [a for a in args if not a.startswith("-")]
+    known = bool(names) and all(n in STUB_LIBRARIES for n in names)
+    if "--modversion" in args and known:
+        print("0.0.0-stub")
+    raise SystemExit(0 if known or "--version" in args else 1)
+
+
 def deliver(p, env, replace):
     path = Path(p["artifact"])
     binary_info(path, p["target"])
@@ -444,7 +466,7 @@ def build(args):
     if args.dry_run:
         return p
     output = Path(p["output"])
-    if not args.prepare_only:
+    if not args.prepare_only and not args.check:
         require(not output.is_symlink() and (not output.exists() or args.replace and output.is_file()),
                 "Output already exists. Use another path or --replace for a designated binary")
         require(output.resolve() != Path(p["artifact"]).resolve(), "Choose a destination outside the build cache")
@@ -463,6 +485,8 @@ def build(args):
             return p
         subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         require(sha(ROOT / "Cargo.lock") == p["lockSha256"], "Cargo.lock changed during compilation")
+        if args.check:
+            return p
         deliver(p, env, args.replace)
     return p
 
@@ -470,11 +494,15 @@ def build(args):
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=TARGETS, required=True)
+    parser.add_argument("--package", choices=PACKAGES, default="engine",
+                        help="engine (the CLI, default) or desktop (the player)")
     parser.add_argument("--output", required=True, type=Path, help="Specific destination file, including .exe for Windows")
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Inspect toolchain and print JSON without writing files")
     mode.add_argument("--prepare-only", action="store_true", help="Populate local tools without compiling or delivering")
+    mode.add_argument("--check", action="store_true",
+                      help="Type-check for the target without linking or delivering; --output is still required")
     parser.add_argument("--bootstrap", action="store_true", help="Fetch missing rust-std using the rustup manifest SHA-256")
     parser.add_argument("--replace", action="store_true", help="Atomically replace an existing output file after validation")
     return parser.parse_args(argv)
@@ -484,6 +512,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["_zig"]:
             run_zig(*sys.argv[2:])
+        if sys.argv[1:2] == ["_pkgconfig"]:
+            stub_pkgconfig(*sys.argv[2:])
         print(json.dumps(build(parse(sys.argv[1:])), separators=(",", ":")))
     except (ValueError, RuntimeError, OSError, KeyError, subprocess.CalledProcessError, tarfile.TarError) as error:
         print("Cross-build failed: " + str(error), file=sys.stderr)
