@@ -234,7 +234,7 @@ Built-in shapes are not listed.
 
 ### A triangle-limited scene
 
-`tests/dense_geometry.py` generates a sheet of two upright 4 m panels, rippled in depth, with a checker texture and two materials. `--density` sets its triangles. It places copies in a grid 9 m apart across and 6 m apart in depth. It cooks the scene with explicit clusters, then rebuilds the same revision through `models.refinement` with `mode:"off"`, so both builds hold the same source triangles. `tests/cluster-measure.mjs --shots dense` holds five cameras at 960 × 540. `street` stands 2 m up and looks down the grid, `aerial` looks down from 32 m, `edge` looks across the grid from one side, `far` stands 150 m back and `away` faces out of the grid, where only shadows are drawn.
+`tests/e2e/dense_geometry.py` generates a sheet of two upright 4 m panels, rippled in depth, with a checker texture and two materials. `--density` sets its triangles. It places copies in a grid 9 m apart across and 6 m apart in depth. It cooks the scene with explicit clusters, then rebuilds the same revision through `models.refinement` with `mode:"off"`, so both builds hold the same source triangles. `tests/e2e/cluster-measure.mjs --shots dense` holds five cameras at 960 × 540. `street` stands 2 m up and looks down the grid, `aerial` looks down from 32 m, `edge` looks across the grid from one side, `far` stands 150 m back and `away` faces out of the grid, where only shadows are drawn.
 
 Chromium 147 ran on this Mac's Apple GPU through Metal. When the display paces frames, the GPU idles between them and lowers its clock. Other sessions' tests on the same GPU then moved totals by two to four times between runs. `--burst 3` draws three frames per display refresh, which keeps the GPU busy. Each shot reads 240 frames of GPU timestamps after the cut settles. Each configuration ran until both builds had two runs free of other sessions' GPU tests, up to four runs, alternating which build went first. The tables give the median of those runs. The free runs of most configurations agreed within one 0.066 ms timestamp quantum. The widest spread between free runs was 0.33 ms, where something the check could not see was already using the GPU. The GPU could not be reserved, because other sessions ran GPU tests through most of the measurement. Rows marked † had at most one free run per build in two attempts. They give the median of all eight runs, which contended runs raised in single shots only.
 
@@ -283,7 +283,7 @@ The CPU work of cut selection is small. On the desktop player, `prepare` took 0.
 
 ### In the desktop player
 
-`tests/dense_desktop.py` exports both builds as native players and scripts the same five cameras in a 960 × 540 window, which draws 1920 × 1080 on this display. It reads the player's `Statistics` events, which carry GPU pass timings, submitted triangles, the memory estimate and CPU times. The display paces these frames, so GPU times include the idle clock and vary more between runs. Two runs of the largest scene, alternating:
+`tests/e2e/dense_desktop.py` exports both builds as native players and scripts the same five cameras in a 960 × 540 window, which draws 1920 × 1080 on this display. It reads the player's `Statistics` events, which carry GPU pass timings, submitted triangles, the memory estimate and CPU times. The display paces these frames, so GPU times include the idle clock and vary more between runs. Two runs of the largest scene, alternating:
 
 | Shot | Clustered GPU, two runs | Conventional GPU, two runs | Clustered triangles | Conventional triangles |
 |---|---:|---:|---:|---:|
@@ -330,22 +330,22 @@ Run from the engine directory with a current release host and web client. Select
 cargo test --locked -p art --features cook
 cargo test --locked -p player
 cargo test --locked -p engine diagnostics
-python3 tests/clustered_geometry.py --out target/relief-check --agent --conventional
-python3 tests/clustered_geometry.py --out target/relief-check --compact
-node tests/cluster-stream.mjs target/relief-check
-node tests/cluster-measure.mjs target/relief-check
-python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
-node tests/cluster-measure.mjs target/crowd-check
-node tests/cluster-measure.mjs target/crowd-check --compact
-python3 tests/dense_geometry.py --out target/dense-check
-node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2
-node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --compact
-node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --mobile
+python3 tests/e2e/clustered_geometry.py --out target/relief-check --agent --conventional
+python3 tests/e2e/clustered_geometry.py --out target/relief-check --compact
+node tests/e2e/cluster-stream.mjs target/relief-check
+node tests/e2e/cluster-measure.mjs target/relief-check
+python3 tests/e2e/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
+node tests/e2e/cluster-measure.mjs target/crowd-check
+node tests/e2e/cluster-measure.mjs target/crowd-check --compact
+python3 tests/e2e/dense_geometry.py --out target/dense-check
+node tests/e2e/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2
+node tests/e2e/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --compact
+node tests/e2e/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --mobile
 ./scripts/native.sh
-python3 tests/dense_desktop.py --out target/dense-check --repeat 2
-python3 tests/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
-python3 tests/clustered_geometry.py --out target/valley-check --compact
-node tests/cluster-stream.mjs target/valley-check
+python3 tests/e2e/dense_desktop.py --out target/dense-check --repeat 2
+python3 tests/e2e/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
+python3 tests/e2e/clustered_geometry.py --out target/valley-check --compact
+node tests/e2e/cluster-stream.mjs target/valley-check
 ```
 
 The first case generates and imports a textured two-material relief, repeats it with nonuniform scale, adds a driven copy that slides and turns every tick and places an occluder. It also adds a skinned tube playing a bending clip and an alpha-tested sheet. `--conventional` also builds the same revision with conventional levels for `cluster-measure.mjs`, and `--crowd` adds driven rows for a heavier measurement. The residency route then lowers the ceiling and checks that the full cut keeps its pages, that looking away evicts down to the ceiling and releases the evicted IDs, that returning requests them again, and that restoring the budget recovers the full cut. Its output phase lowers the shared output, checks that the farthest placements draw their floor, that the error scale widens until nothing is shed and that restoring the limit brings back the same cut. The motion phase checks the mover's cut, per-pixel motion vectors and occlusion. The skinned phase checks the bent tube against current depth and at every level. The cutout phase counts the sheet's covered pixels at every level. Each phase checks that its geometry choice leaves both digests alone. The Four Banners case needs authorized local sources. It operates on a private project copy. The browser fixture also sends corrupt page bytes, reads the same view twice and checks a mixed cut before and after installation. The separate worker check exercises the unmodified published player over localhost at 20 Mbps with 50 ms RTT and an extra 1.2 s delay on the first two hierarchy requests. It requires a visible parent substitution, convergence to zero visible misses and no duplicate or invalid requests.
@@ -369,7 +369,7 @@ On the Standard relief view, enabling current-frame depth rejection reduced subm
 
 ### Clustered and conventional on one scene
 
-`tests/cluster-measure.mjs` loads every page of a clustered build and of a conventional rebuild of the same revision. It holds four cameras at 960 × 540 while the simulation runs, and reads 240 frames of GPU timestamps, submitted triangles and the renderer's memory estimate. The crowd scene adds 60 driven copies of the relief at a third of its size in rows behind the occluder, for 63 placements in all. Chromium 147 on Apple Metal ran it twice at Standard and once at Compact, with the shared output and apex levels. The timestamps are quantized to 0.066 ms. Both Standard runs drew the same triangles.
+`tests/e2e/cluster-measure.mjs` loads every page of a clustered build and of a conventional rebuild of the same revision. It holds four cameras at 960 × 540 while the simulation runs, and reads 240 frames of GPU timestamps, submitted triangles and the renderer's memory estimate. The crowd scene adds 60 driven copies of the relief at a third of its size in rows behind the occluder, for 63 placements in all. Chromium 147 on Apple Metal ran it twice at Standard and once at Compact, with the shared output and apex levels. The timestamps are quantized to 0.066 ms. Both Standard runs drew the same triangles.
 
 | Shot | Clustered triangles | Conventional triangles | Clustered GPU p50, two runs | Conventional GPU p50, two runs |
 |---|---:|---:|---:|---:|

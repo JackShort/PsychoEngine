@@ -15,16 +15,16 @@
 // any. `--clean N` stops once every app has N such runs; `--repeat` caps
 // the attempts.
 //
-//   node tests/cluster-measure.mjs target/relief-check [--compact|--mobile] [--frames 240] [--repeat 1] [--size 960x540] [--burst 1]
-//   python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
-//   node tests/cluster-measure.mjs target/crowd-check
-//   python3 tests/dense_geometry.py --out target/dense-check
-//   node tests/cluster-measure.mjs target/dense-check --shots dense --repeat 3
+//   node tests/e2e/cluster-measure.mjs target/relief-check [--compact|--mobile] [--frames 240] [--repeat 1] [--size 960x540] [--burst 1]
+//   python3 tests/e2e/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
+//   node tests/e2e/cluster-measure.mjs target/crowd-check
+//   python3 tests/e2e/dense_geometry.py --out target/dense-check
+//   node tests/e2e/cluster-measure.mjs target/dense-check --shots dense --repeat 3
 import {strict as check} from 'node:assert'
 import fs from 'node:fs'
 import path from 'node:path'
 import {execSync} from 'node:child_process'
-import {fixture} from './harness.mjs'
+import {fixture} from '../runtime/harness.mjs'
 
 const args=process.argv.slice(2)
 const out=path.resolve(args.find(a=>!a.startsWith('--')))
@@ -52,7 +52,7 @@ const SHOTS={
     // Over the relief toward the rows a --crowd build adds behind it.
     wide:{eye:[0,7,14],target:[0,1.5,-12],fov:55},
   },
-  // tests/dense_geometry.py: rows of sheets from z=0 back to z=-42.
+  // tests/e2e/dense_geometry.py: rows of sheets from z=0 back to z=-42.
   dense:{
     street:{eye:[0,2,8],target:[0,2,-40],fov:45},
     aerial:{eye:[0,32,26],target:[0,0,-21],fov:50},

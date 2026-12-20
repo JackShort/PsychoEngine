@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
-import {fixture} from './harness.mjs'
-import {shots} from './shots.mjs'
-import {geometrySweep} from './geometry-residency.mjs'
+import {fixture} from '../runtime/harness.mjs'
+import {shots} from '../runtime/shots.mjs'
+import {geometrySweep} from '../runtime/geometry-residency.mjs'
 
 const out=path.resolve(process.argv[2])
 const state=JSON.parse(fs.readFileSync(path.join(out,'state.json')))

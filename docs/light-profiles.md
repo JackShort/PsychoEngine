@@ -74,6 +74,7 @@ cargo test --locked -p world light_profile
 cargo test --locked -p art profiles_pack
 cargo test --locked -p player quality
 python3 scripts/author.py tests/fixtures/light-profile.psy --out target/light-profile --browser
+node tests/e2e/light-profile.mjs target/light-profile
 ```
 
 The Rust tests cover:

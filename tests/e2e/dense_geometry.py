@@ -6,11 +6,11 @@ static, full-size copies: 64 by default, about 21 million source triangles.
 model size; --columns and --rows set the grid of copies.
 Both builds come from the same revision; only the clustered setting differs:
 the import asks for clusters and the rebuild turns them off.
-Measure them with tests/cluster-measure.mjs --shots dense in the browser and
-tests/dense_desktop.py in the desktop player.
+Measure them with tests/e2e/cluster-measure.mjs --shots dense in the browser and
+tests/e2e/dense_desktop.py in the desktop player.
 
-  python3 tests/dense_geometry.py --out target/dense-check [--density 320] [--columns 8 --rows 8]
-  node tests/cluster-measure.mjs target/dense-check --shots dense --repeat 3
+  python3 tests/e2e/dense_geometry.py --out target/dense-check [--density 320] [--columns 8 --rows 8]
+  node tests/e2e/cluster-measure.mjs target/dense-check --shots dense --repeat 3
 """
 import argparse
 import json
@@ -20,6 +20,7 @@ import struct
 import zlib
 
 from clustered_geometry import build
+import sys as _sys; from pathlib import Path as _Path; _sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "plugins"))
 from visual_diagnostics import Client, root
 
 

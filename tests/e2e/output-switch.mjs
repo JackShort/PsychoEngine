@@ -1,4 +1,4 @@
-// Run through tests/output_switch.py. The shipped page switches its display
+// Run through tests/e2e/output_switch.py. The shipped page switches its display
 // output while the game runs: the game's buttons send the platform's
 // `output` command, the page stores the choice and the worker reconnects
 // with a new surface. The game keeps its phase and its tick, and an SDR
@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import {writeFile} from 'node:fs/promises'
 import {createRequire} from 'node:module'
 import path from 'node:path'
-import {serve,openGPU,delay} from './harness.mjs'
+import {serve,openGPU,delay} from '../runtime/harness.mjs'
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?path.join(process.env.NODE_LIB,'pngjs'):'pngjs')
 
 const [,,root,out]=process.argv

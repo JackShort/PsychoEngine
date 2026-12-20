@@ -4,11 +4,11 @@
 // built-in wall, each laid its own way, and this reads the shading normal
 // there.
 //   python3 scripts/author.py tests/fixtures/normal-frames.psy --out target/normal-frames --browser
-//   node tests/normal-frames.mjs target/normal-frames
+//   node tests/e2e/normal-frames.mjs target/normal-frames
 import {strict as check} from 'node:assert'
 import {readFile,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
-import {fixture} from './harness.mjs'
+import {fixture} from '../runtime/harness.mjs'
 
 const [folder]=process.argv.slice(2)
 const game=JSON.parse(await readFile(join(folder,'author.json')))

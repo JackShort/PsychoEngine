@@ -64,7 +64,7 @@ All three profiles make the same choice and run the same transform. The cost is 
 
 ## Measured behaviour
 
-The [grading fixture](../tests/fixtures/grading.psy) has eight coloured panels and eight white panels whose emission doubles from one to the next. `tests/hdr-output.mjs` draws the same frames over three connections: no `output` option, `auto`, and `hdr` with a headroom of 4. It runs in headless Chromium 147 with WebGPU on an Apple M3 Max, at 960 × 540. Each grade set is the one `tests/grading.mjs` measures.
+The [grading fixture](../tests/fixtures/grading.psy) has eight coloured panels and eight white panels whose emission doubles from one to the next. `tests/e2e/hdr-output.mjs` draws the same frames over three connections: no `output` option, `auto`, and `hdr` with a headroom of 4. It runs in headless Chromium 147 with WebGPU on an Apple M3 Max, at 960 × 540. Each grade set is the one `tests/e2e/grading.mjs` measures.
 
 **SDR is unchanged.** Chromium reports a standard range here, so `auto` resolved to SDR. Its five frames matched the frames without an `output` option exactly: the largest code difference was 0. The existing grading tests (`grading.mjs`, `grading.py`, `grade-film.py`) passed unchanged with 0 code error.
 
@@ -78,7 +78,7 @@ The [grading fixture](../tests/fixtures/grading.psy) has eight coloured panels a
 | Neutral | 0.51 codes | none clipped | 2.06 × | 5.5% |
 | Film, eye adaptation | 0.00 codes | 1 of 1 | 2.96 × | 34.9% |
 
-A midtone is a sample below 0.6 in the SDR frame. No frame passed the headroom. Scene values before the display transform matched between modes. Eye adaptation changed its frame by up to 97 codes against the same frame at a fixed exposure, and by the same amount in both modes. `tests/hdr_output.py` predicts each presented HDR value with `grade.inspect` at headroom 4. Over 64 points, 8 of them above white, the largest error was 0.22 to 0.25 codes of SDR white.
+A midtone is a sample below 0.6 in the SDR frame. No frame passed the headroom. Scene values before the display transform matched between modes. Eye adaptation changed its frame by up to 97 codes against the same frame at a fixed exposure, and by the same amount in both modes. `tests/e2e/hdr_output.py` predicts each presented HDR value with `grade.inspect` at headroom 4. Over 64 points, 8 of them above white, the largest error was 0.22 to 0.25 codes of SDR white.
 
 **Interface.** The game's menu over the film frame changed 475,991 pixels. Over the 270,022 that lie on midtones, HDR and SDR differed by at most 1 code. No menu pixel was brighter than both SDR white and the scene beneath it. The brightest, 300 codes (1.18 × white encoded), is a highlight seen through a translucent panel.
 
@@ -97,7 +97,7 @@ A midtone is a sample below 0.6 in the SDR frame. No frame passed the headroom. 
 
 Present times are medians of three readings. One surface image is 16,588,800 bytes in HDR and 8,294,400 in SDR. The renderer's memory estimate was 181,440,720 bytes in every mode. In HDR the frame peaked at 4.05 times SDR white. 32.2% of its pixels were above white, 5.4% above twice white and 0.33% above four times white. The menu's pause button had the same codes in the SDR and HDR captures.
 
-**Switching while a game runs.** [The output-switch fixture](../tests/fixtures/output-switch.psy) has eight coloured boxes and eight white boxes whose emission triples from one to the next. Its game screen has three buttons that send `command("output", …)`. `tests/output-switch.mjs` plays the exported page in headless Chromium 147. It presses HDR, SDR and Auto, then changes the page's `(dynamic-range: high)` answer with Auto chosen, then presses SDR and HDR again.
+**Switching while a game runs.** [The output-switch fixture](../tests/fixtures/output-switch.psy) has eight coloured boxes and eight white boxes whose emission triples from one to the next. Its game screen has three buttons that send `command("output", …)`. `tests/e2e/output-switch.mjs` plays the exported page in headless Chromium 147. It presses HDR, SDR and Auto, then changes the page's `(dynamic-range: high)` answer with Auto chosen, then presses SDR and HDR again.
 
 * Every change reconnected the renderer and kept the game running. The tick went on, nothing recovered, and the game's `requested → mode` line matched the report.
 * From the press to the first frame in the new mode took 0.11 to 1.23 s over four runs, measured in steps of the page's statistics messages. The worker's frame counter starts again at each reconnect.
@@ -106,7 +106,7 @@ Present times are medians of three readings. One surface image is 16,588,800 byt
 * The stored choice opened the reloaded page in HDR.
 * Started with `--force-color-profile=hdr10`, Chromium reports a high range. There `auto` gave HDR, with the assumed headroom of 3.
 
-`tests/output_switch.py --desktop` presses the same buttons through `--script` in the exported desktop player on the XDR display:
+`tests/e2e/output_switch.py --desktop` presses the same buttons through `--script` in the exported desktop player on the XDR display:
 
 | Step | Mode | Format | Headroom 45 frames later | Surface image |
 | --- | --- | --- | --- | ---: |
@@ -119,7 +119,7 @@ macOS reports the headroom the display has now, and it climbs once a window pres
 
 **A window moving between displays.** This Mac has one display, so no window was moved between an HDR and an SDR display. A unit test feeds the desktop player's headroom tracking the reports such a move gives. Going from 10.75 to 1, the transform eases to the SDR picture in 60 to 100 frames and ends on the SDR parameters exactly. It never brightens on the way, and it returns to 10.75 when that is reported again. A report of NaN keeps the last figure. In the browser, an `auto` choice follows the media query's change, as above.
 
-**scRGB.** `tests/output_switch.py --desktop` also captures the HDR frame twice: once through Metal's encoded extended sRGB and once through linear scRGB, with `PSYCHOENGINE_HDR_ENCODING=linear`. The report gave `extended-srgb-linear` and a `surfaceWhite` of 1, since macOS scRGB is relative. Over an 8 × 10 grid of cells, the two frames differed by at most 1.99 codes. That was in the row of interface text, whose antialiased edges blend in linear light on scRGB. Two runs of the encoded surface differ by up to 1 code in the lit cells. The peaks were 8.59 and 8.59 times SDR white, and the shares above white 11.89% and 11.88%. With grain at 16 in a variant of the fixture, a dark background had the same mean, 25.42 codes, and spread, 4.64, in both.
+**scRGB.** `tests/e2e/output_switch.py --desktop` also captures the HDR frame twice: once through Metal's encoded extended sRGB and once through linear scRGB, with `PSYCHOENGINE_HDR_ENCODING=linear`. The report gave `extended-srgb-linear` and a `surfaceWhite` of 1, since macOS scRGB is relative. Over an 8 × 10 grid of cells, the two frames differed by at most 1.99 codes. That was in the row of interface text, whose antialiased edges blend in linear light on scRGB. Two runs of the encoded surface differ by up to 1 code in the lit cells. The peaks were 8.59 and 8.59 times SDR white, and the shares above white 11.89% and 11.88%. With grain at 16 in a variant of the fixture, a dark background had the same mean, 25.42 codes, and spread, 4.64, in both.
 
 ## Limits
 
@@ -142,10 +142,10 @@ cargo test --locked -p world grading
 cargo test --locked -p player --lib output
 node --test tests/unit/support.test.mjs
 python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
-node tests/hdr-output.mjs target/grade-study
-python3 tests/hdr_output.py target/grade-study
-node tests/settings-output.mjs
-python3 tests/output_switch.py --desktop
+node tests/e2e/hdr-output.mjs target/grade-study
+python3 tests/e2e/hdr_output.py target/grade-study
+node tests/e2e/settings-output.mjs
+python3 tests/e2e/output_switch.py --desktop
 ```
 
-The Rust tests cover the transform below and above each knee, gamma and contrast in HDR, the choice of mode, the display range, and decoding a read-back surface. The support test covers the stored choice and the display range a page sends. `tests/settings-output.mjs` checks the battle page's settings choice. `tests/hdr-output.mjs` writes `hdr/summary.json` and `hdr/display.json` to the fixture folder. `tests/hdr_output.py` reads `display.json` and writes `hdr/prediction.json`. `tests/output_switch.py` authors the output-switch fixture into `target/output-switch` and runs `tests/output-switch.mjs`. With `--desktop` it also runs the desktop player's switches and the scRGB comparison, and writes `switch.json` and `desktop.json`. The Rust tests also cover a window's move to an SDR display and back, and the scRGB white and capture encoding.
+The Rust tests cover the transform below and above each knee, gamma and contrast in HDR, the choice of mode, the display range, and decoding a read-back surface. The support test covers the stored choice and the display range a page sends. `tests/e2e/settings-output.mjs` checks the battle page's settings choice. `tests/e2e/hdr-output.mjs` writes `hdr/summary.json` and `hdr/display.json` to the fixture folder. `tests/e2e/hdr_output.py` reads `display.json` and writes `hdr/prediction.json`. `tests/e2e/output_switch.py` authors the output-switch fixture into `target/output-switch` and runs `tests/e2e/output-switch.mjs`. With `--desktop` it also runs the desktop player's switches and the scRGB comparison, and writes `switch.json` and `desktop.json`. The Rust tests also cover a window's move to an SDR display and back, and the scRGB white and capture encoding.

@@ -68,7 +68,7 @@ Parallax moves a relief material's reads by up to the height divided by the cosi
 
 **Several views.** Every view of a frame adds its requests to the same bits: the first view clears them, each view gathers its own pixels with the same rotation, and the last view starts the readback. A split screen therefore asks for what every view sees.
 
-**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session. `tests/virtual_texturing.py --levels` covers this path. Its game opens in a hall with no streamed material and changes level to a vault whose two walls stream 4096 tiles. A live material swap that brings in tiles adds the attachment the same way. `tests/virtual_texturing.py --swap` covers both live paths. The development host passes page requests through, and a swap drops the pages of the build it leaves.
+**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session. `tests/e2e/virtual_texturing.py --levels` covers this path. Its game opens in a hall with no streamed material and changes level to a vault whose two walls stream 4096 tiles. A live material swap that brings in tiles adds the attachment the same way. `tests/e2e/virtual_texturing.py --swap` covers both live paths. The development host passes page requests through, and a swap drops the pages of the build it leaves.
 
 **Requests.** Every wanted tile brings its coarser ancestors. The missing ones are ordered coarsest first, since a coarse tile also stands in for every finer one below it. `Renderer.virtualRequests()` lists up to eight pages, each with a mask of the tiles it should deliver.
 
@@ -144,9 +144,9 @@ The forward pass costs 0.2 to 0.3 ms more and the whole frame 0.2 to 0.5 ms more
 
 **A level change.** In the browser the hall reported no virtual texturing and fetched no page. The vault was entered at tick 62. Its first tiles were resident by tick 94 to 114 over two runs. It settled at 16 and 31 tiles wanted, with 23 and 31 resident and none missing, from 4 page deliveries of 2 fetched pages. Every page came from the vault's level package. In the desktop player the hall reported texturing disabled with no cache allocated. The vault then settled at 205 tiles wanted and 205 resident, none missing, from 16 pages, with the 65,253,888-byte cache allocated at the change. The browser drew 960 × 540 internal pixels and the desktop 1690 × 950, so the desktop's view needed finer levels.
 
-**Desktop player.** `tests/virtual_texturing.py --desktop` exports the first project natively and plays it in a 960 × 540 window on an Apple M3 Max with Metal: Standard, BC7, 1690 × 950 internal pixels at a 1920 × 1080 surface. Forty frames into play the starting view, both walls 6 m away, wanted 205 tiles and held all 205, from 16 pages and 7,583,360 uploaded bytes, with no eviction. The feedback pass took 0.094 and 0.118 ms by timestamp query in two runs. Frames held the display's 16.7 ms. The renderer's memory estimate was 266,396,024 bytes.
+**Desktop player.** `tests/e2e/virtual_texturing.py --desktop` exports the first project natively and plays it in a 960 × 540 window on an Apple M3 Max with Metal: Standard, BC7, 1690 × 950 internal pixels at a 1920 × 1080 surface. Forty frames into play the starting view, both walls 6 m away, wanted 205 tiles and held all 205, from 16 pages and 7,583,360 uploaded bytes, with no eviction. The feedback pass took 0.094 and 0.118 ms by timestamp query in two runs. Frames held the display's 16.7 ms. The renderer's memory estimate was 266,396,024 bytes.
 
-**Live swaps.** `tests/virtual_texturing.py --swap` builds two projects in the development host and swaps each live in a Chromium session.
+**Live swaps.** `tests/e2e/virtual_texturing.py --swap` builds two projects in the development host and swaps each live in a Chromium session.
 
 * **Model swap.** The walls GLB cooked at 512 is replaced by the same GLB at 4096 with `models.swap`.
 * **Material swap.** A grid surface on a plate is replaced by the same surface at 4096 with `runtime.apply`, which plans it as a material swap.
@@ -187,10 +187,10 @@ cargo test --locked -p player --lib materials::tiles
 cargo test --locked -p player --test material_detail
 cargo test --locked -p player --lib tile_feedback
 node --test tests/unit/virtual-pages.test.mjs
-python3 -B tests/virtual_texturing.py
-python3 -B tests/virtual_texturing.py --desktop
-python3 -B tests/virtual_texturing.py --levels --desktop
-python3 -B tests/virtual_texturing.py --swap
+python3 -B tests/e2e/virtual_texturing.py
+python3 -B tests/e2e/virtual_texturing.py --desktop
+python3 -B tests/e2e/virtual_texturing.py --levels --desktop
+python3 -B tests/e2e/virtual_texturing.py --swap
 ```
 
-The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. `--swap` builds the two swap projects and swaps them live in Chromium through the development host, and writes `swap.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
+The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/e2e/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/e2e/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/e2e/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. `--swap` builds the two swap projects and swaps them live in Chromium through the development host, and writes `swap.json`. Run `node tests/e2e/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.

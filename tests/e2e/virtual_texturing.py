@@ -39,7 +39,7 @@ import tempfile
 import time
 import zlib
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, root  # noqa: E402
 
 EDGE = 4096
@@ -340,7 +340,7 @@ def play_levels(c, state, out, native):
     """The level change in Chromium and, with `native`, in the desktop player."""
     result = dict(build=state["build"], vaultSlots=state["vaultSlots"])
     web = c("export.web", build=state["build"], path="dist/web", requestKey="web")
-    subprocess.run(["node", "tests/virtual-levels.mjs", web["path"], str(out / "levels-browser.json")],
+    subprocess.run(["node", "tests/e2e/virtual-levels.mjs", web["path"], str(out / "levels-browser.json")],
                    cwd=root, check=True, timeout=600)
     result["browser"] = json.loads((out / "levels-browser.json").read_text())
     if native:
@@ -598,7 +598,7 @@ def main():
         return desktop(c, state, out)
     if args.prepare:
         return
-    subprocess.run(["node", "tests/virtual-texturing.mjs", str(out)], cwd=root, check=True, timeout=900)
+    subprocess.run(["node", "tests/e2e/virtual-texturing.mjs", str(out)], cwd=root, check=True, timeout=900)
 
 
 if __name__ == "__main__":

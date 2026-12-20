@@ -4,12 +4,12 @@
 // feature in the shading fixture's detail row on and off, and `decals` the
 // lighting-depth fixture's decal row with its textured decal, flat and off.
 //
-//   node tests/material-depth-timing.mjs target/shading --shots stage [--label before] [--compact]
-//   node tests/material-depth-timing.mjs target/lighting-depth --shots decals [--reverse] [--frames 240] [--size 1280x720]
-//   node tests/material-depth-timing.mjs target/shading --shots detail --paired [--compact]
+//   node tests/e2e/material-depth-timing.mjs target/shading --shots stage [--label before] [--compact]
+//   node tests/e2e/material-depth-timing.mjs target/lighting-depth --shots decals [--reverse] [--frames 240] [--size 1280x720]
+//   node tests/e2e/material-depth-timing.mjs target/shading --shots detail --paired [--compact]
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
-import {fixture} from './harness.mjs'
+import {fixture} from '../runtime/harness.mjs'
 
 const args=process.argv.slice(2)
 const folder=args.find(a=>!a.startsWith('--'))

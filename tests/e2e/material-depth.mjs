@@ -3,9 +3,9 @@
 // and with that one feature off, in the shading fixture's detail row, and
 // with the features they meet: virtual tiles, area lights and traced
 // reflections. Readings come from linear debug views. Run by
-// tests/shading.mjs after its stages.
+// tests/e2e/shading.mjs after its stages.
 import {strict as check} from 'node:assert'
-import {fixture} from './harness.mjs'
+import {fixture} from '../runtime/harness.mjs'
 
 const aspect=960/540
 // Where a world point lands in the frame, as fractions from the top left.
@@ -19,7 +19,7 @@ export function project(camera,point){
 }
 // Installed once per page: hands the renderer the virtual tiles it asks
 // for, prepared as the decoder worker prepares them, and draws until it
-// asks for nothing more. See tests/virtual-texturing.mjs.
+// asks for nothing more. See tests/e2e/virtual-texturing.mjs.
 function install(content){
   let prepare
   window.feed=async(limit=8)=>{

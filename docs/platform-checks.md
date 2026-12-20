@@ -28,7 +28,7 @@ Read from the code, not run:
 * **SDR surface.** `Bgra8Unorm`, or `Rgba8Unorm`, as on the Mac. The present pass encodes sRGB itself.
 * **HDR surface.** Direct3D 12 and most Vulkan drivers offer `Rgba16Float` only in linear extended sRGB (scRGB). There the player writes linear values. On Windows it scales them by the desktop's SDR white level over 80 nits, because scRGB 1.0 is 80 nits there. The report gives `colorSpace: "extended-srgb-linear"` and the scale as `surfaceWhite`. On this Mac the same path ran with `PSYCHOENGINE_HDR_ENCODING=linear` ([HDR output](hdr-output.md)).
 * **Display range and headroom.** wgpu reads them from DXGI on Windows, on both backends. On Linux it reports neither. So `auto` gives SDR there, and `hdr` assumes a headroom of 3.
-* **Ray queries.** They are requested where the adapter offers wgpu's experimental feature. On Vulkan that needs `VK_KHR_ray_query` and acceleration structures. On Direct3D 12 it needs shader model 6.5, so DXC. If device creation fails with them requested, the renderer does not retry without them: the connect fails. `PSYCHOENGINE_RAY_QUERY=off` is the way round it.
+* **Ray queries.** They are requested where the adapter offers wgpu's experimental feature. On Vulkan that needs `VK_KHR_ray_query` and acceleration structures. On Direct3D 12 it needs shader model 6.5, so DXC. If device creation, the probe pipeline or an acceleration-structure build fails with them requested, the renderer falls back to the software walk and says why in `device.rayQueryPath`. `PSYCHOENGINE_RAY_QUERY=off` selects the walk from the start.
 * **Block compression.** BC7 where the device offers BC, which every desktop GPU does. Otherwise ASTC 4×4, then ETC2, then RGBA8. The tile cache and arrays take whichever was chosen. Tiles are 136 texels, a multiple of the 4-texel block. The BC7 cache is 42 × 42 slots, 5,712 texels on a side, inside the default 8,192 limit.
 * **Shadow atlases** use only WebGPU core formats, the same on every backend.
 
@@ -40,8 +40,8 @@ Each check names what to look at. "Report" means `metrics.graphics` in a desktop
 
 1. Build the player on the machine: `scripts/native.sh` on Linux, with the ALSA and udev development packages installed. On Windows, use the linked `x86_64-pc-windows-gnu` build from the Mac or an MSVC build. Export a game with `export.native` and start it.
 2. `metrics.graphics.device`: `backend`, `name`, `bc7Enabled`, `f16Enabled`, `rayQueries` and `textureCompression`. Note which backend was chosen.
-3. Run the desktop parity check (`route.play --runner desktop`, in [checking parity](native-player.md#checking-parity)) and `tests/virtual_texturing.py --desktop` with the machine's player. Compare their figures with the Mac figures in [the desktop player](native-player.md) and [virtual texturing](virtual-texturing.md).
-4. Start with `PSYCHOENGINE_RAY_QUERY=off`, then without it, on a GPU that offers ray queries. Compare `metrics.graphics.meshTracing` and the frame time. Check that the device is created at all with ray queries on. It is not retried without them.
+3. Run the desktop parity check (`route.play --runner desktop`, in [checking parity](native-player.md#checking-parity)) and `tests/e2e/virtual_texturing.py --desktop` with the machine's player. Compare their figures with the Mac figures in [the desktop player](native-player.md) and [virtual texturing](virtual-texturing.md).
+4. Start with `PSYCHOENGINE_RAY_QUERY=off`, then without it, on a GPU that offers ray queries. Compare `metrics.graphics.meshTracing` and the frame time. Read `device.rayQueryPath` for the path in use, its state and the reason. If ray queries could not be used, the player should still start and report the walk.
 5. Watch stderr for wgpu validation errors. The player prints uncaptured device errors there.
 
 ### Windows

@@ -131,7 +131,7 @@ Before vertex tangents, a model's normal maps turned in a gradient frame that ra
 
 Scenery, terrain and decals read a normal map as models do: red along the texture's +U and green up its image. They have no vertex tangents. Tiled scenery takes its frame from screen gradients, turned over to run along +U; terrain, cliffs and decals lay their maps along the world axes their texture runs along. Before, scenery's gradient frame mirrored red, and terrain, cliffs, the legacy meadow and decals applied green down the image instead of up it. The stone that built-in props of slots 10 and 11 lay over themselves read its map along the screen's axes, so its light turned with the camera; it now uses its texture's frame.
 
-`tests/normal-frames.mjs` lays one constant normal map, 0.3 along +U and 0.15 up the image, on flat ground with a quarter-turned variation blended over it in patches, under a decal and on a built-in wall's stone. It reads where the shading normal leans at 81 points of each, in both profiles at 960 by 540, and checks the mean angle from where glTF says it should lean:
+`tests/e2e/normal-frames.mjs` lays one constant normal map, 0.3 along +U and 0.15 up the image, on flat ground with a quarter-turned variation blended over it in patches, under a decal and on a built-in wall's stone. It reads where the shading normal leans at 81 points of each, in both profiles at 960 by 540, and checks the mean angle from where glTF says it should lean:
 
 | Place | Before | After |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ Of the examples, four-banners draws all of these: prototype props such as its ar
 
 ### Measured
 
-The shading fixture's tangent row holds spheres of 8 rings and 16 segments. `tests/material-depth.mjs` draws each with the vertex frame and with the gradient frame, in both profiles at 960 by 540:
+The shading fixture's tangent row holds spheres of 8 rings and 16 segments. `tests/e2e/material-depth.mjs` draws each with the vertex frame and with the gradient frame, in both profiles at 960 by 540:
 
 | Reading | Vertex frame | Gradient frame |
 | --- | --- | --- |
@@ -262,7 +262,7 @@ What each feature adds to the forward pass, as the median of twelve differences 
 | Vertex tangent frame, against the gradient frame | Coarse brushed sphere over about a quarter of the frame | −0.24 | +0.02 |
 | Wrinkle maps | Wrinkle tile over about a third of the frame | +0.24, +0.05 | −0.03 |
 
-Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export.
+Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/e2e/material-depth-timing.mjs` repeats these measurements on any export.
 
 ## Skin
 
@@ -326,7 +326,7 @@ No texture or buffer binding was added:
 
 ### Measured
 
-The shading fixture's wrinkle tile, `wrinkle-tile` in `shading.assets`, is skin with a flat normal map, a stretched map that leans 0.57 along +U and a compressed one that leans 0.57 up the image. Its left half is one region and its right half another. `raise` at full weight stretches the left, and `frown` at half weight compresses the right. `tests/material-depth.mjs` reads the mean lean of the shading normal over each half at 960 by 540:
+The shading fixture's wrinkle tile, `wrinkle-tile` in `shading.assets`, is skin with a flat normal map, a stretched map that leans 0.57 along +U and a compressed one that leans 0.57 up the image. Its left half is one region and its right half another. `raise` at full weight stretches the left, and `frown` at half weight compresses the right. `tests/e2e/material-depth.mjs` reads the mean lean of the shading normal over each half at 960 by 540:
 
 | Reading | Wanted | Standard | Compact |
 | --- | --- | --- | --- |
@@ -470,6 +470,7 @@ Read `metrics.graphics.surfaceFamilies` on the presented player. Counts refer to
 
 ```sh
 python3 scripts/author.py tests/fixtures/shading.psy --out target/light-stage --browser
+REPORT=target/light-stage FRAMES=target/light-stage-view W=1280 H=720 node tests/e2e/shading.mjs
 ```
 
 The script compares the seven families with a second row of standard surfaces under matching lights. The camera switches with Space. It checks the actual family counts, samples 14,071 pixels per surface at this resolution and verifies that all six specialised layers alter the image. Indirect light and spatial variation can affect even the control surface. The measurement detects a missing response and cannot certify an exact BRDF.
@@ -480,5 +481,5 @@ Scenery's normal map frames have a fixture of their own, which [Scenery and terr
 
 ```sh
 python3 scripts/author.py tests/fixtures/normal-frames.psy --out target/normal-frames --browser
-node tests/normal-frames.mjs target/normal-frames
+node tests/e2e/normal-frames.mjs target/normal-frames
 ```

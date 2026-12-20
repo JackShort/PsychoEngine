@@ -69,6 +69,9 @@ On a display with headroom above SDR white, the player can present highlights br
 
 ```sh
 python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
+node tests/e2e/grading.mjs target/grade-study
+python3 tests/e2e/grading.py target/grade-study
+python3 tests/e2e/grade-film.py target/grade-study
 ```
 
 The fixture checks a bracketed gray ramp and colored panels. It measures the change in edge energy when shifting focus, exercises interpolated camera controls and compares two three-frame film plans against the same replay.

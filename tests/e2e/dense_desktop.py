@@ -1,14 +1,14 @@
-"""Measure the dense scene of tests/dense_geometry.py in the desktop player.
+"""Measure the dense scene of tests/e2e/dense_geometry.py in the desktop player.
 
 Exports both builds natively, then plays each in a window from a script that
 starts the game, fixes the resolution scale at 1 and holds the camera on the
-shots tests/cluster-measure.mjs --shots dense uses. Each shot reads several
+shots tests/e2e/cluster-measure.mjs --shots dense uses. Each shot reads several
 inspections; each carries the pass timings since the last report and the
 geometry report. Runs repeat and alternate which build goes first.
 
 Needs a player built by scripts/native.sh. DESKTOP_PLAYER names another one.
 
-  python3 tests/dense_desktop.py --out target/dense-check [--repeat 3]
+  python3 tests/e2e/dense_desktop.py --out target/dense-check [--repeat 3]
 """
 import argparse
 import json
@@ -17,6 +17,7 @@ from pathlib import Path
 import statistics
 import subprocess
 
+import sys as _sys; from pathlib import Path as _Path; _sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "plugins"))
 from visual_diagnostics import Client, root
 
 SHOTS = {

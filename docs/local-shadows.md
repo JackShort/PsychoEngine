@@ -175,7 +175,11 @@ cargo test --locked -p art scene
 python3 scripts/author.py tests/fixtures/shadows.psy --out target/shadow-study --browser
 node tests/plugins/shadows.mjs target/shadow-study
 python3 scripts/author.py tests/fixtures/local-depth.psy --out target/local-depth --browser
+node tests/e2e/local-depth.mjs target/local-depth
 python3 scripts/author.py tests/fixtures/local-actor.psy --out target/local-actor --browser
+node tests/e2e/local-actor.mjs target/local-actor
+python3 -B tests/e2e/illumination.py target/lamp-test
+node tests/e2e/illumination.mjs target/lamp-test
 ```
 
 The Rust checks cover the allocator's splits and merges, coverage sizing and culling, growing and shrinking the atlas with tiles carried over, reuse, actor composition over the static cache, priority under pressure, spot, override and parking cases, rectangle faces, plugin layers, source validation, editing, interpolation and packing, the highlight table against quadrature, and shader validation. The shadow fixture measures linear light at the centre of a panel. Its moving mesh has `gi: false`, so the transport hierarchy cannot supply its silhouette. It checks reuse after a colour change, updates after moves, and that all 13 faces hold tiles larger than the earlier layers.

@@ -1,10 +1,10 @@
 // Compare traced static meshes against the box-proxy control, which is the
 // same frame drawn with shading:{meshTracing:false}. Readings come from
-// resolved linear HDR. Usage: node tests/mesh-tracing.mjs <authored folder>
+// resolved linear HDR. Usage: node tests/e2e/mesh-tracing.mjs <authored folder>
 import {strict as check} from 'node:assert'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
-import {fixture} from './harness.mjs'
+import {fixture} from '../runtime/harness.mjs'
 
 const [folder,...extra]=process.argv.slice(2)
 const game=JSON.parse(await readFile(join(folder,'author.json')))

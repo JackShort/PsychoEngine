@@ -1,9 +1,9 @@
 """Switch the display output while a game runs, in Chromium and the desktop player.
 
-    python3 tests/output_switch.py [--out target/output-switch] [--desktop]
+    python3 tests/e2e/output_switch.py [--out target/output-switch] [--desktop]
 
 Authors tests/fixtures/output-switch.psy, whose game screen has three
-buttons that send the platform's `output` command. tests/output-switch.mjs
+buttons that send the platform's `output` command. tests/e2e/output-switch.mjs
 drives the shipped page. With --desktop the exported player presses the
 same buttons through --script: a scripted run starts in SDR, then HDR,
 SDR and auto, each with the game still playing, and the last choice is
@@ -14,7 +14,7 @@ switch.json and, with --desktop, desktop.json into the output folder.
 """
 from pathlib import Path
 import argparse, json, os, struct, subprocess, sys, zlib
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, root
 
 FIXTURE = root / "tests/fixtures/output-switch.psy"
@@ -180,7 +180,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     receipt = authored(out, args.engine.resolve())
-    subprocess.run(["node", "tests/output-switch.mjs", receipt["export"], str(out / "switch.json")],
+    subprocess.run(["node", "tests/e2e/output-switch.mjs", receipt["export"], str(out / "switch.json")],
                    cwd=root, check=True, timeout=900)
     if args.desktop:
         c = Client(args.engine.resolve(), out / "state")

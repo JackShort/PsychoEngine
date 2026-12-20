@@ -14,7 +14,7 @@ that the probe rays take the walk and why, and draw the walk's image. Needs `./s
 and `scripts/native.sh`.
 
     python3 scripts/author.py tests/fixtures/bench-courtyard.psy --out target/bench-courtyard
-    python3 tests/ray_queries.py target/bench-courtyard target/v030-showcase
+    python3 tests/e2e/ray_queries.py target/bench-courtyard target/v030-showcase
 """
 import json
 import os
@@ -26,7 +26,7 @@ import subprocess
 import sys
 import zlib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PLAYER = Path(os.environ.get("DESKTOP_PLAYER") or ROOT/"target/native/psychoengine-player")
 OUT = ROOT/"target/ray-queries"
 ROUNDS = int(os.environ.get("ROUNDS", "4"))
