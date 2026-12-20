@@ -19,7 +19,7 @@ mod wav;
 type Result<T> = std::result::Result<T, String>;
 const MAX_WIRE: usize = 32 << 20;
 const MAX_HEADER: usize = 1 << 20;
-const MAX_FILES: usize = 8;
+const MAX_FILES: usize = 32;
 pub const RATE: usize = 48_000;
 const MAX_FRAMES: usize = RATE * 60;
 const MAX_LIVE: usize = RATE * 160;

@@ -559,8 +559,8 @@ impl Plan {
         if live_cost > super::continuous::MAX_STREAM_COST {
             return Err("continuous graph exceeds per-sample processing budget".into());
         }
-        if delay > RATE * 12 {
-            return Err("combined delay memory exceeds 12 seconds".into());
+        if delay > RATE * 24 {
+            return Err("combined delay memory exceeds 24 seconds".into());
         }
         let output = match &spec.output {
             Some(id) => *ids

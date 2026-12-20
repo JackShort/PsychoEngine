@@ -275,6 +275,7 @@ impl Trigger {
             spatial: self.spatial.clone(),
             moved: self.moved.clone(),
             obstruction: None,
+            diffraction: None,
         }))
     }
 }
@@ -323,6 +324,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
                 sample: when(row.sample, row.tick)?.into(),
                 instance: Some(row.voice.clone()),
                 obstruction: Some(row.row()?),
+                diffraction: row.diffraction,
                 ..Default::default()
             })
         }

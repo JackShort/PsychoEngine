@@ -1,7 +1,7 @@
 //! The event host and the sample clock share these declarations.
 use super::*;
 
-pub const MAX_PARAMETERS: usize = 64;
+pub const MAX_PARAMETERS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

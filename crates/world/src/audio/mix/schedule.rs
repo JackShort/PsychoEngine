@@ -174,10 +174,10 @@ pub(super) fn schedule(
         return Err("at most 1024 cues per mix".into());
     }
     let listener_speed = scene.map_or(0., |_| Key::speed(keys));
-    let mut measured = BTreeMap::<&str, Vec<(u64, [f32; 4])>>::new();
+    let mut measured = BTreeMap::<&str, Vec<(u64, [f32; 4], Option<DiffractionPath>)>>::new();
     for row in &request.acoustics {
         let entry = measured.entry(&row.voice).or_default();
-        entry.push((when(row.sample, row.tick)?.into(), row.row()?));
+        entry.push((when(row.sample, row.tick)?.into(), row.row()?, row.diffraction));
     }
     for rows in measured.values_mut() {
         rows.sort_by_key(|r| r.0);
@@ -260,8 +260,13 @@ pub(super) fn schedule(
                 (next.velocity.length(), listener_speed)
             };
             let mut r = Renderer::new(scene, &cue.spatial, cue.range, source, listener);
-            for &(sample, row) in measured.get(next.id.as_str()).into_iter().flatten() {
-                r.obstruct(sample, row)
+            let rows = measured.get(next.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let has_diff = rows.iter().any(|(_, _, d)| d.is_some());
+            for &(sample, row, diff) in rows {
+                r.obstruct(sample, row);
+                if has_diff {
+                    r.diffract(sample, diff);
+                }
             }
             Box::new(r)
         });

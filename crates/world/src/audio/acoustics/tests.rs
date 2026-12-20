@@ -752,3 +752,182 @@ fn live_probe_follows_started_moved_and_stopped_voices() {
     assert_eq!((probe.drain(141 * 800).len(), probe.following()), (0, 1));
     assert_eq!((probe.drain(201 * 800).len(), probe.following()), (0, 0));
 }
+
+#[test]
+fn multi_hop_portal_legs_measure_intermediate_obstacles() {
+    use glam::vec3;
+    let config = json!({
+        "graphs":{"hiss":{"duration":0.5,"gain":0.8,"fade":0,"nodes":[{"id":"n","type":"noise","seed":17}]}},
+        "graphMix":{
+            "zones":[
+                {"id":"a","center":[0,1.5,0],"halfExtents":[4,2,4],"send":0,"wall":0.05},
+                {"id":"b","center":[8,1.5,0],"halfExtents":[4,2,4],"send":0,"wall":0.05},
+                {"id":"c","center":[16,1.5,0],"halfExtents":[4,2,4],"send":0,"wall":0.05}
+            ],
+            "spatial":{
+                "occlusion":{
+                    "rays":1,
+                    "materials":{"shutter":{"transmission":0.2,"lowpass":1100}},
+                    "surfaces":{"mid-barrier":"shutter"}
+                },
+                "portals":[
+                    {"id":"p1","zones":["a","b"],"center":[4,1.5,0],"halfExtents":[0.2,1.5,1]},
+                    {"id":"p2","zones":["b","c"],"center":[12,1.5,0],"halfExtents":[0.2,1.5,1]}
+                ]
+            }
+        }
+    });
+    let bank = Bank::compile(&config).unwrap();
+    let scene = Scene::new(&bank.routing).unwrap();
+    let route = scene.route(vec3(16., 1.5, 0.), vec3(0., 1.5, 0.)).unwrap();
+    assert_eq!(route.hops, 2);
+    assert_eq!(route.legs[0], vec3(12., 1.5, 0.));
+    assert_eq!(route.legs[1], vec3(4., 1.5, 0.));
+
+    // Clear middle corridor: bent path is unobstructed.
+    let mut clear_world = Physics::default();
+    let terrain = void();
+    let mut tracer = Tracer::new(&clear_world, &terrain, &scene.spatial.occlusion);
+    let clear = tracer.bent(vec3(0., 1.5, 0.), vec3(16., 1.5, 0.), &route).unwrap();
+    assert_eq!(clear, Obstruction::CLEAR);
+    assert_eq!(tracer.rays, 3); // source->p2, p2->p1, p1->listener
+
+    // Place a barrier across room `b` between openings `p1` and `p2`.
+    wall(&mut clear_world, "mid-barrier", [8., 1.5, 0.], [0.3, 2., 3.], 1);
+    let mut blocked_tracer = Tracer::new(&clear_world, &terrain, &scene.spatial.occlusion);
+    let blocked = blocked_tracer
+        .bent(vec3(0., 1.5, 0.), vec3(16., 1.5, 0.), &route)
+        .unwrap();
+    assert!((blocked.transmission - 0.2).abs() < 1e-6, "{blocked:?}");
+    assert!((blocked.lowpass - 1100.).abs() < 1e-3, "{blocked:?}");
+    assert_eq!(blocked_tracer.rays, 3);
+}
+
+#[test]
+fn obstacle_edge_diffraction_attenuates_dulls_and_steers_around_corners() {
+    let make_bank = |diff_enabled: bool| {
+        Bank::compile(&json!({
+            "graphs":{
+                "hiss":{"duration":1.0,"gain":0.8,"fade":0,"nodes":[{"id":"n","type":"noise","seed":29}]},
+                "tone":{"continuous":true,"gain":0.6,"fade":0,"nodes":[{"id":"o","type":"oscillator","hz":440}]}
+            },
+            "graphMix":{
+                "spatial":{
+                    "distance":{"model":"inverse","min":1,"max":60,"rolloff":1},
+                    "occlusion":{
+                        "rays":3,
+                        "budget":64,
+                        "smoothMs":40,
+                        "default":{"transmission":0.04,"lowpass":600},
+                        "diffraction":{"enabled":diff_enabled,"margin":0.2,"maxDetour":16,"maxEdges":4}
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    };
+
+    // Wall extends from z = -5.5 to z = +0.5 (open corner at +Z = right of listener facing +X).
+    let mut right_corner = Physics::default();
+    wall(&mut right_corner, "corner-wall", [5., 1.5, -2.5], [0.4, 3.0, 3.0], 1);
+    let terrain = void();
+    let eye = [1.0, 1.5, -1.5];
+    let target = [2.0, 1.5, -1.5];
+    let source_at = [9.0, 1.5, -1.5];
+
+    let measure_run = |bank: &mut Bank, physics: &Physics| {
+        let mut req: Request = serde_json::from_value(json!({
+            "samples": 48000,
+            "listeners": [{"sample": 0, "eye": eye, "target": target}],
+            "events": [{"id": "s", "cue": "hiss", "at": source_at}]
+        }))
+        .unwrap();
+        let mut probe = Probe::new(bank, &req).unwrap().unwrap();
+        for tick in 0..60 {
+            probe.tick(tick * TICK, eye, physics, &terrain).unwrap();
+        }
+        probe.finish(&mut req);
+        let diff = req.acoustics.iter().find_map(|a| a.diffraction);
+        let mix = render(bank, &req).unwrap();
+        let l = channel(&mix.frames[12000..44000], false);
+        let r = channel(&mix.frames[12000..44000], true);
+        let mono: Vec<f32> = mix.frames[12000..44000]
+            .iter()
+            .map(|f| (f.x + f.y) * 0.5)
+            .collect();
+        let level = rms(&mono);
+        let low = band(&mono, 150., 600.);
+        let high = band(&mono, 3000., 8000.);
+        let right_db = rms(&r) - rms(&l);
+        let ear_lag = lag(&mix.frames[12000..44000]);
+        let placed = mix.report.voices[0].spatial.clone().unwrap();
+        (level, low, high, right_db, ear_lag, placed, diff, mix.report.digest)
+    };
+
+    let open_world = Physics::default();
+    let mut bank_open = make_bank(true);
+    let (open_lvl, open_low, open_high, _, _, _, _, _) = measure_run(&mut bank_open, &open_world);
+
+    let mut bank_off = make_bank(false);
+    let (off_lvl, _, _, off_right, _, off_placed, off_diff, _) =
+        measure_run(&mut bank_off, &right_corner);
+
+    let mut bank_on = make_bank(true);
+    let (on_lvl, on_low, on_high, on_right, on_lag, on_placed, on_diff, digest_a) =
+        measure_run(&mut bank_on, &right_corner);
+    let (_, _, _, _, _, _, _, digest_b) = measure_run(&mut bank_on, &right_corner);
+
+    // Deterministic replay produces identical digest.
+    assert_eq!(digest_a, digest_b);
+    // Disabled diffraction matches legacy sealed wall (no routed path, centered).
+    assert!(off_diff.is_none());
+    assert_eq!(off_placed.routed, 0.0);
+    assert!(off_right.abs() < 1.5, "sealed wall right={off_right:.2}");
+
+    // Enabled diffraction finds the +Z corner edge, increases audibility over the
+    // sealed wall, dulls highs relative to open sight, and steers apparent direction RIGHT!
+    let dp = on_diff.expect("expected a diffracted path around the wall corner");
+    assert!(dp.edge[2] > 0.5, "expected diffracting edge near +Z corner, got {:?}", dp.edge);
+    assert!(dp.length > 8.0 && dp.gain > 0.05 && dp.lowpass < 15000.0, "{dp:?}");
+    assert!(on_placed.routed > 0.01, "{on_placed:?}");
+    assert!(on_lvl > off_lvl + 3.0, "diffraction should carry around corner: {on_lvl:.1} vs {off_lvl:.1}");
+    assert!(on_lvl < open_lvl - 2.0, "diffraction must still attenuate vs open sight: {on_lvl:.1} vs {open_lvl:.1}");
+    let dulled = (open_high - on_high) - (open_low - on_low);
+    assert!(dulled > 3.0, "diffraction should low-pass highs more than lows: {dulled:.1} dB");
+    assert!(on_right > 1.2 && on_lag >= 5, "apparent direction must shift right toward +Z edge: right={on_right:.2} dB lag={on_lag}");
+
+    // Mirror wall so the open corner is on the LEFT (-Z): apparent direction flips LEFT!
+    let mut left_corner = Physics::default();
+    wall(&mut left_corner, "corner-wall", [5., 1.5, -0.5], [0.4, 3.0, 3.0], 1);
+    let mut bank_left = make_bank(true);
+    let (_, _, _, left_right, left_lag, _, left_diff, _) = measure_run(&mut bank_left, &left_corner);
+    let ldp = left_diff.expect("expected left-corner diffraction");
+    assert!(ldp.edge[2] < -3.5, "expected edge near -Z corner, got {:?}", ldp.edge);
+    assert!(left_right < -1.2 && left_lag <= -5, "apparent direction must flip left toward -Z edge: right={left_right:.2} dB lag={left_lag}");
+
+    // Continuous source walking from clear sight around the corner stays click-free.
+    let mut walk_req: Request = serde_json::from_value(json!({
+        "samples": 48000,
+        "listeners": [{"sample": 0, "eye": [1, 1.5, -1.5], "target": [2, 1.5, -1.5]}],
+        "events": [
+            {"sample": 0, "cue": "tone", "instance": "w", "at": [9, 1.5, 2.5], "velocity": [0, 0, -5]},
+            {"sample": 46000, "stop": "w"}
+        ]
+    }))
+    .unwrap();
+    let mut walk_bank = make_bank(true);
+    let mut probe = Probe::new(&walk_bank, &walk_req).unwrap().unwrap();
+    for tick in 0..60 {
+        probe.tick(tick * TICK, [1., 1.5, -1.5], &right_corner, &terrain).unwrap();
+    }
+    probe.finish(&mut walk_req);
+    assert!(walk_req.acoustics.iter().any(|a| a.diffraction.is_some()));
+    let walk_mix = render(&mut walk_bank, &walk_req).unwrap();
+    let mono: Vec<f32> = walk_mix.frames[1000..44000]
+        .iter()
+        .map(|f| (f.x + f.y) * 0.5)
+        .collect();
+    let peak = mono.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let max_step = mono.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+    assert!(peak > 0.02 && max_step < peak * 0.12, "corner walk click: step={max_step} peak={peak}");
+}

@@ -64,6 +64,9 @@ pub struct Occlusion {
     pub smooth_ms: f32,
     pub layer: u32,
     pub mask: u32,
+    /// Optional obstacle-edge diffraction probing around blocking colliders.
+    #[serde(default)]
+    pub diffraction: Diffraction,
 }
 impl Default for Occlusion {
     fn default() -> Self {
@@ -82,6 +85,7 @@ impl Default for Occlusion {
             smooth_ms: 90.,
             layer: u32::MAX,
             mask: u32::MAX,
+            diffraction: Diffraction::default(),
         }
     }
 }
@@ -105,7 +109,7 @@ impl Occlusion {
         {
             return Err("graphMix.spatial.occlusion accepts up to 64 materials {transmission 0–1, lowpass 20–20000 Hz}, surfaces and layers naming them, rays 1–9, radius and clearance 0–10 m, budget 1–4096 rays per tick and smoothMs 0–2000".into());
         }
-        Ok(())
+        self.diffraction.validate()
     }
     fn material(&self, id: &str, physics: &Physics) -> Material {
         if id == GROUND_ID {
@@ -148,6 +152,10 @@ pub struct Acoustic {
     pub portal_transmission: f32,
     #[serde(default = "open")]
     pub portal_lowpass: f32,
+    /// Optional diffracted path around an obstacle edge when direct sight is
+    /// blocked without a portal route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffraction: Option<DiffractionPath>,
 }
 impl Acoustic {
     pub(in crate::audio) fn row(&self) -> Result<[f32; 4]> {
@@ -161,6 +169,9 @@ impl Acoustic {
                 "acoustics for {}: transmission 0–1 and lowpass 20–20000 Hz",
                 self.voice
             ));
+        }
+        if let Some(diff) = &self.diffraction {
+            diff.validate()?;
         }
         Ok(row)
     }
@@ -250,9 +261,19 @@ impl<'a> Tracer<'a> {
     /// Mean obstruction of `rays` lines from the listener to the source and
     /// to points on a disc around it that faces the listener.
     pub fn path(&mut self, listener: Vec3, source: Vec3, rays: u32) -> Result<Obstruction> {
+        Ok(self.path_with_blocker(listener, source, rays)?.0)
+    }
+    /// Same as `path`, also returning the first non-terrain blocking collider
+    /// hit by the centre ray so edge diffraction can inspect it without extra rays.
+    fn path_with_blocker(
+        &mut self,
+        listener: Vec3,
+        source: Vec3,
+        rays: u32,
+    ) -> Result<(Obstruction, Option<String>)> {
         let line = source - listener;
         let Some(dir) = line.try_normalize() else {
-            return Ok(Obstruction::CLEAR);
+            return Ok((Obstruction::CLEAR, None));
         };
         let pole = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
         let u = dir.cross(pole).normalize();
@@ -260,32 +281,120 @@ impl<'a> Tracer<'a> {
         let c = self.config;
         let ends = [c.clearance.min(0.5 * line.length()), c.clearance];
         let (mut pass, mut hz) = (0., 0.);
+        let mut blocker = None;
         for i in 0..rays as usize {
             let to = match i.checked_sub(1) {
                 Some(j) => source + (u * DISC[j][0] + v * DISC[j][1]) * c.radius,
                 None => source,
             };
             let mut one = Obstruction::CLEAR;
-            self.cast(listener, to, ends, &mut vec![], &mut one)?;
+            let mut seen = vec![];
+            self.cast(listener, to, ends, &mut seen, &mut one)?;
+            if i == 0 {
+                blocker = seen.into_iter().find(|id| id != GROUND_ID);
+            }
             pass += one.transmission;
             hz += one.lowpass;
         }
-        Ok(Obstruction {
-            transmission: pass / rays as f32,
-            lowpass: hz / rays as f32,
-        })
+        Ok((
+            Obstruction {
+                transmission: pass / rays as f32,
+                lowpass: hz / rays as f32,
+            },
+            blocker,
+        ))
     }
-    /// Obstruction of a bent path: source to the middle of its first opening,
-    /// middle of the last opening to the listener. A door standing in an
-    /// opening counts once. Legs between openings are not measured.
+    /// Obstruction of a bent path through every leg of a portal chain:
+    /// source to first opening, every intermediate leg between openings, and
+    /// last opening to listener. A door standing in an opening counts once.
     pub fn bent(&mut self, listener: Vec3, source: Vec3, route: &Route) -> Result<Obstruction> {
         let c = self.config.clearance;
         let (mut seen, mut out) = (vec![], Obstruction::CLEAR);
-        let [first, last] = route.probe;
+        let hops = route.hops.max(1).min(MAX_HOPS);
+        let first = if route.hops > 0 { route.legs[0] } else { route.probe[0] };
+        let last = if route.hops > 0 {
+            route.legs[hops - 1]
+        } else {
+            route.probe[1]
+        };
         let through = (first - source).try_normalize().unwrap_or(Vec3::ZERO) * 0.25;
-        self.cast(source, first + through, [c.min(0.5 * (first - source).length()), 0.], &mut seen, &mut out)?;
-        self.cast(last, listener, [0., c.min(0.5 * (listener - last).length())], &mut seen, &mut out)?;
+        self.cast(
+            source,
+            first + through,
+            [c.min(0.5 * (first - source).length()), 0.],
+            &mut seen,
+            &mut out,
+        )?;
+        if route.hops > 1 {
+            for m in 0..hops - 1 {
+                self.cast(route.legs[m], route.legs[m + 1], [0., 0.], &mut seen, &mut out)?;
+            }
+        }
+        self.cast(
+            last,
+            listener,
+            [0., c.min(0.5 * (listener - last).length())],
+            &mut seen,
+            &mut out,
+        )?;
         Ok(out)
+    }
+    /// Estimate the strongest bounded edge-diffraction path around `blocker`
+    /// using at most `max_rays` verification rays (2 rays per candidate edge).
+    pub fn diffract(
+        &mut self,
+        listener: Vec3,
+        source: Vec3,
+        blocker: &str,
+        max_rays: u32,
+    ) -> Result<Option<DiffractionPath>> {
+        let max_edges = (max_rays / 2) as usize;
+        if max_edges == 0 {
+            return Ok(None);
+        }
+        let direct = (source - listener).length();
+        let edges = diffraction::candidates(
+            listener,
+            source,
+            blocker,
+            self.physics,
+            &self.config.diffraction,
+        );
+        let c = self.config.clearance;
+        let mut best: Option<(f32, DiffractionPath)> = None;
+        for (edge, length) in edges.into_iter().take(max_edges) {
+            let mut seen = vec![];
+            let mut leg = Obstruction::CLEAR;
+            let d_se = (edge - source).length();
+            let d_el = (listener - edge).length();
+            self.cast(source, edge, [c.min(0.5 * d_se), 0.], &mut seen, &mut leg)?;
+            self.cast(edge, listener, [0., c.min(0.5 * d_el)], &mut seen, &mut leg)?;
+            if leg.transmission <= 0.01 {
+                continue;
+            }
+            let (Some(dir_in), Some(dir_out)) =
+                ((edge - source).try_normalize(), (listener - edge).try_normalize())
+            else {
+                continue;
+            };
+            let (gain, lowpass) = diffraction::evaluate(length - direct, dir_in, dir_out, leg);
+            if gain <= 0.005 {
+                continue;
+            }
+            let score = gain / length.max(1.0);
+            if best.is_none_or(|(prev, _)| score > prev) {
+                best = Some((
+                    score,
+                    DiffractionPath {
+                        edge: edge.into(),
+                        length,
+                        gain,
+                        lowpass,
+                    },
+                ));
+            }
+        }
+        Ok(best.map(|(_, path)| path))
     }
 }
 
@@ -421,15 +530,33 @@ impl Probe {
         for i in due {
             let (t, at) = place(&self.sources[i]);
             let route = scene.route(at, eye);
-            let cost = config.rays + 2 * u32::from(route.is_some());
+            let cost = config.rays + route.as_ref().map_or(0, |r| r.hops.max(1) as u32 + 1);
             if tracer.rays > 0 && tracer.rays + cost > config.budget {
                 self.deferred += 1;
                 continue;
             }
-            let direct = tracer.path(eye, at, config.rays)?;
+            let (direct, blocker) = tracer.path_with_blocker(eye, at, config.rays)?;
             let bent = match &route {
                 Some(route) => tracer.bent(eye, at, route)?,
                 None => Obstruction::CLEAR,
+            };
+            let diffraction = if config.diffraction.enabled
+                && route.is_none()
+                && direct.transmission < 0.999
+                && let Some(hit_id) = blocker
+            {
+                let max_rays = config
+                    .budget
+                    .saturating_sub(tracer.rays)
+                    .min(config.diffraction.max_edges * 2);
+                let budget_rays = if max_rays < 2 && tracer.rays == config.rays {
+                    2
+                } else {
+                    max_rays
+                };
+                tracer.diffract(eye, at, &hit_id, budget_rays)?
+            } else {
+                None
             };
             let s = &mut self.sources[i];
             s.last = Some(sample);
@@ -442,6 +569,7 @@ impl Probe {
                 lowpass: direct.lowpass,
                 portal_transmission: bent.transmission,
                 portal_lowpass: bent.lowpass,
+                diffraction,
             })
         }
         self.rays += tracer.rays;

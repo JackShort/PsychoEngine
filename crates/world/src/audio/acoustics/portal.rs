@@ -8,7 +8,7 @@ use crate::audio::dsp::ReverbEngine;
 use std::sync::Arc;
 
 const MAX_PORTALS: usize = 32;
-const MAX_HOPS: usize = 4;
+pub(super) const MAX_HOPS: usize = 4;
 /// Metres over which a wall crossing next to an opening fades to the wall.
 const SOFT: f32 = 0.5;
 /// A room lane is released after this many silent input samples.
@@ -93,6 +93,10 @@ pub struct Route {
     /// Centres of the first and last openings. Obstruction is measured to
     /// these, clear of the jambs the bent path itself grazes.
     pub probe: [Vec3; 2],
+    /// Centres of every opening along the chain (`0..hops`) so multi-hop
+    /// intermediate legs between openings are measured against obstacles too.
+    pub legs: [Vec3; MAX_HOPS],
+    pub hops: usize,
 }
 
 impl Scene {
@@ -201,6 +205,11 @@ impl Scene {
         let mut previous = source.unwrap_or(listener);
         let (mut gain, mut radius) = (1., 0.1);
         let probe = [chain[0], chain[chain.len() - 1]].map(|j| Vec3::from(self.spatial.portals[j].center));
+        let mut legs = [Vec3::ZERO; MAX_HOPS];
+        let hops = chain.len().min(MAX_HOPS);
+        for (slot, &j) in legs.iter_mut().zip(chain.iter().take(hops)) {
+            *slot = Vec3::from(self.spatial.portals[j].center);
+        }
         for &j in chain {
             let portal = &self.spatial.portals[j];
             let (center, half) = (Vec3::from(portal.center), Vec3::from(portal.half_extents));
@@ -240,6 +249,8 @@ impl Scene {
             hz,
             radius,
             probe,
+            legs,
+            hops,
         }
     }
     /// The bent path of a source in another zone.
