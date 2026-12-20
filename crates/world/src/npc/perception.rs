@@ -167,6 +167,159 @@ fn projected(scope: &Scope<'_>, v: DVec3) -> DVec3 {
         .plane
         .map_or(v, |plane| plane.project(v))
 }
+/// Shared occlusion ray test against a lazily-built `QueryIndex`, matching
+/// `npc::perception` planar projection and grounded-surface tolerance.
+pub(super) fn ray_blocker<'a>(
+    physics: &'a Physics,
+    terrain: &'a Terrain,
+    index: &mut Option<QueryIndex<'a>>,
+    mut from: DVec3,
+    mut to: DVec3,
+    ignore_a: Option<&str>,
+    ignore_b: Option<&str>,
+    layer: u32,
+    mask: u32,
+    use_terrain: bool,
+) -> Result<Option<String>> {
+    if let Some(plane) = physics.config().plane {
+        from = plane.project(from);
+        to = plane.project(to);
+    } else if use_terrain && terrain.form != Landform::Void {
+        for point in [&mut from, &mut to] {
+            let h = f64::from(terrain.height(point.x as f32, point.z as f32));
+            if (point.y - h).abs() <= 0.002 {
+                point.y = h + 0.003;
+            }
+        }
+    }
+    let displacement = to - from;
+    let distance = displacement.length();
+    if distance < 0.002 {
+        return Ok(None);
+    }
+    let filter = QueryFilter {
+        limit: if ignore_b.is_some() { 2 } else { 1 },
+        ignore: ignore_a.map(str::to_owned),
+        sensors: false,
+        terrain: use_terrain,
+        layer,
+        mask,
+    };
+    let q = PhysicsQuery::Ray {
+        origin: position(from),
+        direction: position(displacement / distance),
+        distance: (distance - 0.001) as f32,
+        filter,
+    };
+    let idx = index.get_or_insert_with(|| physics.query_index());
+    let hits = idx.query(terrain, &q)?;
+    Ok(hits
+        .into_iter()
+        .find(|h| ignore_b != Some(h.id.as_str()))
+        .map(|h| h.id))
+}
+
+/// Evaluate the deterministic NPC gameplay light model (ambient + sun + named
+/// static/moving local lights with optional shadow rays) at any world sample point.
+pub(super) fn point_exposure<'a>(
+    config: Option<&Config>,
+    poses: &Map<String, Presentation>,
+    live_actor: &dyn Fn(&str) -> bool,
+    physics: &'a Physics,
+    terrain: &'a Terrain,
+    index: &mut Option<QueryIndex<'a>>,
+    ignore_owner: Option<&str>,
+    sample: DVec3,
+    rays_used: &mut usize,
+    ray_limit: usize,
+) -> Result<(f32, bool)> {
+    let Some(config) = config else {
+        return Ok((1., false));
+    };
+    let project = |v: DVec3| {
+        physics
+            .config()
+            .plane
+            .map_or(v, |plane| plane.project(v))
+    };
+    let mut light = f64::from(config.ambient);
+    let mut exhausted = false;
+    if let Some(sun) = &config.sun {
+        if *rays_used >= ray_limit {
+            exhausted = true;
+        } else {
+            let end = sample + vector(sun.direction).normalize() * f64::from(sun.distance);
+            *rays_used += 1;
+            if ray_blocker(
+                physics,
+                terrain,
+                index,
+                sample,
+                end,
+                ignore_owner,
+                None,
+                u32::MAX,
+                sun.mask,
+                true,
+            )?
+            .is_none()
+            {
+                light += f64::from(sun.intensity);
+            }
+        }
+    }
+    for l in config.lights.values() {
+        let (to, gain) = if let Some(name) = &l.source {
+            if !live_actor(name) {
+                continue;
+            }
+            let Some(pose) = poses.get(name) else { continue };
+            if !pose.visible || pose.emission <= 0. || pose.opacity <= 0. {
+                continue;
+            }
+            (
+                local(pose, l.offset),
+                f64::from(pose.emission) * f64::from(pose.opacity),
+            )
+        } else {
+            (
+                vector(l.origin.ok_or("NPC lamp has no origin")?) + vector(l.offset),
+                1.,
+            )
+        };
+        let contribution =
+            f64::from(l.intensity) * gain * falloff(project(sample - to).length(), l.radius);
+        if contribution <= 0. {
+            continue;
+        }
+        if l.shadows {
+            if *rays_used >= ray_limit {
+                exhausted = true;
+                continue;
+            }
+            *rays_used += 1;
+            if ray_blocker(
+                physics,
+                terrain,
+                index,
+                sample,
+                to,
+                ignore_owner,
+                l.source.as_deref(),
+                u32::MAX,
+                l.mask,
+                true,
+            )?
+            .is_some()
+            {
+                continue;
+            }
+        }
+        light += contribution;
+    }
+    Ok((zero(light.clamp(0., 64.) as f32), exhausted))
+}
+
 fn falloff(distance: f64, radius: f32) -> f64 {
     if radius <= 0. {
         return 0.;

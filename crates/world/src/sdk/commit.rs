@@ -241,6 +241,24 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 json!(self.plugins.call(self.stage,self.tick,self.seed,&request)?)
             },
             Some("route"|"routeCheck")=>self.game.request_navigation(self.stage,self.tick,query)?,
+            Some("spots")=>{
+                let members=&self.store.members;
+                let generation=|id:&str|members.get(id).map(|m|m.handle.generation);
+                let ctx=crate::npc::SpotsContext{
+                    world:&self.stage.world_id,
+                    physics:&self.game.physics,
+                    terrain:&self.stage.terrain,
+                    poses:&self.game.poses,
+                    tags:&self.stage.actor_tags,
+                    plan:self.stage.npc.as_ref(),
+                    storage:self.game.npc.as_ref(),
+                    mesh:self.game.walk_mesh(self.stage),
+                    generation:&generation,
+                };
+                let report=crate::npc::spots::evaluate(&ctx,query)?;
+                self.visits+=report["rays"].as_u64().unwrap_or(0) as usize;
+                report
+            },
             Some("water")=>self.water.sample(self.stage,&self.game.physics,self.tick,query,self.game.water_provider(self.stage,self.tick.saturating_sub(1),self.seed,&self.providers))?,
             Some("terrain")=>{
                 let [x,z]=coord("point")?;let t=&self.stage.terrain;

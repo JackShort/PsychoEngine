@@ -292,7 +292,7 @@ pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,see
     let plan=stage.plan.as_ref().ok_or("missing SDK plan")?;
     let mut store=game.sdk.take().ok_or("missing SDK store")?;
     let mut pass=Turn::new(game,stage,plan,&mut store,frame,tick,seed,reload)?;
-    let barrier=scene::Guard::enter(game,nav,tick,seed)?;
+    let barrier=scene::Guard::enter(game,&store,nav,tick,seed)?;
     let (mut output,mut rows)=pass.invoke(&store,if reload{"reload"}else{"step"},&Set::new(),rules,temp)?;
     let destroyed=commit::destroyed(&store,&rows)?;
     if !destroyed.is_empty(){

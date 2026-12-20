@@ -14,6 +14,7 @@ mod config;
 mod facts;
 mod perception;
 pub mod policy;
+pub mod spots;
 mod trace;
 pub use claims::{Claim, ClaimRequest, ClaimedSpot, ReleaseRequest, ResolvedSpot, Spot, SpotSpec};
 pub use config::{
@@ -25,6 +26,10 @@ pub use perception::{Heard, Near, Probe, Sound, Visible};
 pub use policy::{
     CompareOp, FactField, Mode, Policy, PolicyBinding, PolicyCondition, PolicyCursor,
     ResponseCurve, ScoreTerm, Sensor, Transition,
+};
+pub use spots::{
+    Criterion, CriterionScore, Generator, RejectedCandidate, ScoredCandidate, SpotsContext,
+    SpotsQuery, SpotsReport, TargetRef,
 };
 use trace::History;
 pub use trace::{Alternative, Condition, Decision, Trace};
@@ -374,6 +379,30 @@ impl Storage {
 mod tests;
 
 impl Arcade {
+    pub fn evaluate_spots(&self, stage: &crate::Stage, query: &Value) -> Result<Value> {
+        let generation = |id: &str| -> Option<u32> {
+            if let Some(s) = &self.sdk {
+                Some(s.members.get(id)?.handle.generation)
+            } else {
+                self.poses.get(id)?;
+                self.level
+                    .as_ref()
+                    .map_or(Some(1), |level| level.generations.get(id).copied())
+            }
+        };
+        let ctx = SpotsContext {
+            world: &stage.world_id,
+            physics: &self.physics,
+            terrain: &stage.terrain,
+            poses: &self.poses,
+            tags: &stage.actor_tags,
+            plan: stage.npc.as_ref(),
+            storage: self.npc.as_ref(),
+            mesh: self.walk_mesh(stage),
+            generation: &generation,
+        };
+        spots::evaluate(&ctx, query)
+    }
     pub(crate) fn sense_npc(&mut self, stage: &crate::Stage, tick: u32) -> Result<()> {
         if let Some(plan) = &stage.npc {
             let mut state = self.npc.take().ok_or("Missing NPC state")?;

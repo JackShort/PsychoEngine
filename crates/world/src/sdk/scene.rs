@@ -80,6 +80,9 @@ struct Invocation {
 struct Scene {
     tick: u32,
     physics: Physics,
+    poses: Map<String, Presentation>,
+    npc: Option<crate::npc::Storage>,
+    generations: Map<String, u32>,
     extensions: Option<Barrier>,
     weather: crate::climate::Weather,
     navigation: Option<Agents>,
@@ -93,8 +96,19 @@ struct Scene {
 
 pub(super) struct Guard<'a>(Option<&'a mut Arcade>);
 impl<'a> Guard<'a> {
-    pub fn enter(game: &'a mut Arcade, nav: &Navigation, tick: u32, seed:u32) -> Result<Self> {
+    pub fn enter(
+        game: &'a mut Arcade,
+        store: &Storage,
+        nav: &Navigation,
+        tick: u32,
+        seed: u32,
+    ) -> Result<Self> {
         let stage = nav.stage.clone().ok_or("scene needs a gameplay stage")?;
+        let generations = store
+            .members
+            .iter()
+            .map(|(id, m)| (id.clone(), m.handle.generation))
+            .collect();
         CURRENT.with(|cell| -> Result<()> {
             let mut slot = cell.borrow_mut();
             if slot.is_some() {
@@ -103,9 +117,12 @@ impl<'a> Guard<'a> {
             *slot = Some(Scene {
                 tick,
                 weather: game.weather(&stage).clone(),
-                extensions: Barrier::take(game,&stage,seed),
+                extensions: Barrier::take(game, &stage, seed),
                 stage,
                 physics: std::mem::take(&mut game.physics),
+                poses: std::mem::take(&mut game.poses),
+                npc: game.npc.take(),
+                generations,
                 navigation: game.navigation.take(),
                 access: Invocation::default(),
                 reservation: Reservation::default(),
@@ -120,8 +137,12 @@ impl<'a> Guard<'a> {
     fn restore(&mut self) -> Option<Reservation> {
         let game = self.0.take()?;
         let scene = CURRENT.with(RefCell::take)?;
-        if let Some(barrier)=scene.extensions {barrier.restore(game)}
+        if let Some(barrier) = scene.extensions {
+            barrier.restore(game)
+        }
         game.physics = scene.physics;
+        game.poses = scene.poses;
+        game.npc = scene.npc;
         game.navigation = scene.navigation;
         Some(scene.reservation)
     }
@@ -295,6 +316,31 @@ impl Scene {
                     .as_mut()
                     .ok_or("navigation state unavailable")?
                     .query(mesh, terrain, &self.physics, self.tick, request, &crate::navigation::walk::Frame::of(stage))
+            }
+            "spots" => {
+                let mesh = stage
+                    .walk
+                    .as_ref()
+                    .ok()
+                    .and_then(|opt| opt.as_deref())
+                    .map(|base| self.navigation.as_ref().map_or(base, |a| a.mesh(base)));
+                let gens = &self.generations;
+                let generation = |id: &str| gens.get(id).copied();
+                let ctx = crate::npc::SpotsContext {
+                    world: &stage.world_id,
+                    physics: &self.physics,
+                    terrain,
+                    poses: &self.poses,
+                    tags: &stage.actor_tags,
+                    plan: stage.npc.as_ref(),
+                    storage: self.npc.as_ref(),
+                    mesh,
+                    generation: &generation,
+                };
+                let report = crate::npc::spots::evaluate(&ctx, request)?;
+                let rays = report["rays"].as_u64().unwrap_or(0) as usize;
+                self.count_hits(rays)?;
+                Ok(report)
             }
             _ => {
                 let q: PhysicsQuery =

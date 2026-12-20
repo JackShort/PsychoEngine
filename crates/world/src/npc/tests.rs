@@ -1356,3 +1356,325 @@ fn spot_claims_priority_tie_breaking_leases_preempt_and_sdk_retirement() {
     r.restore(&saved).unwrap();
     assert_eq!(r.state.digest(), digest);
 }
+
+#[test]
+fn spots_query_cover_exposure_nav_reachability_and_tie_breaking() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({
+        "navigation": {"bounds": [-8, -8, 8, 8], "cell": 0.5},
+        "npc": {
+            "profiles": {"tact": {"range": 25}},
+            "agents": {
+                "scout": {"profile": "tact", "team": "blue"},
+                "ally": {"profile": "tact", "team": "blue"},
+                "enemy": {"profile": "tact", "team": "red"}
+            },
+            "ambient": 0.1,
+            "lights": {
+                "floodlight": {"origin": [-4, 2, -2], "radius": 5.0, "intensity": 4.0, "shadows": false}
+            },
+            "spots": {
+                "dark_cover": {"position": [-4, 0, 2], "tags": ["cover"], "snapToNav": true},
+                "lit_cover": {"position": [-4, 0, -2], "tags": ["cover"], "snapToNav": true},
+                "exposed_spot": {"position": [4, 0, 0], "tags": ["cover"], "snapToNav": true},
+                "offmesh_spot": {"position": [20, 0, 0], "tags": ["cover"], "snapToNav": false},
+                "tie_b": {"position": [0, 0, 4], "tags": ["symmetry"], "snapToNav": true},
+                "tie_a": {"position": [0, 0, 4], "tags": ["symmetry"], "snapToNav": true}
+            }
+        }
+    })));
+    p.scene = read(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0,6,10]}, "Camera": {"target": [0,0,0], "fov": 45}}},
+            {"id": "scout", "name": "Scout", "tags": ["ally"], "components": {
+                "Transform": {"translation": [-2, 0.9, 0]},
+                "Driver": {},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }},
+            {"id": "ally", "name": "Ally", "tags": ["ally"], "components": {
+                "Transform": {"translation": [-2, 0.9, 3]},
+                "Driver": {},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }},
+            {"id": "enemy", "name": "Enemy", "tags": ["hostile"], "components": {
+                "Transform": {"translation": [0, 0.9, 0]},
+                "Driver": {},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }},
+            // Cover wall at x = -2.5 blocking sight from enemy (0, 0.9, 0) to dark_cover (-4, 0, 2) and lit_cover (-4, 0, -2)
+            {"id": "cover_wall", "name": "Wall", "components": {
+                "Transform": {"translation": [-2.5, 1.5, 0]},
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.3, 1.5, 3.0]}}
+            }}
+        ]
+    }));
+    p.scripts.insert(
+        p.game.rules.clone(),
+        "return { step() { return {} } }".into(),
+    );
+
+    // 1. Offline evaluation: coverFrom + reachable + pathCost + exposure (prefer dark!)
+    let q = json!({
+        "type": "spots",
+        "actor": "scout",
+        "from": {"kind": "spots", "tags": ["cover"], "unclaimed": true},
+        "criteria": [
+            {"kind": "reachable", "filter": true},
+            {"kind": "coverFrom", "from": "enemy", "filter": true, "weight": 2.0},
+            {"kind": "exposure", "max": 4.0, "weight": 1.5},
+            {"kind": "pathCost", "max": 20.0, "weight": 0.5}
+        ],
+        "includeRejected": true
+    });
+    let report = spots::evaluate_project(&p, &q).unwrap();
+    // offmesh_spot fails `reachable`, exposed_spot fails `coverFrom` -> only dark_cover and lit_cover pass!
+    assert_eq!(report["evaluated"], 4);
+    assert_eq!(report["passed"], 2);
+    let cands = report["candidates"].as_array().unwrap();
+    // dark_cover has exposure ~0.1 (score ~0.975) vs lit_cover under floodlight (exposure ~2.9+, lower score)
+    assert_eq!(cands[0]["id"], "dark_cover");
+    assert_eq!(cands[1]["id"], "lit_cover");
+    assert_eq!(cands[0]["breakdown"][1]["blocker"], "cover_wall");
+    assert!(
+        cands[0]["breakdown"][2]["raw"].as_f64().unwrap()
+            < cands[1]["breakdown"][2]["raw"].as_f64().unwrap()
+    );
+    let rej = report["rejected"].as_array().unwrap();
+    assert!(rej.iter().any(|r| r["id"] == "offmesh_spot" && r["reason"] == "filter:reachable"));
+    assert!(rej.iter().any(|r| r["id"] == "exposed_spot" && r["reason"] == "filter:coverFrom"));
+
+    // 2. Deterministic tie-breaking: identical positions & scores break strictly by ascending ID ("tie_a" < "tie_b")
+    let tie_q = json!({
+        "type": "spots",
+        "actor": "scout",
+        "from": {"kind": "spots", "tags": ["symmetry"]},
+        "criteria": [{"kind": "distance", "to": "enemy", "weight": 1.0}]
+    });
+    let tie = spots::evaluate_project(&p, &tie_q).unwrap();
+    assert_eq!(tie["candidates"][0]["id"], "tie_a");
+    assert_eq!(tie["candidates"][1]["id"], "tie_b");
+    assert_eq!(tie["candidates"][0]["score"], tie["candidates"][1]["score"]);
+
+    // 3. Unclaimed filter in live run excludes spots claimed by another actor
+    let (stage, mut g) = game(&p);
+    tick(
+        &mut g,
+        &stage,
+        1,
+        json!({"claims": [{"agent": "ally", "spot": "dark_cover"}]}),
+    );
+    let live = g.evaluate_spots(&stage, &q).unwrap();
+    assert_eq!(live["passed"], 1);
+    assert_eq!(live["candidates"][0]["id"], "lit_cover");
+}
+
+#[test]
+fn spots_query_nav_ring_nav_grid_actors_flanking_los_and_spacing() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({
+        "navigation": {"bounds": [-8, -8, 8, 8], "cell": 0.5},
+        "npc": {
+            "profiles": {"unit": {"range": 20, "forward": [0, 0, -1]}},
+            "agents": {
+                "flanker": {"profile": "unit", "team": "blue"},
+                "buddy": {"profile": "unit", "team": "blue"},
+                "boss": {"profile": "unit", "team": "red"}
+            }
+        }
+    })));
+    p.scene = read(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0,6,10]}, "Camera": {"target": [0,0,0], "fov": 45}}},
+            // boss at origin facing -Z ([0,0,-1]) -> behind boss is +Z ([0,0,+3])!
+            {"id": "boss", "name": "Boss", "tags": ["hostile"], "components": {
+                "Transform": {"translation": [0, 0.9, 0]},
+                "Driver": {},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }},
+            {"id": "flanker", "name": "Flanker", "tags": ["squad"], "components": {
+                "Transform": {"translation": [3, 0.9, 0]},
+                "Driver": {},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }},
+            // buddy sits near [0, 0, +3] so spacing pushes flanker away if spacing weight is high!
+            {"id": "buddy", "name": "Buddy", "tags": ["squad"], "components": {
+                "Transform": {"translation": [-3, 0.9, 0]},
+                "Driver": {},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }}
+        ]
+    }));
+    p.scripts.insert(p.game.rules.clone(), "return { step() { return {} } }".into());
+
+    // 1. navRing around boss + dot/facing flanking (prefer -1 = directly behind boss at +Z) + lineOfSight + spacing from buddy
+    let ring_q = json!({
+        "type": "spots",
+        "actor": "flanker",
+        "from": {"kind": "navRing", "center": "boss", "minRadius": 3.0, "maxRadius": 3.0, "rings": 1, "spokes": 8},
+        "criteria": [
+            {"kind": "dot", "of": "boss", "prefer": -1.0, "weight": 2.0},
+            {"kind": "lineOfSight", "to": "boss", "want": true, "filter": true, "weight": 1.0},
+            {"kind": "spacing", "team": "blue", "min": 2.0, "filter": true, "weight": 0.5}
+        ],
+        "limit": 3
+    });
+    let ring = spots::evaluate_project(&p, &ring_q).unwrap();
+    let best_pos: [f32; 3] = read(ring["candidates"][0]["position"].clone());
+    // Directly behind boss (facing -Z) is +Z (~[0, 0, +3])!
+    assert!(best_pos[2] > 2.2 && best_pos[0].abs() < 1.0, "expected behind boss (+Z), got {best_pos:?}");
+
+    // 2. navGrid generator + reachable + pathCost
+    let grid_q = json!({
+        "type": "spots",
+        "actor": "flanker",
+        "from": {"kind": "navGrid", "center": [0, 0, 0], "halfExtent": 3.0, "spacing": 1.5},
+        "criteria": [
+            {"kind": "reachable", "filter": true},
+            {"kind": "pathCost", "max": 10.0, "weight": 1.0}
+        ],
+        "limit": 4
+    });
+    let grid = spots::evaluate_project(&p, &grid_q).unwrap();
+    assert_eq!(grid["returned"], 4);
+    assert!(grid["expansions"].as_u64().unwrap() > 0);
+    // Closest grid point to flanker [3, 0, 0] is [3, 0, 0] (smallest path cost -> highest score)
+    let closest: [f32; 3] = read(grid["candidates"][0]["position"].clone());
+    assert!(closest[0] >= 2.5 && closest[2].abs() <= 0.6, "{closest:?}");
+
+    // 3. actors generator filtered by team and tag
+    let actors_q = json!({
+        "type": "spots",
+        "actor": "flanker",
+        "from": {"kind": "actors", "team": "red", "tag": "hostile"},
+        "criteria": [{"kind": "distance", "to": "flanker", "weight": 1.0}]
+    });
+    let actors = spots::evaluate_project(&p, &actors_q).unwrap();
+    assert_eq!(actors["returned"], 1);
+    assert_eq!(actors["candidates"][0]["id"], "boss");
+}
+
+#[test]
+fn spots_query_via_sdk_scene_request_and_world_queries_replay_identical() {
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({
+        "sdk": {
+            "version": 1,
+            "behaviors": {
+                "planner": {
+                    "script": "planner",
+                    "read": ["Transform", "Body", "Npc"],
+                    "write": ["Npc"],
+                    "hooks": ["onTick"],
+                    "state": {"type": "object", "properties": {
+                        "syncPick": {"type": "string", "default": ""},
+                        "asyncPick": {"type": "string", "default": ""}
+                    }}
+                }
+            }
+        },
+        "npc": {
+            "profiles": {"guard": {"range": 15}},
+            "agents": {"agent": {"profile": "guard", "team": "blue"}},
+            "spots": {
+                "near_cover": {"position": [1, 0, 0], "tags": ["cover"]},
+                "far_cover": {"position": [6, 0, 0], "tags": ["cover"]}
+            }
+        }
+    })));
+    p.scene = read(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0,4,7]}, "Camera": {"target": [0,0,0], "fov": 45}}},
+            {"id": "agent", "name": "Agent", "components": {
+                "Transform": {"translation": [0, 0.9, 0]},
+                "Driver": {"bindings": {"p": {"module": "planner"}}},
+                "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
+            }}
+        ]
+    }));
+    let q_js = r#"{type:"spots", actor:c.me, from:{kind:"spots", tags:["cover"], unclaimed:true}, criteria:[{kind:"distance", weight:1}]}"#;
+    let behavior = format!(
+        r#"return {{ onTick(c) {{
+            const sync = c.scene({q_js})
+            c.state.syncPick = sync.candidates[0]?.id || ""
+            if (c.tick === 1) c.request("deferred", {q_js})
+            if (c.tick === 2) {{
+                c.state.asyncPick = c.results.deferred.candidates[0]?.id || ""
+                c.claimSpot(c.state.asyncPick)
+            }}
+        }} }}"#
+    );
+    let world_script = r#"
+    return {
+      step(f) {
+        if (f.tick === 1) {
+          f.request("worldSpots", {type:"spots", actor:"agent", from:{kind:"spots", tags:["cover"]}, criteria:[{kind:"distance", weight:1}]})
+        }
+        return { state: { worldPick: f.results.worldSpots?.candidates?.[0]?.id ?? f.state.worldPick ?? null } }
+      }
+    }
+    "#;
+    p.scripts.insert(p.game.rules.clone(), world_script.into());
+    p.scripts.insert("planner".into(), behavior);
+
+    let mut r = run(&p);
+    r.advance(3).unwrap();
+    let member_state = &r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members["agent"]
+        .bindings["p"]
+        .state;
+    assert_eq!(member_state["syncPick"], "near_cover");
+    assert_eq!(member_state["asyncPick"], "near_cover");
+    assert_eq!(
+        r.state.play.as_ref().unwrap().state["worldPick"],
+        "near_cover"
+    );
+    // Also verify non-SDK world `return { queries: { ... } }` works identically!
+    let mut non_sdk = p.clone();
+    non_sdk.game.play.as_mut().unwrap().sdk = None;
+    non_sdk.scene.entities[1]
+        .components
+        .driver
+        .as_mut()
+        .unwrap()
+        .bindings
+        .clear();
+    non_sdk.scripts.insert(
+        non_sdk.game.rules.clone(),
+        r#"return { step(f) {
+            return {
+                queries: { cover: { type:"spots", actor:"agent", from:{kind:"spots", tags:["cover"]}, criteria:[{kind:"distance", weight:1}] } },
+                state: { hit: f.hits.cover?.candidates?.[0]?.id ?? null }
+            }
+        }}"#
+        .into(),
+    );
+    let mut r2 = run(&non_sdk);
+    r2.advance(2).unwrap();
+    assert_eq!(r2.state.play.as_ref().unwrap().state["hit"], "near_cover");
+
+    // Replay & snapshot equivalence for SDK run
+    let digest = r.state.digest();
+    let saved = r.recording();
+    r.seek(1).unwrap();
+    r.advance(2).unwrap();
+    assert_eq!(r.state.digest(), digest);
+    r.restore(&saved).unwrap();
+    assert_eq!(r.state.digest(), digest);
+}

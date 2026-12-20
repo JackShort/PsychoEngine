@@ -495,3 +495,74 @@ impl Mesh {
         )
     }
 }
+
+/// Read-only shared navigation overlay for batched scored-point queries.
+/// Builds one live blocker broad-phase index per query and runs bounded A*.
+pub(crate) struct NavProbe<'a> {
+    view: View<'a>,
+    profile: String,
+    start: Point,
+}
+impl<'a> NavProbe<'a> {
+    pub(crate) fn new(
+        mesh: &'a Mesh,
+        terrain: &'a Terrain,
+        physics: &'a Physics,
+        profile: &str,
+        actor: Option<&str>,
+        from: Option<Point>,
+    ) -> Result<Self> {
+        let layer = mesh.layer(profile)?;
+        let (nav_actor, start) = match (actor, from) {
+            (Some(id), None) => {
+                if let Ok(feet) = layer.profile.check_actor(physics, id) {
+                    (Some(id), feet)
+                } else if let Some(pose) = physics.pose(id) {
+                    (None, pose.translation)
+                } else {
+                    return Err(format!("unknown navigation start actor {id}"));
+                }
+            }
+            (Some(id), Some(pt)) => {
+                let checked = layer.profile.check_actor(physics, id).is_ok().then_some(id);
+                (checked, pt)
+            }
+            (None, Some(pt)) => (None, pt),
+            (None, None) => return Err("reachable/pathCost requires an actor or origin".into()),
+        };
+        if !finite(start) {
+            return Err("navigation start outside ±10000 m".into());
+        }
+        let view = View::new(mesh, terrain, physics, profile, nav_actor)?;
+        Ok(Self {
+            view,
+            profile: profile.to_owned(),
+            start,
+        })
+    }
+    /// Returns `(Some(cost_metres), expansions, false)` if reachable,
+    /// `(None, expansions, false)` if disconnected/blocked/off-mesh, or
+    /// `(None, expansions, true)` if the remaining budget ran out.
+    pub(crate) fn path_cost(
+        &self,
+        to: Point,
+        budget: usize,
+    ) -> Result<(Option<f32>, usize, bool)> {
+        if !finite(to) {
+            return Ok((None, 0, false));
+        }
+        let Ok(mut search) = Search::new(&self.view, self.start, to)? else {
+            return Ok((None, 0, false));
+        };
+        if budget == 0 {
+            return Ok((None, 0, true));
+        }
+        let out = search.advance(&self.view, &self.profile, to, budget, MAX_EXPANSIONS)?;
+        let expansions = search.expansions;
+        match out {
+            Outcome::Ready(_, cost_mm) => Ok((Some(cost_mm as f32 / 1000.), expansions, false)),
+            Outcome::Failed(_) => Ok((None, expansions, false)),
+            Outcome::Pending => Ok((None, expansions, true)),
+        }
+    }
+}

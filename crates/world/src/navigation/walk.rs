@@ -39,6 +39,7 @@ pub use hop::Traversal;
 pub use volume::{Medium, Volume};
 pub use bake::Mesh;
 pub use drive::{Agents, Goal};
+pub(crate) use search::NavProbe;
 pub use search::{Check, Request, Ticket};
 
 type Point = [f32; 3];

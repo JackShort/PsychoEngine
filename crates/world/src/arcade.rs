@@ -101,14 +101,18 @@ pub struct Stage{
     pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
     pub trigger_specs:BTreeMap<String,crate::params::TriggerSpec>,
     pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
+    pub world_id:String,
+    pub actor_tags:BTreeMap<String,Vec<String>>,
     /// Evaluable models of the actors linked to physics ragdolls.
     pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
 }
 impl Stage{
     pub fn from_project(p:&Project)->Self{
+        let mut actor_tags=BTreeMap::new();
         let actors=p.scene.entities.iter().filter_map(|e|{
             let c=&e.components;
             let driver=c.driver.clone().or_else(||(c.body.is_some()||!c.extensions.is_empty()).then(Driver::default))?;
+            actor_tags.insert(e.id.clone(),e.tags.clone());
             Some((e.id.clone(),driver))
         }).collect();
         let plugins=crate::plugins::Plan::from_project(p);
@@ -117,7 +121,7 @@ impl Stage{
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,ragdoll_models:crate::physics::animated::prepare(p)}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,ragdoll_models:crate::physics::animated::prepare(p)}
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -657,6 +661,10 @@ impl State{
             let value=if matches!(query["type"].as_str(),Some("route"|"routeCheck")){
                 results+=1;
                 game.request_navigation(stage,tick,&query)?
+            }else if query["type"]=="spots"{
+                let report=game.evaluate_spots(stage,&query)?;
+                results+=report["returned"].as_u64().unwrap_or(1) as usize;
+                report
             }else if query["type"]=="water"{
                 let sample=water.sample(stage,&game.physics,tick,&query,game.water_provider(stage,tick-1,self.seed,&providers))?;
                 results+=usize::from(!sample.is_null());
