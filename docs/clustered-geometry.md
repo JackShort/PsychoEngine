@@ -14,7 +14,7 @@ Use the [model importer](models.md) through `asset.import` or a licensed `fab.im
 }
 ```
 
-* With no `clustered` key, the cooker tries a hierarchy on models with at least 2,048 triangles. It keeps ordinary levels if the foundation needs more than half the source indices or when an explicit coarse budget already leaves a single level. Explicit `true` or an object bypasses these size heuristics. Use `false` to keep conventional levels.
+* With no `clustered` key, the cooker tries a hierarchy on a model with at least 65,536 source triangles, once the scene's models of that size hold at least 262,144 triangles across their placements. See [When clusters pay](#when-clusters-pay) for the measurements behind both numbers. It keeps ordinary levels if the foundation needs more than half the source indices or when an explicit coarse budget already leaves a single level. Explicit `true` or an object bypasses these heuristics. Use `false` to keep conventional levels. `geometry.visuals.clusterPolicy` in `renderer.report()` gives the verdict for each model.
 * `leafTriangles` ranges from 64 to 512 and controls the partition target. `pageKiB` ranges from 32 to 2,048 and controls the packing target for model data. A sibling set is atomic and may exceed the target. Scenery prototypes share the original named page.
 * `pixelError` ranges from 0.05 to 64. The default is 1.25 at Standard. Compact multiplies this value by 1.65. This controls the projected simplification estimate, without promising an exact pixel difference on textured or perforated surfaces.
 * [`nearSupportKiB`](near-support.md) requests an extra 0 to 32 KiB of source faces per asset to reduce gaps on close approaches. It defaults to zero. The scene budget may reduce the allocation.
@@ -199,6 +199,109 @@ The relief fixture adds a rippled 15,360-triangle sheet with an alpha cutoff of 
 
 The coarsest level is the sheet's last apex level. Covered pixels changed by at most 0.11% across levels, and the check allows 3%. At Compact the default cut drew 5,120 triangles near and 1,790 far, covering 66,654 and 6,558 pixels.
 
+## When clusters pay
+
+A cut costs GPU time every frame, whatever it draws. The visibility pass ranks, allocates and packs it, and the depth cut draws the previous cut's depth, builds a pyramid and selects again. The cut saves the triangles that the conventional path draws near the camera and into the shadow maps. The cooker builds a hierarchy unasked only where that saving measured larger than the cost.
+
+### The automatic rule
+
+With no `clustered` key, an eligible model gets a hierarchy when both hold:
+
+* It has at least 65,536 source triangles, counted on the imported fine mesh.
+* The scene's models of that size, with any set to cluster explicitly, hold at least 262,144 source triangles across all their placements. A model kept on its ordinary path by a translucent placement, a blend shape or a bound deformation is left out of the sum.
+
+A smaller model reports `small`, and a large model in a scene below the sum reports `light scene`. Explicit `true` or an object always builds a hierarchy, `false` never does, and [`models.refinement`](#change-a-prepared-model) sets the same choice on a prepared model. Scenery prototypes keep the earlier 2,048-triangle rule, which this measurement did not cover. The choice belongs to the cook, so every profile shares it. Compact and Mobile change the pixel target and the output budget, not the choice.
+
+`renderer.report().geometry.visuals.clusterPolicy` and the `policy` field of `clusterSnapshot` give the rule, both thresholds, the scene's sum as `placedTriangles`, how many models went each way and one reason per model slot. Examples are `clustered: 81920 source triangles, 655360 placed in the scene`, `small: 30720 source triangles`, `light scene: 163840 source triangles placed` and `clustered: asked for`. A build cooked before the rule reports only `conventional`.
+
+### A triangle-limited scene
+
+`tests/dense_geometry.py` generates a sheet of two upright 4 m panels, rippled in depth, with a checker texture and two materials. `--density` sets its triangles. It places copies in a grid 9 m apart across and 6 m apart in depth. It cooks the scene with explicit clusters, then rebuilds the same revision through `models.refinement` with `mode:"off"`, so both builds hold the same source triangles. `tests/cluster-measure.mjs --shots dense` holds five cameras at 960 × 540. `street` stands 2 m up and looks down the grid, `aerial` looks down from 32 m, `edge` looks across the grid from one side, `far` stands 150 m back and `away` faces out of the grid, where only shadows are drawn.
+
+Chromium 147 ran on this Mac's Apple GPU through Metal. When the display paces frames, the GPU idles between them and lowers its clock. Other sessions' tests on the same GPU then moved totals by two to four times between runs. `--burst 3` draws three frames per display refresh, which keeps the GPU busy. Each shot reads 240 frames of GPU timestamps after the cut settles. Each configuration ran until both builds had two runs free of other sessions' GPU tests, up to four runs, alternating which build went first. The tables give the median of those runs. The free runs of most configurations agreed within one 0.066 ms timestamp quantum. The widest spread between free runs was 0.33 ms, where something the check could not see was already using the GPU. The GPU could not be reserved, because other sessions ran GPU tests through most of the measurement. Rows marked † had at most one free run per build in two attempts. They give the median of all eight runs, which contended runs raised in single shots only.
+
+GPU time per frame at Standard, clustered / conventional, in milliseconds:
+
+| Model triangles | Copies | Placed triangles | street | aerial | edge | far | away |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5,120 | 64 | 327,680 | 1.77 / 1.70 | 2.88 / 2.95 | 2.03 / 1.97 | 1.90 / 1.84 | 1.38 / 1.38 |
+| 20,480 | 64 | 1,310,720 | 2.23 / 2.56 | 3.08 / 3.41 | 2.23 / 2.69 | 1.90 / 1.84 | 1.38 / 1.57 |
+| 20,480 | 256 | 5,242,880 | 2.69 / 3.01 | 4.06 / 4.19 | 2.69 / 3.21 | 2.42 / 2.29 | 1.57 / 1.77 |
+| 39,872 | 32 | 1,275,904 | 2.36 / 2.56 | 2.62 / 3.21 | 2.16 / 2.82 | 1.77 / 1.57 | 1.44 / 1.57 |
+| 81,920 | 4 | 327,680 | 2.29 / 2.49 | 2.10 / 2.23 | 1.90 / 2.23 | 1.57 / 1.38 | 1.38 / 1.38 |
+| 81,920 | 8 † | 655,360 | 2.29 / 2.69 | 2.10 / 2.69 | 1.83 / 2.06 | 1.57 / 1.41 | 1.31 / 1.41 |
+| 81,920 | 16 | 1,310,720 | 2.42 / 3.15 | 2.36 / 3.28 | 1.90 / 2.49 | 1.70 / 1.57 | 1.38 / 1.57 |
+| 81,920 | 64 | 5,242,880 | 2.75 / 4.92 | 3.41 / 5.05 | 2.75 / 4.00 | 2.10 / 1.84 | 1.44 / 2.56 |
+| 327,680 | 1 † | 327,680 | 2.42 / 2.95 | 2.13 / 2.82 | 1.83 / 2.13 | 1.51 / 1.38 | 1.38 / 1.38 |
+| 327,680 | 2 | 655,360 | 2.75 / 3.34 | 2.36 / 3.15 | 1.84 / 2.56 | 1.64 / 1.38 | 1.44 / 1.51 |
+| 327,680 | 4 | 1,310,720 | 2.69 / 3.87 | 2.23 / 3.41 | 2.10 / 3.34 | 1.57 / 1.38 | 1.38 / 1.57 |
+| 327,680 | 9 | 2,949,120 | 2.95 / 4.72 | 2.29 / 4.98 | 2.03 / 4.06 | 1.64 / 1.44 | 1.38 / 2.03 |
+| 327,680 | 16 | 5,242,880 | 2.82 / 5.83 | 2.56 / 6.75 | 2.10 / 5.24 | 1.70 / 1.51 | 1.38 / 2.69 |
+| 327,680 | 64 | 20,971,520 | 3.21 / 12.19 | 3.67 / 10.75 | 3.01 / 8.98 | 2.36 / 1.84 | 1.64 / 6.75 |
+
+In the largest scene the clustered build drew 168,602 triangles in the street shot, against 12,138,554, and took about a quarter of the GPU time. The forward pass took 1.57 against 6.09 ms, and the two sun cascades 0.59 against 4.26 ms. Clustered models cast shadows from their roots, while conventional copies near the camera cast from their fine level, so part of that saving is coarser shadow geometry. The `away` shot draws nothing but those shadows: 1.64 against 6.75 ms.
+
+The saving grows with the triangles that the conventional path draws near the camera, not with the placed total alone. One 327,680-triangle sheet gained 0.30 to 0.69 ms near and lost 0.13 ms far. Four 81,920-triangle sheets, with the same placed total, gained 0.13 to 0.33 ms near and lost 0.19 ms far, which is about even. Eight gained 0.23 to 0.59 ms near and lost 0.16 ms far. Below 65,536 triangles the result depended on how large the copies appear. Large sheets of 39,872 triangles gained 0.2 to 0.66 ms near and lost 0.2 ms far, and sheets of 20,480 triangles gained 0.13 to 0.52 ms. Copies of 5,120 triangles broke even. The crowd's 63 copies of the 30,720-triangle relief, most at a third of its size, lost up to 0.2 ms (see [overhead](#overhead-at-small-scale)). The far shot was slower clustered in every scene, by 0.06 to 0.52 ms. Every copy then draws its apex floor, 3,152 triangles for the largest sheet against its 2,399-triangle conventional coarse level, and the cut passes still run.
+
+The renderer's memory estimate and the package grew with the hierarchy:
+
+| Model triangles | Copies | Memory, MiB | Cut buffers, MiB | Scenery files, MB | Package, MB |
+|---:|---:|---:|---:|---:|---:|
+| 5,120 | 64 | 88.4 / 84.4 | 4.0 | 0.41 / 0.36 | 22.71 / 22.65 |
+| 20,480 | 64 | 94.3 / 84.9 | 8.9 | 1.70 / 1.01 | 24.00 / 23.31 |
+| 39,872 | 32 | 94.9 / 85.4 | 8.7 | 2.76 / 1.84 | 25.07 / 24.13 |
+| 81,920 | 4 | 93.0 / 86.7 | 4.0 | 6.82 / 3.59 | 29.13 / 25.88 |
+| 81,920 | 64 | 100.8 / 86.7 | 11.7 | 6.82 / 3.59 | 29.14 / 25.89 |
+| 327,680 | 1 | 104.3 / 94.2 | 3.9 | 22.44 / 13.88 | 44.84 / 36.16 |
+| 327,680 | 64 | 120.1 / 94.3 | 19.7 | 22.44 / 13.88 | 44.86 / 36.17 |
+
+The clustered sheet of 327,680 triangles shipped as 294 pages and 650 files against 65. Pages stream as the cut asks for them, so startup loads the foundation, not the whole package.
+
+At Compact the largest scene took 2.36 / 7.47 ms street, 2.29 / 4.72 aerial, 2.03 / 4.78 edge, 1.64 / 1.25 far and 1.31 / 3.60 away, with memory estimates of 80.3 / 59.1 MiB. The crowd took 1.51 / 1.51 ms near, 1.44 / 1.44 close, 1.31 / 1.51 far and 1.57 / 1.57 wide, at 58.5 / 50.0 MiB. Mobile has not been measured on a phone.
+
+The CPU work of cut selection is small. On the desktop player, `prepare` took 0.006 to 0.007 ms per frame for 64 placements, and the whole renderer update took 0.12 to 0.14 ms clustered against 0.12 to 0.18 ms conventional. The browser's clock reads in 0.1 ms steps here, and read zero for `prepare` and 0.1 to 0.2 ms for the update in both builds.
+
+### In the desktop player
+
+`tests/dense_desktop.py` exports both builds as native players and scripts the same five cameras in a 960 × 540 window, which draws 1920 × 1080 on this display. It reads the player's `Statistics` events, which carry GPU pass timings, submitted triangles, the memory estimate and CPU times. The display paces these frames, so GPU times include the idle clock and vary more between runs. Two runs of the largest scene, alternating:
+
+| Shot | Clustered GPU, two runs | Conventional GPU, two runs | Clustered triangles | Conventional triangles |
+|---|---:|---:|---:|---:|
+| street | 9.79, 10.41 ms | 20.53, 20.58 ms | 503,916 | 14,090,240 |
+| aerial | 10.35, 9.85 ms | 30.09, 30.45 ms | 649,302 | 20,971,520 |
+| edge | 10.49, 7.59 ms | 20.67, 20.71 ms | 458,556 | 20,807,680 |
+| far | 9.33, 5.47 ms | 6.42, 10.20 ms | 403,456 | 153,536 |
+| away | 6.24, 5.63 ms | 8.09, 10.07 ms | 0 | 0 |
+
+The memory estimate was 232.0 against 206.2 MiB at that resolution. The clustered build took half to a third of the GPU time in the near shots, the same direction as in the browser. At 64 copies of 20,480 triangles, the paced desktop timings moved by up to 3.3 times between runs, from 6.3 to 20.9 ms for the same conventional shot, and did not separate the two builds. The desktop player has no burst mode, so these small-scale numbers are not reported as a result.
+
+### Overhead at small scale
+
+The cut's fixed cost was in two places:
+
+1. **The pack pass** gave each node record a workgroup of 64 lanes, and only the first lane worked. Every node also updated the shared counters with global atomics. Each lane now settles one node, so one workgroup covers 64 records, and the counters add up in workgroup memory and flush once per workgroup. The output, residency marks and counters are unchanged.
+2. **The occlusion pass** tested every node against the pyramid. It now tests only nodes in view that the frustum cut selected or kept. Nodes below a closed node stay culled, so the cut is the same. This change did not measure above one timestamp quantum.
+
+Burst timings, before and after, against the same scene without the depth cut (`camera.clusterDepth:false`) and the conventional build:
+
+| Scene and shot | Before | After | No depth cut | Conventional |
+|---|---:|---:|---:|---:|
+| 21M placed, street | 4.33 | 3.15 | 2.88 | 12.06 |
+| 21M placed, aerial | 4.92 | 3.67 | 3.15 | 10.62 |
+| 21M placed, edge | 4.19 | 3.01 | 2.42 | 8.91 |
+| 21M placed, far | 3.67 | 2.36 | 2.16 | 1.84 |
+| 21M placed, away | 2.82 | 1.64 | 1.57 | 6.75 |
+| Crowd, near | 2.16 | 2.10 | 2.03 | 1.90 |
+| Crowd, close | 1.77 | 1.70 | 1.64 | 1.77 |
+| Crowd, far | 1.77 | 1.64 | 1.51 | 1.44 |
+| Crowd, wide | 2.23 | 2.10 | 2.03 | 1.97 |
+
+The 21M rows had one run free of other sessions out of four. All four runs of the current build agreed within 0.13 ms, those of the earlier build within 0.46 ms, and no run of one overlapped a run of the other. In the large scene the visibility interval fell from 0.98–1.18 ms to 0.20–0.39 ms, and the depth cut from 0.92–1.18 to 0.26–0.79 ms. In the crowd, the visibility interval fell from 0.26–0.33 to 0.13–0.20 ms, and the depth cut from 0.26–0.39 to 0.20–0.33 ms.
+
+What remains, at crowd scale, is 0.13 to 0.20 ms of visibility and 0.20 to 0.33 ms of depth cut. Draw submission costs the same in both builds: one indirect draw per placement and material in view, none for a placement out of view, and an `indirect` interval of 0.13 to 0.26 ms either way. The output index writes are part of the pack pass. Residency costs CPU time inside `prepare`, and no compaction ran during these measurements.
+
+Turning the depth cut off was faster in both scenes: by 0.07 to 0.13 ms in the crowd and 0.26 to 0.59 ms at 21M placed. That held even behind the crowd's occluder, where the depth cut drew 10,790 triangles against 279,334. This GPU discards hidden fragments before shading them, so a hidden triangle costs little. The depth cut stays on, because it also keeps hidden clusters out of the shared output budget, and it is the path tested on real occluders. It has not been measured on a GPU that shades hidden fragments.
+
 ## Reproduce
 
 Run from the engine directory with a current release host and web client. Select new output directories after each rebuild.
@@ -214,6 +317,11 @@ node tests/cluster-measure.mjs target/relief-check
 python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
 node tests/cluster-measure.mjs target/crowd-check
 node tests/cluster-measure.mjs target/crowd-check --compact
+python3 tests/dense_geometry.py --out target/dense-check
+node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2
+node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --compact
+./scripts/native.sh
+python3 tests/dense_desktop.py --out target/dense-check --repeat 2
 python3 tests/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
 python3 tests/clustered_geometry.py --out target/valley-check --compact
 node tests/cluster-stream.mjs target/valley-check
@@ -251,7 +359,7 @@ On the Standard relief view, enabling current-frame depth rejection reduced subm
 
 Before apex levels, every placement drew at least its roots, about 2,480 triangles per copy against the 1,600-triangle coarse level of the conventional path. The far shot then drew 156,668 triangles and the wide shot 192,518. The far copies now draw their first apex level, and both shots draw fewer triangles than the conventional path.
 
-The clustered build drew 6 to 57 times fewer triangles near and behind the occluder, half as many far and 12% fewer wide. GPU time did not follow: the clustered build was faster in 3 of the 8 paired measurements and slower far in both runs. The depth prepass, pyramid and cut passes take 0.39 ms in the visibility interval, against 0.07 ms on the conventional path. At this scale this GPU is not limited by triangles. Both builds' totals ran about 1 ms above the previous measurement on the same machine and moved by up to 20% between runs, so read the direction of each comparison, not its size.
+The clustered build drew 6 to 57 times fewer triangles near and behind the occluder, half as many far and 12% fewer wide. GPU time did not follow (the steadier burst timings in [When clusters pay](#when-clusters-pay) agree): the clustered build was faster in 3 of the 8 paired measurements and slower far in both runs. The depth prepass, pyramid and cut passes take 0.39 ms in the visibility interval, against 0.07 ms on the conventional path. At this scale this GPU is not limited by triangles. Both builds' totals ran about 1 ms above the previous measurement on the same machine and moved by up to 20% between runs, so read the direction of each comparison, not its size.
 
 The memory estimate was 102.5 MB against 89.2 MB, down from 117.3 MB before the shared output. The cut buffers take 12.2 MB, down from 27.0 MB when every placement reserved its terminal triangles. The page pool held 2.0 MB. At Compact the clustered build drew 35,087 against 242,589 triangles near, 48,336 against 100,974 far and 80,737 against 159,218 wide. Its GPU totals were 3.47 against 3.60 ms near and 3.60 against 3.74 ms far, and its memory estimate was 61.3 MB against 52.4 MB, with 8.0 MB of cut buffers.
 
@@ -488,4 +596,6 @@ Bounded residency, moving and skinned placements, a shared output with a coarser
 * **Shared output** sheds whole placements, not nodes. When the nearest buckets fill the budget, every placement beyond them draws its floor for that frame, and the error scale rises over the next frames because it follows the readback ring. A placement just past the edge goes straight to its floor. Scenery prototypes have no apex, because the scenery's near-only suffix follows the foundation. Their floor stays at the roots.
 * **Very small triangles** go through hardware rasterization like every other cluster. Triangles far below a pixel waste most of each 2 × 2 shading quad. Drawing them well would need a compute rasterizer for small clusters. It would write depth and a cluster-triangle ID into a 64-bit visibility buffer with atomic min, followed by a material resolve pass. The apex lowers the far floor where the cooker makes one.
 * **Residency** covers model hierarchy pages only. Prototype hierarchy pages, conventional detail levels and the foundation stay resident. The hold is a fixed eight observed frames. A compaction moves every resident page at once, on the frame that admits the page: 2.0 MB in the relief fixture. A deferred page is fetched again only after a cut misses it while room exists.
+* **The automatic rule** was measured on one GPU, this Mac's Apple GPU, which discards hidden fragments before shading them. Its thresholds come from rippled sheets on a grid and one crowd of reliefs, at 960 × 540 in the browser. The rule counts source triangles. It cannot see the cameras or how large a model appears, and a model whose triangles are much smaller than a pixel gains more than its count suggests. Every profile shares one cook, so Mobile cannot choose differently from Standard, and Mobile was not measured on a phone. A scene just above the sum gains little, so where download size matters more than a fraction of a millisecond, set `clustered:false`. Scenery prototypes keep the 2,048-triangle rule, which was not measured.
+* **The depth cut** cost more than it saved on this GPU in both measured scenes. It stays on by default. See [Overhead at small scale](#overhead-at-small-scale).
 * **Moving placements** take their motion vectors from the previous placement row, as conventional draws do. The frame after a teleport carries a vector across the jump.
