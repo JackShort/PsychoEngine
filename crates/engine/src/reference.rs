@@ -98,7 +98,7 @@ pub fn component(name:&str)->Result<Value>{
             "deformation":deformation_schema(),
             "shading":{"type":["object","null"],"required":["family"],"additionalProperties":false,"properties":{
                 "family":{"enum":world::shading::FAMILIES},"weight":range(0.,1.,"fraction"),"roughness":range(0.,1.,"layer roughness"),"ior":range(1.,2.5,"index of refraction"),
-                "iris":range(0.05,0.5,"eye only: iris radius in texture space from the map centre, default 0.16"),"depth":range(0.,1.,"eye only: iris depth under the cornea as a share of its radius, default 0.45")}},
+                "iris":range(0.05,0.5,"eye only: iris radius in texture space from the map centre, default 0.16"),"depth":range(0.,1.,"eye only: iris depth under the cornea as a share of its radius, default 0.45"),"skinSpecular":range(0.,1.,"reflection strength for skin only")}},
             "repeat":range(0.001,1024.,"UV multiplier"),
             "uvMeters":{"type":["array","null"],"minItems":2,"maxItems":2,"items":range(0.001,4096.,"metres per texture repeat"),"description":"Local horizontal and vertical tile size on boxes, planes, cylinders, cones or tubes."},
             "parts":{"type":"array","items":{"$ref":"#"},"description":"Nested Visual nodes. Maximum depth 16 and 2048 nodes in total."},

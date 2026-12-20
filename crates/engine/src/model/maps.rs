@@ -18,6 +18,13 @@ fn decode_at(bytes: &[u8], n: u32) -> Result<RgbaImage> {
 
 pub(super) use surfaces::average;
 
+pub(super) fn material_option<'a>(settings: &'a Value, name: &str, key: &str) -> Option<&'a Value> {
+    settings["materials"]
+        .get(name)
+        .and_then(|v| v.get(key))
+        .or_else(|| settings.get(key))
+}
+
 pub(super) fn edge(settings: &Value, name: &str) -> Result<u32> {
     let options = settings["materials"]
         .get(name)
@@ -379,19 +386,26 @@ impl Textures {
     ) -> Result<Finish> {
         source.material_names.insert(name.to_string());
         let m = &mut self.data;
-        let option = |key: &str| {
-            settings["materials"]
-                .get(name)
-                .and_then(|v| v.get(key))
-                .or_else(|| settings.get(key))
-        };
+        let option = |key: &str| material_option(settings, name, key);
+        if let Some(value) = settings["roughness"].as_f64() {
+            finish.roughness = value as f32;
+        }
         if let Some(value) = option("shading") {
             finish.shading = serde_json::from_value(value.clone())
                 .context("Expected a shading layer or null")?;
             ensure!(
                 finish.shading.is_none_or(|s| s.valid()),
-                "Expected shading weight and roughness in [0,1] and ior in [1,2.5]"
+                "Expected shading weight and roughness in [0,1], ior in [1,2.5] and skinSpecular in [0,1] on skin only"
             );
+            // Both skin lobes use the surface factor times the roughness map.
+            // Never substitute the generic layer default for an omitted factor.
+            if let Some(s) = finish.shading
+                && s.family == world::shading::Family::Skin
+                && s.weight > 0.
+                && value.get("roughness").is_some()
+            {
+                finish.roughness = s.roughness;
+            }
         }
         // Strands grow on hair. A model-wide setting skips other materials,
         // one on a material that is not hair is a mistake.
@@ -423,9 +437,6 @@ impl Textures {
         }
         if self.alpha && !finish.blend && finish.cutoff == 0. {
             finish.cutoff = 0.5
-        }
-        if let Some(value) = settings["roughness"].as_f64() {
-            finish.roughness = value as f32;
         }
         if let Some(value) = settings["metallic"].as_f64() {
             finish.metallic = value as f32;

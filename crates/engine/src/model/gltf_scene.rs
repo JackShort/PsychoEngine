@@ -389,13 +389,45 @@ fn material(
         }
         Ok(maps)
     })?;
-    match carried(&m, &name, settings)? {
-        Some(merged) => {
-            source.carried.insert(name.clone());
-            maps.cook(source, finish, &merged, &name, base)
-        }
-        None => maps.cook(source, finish, settings, &name, base),
+    let merged = carried(&m, &name, settings)?;
+    if merged.is_some() {
+        source.carried.insert(name.clone());
     }
+    let settings = merged.as_ref().unwrap_or(settings);
+    let mut finish = maps.cook(source, finish, settings, &name, base)?;
+    if let Some(skin) = finish.shading.as_mut()
+        && skin.family == world::shading::Family::Skin
+        && skin.weight > 0.
+    {
+        // Only the selected layer can override the glTF optical defaults.
+        // Keep the Fresnel curve (ior) separate from its overall strength.
+        let layer = maps::material_option(settings, &name, "shading");
+        if layer.and_then(|v| v.get("ior")).is_none() {
+            skin.ior = ior.clamp(1., 2.5);
+            if ior != skin.ior {
+                source.warnings.insert(format!(
+                    "{label} index of refraction clamped to {}.", skin.ior
+                ));
+            }
+        }
+        if let Some(spec) = m.specular() {
+            if spec.specular_texture().is_some()
+                || spec.specular_color_texture().is_some()
+                || spec.specular_color_factor() != [1.; 3]
+            {
+                source.warnings.insert(format!(
+                    "{label} uses scalar skin specular strength. Specular textures and tint are unavailable."
+                ));
+            }
+            let factor = spec.specular_factor();
+            ensure!(
+                (0.0..=1.).contains(&factor),
+                "{label} specularFactor must be in [0,1]"
+            );
+            skin.skin_specular.get_or_insert(factor);
+        }
+    }
+    Ok(finish)
 }
 /// A texture a material carries in `extras.psychoengine`, as `{"index":N}`.
 fn carried_texture(m: &gl::Material, key: &str) -> Result<Option<u64>> {

@@ -51,6 +51,9 @@ pub struct Shading {
     /// the iris radius, 0 to 1. The eye family stores it in place of `roughness`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<f32>,
+    /// Strength of skin reflections, independent of the diffusion distance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_specular: Option<f32>,
 }
 const fn full() -> f32 {
     1.
@@ -70,6 +73,7 @@ impl Default for Shading {
             ior: dielectric(),
             iris: None,
             depth: None,
+            skin_specular: None,
         }
     }
 }
@@ -81,6 +85,9 @@ impl Shading {
             && (1.0..=2.5).contains(&self.ior)
             && self.iris.is_none_or(|v| eye && (0.05..=0.5).contains(&v))
             && self.depth.is_none_or(|v| eye && (0.0..=1.).contains(&v))
+            && self
+                .skin_specular
+                .is_none_or(|v| self.family == Family::Skin && (0.0..=1.).contains(&v))
     }
     /// 24 bits packed in the upper bytes of the layer reference. The exact
     /// material identity survives the flat integer varying. Zero leaves the
@@ -91,11 +98,13 @@ impl Shading {
         }
         let q = |v: f32| (v.clamp(0., 1.) * 127.).round() as u32;
         // An eye has no layer weight or roughness of its own: the cornea is
-        // always smooth. Its two fields hold the iris instead.
-        let (weight, roughness) = if self.family == Family::Eye {
-            (self.iris.unwrap_or(IRIS) / 0.5, self.depth.unwrap_or(IRIS_DEPTH))
-        } else {
-            (self.weight, self.roughness)
+        // always smooth. Its two fields hold the iris instead. Skin takes
+        // both lobe widths from the textured surface, so its width slot can
+        // carry the specular factor.
+        let (weight, roughness) = match self.family {
+            Family::Eye => (self.iris.unwrap_or(IRIS) / 0.5, self.depth.unwrap_or(IRIS_DEPTH)),
+            Family::Skin => (self.weight, self.skin_specular.unwrap_or(1.)),
+            _ => (self.weight, self.roughness),
         };
         self.family as u32
             | (q(weight).max(1) << 3)
@@ -118,6 +127,27 @@ impl Shading {
 mod tests {
     use super::*;
     #[test]
+    fn skin_reflection_is_independent_of_scattering_and_ior() {
+        let mut skin = Shading {
+            family: Family::Skin,
+            weight: 0.7,
+            ..Default::default()
+        };
+        let original = skin.packed();
+        let mask = 127 << 10;
+        for (value, bits) in [(0., 0), (0.58, 74), (1., 127)] {
+            skin.skin_specular = Some(value);
+            assert!(skin.valid());
+            assert_eq!(skin.packed() & mask, bits << 10);
+            assert_eq!(skin.packed() & !mask, original & !mask);
+        }
+        skin.family = Family::Hair;
+        assert!(!skin.valid());
+        skin.family = Family::Skin;
+        skin.skin_specular = Some(-0.01);
+        assert!(!skin.valid());
+    }
+    #[test]
     fn packed_lobes_keep_their_id_and_do_not_alias_the_texture() {
         for (i, k) in FAMILIES.into_iter().enumerate() {
             let v: Shading = serde_json::from_value(
@@ -132,6 +162,10 @@ mod tests {
             }
             if i > 0 && k != "eye" {
                 assert_eq!(reference >> 11 & 127, 98);
+                assert_eq!(
+                    reference >> 18 & 127,
+                    if v.family == Family::Skin { 127 } else { 108 }
+                );
             }
             assert_eq!(v.transmission() > 0., k == "glass");
         }
