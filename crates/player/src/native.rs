@@ -78,7 +78,9 @@ pub(super) async fn mapped(buffer: &Buffer) -> JsResult<Vec<u8>> {
 /// One presented frame copied before it reaches the display.
 pub(super) struct Capture {
     pending: bool,
-    frame: Option<(Buffer, u32, u32, u32, TextureFormat)>,
+    /// The copy, its size, pitch and format, and SDR white where the
+    /// surface took linear values.
+    frame: Option<(Buffer, u32, u32, u32, TextureFormat, Option<f32>)>,
 }
 
 /// Tightly packed RGBA8 rows, top to bottom, exactly as presented. An
@@ -97,6 +99,7 @@ fn copy_presented(
     config: &w::SurfaceConfiguration,
     capture: &mut Option<Capture>,
     texture: &w::Texture,
+    white: f32,
 ) {
     let Some(capture) = capture.as_mut().filter(|c| c.pending) else {
         return;
@@ -136,11 +139,12 @@ fn copy_presented(
         },
     );
     queue.submit([cmd.finish()]);
-    capture.frame = Some((output, width, height, pitch, config.format));
+    let linear = (config.color_space == w::SurfaceColorSpace::ExtendedSrgbLinear).then_some(white);
+    capture.frame = Some((output, width, height, pitch, config.format, linear));
 }
 
 fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Option<Image8>> {
-    let Some((buffer, width, height, pitch, format)) = capture.as_mut().and_then(|c| c.frame.take())
+    let Some((buffer, width, height, pitch, format, linear)) = capture.as_mut().and_then(|c| c.frame.take())
     else {
         return Ok(None);
     };
@@ -150,7 +154,11 @@ fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Op
         TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
     );
     if format == TextureFormat::Rgba16Float {
-        let extended = crate::output::decode(&data, width, pitch, format);
+        let mut extended = crate::output::decode(&data, width, pitch, format);
+        // scRGB: encode, so a capture reads the same on every surface.
+        if let Some(white) = linear {
+            crate::output::encode_linear(&mut extended, white);
+        }
         let rgba = extended
             .chunks_exact(3)
             .flat_map(|p| [p[0], p[1], p[2], 1.].map(|v| (v.clamp(0., 1.) * 255.).round() as u8))
@@ -259,7 +267,8 @@ impl Renderer {
         self.output_mode.status(&self.config, self.clock.as_ref())
     }
     pub(super) fn record_capture(&mut self, texture: &w::Texture) {
-        copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture)
+        let white = self.output_mode.white();
+        copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture, white)
     }
     /// The frame copied since `request_capture`, if it has been presented.
     pub fn take_capture(&mut self) -> JsResult<Option<Image8>> {
@@ -281,7 +290,7 @@ impl planar::PlanarRenderer {
         });
     }
     pub(super) fn record_capture(&mut self, texture: &w::Texture) {
-        copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture)
+        copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture, 1.)
     }
     pub fn take_capture(&mut self) -> JsResult<Option<Image8>> {
         read_presented(&self.device, &mut self.capture)

@@ -43,13 +43,37 @@ On success, stdout is a single JSON object. Compiler output goes to stderr. A no
 
 The Mac builds use Xcode's compiler and linker, with an 11.0 minimum target by default. Set `MACOSX_DEPLOYMENT_TARGET` to override it. The Zig wrappers select the target for C, C++, archives and the Rust linker. Zig supplies the target C startup objects and C++ runtime. The Windows wrapper also supplies `dlltool` and maps the MinGW runtime library names to their Zig equivalents. Release path remapping uses the workspace helper. The child checks each executable's architecture, checks the Linux image has no interpreter or `DT_NEEDED` dependencies, then scans for leaked build roots.
 
+## The desktop player
+
+`--package desktop` builds the [desktop player](native-player.md), `psychoengine-player`, in place of the CLI. `--check` runs `cargo check` for the target: it type-checks, links nothing and delivers no file. The JSON plan reports the mode as `check`.
+
+```sh
+python3 -B scripts/cross_build.py --package desktop \
+  --target windows-x64 --output target/windows-x64/psychoengine-player.exe
+python3 -B scripts/cross_build.py --package desktop --check \
+  --target linux-x64 --output target/linux-x64/psychoengine-player
+```
+
+The Windows player links. Its build loads ALSA and udev through `pkg-config`, which has no target files on a Mac. So a check of the Linux player puts a stub `pkg-config` first on the path, which answers only for those two libraries. The plan lists them under `stubbed`. A stubbed check compiles everything else but proves nothing about those libraries. The Linux player cannot be linked here. It loads the system's ALSA, udev, X11 and Wayland libraries, which a static musl image cannot take. Build it on Linux against glibc.
+
+Two Windows link inputs reach Zig as files rather than flags. rustc passes a DLL's export list as `-Wl,<file>.def`, which Zig refuses as an argument but accepts as an input file. The `windows` and `winapi` crates ship import libraries as `lib<name>.a` and name them with `-l`, under which Zig does not look for them. The wrapper passes each archive's path from the `-L` folders.
+
+Results from this Mac on 2026-12-19, with Rust 1.99.1 and Zig 0.17.1:
+
+| Package | `linux-x64` | `windows-x64` |
+| --- | --- | --- |
+| `engine` | Built and linked: static ELF, 66,074,864 bytes, 9 min 27 s at one job | Built and linked: PE32+, 67,396,096 bytes, 8 min 51 s |
+| `desktop` | Type-checks with ALSA and udev stubbed, 52 s. Not linked. | Built and linked: PE32+, 29,910,016 bytes, system DLLs only |
+
+None of these binaries has run on its target. [Windows and Linux checks](platform-checks.md) lists what a person must check on each.
+
 ## Tests
 
 ```sh
 python3 -B tests/unit/cross_build.py -v
 ```
 
-These tests run offline without compiling. They cover plan isolation, toolchain provenance, archive paths and checksums, dependency cache integrity, compiler argument translation, architecture checks, cache locking and atomic publication. They also check that a failed compile cannot replace an existing binary.
+These tests run offline without compiling. They cover plan isolation, toolchain provenance, archive paths and checksums, dependency cache integrity, compiler argument translation, architecture checks, cache locking and atomic publication. They also check that a failed compile cannot replace an existing binary, that a desktop check plans no delivery, that the stub answers only for the stubbed libraries, and the two Windows link inputs above.
 
 After preparing a target, use the optional link probe to compile a tiny Rust executable that calls C and C++ through the same wrappers. It runs the resulting program only if the target matches the host. The inspection command reads the full binary without running it.
 

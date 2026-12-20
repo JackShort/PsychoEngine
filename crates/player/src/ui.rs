@@ -37,7 +37,8 @@ pub struct Overlay {
     events: Vec<Value>,
     has_input: bool,
     result: String,
-    srgb: bool,
+    /// See `output::shader_white`: 0 encodes, else linear times this.
+    srgb: f32,
     pub elapsed: f64,
 }
 const DISPLAY_BYTES: usize = 32;
@@ -88,7 +89,7 @@ impl Overlay {
             cache: None,
         })
     }
-    pub fn create(d: &w::Device, format: w::TextureFormat, packed: &[u8]) -> JsResult<Self> {
+    pub fn create(d: &w::Device, format: w::TextureFormat, white: f32, packed: &[u8]) -> JsResult<Self> {
         let surface = Surface::load(packed).map_err(err)?;
         let pipeline = Self::ui_pipeline(d, format, false);
         let texture = d.create_texture(&w::TextureDescriptor {
@@ -144,10 +145,7 @@ impl Overlay {
             has_input: false,
             hidden: false,
             result: String::new(),
-            srgb: matches!(
-                format,
-                w::TextureFormat::Rgba8UnormSrgb | w::TextureFormat::Bgra8UnormSrgb
-            ),
+            srgb: white,
             elapsed: 0.,
         })
     }
@@ -356,7 +354,7 @@ impl Overlay {
             bytemuck::cast_slice(&[
                 1. / w,
                 1. / h,
-                self.srgb as u32 as f32,
+                self.srgb,
                 self.plane.is_some() as u32 as f32,
                 depth_offset[0],
                 depth_offset[1],
@@ -584,7 +582,7 @@ macro_rules! interface_api {
                     layer.last.clear();
                     return Ok(v.to_string());
                 }
-                let overlay = Overlay::create(&self.device, self.config.format, packed)?;
+                let overlay = Overlay::create(&self.device, self.config.format, self.surface_white(), packed)?;
                 if overlay.plane.is_some() != $planar {
                     return Err(err("UI package does not match renderer mode"));
                 }

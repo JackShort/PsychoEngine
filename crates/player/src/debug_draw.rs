@@ -457,6 +457,7 @@ mod pass {
             display: &w::TextureView,
             depth: &w::TextureView,
             format: w::TextureFormat,
+            white: f32,
             clip: [f32; 16],
             viewport: [f32; 2],
             depth_offset: [f32; 2],
@@ -485,8 +486,8 @@ mod pass {
             if self.count == 0 {
                 return;
             }
-            let srgb = matches!(format, w::TextureFormat::Rgba8UnormSrgb | w::TextureFormat::Bgra8UnormSrgb);
-            let scene = Scene { clip, viewport, depth_offset, srgb: srgb as u32 as f32, padding: [0.; 3] };
+            // See `output::shader_white`: 0 encodes, else linear times this.
+            let scene = Scene { clip, viewport, depth_offset, srgb: white, padding: [0.; 3] };
             q.write_buffer(&gpu.scene, 0, bytemuck::bytes_of(&scene));
             let set = group(d, &gpu.pipeline, &[buf(0, &gpu.scene), buf(1, &gpu.marks), tex(2, depth)]);
             let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {

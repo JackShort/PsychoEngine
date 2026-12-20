@@ -1102,9 +1102,18 @@ fn aperture_scale(angle:f32,blades:f32)->f32{
     let near_alpha=sat((near_hits/f32(n))*1.65)*smoothstep(.35,1.8,near_r);
     return DofOut(vec4f(max(vec3f(0.),near_rgb),near_alpha),vec4f(max(vec3f(0.),far_rgb),far_alpha));
 }
+// grid_params.w: 0 encodes for the surface, otherwise it takes linear
+// values and this is SDR white on it (output::shader_white).
 fn transfer(c:vec3f)->vec3f{
-    if f.grid_params.w>.5{return c;}
+    if f.grid_params.w>0.{return c*f.grid_params.w;}
     return select(12.92*c,1.055*pow(c,vec3f(1./2.4))-.055,c>vec3f(.0031308));
+}
+// Grain is a share of an encoded step: a linear surface takes it through
+// the encoding and back, so it is as fine in the shadows as on any other.
+fn grained(c:vec3f,grain:f32)->vec3f{
+    if f.grid_params.w<=0.{return transfer(c)+grain;}
+    let e=max(select(12.92*c,1.055*pow(c,vec3f(1./2.4))-.055,c>vec3f(.0031308))+grain,vec3f(0.));
+    return select(e/12.92,pow((e+.055)/1.055,vec3f(2.4)),e>vec3f(.04045))*f.grid_params.w;
 }
 fn soft_bloom(uv:vec2f)->vec3f{
     // Combine 13-tap prefiltered half-res mip 0 with quarter-res upsampled
@@ -1151,7 +1160,7 @@ fn soft_bloom(uv:vec2f)->vec3f{
     let auto_gain=select(1.,clamp(exposure_read.state.x,.01,64.),f.display[4].z>.5);
     let r=dot(uv-.5,uv-.5);
     let grain=(hash2(v.pos.xy)-.5)*(f.display[4].x/255.);
-    let color=transfer(display_rgb(hdr*auto_gain,r))+grain;
+    let color=grained(display_rgb(hdr*auto_gain,r),grain);
     return vec4f(color,1.);
 }
 // 64-bin log2 luminance histogram ([-8, +8] EV) sampled at half resolution.

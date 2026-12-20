@@ -390,7 +390,7 @@ pub struct Renderer{
    #[cfg(target_arch="wasm32")]presented:crate::output::Presented,
    cells:far_field::Field,
    /// SDR or extended-range presentation, and the display's headroom.
-   output_mode:crate::output::Output,
+   pub(crate) output_mode:crate::output::Output,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -911,7 +911,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           eye:eye.extend(camera.seconds),view:focus.extend(if reset{camera.seconds}else{last.eye.w}),sun,weather,
           grade:vec4(camera.fog.unwrap_or(weather_state.fog),camera.exposure.unwrap_or(exposure),near_size/shadows as f32,148./shadows as f32),
           screen:vec4(width,height,size[2]as f32,size[3]as f32),lens:vec4(px,jitter.x,jitter.y,camera.scale),
-          grid_params:vec4(0.,0.,0.,matches!(self.config.format,TextureFormat::Bgra8UnormSrgb|TextureFormat::Rgba8UnormSrgb)as u32 as f32),
+          grid_params:vec4(0.,0.,0.,self.surface_white()),
           counts:[self.steady.world.ranges.len()as u32,0,0,self.light_frame],
           land:linear(to_rgb(&t.turf)).extend(t.legacy()as u32 as f32),
           trail:linear(to_rgb(&t.trail)).extend((t.form==world::Landform::Void)as u32 as f32),
@@ -1034,7 +1034,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
       }
-      if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
+      if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,self.surface_white(),interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
       #[cfg(target_arch="wasm32")]
       if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
          self.encode_live_view(game, &mut commands, destination, lv)?;
