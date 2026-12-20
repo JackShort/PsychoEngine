@@ -237,7 +237,7 @@ cargo install --locked wasm-bindgen-cli --version 0.2.130
 python3 -B scripts/run-tests.py --list --tier unit-node --tier unit-py --tier e2e
 ```
 
-Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`, `harbour/`, `weather/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Cargo tests default `ENGINE_STATE` into `target/test-state` via [.cargo/config.toml](.cargo/config.toml) so local runs stay isolated from live sessions. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
+Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Cargo tests default `ENGINE_STATE` into `target/test-state` via [.cargo/config.toml](.cargo/config.toml) so local runs stay isolated from live sessions. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
 
 Use fresh output directories for independent runs. The default Rust suite excludes a slow optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
 
