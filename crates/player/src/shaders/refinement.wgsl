@@ -163,7 +163,10 @@ fn test_depth(@builtin(global_invocation_id) id:vec3u){
   let node=nodes[i];
   let placement=placements[node.tree.y];
   let flags=choices[i].flags;
-  if (flags&IN_VIEW)!=0u&&obscured(world_box(node,placement)){
+  // The frustum cut's reason is still here. A node it left under a closed
+  // ancestor stays culled whatever its own depth, so only the nodes it drew
+  // or opened pay for the tile test.
+  if (flags&IN_VIEW)!=0u&&choices[i].reason<=4u&&obscured(world_box(node,placement)){
     choices[i].flags=flags|OCCLUDED;
   }
 }
@@ -345,83 +348,107 @@ fn allocate(@builtin(local_invocation_index) lane:u32){
     first+=size;
   }
 }
-var<workgroup> span:vec3u;
-var<workgroup> support:vec2u;
-@compute @workgroup_size(64)
-fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
-  let i=id.x+id.y*65535u;
-  if i>=arrayLength(&nodes){return;}
-  if lane==0u{
-    let node=nodes[i];
-    let flags=choices[i].flags;
-    let reason=choices[i].reason;
-    let error=choices[i].projected;
-    let draw=node.tree.y;
-    let grant=grants[draw];
-    let whole=(grant.mode&(APEX|SHED))==0u;
-    let offset=grant.first+choices[i].destination;
-    span=vec3u(0u);
-    support=vec2u(0u);
-    // A placement drawing its floor copies that range once, from the
-    // workgroup of its first node, in place of every node it selected.
-    let count=select(grant.wanted,grant.least,(grant.mode&SHED)!=0u);
-    if !whole&&i==grant.node&&count>0u{
-      if grant.floor+count>arrayLength(&source)||grant.first+count>arrayLength(&compacted){
-        atomicAdd(&feedback[7],1u);
-      }else{
-        span=vec3u(grant.floor,count,grant.first);
-        atomicAdd(&feedback[10],count);
-        atomicAdd(&feedback[13],1u);
-        atomicAdd(&feedback[select(17u,16u,(grant.mode&APEX)!=0u)],1u);
-      }
-    }
-    // Residency marks follow the request keys, one word per page. A page
-    // is needed when the cut draws from it or opens a node stored on it:
-    // an opened ancestor's page gates every descendant it leads to.
-    let marks=FIELDS+arrayLength(&pages);
-    if reason<=4u&&node.mesh.x!=0u{atomicOr(&feedback[marks+node.mesh.x],1u);}
-    if reason<=3u{
-      let page=pages[node.mesh.x];
-      let first=page.x+node.mesh.y;
-      let extra=select(0u,node.tree.w>>8u,reason==2u);
-      let size=node.mesh.z+extra;
-      let level=node.tree.w&255u;
-      if page.y==0u||first+node.mesh.z>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
-          (whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>count)){
-        atomicAdd(&feedback[7],1u);
-      }else{
-        // Decisions are counted for every placement. Only a placement
-        // drawing its whole cut copies the nodes and reports their error.
-        if whole{
-          span=vec3u(first,node.mesh.z,offset);
-          support=vec2u(node.tree.z,extra);
-          atomicAdd(&feedback[10],size);
-          atomicMax(&feedback[8],error);
-          atomicMax(&feedback[14],level);
-          atomicOr(&feedback[15],1u<<level);
-          if choices[i].destination==0u{atomicAdd(&feedback[13],1u);}
-          if reason==2u{atomicMax(&feedback[9],error);}
-        }
-        atomicAdd(&feedback[0],1u);
-        if reason==2u{atomicAdd(&feedback[2],1u);}
-        if reason==3u{atomicAdd(&feedback[12],1u);}
-        // A resident child page close to its threshold stays protected.
-        if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u{
-          atomicOr(&feedback[marks+node.mesh.w],1u);
-        }
-        if (flags&(AVAILABLE|PREFETCH))==PREFETCH{
-          let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
-          atomicMax(&feedback[FIELDS+node.mesh.w],priority);
-          atomicAdd(&feedback[11],1u);
-        }
-      }
+// One workgroup packs 64 consecutive node records. Each lane settles one
+// node, then the whole workgroup copies the selected ranges in turn. Most
+// records draw nothing, so one workgroup per record spent the pass on
+// empty launches. Counters gather here and reach the shared feedback once
+// per workgroup instead of once per node.
+const PACKED:u32=64u;
+var<workgroup> spans:array<vec3u,PACKED>;
+var<workgroup> supports:array<vec2u,PACKED>;
+var<workgroup> tally:array<atomic<u32>,FIELDS>;
+fn count(field:u32,value:u32){atomicAdd(&tally[field],value);}
+// Settle node i for lane: its counters, residency marks and the ranges it
+// copies, if any.
+fn settle(i:u32,lane:u32){
+  let node=nodes[i];
+  let flags=choices[i].flags;
+  let reason=choices[i].reason;
+  let error=choices[i].projected;
+  let draw=node.tree.y;
+  let grant=grants[draw];
+  let whole=(grant.mode&(APEX|SHED))==0u;
+  let offset=grant.first+choices[i].destination;
+  // A placement drawing its floor copies that range once, from the lane of
+  // its first node, in place of every node it selected.
+  let granted=select(grant.wanted,grant.least,(grant.mode&SHED)!=0u);
+  if !whole&&i==grant.node&&granted>0u{
+    if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
+      count(7u,1u);
     }else{
-      atomicAdd(&feedback[select(reason-2u,1u,reason==4u)],1u);
+      spans[lane]=vec3u(grant.floor,granted,grant.first);
+      count(10u,granted);
+      count(13u,1u);
+      count(select(17u,16u,(grant.mode&APEX)!=0u),1u);
     }
   }
+  // Residency marks follow the request keys, one word per page. A page
+  // is needed when the cut draws from it or opens a node stored on it:
+  // an opened ancestor's page gates every descendant it leads to.
+  let marks=FIELDS+arrayLength(&pages);
+  if reason<=4u&&node.mesh.x!=0u{atomicOr(&feedback[marks+node.mesh.x],1u);}
+  if reason<=3u{
+    let page=pages[node.mesh.x];
+    let first=page.x+node.mesh.y;
+    let extra=select(0u,node.tree.w>>8u,reason==2u);
+    let size=node.mesh.z+extra;
+    let level=node.tree.w&255u;
+    if page.y==0u||first+node.mesh.z>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
+        (whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
+      count(7u,1u);
+    }else{
+      // Decisions are counted for every placement. Only a placement
+      // drawing its whole cut copies the nodes and reports their error.
+      if whole{
+        spans[lane]=vec3u(first,node.mesh.z,offset);
+        supports[lane]=vec2u(node.tree.z,extra);
+        count(10u,size);
+        atomicMax(&tally[8],error);
+        atomicMax(&tally[14],level);
+        atomicOr(&tally[15],1u<<level);
+        if choices[i].destination==0u{count(13u,1u);}
+        if reason==2u{atomicMax(&tally[9],error);}
+      }
+      count(0u,1u);
+      if reason==2u{count(2u,1u);}
+      if reason==3u{count(12u,1u);}
+      // A resident child page close to its threshold stays protected.
+      if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u{
+        atomicOr(&feedback[marks+node.mesh.w],1u);
+      }
+      if (flags&(AVAILABLE|PREFETCH))==PREFETCH{
+        let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
+        atomicMax(&feedback[FIELDS+node.mesh.w],priority);
+        count(11u,1u);
+      }
+    }
+  }else{
+    count(select(reason-2u,1u,reason==4u),1u);
+  }
+}
+@compute @workgroup_size(64)
+fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=(id.x+id.y*65535u)*PACKED+lane;
+  if lane<FIELDS{atomicStore(&tally[lane],0u);}
+  spans[lane]=vec3u(0u);
+  supports[lane]=vec2u(0u);
   workgroupBarrier();
-  for(var k=lane;k<span.y;k+=64u){compacted[span.z+k]=source[span.x+k];}
-  // Source faces cover sampled interior gaps while a parent is waiting.
-  // They are absent in every ordinary cut and every shadow pass.
-  for(var k=lane;k<support.y;k+=64u){compacted[span.z+span.y+k]=source[support.x+k];}
+  if i<arrayLength(&nodes){settle(i,lane);}
+  workgroupBarrier();
+  if lane<FIELDS{
+    let value=atomicLoad(&tally[lane]);
+    if value!=0u{
+      if lane==8u||lane==9u||lane==14u{atomicMax(&feedback[lane],value);}
+      else if lane==15u{atomicOr(&feedback[lane],value);}
+      else{atomicAdd(&feedback[lane],value);}
+    }
+  }
+  for(var j=0u;j<PACKED;j++){
+    let span=spans[j];
+    let support=supports[j];
+    for(var k=lane;k<span.y;k+=64u){compacted[span.z+k]=source[span.x+k];}
+    // Source faces cover sampled interior gaps while a parent is waiting.
+    // They are absent in every ordinary cut and every shadow pass.
+    for(var k=lane;k<support.y;k+=64u){compacted[span.z+span.y+k]=source[support.x+k];}
+  }
 }

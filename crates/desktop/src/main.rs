@@ -476,6 +476,10 @@ impl Host {
             if let Some(visible) = step["visible"].as_bool() {
                 live.shell.visible(visible);
             }
+            // A platform command as the page would send it, such as a camera.
+            if let (Some(command), Shell::Platform(p)) = (step.get("command"), &mut live.shell) {
+                p.command(command);
+            }
             if let (Some(path), Shell::Platform(p)) = (file(&step["import"]), &mut live.shell) {
                 p.import(&path);
             }

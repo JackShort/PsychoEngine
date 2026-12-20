@@ -78,7 +78,7 @@ Run `python3 -B tests/model_lod_advice.py --engine /absolute/path/to/engine` for
 
 The planner measures a conservative simplification after joining fully identical rigid vertices within each material. A one-face probe observes what can survive each chart boundary. Its actual delivered count seeds the allocation. It is not assumed to be a mathematical minimum. The planner inverts the importer’s rounded proportional allocation to derive an additional total target from the probes. It measures distinct plans using the existing counts, observed counts, fitted areas, source face counts and supplied cap. At most twelve plans are tested. Replaying the winning plan must reproduce its complete model digest. No monotonicity of quality, returned triangle counts or byte costs is assumed.
 
-Advice covers the conventional path. An eligible scene placement can use a separate cluster tree. The probes omit other scene objects, user-controlled cameras and runtime lighting. Skins, morphs and clips require separate review. CPU estimates and raw geometry caps cannot guarantee display quality, compressed startup cost or frame rate.
+Advice covers the conventional path. A model that asks for clusters uses a separate cluster tree instead. The probes omit other scene objects, user-controlled cameras and runtime lighting. Skins, morphs and clips require separate review. CPU estimates and raw geometry caps cannot guarantee display quality, compressed startup cost or frame rate.
 
 ## Measured results
 

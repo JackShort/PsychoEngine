@@ -1349,6 +1349,8 @@ pub struct Visuals {
     /// Created on the first compaction of the pool.
     relocation: Option<Relocation>,
     largest_page: (u32, u32),
+    /// Advice on each model's clusters, for the report.
+    advice: Value,
     device: Device,
     planner: Planner,
     pub(crate) vertices: Buffer,
@@ -1473,6 +1475,7 @@ impl Visuals {
         q.write_buffer(&vertices, 0, bytemuck::cast_slice(&stream.vertices));
         q.write_buffer(&indices, 0, bytemuck::cast_slice(&stream.indices));
         Ok(Some(Self {
+            advice: crate::refinement::advice(&manifest.visuals),
             cuts,
             traced,
             residency,
@@ -1794,6 +1797,7 @@ impl Visuals {
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["residency"]=self.residency_report();
+        report["clusterAdvice"]=self.advice.clone();
         // Opaque pieces by forward program, and those that draw clusters.
         let names = ["plain", "deep", "living"];
         report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],

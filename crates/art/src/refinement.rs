@@ -32,6 +32,15 @@ pub const MAX_CUT_INDICES: usize = 16 << 20;
 pub const MAX_DEPTH: u32 = 12;
 /// Levels of a group below its roots.
 pub const MAX_APEX: usize = 4;
+/// Advice only: the cooker never reads these. A model is clustered when
+/// its settings ask, whatever its size. From the measurements in
+/// docs/clustered-geometry.md, taken on one Mac: below this many source
+/// triangles a model's result was mixed, from a small gain to a small loss.
+pub const ADVICE_MODEL_TRIANGLES: usize = 65_536;
+/// Advice only. Source triangles of every placement of the models at or
+/// above `ADVICE_MODEL_TRIANGLES`, added together, from which clusters
+/// likely pay when those copies are seen near the camera.
+pub const ADVICE_SCENE_TRIANGLES: usize = 1 << 18;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]

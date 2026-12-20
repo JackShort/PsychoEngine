@@ -535,7 +535,7 @@ impl Platform {
             Err(e) => self.persistence["error"] = json!(e),
         }
     }
-    fn command(&mut self, c: &Value) {
+    pub fn command(&mut self, c: &Value) {
         let name = c["name"].as_str().unwrap_or_default();
         match c["kind"].as_str() {
             Some("input") => {
@@ -1211,6 +1211,8 @@ impl Platform {
                         }
                     }
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
+                        // The pass timings since the last report, what geometry drew and CPU times, for measurement scripts.
+                        "gpu":gpu,"geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
                         "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
                         "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
                         "meshTracing":report["shading"]["meshTracing"],"gpu":gpu,"output":report["output"]});

@@ -173,6 +173,12 @@ impl Models {
         groups: &mut Vec<Group>,
         pages: &mut BTreeMap<u32, Stream>,
     ) -> Result<&'static str, String> {
+        // Clusters are a per-model choice, off unless the settings ask. The
+        // cooker cannot see cameras or how large a model appears, so it
+        // never decides on a model's behalf.
+        if settings.get("clustered").is_none() {
+            return Ok("not requested");
+        }
         let Some(settings_value) = Settings::resolve(settings)? else {
             return Ok("disabled");
         };
@@ -202,13 +208,6 @@ impl Models {
         } else {
             &data.stream
         };
-        let explicit = settings.get("clustered").is_some();
-        if !explicit && data.model.detail.is_none() && settings.get("coarseTriangles").is_some(){
-            return Ok("single level");
-        }
-        if !explicit && source.indices.len() < 2048 * 3 {
-            return Ok("small");
-        }
         let mut foundation = Packed::new();
         let mut ranges = vec![];
         let mut staged = Vec::<Packed<ModelVertex>>::new();
@@ -295,9 +294,6 @@ impl Models {
         if built.is_empty() {
             return Ok("no reducible cluster");
         }
-        if !explicit && ranges.iter().map(|r|r[1] as usize).sum::<usize>() * 2 > source.indices.len() {
-            return Ok("locked borders");
-        }
         budget.vertices = budget
             .vertices
             .saturating_sub(data.stream.vertices.len() + data.detail.vertices.len())
@@ -344,10 +340,14 @@ pub(crate) fn prototype(
     page_first: u32,
     budget: &mut Budget,
 ) -> Result<Option<(Mesh, Mesh, Group)>, String> {
+    // Like a model, a prototype is clustered only when its settings ask.
+    if settings.get("clustered").is_none() {
+        return Ok(None);
+    }
     let Some(options) = Settings::resolve(settings)? else {
         return Ok(None);
     };
-    if placements == 0 || high.indices.len() < 2048 * 3 && settings.get("clustered").is_none() {
+    if placements == 0 {
         return Ok(None);
     }
     let Some(Draft { mut group, indices, apex }) = builder::build(
@@ -380,9 +380,6 @@ pub(crate) fn prototype(
         } else {
             rest.set(&high.verts, &indices[i], node, page, page_first)
         }
-    }
-    if settings.get("clustered").is_none() && root.indices.len() * 2 > high.indices.len() {
-        return Ok(None);
     }
     if !settings["parts"].as_array().is_some_and(|parts|parts.iter().any(|p|p["leaves"].as_bool()==Some(true))) {
         root.preserve(&high.verts,&indices,&mut group,base,&mut next.support,options.contour_support);

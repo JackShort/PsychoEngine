@@ -264,7 +264,7 @@ mod cooker{
         assert!(apex.len()*4<=last*3&&*error>=worst);
         (last,worst)=(apex.len(),*error);
     }
-    let (apex,error)=tree.apex.last().unwrap();
+    let (_,error)=tree.apex.last().unwrap();
     assert!(*error>=tree.group.nodes[..root].iter().fold(0f32,|e,n|e.max(n.error)));
     // Each original face appears exactly once in the complete leaf cut.
     // Compare full vertex records, including both copies of the UV seam.
@@ -276,6 +276,99 @@ mod cooker{
         list
     };
     assert_eq!(faces(&leaves),faces(&mesh.indices));
+ }
+
+ #[test]
+ fn a_model_is_clustered_only_when_its_settings_ask(){
+    // A connected grid of 81,920 triangles placed eight times, past every
+    // size the guidance names.
+    let dense=||{
+        let mut source=Imported::default();
+        let mesh=&mut source.stream;
+        let (w,h)=(256u32,160u32);
+        for y in 0..=h{
+            for x in 0..=w{
+                let (u,v)=(x as f32/w as f32,y as f32/h as f32);
+                mesh.vertices.push(ModelVertex::new(Vec3::new(u,v,(u*14.).sin()*(v*12.).cos()*0.02),Vec3::Z,Vec2::new(u,v)));
+            }
+        }
+        for y in 0..h{
+            for x in 0..w{
+                let i=y*(w+1)+x;
+                mesh.indices.extend([i,i+1,i+w+2,i+w+2,i+w+1,i]);
+            }
+        }
+        source.model.source="panels".into();
+        source.model.pieces.push(Piece::measure(mesh,0).unwrap());
+        source
+    };
+    let compile=|p:&world::Project,model:Imported|{
+        let mut m=Manifest::default();
+        let mut base=Stream::default();
+        let details=crate::visual::compile(p,&BTreeMap::new(),BTreeMap::from([("panels".to_owned(),model)]),&mut m.visuals,&mut base).unwrap();
+        (m,base,details)
+    };
+    let with=|settings:serde_json::Value|{
+        let mut p=scene();
+        let copy=p.scene.entities[0].clone();
+        p.scene.entities=(0..8).map(|k|world::Entity{id:format!("p{k}"),..copy.clone()}).collect();
+        p.assets.get_mut("panels").unwrap().settings=settings;
+        p
+    };
+    // With no clustered key it keeps its conventional levels, byte for
+    // byte what turning clusters off cooks.
+    let (unasked,base,details)=compile(&with(json!({})),dense());
+    assert!(unasked.visuals.hierarchy.is_empty());
+    assert_eq!(unasked.visuals.conventional[&0],"not requested");
+    assert_eq!(unasked.visuals.slots,[0;8]);
+    let (off,off_base,off_details)=compile(&with(json!({"clustered":false})),dense());
+    assert_eq!(off.visuals.conventional[&0],"disabled");
+    assert_eq!(serde_json::to_value(&unasked.visuals.models).unwrap(),serde_json::to_value(&off.visuals.models).unwrap());
+    let bytes=|s:&Stream|[bytemuck::cast_slice::<_,u8>(&s.vertices).to_vec(),bytemuck::cast_slice::<_,u8>(&s.indices).to_vec()];
+    assert_eq!(bytes(&base),bytes(&off_base));
+    assert_eq!(details.keys().collect::<Vec<_>>(),off_details.keys().collect::<Vec<_>>());
+    assert!(details.iter().all(|(id,page)|bytes(page)==bytes(&off_details[id])));
+    // A small model with no key stays conventional too.
+    assert_eq!(compile(&with(json!({})),grid()).0.visuals.conventional[&0],"not requested");
+    // Asking builds the hierarchy whatever the size.
+    let (asked,_,_)=compile(&with(json!({"clustered":true})),grid());
+    assert_eq!(asked.visuals.hierarchy.len(),1);
+    assert!(asked.visuals.conventional.is_empty(),"{:?}",asked.visuals.conventional);
+    // An invalid request is refused, not quietly dropped.
+    let mut m=Manifest::default();
+    assert!(crate::visual::compile(&with(json!({"clustered":{"pageKiB":4}})),&BTreeMap::new(),
+        BTreeMap::from([("panels".to_owned(),grid())]),&mut m.visuals,&mut Stream::default()).is_err());
+ }
+
+ #[test]
+ fn a_scenery_prototype_is_clustered_only_when_its_settings_ask(){
+    let sheet=|w:u32,h:u32|{
+        let mut mesh=crate::Mesh::default();
+        for y in 0..=h{
+            for x in 0..=w{
+                let (u,v)=(x as f32/w as f32,y as f32/h as f32);
+                mesh.verts.push(crate::Vertex{pos:[u,v,(u*14.).sin()*(v*12.).cos()*0.02],normal:[0,0,127,0],
+                    color:[200;4],finish:[0;4],uv:[(u*65535.)as u16,(v*65535.)as u16],tag:0});
+            }
+        }
+        for y in 0..h{
+            for x in 0..w{
+                let i=y*(w+1)+x;
+                mesh.indices.extend([i,i+1,i+w+2,i+w+2,i+w+1,i]);
+            }
+        }
+        mesh
+    };
+    let cook=|settings:serde_json::Value,high:&crate::Mesh|{
+        prototype(&settings,high,&sheet(16,12),0x700000,1,4,0,0,&mut Budget::default()).unwrap()
+    };
+    // No key keeps the conventional pair whatever the size, as does false.
+    let big=sheet(256,160);
+    assert!(cook(json!({"role":"wall"}),&big).is_none());
+    assert!(cook(json!({"role":"wall","clustered":false}),&big).is_none());
+    // Asking builds the hierarchy.
+    let (_,_,group)=cook(json!({"role":"wall","clustered":true}),&sheet(64,48)).expect("an asked-for hierarchy");
+    assert!(group.nodes.len()>group.roots as usize);
  }
 
  fn scene() -> world::Project{
