@@ -18,31 +18,31 @@ export ENGINE="$ENGINE_HOME/pe"
 
 The SDK verifier checks the root, every declared file, hashes and the exact inventory. A digest pins content. It cannot establish who supplied it. The installed product uses signed release checksums and `pe doctor`. Its distribution manifest and the development kit's `sdk.json` are different formats.
 
-[Core 213 qualification](evidence/sdk213/README.md) includes the exact native and player hashes, live per-pass coverage, and rigid lighting tests on both local WebGPU profiles. The [Core 214 kit](evidence/sdk214/receipt.json) adds an opt-in `missingElevationMm` value for GPU terrain, `canopySupportKiB` and generated texture hashes via `asset.inspect`. Versioned kits retain their original player and behavior.
+The Core 214 kit adds an opt-in `missingElevationMm` value for GPU terrain, `canopySupportKiB` and generated texture hashes via `asset.inspect`. Versioned kits retain their original player and behavior.
 
-[Core 215](evidence/sdk215/receipt.json) adds optional [material IDs](gpu-signals.md) for scene-aware effects. Each requested material attachment costs four bytes per internal pixel. Existing declarations and permission grants remain valid.
+Core 215 adds optional [material IDs](gpu-signals.md) for scene-aware effects. Each requested material attachment costs four bytes per internal pixel. Existing declarations and permission grants remain valid.
 
-[Core 216](evidence/sdk216/receipt.json) uses the same WebAssembly player as Core 215. The browser adapter adjusts [cadence and spatial resolution](profiling.md). Opting into canopy support can reuse more source vertices when cooking a new model. Package permissions, existing assets and the guest ABI are unchanged.
+Core 216 uses the same WebAssembly player as Core 215. The browser adapter adjusts [cadence and spatial resolution](profiling.md). Opting into canopy support can reuse more source vertices when cooking a new model. Package permissions, existing assets and the guest ABI are unchanged.
 
-[Core 228](evidence/sdk228/README.md) checks cursor order, explicit build selection, bounded array writes and rollback with verified project assets.
+Core 228 checks cursor order, explicit build selection, bounded array writes and rollback with verified project assets.
 
-[Core 227](evidence/sdk227/README.md) exposes world-position weather and incident light to extension vertex and fragment shaders.
+Core 227 exposes world-position weather and incident light to extension vertex and fragment shaders.
 
-[Core 226](evidence/sdk226/README.md) streams a 4K background separately from sky lighting. It also groups compatible material texture reads.
+Core 226 streams a 4K background separately from sky lighting. It also groups compatible material texture reads.
 
-[Core 225](evidence/sdk225/README.md) fixes background work submitted by short-lived CLI invocations and allows direct weight copies on generated rigs.
+Core 225 fixes background work submitted by short-lived CLI invocations and allows direct weight copies on generated rigs.
 
-[Core 224](evidence/sdk224/README.md) adds a verified precomputed player transfer and per-target frame pacing measurements.
+Core 224 adds a verified precomputed player transfer and per-target frame pacing measurements.
 
-[Core 223](evidence/sdk223/README.md) adds [selected actor IDs](sdk.md#choose-the-world-actor-view) for the world script and [prefix writes](simulation-extensions.md#write-active-rows-and-clear-the-tail) for typed guest arrays. The web player uses [v7 transfer encoding](startup.md).
+Core 223 adds [selected actor IDs](sdk.md#choose-the-world-actor-view) for the world script and [prefix writes](simulation-extensions.md#write-active-rows-and-clear-the-tail) for typed guest arrays. The web player uses [v7 transfer encoding](startup.md).
 
-[Core 222](evidence/sdk222/README.md) lets a terrain grid follow a committed guest channel. [Terrain windows](extension-gpu.md) sample the exposed cells on each move and rebuild at a seek.
+Core 222 lets a terrain grid follow a committed guest channel. [Terrain windows](extension-gpu.md) sample the exposed cells on each move and rebuild at a seek.
 
-[Core 221](evidence/sdk221/README.md) can rebuild pinned active inputs from existing documents during a [package update or rollback](plugin-packages.md). A preview identifies missing grants, selected documents and resulting content hashes. It also adds optional [camera lookahead](camera-collision.md).
+Core 221 can rebuild pinned active inputs from existing documents during a [package update or rollback](plugin-packages.md). A preview identifies missing grants, selected documents and resulting content hashes. It also adds optional [camera lookahead](camera-collision.md).
 
-[Core 220](evidence/sdk220/README.md) adds a corrected draw probe for optional [GPU product variants](extension-gpu.md). Fixed inputs may drop unused material images. Mutable inputs and all other readers retain their declared resources. Kits 218 and 219 had a shader mismatch in the reduced draw's measurement path. [Core 219](evidence/sdk219/README.md) introduced [camera collision](camera-collision.md) and startup manifest version 6.
+Core 220 adds a corrected draw probe for optional [GPU product variants](extension-gpu.md). Fixed inputs may drop unused material images. Mutable inputs and all other readers retain their declared resources. Kits 218 and 219 had a shader mismatch in the reduced draw's measurement path. Core 219 introduced [camera collision](camera-collision.md) and startup manifest version 6.
 
-[Core 217](evidence/sdk217/README.md) verifies deformed-mesh readback, full-run peak fuel on `plugin.run` and static follow-camera planning. The limits of each measurement are recorded with the results.
+Core 217 verifies deformed-mesh readback, full-run peak fuel on `plugin.run` and static follow-camera planning.
 
 ## Build and exercise a package
 

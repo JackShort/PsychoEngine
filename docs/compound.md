@@ -99,7 +99,7 @@ int32_t read_parts(uint32_t id, uint32_t ranges[16][4]) {
 }
 ```
 
-The [C11 test](../tests/compound-c11.py) fetches the public header over MCP, compiles this reader to WebAssembly, installs it and compares the returned words against the `geometry.compound` report. Run `python3 -B tests/compound-c11.py --engine target/release/engine` with a Wasm-capable Clang and either `wasm-ld` or the linker included with Rust. [Development host 201](evidence/compound-c11-201.json) returned all three ranges exactly.
+The [C11 test](../tests/compound-c11.py) fetches the public header over MCP, compiles this reader to WebAssembly, installs it and compares the returned words against the `geometry.compound` report. Run `python3 -B tests/compound-c11.py --engine target/release/engine` with a Wasm-capable Clang and either `wasm-ld` or the linker included with Rust. Development host 201 returned all three ranges exactly.
 
 In a cast with `scene.query`, set `Query.shape = COMPOUND` and `Query.ignore` to a component-bound compound body. The query borrows that geometry at the proposed pose and excludes its source from hits. Target bodies need no such binding.
 
@@ -153,13 +153,13 @@ pub extern "C" fn step(token:u32) -> i32 {
 
 Run `python3 -B tests/compound.py --engine target/release/engine --client target/client --browser` to verify the examples, a concave cook, the live controller, native snapshots and the exported player. `cargo test -p world --features compiler --lib compound` exercises touching at different scales, invalid geometry, mass and water calculations, seams, angular casts, sensors and support on terrain and triangle meshes.
 
-[Native 201 and web 200](evidence/compound-201-200.json) passed all 11 state checks through tick 140, with 10 restore continuations in Node and Chromium. The courier arrived on the lower deck, the upper deck had its own route, and a cross-deck path failed as expected. The moving frame’s centre of mass stayed within 0.000005 m of the calculated position. These are development builds. The earlier sealed core 197 supports individual convex solids. Use a build that advertises `geometry.compound` for assemblies.
+Native 201 and web 200 passed all 11 state checks through tick 140, with 10 restore continuations in Node and Chromium. The courier arrived on the lower deck, the upper deck had its own route, and a cross-deck path failed as expected. The moving frame’s centre of mass stayed within 0.000005 m of the calculated position. These are development builds. The earlier sealed core 197 supports individual convex solids. Use a build that advertises `geometry.compound` for assemblies.
 
 ## Release two bodies that share a seam
 
 The [release test](../tests/compound-release.py) pairs two L-shaped solids on a stepped seam. Each starts as a separate, awake dynamic body with zero gravity and continuous collision detection enabled. One solid is rotated 180° in the other’s local XY plane. Both are then turned about world Y. Their bounding boxes intersect and their interiors remain disjoint. The test repeats the arrangement at 0.01×, 1× and 10×, giving overall widths of 4 cm, 4 m and 40 m.
 
-Run `python3 -B tests/compound-release.py --engine target/release/engine --client target/client --browser`. In the [201 and 200 run](evidence/compound-release-201-200.json), all three pairs registered contact on tick 1 and remained stationary through tick 12. The metre-scale control using enclosing boxes shifted 0.394 m per body. Equal and opposite central impulses on tick 13 sent the assemblies apart. The largest position error at tick 60 was below 0.052 mm. Reversing the velocities on tick 61 produced a new contact and a positive impact impulse for every pair on tick 108. All nine state checks and eight restore continuations matched in Node and Chromium through tick 120.
+Run `python3 -B tests/compound-release.py --engine target/release/engine --client target/client --browser`. In the 201 and 200 run, all three pairs registered contact on tick 1 and remained stationary through tick 12. The metre-scale control using enclosing boxes shifted 0.394 m per body. Equal and opposite central impulses on tick 13 sent the assemblies apart. The largest position error at tick 60 was below 0.052 mm. Reversing the velocities on tick 61 produced a new contact and a positive impact impulse for every pair on tick 108. All nine state checks and eight restore continuations matched in Node and Chromium through tick 120.
 
 ## Check existing primitive workloads
 
@@ -172,9 +172,9 @@ python3 -B tests/physics-legacy.py --baseline /path/to/earlier/engine \
 
 The test profiles 48 awake spheres, boxes and capsules in separate worlds. Each scene steps 128 ticks, with six continuous bodies and a static floor. `run.profile` measures `cpu.physics` over ticks 33 through 127. Pairs alternate execution order. The report includes per-trial medians and p95 values, median per-build times and the median of paired relative changes. The final simulation hash must match for each pair. The optional `--mixed` check drops three layers of offset spinning bodies onto one another and compares seven intermediate and final state hashes. Use the same clock and comparable machine load when interpreting the times.
 
-A first [193 to 198 comparison](evidence/physics-legacy-193-198.json) found paired p50 increases of 6.31% for spheres, 1.15% for boxes and 13.29% for capsules. This led to changes in segment projection, rotation about a centred pivot and the handling of zero positional corrections. Two fresh 12-pair comparisons against the updated host checked the three final state hashes and seven mixed-pile checkpoints. All matched.
+A first 193 to 198 comparison found paired p50 increases of 6.31% for spheres, 1.15% for boxes and 13.29% for capsules. This led to changes in segment projection, rotation about a centred pivot and the handling of zero positional corrections. Two fresh 12-pair comparisons against the updated host checked the three final state hashes and seven mixed-pile checkpoints. All matched.
 
-| Shape | Host 193 median p50 (ms) | Host 201 median p50 (ms) | [193 to 201 paired p50](evidence/physics-legacy-193-201.json) | [198 to 201 paired p50](evidence/physics-legacy-198-201.json) |
+| Shape | Host 193 median p50 (ms) | Host 201 median p50 (ms) | 193 to 201 paired p50 | 198 to 201 paired p50 |
 | --- | ---: | ---: | ---: | ---: |
 | Sphere | 0.12746 | 0.10885 | −14.90% | −20.63% |
 | Box | 0.57923 | 0.55069 | −4.39% | −3.53% |

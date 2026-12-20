@@ -235,7 +235,7 @@ What each feature adds to the forward pass, as the median of twelve differences 
 | Skin maps | Skin tile over about a third of the frame | +0.09 | +0.09 |
 | Vertex tangent frame, against the gradient frame | Coarse brushed sphere over about a quarter of the frame | −0.24 | +0.02 |
 
-Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export, and [the record](evidence/material-depth.json) holds every run.
+Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export.
 
 ## Skin
 
@@ -354,7 +354,7 @@ Memory for the same four characters goes from 307 to 368 MiB at 2560 by 1440, fr
 
 Twelve runs do not separate nine from six, and the portrait is the view to watch. The player also sizes its frame to the time it measures, and that was held here so the builds drew the same pixels. Memory there goes from 228 to 276 MiB.
 
-[The record](evidence/skin-hair.json) holds every view, percentile and run. Run `tests/character-timing.mjs` on a stage before and after a change to these shaders to see whether the figures still hold.
+Run `tests/character-timing.mjs` on a stage before and after a change to these shaders to see whether the figures still hold.
 
 ## Character exports
 

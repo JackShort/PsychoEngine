@@ -54,7 +54,7 @@ Make source changes under `$FORK/edit`. Call `status` again. Read `patch` and as
 
 ## Verified local run
 
-[The test client](../tests/forks.py) changed only the bloom filter in the isolated renderer. The upstream and edited browser builds used different Wasm modules and produced visibly different [upstream](evidence/forks/frame-0.png) and [candidate](evidence/forks/frame-1.png) captures. Each pair matched within the same version. Native and Wasm checkpoint digests survived restore, seek, pin and rollback. See [the selection and rejection record](evidence/forks/proof.json) and [raw trials](evidence/forks/trials.json).
+[The test client](../tests/forks.py) changed only the bloom filter in the isolated renderer. The upstream and edited browser builds used different Wasm modules and produced visibly different captures. Each pair matched within the same version. Native and Wasm checkpoint digests survived restore, seek, pin and rollback.
 
 | Standard 1280 × 720 | Original | Modified |
 |---|---:|---:|

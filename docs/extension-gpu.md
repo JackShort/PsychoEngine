@@ -123,7 +123,7 @@ All engine inputs use `access:"read"`. The table describes `binding.resource`. C
 | `@response:grass` | `texture_2d<f32>`. Tangent normal XY, roughness and metallic. Decode XY as `max(vec2f(-1.),(texel.xy * 255. - 128.) / 127.)`. |
 | `@repeat`, `@clamp` | Filtering samplers. Repeat for tiling surfaces and sky longitude. Clamp latitude within the pole pixels. |
 
-For [film shots with variable clipping planes](cinema-clipping.md), reconstruct positions from `oe.inverseClip` each sample. Given a top-left pixel UV and its `@depth` value z, compute `let p=oe.inverseClip*vec4f((uv-.5)*vec2f(2.,-2.),z,1.);`. For this perspective projection, `1./p.w` is axial depth in metres and `p.xyz/p.w` gives a world point. Depth 1 can represent an empty pixel at the far plane. A water surface in `@scene` may be closer than the opaque depth. The directed lens [verification](evidence/film-clipping-199.json) measures both in a public post pass.
+For [film shots with variable clipping planes](cinema-clipping.md), reconstruct positions from `oe.inverseClip` each sample. Given a top-left pixel UV and its `@depth` value z, compute `let p=oe.inverseClip*vec4f((uv-.5)*vec2f(2.,-2.),z,1.);`. For this perspective projection, `1./p.w` is axial depth in metres and `p.xyz/p.w` gives a world point. Depth 1 can represent an empty pixel at the far plane. A water surface in `@scene` may be closer than the opaque depth. The directed lens [test](../tests/film-clipping.py) measures both in a public post pass.
 
 Use the exact surface asset ID or cooked model layer such as `stone/0` in place of `grass`. Material views cover a single layer, with mip 0 at its highest resident resolution. The renderer refreshes the binding as fine mips arrive. Missing layers fail the level cook. Plugin readback exposes only the plugin's own resources.
 
@@ -286,8 +286,6 @@ python3 -B tests/illumination.py target/lamp-test
 node tests/illumination.mjs target/lamp-test
 node tests/illumination-film.mjs target/lamp-test
 ```
-
-[Captured frames and linear measurements](evidence/lighting203/README.md) show how the sampled lighting changes with the caster and light.
 
 ## Read local weather
 

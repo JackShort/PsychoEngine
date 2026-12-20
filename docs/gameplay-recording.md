@@ -1,6 +1,6 @@
 # Capture a gameplay take for presentation review
 
-Use this optional desktop test on a trusted local export with game audio enabled. It starts the exported player on loopback and sends ordinary user inputs. It records the game's canvas and Web Audio output without using a microphone, screen sharing or desktop audio. Keep private media and build receipts in your evidence directory. The shipping player and the review pack need none of this tooling.
+Use this optional desktop test on a trusted local export with game audio enabled. It starts the exported player on loopback and sends ordinary user inputs. It records the game's canvas and Web Audio output without using a microphone, screen sharing or desktop audio. Keep private media and build receipts in your own output directory. The shipping player and the review pack need none of this tooling.
 
 ## Prepare a recipe
 

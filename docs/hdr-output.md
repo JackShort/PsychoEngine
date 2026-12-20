@@ -91,7 +91,7 @@ A midtone is a sample below 0.6 in the SDR frame. No frame passed the headroom. 
 | `sdr` | sdr | requested | Bgra8Unorm | 1 | 1.66 ms |
 | none, `--script` | sdr | requested | Bgra8Unorm | 1 | 1.64 ms |
 
-Present times are medians of three readings. One surface image is 16,588,800 bytes in HDR and 8,294,400 in SDR. The renderer's memory estimate was 181,440,720 bytes in every mode. In HDR the frame peaked at 4.05 times SDR white. 32.2% of its pixels were above white, 5.4% above twice white and 0.33% above four times white. The menu's pause button had the same codes in the SDR and HDR captures. The measurements are in [the browser summary](evidence/hdr-output/browser.json) and [the desktop runs](evidence/hdr-output/desktop.json).
+Present times are medians of three readings. One surface image is 16,588,800 bytes in HDR and 8,294,400 in SDR. The renderer's memory estimate was 181,440,720 bytes in every mode. In HDR the frame peaked at 4.05 times SDR white. 32.2% of its pixels were above white, 5.4% above twice white and 0.33% above four times white. The menu's pause button had the same codes in the SDR and HDR captures.
 
 ## Limits
 

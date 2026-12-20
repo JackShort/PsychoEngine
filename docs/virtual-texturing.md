@@ -126,19 +126,11 @@ The forward pass costs 0.2 to 0.3 ms more and the whole frame 0.2 to 0.5 ms more
 
 **Detail.** Contrast is the mean luminance difference between horizontal neighbours divided by the mean, over the centre of the image. On the grid close-up it was 0.0063 from the array alone, 0.108 with only the two coarser tile levels, and 0.145 with every tile. On the floor's near rows it rose from 0.0071 to 0.134. In the distance the floor's luminance spread was 0.0131 with tiles against 0.0127 from the array, and the means were within 1%, so the anisotropic filter adds no shimmer.
 
-The centre of the grid close-up, from the array alone and with every tile:
-
-![Grid close-up drawn from the 512 array](evidence/virtual-texturing/grid-array.png) ![The same view with virtual tiles](evidence/virtual-texturing/grid-tiles.png)
-
 **Parallax.** A camera 0.5 m from the brick panel looks along it toward its far end, where the view is about 80° from the normal and parallax moves reads by up to 100 mm, two fifths of a finest-level tile. Feedback settled with 272 tiles wanted and 129 resident in each of the colour and relief layers, levels 0 and 1. Serving every tile of both layers, 382 tile deliveries, then changed the wall's image by at most 4.9 to 6.3% of its mean luminance at any pixel and 2.3 to 3.0% in any column, over three runs. Two images of the all-tiles state 120 frames apart differed by up to 6.1 to 6.4% and 2.7 to 3.9%, from lighting that keeps settling. Drawn from the arrays alone the same view differed by 41% and 14%. Whatever the shifted reads sample has been asked for.
 
 **Cutouts and emissive maps.** On the leaf card the share of the centre that reads as leaf was 36.12% from the arrays and 36.02% with tiles, while contrast rose from 0.024 to 0.032. The importer test measures the covered share of each tiled level against the finest within 0.5 percentage points. The card's emissive map settled 32 tiles of its own.
 
 **Terrain and fixed surfaces.** Over the terrain the grid's ground layer asked for 108 tiles, which settled in 19 frames, 344 ms, at all three levels. Contrast rose from 0.017 to 0.094. The plane with the gradient settled 246 tiles in 23 frames.
-
-The centre of the terrain view, from the array alone and with every tile:
-
-![Terrain drawn from the 512 array](evidence/virtual-texturing/terrain-array.png) ![The same terrain with virtual tiles](evidence/virtual-texturing/terrain-tiles.png)
 
 **Seams.** At the 18 tile borders crossing the smooth close-up, the second difference across each border line was at most 1.57 times the image's typical value across columns and 2.48 across rows. The array image measured 2.22 and 6.68 at the same lines, so the borders add nothing measurable. Against the array, the tiled image's per-column difference was at most 3.7 to 4.3% of the mean across runs. Its largest single-pixel difference, 15 to 18%, comes from 8-bit contour steps in the 4096 gradient that the 512 resample smooths away.
 

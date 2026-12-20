@@ -293,7 +293,7 @@ The final command saves both lit states for visual inspection. It also compares 
 
 The previous comparison used the nearest triangle through an opening. Several surfaces can overlap at one angle and separate as the camera moves. The revised hierarchy pass keeps all intersected triangles as alternatives for each sampled ray. A weighted set cover selects original source faces. A covered ray stops contributing its main vote. Smaller votes for successive depth pairs help cover the same region when the visible layers separate. Ties favor vertices already in the foundation, then larger source triangles and stable source order.
 
-[The paired measurements](evidence/g10-coverage.json) compare the earlier 853-face wall fallback with the revised one on the same privately staged Four Banners scene, WebGPU client and cameras. The two regular checks and the two grazing sweeps passed the strict five-pixel interior test. The additional orbit deliberately varies distance and elevation. Each of its remaining misses was a single pixel in a separate view.
+The paired measurements compare the earlier 853-face wall fallback with the revised one on the same privately staged Four Banners scene, WebGPU client and cameras. The two regular checks and the two grazing sweeps passed the strict five-pixel interior test. The additional orbit deliberately varies distance and elevation. Each of its remaining misses was a single pixel in a separate view.
 
 | Profile and views | Protected pixels | Missing before → after | More than nine pixels inside after |
 |---|---:|---:|---:|
@@ -312,7 +312,7 @@ The isolated wall image uses the renderer's shaded surface diagnostic before tem
 
 ### Earlier rotating section coverage
 
-[The matched section study](evidence/g10-sections.json) compares the preceding 3,584-view cooker with rotating sections on the same private scenery. After the 44-view pilot, the wall used 86,573 complete orthographic views. The cooker receives model geometry only. Each hardware comparison reused the earlier perspective cameras on the same Chromium 147 WebGPU client at 512 × 320, with tick, jitter, wind and shader IDs fixed. The outer difference counts every pixel belonging to exactly one of the two silhouettes, including the margin.
+The matched section study compares the preceding 3,584-view cooker with rotating sections on the same private scenery. After the 44-view pilot, the wall used 86,573 complete orthographic views. The cooker receives model geometry only. Each hardware comparison reused the earlier perspective cameras on the same Chromium 147 WebGPU client at 512 × 320, with tick, jitter, wind and shader IDs fixed. The outer difference counts every pixel belonging to exactly one of the two silhouettes, including the margin.
 
 | Profile and views | Protected pixels | Interior misses before → after | Total differing pixels before → after |
 |---|---:|---:|---:|
@@ -329,7 +329,7 @@ The ordinary wall still has 7,818 triangles and adds 1,954 original faces while 
 
 Two software rasterization sweeps used during development found 74 → 32 interior misses across 3,800 views and 178 → 65 across 10,000 more. After fixing the cooker, an independent set of 8,192 cameras varied field of view, roll, distance and elevation. Interior misses fell from 159 to 34 across 72,403,011 protected pixels. The count more than nine pixels inside fell from 79 to 14. These measurements cover the opaque wall in isolation. They do not establish coverage for arbitrary angles or the separate [full-scene motion and foliage checks](motion-sweep.md#streaming-coverage).
 
-The first two 32-bit words of the final section module's SHA-256 supplied fresh seeds for the browser and software checks. In 192 new WebGPU views per profile, protected misses fell from four to two in Standard and five to three in Compact. Each remaining miss was one pixel, eight or nine pixels from an edge. Both profiles had zero misses beyond nine pixels. The report includes the exact bearing indices and pixel coordinates.
+The first two 32-bit words of the final section module's SHA-256 supplied fresh seeds for the browser and software checks. In 192 new WebGPU views per profile, protected misses fell from four to two in Standard and five to three in Compact. Each remaining miss was one pixel, eight or nine pixels from an edge. Both profiles had zero misses beyond nine pixels.
 
 Both profiles passed all 14 residency checks. Requests with missing pages still drew 13,242 clustered triangles on the arch approach, compared with 11,288 coarse and 36,396 leaf triangles. Depth and material IDs matched with occlusion enabled and disabled. One Compact repeat showed 388 small albedo channel differences among 1.2 million samples. The largest was 0.00171, below 1/255. A second run matched exactly. The motion sweep retained all 272 allocations and the same replay digest in both profiles.
 
@@ -337,7 +337,7 @@ The separate four-frame shaded wall comparison used the same diagnostic client a
 
 #### Limit of the earlier leaf-only rule
 
-The [ray certificate](evidence/g10-ray-pairs.json) gives a lower bound for one branch of the retained wall. Its root has 734 ordinary triangles. The four immediate children have 212, 213, 208 and 267 triangles. With the earlier first-split cap, that allowed only 166 additional faces while waiting. The [independent verifier](../tests/verify-coverage-bound.py) reads the actual mesh pages and checks all 211 rays with double-precision triangle intersections. Each ray misses the entire ordinary cut and intersects exactly two source faces owned by that branch. All 9 × 257 samples in its surrounding four-row margin have source coverage.
+The [ray certificate](../tests/records/g10-ray-pairs.json) gives a lower bound for one branch of the retained wall. Its root has 734 ordinary triangles. The four immediate children have 212, 213, 208 and 267 triangles. With the earlier first-split cap, that allowed only 166 additional faces while waiting. The [independent verifier](../tests/verify-coverage-bound.py) reads the actual mesh pages and checks all 211 rays with double-precision triangle intersections. Each ray misses the entire ordinary cut and intersects exactly two source faces owned by that branch. All 9 × 257 samples in its surrounding four-row margin have source coverage.
 
 The face pairs form disjoint sets. In each set every pair has its own ray. Omitting any two faces leaves their ray uncovered, so a set of size `k` needs at least `k − 1` selected faces. The certificate contains 97 sets of two, 34 of three and two of four. They need at least `97 + 34 × 2 + 2 × 3 = 171` faces. Consequently, at least five of these rays must remain uncovered under the earlier immediate-child allowance with candidates limited to terminal faces. This bound is on model-local probes. It does not predict a specific number of missed screen pixels.
 
@@ -351,9 +351,9 @@ python3 tests/verify-coverage-bound.py "$APP"
 
 This earlier comparison precedes [repeated sharp corners](#repeated-sharp-corners). It preserves the original camera coordinates for regression tests.
 
-The [paired measurements](evidence/g10-mixed-support.json) compare the previous rotating sections against a recook of the same licensed wall in an isolated copy of the project. The ordinary roots, every node and all five detail pages are unchanged. The wall keeps 7,818 ordinary triangles and 23,600 terminal triangles. A full stall can draw another 2,469 faces, up from 1,954. Of the new selection, 285 match only an intermediate cut. The verifier checks position, winding, material, packed UVs, normals, tint and owner against the real detail pages. A fallback is temporary. Its count drops to zero as soon as that branch gets the requested detail or satisfies the regular error target.
+The paired measurements compare the previous rotating sections against a recook of the same licensed wall in an isolated copy of the project. The ordinary roots, every node and all five detail pages are unchanged. The wall keeps 7,818 ordinary triangles and 23,600 terminal triangles. A full stall can draw another 2,469 faces, up from 1,954. Of the new selection, 285 match only an intermediate cut. The verifier checks position, winding, material, packed UVs, normals, tint and owner against the real detail pages. A fallback is temporary. Its count drops to zero as soon as that branch gets the requested detail or satisfies the regular error target.
 
-Root 3 has room for 1,412 extra triangles in its terminal storage. The limit of 125% of its first split allows 391 extras. It uses 254, for 988 triangles total. The previous cut missed 23 of 211 [certified rays](evidence/g10-ray-pairs.json). The revised cut hits all 211. Separately, every one of the 130,330 distinct candidate groups seen with a two-row interior margin gets a witness. At a one-row margin 620 of 64,730 groups remain uncovered. At zero margin this rises to 17,855 of 64,074. The groups overlap and do not count screen pixels.
+Root 3 has room for 1,412 extra triangles in its terminal storage. The limit of 125% of its first split allows 391 extras. It uses 254, for 988 triangles total. The previous cut missed 23 of 211 certified rays. The revised cut hits all 211. Separately, every one of the 130,330 distinct candidate groups seen with a two-row interior margin gets a witness. At a one-row margin 620 of 64,730 groups remain uncovered. At zero margin this rises to 17,855 of 64,074. The groups overlap and do not count screen pixels.
 
 The local hardware study uses identical client bytes, maps, executable scripts, cameras, animation and renderer state for both cooks. The client accepts safe terminal allocations. The original client cap would reject this cook. All measurements use real 512 × 320 WebGPU object IDs captured with time and jitter held fixed.
 
@@ -375,7 +375,7 @@ The matched isolated color comparison over 20,500 reference pixels measured a bo
 
 #### Remaining gaps in the independent software holdout
 
-The software check compares the full terminal mask to ordinary roots plus the selected fallback triangles using perspective scan conversion in single precision. It has its own edge rules and always uses the entire model. Actual WebGPU projection, clipping and resident cuts can differ. Development sets totaling 62,952 views changed from 402 interior misses to 19. Their locations informed diagnosis, so they are regression evidence only.
+The software check compares the full terminal mask to ordinary roots plus the selected fallback triangles using perspective scan conversion in single precision. It has its own edge rules and always uses the entire model. Actual WebGPU projection, clipping and resident cuts can differ. Development sets totaling 62,952 views changed from 402 interior misses to 19. Their locations informed diagnosis, so they are regression checks only.
 
 The held-out seed `0x6eac095d` came from the **second** 32-bit word of the final foundation hash after cooking. In four groups of 2,048 new views, interior misses fell from 43 to **4 of 73,458,993** protected samples. The count deeper than nine pixels changed from 20 to **1**. Every remaining example is a single pixel. All four remain uncovered in an independent double-precision reprojection of the packed geometry.
 
@@ -392,7 +392,7 @@ To verify the revised cook, run the strict 211-ray test, then replay the four in
 
 ```sh
 python3 tests/verify-coverage-bound.py "$APP" --require-hit
-python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed-support.json
+python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json
 ```
 
 The second command reports the four residuals. Adding `--require-hit` to it intentionally fails on this earlier build. The current cook hits all four. For a fresh browser test, derive a seed from a new cook after freezing its geometry. Use `--paired --opaque` with a reference carrying the exact same cameras. Preserve the earlier seeds separately as regression tests.
@@ -421,7 +421,7 @@ Use `--cuts` to attach actual GPU decisions for the selected cluster instances. 
 
 The procedure now looks for repeated corners in a mixed hierarchy. The key comprises two sorted triples of edge lengths and nine sorted distances between vertices of different faces. Distances are rounded at one part in 65,536 of the model's widest axis. A pair qualifies only when the face normals make an angle of 60 to 120 degrees. Reversing winding, reflecting a part or splitting UVs leaves that test unchanged. Near a quantization boundary, similar corners may still get different keys.
 
-The [paired study](evidence/g10-repeated-corners.json) froze the licensed model and tested the change with release 198 of the WebGPU client. The mixed fallback has 2,606 extra faces, 137 more than the preceding cook. It uses 241 intermediate-only faces. The 7,818 ordinary triangles, 23,600 terminal triangles, every node and all five detail pages stayed fixed. Two builds produced identical geometry when the new comparisons were charged to the pass budget. The survey matched 822 extra pairs. The selected triangles hit all 211 certified rays and all 130,330 direct two-row groups. Uncovered direct groups decreased from 620 to 582 at one row and from 17,855 to 17,686 at the boundary.
+The paired study froze the licensed model and tested the change with release 198 of the WebGPU client. The mixed fallback has 2,606 extra faces, 137 more than the preceding cook. It uses 241 intermediate-only faces. The 7,818 ordinary triangles, 23,600 terminal triangles, every node and all five detail pages stayed fixed. Two builds produced identical geometry when the new comparisons were charged to the pass budget. The survey matched 822 extra pairs. The selected triangles hit all 211 certified rays and all 130,330 direct two-row groups. Uncovered direct groups decreased from 620 to 582 at one row and from 17,855 to 17,686 at the boundary.
 
 The first study used the archived foliage to isolate the geometry change. The next study repeated the main and grazing tests with [fitted crown UVs](foliage.md#card-uvs-on-uneven-texture-sheets) in both cooks. All views use actual 512 × 320 WebGPU ID masks and matched cameras. The first new seed came from the leading 32 bits of the frozen foundation SHA-256. Additional checks use different geometry only where indicated.
 
@@ -446,7 +446,7 @@ The four previously missing samples now each have one covering triangle in indep
 | Prior 8,192 views, `0x6eac095d` | 73,458,993 | 4 → 0 | 1 → 0 |
 | New 8,192 views, `0xa5523e44` | 72,912,083 | 1 → 0 | 1 → 0 |
 
-The [14 remaining regression cases](evidence/g10-perspective-regression.json) each miss one pixel, between 6 and 23 pixels inside the terminal mask. The independent verifier projects all available source faces from below the ordinary root level, including intermediate triangles. It reports 36 distinct possibilities across the 14 gaps. No face covers two of them. The current cut uses its entire 2,606-face allowance. Hitting this finite set therefore requires exchanging at least 14 faces.
+The 14 remaining regression cases each miss one pixel, between 6 and 23 pixels inside the terminal mask. The independent verifier projects all available source faces from below the ordinary root level, including intermediate triangles. It reports 36 distinct possibilities across the 14 gaps. No face covers two of them. The current cut uses its entire 2,606-face allowance. Hitting this finite set therefore requires exchanging at least 14 faces.
 
 A separate count in source-index space found that 53 selected faces could be removed together while retaining every currently hit direct section group, the certified rays and measured software samples. Fourteen such removals could free 25 exclusive vertices. Taking the cheapest witness at each gap would require at most five new vertices and every branch has at least 125 unused slots. The finite observations alone thus fit in the existing byte and face budgets.
 
@@ -455,12 +455,12 @@ The geometrically inferred pairs complicate that substitution. Even if all 36 po
 Run the strict test for all 211 rays and the previous four misses. Run the regression set separately to inspect its remaining gaps and disjointness bound. Adding `--require-hit` to the latter fails on that earlier cook. The second pass below addresses these samples.
 
 ```sh
-python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed-support.json --require-hit
-python3 tests/verify-coverage-bound.py "$APP" --regression docs/evidence/g10-perspective-regression.json
+python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json --require-hit
+python3 tests/verify-coverage-bound.py "$APP" --regression tests/records/g10-perspective-regression.json
 ```
 ### Second pass over the terminal surface
 
-The [post-206 comparison](evidence/g10-residual.json) uses an independent terminal-only section pass when a hierarchy contains repeated sharp corners and intermediate simplifications. It starts with all the primary faces already in the fallback. Another sequence of up to 2,048 section stacks and 48 directions per stack finds rays with one or two remaining intersections. The cooker also tracks pairs that share an edge, have distinct opposite vertices and occur in a single interior group with other blockers. Such an edge can be exposed from a slightly different angle. The added triangles come from the original terminal mesh in the same branch, preserving attributes and winding.
+The post-206 comparison uses an independent terminal-only section pass when a hierarchy contains repeated sharp corners and intermediate simplifications. It starts with all the primary faces already in the fallback. Another sequence of up to 2,048 section stacks and 48 directions per stack finds rays with one or two remaining intersections. The cooker also tracks pairs that share an edge, have distinct opposite vertices and occur in a single interior group with other blockers. Such an edge can be exposed from a slightly different angle. The added triangles come from the original terminal mesh in the same branch, preserving attributes and winding.
 
 The secondary pass shares a scene-wide ceiling of 288 million work units. Each hierarchy may add up to 12 KiB and one face per six ordinary root faces. The combined local cap is 128 KiB. The global 256 KiB, per-branch terminal and 125% first split ceilings still apply. A depleted budget cannot evict earlier winners. No new renderer pass, runtime geometry generation or camera list is involved.
 
@@ -474,8 +474,8 @@ The command below accepts an unpacked application, a prototype slot and piece, a
 
 ```sh
 cargo run -p art --release --example coverage -- "$APP" 7340038 0 0xa5d3069a
-python3 tests/verify-coverage-bound.py "$APP" --held-out docs/evidence/g10-mixed-support.json \
-  --regression docs/evidence/g10-perspective-regression.json --require-hit
+python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json \
+  --regression tests/records/g10-perspective-regression.json --require-hit
 node tests/silhouette-sweep.mjs "$APP" wall.json --only=oldwall --paired --opaque --seed=0xc7fa0acd
 ```
 

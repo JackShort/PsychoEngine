@@ -138,7 +138,7 @@ The ordinary import settings still apply. `triangles`, `coarseTriangles`, `clips
 
 `report.metahuman` in the import result and in the asset's stored settings has these fields.
 
-- `detected`: the evidence for recognition. `files`: models, textures, DNA files and grooms found.
+- `detected`: what the recognition was based on. `files`: models, textures, DNA files and grooms found.
 - `lod`: chosen level, available levels, triangle count and reason, per component.
 - `skeleton`: source and final node counts, merged joints, face joints folded and kept, roles and retarget maps.
 - `face`: blend shape counts by kind, the pose bake, the jaw clip and expression names, and the standard shapes still missing.

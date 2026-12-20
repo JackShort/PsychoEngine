@@ -15,8 +15,8 @@ run="$(mktemp -d)/harbour"
 python3 -B tests/harbour/suite.py all "$run" --pin "$SDK_SHA256"
 ```
 
-The suite checks the SDK inventory before and after execution. It also requires each package to ship the exact TypeScript interface generated from its installed guest. `coinstall.json` names the matching files and their SHA-256 digests. It rebuilds the scene from source and writes `summary.json` with the exact package versions, grants, limits, simulation digests, frame references, live instance evidence and per-hook CPU statistics. Full captures and source receipts stay alongside the summary in their own directories. Timings describe this short replay on the current device. Use the full engine measurement protocol for budget approval.
-For separate CPU and browser queues, use `native` on a new path, followed by `web` on its completed folder. Both use the same reviewed SDK and fixture sources. `report` checks the saved evidence and current package archives without launching a browser. A report comparison lists exact differences in the gameplay fields, ownership and full digests at each tick.
+The suite checks the SDK inventory before and after execution. It also requires each package to ship the exact TypeScript interface generated from its installed guest. `coinstall.json` names the matching files and their SHA-256 digests. It rebuilds the scene from source and writes `summary.json` with the exact package versions, grants, limits, simulation digests, frame references, live instance results and per-hook CPU statistics. Full captures and source receipts stay alongside the summary in their own directories. Timings describe this short replay on the current device. Use the full engine measurement protocol for budget approval.
+For separate CPU and browser queues, use `native` on a new path, followed by `web` on its completed folder. Both use the same reviewed SDK and fixture sources. `report` checks the saved results and current package archives without launching a browser. A report comparison lists exact differences in the gameplay fields, ownership and full digests at each tick.
 
 ```sh
 job="$(mktemp -d)/harbour"
@@ -25,7 +25,7 @@ python3 -B tests/harbour/suite.py web "$job" --pin "$SDK_SHA256"
 python3 -B tests/harbour/suite.py report "$job" --pin "$SDK_SHA256" --compare "$run/route"
 ```
 
-## Evidence
+## Output files
 
 | File | What it establishes |
 | --- | --- |
@@ -107,4 +107,4 @@ python3 -B tests/harbour/effects.py "$job"
 python3 -B tests/harbour/effects_report.py "$job" > "$job/combined.json"
 ```
 
-Read [the recorded result](../../docs/evidence/sdk212/README.md) and [the gameplay logic](effects.game.psy). The source checks and the separate nine-package suite above remain independent. The measured eleven-package configuration leaves just 80,000 unreserved system units per tick. Re-evaluate the project limits before increasing the active population.
+Read [the gameplay logic](effects.game.psy). The source checks and the separate nine-package suite above remain independent. The measured eleven-package configuration leaves just 80,000 unreserved system units per tick. Re-evaluate the project limits before increasing the active population.

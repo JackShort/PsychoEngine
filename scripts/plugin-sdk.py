@@ -17,7 +17,7 @@ def sdk_document_names():
     sys.path.insert(0,str(ROOT/"scripts/release"))
     import product
     return set(product.DOCUMENTS) | {
-        "base-game","cross-build","distribution","engine-forks","physics-navigation-evidence",
+        "base-game","cross-build","distribution","engine-forks","physics-navigation-verification",
         "qualification","release-licenses","sample-reader"}
 
 def sdk_input(folder, rel):
@@ -213,11 +213,11 @@ def package(out,source,trace,notes,revision=None,test_base=None):
             doc = source/"docs"/(name+".md")
             if doc.is_file():
                 copy(doc.relative_to(source))
-        evidence=source/"docs/evidence/plugin-packages"
-        if evidence.exists():
-            for rel in files(evidence):
+        registry=source/"examples/plugin-registry"
+        if registry.exists():
+            for rel in files(registry):
                 if rel.parent==Path("archives") and rel.suffix==".zip" or rel.as_posix()=="index.json":
-                    copy(evidence.relative_to(source)/rel)
+                    copy(registry.relative_to(source)/rel)
         copy("target/release/engine","bin/pe")
         for rel in sorted(privacy.SKILL_PAGES):
             origin = Path("crates/engine/skills/psychoengine")/rel
