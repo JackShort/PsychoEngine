@@ -152,7 +152,7 @@ pub fn schema(name: &str, root: &mut Value) {
                 "targets":{"type":"array","minItems":1,"maxItems":8192,"items":{"type":"integer","minimum":1,"maximum":500000}},
                 "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824}
             }},
-        "clustered":{"description":"Automatic for eligible static imports. Disable with false or set cluster and page sizes at cook time.",
+        "clustered":{"description":"Automatic for eligible static imports of at least 65,536 triangles when the scene's such models hold at least 262,144 triangles across their placements; geometry.visuals.clusterPolicy in the renderer report gives each verdict. True or sizes force clusters at cook time, false disables.",
             "oneOf":[{"type":"boolean"},super::refinement::options()]},
         "threshold":{"type":"integer","minimum":1,"maximum":8192,"default":112,"description":"Projected diameter in pixels for fine geometry."},
         "mergeStatic":{"type":"boolean","default":true},

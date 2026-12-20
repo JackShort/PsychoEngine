@@ -67,6 +67,25 @@ impl Packed<crate::Vertex> {
     }
 }
 
+/// The automatic verdict on a model of `triangles` source triangles in a
+/// scene whose dense models hold `placed` across their placements: a
+/// conventional reason, or nothing when clusters should pay for themselves.
+pub(crate) fn automatic(triangles: usize, placed: usize) -> Option<&'static str> {
+    if triangles < AUTO_MODEL_TRIANGLES {
+        Some("small")
+    } else if placed < AUTO_SCENE_TRIANGLES {
+        Some("light scene")
+    } else {
+        None
+    }
+}
+
+/// Triangles of the finest level a model was imported with: what the
+/// conventional path draws near the camera.
+fn source_triangles(model: &Imported) -> usize {
+    if model.model.detail.is_some() { model.detail.indices.len() / 3 } else { model.stream.indices.len() / 3 }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Use {
     placements: usize,
@@ -111,6 +130,11 @@ impl Budget {
 pub(crate) struct Models {
     uses: BTreeMap<String, Use>,
     budget: Budget,
+    /// Source triangles of every placement of the models the automatic
+    /// policy would cluster on their own size.
+    placed: usize,
+    /// Each model slot's verdict, for the policy report.
+    choices: BTreeMap<u32, String>,
 }
 impl Models {
     pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
@@ -151,9 +175,40 @@ impl Models {
             budget.vertices += model.stream.vertices.len() + model.detail.vertices.len();
             budget.indices += model.stream.indices.len() + model.detail.indices.len();
         }
-        Self { uses, budget }
+        // What the scene's clusterable models would put in front of the
+        // conventional path if every copy drew its finest level.
+        let placed = uses
+            .iter()
+            .filter(|(_, u)| !u.deformed && !u.blend)
+            .filter_map(|(name, u)| {
+                let settings = p.assets.get(name).map(|a| &a.settings);
+                let explicit = settings.and_then(|s| s.get("clustered"));
+                let triangles = source_triangles(models.get(name)?);
+                let wanted = match explicit {
+                    Some(serde_json::Value::Bool(false)) => false,
+                    Some(_) => true,
+                    None => triangles >= AUTO_MODEL_TRIANGLES,
+                };
+                wanted.then_some(triangles * u.placements)
+            })
+            .sum();
+        Self { uses, budget, placed, choices: BTreeMap::new() }
     }
 
+    /// What the automatic policy chose for every model slot and why.
+    pub fn policy(&self) -> Policy {
+        Policy {
+            model_triangles: AUTO_MODEL_TRIANGLES,
+            scene_triangles: AUTO_SCENE_TRIANGLES,
+            placed_triangles: self.placed,
+            choices: self.choices.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn placed(&self) -> usize {
+        self.placed
+    }
     /// The placement verdict alone, before any mesh is examined.
     #[cfg(test)]
     pub(crate) fn cook_reason(&self, name: &str) -> Option<&'static str> {
@@ -163,6 +218,32 @@ impl Models {
 
     #[allow(clippy::too_many_arguments)]
     pub fn cook(
+        &mut self,
+        name: &str,
+        settings: &serde_json::Value,
+        slot: u32,
+        base_first: u32,
+        page_start: u32,
+        data: &mut Imported,
+        groups: &mut Vec<Group>,
+        pages: &mut BTreeMap<u32, Stream>,
+    ) -> Result<&'static str, String> {
+        let triangles = source_triangles(data);
+        let reason = self.choose(name, settings, slot, base_first, page_start, data, groups, pages)?;
+        let explicit = settings.get("clustered").is_some_and(|v| v != false);
+        let note = match reason {
+            "clustered" if explicit => "clustered: asked for".to_string(),
+            "clustered" => format!("clustered: {triangles} source triangles, {} placed in the scene", self.placed),
+            "small" => format!("small: {triangles} source triangles"),
+            "light scene" => format!("light scene: {} source triangles placed", self.placed),
+            other => other.to_string(),
+        };
+        self.choices.insert(slot, note);
+        Ok(reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose(
         &mut self,
         name: &str,
         settings: &serde_json::Value,
@@ -206,8 +287,8 @@ impl Models {
         if !explicit && data.model.detail.is_none() && settings.get("coarseTriangles").is_some(){
             return Ok("single level");
         }
-        if !explicit && source.indices.len() < 2048 * 3 {
-            return Ok("small");
+        if let Some(reason) = automatic(source.indices.len() / 3, self.placed).filter(|_| !explicit) {
+            return Ok(reason);
         }
         let mut foundation = Packed::new();
         let mut ranges = vec![];

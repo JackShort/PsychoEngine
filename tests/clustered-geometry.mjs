@@ -42,6 +42,12 @@ await fixture(async page=>{
       [full.soldiers,full.mounts,full.vehicles])
   }
   if(!battle){
+    // Every model here asks for clusters, or a conventional rebuild turned
+    // them off; the report says which, model by model.
+    const policy=await page.evaluate(()=>({policy:JSON.parse(r.report()).geometry.visuals.clusterPolicy,
+      slots:new Set((meta.visuals?.hierarchy??[]).map(g=>g.slot)).size}))
+    check('policy.reported',typeof policy.policy?.rule==='string'&&policy.policy.clustered===policy.slots&&
+      Object.values(policy.policy.choices).every(c=>c==='clustered: asked for'||c==='disabled'),policy)
     // A simulation-driven copy keeps the shared hierarchy. Its own cut must
     // follow it, its motion vectors must match its pose change and current
     // depth rejection must not change what it shows.

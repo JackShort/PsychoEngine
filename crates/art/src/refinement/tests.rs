@@ -264,7 +264,7 @@ mod cooker{
         assert!(apex.len()*4<=last*3&&*error>=worst);
         (last,worst)=(apex.len(),*error);
     }
-    let (apex,error)=tree.apex.last().unwrap();
+    let (_,error)=tree.apex.last().unwrap();
     assert!(*error>=tree.group.nodes[..root].iter().fold(0f32,|e,n|e.max(n.error)));
     // Each original face appears exactly once in the complete leaf cut.
     // Compare full vertex records, including both copies of the UV seam.
@@ -278,6 +278,31 @@ mod cooker{
     assert_eq!(faces(&leaves),faces(&mesh.indices));
  }
 
+ #[test]
+ fn the_automatic_policy_clusters_dense_models_only_in_a_dense_scene(){
+    use super::super::pages::{Models,automatic};
+    // A model under the size rule stays conventional whatever the scene.
+    assert_eq!(automatic(AUTO_MODEL_TRIANGLES-1,usize::MAX),Some("small"));
+    assert_eq!(automatic(AUTO_MODEL_TRIANGLES,AUTO_SCENE_TRIANGLES-1),Some("light scene"));
+    assert_eq!(automatic(AUTO_MODEL_TRIANGLES,AUTO_SCENE_TRIANGLES),None);
+    // The scene total counts every placement of each dense model, leaves
+    // out small, translucent and disabled ones, and counts asked-for ones
+    // whatever their size.
+    let model=|triangles:usize|{let mut m=Imported::default();m.stream.indices=vec![0;3*triangles];m};
+    let mut p=world::fixtures::example();
+    p.assets.clear();
+    for (name,settings) in [("dense",json!({})),("small",json!({})),("asked",json!({"clustered":true})),("off",json!({"clustered":false}))]{
+        p.assets.insert(name.into(),serde_json::from_value(json!({"digest":"","format":"model","source":"fixture","license":"original","settings":settings})).unwrap());
+    }
+    let place=|id:String,asset:&str,opacity:f32|serde_json::from_value::<world::Entity>(json!({"id":id,"name":"P","components":{"Visual":{"kind":"model","asset":asset,"opacity":opacity}}})).unwrap();
+    p.scene.entities=(0..60).map(|k|place(format!("d{k}"),"dense",1.)).collect();
+    p.scene.entities.extend([place("s".into(),"small",1.),place("a".into(),"asked",1.),place("o".into(),"off",1.),place("g".into(),"dense",0.5)]);
+    let models=BTreeMap::from([("dense".to_owned(),model(70_000)),("small".to_owned(),model(4_000)),("asked".to_owned(),model(3_000)),("off".to_owned(),model(90_000))]);
+    // A translucent copy keeps the whole model conventional.
+    assert_eq!(Models::new(&p,&models).placed(),3_000);
+    p.scene.entities.pop();
+    assert_eq!(Models::new(&p,&models).placed(),60*70_000+3_000);
+ }
  fn scene() -> world::Project{
     let mut p=world::fixtures::example();
     p.assets.clear();

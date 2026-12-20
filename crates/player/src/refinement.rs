@@ -538,6 +538,20 @@ impl Cuts{
     }
 }
 
+/// The cooker's clustering verdicts for the report: the automatic rule, what
+/// the scene's dense models hold and each model slot's choice and reason.
+/// A scene cooked before the policy was recorded reports only its
+/// conventional reasons.
+pub(crate) fn policy(catalog:&art::visual::Catalog)->Value{
+    match &catalog.policy{
+        Some(p)=>json!({"rule":format!("cluster a model unasked when it has at least {} source triangles and the scene's such models hold at least {} across their placements; an explicit clustered setting decides alone",p.model_triangles,p.scene_triangles),
+            "modelTriangles":p.model_triangles,"sceneTriangles":p.scene_triangles,"placedTriangles":p.placed_triangles,
+            "clustered":p.choices.values().filter(|c|c.starts_with("clustered")).count(),
+            "conventional":p.choices.values().filter(|c|!c.starts_with("clustered")).count(),"choices":p.choices}),
+        None=>json!({"conventional":catalog.conventional}),
+    }
+}
+
 pub(crate) fn words(raw:&[u8])->Vec<u32>{
     raw.chunks_exact(4).map(|v|u32::from_le_bytes(v.try_into().unwrap())).collect()
 }

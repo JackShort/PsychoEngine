@@ -32,6 +32,32 @@ pub const MAX_CUT_INDICES: usize = 16 << 20;
 pub const MAX_DEPTH: u32 = 12;
 /// Levels of a group below its roots.
 pub const MAX_APEX: usize = 4;
+/// The automatic policy, measured in docs/clustered-geometry.md. A cut
+/// costs about half a millisecond of GPU time whatever it draws, and its
+/// saving grows with the triangles the conventional path would draw near
+/// the camera. Below 64K triangles a model's result was mixed, from a
+/// small gain to a small loss, so the cooker clusters a model unasked only
+/// at this size or above. An explicit `clustered` setting bypasses both
+/// rules.
+pub const AUTO_MODEL_TRIANGLES: usize = 65_536;
+/// Source triangles of every placement of the models at or above
+/// `AUTO_MODEL_TRIANGLES`, added together. Four copies of an 82K-triangle
+/// model, about this much, cost the same either way within 0.3 ms; eight
+/// copies, or one 328K-triangle model, already gained.
+pub const AUTO_SCENE_TRIANGLES: usize = 1 << 18;
+
+/// What the automatic policy chose for each model slot of a scene and why.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Policy {
+    pub model_triangles: usize,
+    pub scene_triangles: usize,
+    /// What this scene's dense models hold across their placements.
+    pub placed_triangles: usize,
+    /// The verdict for each model slot: `clustered` with the reason, or the
+    /// conventional reason as in `Catalog::conventional`.
+    pub choices: BTreeMap<u32, String>,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]

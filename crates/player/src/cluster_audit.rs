@@ -240,7 +240,7 @@ impl Renderer {
             "residentPageBytes":resident_bytes,"geometryBufferBytes":geo.bytes,"cutBufferBytes":capacity,
             "proxies":{"count":manifest.proxies.len()+models.len(),"digest":fingerprint},
             "residency":geo.visuals.as_ref().map(|v|v.residency_report()),
-            "conventional":manifest.visuals.conventional}))
+            "conventional":manifest.visuals.conventional,"policy":crate::refinement::policy(&manifest.visuals)}))
     }
 }
 #[wasm_bindgen]

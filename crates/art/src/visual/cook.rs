@@ -178,6 +178,9 @@ pub fn compile(
         }
     }
     c.base.validate()?;
+    if !c.clusters.policy().choices.is_empty() {
+        c.catalog.policy = Some(c.clusters.policy());
+    }
     c.catalog.validate(c.base)?;
     if c.details.len() > 1024
         || c.base.vertices.len() + c.details.values().map(|s| s.vertices.len()).sum::<usize>()

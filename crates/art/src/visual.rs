@@ -193,6 +193,9 @@ pub struct Catalog {
     pub hierarchy: Vec<crate::refinement::Group>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub conventional: std::collections::BTreeMap<u32,String>,
+    /// What the automatic clustering policy chose and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::refinement::Policy>,
 }
 impl Catalog {
     pub fn is_empty(&self) -> bool {
