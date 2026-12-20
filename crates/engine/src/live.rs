@@ -121,6 +121,44 @@ impl Host {
         Ok(data)
     }
 }
+fn studio_launch_config(
+    db: &Db,
+    s: &Session,
+    h: &Host,
+    a: &Value,
+    root: &std::path::Path,
+    editable: bool,
+) -> Result<Value> {
+    let broker_enabled = editable && h.controls;
+    let engine_bin = broker_enabled
+        .then(|| std::env::current_exe().ok())
+        .flatten();
+    Ok(json!({
+        "root": root,
+        "build": h.build,
+        "instance": h.instance,
+        "revision": h.revision,
+        "controls": h.controls,
+        "editable": editable,
+        "brokerOps": if broker_enabled {
+            json!(["revisionList", "revisionFeed", "revisionDiff", "revertRevision", "captureSnapshot", "patch", "bakePose", "undo", "redo"])
+        } else {
+            json!([])
+        },
+        "projectRoot": if broker_enabled { json!(db.root) } else { Value::Null },
+        "session": if broker_enabled { json!(h.owner) } else { Value::Null },
+        "actor": if broker_enabled { json!(s.actor) } else { Value::Null },
+        "engineBin": engine_bin,
+        "socket": h.socket,
+        "token": h.channel,
+        "width": a.int("width", 1280)?.clamp(320, 2560),
+        "height": a.int("height", 720)?.clamp(240, 1600),
+        "visible": a.flag("visible"),
+        "profile": a.opt("profile"),
+        "idleMs": a.int("idleMs", 1800000)?.clamp(60000, 86400000),
+    }))
+}
+
 fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Result<Value> {
     let root = jobs::locate(db, &h.build)?;
     let dir = h.socket.parent().context("Missing local runtime folder")?;
@@ -132,18 +170,7 @@ fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Re
     #[cfg(not(unix))]
     fs::create_dir(dir)?;
     let editable = a.flag("editable");
-    let engine_bin = (editable && h.controls)
-        .then(|| std::env::current_exe().ok())
-        .flatten();
-    let config = json!({"root":root,"build":h.build,"instance":h.instance,"revision":h.revision,"controls":h.controls,
-        "editable":editable,
-        "projectRoot": if editable && h.controls { json!(db.root) } else { Value::Null },
-        "session": if editable && h.controls { json!(h.owner) } else { Value::Null },
-        "actor": if editable && h.controls { json!(s.actor) } else { Value::Null },
-        "engineBin": engine_bin,
-        "socket":h.socket,"token":h.channel,"width":a.int("width",1280)?.clamp(320,2560),
-        "height":a.int("height",720)?.clamp(240,1600),"visible":a.flag("visible"),"profile":a.opt("profile"),
-        "idleMs":a.int("idleMs",1800000)?.clamp(60000,86400000)});
+    let config = studio_launch_config(db, s, h, a, &root, editable)?;
     let log = project::local(&db.root, &format!(".engine/{}.log", h.instance))?;
     let mut child = command
         .arg(pack::root().join("tools/live/host.mjs"))
@@ -889,6 +916,9 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
                     json!({}),
                 );
             }
+            if let Some(v) = a.get("historyOpen") {
+                ensure!(v.is_boolean(), "historyOpen must be a boolean");
+            }
             h.request("edit", a)
         }
         "query" | "ui" | "poll" | "feel" | "window" => inspect(db, &h, op, a),
@@ -1100,4 +1130,71 @@ fn live_clip_request_validates_modes_and_budgets() {
     assert!(clip_request(&json!({"format":"mp4"})).is_err());
     assert!(clip_request(&json!({"frames":10,"buses":["music"]})).is_err());
     assert!(clip_request(&json!({"frames":300,"fps":10})).is_err()); // 30s > 10s limit
+}
+
+#[test]
+fn studio_launch_config_gates_broker_ops_on_editable_and_controls() {
+    let dir_path = std::env::temp_dir().join(format!(
+        "pe-studio-cfg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir_path).unwrap();
+    let _guard = Scratch(dir_path.clone());
+    let proj = dir_path.join("demo");
+    let svc = crate::service::Service {
+        actor: "local".into(),
+        allowed: crate::service::GRANTS.iter().map(|s| s.to_string()).collect(),
+        scope: None,
+        submitted_namespace: None,
+        state: dir_path.join("state"),
+    };
+    svc.call(
+        "project.create",
+        json!({"path": proj, "template": "blank", "requestKey": "k-c"}),
+    )
+    .unwrap();
+    let opened = svc
+        .call(
+            "session.open",
+            json!({"project": proj, "branch": "main", "requestKey": "k-s"}),
+        )
+        .unwrap();
+    let (db, s) = svc.connect(opened["session"].as_str().unwrap()).unwrap();
+    let host_ctrl = Host {
+        instance: "game_1".into(),
+        owner: s.id.clone(),
+        build: "b_1".into(),
+        revision: s.head.clone(),
+        socket: dir_path.join("sock"),
+        channel: "tok".into(),
+        controls: true,
+        state: "running".into(),
+    };
+    let cfg_on = studio_launch_config(&db, &s, &host_ctrl, &json!({}), &dir_path, true).unwrap();
+    let ops: Vec<&str> = cfg_on["brokerOps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(ops.contains(&"revisionList"));
+    assert!(ops.contains(&"revisionDiff"));
+    assert!(ops.contains(&"revertRevision"));
+    assert!(ops.contains(&"captureSnapshot"));
+    assert_eq!(cfg_on["session"], json!(s.id));
+    assert!(cfg_on["projectRoot"].is_string());
+
+    // Read-only (controls: false) or non-editable hosts must not receive broker credentials/ops.
+    let cfg_no_edit = studio_launch_config(&db, &s, &host_ctrl, &json!({}), &dir_path, false).unwrap();
+    assert_eq!(cfg_no_edit["brokerOps"], json!([]));
+    assert!(cfg_no_edit["session"].is_null());
+
+    let host_ro = Host { controls: false, ..host_ctrl };
+    let cfg_ro = studio_launch_config(&db, &s, &host_ro, &json!({}), &dir_path, true).unwrap();
+    assert_eq!(cfg_ro["brokerOps"], json!([]));
+    assert!(cfg_ro["session"].is_null());
 }

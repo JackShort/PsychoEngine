@@ -51,6 +51,7 @@ export function installLiveEdit(config = {}) {
     selection: [],
     hover: null,
     gizmoMode: 'translate',
+    historyOpen: false,
     revision: config.revision || null,
     build: config.build || null,
   }
@@ -286,6 +287,7 @@ export function installLiveEdit(config = {}) {
       isolate: state.isolate,
       highlightSelected: state.highlightSelected,
       gizmoMode: state.gizmoMode,
+      historyOpen: state.historyOpen,
       pointerLocked: !!document.pointerLockElement,
       camera: {
         eye: [...state.camera.eye],
@@ -333,6 +335,7 @@ export function installLiveEdit(config = {}) {
     if (e.code === 'KeyX') { state.xray = !state.xray; emit(); return }
     if (e.code === 'KeyG') { state.gizmoMode = 'translate'; emit(); return }
     if (e.code === 'KeyR') { state.gizmoMode = 'rotate'; emit(); return }
+    if (e.code === 'KeyH') { state.historyOpen = !state.historyOpen; emit(); return }
     if (e.code === 'Digit1') { setMode('presented'); return }
     if (e.code === 'Escape') { state.selection = []; emit(); return }
     held.add(e.code)
@@ -496,6 +499,12 @@ export function installLiveEdit(config = {}) {
     setIsolate(v) { state.isolate = Boolean(v); emit(); return state.isolate },
     setHighlight(v) { state.highlightSelected = Boolean(v); emit(); return state.highlightSelected },
     setGizmoMode(m) { if (['translate', 'rotate', 'scale'].includes(m)) { state.gizmoMode = m; emit() } },
+    setHistoryOpen(v) { state.historyOpen = Boolean(v); emit(); return state.historyOpen },
+    toggleHistory(force) {
+      state.historyOpen = force === undefined ? !state.historyOpen : Boolean(force)
+      emit()
+      return state.historyOpen
+    },
     setCamera(cam) {
       if (Array.isArray(cam?.eye) && cam.eye.length === 3) state.camera.eye = cam.eye.map(Number)
       if (Array.isArray(cam?.target) && cam.target.length === 3) state.camera.target = cam.target.map(Number)

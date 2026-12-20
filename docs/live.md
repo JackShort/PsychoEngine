@@ -112,6 +112,16 @@ Use `runtime.query` with the same selector for counts alone. The observer instru
 
 Run `python3 tests/live_coverage.py target/live-layers --engine /absolute/path/to/pe` for both profiles. The test uses a separate input handle to start the game, detaches it, reads from the moving instance, reconnects and checks the tick and GPU frame on each sample.
 
+## Studio Activity Feed, Diff & One-Click Revert
+
+When an instance is opened with `editable: true` and `controls: true` (for example via `runtime.open` or `pe play --edit`), the development-only Shadow DOM studio overlay (`tools/live/studio.mjs`) exposes a collapsible **History / Activity Feed** drawer. Press **F1** to pause into live-edit mode and press **H** (or click **History (H)**, or call `runtime.edit` with `historyOpen: true`) to open it. Neither `tools/live/studio.mjs` nor `tools/live/edit.mjs` is ever bundled into standalone exports.
+
+The drawer communicates exclusively with the local engine-side broker (`tools/live/host.mjs`), which stays gated to `editable && controls` sessions and drives audited engine commands:
+
+- **`revisionList` / `revisionFeed`**: Calls `revision.list` and enriches each revision with a concise `revision.diff` op summary, change count, `LIVE` / `HEAD` / `SNAP` badges, and affected `invalidated` subsystems (`geometry`, `light`, `history`, `rules`, `interface`, `package`, etc.).
+- **`revisionDiff`**: Expands a structured diff panel grouped by **Entities** (component/field `before → after`), **Scripts**, **UI**, **Environment**, **Assets**, and **Game**. When viewport snapshots have been captured on both a revision and its parent (via **Snap** / `captureSnapshot`, which retains evidence via `runtime.capture`), a **Visual Diff** tab compares them with `view.compare` (`Changed %`, `MAE`, `Peak`, exposure delta, edge alignment) alongside Side-by-Side, Before, After, and amplified Pixel Diff views.
+- **`revertRevision`**: One-click **Revert** invokes transactional `revision.revert`, builds the reverted revision, validates compatibility with `runtime.preflight`, and hot-swaps the running browser in place via `runtime.apply`. If preflight rejects the edit or any live swap step fails, `runtime.apply` rolls back earlier swaps and the broker immediately reverts the failed revert commit in the journal, keeping both the session head and the live instance consistent and reporting the rollback in a toast notification.
+
 ## Reproduce
 
 Use [the three-client test](../tests/live.py) with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent [motion fixture](../tests/motion.py) exercises timing, an obstructed camera, custom spans and the Perfetto trace.
