@@ -1714,6 +1714,13 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
          c=vec3f(0.);
          if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
       }
+      // For the path-traced reference (diagnostics/reference.rs): reflected
+      // sky, probe and traced light before occlusion, lamp irradiance, and
+      // the reflectance and lobe it traces from.
+      case 20u:{c=split*env_ref;}
+      case 21u:{c=local.diffuse;}
+      case 22u:{c=f0;}
+      case 23u:{c=vec3f(spec_rough,metal,0.);}
       default:{}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
@@ -1725,7 +1732,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    if near>0.&&f.settings.z==0u{
        scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),(u32(v.data.x)&1u)==1u));
    }
-   let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.);
+   let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
    o.color=vec4f(min(c,vec3f(ceiling)),ambient_share);
    // Screen reflections are sharp. Rough models use the prefiltered sky.
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);

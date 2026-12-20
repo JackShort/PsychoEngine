@@ -380,6 +380,7 @@ pub struct Renderer{
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
+   #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
    cells:far_field::Field,
 }
@@ -567,6 +568,7 @@ impl Renderer{
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
+         #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None})
    }
    fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{

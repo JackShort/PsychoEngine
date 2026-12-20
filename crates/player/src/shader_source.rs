@@ -59,4 +59,10 @@ mod live_shader_tests {
         let linked = link(&forward, true);
         validate_wgsl("diagnostic_live.wgsl", &linked);
     }
+
+    #[test]
+    fn reference_shader_parses_and_validates() {
+        let source = [include_str!("shaders/probes.wgsl"), include_str!("shaders/reference.wgsl")].join("\n");
+        validate_wgsl("reference.wgsl", &link(&source, true));
+    }
 }
