@@ -65,7 +65,7 @@ impl Run{
         self.keys.retain(|_,t|*t<=tick);
         self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
     }
-    if current.controls==held&&input.get("uiEvents").is_none()&&input.get("params").is_none()&&input.get("triggers").is_none(){return Ok(tick)}
+    if current.controls==held&&!crate::arcade::xr::input_changes(&current.xr,input.get("xr"))&&input.get("uiEvents").is_none()&&input.get("params").is_none()&&input.get("triggers").is_none(){return Ok(tick)}
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
     let id=if seq==0{format!("axes-{next}")}else{format!("axes-{next}-{seq}")};

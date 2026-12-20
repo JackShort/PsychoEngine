@@ -92,12 +92,15 @@ impl Node {
         Some(r.change(to))
     }
     pub(super) fn range_at(&self, p: Vec2) -> Option<Value> {
-        let r = self.scale_control()?;
         let point = if let Some(panel) = &self.panel {
             panel.unproject(p)?
         } else {
             p
         };
+        self.range_at_local(point)
+    }
+    pub(super) fn range_at_local(&self, point: Vec2) -> Option<Value> {
+        let r = self.scale_control()?;
         let local = self.matrix.inverse().transform_point2(point) - self.local.lo();
         let mut position = if r.vertical {
             1. - local.y / self.local.height

@@ -146,10 +146,31 @@ type ActorSnapshot = Data & Partial<BodySnapshot> & {
 interface RuntimeTrigger {
   name:string, source:"host"|"script"|"sequence", tick:number, count:number, detail?:unknown
 }
+/** Quantized 6DoF rigid pose in the active WebXR reference space (metres, unit quaternion XYZW). */
+interface XrPose { position:Vec3, orientation:Quat }
+interface XrAimPose extends XrPose { direction:Vec3 }
+interface XrHeadPose extends XrPose { forward:Vec3 }
+/** Articulated WebXR hand joints and deterministic pinch reading (0..1). */
+interface XrHand { wrist:XrPose, thumbTip:XrPose, indexTip:XrPose, pinch:number, pinching:boolean }
+interface XrControllerEdges { select:boolean, squeeze:boolean, pinch:boolean, primary:boolean, secondary:boolean }
+interface XrController {
+  aim?:XrAimPose, grip?:XrPose, trigger:number, squeeze:number, thumbstick:[number,number],
+  buttons:number, select:boolean, squeezePressed:boolean,
+  pressed:XrControllerEdges, released:XrControllerEdges, hand?:XrHand
+}
+/** Deterministic committed WebXR input snapshot for the current tick. */
+interface XrFrame {
+  active:boolean, space:"local"|"local-floor", yawOffset:number,
+  head?:XrHeadPose, left?:XrController, right?:XrController
+}
+interface RumbleRequest {
+  seat?:number, hand?:"left"|"right"|"both", strong?:number, weak?:number, ticks:number
+}
+interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
   joints?:Record<string,JointReading>,
-  params?:Data, triggers?:RuntimeTrigger[],
+  params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
   noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[]},
   plugins?:Record<string,{plugin:string,value:number,output:number[]}>
 }
@@ -211,6 +232,7 @@ interface DebugDraw {
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
+  views?:SeatView[], rumble?:RumbleRequest[],
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
   level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,

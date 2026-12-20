@@ -14,9 +14,12 @@ mod editing;
 #[cfg(feature = "compiler")]
 pub mod jsx;
 pub mod layout;
-mod panel;
+pub mod panel;
 pub mod pick;
 pub mod plane;
+pub use draw::DrawFilter;
+pub use panel::{DIEGETIC_ID, Diegetic, RaySurfaceHit};
+pub use pick::{RayPickOutcome, RayTarget};
 mod drag;
 mod spans;
 mod tabs;
@@ -112,6 +115,8 @@ pub struct Surface {
     overlays: Vec<Value>,
     needs_view: bool,
     last_matrix: Option<[f32; 16]>,
+    diegetic: Option<Diegetic>,
+    last_diegetic: Option<Diegetic>,
     last_ms: f32,
     strings: Fields,
 }
@@ -139,9 +144,25 @@ impl Surface {
             overlays: vec![],
             needs_view: true,
             last_matrix: None,
+            diegetic: None,
+            last_diegetic: None,
             last_ms: 0.,
             strings: Fields::new(),
         })
+    }
+    /// Configure an optional diegetic 3D curved/planar headset panel onto which
+    /// screen-space UI is projected in WebXR stereo sessions.
+    pub fn set_diegetic(&mut self, diegetic: Option<Diegetic>) -> Result<()> {
+        if let Some(d) = &diegetic {
+            d.validate()?;
+        }
+        if self.diegetic != diegetic {
+            self.diegetic = diegetic;
+        }
+        Ok(())
+    }
+    pub fn diegetic(&self) -> Option<&Diegetic> {
+        self.diegetic.as_ref()
     }
     pub fn snapshot(&self) -> Value {
         json!({"version":self.package.config.version,"state":self.state,"local":self.local,"interaction":self.router.input,"focusStack":self.router.saved_focus,"scope":self.router.scope,
@@ -276,6 +297,13 @@ impl Surface {
         self.backup.is_some()
     }
     pub fn event(&mut self, e: &Value) -> Result<bool> {
+        self.event_with_point(e, None)
+    }
+    pub(crate) fn event_with_point(
+        &mut self,
+        e: &Value,
+        point: Option<input::RoutePoint>,
+    ) -> Result<bool> {
         self.needs_view = true;
         match e["type"].as_str() {
             Some("reveal") => self.reveal(e),
@@ -296,9 +324,12 @@ impl Surface {
                 Ok(true)
             }
             _ => {
-                let routed = self
-                    .router
-                    .route(&self.tree, e, &self.package.config.hot_keys);
+                let routed = self.router.route_point(
+                    &self.tree,
+                    e,
+                    &self.package.config.hot_keys,
+                    point,
+                );
                 let raised = std::mem::take(&mut self.router.outbox);
                 if self.commands.len() + raised.len() <= 128 {
                     self.commands.extend(raised)
@@ -436,7 +467,7 @@ impl Surface {
             root.as_array_mut()
                 .ok_or("expected JSX tree")?
                 .extend(self.overlays.clone());
-            self.tree.resolve(
+            self.tree.resolve_with_diegetic(
                 &mut self.package,
                 &root,
                 &self.router.input,
@@ -444,6 +475,7 @@ impl Surface {
                 view.clone(),
                 time,
                 matrix,
+                self.diegetic.as_ref(),
             )?;
             self.commands.extend(commands.iter().cloned());
             self.state = result["state"].take();
@@ -455,20 +487,22 @@ impl Surface {
             self.needs_view = false;
             self.root = root;
             self.router.events.clear();
-        } else if (self.last_ms != time
-            && self
-                .tree
-                .nodes
-                .iter()
-                .any(|n| n.style.contains_key("animation") || n.style.contains_key("transition")))
-            || matrix != self.last_matrix
+        } else if self.diegetic != self.last_diegetic
+            || (self.last_ms != time
                 && self
                     .tree
                     .nodes
                     .iter()
-                    .any(|n| n.props.get("world").is_some() || n.props.get("surface").is_some())
+                    .any(|n| n.style.contains_key("animation") || n.style.contains_key("transition")))
+            || matrix != self.last_matrix
+                && (self.diegetic.is_some()
+                    || self
+                        .tree
+                        .nodes
+                        .iter()
+                        .any(|n| n.props.get("world").is_some() || n.props.get("surface").is_some()))
         {
-            self.tree.resolve(
+            self.tree.resolve_with_diegetic(
                 &mut self.package,
                 &self.root,
                 &self.router.input,
@@ -476,12 +510,13 @@ impl Surface {
                 self.view.clone(),
                 time,
                 matrix,
+                self.diegetic.as_ref(),
             )?;
         }
         let prior = self.router.input.focus.clone();
         self.router.reconcile(&self.tree);
         if prior != self.router.input.focus {
-            self.tree.resolve(
+            self.tree.resolve_with_diegetic(
                 &mut self.package,
                 &self.root,
                 &self.router.input,
@@ -489,11 +524,13 @@ impl Surface {
                 self.view.clone(),
                 time,
                 matrix,
+                self.diegetic.as_ref(),
             )?;
         }
         self.tree.time = time;
         self.last_ms = time;
         self.last_matrix = matrix;
+        self.last_diegetic = self.diegetic.clone();
         Ok(())
     }
 }
