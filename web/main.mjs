@@ -4,7 +4,7 @@ import {Sound} from './sound.mjs'
 import {Controls} from './controls.mjs'
 import {Overlay} from './overlay.mjs'
 import {Panels} from './panels.mjs'
-import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
+import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 
 const $ = id => document.getElementById(id)
 const build = document.querySelector('meta[name=build]').content
@@ -16,7 +16,9 @@ const local = {
 const preferences = {
   sound:false,volume:.76,music:.47,fx:.8,captions:true,motion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   scale:'auto',profile:'auto',frameLimit:'auto',fov:49,sensitivity:1,marks:true,keys:{},deadzone:.2,
-  ...local.get('banner-preferences',{})
+  ...local.get('banner-preferences',{}),
+  // Kept apart from these preferences, where every page reads it.
+  output:outputOptions().output
 }
 const time = t => Math.floor(t/3600)+':'+String(Math.floor(t/60)%60).padStart(2,'0')
 const automatic=()=>phone()?'mobile':navigator.hardwareConcurrency<=4||innerWidth<748?'compact':'standard'
@@ -125,6 +127,15 @@ function setQuality(profile){
   }
   prefs()
 }
+// Another output mode or display range needs a new surface configuration.
+function setOutput(mode){
+  if(!storeOutput(mode))return
+  preferences.output=mode
+  world.recovering=true
+  toast('Changing display output…',6500)
+  post('output',{output:outputOptions()})
+}
+watchRange(output=>{if(output.output==='auto'&&ready&&!world.recovering){world.recovering=true;post('output',{output})}})
 function enabled(){
    const first=world.game.armies[world.choice]
    $('command').querySelector('span').textContent='Lead '+first.name
@@ -516,7 +527,7 @@ function frame(now) {
   world.camera.cut=false
   rebuild=false
 }
-const api={world,$,post,tip,toast,prefs,setQuality,menu,start,pause,select,order,take,follow,home,seek,fork,replay,save,restore,download,owned,choose,time,modal}
+const api={world,$,post,tip,toast,prefs,setQuality,setOutput,menu,start,pause,select,order,take,follow,home,seek,fork,replay,save,restore,download,owned,choose,time,modal}
 const overlay=new Overlay(api)
 const panels=new Panels(api)
 const controls=new Controls({...api,overlay,panels})
