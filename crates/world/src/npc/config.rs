@@ -74,6 +74,8 @@ pub struct Agent {
     pub team: Option<String>,
     #[serde(default)]
     pub phase: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -149,25 +151,38 @@ pub struct FactSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub profiles: Map<String, Profile>,
     pub agents: Map<String, Agent>,
-    #[serde(default)]
     pub targets: Map<String, Target>,
-    #[serde(default)]
     pub facts: Map<String, FactSpec>,
     #[serde(default = "one")]
     pub ambient: f32,
-    #[serde(default)]
     pub lights: Map<String, Light>,
-    #[serde(default)]
     pub sun: Option<Sun>,
     #[serde(default = "depth")]
     pub trace_depth: usize,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub policies: Map<String, policy::Policy>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            profiles: Map::new(),
+            agents: Map::new(),
+            targets: Map::new(),
+            facts: Map::new(),
+            ambient: 1.,
+            lights: Map::new(),
+            sun: None,
+            trace_depth: depth(),
+            policies: Map::new(),
+        }
+    }
 }
 
-fn valid_list(keys: &[String]) -> bool {
+pub(super) fn valid_list(keys: &[String]) -> bool {
     keys.len() <= MAX_AGENTS
         && keys.iter().all(|k| name(k))
         && keys.iter().collect::<Set<_>>().len() == keys.len()
@@ -181,15 +196,18 @@ fn unit(v: [f32; 3]) -> bool {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        if !(1..=64).contains(&self.profiles.len())
+        let needs_profile = !self.agents.is_empty() || self.policies.is_empty();
+        if (needs_profile && self.profiles.is_empty())
+            || self.profiles.len() > 64
             || self.agents.len() > MAX_AGENTS
             || self.targets.len() > MAX_AGENTS
             || self.facts.len() > 64
             || self.lights.len() > 32
+            || self.policies.len() > policy::MAX_POLICIES
             || self.trace_depth > 16
             || !(0.0..=64.).contains(&self.ambient)
         {
-            return Err("NPC capacity is 1–64 profiles, 512 agents, 512 targets, 64 fact keys, 32 lamps and 16 traces per actor. Ambient exposure must be 0–64".into());
+            return Err("NPC capacity is 1–64 profiles, 512 agents, 512 targets, 64 fact keys, 64 policies, 32 lamps and 16 traces per actor. Ambient exposure must be 0–64".into());
         }
         if !self
             .profiles
@@ -198,9 +216,14 @@ impl Config {
             .chain(self.targets.keys())
             .chain(self.facts.keys())
             .chain(self.lights.keys())
+            .chain(self.policies.keys())
             .all(|k| name(k))
         {
             return Err("Invalid NPC identifier".into());
+        }
+        for (k, pol) in &self.policies {
+            pol.validate()
+                .map_err(|e| format!("npc.policies.{k}: {e}"))?;
         }
         for (k, p) in &self.profiles {
             if ![p.range, p.hearing, p.proximity]
@@ -235,6 +258,11 @@ impl Config {
                 || a.phase.is_some_and(|v| v >= MAX_TICKS)
             {
                 return Err(format!("npc.agents.{k}: invalid targets, team or phase"));
+            }
+            if let Some(pol) = &a.policy
+                && !self.policies.contains_key(pol)
+            {
+                return Err(format!("npc.agents.{k}: unknown policy {pol}"));
             }
             pairs += if !a.targets.is_empty() {
                 a.targets.len()
@@ -303,8 +331,70 @@ impl Config {
                 ));
             }
         }
+        validate_project_entities(p)?;
         Ok(())
     }
+}
+
+/// Validate entity-owned NPC `Policy` components against the scene and `play.npc`.
+pub fn validate_project_entities(p: &Project) -> Result<()> {
+    let config = p.game.play.as_ref().and_then(|v| v.npc.as_ref());
+    let has_levels = p.game.play.as_ref().is_some_and(|v| v.levels.is_some());
+    let actors = p
+        .scene
+        .entities
+        .iter()
+        .filter(|e| e.components.driver.is_some() || e.components.body.is_some())
+        .map(|e| e.id.as_str())
+        .collect::<Set<_>>();
+    let mut total_agents = config.map_or(0, |c| c.agents.len());
+    for e in &p.scene.entities {
+        if let Some(binding) = &e.components.policy {
+            if e.parent.is_some() || !actors.contains(e.id.as_str()) {
+                return Err(format!(
+                    "Policy.{}: requires a Driver or Body on a scene root",
+                    e.id
+                ));
+            }
+            binding.validate(&e.id, config)?;
+            if let Some(cfg) = config
+                && let Some(agent) = cfg.agents.get(&e.id)
+            {
+                if let Some(prof) = &binding.profile
+                    && prof != &agent.profile
+                {
+                    return Err(format!(
+                        "Policy.{}: profile {prof} conflicts with play.npc.agents.{}.profile ({})",
+                        e.id, e.id, agent.profile
+                    ));
+                }
+                if let Some(pol) = &binding.policy
+                    && agent.policy.as_ref().is_some_and(|ap| ap != pol)
+                {
+                    return Err(format!(
+                        "Policy.{}: policy {pol} conflicts with play.npc.agents.{}.policy",
+                        e.id, e.id
+                    ));
+                }
+            } else {
+                total_agents += 1;
+            }
+            if !has_levels {
+                for target in &binding.targets {
+                    if !actors.contains(target.as_str()) {
+                        return Err(format!(
+                            "Policy.{}: target {target} needs a Driver or Body on the scene root",
+                            e.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if total_agents > MAX_AGENTS {
+        return Err(format!("NPC agent count exceeds {MAX_AGENTS}"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -320,6 +410,7 @@ pub struct Plan {
     pub(super) weather: crate::climate::Weather,
     pub(super) config: Config,
     pub(super) groups: Map<String, Vec<Assignment>>,
+    pub(super) policies: Map<String, policy::BoundPolicy>,
 }
 fn sorted(keys: &[String]) -> Arc<[String]> {
     let mut list = keys.to_vec();
@@ -328,7 +419,110 @@ fn sorted(keys: &[String]) -> Arc<[String]> {
 }
 impl Plan {
     pub fn from_project(p: &Project) -> Option<Self> {
-        let config = p.game.play.as_ref()?.npc.as_ref()?;
+        let authored = p.game.play.as_ref().and_then(|v| v.npc.as_ref());
+        let has_entity_policy = p
+            .scene
+            .entities
+            .iter()
+            .any(|e| e.components.policy.is_some());
+        if authored.is_none() && !has_entity_policy {
+            return None;
+        }
+        let mut config = authored.cloned().unwrap_or_default();
+        let mut compiled_policies: Map<String, Arc<policy::Policy>> = config
+            .policies
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+            .collect();
+        let mut bound_policies = Map::<String, policy::BoundPolicy>::new();
+        for (id, agent) in &config.agents {
+            if let Some(pol_name) = &agent.policy
+                && let Some(pol) = compiled_policies.get(pol_name)
+            {
+                bound_policies.insert(
+                    id.clone(),
+                    policy::BoundPolicy {
+                        name: pol_name.clone(),
+                        entry: pol.entry.clone(),
+                        policy: pol.clone(),
+                        enabled: true,
+                    },
+                );
+            }
+        }
+        for e in &p.scene.entities {
+            let Some(binding) = &e.components.policy else {
+                continue;
+            };
+            let resolved = if let Some(inline) = &binding.inline {
+                Some(("<inline>".to_owned(), Arc::new(inline.clone())))
+            } else if let Some(pol_name) = &binding.policy {
+                compiled_policies
+                    .get(pol_name)
+                    .map(|pol| (pol_name.clone(), pol.clone()))
+            } else {
+                config
+                    .agents
+                    .get(&e.id)
+                    .and_then(|a| a.policy.as_ref())
+                    .and_then(|pol_name| {
+                        compiled_policies
+                            .get(pol_name)
+                            .map(|pol| (pol_name.clone(), pol.clone()))
+                    })
+            };
+            if let Some(agent) = config.agents.get_mut(&e.id) {
+                if agent.targets.is_empty() && !binding.targets.is_empty() {
+                    agent.targets = binding.targets.clone();
+                }
+                if agent.team.is_none() && binding.team.is_some() {
+                    agent.team = binding.team.clone();
+                }
+                if agent.phase.is_none() && binding.phase.is_some() {
+                    agent.phase = binding.phase;
+                }
+                if agent.policy.is_none() && binding.policy.is_some() {
+                    agent.policy = binding.policy.clone();
+                }
+            } else {
+                let profile = if let Some(prof) = &binding.profile {
+                    prof.clone()
+                } else {
+                    config
+                        .profiles
+                        .entry("default".into())
+                        .or_insert_with(Profile::default);
+                    "default".into()
+                };
+                config.agents.insert(
+                    e.id.clone(),
+                    Agent {
+                        profile,
+                        targets: binding.targets.clone(),
+                        team: binding.team.clone(),
+                        phase: binding.phase,
+                        policy: binding.policy.clone(),
+                    },
+                );
+            }
+            if let Some((pol_name, pol)) = resolved {
+                let entry = binding
+                    .entry
+                    .clone()
+                    .filter(|m| pol.modes.contains_key(m))
+                    .unwrap_or_else(|| pol.entry.clone());
+                bound_policies.insert(
+                    e.id.clone(),
+                    policy::BoundPolicy {
+                        name: pol_name,
+                        entry,
+                        policy: pol,
+                        enabled: binding.enabled,
+                    },
+                );
+            }
+        }
+        let _ = &mut compiled_policies;
         let targets: Arc<[String]> = config.targets.keys().cloned().collect::<Vec<_>>().into();
         let shared = config
             .profiles
@@ -373,10 +567,11 @@ impl Plan {
         }
         Some(Self {
             world: p.game.id.clone(),
-            sight: p.game.environment.atmosphere.clone().filter(|a|a.sight),
+            sight: p.game.environment.atmosphere.clone().filter(|a| a.sight),
             weather: (&p.game.environment).into(),
-            config: config.clone(),
+            config,
             groups,
+            policies: bound_policies,
         })
     }
     pub(super) fn check_actors(&self, game: &Arcade) -> Result<()> {

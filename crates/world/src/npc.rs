@@ -12,10 +12,18 @@ use std::sync::Arc;
 mod config;
 mod facts;
 mod perception;
+pub mod policy;
 mod trace;
-pub use config::{Agent, Config, FactKind, FactSpec, Light, Plan, Profile, Sharing, Sun, Target};
+pub use config::{
+    Agent, Config, FactKind, FactSpec, Light, Plan, Profile, Sharing, Sun, Target,
+    validate_project_entities,
+};
 pub use facts::{Fact, Forget, Recipients, Reference, Share, Write};
 pub use perception::{Heard, Near, Probe, Sound, Visible};
+pub use policy::{
+    CompareOp, FactField, Mode, Policy, PolicyBinding, PolicyCondition, PolicyCursor,
+    ResponseCurve, ScoreTerm, Sensor, Transition,
+};
 use trace::History;
 pub use trace::{Alternative, Condition, Decision, Trace};
 
@@ -61,6 +69,8 @@ pub struct Observation {
     pub proximity: Vec<Near>,
     pub heard: Vec<Heard>,
     pub facts: Map<String, Fact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyCursor>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -72,6 +82,10 @@ pub struct AgentState {
     pending: Vec<Heard>,
     history: History,
     pub dropped_sounds: u32,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    cooldown_until: Map<String, u32>,
+    #[serde(skip)]
+    pending_decision: Option<Decision>,
 }
 impl AgentState {
     pub fn traces(&self) -> impl ExactSizeIterator<Item = &Trace> {
@@ -182,6 +196,7 @@ impl Storage {
                 continue;
             };
             if !self.agents.contains_key(id) {
+                let policy = s.plan.policies.get(id).map(policy::BoundPolicy::initial_cursor);
                 self.agents.insert(
                     id.clone(),
                     AgentState {
@@ -189,6 +204,7 @@ impl Storage {
                         view: Observation {
                             profile: a.profile.clone(),
                             team: a.team.clone(),
+                            policy,
                             ..Default::default()
                         },
                         ..Default::default()
@@ -251,7 +267,9 @@ impl Storage {
         self.stats = Stats::default();
         self.sync(s);
         self.prune(s, tick);
-        self.observe(s, chunk)
+        self.observe(s, chunk)?;
+        self.evaluate_policies(s);
+        Ok(())
     }
     pub(crate) fn commit(
         &mut self,

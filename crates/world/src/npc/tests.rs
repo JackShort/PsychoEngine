@@ -756,3 +756,354 @@ fn planar_senses_project_depth_but_keep_source_identity_and_position() {
     assert_eq!(sound.distance, 4.);
     assert_eq!(sound.blocker.as_deref(), Some("stone"));
 }
+
+#[test]
+fn policy_transitions_min_ticks_timeout_cooldown_and_auto_trace() {
+    let mut cfg = base();
+    cfg["policies"] = json!({
+        "sentry": {
+            "entry": "patrol",
+            "modes": {
+                "patrol": {"data": {"speed": 1.5}},
+                "chase": {"minTicks": 3, "cooldown": 2, "data": {"speed": 4.0}},
+                "search": {"timeout": 2, "data": {"speed": 2.0}}
+            },
+            "transitions": [
+                {"from": "patrol", "to": "chase", "when": [{"sensor": "hasVisible"}], "reason": "spotted"},
+                {"from": "search", "to": "chase", "when": [{"sensor": "hasVisible"}], "reason": "reacquired"},
+                {"from": "chase", "to": "search", "when": [{"sensor": "hasVisible", "value": false}], "reason": "lost_sight"},
+                {"from": "search", "to": "patrol", "onTimeout": true}
+            ]
+        }
+    });
+    cfg["agents"]["watcher"]["policy"] = json!("sentry");
+    let script = r#"
+    function step(f) {
+      const p = f.npc.agents.watcher.policy
+      const actors = {}
+      // Hide player on tick 1 so tick 2+ loses sight; unhide on tick 4 to test chase cooldown!
+      if (f.tick === 1) actors.player = {visible: false}
+      if (f.tick === 4) actors.player = {visible: true}
+      const log = (f.state.log || []).concat([{
+        tick: f.tick, mode: p.mode, since: p.since, ticksInMode: p.ticksInMode,
+        reason: p.reason, cooldowns: p.cooldowns, speed: p.data?.speed
+      }])
+      return { actors, state: { log } }
+    }
+    return { step }
+    "#;
+    let p = project(script, cfg);
+    let mut r = run(&p);
+    r.advance(7).unwrap();
+
+    let log = r.state.play.as_ref().unwrap().state["log"]
+        .as_array()
+        .unwrap();
+    // Tick 1: player visible -> patrol -> chase (since=1, speed=4.0, reason="spotted")
+    assert_eq!(log[0]["mode"], "chase");
+    assert_eq!(log[0]["since"], 1);
+    assert_eq!(log[0]["reason"], "spotted");
+    assert_eq!(log[0]["speed"], 4.0);
+    // Tick 2: player hidden, ticksInMode=1 < minTicks(3) -> stays in chase ("minTicks")
+    assert_eq!(log[1]["mode"], "chase");
+    assert_eq!(log[1]["ticksInMode"], 1);
+    assert_eq!(log[1]["reason"], "minTicks");
+    // Tick 3: player hidden, ticksInMode=2 < minTicks(3) -> stays in chase ("minTicks")
+    assert_eq!(log[2]["mode"], "chase");
+    assert_eq!(log[2]["ticksInMode"], 2);
+    // Tick 4: ticksInMode=3 >= minTicks(3) -> chase -> search (chase cooldown=2 -> until tick 6!)
+    assert_eq!(log[3]["mode"], "search");
+    assert_eq!(log[3]["since"], 4);
+    assert_eq!(log[3]["reason"], "lost_sight");
+    assert_eq!(log[3]["cooldowns"]["chase"], 2);
+    // Tick 5: player visible again, but chase is on cooldown (remaining=1), search ticksInMode=1 < timeout(2) -> stays search
+    assert_eq!(log[4]["mode"], "search");
+    assert_eq!(log[4]["cooldowns"]["chase"], 1);
+    // Tick 6: chase cooldown expired (until=6 <= 6)! search -> chase ("reacquired") takes precedence over onTimeout (listed first!)
+    assert_eq!(log[5]["mode"], "chase");
+    assert_eq!(log[5]["since"], 6);
+    assert_eq!(log[5]["reason"], "reacquired");
+    assert!(log[5]["cooldowns"].as_object().unwrap().is_empty());
+
+    // Automatic npc::Trace emitted every decide tick without Psychoscript calling npc.decisions!
+    let watcher = &state(&r).agents["watcher"];
+    assert_eq!(watcher.traces().len(), 6); // traceDepth = 6
+    let traces: Vec<&Trace> = watcher.traces().collect();
+    // Trace index 0 is tick 2 (tick 1 evicted by depth=6 at tick 7)
+    assert_eq!(traces[0].tick, 2);
+    assert_eq!(traces[0].selected, "chase");
+    assert_eq!(traces[0].reason.as_deref(), Some("minTicks"));
+    assert_eq!(
+        traces[0].rejected,
+        vec![Alternative::Detail {
+            name: "search".into(),
+            reason: "minTicks".into()
+        }]
+    );
+    assert_eq!(traces[3].tick, 5);
+    assert_eq!(traces[3].selected, "search");
+    assert!(traces[3].rejected.iter().any(|alt| matches!(
+        alt,
+        Alternative::Detail { name, reason } if name == "chase" && reason == "cooldown"
+    )));
+
+    // Bit-exact seek & snapshot replay equivalence
+    let saved = r.recording();
+    let digest = r.state.digest();
+    r.seek(3).unwrap();
+    r.advance(4).unwrap();
+    assert_eq!(r.state.digest(), digest);
+    r.restore(&saved).unwrap();
+    assert_eq!(r.state.digest(), digest);
+}
+
+#[test]
+fn policy_timeout_interrupt_aborts_and_uninterruptible_modes() {
+    let mut cfg = base();
+    cfg["policies"] = json!({
+        "fighter": {
+            "entry": "windup",
+            "modes": {
+                "windup": {"minTicks": 5, "timeout": 5, "interruptible": true, "priority": 1},
+                "commit": {"minTicks": 4, "timeout": 4, "interruptible": false, "priority": 2},
+                "flee": {"interrupt": true, "priority": 10},
+                "recover": {"timeout": 2}
+            },
+            "transitions": [
+                {"from": "*", "to": "flee", "when": [{"fact": "alert", "value": true}], "interrupt": true},
+                {"from": "windup", "to": "commit", "onTimeout": true},
+                {"from": "commit", "to": "recover", "onTimeout": true},
+                {"from": "recover", "to": "windup", "onTimeout": true}
+            ]
+        }
+    });
+    cfg["agents"]["watcher"]["policy"] = json!("fighter");
+
+    // Case 1: interruptible `windup` is aborted mid-minTicks when `alert` becomes true on tick 2.
+    let p1 = project(
+        r#"return { step(f) {
+            const npc = f.tick === 1 ? { write: [{agent:"watcher", key:"alert", value:true}] } : {}
+            return { npc, state: { mode: f.npc.agents.watcher.policy.mode, reason: f.npc.agents.watcher.policy.reason } }
+        }}"#,
+        cfg.clone(),
+    );
+    let mut r1 = run(&p1);
+    r1.advance(1).unwrap();
+    assert_eq!(r1.state.play.as_ref().unwrap().state["mode"], "windup");
+    r1.advance(1).unwrap();
+    assert_eq!(r1.state.play.as_ref().unwrap().state["mode"], "flee");
+    assert_eq!(r1.state.play.as_ref().unwrap().state["reason"], "interrupt");
+
+    // Case 2: uninterruptible `commit` resists `flee` during its minTicks, then times out into `recover`, then flees!
+    let p2 = project(
+        r#"return { step(f) {
+            // Enter commit at tick 5 (since=5). Raise alert on tick 5 so tick 6 tests uninterruptible commit.
+            const npc = f.tick === 5 ? { write: [{agent:"watcher", key:"alert", value:true}] } : {}
+            const p = f.npc.agents.watcher.policy
+            const modes = (f.state.modes || []).concat([p.mode])
+            return { npc, state: { modes } }
+        }}"#,
+        cfg,
+    );
+    let mut r2 = run(&p2);
+    r2.advance(10).unwrap();
+    let modes = r2.state.play.as_ref().unwrap().state["modes"]
+        .as_array()
+        .unwrap();
+    // Ticks 1..4: windup, Tick 5: timeout -> commit (since=5)
+    assert_eq!(modes[4], "commit");
+    // Ticks 6,7,8: ticksInMode = 1,2,3 < 4 and commit.interruptible = false -> resists flee!
+    assert_eq!(modes[5], "commit");
+    assert_eq!(modes[6], "commit");
+    assert_eq!(modes[7], "commit");
+    // Check automatic trace at tick 6 records "uninterruptible" rejection for flee!
+    let trace6 = state(&r2)
+        .agents["watcher"]
+        .traces()
+        .find(|t| t.tick == 6)
+        .unwrap();
+    assert!(trace6.rejected.iter().any(|alt| matches!(
+        alt,
+        Alternative::Detail { name, reason } if name == "flee" && reason == "uninterruptible"
+    )));
+    // Tick 9: ticksInMode = 4 >= timeout(4) -> unlocked, flee triggers first!
+    assert_eq!(modes[8], "flee");
+}
+
+#[test]
+fn policy_utility_scoring_hysteresis_and_deterministic_tie_breaking() {
+    let mut cfg = base();
+    cfg["policies"] = json!({
+        "tactician": {
+            "entry": "patrol",
+            "modes": {
+                "patrol": {
+                    "baseScore": 0.3,
+                    "stayBonus": 0.15,
+                    "priority": 1
+                },
+                "engage": {
+                    "priority": 5,
+                    "score": [
+                        {"sensor": "hasVisible", "weight": 0.6},
+                        {"sensor": "nearestVisibleDistance", "range": [0, 10], "curve": "inverse", "weight": 0.5}
+                    ]
+                },
+                "retreat": {
+                    "priority": 8,
+                    "score": [
+                        {"fact": "affinity", "range": [0, 100], "curve": "inverse", "weight": 1.2}
+                    ]
+                }
+            }
+        }
+    });
+    cfg["agents"]["watcher"]["policy"] = json!("tactician");
+    let script = r#"
+    function step(f) {
+      const p = f.npc.agents.watcher.policy
+      const npc = {}
+      // Start with high affinity (health=90 -> retreat score=0.12), player visible at d=4 (engage=0.6+0.3=0.9)
+      if (f.tick === 1) npc.write = [{agent:"watcher", key:"affinity", value: 90}]
+      // Tick 2: drop affinity to 10 -> retreat score = 0.9 * 1.2 = 1.08 > engage (0.9)
+      if (f.tick === 2) npc.write = [{agent:"watcher", key:"affinity", value: 10}]
+      const hist = (f.state.hist || []).concat([{tick: f.tick, mode: p.mode, score: p.score, scores: p.scores}])
+      return { npc, state: { hist } }
+    }
+    return { step }
+    "#;
+    let p = project(script, cfg);
+    let mut r = run(&p);
+    r.advance(3).unwrap();
+    let hist = r.state.play.as_ref().unwrap().state["hist"]
+        .as_array()
+        .unwrap();
+    // Tick 1: affinity missing (0), engage = 0.6 + 0.5*(1 - 4/10) = 0.9 > patrol(0.45) > retreat(0.0)
+    assert_eq!(hist[0]["mode"], "engage");
+    assert!((hist[0]["score"].as_f64().unwrap() - 0.9).abs() < 1e-5);
+    // Tick 2: affinity=90 -> retreat = 0.1 * 1.2 = 0.12 < engage(0.9) -> stays engage
+    assert_eq!(hist[1]["mode"], "engage");
+    // Tick 3: affinity=10 -> retreat = 0.9 * 1.2 = 1.08 > engage(0.9) -> switches to retreat!
+    assert_eq!(hist[2]["mode"], "retreat");
+    assert!((hist[2]["score"].as_f64().unwrap() - 1.08).abs() < 1e-4);
+
+    // Check auto-trace records utility rejection reasons
+    let last_trace = state(&r).agents["watcher"].traces().last().unwrap();
+    assert_eq!(last_trace.selected, "retreat");
+    assert_eq!(last_trace.reason.as_deref(), Some("utility"));
+    assert!(last_trace.rejected.iter().any(|alt| matches!(
+        alt,
+        Alternative::Detail { name, reason } if name == "engage" && reason.contains("score")
+    )));
+}
+
+#[test]
+fn entity_owned_policy_component_prefab_and_sdk_exposure() {
+    // Self-contained prefab entity: NO play.npc.agents entry at all!
+    let mut p = fixtures::example();
+    p.game.armies.clear();
+    p.kits.clear();
+    p.game.requirements.clear();
+    p.game.terrain = Some(Terrain::default());
+    p.game.play = Some(read(json!({
+        "sdk": {
+            "version": 1,
+            "behaviors": {
+                "exec": {
+                    "script": "exec",
+                    "read": ["Npc"],
+                    "write": ["Npc"],
+                    "hooks": ["onDecide"],
+                    "state": {"type": "object", "properties": {"seenModes": {"type": "array", "items": {"type": "string"}, "default": []}}}
+                }
+            }
+        }
+    })));
+    p.scene = read(json!({
+        "schema": 1,
+        "scene": p.game.scene,
+        "entities": [
+            {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0,4,7]}, "Camera": {"target": [0,0,0], "fov": 45}}},
+            {"id": "player", "name": "Player", "components": {"Transform": {"translation": [0,1,-4]}, "Driver": {}, "Body": {"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.25}}}},
+            {
+                "id": "guard",
+                "name": "Prefab Guard",
+                "components": {
+                    "Transform": {"translation": [0,1,0]},
+                    "Driver": {"bindings": {"brain": {"module": "exec"}}},
+                    "Body": {"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.25}},
+                    "Policy": {
+                        "targets": ["player"],
+                        "team": "defenders",
+                        "inline": {
+                            "entry": "idle",
+                            "modes": {"idle": {}, "alert": {"data": {"stance": "ready"}}},
+                            "transitions": [
+                                {"from": "idle", "to": "alert", "when": [{"sensor": "hasVisible", "target": "player"}]}
+                            ]
+                        }
+                    }
+                }
+            }
+        ]
+    }));
+    p.scripts.insert(
+        p.game.rules.clone(),
+        "return { step(f) { return { state: { mode: f.npc.agents.guard.policy.mode } } } }".into(),
+    );
+    p.scripts.insert(
+        "exec".into(),
+        r#"return { onDecide(c) {
+            c.state.seenModes = c.state.seenModes.concat([c.npc.policy.mode + ":" + (c.npc.policy.data?.stance || "none")])
+        }}"#
+        .into(),
+    );
+    let mut r = run(&p);
+    r.advance(2).unwrap();
+    assert_eq!(r.state.play.as_ref().unwrap().state["mode"], "alert");
+    let seen = &r.state.play.as_ref().unwrap().sdk.as_ref().unwrap().members["guard"].bindings
+        ["brain"]
+        .state["seenModes"];
+    assert_eq!(seen, &json!(["alert:ready", "alert:ready"]));
+    assert_eq!(state(&r).agents["guard"].traces().len(), 2);
+    assert_eq!(
+        state(&r).agents["guard"].traces().next().unwrap().selected,
+        "alert"
+    );
+
+    // Changing the entity Policy component changes simulation_id
+    let mut p2 = p.clone();
+    p2.scene.entities[2].components.policy.as_mut().unwrap().enabled = false;
+    assert_ne!(p.simulation_id(), p2.simulation_id());
+}
+
+#[test]
+fn policy_validation_rejects_unknown_fields_and_invalid_specs() {
+    // Unknown field rejected by deny_unknown_fields
+    assert!(serde_json::from_value::<Policy>(json!({
+        "entry": "a", "modes": {"a": {"bogus": 1}}
+    })).is_err());
+    // Invalid policies rejected by Policy::validate
+    for bad in [
+        json!({"entry": "missing", "modes": {"a": {}}}),
+        json!({"entry": "a", "modes": {"a": {}}, "transitions": [{"from": "a", "to": "a", "when": [{"sensor": "hasVisible"}]}]}),
+        json!({"entry": "a", "modes": {"a": {}, "b": {}}, "transitions": [{"from": "a", "to": "b"}]}),
+        json!({"entry": "a", "modes": {"a": {}, "b": {}}, "transitions": [{"from": "a", "to": "b", "onTimeout": true}]}),
+        json!({"entry": "a", "modes": {"a": {"score": [{"sensor": "visibleCount", "range": [5, 5]}]}}}),
+        json!({"entry": "a", "modes": {"a": {}, "b": {}}, "transitions": [{"from": "a", "to": "b", "when": [{"sensor": "visibleCount", "value": 1}]}]}),
+    ] {
+        let parsed: Policy = serde_json::from_value(bad).unwrap();
+        assert!(parsed.validate().is_err(), "expected validation failure for {parsed:?}");
+    }
+    // Policy component on non-actor entity rejected by Project::validate
+    let mut p = project("return { step() { return {} } }", base());
+    p.scene.entities.push(read(json!({
+        "id": "prop_bad",
+        "name": "Prop",
+        "components": {
+            "Transform": {"translation": [0, 0, 0]},
+            "Policy": {"inline": {"entry": "idle", "modes": {"idle": {}}}}
+        }
+    })));
+    assert!(p.validate().is_err());
+}

@@ -101,9 +101,29 @@ impl<'de> Deserialize<'de> for History {
 }
 
 impl Storage {
+    fn push_trace(state: &mut AgentState, tick: u32, depth: usize, d: Decision) {
+        if depth == 0 {
+            return;
+        }
+        if state.history.0.len() >= depth {
+            state.history.0.remove(0);
+        }
+        state.history.0.push(Arc::new(Trace {
+            tick,
+            observed: state.view.clone(),
+            agent: d.agent,
+            selected: d.selected,
+            reason: d.reason,
+            conditions: d.conditions,
+            rejected: d.rejected,
+            inputs: d.inputs,
+        }));
+    }
+
     pub(super) fn record(&mut self, plan: &Plan, decisions: Vec<Decision>) -> Result<()> {
         let mut seen = Set::new();
         let depth = plan.config.trace_depth;
+        let tick = self.tick;
         for d in decisions {
             d.validate()?;
             let state = self
@@ -113,29 +133,24 @@ impl Storage {
             if !state.view.decide {
                 return Err(format!(
                     "npc.decisions.{}: decision is not due at tick {}",
-                    d.agent, self.tick
+                    d.agent, tick
                 ));
             }
             if !seen.insert(d.agent.clone()) {
                 return Err(format!("conflicting_write npc.decisions.{}", d.agent));
             }
             self.stats.decisions += 1;
-            if depth == 0 {
-                continue;
+            Self::push_trace(state, tick, depth, d);
+        }
+        // Automatically emit trace evidence for declarative policies unless
+        // Psychoscript already supplied an explicit decision for this agent.
+        for (id, state) in &mut self.agents {
+            if let Some(auto) = state.pending_decision.take()
+                && !seen.contains(id)
+            {
+                self.stats.decisions += 1;
+                Self::push_trace(state, tick, depth, auto);
             }
-            if state.history.0.len() >= depth {
-                state.history.0.remove(0);
-            }
-            state.history.0.push(Arc::new(Trace {
-                tick: self.tick,
-                observed: state.view.clone(),
-                agent: d.agent,
-                selected: d.selected,
-                reason: d.reason,
-                conditions: d.conditions,
-                rejected: d.rejected,
-                inputs: d.inputs,
-            }));
         }
         Ok(())
     }

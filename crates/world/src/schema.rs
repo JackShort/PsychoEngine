@@ -224,6 +224,8 @@ pub struct Components {
     pub emitter:Option<Emitter>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub decal:Option<Decal>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub policy:Option<crate::npc::PolicyBinding>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub custom:BTreeMap<String,serde_json::Value>
 }
@@ -353,6 +355,7 @@ impl Project {
                 if let Err(e)=plan.validate_project(self){check(false,"sdk.invalid","game.play.sdk",&e)}
             }
             if let Err(e)=play.validate(){check(false,"play.invalid","game.play",&e)}
+            if let Err(e)=crate::npc::validate_project_entities(self){check(false,"npc.invalid","scene",&e)}
             check(self.game.armies.is_empty()&&!self.scene.entities.iter().any(|e|e.components.player.is_some()),"play.conflict","game.play","Script control owns its own player");
         }
         if let Err(message)=self.level(){check(false,"journey.level","scene",&message);}
@@ -482,6 +485,8 @@ impl Project {
         let base=if let Some(host)=&self.game.passive{fingerprint(&(base,"passive.v1",host))}else{base};
         let base=crate::plugins::simulation::bind(self,base);
         let base=if let Some(h)=&self.game.terrain().hydrology{fingerprint(&(base,h))}else{base};
+        let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy)).collect();
+        let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }
