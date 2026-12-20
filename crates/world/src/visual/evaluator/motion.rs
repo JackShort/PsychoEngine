@@ -170,6 +170,7 @@ pub struct Pose {
     pub starts: Vec<usize>,
     pub morphs: MorphWeights,
     scratch_morphs: MorphWeights,
+    pub(super) inertial_cache: super::inertialize::InertialCache,
 }
 impl Rig {
     pub fn is_empty(&self) -> bool {
@@ -297,7 +298,7 @@ impl Rig {
         self.compose(out, 0);
         self.palette(out);
     }
-    fn locals(
+    pub(super) fn locals(
         &self,
         keys: &[Key],
         clip: Option<usize>,
@@ -333,7 +334,7 @@ impl Rig {
             }
         }
     }
-    fn compose(&self, out: &mut Pose, first: usize) {
+    pub(super) fn compose(&self, out: &mut Pose, first: usize) {
         out.world.truncate(first);
         for (node, local) in self.nodes[first..].iter().zip(&out.local[first..]) {
             let m = node
@@ -456,6 +457,15 @@ impl Rig {
         if graph.is_none() {
             append(clip, time, looping, weight, out, &mut stats);
         }
+        // Apply single-pose velocity-preserving inertialization decay if active.
+        let inertial = a
+            .graph
+            .as_deref()
+            .and_then(|g| g.inertialize.as_deref())
+            .or(a.inertialize.as_deref());
+        if let Some(cut) = inertial {
+            self.apply_inertialize(keys, cut, speed, out, &mut stats);
+        }
         for layer in &a.layers {
             if layer.weight <= 0. {
                 continue;
@@ -571,7 +581,11 @@ impl Rig {
         if let Some(gait) = gait {
             self.plant(out, gait, model, &mut stats);
         }
-        if !a.look.is_empty() || !a.ik.is_empty() {
+        if !a.look.is_empty()
+            || !a.ik.is_empty()
+            || a.fbik.is_some()
+            || !a.constraints.is_empty()
+        {
             let inverse = model.inverse();
             for aim in &a.look {
                 if aim.weight <= 0. {
@@ -596,6 +610,12 @@ impl Rig {
                 } else {
                     stats.unresolved += 1
                 }
+            }
+            if let Some(fbik) = a.fbik.as_deref() {
+                self.solve_fbik(out, fbik, inverse, &mut stats);
+            }
+            if !a.constraints.is_empty() {
+                self.apply_constraints(out, &a.constraints, inverse, &mut stats);
             }
         }
         if blend.apply(&mut out.local, true) {
@@ -759,7 +779,7 @@ impl Rig {
 }
 
 impl Local {
-    fn mix(self, to: Self, w: f32) -> Self {
+    pub(super) fn mix(self, to: Self, w: f32) -> Self {
         let blend =
             |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), w).to_array();
         Self {
@@ -789,6 +809,9 @@ pub struct PoseStats {
     pub layers: usize,
     pub look: usize,
     pub ik: usize,
+    pub fbik: usize,
+    pub constraints: usize,
+    pub inertialized: usize,
     pub unresolved: usize,
     pub missing_clips: usize,
     /// Bones driven by a supplied physics pose.

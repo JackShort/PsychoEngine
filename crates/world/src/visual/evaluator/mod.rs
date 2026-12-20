@@ -7,6 +7,9 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, f32::consts::PI};
 
+mod constraints;
+mod fbik;
+mod inertialize;
 mod motion;
 mod shared;
 pub use motion::*;

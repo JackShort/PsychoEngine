@@ -859,6 +859,7 @@ impl Request {
                     state,
                     blend: 0.,
                     offset: 0.,
+                    ..Default::default()
                 });
             }
         } else if ragdoll.phase == Phase::Armed

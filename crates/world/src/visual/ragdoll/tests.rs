@@ -84,7 +84,7 @@ fn a_request_starts_eases_and_releases_a_ragdoll_on_exact_ticks() {
     assert!((recovery.heading[0]).abs() < 1e-6 && (recovery.heading[1] + 1.).abs() < 1e-6);
     assert_eq!(
         animation.graph.as_ref().unwrap().enter,
-        Some(graph::Enter { state: "rise".into(), blend: 0., offset: 0. })
+        Some(graph::Enter { state: "rise".into(), blend: 0., offset: 0., ..Default::default() })
     );
     let moved = bone("hips", face_down(), Some([9., 9., 9.]));
     send(&mut pose, json!({"ragdoll":{"active":false,"bones":[moved]}})).unwrap();
