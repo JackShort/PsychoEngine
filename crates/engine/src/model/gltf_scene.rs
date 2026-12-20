@@ -776,6 +776,9 @@ fn primitive(
     // UV0 -> UV1 depends on this primitive's geometry. Reuse the bake across
     // instances of it, never across unrelated primitives sharing a material.
     let key = (mat.index(), layout.as_ref().map(|_| (mesh, p.index())));
+    // Authored tangents describe the authored coordinates. A lightmap or a
+    // texture transform draws in others, whose tangents are generated.
+    let mut authored_frame = layout.is_none();
     let (material, uv) = if let Some(layout) = layout {
         let coords = |set| {
             read.read_tex_coords(set)
@@ -849,6 +852,7 @@ fn primitive(
             ));
         }
         if let Some(t) = transform {
+            authored_frame = false;
             let scale = Vec2::from_array(t.scale());
             let offset = Vec2::from_array(t.offset());
             let rot = glam::Mat2::from_angle(t.rotation());
@@ -865,6 +869,16 @@ fn primitive(
         .zip(uv)
         .map(|((p, n), uv)| ModelVertex::new(p, n, uv))
         .collect::<Vec<_>>();
+    // glTF's bitangent, cross(normal, tangent) times W, runs toward -V. The
+    // forward shader reads a normal map's green along +V, so the handedness
+    // turns over. Vertices without a usable tangent get one when stored.
+    if let Some(tangents) = read.read_tangents().filter(|_| authored_frame) {
+        for (v, t) in vertices.iter_mut().zip(tangents) {
+            if t.iter().all(|x| x.is_finite()) {
+                v.tangent = art::visual::tangent::encode(Vec3::new(t[0], t[1], t[2]), -t[3]);
+            }
+        }
+    }
     // One spare byte per vertex holds what the piece's family reads there:
     // hair its direction, skin its depth. Another family leaves it clear.
     let family = material.shading.as_ref().map(|s| s.family);
