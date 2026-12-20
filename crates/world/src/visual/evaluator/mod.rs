@@ -29,6 +29,14 @@ pub const MAX_MORPH_ROWS: usize = 131_072;
 pub struct MorphTarget {
     pub name: String,
     pub weight: f32,
+    /// How far this shape at full weight stretches (above zero) or
+    /// compresses (below) each of a skin's four wrinkle regions. See
+    /// docs/materials.md, wrinkle maps.
+    #[serde(default, skip_serializing_if = "unwrinkled")]
+    pub wrinkle: [f32; 4],
+}
+fn unwrinkled(v: &[f32; 4]) -> bool {
+    *v == [0.; 4]
 }
 pub type MorphWeights = BTreeMap<usize, Vec<f32>>;
 pub type MorphGroups = BTreeMap<usize, Vec<MorphTarget>>;
@@ -78,9 +86,10 @@ impl Rig {
                         || v.name.len() > 256
                         || !seen.insert(v.name.as_str())
                         || !(-MORPH_LIMIT..=MORPH_LIMIT).contains(&v.weight)
+                        || v.wrinkle.iter().any(|w| !(-1.0..=1.).contains(w))
                 })
             {
-                return Err("invalid morph names, target count, node or rest weights".into());
+                return Err("invalid morph names, target count, node, rest weights or wrinkle regions".into());
             }
         }
         Ok(())

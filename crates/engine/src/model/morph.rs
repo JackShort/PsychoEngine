@@ -45,7 +45,7 @@ impl Source {
                 }
             }
             names.insert(name.clone());
-            rows.push(MorphTarget { name, weight });
+            rows.push(MorphTarget { name, weight, wrinkle: [0.; 4] });
         }
         if !rows.is_empty() {
             ensure!(

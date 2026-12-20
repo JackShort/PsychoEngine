@@ -27,6 +27,7 @@ fn morph_pose_layer_masks_crossfades_overrides_and_reverse_seeks() {
         vec![MorphTarget {
             name: "smile".into(),
             weight: 0.25,
+            wrinkle: [0.; 4],
         }],
     );
     let keys = [

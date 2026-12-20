@@ -50,6 +50,7 @@ fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
         vec![MorphTarget {
             name: "up".into(),
             weight: 0.,
+            wrinkle: [0.; 4],
         }],
     );
     model.pieces[0].node = Some(0);
