@@ -601,6 +601,7 @@ impl Timelines {
             .and_then(Value::as_object_mut)
         {
             view.remove("bones");
+            view.remove("nodeRegions");
         }
         let Some(binding) = self.actors.get(id) else {
             return Ok(());

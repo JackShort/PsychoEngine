@@ -457,3 +457,136 @@ fn a_scripted_fall_blends_into_a_get_up_state_and_replays() {
     let error = run.advance(1).unwrap_err();
     assert!(error.contains("actors.actor") && error.contains("stand"), "{error}");
 }
+
+#[test]
+fn per_bone_and_per_region_weights_drive_partial_body_ragdoll() {
+    let rig = rig();
+    let model = Mat4::IDENTITY;
+    let (standing, _) = evaluate(&rig, &Animation::default(), model);
+    let side = Quat::from_rotation_z(FRAC_PI_2);
+    let bones = vec![
+        bone("hips", side, Some([2., 0.2, 0.])),
+        bone("spine", side, None),
+        bone("arm", side, None),
+    ];
+
+    // Partial-body ragdoll: hips & spine stay fully animated (default: 0),
+    // while the upperArm region is 100% physics-driven.
+    let mut weights = BlendWeights {
+        default: 0.,
+        ..Default::default()
+    };
+    weights.regions.insert("upperArm".into(), 1.);
+    let anim = Animation {
+        ragdoll: Some(Box::new(Ragdoll {
+            weight: 1.,
+            bones: bones.clone(),
+            weights: weights.clone(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let (pose, stats) = evaluate(&rig, &anim, model);
+    assert_eq!(stats.ragdoll, 1);
+    // Hips and spine remain untouched at their standing pose.
+    assert_eq!(pose.world[0], standing.world[0]);
+    assert_eq!(pose.world[1], standing.world[1]);
+    // Arm is rotated to physics `side` while staying attached to standing spine.
+    let (arm_q, arm_p) = world(&pose, model, 3);
+    same(arm_q, side);
+    close(arm_p, world(&standing, model, 3).1.to_array());
+
+    // Per-bone override takes precedence over per-region and default weights.
+    let mut override_weights = weights.clone();
+    override_weights.bones.insert("arm".into(), 0.5);
+    let anim_half = Animation {
+        ragdoll: Some(Box::new(Ragdoll {
+            weight: 1.,
+            bones: bones.clone(),
+            weights: override_weights,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let (half, _) = evaluate(&rig, &anim_half, model);
+    let (arm_half_q, _) = world(&half, model, 3);
+    let full_angle = world(&standing, model, 3).0.angle_between(side);
+    assert!((arm_half_q.angle_between(world(&standing, model, 3).0) - full_angle * 0.5).abs() < 1e-4);
+
+    // Subframe interpolation eases per-region/per-bone weights smoothly.
+    let old = Presentation {
+        animation: Some(anim_half.clone()),
+        ..Default::default()
+    };
+    let now = Presentation {
+        animation: Some(anim.clone()),
+        ..Default::default()
+    };
+    let mid = interpolate(&now, &old, 0.5).unwrap().ragdoll.unwrap();
+    assert!((mid.bone_weight("arm") - 0.75).abs() < 1e-5);
+}
+
+#[test]
+fn drive_profiles_weights_and_impact_triggers_validate_and_round_trip() {
+    let mut pose = Presentation::default();
+    // Arm an impact trigger without entering Simulated yet.
+    send(
+        &mut pose,
+        json!({"ragdoll":{"impactTrigger":{"impulse":25.0,"regions":["chest","head"],"blendIn":0.05,"drive":{"frequency":4.0,"dampingRatio":0.8,"regions":{"upperArm":{"frequency":0.0,"dampingRatio":0.0}}}}}}),
+    )
+    .unwrap();
+    let armed = ragdoll(&pose).unwrap();
+    assert_eq!((armed.phase, armed.weight), (Phase::Armed, 0.));
+    assert!(armed.impact_trigger.is_some());
+    // Stepping an armed ragdoll keeps it armed at weight 0.
+    pose.advance_animation();
+    assert_eq!(ragdoll(&pose).unwrap().phase, Phase::Armed);
+
+    // Validate drive/weights/impactTrigger precedence & bounds.
+    send(
+        &mut pose,
+        json!({"ragdoll":{"active":true,"drive":{"frequency":6.0,"dampingRatio":1.0,"maxAcceleration":500.0,"regions":{"forearm":{"frequency":2.0,"dampingRatio":0.7}},"bones":{"mixamorig:LeftForeArm":{"frequency":0.0,"dampingRatio":0.0}}},"weights":{"default":0.2,"regions":{"upperArm":0.8},"bones":{"arm":1.0}},"bones":[{"node":"hips","rotation":[0,0,0,1]}]}}),
+    )
+    .unwrap();
+    let live = ragdoll(&pose).unwrap();
+    let drive = live.drive.as_ref().unwrap();
+    assert_eq!(drive.resolve("mixamorig:LeftForeArm", Some("forearm")).frequency, 0.);
+    assert_eq!(drive.resolve("mixamorig:RightForeArm", Some("forearm")).frequency, 2.);
+    assert_eq!(drive.resolve("mixamorig:Spine", Some("spine")).frequency, 6.);
+    assert!((live.bone_weight("arm") - 1.).abs() < 1e-6);
+    assert!((live.bone_weight("leftArm") - 0.8).abs() < 1e-6);
+    assert!((live.bone_weight("hips") - 0.2).abs() < 1e-6);
+
+    // Serialization round-trip preserves drive, weights, and impactTrigger identically.
+    let saved = serde_json::to_string(&pose).unwrap();
+    let back: Presentation = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back, pose);
+
+    // Clearing drive with null goes limp; clearing impactTrigger disarms.
+    send(&mut pose, json!({"ragdoll":{"drive":null}})).unwrap();
+    assert!(ragdoll(&pose).unwrap().drive.is_none());
+
+    // After recovery with an impactTrigger still armed, ragdoll returns to Armed.
+    send(&mut pose, json!({"ragdoll":{"active":false,"blendOut":0.0}})).unwrap();
+    pose.advance_animation();
+    assert_eq!(ragdoll(&pose).unwrap().phase, Phase::Armed);
+    send(&mut pose, json!({"ragdoll":{"impactTrigger":null}})).unwrap();
+    assert!(ragdoll(&pose).unwrap().impact_trigger.is_none());
+    send(&mut pose, json!({"ragdoll":{"enabled":false}})).unwrap();
+    assert!(ragdoll(&pose).is_none());
+
+    // Invalid inputs fail atomically.
+    let before = pose.clone();
+    for bad in [
+        json!({"active":true,"drive":{"frequency":31.0,"dampingRatio":1.0}}),
+        json!({"active":true,"drive":{"frequency":3.0,"dampingRatio":1.0,"regions":{"wing":{"frequency":2.0,"dampingRatio":1.0}}}}),
+        json!({"active":true,"weights":{"default":1.5}}),
+        json!({"active":true,"weights":{"regions":{"wing":0.5}}}),
+        json!({"impactTrigger":{"impulse":0.0}}),
+        json!({"impactTrigger":{"impulse":10.0,"regions":["tail"]}}),
+        json!({"impactTrigger":{"impulse":10.0,"impulseScale":3.0}}),
+    ] {
+        assert!(send(&mut pose, json!({"ragdoll":bad.clone()})).is_err(), "{bad}");
+        assert_eq!(pose, before);
+    }
+}

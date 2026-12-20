@@ -648,23 +648,26 @@ impl Rig {
             if order.get(next).is_some_and(|o| o.0 == i) {
                 let bone = &ragdoll.bones[order[next].1];
                 next += 1;
-                let local = &mut out.local[i];
-                let space = parent.to_scale_rotation_translation().1;
-                let target = space.conjugate() * frame * Quat::from_array(bone.rotation);
-                local.rotation = Quat::from_array(local.rotation)
-                    .slerp(target, weight)
-                    .normalize()
-                    .to_array();
-                if let Some(p) = bone.translation {
-                    let p = parent
-                        .inverse()
-                        .transform_point3(inverse.transform_point3(Vec3::from_array(p)));
-                    if p.is_finite() {
-                        local.translation =
-                            Vec3::from_array(local.translation).lerp(p, weight).to_array();
+                let bw = (weight * ragdoll.bone_weight(&bone.node)).clamp(0., 1.);
+                if bw > 0. {
+                    let local = &mut out.local[i];
+                    let space = parent.to_scale_rotation_translation().1;
+                    let target = space.conjugate() * frame * Quat::from_array(bone.rotation);
+                    local.rotation = Quat::from_array(local.rotation)
+                        .slerp(target, bw)
+                        .normalize()
+                        .to_array();
+                    if let Some(p) = bone.translation {
+                        let p = parent
+                            .inverse()
+                            .transform_point3(inverse.transform_point3(Vec3::from_array(p)));
+                        if p.is_finite() {
+                            local.translation =
+                                Vec3::from_array(local.translation).lerp(p, bw).to_array();
+                        }
                     }
+                    stats.ragdoll += 1;
                 }
-                stats.ragdoll += 1;
             }
             let m = node
                 .matrix
