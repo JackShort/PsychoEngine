@@ -43,13 +43,34 @@ fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
     /*OE_VIRTUAL_GRAD*/
     return baked(slot,p,max(length(ds),length(dt)));
 }
+// A model's vertex tangent in the plane of the surface, and its handedness
+// in w; zero w holds none. shade_surface sets it for each pixel.
+var<private> vertex_frame:vec4f;
+// A model's maps follow glTF: X along +U and Y up the image, toward -V. The
+// frame from screen gradients runs along -U and -V, since dpdy points down
+// the screen, so a model turns X over; scenery's own tiles were made for the
+// frame as it is.
+var<private> gltf_frame:bool;
+// The unit tangent and bitangent, up the image, of the vertex frame around `n`.
+fn frame_axes(n:vec3f)->mat2x3f{
+    let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
+    return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
+}
+// Turn `n` by a normal map's `delta`, along +U and +V. The vertex frame is
+// smooth across triangles; without one, the frame comes from how position
+// and texture coordinates change across the pixel.
 fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
+    if vertex_frame.w!=0.{
+        let axes=frame_axes(n);
+        return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+axes[0]*delta.x+axes[1]*delta.y);
+    }
     let a=cross(dy,n);
     let b=cross(n,dx);
     let tangent=a*s.x+b*t.x;
     let bitangent=a*s.y+b*t.y;
     let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
-    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*delta.x+bitangent*delta.y)*inv);
+    let along=select(delta.x,-delta.x,gltf_frame);
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*along+bitangent*delta.y)*inv);
 }
 fn axis_uv(p:vec3f,n:vec3f)->vec2f{
     if abs(n.y)>.84{return p.xz;}
@@ -92,6 +113,7 @@ struct Varying{
    @location(7) old:vec4f,
    @location(8) vertex_mask:f32,
    @location(9) flow:vec3f,
+   @location(10) tangent:vec4f,
 }
 struct Pixel{
    @location(0) color:vec4f,
@@ -251,7 +273,8 @@ struct ModelVertex {
     @location(2) color:vec4f,
     @location(3) joints:vec4u,
     @location(4) uv:vec2f,
-    @location(5) weights:vec4f,
+    // Weights, then the tangent with its handedness, as four bytes each.
+    @location(5) pair:vec2u,
 }
 struct ModelInstance {
     @location(6) mx:vec4f, @location(7) my:vec4f, @location(8) mz:vec4f,
@@ -305,10 +328,11 @@ fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
     if instance.refs.y==0u{return m;}
     let joint=v.joints+vec4u(instance.refs.y-1u);
-    var skin=model_joint(joint.x,previous)*v.weights.x;
-    if v.weights.y>0.{skin+=model_joint(joint.y,previous)*v.weights.y;}
-    if v.weights.z>0.{skin+=model_joint(joint.z,previous)*v.weights.z;}
-    if v.weights.w>0.{skin+=model_joint(joint.w,previous)*v.weights.w;}
+    let weights=unpack4x8unorm(v.pair.x);
+    var skin=model_joint(joint.x,previous)*weights.x;
+    if weights.y>0.{skin+=model_joint(joint.y,previous)*weights.y;}
+    if weights.z>0.{skin+=model_joint(joint.z,previous)*weights.z;}
+    if weights.w>0.{skin+=model_joint(joint.w,previous)*weights.w;}
     return m*skin;
 }
 fn transform_normal(m:mat4x4f,n:vec3f)->vec3f{
@@ -372,6 +396,12 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     o.pos=f.clip*vec4f(o.p,1.);
     o.old=f.previous*old*vec4f(shape.previous,1.);
     o.n=transform_normal(m,shape.normal);
+    // The tangent turns with the surface; a mirroring transform turns its
+    // handedness over. Shading keeps it in the plane of the final normal,
+    // which morphs and deformation may have moved.
+    let tangent=unpack4x8snorm(v.pair.y);
+    let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
+    o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
     o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
     // Skin stores thickness in the same byte and needs no direction.
     if coating(instance.refs.z).family==3u{o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),0.,0.);}
@@ -895,6 +925,7 @@ const SHADE_ANISOTROPY=262144u;
 const SHADE_EYES=1048576u;
 const SHADE_LAYER_BLEND=2097152u;
 const SHADE_SKIN_MAPS=4194304u;
+const SHADE_VERTEX_TANGENTS=8388608u;
 // Parallax search steps, fewest and most, then steps towards the sun, and
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
@@ -1028,8 +1059,10 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let held=baked(relief,out.uv,span);
     if (features&SHADE_OCCLUSION_MAPS)!=0u{out.occlusion=held.base.r;}
     if (features&SHADE_ANISOTROPY)!=0u&&held.roughness>.004&&layer.family<=1u{
-        // The direction is in the texture's frame, as a normal map's is.
-        let t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x+normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
+        // The direction is in the texture's frame, as a normal map's is: X
+        // along +U and Y up the image.
+        var t=normalize(gu+vec3f(1e-20,0.,0.))*held.detail.x-normalize(gv+vec3f(1e-20,0.,0.))*held.detail.y;
+        if vertex_frame.w!=0.{t=frame_axes(gn)*held.detail.xy;}
         out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
     }
     let second=(link>>16u)&255u;
@@ -1066,6 +1099,13 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // test after all four derivatives. On tile-based GPUs a kill-capable
    // fragment path can avoid varying quad footprints at tiny silhouettes.
    if v.pos.w<=0. { discard; }
+   vertex_frame=vec4f(0.);
+   gltf_frame=model_slot;
+   if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
+       let gn=normalize(v.n+vec3f(1e-15));
+       let along=v.tangent.xyz-gn*dot(gn,v.tangent.xyz);
+       if dot(along,along)>1e-12{vertex_frame=vec4f(normalize(along),sign(v.tangent.w));}
+   }
    let body=!model_slot&&((v.data.x>0.&&v.data.x<1000.)||v.data.x>=10000.);
    var n=normalize(v.n+vec3f(.000001));
    var base=v.albedo.xyz;

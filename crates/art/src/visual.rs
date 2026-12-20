@@ -16,6 +16,7 @@ pub use morph::*;
 pub mod flow;
 pub mod groom;
 pub mod skin;
+pub mod tangent;
 #[cfg(feature = "cook")]
 mod shape;
 #[cfg(feature = "cook")]
@@ -32,11 +33,18 @@ pub use soles::{SoleProbe, SoleSurface};
 pub use cook::compile;
 
 pub const MAX_PARTS: usize = 65_536;
-const MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
-const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ2");
+const MAGIC: u32 = u32::from_le_bytes(*b"VIZ3");
+const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ4");
+/// Streams written before vertices carried a tangent: 40-byte vertices,
+/// read with no tangent.
+const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
+const LEGACY_MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ2");
 
 /// Distinct from the older scenery format. Float UVs preserve repeat and
 /// mirrored islands. Normalized weights sum to 255, including rigid vertices.
+/// `tangent` follows the texture's +U with a handedness; see [`tangent`].
+/// The renderer reads `weights` and `tangent` as one pair of words, so they
+/// stay last and together.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct ModelVertex {
@@ -46,6 +54,14 @@ pub struct ModelVertex {
     pub joints: [u16; 4],
     pub uv: [f32; 2],
     pub weights: [u8; 4],
+    pub tangent: [i8; 4],
+}
+/// The vertex as streams held it before tangents.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LegacyVertex {
+    head: [u8; 36],
+    weights: [u8; 4],
 }
 impl ModelVertex {
     pub fn new(p: Vec3, n: Vec3, uv: Vec2) -> Self {
@@ -60,6 +76,7 @@ impl ModelVertex {
             joints: [0; 4],
             uv: uv.to_array(),
             weights: [255, 0, 0, 0],
+            tangent: [0; 4],
         }
     }
 }
@@ -125,7 +142,7 @@ impl Stream {
             Ok(items)
         }
         let h = read::<u32>(&mut bytes, 4)?;
-        if !matches!(h[0], MAGIC | MORPH_MAGIC)
+        if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
             || h[1] as usize > scene::MAX_VERTICES
             || h[2] as usize > scene::MAX_INDICES
             || h[3] as usize > MAX_KEYS
@@ -135,11 +152,25 @@ impl Stream {
         {
             return Err("invalid visual stream header".into());
         }
+        let legacy = matches!(h[0], LEGACY_MAGIC | LEGACY_MORPH_MAGIC);
+        let vertices = if legacy {
+            read::<LegacyVertex>(&mut bytes, h[1] as usize)?
+                .into_iter()
+                .map(|old| {
+                    let mut v = ModelVertex::zeroed();
+                    bytemuck::bytes_of_mut(&mut v)[..36].copy_from_slice(&old.head);
+                    v.weights = old.weights;
+                    v
+                })
+                .collect()
+        } else {
+            read(&mut bytes, h[1] as usize)?
+        };
         let stream = Self {
-            vertices: read(&mut bytes, h[1] as usize)?,
+            vertices,
             indices: read(&mut bytes, h[2] as usize)?,
             keys: read(&mut bytes, h[3] as usize)?,
-            deltas: if h[0] == MORPH_MAGIC {
+            deltas: if matches!(h[0], MORPH_MAGIC | LEGACY_MORPH_MAGIC) {
                 let count = read::<u32>(&mut bytes, 1)?[0] as usize;
                 if !(1..=MAX_MORPH_DELTAS).contains(&count) {
                     return Err("invalid morph delta count".into());

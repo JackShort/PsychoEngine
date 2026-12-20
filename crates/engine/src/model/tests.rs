@@ -513,6 +513,82 @@ fn rigid_batching_keeps_mirrored_winding_normals_and_source_dimensions() {
     }
 }
 
+/// Two quads facing +Z, the second mirrored in texture space, placed by
+/// `nodes`, with an authored `TANGENT` for every vertex when given.
+fn tangent_cards(tangent: Option<[f32; 4]>, nodes: Value) -> Vec<u8> {
+    let mut f = Document::default();
+    let points = [
+        [0f32, 1., 0.], [1., 1., 0.], [1., 0., 0.], [0., 0., 0.],
+        [2., 1., 0.], [3., 1., 0.], [3., 0., 0.], [2., 0., 0.],
+    ];
+    let pos = f.add("VEC3", 5126, &points);
+    f.accessors[pos]["min"] = json!([0, 0, 0]);
+    f.accessors[pos]["max"] = json!([3, 1, 0]);
+    let normal = f.add("VEC3", 5126, &[[0f32, 0., 1.]; 8]);
+    let uv = f.add(
+        "VEC2",
+        5126,
+        &[[0f32, 0.], [1., 0.], [1., 1.], [0., 1.], [1., 0.], [0., 0.], [0., 1.], [1., 1.]],
+    );
+    let indices = f.add("SCALAR", 5123, &[0u16, 3, 2, 0, 2, 1, 4, 7, 6, 4, 6, 5]);
+    let mut attributes = json!({"POSITION":pos,"NORMAL":normal,"TEXCOORD_0":uv});
+    if let Some(t) = tangent {
+        attributes["TANGENT"] = json!(f.add("VEC4", 5126, &[t; 8]));
+    }
+    let count = nodes.as_array().map_or(0, Vec::len);
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":(0..count).collect::<Vec<_>>()}],"nodes":nodes,
+        "materials":[{"name":"panel"}],
+        "meshes":[{"primitives":[{"attributes":attributes,"indices":indices,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    glb((doc, f.data))
+}
+
+/// Every vertex's tangent runs along its triangles' +U, and the handedness
+/// turns cross(normal, tangent) toward their -V, up the image.
+fn assert_tangents_follow_texture(g: &Stream) {
+    use art::visual::tangent::decode;
+    for tri in g.indices.chunks_exact(3) {
+        let v = [tri[0], tri[1], tri[2]].map(|k| g.vertices[k as usize]);
+        let p = v.map(|v| Vec3::from_array(v.pos));
+        let uv = v.map(|v| glam::Vec2::from_array(v.uv));
+        let (e1, e2, d1, d2) = (p[1] - p[0], p[2] - p[0], uv[1] - uv[0], uv[2] - uv[0]);
+        let r = d1.x * d2.y - d2.x * d1.y;
+        let along_u = ((e1 * d2.y - e2 * d1.y) / r).normalize();
+        let along_v = ((e2 * d1.x - e1 * d2.x) / r).normalize();
+        for x in v {
+            let (t, w) = decode(x.tangent).expect("a tangent on every vertex");
+            let n = Vec3::new(x.normal[0] as f32, x.normal[1] as f32, x.normal[2] as f32).normalize();
+            assert!(t.dot(along_u) > 0.99, "tangent {t} against +U {along_u}");
+            assert!(n.cross(t).dot(along_v) * w < -0.99, "handedness {w} against +V {along_v}");
+        }
+    }
+}
+
+#[test]
+fn tangents_are_generated_kept_when_authored_and_turn_with_mirrored_nodes() {
+    use art::visual::tangent::decode;
+    let one = json!([{"name":"cards","mesh":0}]);
+    let plain = convert("cards.glb", &tangent_cards(None, one.clone()), &json!({})).unwrap();
+    let g = &plain.imported.stream;
+    assert_tangents_follow_texture(g);
+    // The second card mirrors the first in texture space.
+    let hand = |x: f32| g.vertices.iter().find(|v| v.pos[0] > x).map(|v| decode(v.tangent).unwrap().1).unwrap();
+    assert_eq!(hand(-1.) * hand(1.5), -1.);
+    // A mirrored node merges with the frame turned over.
+    let pair = json!([{"name":"cards","mesh":0},{"name":"mirror","mesh":0,"scale":[-1,2,1],"translation":[8,0,0]}]);
+    let merged = convert("cards.glb", &tangent_cards(None, pair), &json!({})).unwrap();
+    assert_eq!(merged.imported.model.pieces.len(), 1);
+    assert_tangents_follow_texture(&merged.imported.stream);
+    // An authored tangent is kept as glTF has it, even one that does not
+    // follow +U.
+    let authored = convert("cards.glb", &tangent_cards(Some([0., 1., 0., -1.]), one), &json!({})).unwrap();
+    for v in &authored.imported.stream.vertices {
+        assert_eq!(decode(v.tangent), Some((Vec3::Y, -1.)));
+    }
+}
+
 struct Workspace(PathBuf);
 impl Drop for Workspace {
     fn drop(&mut self) {
