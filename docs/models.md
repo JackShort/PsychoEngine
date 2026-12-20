@@ -144,7 +144,7 @@ Some FBX exporters leave unused parts of a vertex color set at zero RGBA. On a t
 
 Read `report.vertexColors` after import or `summary.vertexColors` on `models.inspect`. A fresh import counts input vertices before simplification. Existing FBX packages with the original file recorded in their import report get the automatic rule during inspection and baking. Their report marks `legacy:true` and counts corrected records across both packed streams. The stored artifact and an already exported application remain unchanged. The updated stream receives a new mesh ID, so refresh any bindings pinned to the former mesh.
 
-[The ID comparison](evidence/g10-opaque-fbx.json) uses a licensed statue in an isolated Witchlight summit scene with the gameplay camera and a close view. Held and fully resident geometry each showed gaps of 71 to 241 rows before the repair. Neither profile had an empty row through the repaired silhouette. The fresh source import and the repaired legacy package matched vertex, index and texture streams. The current importer separately recomputes mean material albedo for indirect lighting.
+The ID comparison uses a licensed statue in an isolated Witchlight summit scene with the gameplay camera and a close view. Held and fully resident geometry each showed gaps of 71 to 241 rows before the repair. Neither profile had an empty row through the repaired silhouette. The fresh source import and the repaired legacy package matched vertex, index and texture streams. The current importer separately recomputes mean material albedo for indirect lighting.
 
 ### Blend shapes and morph animation
 
@@ -334,7 +334,7 @@ return preview.details.report.preparation.variants
 
 Zero-tolerance welding reconnects matching vertices while keeping incompatible UV charts separate. Leave `uv` unset to preserve authored maps. Compare with a preview that omits `topology`. When both lose detail, test a higher coarse budget against startup bytes and visible instance counts. Check fine triangles, materials, deformation and collision compatibility before [replacing the model](#replace-content-without-losing-the-run). Keep the source pins, original grants and required archived inputs. Verify active credits and inspect matched WebGPU frames with and without the detail pages.
 
-In [the measured cases](evidence/model-uv.json), the Low Signal shelf kept its original 1,080-face target. Its WebGPU corridor mask mismatch against resident geometry fell from 24.78% to 3.99%. The After Hours windows needed a larger budget for similar silhouettes in CPU projections. Their 3,050-face candidate added 69,168 raw startup bytes and 2,034 triangles per coarse instance.
+In the measured cases, the Low Signal shelf kept its original 1,080-face target. Its WebGPU corridor mask mismatch against resident geometry fell from 24.78% to 3.99%. The After Hours windows needed a larger budget for similar silhouettes in CPU projections. Their 3,050-face candidate added 69,168 raw startup bytes and 2,034 triangles per coarse instance.
 
 ## Inspect the result
 
@@ -406,7 +406,7 @@ A character can start running while its idle-to-walk transition is still in prog
 
 Up to six interrupted sources can contribute alongside the ordinary source and destination. An actor can therefore sample up to eight base clips, plus any authored layers. Further interruptions fold the least influential older source into the next one. This preserves the remaining scalar weights and bounds work. Rapid changes beyond that limit can introduce a small approximation, especially in rotations. The simulation charges each retained source when a plugin requests the evaluated skeleton.
 
-The [Witchlight measurements](evidence/interrupted-motion.json) compare the same sealed export on SDK 209 and development player 211a. During a fast Shift toggle, the larger wrist displacement fell from 37.0 to 3.2 cm in one tick. The larger ankle displacement fell from 54.3 to 5.3 cm. Across 325 simulation ticks, both clients preserved root transforms, camera, primary clocks, and final state digests. The interrupted runs changed individual state digests while the extra history was present. Keep the original player for archived recordings ending in those intervals.
+The Witchlight measurements compare the same sealed export on SDK 209 and development player 211a. During a fast Shift toggle, the larger wrist displacement fell from 37.0 to 3.2 cm in one tick. The larger ankle displacement fell from 54.3 to 5.3 cm. Across 325 simulation ticks, both clients preserved root transforms, camera, primary clocks, and final state digests. The interrupted runs changed individual state digests while the extra history was present. Keep the original player for archived recordings ending in those intervals.
 
 The Standard and Compact WebGPU checks used the game camera at 640 × 400. The largest joint movement on screen fell from 55.1 to 12.5 px. On both profiles the actor's visible mask changed at 20,696 pixels over seven adjacent tick pairs before the fix and 8,314 after. Some subsequent ticks moved farther as the motion spread over time. The three zero-time frame boundaries had 17,258 changed pixels before and zero after. The test also restored tick 21 and checked the submitted joint rows and visible pixel count again.
 

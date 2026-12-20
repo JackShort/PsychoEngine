@@ -6,7 +6,7 @@ import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
-const evidence=path.join(root,'docs/evidence/network-games')
+const evidence=path.join(root,'tests/records/network-games')
 const raw=fs.readFileSync(path.join(evidence,'network-games.json'),'utf8')
 assert.doesNotMatch(raw,/\/(Users|home|private|tmp)\/|(?:loopback|peer|session|net|s)_[0-9a-f]{32}|127\.0\.0\.1:/)
 const {tcp,hostSha256,packagedShell,profiles,errors,viewport}=JSON.parse(raw)

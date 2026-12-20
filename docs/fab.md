@@ -58,7 +58,7 @@ python3 -B tests/export_assets.py --collection ../outputs/play213 \
   --provenance ../outputs/fab-provenance213.json --projects target/projects213
 ```
 
-The [five-game result](evidence/export-assets213.json) records the static checks and a separate strict check of each original authoring receipt. It covers 128 active assets, 79 distinct listings and 80 source archives. Across six scenes, 443 startup and streamed material packets matched the prepared sources after accounting for slot assignment. Texture comparison follows content through cross-model deduplication. The audit also checks mesh and actor ranges, clip references, prepared font masks, sound payloads and the two unchanged source levels of filtered skies.
+The five-game audit ran the static checks and a separate strict check of each original authoring receipt. It covers 128 active assets, 79 distinct listings and 80 source archives. Across six scenes, 443 startup and streamed material packets matched the prepared sources after accounting for slot assignment. Texture comparison follows content through cross-model deduplication. The audit also checks mesh and actor ranges, clip references, prepared font masks, sound payloads and the two unchanged source levels of filtered skies.
 
 ### Generated material identity
 
@@ -66,7 +66,7 @@ Core 214 adds a read-only check for texture layers that the cooker derives from 
 
 A version-1 `leafClusters` entry records its source ID, source digest and source slot, generated ID, normalized BLAKE3 digest, material flags and an array of `tiers`. Each tier reports the edge length, byte length and SHA-256 of its packed texel payload. The destination slot is normalized before hashing because different levels can assign different slot numbers. Verify the source digest *and* each used tier, then check the exported geometry stamps and material bindings. A candidate alone only proves the layer can be generated. This check leaves existing source attribution and grants intact.
 
-The [export audit](evidence/export-assets213.json) uses this inspector to check an earlier five-game collection. One generated layer matched all three tiers. The tests also reject stale source identities, changed texels and broken bindings.
+The export audit uses this inspector to check an earlier five-game collection. One generated layer matched all three tiers. The tests also reject stale source identities, changed texels and broken bindings.
 
 ### Scalar source colors
 

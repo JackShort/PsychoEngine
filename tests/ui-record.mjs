@@ -5,7 +5,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import {createHash} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
-const root=fileURLToPath(new URL('../docs/evidence/portable-ui/',import.meta.url))
+const root=fileURLToPath(new URL('./records/portable-ui/',import.meta.url))
 const read=(dir,file)=>JSON.parse(fs.readFileSync(path.join(dir,file),'utf8'))
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const row=(t,id)=>t.rows.find(n=>n.id===id)

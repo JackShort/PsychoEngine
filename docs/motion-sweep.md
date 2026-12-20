@@ -12,7 +12,7 @@ python3 tests/motion_roster.py --both --out target/motion-ledger
 
 The script copies source records and prepared data into a private project, opens a session, runs `build.create`, then runs `tests/motion-sweep.mjs` on that sealed client and content. Standard and Compact use the same binary. It checks the source hashes and uses `view.diagnose` and `view.records` on the same build to inspect a mounted pair. The test does not need the original project's sessions, marketplace downloads or changes to the battle script.
 
-Each profile writes `result.json`, the opening ledger, delayed and refined region masks as counts, occlusion evidence, camera choices and browser captures. The four `standard-0.png` through `standard-3.png` images in each folder are the four armies' cloth standards. `public.json` holds the agent-facing records. `pair.png` compares the presented frame, projected pivots, isolated rider, scene IDs, motion vectors and raster work. The private output also contains local build data. Apply the source asset licences before any redistribution.
+Each profile writes `result.json`, the opening ledger, delayed and refined region masks as counts, occlusion measurements, camera choices and browser captures. The four `standard-0.png` through `standard-3.png` images in each folder are the four armies' cloth standards. `public.json` holds the agent-facing records. `pair.png` compares the presented frame, projected pivots, isolated rider, scene IDs, motion vectors and raster work. The private output also contains local build data. Apply the source asset licences before any redistribution.
 
 ### Read a single presentation
 
@@ -80,7 +80,7 @@ At tick 184 the test selects each owner's first formation in stable order. It pu
 | River | 9,739 / 9,739 | 100% | 2.44 | 2.51 |
 | Thorn | 9,184 / 10,414 | 88.19% | 3.25 | 3.27 |
 
-All four slots carried their assigned emblem. Each shot met the fixture's 80% visible area, 500 visible pixels and 1.5 contrast thresholds. Pairwise distances between mean linear RGB values normalized by their channel sums exceeded 0.05. Occluder 2036 covered 139 Oak pixels and 2037 covered 1,230 Thorn pixels. These measurements catch occlusion, collapsed colour or missing insignia bindings. Human recognition, UI, audio and visual approval still need their own G5 evidence.
+All four slots carried their assigned emblem. Each shot met the fixture's 80% visible area, 500 visible pixels and 1.5 contrast thresholds. Pairwise distances between mean linear RGB values normalized by their channel sums exceeded 0.05. Occluder 2036 covered 139 Oak pixels and 2037 covered 1,230 Thorn pixels. These measurements catch occlusion, collapsed colour or missing insignia bindings. Human recognition, UI, audio and visual approval still need their own G5 checks.
 
 ### Contact motion
 
@@ -153,7 +153,7 @@ The river count uses unprojected geometry depth and the reference river footprin
 Each draw preserved the authoritative digest. Seeking to zero, advancing without rendering and restoring the recording agreed on roster identity and the tick-268 digest `c9de4771c0e83770302835f58aa94668ce3ac2e6311c353e9a511d7b130b665b` for both profiles.
 ### Reconstruction follow-up across five games
 
-[Development player 200](evidence/temporal-200.json) keeps more history on supported subpixel edges with a stationary camera. It reduces history as motion and reactivity rise, bounds the correction by the local HDR range and resets on a camera cut. It uses the existing five current-frame texture samples. Optical flow and gameplay scripts are unchanged.
+Development player 200 keeps more history on supported subpixel edges with a stationary camera. It reduces history as motion and reactivity rise, bounds the correction by the local HDR range and resets on a camera cut. It uses the existing five current-frame texture samples. Optical flow and gameplay scripts are unchanged.
 
 [Reconstruction test](../tests/reconstruction.mjs) compares the settled image and four points of a 4.2-pixel camera pan with a separate integration of eight full-resolution, unfiltered jitter samples at each camera. Luminance uses `Y/(0.18+Y)`. Contrast is the mean absolute horizontal and vertical luminance difference relative to that reference. Stationary variation uses all eight adjacent phase pairs, including wraparound. Every scene ran at 640 × 360 and tick 12. The nine rows cover five full-size views, Compact court, hall and orbit at 80%, and Standard coast at 82%. The hall and orbit were held out during tuning.
 

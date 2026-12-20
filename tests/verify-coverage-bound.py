@@ -336,7 +336,7 @@ if __name__ == "__main__":
     parser.add_argument("--require-hit", action="store_true",
                         help="Fail on any remaining missed ray, including requested perspective samples.")
     parser.add_argument("--certificate", type=Path, default=(
-        Path(__file__).resolve().parents[1] / "docs/evidence/g10-ray-pairs.json"))
+        Path(__file__).resolve().parents[1] / "tests/records/g10-ray-pairs.json"))
     parser.add_argument("--held-out", type=Path, help="Replay the screen samples in a mixed support report.")
     parser.add_argument("--regression", type=Path, help="Replay a separate set of known perspective misses.")
     options = parser.parse_args()

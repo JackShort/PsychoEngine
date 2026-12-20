@@ -10,7 +10,7 @@ import {reviewCheck} from './cinema-check.mjs'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
 const engine=path.resolve(process.env.ENGINE_BIN||path.join(root,'target/release/engine'))
-const load=name=>JSON.parse(fs.readFileSync(path.join(root,'docs/evidence',name+'.json')))
+const load=name=>JSON.parse(fs.readFileSync(path.join(root,'tests/records',name+'.json')))
 const archive=load('g11')
 const {arch,sheet,review,additionalJobs}=load('g11-camera')
 const project=path.resolve(process.env.CINEMA_PROJECT||path.join(root,archive.project))

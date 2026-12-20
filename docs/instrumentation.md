@@ -119,4 +119,4 @@ One release run on macOS arm64 and CPU-only Chromium 147.0.7727.15 produced 49 m
 
 The check also provoked invalid state on the first tick, a denied Transform write at tick 49 and a 50,000-step work-limit failure at tick 49. Each attempt reproduced privately with its earlier committed state unchanged. A [Rust test](../crates/world/src/sdk/instrumentation_tests.rs) counted zero profiler heap walks in ordinary play and browser marker-only mode, and four in a full native profile with two invocations.
 
-The optional report directory receives `checked.json` with executable and Wasm hashes and before/after evidence, `profile.json` with raw observations and paired timings, and `trace.json` for Perfetto.
+The optional report directory receives `checked.json` with executable and Wasm hashes and before/after results, `profile.json` with raw observations and paired timings, and `trace.json` for Perfetto.
